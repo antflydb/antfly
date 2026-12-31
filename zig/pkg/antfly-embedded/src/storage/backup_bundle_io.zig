@@ -22,6 +22,7 @@
 //! publication remains the restore owner's atomic generation swap.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const backup_codec = @import("backup_codec.zig");
 const bundle = @import("backup_bundle.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -335,7 +336,7 @@ pub fn packFilePathsToWriter(
             },
         });
     }
-    std.mem.sort(SourceBlob, source_blobs.items, {}, struct {
+    stable_sort.sort(SourceBlob, source_blobs.items, {}, struct {
         fn lessThan(_: void, lhs: SourceBlob, rhs: SourceBlob) bool {
             return std.mem.order(u8, &lhs.sha256, &rhs.sha256) == .lt;
         }
@@ -500,7 +501,7 @@ fn collectPortableShardFiles(alloc: std.mem.Allocator, io: std.Io, root: []const
         if (shard) |entry| if (stat.size != entry.size) return error.BackupArtifactIntegrityMismatch;
         files.appendAssumeCapacity(.{ .logical_path = try alloc.dupe(u8, path), .size_bytes = stat.size, .sha256 = digest, .sha256_hex = std.fmt.bytesToHex(digest, .lower), .stat = stat });
     }
-    std.mem.sort(SourceFile, files.items, {}, struct {
+    stable_sort.sort(SourceFile, files.items, {}, struct {
         fn less(_: void, a: SourceFile, b: SourceFile) bool {
             return std.mem.lessThan(u8, a.logical_path, b.logical_path);
         }
@@ -619,7 +620,7 @@ fn collectSourceFiles(
             else => return error.UnsupportedFileType,
         }
     }
-    std.mem.sort(SourceFile, result.items, {}, struct {
+    stable_sort.sort(SourceFile, result.items, {}, struct {
         fn lessThan(_: void, lhs: SourceFile, rhs: SourceFile) bool {
             return std.mem.order(u8, lhs.logical_path, rhs.logical_path) == .lt;
         }

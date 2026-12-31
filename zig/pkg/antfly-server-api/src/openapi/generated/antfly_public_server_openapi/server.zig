@@ -9,20 +9,21 @@ const antfly_privacy_openapi = @import("antfly_privacy_openapi");
 const antfly_resolvers_openapi = @import("antfly_resolvers_openapi");
 const antfly_schema_openapi = @import("antfly_schema_openapi");
 
+const request_json = @import("antfly-json").openApi;
 /// --- Extractors (framework-agnostic) ---
 /// Parse the JSON request body for queryBuilderAgent.
 pub fn parseQueryBuilderAgentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryBuilderRequest) {
-    return std.json.parseFromSlice(types.QueryBuilderRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.QueryBuilderRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for researchAgent.
 pub fn parseResearchAgentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ResearchAgentRequest) {
-    return std.json.parseFromSlice(types.ResearchAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ResearchAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for startResearchJob.
 pub fn parseStartResearchJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ResearchJobStartRequest) {
-    return std.json.parseFromSlice(types.ResearchJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ResearchJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get a durable research job
@@ -39,7 +40,7 @@ pub const AdvanceResearchJobPathParams = struct {
 
 /// Parse the JSON request body for advanceResearchJob.
 pub fn parseAdvanceResearchJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ResearchJobAdvanceRequest) {
-    return std.json.parseFromSlice(types.ResearchJobAdvanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ResearchJobAdvanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Cancel a durable research job
@@ -50,7 +51,7 @@ pub const CancelResearchJobPathParams = struct {
 
 /// Parse the JSON request body for retrievalAgent.
 pub fn parseRetrievalAgentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RetrievalAgentRequest) {
-    return std.json.parseFromSlice(types.RetrievalAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RetrievalAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List row filters for an auth subject
@@ -95,7 +96,7 @@ pub const SetSubjectRowFilterParams = struct {
 
 /// Parse the JSON request body for setSubjectRowFilter.
 pub fn parseSetSubjectRowFilterBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove row filter for an auth subject on a table
@@ -129,7 +130,7 @@ pub const CreateUserPathParams = struct {
 
 /// Parse the JSON request body for createUser.
 pub fn parseCreateUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateUserRequest) {
-    return std.json.parseFromSlice(types.CreateUserRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateUserRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete a user
@@ -152,7 +153,7 @@ pub const CreateApiKeyPathParams = struct {
 
 /// Parse the JSON request body for createApiKey.
 pub fn parseCreateApiKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateApiKeyRequest) {
-    return std.json.parseFromSlice(types.CreateApiKeyRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateApiKeyRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete an API key
@@ -171,7 +172,7 @@ pub const UpdateUserPasswordPathParams = struct {
 
 /// Parse the JSON request body for updateUserPassword.
 pub fn parseUpdateUserPasswordBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.UpdatePasswordRequest) {
-    return std.json.parseFromSlice(types.UpdatePasswordRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.UpdatePasswordRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get user permissions
@@ -188,7 +189,7 @@ pub const AddPermissionToUserPathParams = struct {
 
 /// Parse the JSON request body for addPermissionToUser.
 pub fn parseAddPermissionToUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.Permission) {
-    return std.json.parseFromSlice(types.Permission, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.Permission, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove permission from user
@@ -221,7 +222,7 @@ pub const AddRoleToUserPathParams = struct {
 
 /// Parse the JSON request body for addRoleToUser.
 pub fn parseAddRoleToUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RoleAssignment) {
-    return std.json.parseFromSlice(types.RoleAssignment, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RoleAssignment, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove role from user
@@ -277,7 +278,7 @@ pub const SetRowFilterParams = struct {
 
 /// Parse the JSON request body for setRowFilter.
 pub fn parseSetRowFilterBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove row filter for a user on a table
@@ -299,7 +300,7 @@ pub const RemoveRowFilterParams = struct {
 
 /// Parse the JSON request body for backup.
 pub fn parseBackupBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ClusterBackupRequest) {
-    return std.json.parseFromSlice(types.ClusterBackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ClusterBackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListBackupsParams = struct {
@@ -315,7 +316,7 @@ pub const ListBackupsParams = struct {
 
 /// Parse the JSON request body for multiBatchWrite.
 pub fn parseMultiBatchWriteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.MultiBatchRequest) {
-    return std.json.parseFromSlice(types.MultiBatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.MultiBatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListConnectionsParams = struct {
@@ -334,7 +335,7 @@ pub const GetChatGPTAttemptPathParams = struct {
 
 /// Parse the JSON request body for authorizeChatGPT.
 pub fn parseAuthorizeChatGPTBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ChatGPTAuthorize) {
-    return std.json.parseFromSlice(types.ChatGPTAuthorize, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ChatGPTAuthorize, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// disconnectChatGPT
@@ -356,7 +357,7 @@ pub const InvokeInferenceConnectionPathParams = struct {
 
 /// Parse the JSON request body for invokeInferenceConnection.
 pub fn parseInvokeInferenceConnectionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get database
@@ -407,7 +408,7 @@ pub const RenameNamespacePathParams = struct {
 
 /// Parse the JSON request body for renameNamespace.
 pub fn parseRenameNamespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List tables in namespace
@@ -449,7 +450,7 @@ pub const CreateNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for createNamespaceTable.
 pub fn parseCreateNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateTableRequest) {
-    return std.json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop namespace table
@@ -474,7 +475,7 @@ pub const BackupNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for backupNamespaceTable.
 pub fn parseBackupNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BackupRequest) {
-    return std.json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Perform batch inserts and deletes on an explicit namespace table
@@ -489,7 +490,7 @@ pub const BatchNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for batchNamespaceTable.
 pub fn parseBatchNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BatchRequest) {
-    return std.json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Repair version-conditional rows after failed or diagnosed constraint activation
@@ -501,7 +502,7 @@ pub const RepairNamespaceRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for repairNamespaceRelationalConstraints.
 pub fn parseRepairNamespaceRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retire unique and foreign-key definitions safely
@@ -513,7 +514,7 @@ pub const RetireNamespaceRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retireNamespaceRelationalConstraints.
 pub fn parseRetireNamespaceRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetirementRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
@@ -525,7 +526,7 @@ pub const RetryNamespaceRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retryNamespaceRelationalConstraints.
 pub fn parseRetryNamespaceRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetryRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
@@ -558,7 +559,7 @@ pub const NamespaceProposeCurationPathParams = struct {
 
 /// Parse the JSON request body for namespaceProposeCuration.
 pub fn parseNamespaceProposeCurationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getCurationProposal
@@ -579,7 +580,7 @@ pub const NamespaceAcceptCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for namespaceAcceptCurationProposal.
 pub fn parseNamespaceAcceptCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// rejectCurationProposal
@@ -592,7 +593,7 @@ pub const NamespaceRejectCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for namespaceRejectCurationProposal.
 pub fn parseNamespaceRejectCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retrieve a document by key from an explicit namespace table
@@ -651,7 +652,7 @@ pub const NamespacePinEntitiesDistinctPathParams = struct {
 
 /// Parse the JSON request body for namespacePinEntitiesDistinct.
 pub fn parseNamespacePinEntitiesDistinctBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityDistinctRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// merge entity
@@ -664,7 +665,7 @@ pub const NamespaceMergeEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceMergeEntity.
 pub fn parseNamespaceMergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// suppress entity
@@ -677,7 +678,7 @@ pub const NamespaceSuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceSuppressEntity.
 pub fn parseNamespaceSuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntitySuppressRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge entity
@@ -690,7 +691,7 @@ pub const NamespaceUnmergeEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceUnmergeEntity.
 pub fn parseNamespaceUnmergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress entity
@@ -703,7 +704,7 @@ pub const NamespaceUnsuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceUnsuppressEntity.
 pub fn parseNamespaceUnsuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect an index alias
@@ -724,7 +725,7 @@ pub const PutNamespaceTableIndexAliasPathParams = struct {
 
 /// Parse the JSON request body for putNamespaceTableIndexAlias.
 pub fn parsePutNamespaceTableIndexAliasBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexAliasRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Conditionally delete an index alias
@@ -771,7 +772,7 @@ pub const CreateNamespaceTableIndexPathParams = struct {
 
 /// Parse the JSON request body for createNamespaceTableIndex.
 pub fn parseCreateNamespaceTableIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.CreateIndexRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop an index from an explicit namespace table
@@ -820,7 +821,7 @@ pub const RepairNamespaceIndexPathParams = struct {
 
 /// Parse the JSON request body for repairNamespaceIndex.
 pub fn parseRepairNamespaceIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retry a failed index build
@@ -833,7 +834,7 @@ pub const RetryNamespaceIndexPathParams = struct {
 
 /// Parse the JSON request body for retryNamespaceIndex.
 pub fn parseRetryNamespaceIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read table privacy policy and coverage
@@ -852,7 +853,7 @@ pub const PutNamespaceTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for putNamespaceTablePrivacy.
 pub fn parsePutNamespaceTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPolicy) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List current privacy findings
@@ -880,7 +881,7 @@ pub const QueryNamespaceTablePrivacyFindingsPathParams = struct {
 
 /// Parse the JSON request body for queryNamespaceTablePrivacyFindings.
 pub fn parseQueryNamespaceTablePrivacyFindingsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyFindingsRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect a bounded sample without saving the policy
@@ -892,7 +893,7 @@ pub const PreviewNamespaceTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for previewNamespaceTablePrivacy.
 pub fn parsePreviewNamespaceTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPreviewRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable privacy rescan
@@ -904,7 +905,7 @@ pub const StartNamespaceTablePrivacyScanPathParams = struct {
 
 /// Parse the JSON request body for startNamespaceTablePrivacyScan.
 pub fn parseStartNamespaceTablePrivacyScanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyScanRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read privacy scan progress
@@ -927,7 +928,7 @@ pub const QueryNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for queryNamespaceTable.
 pub fn parseQueryNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryRequest) {
-    return std.json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Rename catalog resource
@@ -939,7 +940,7 @@ pub const RenameNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for renameNamespaceTable.
 pub fn parseRenameNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolvers
@@ -983,7 +984,7 @@ pub const NamespaceMergeResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for namespaceMergeResolverKeys.
 pub fn parseNamespaceMergeResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge resolver key
@@ -1001,7 +1002,7 @@ pub const NamespaceUnmergeResolverKeyParams = struct {
 
 /// Parse the JSON request body for namespaceUnmergeResolverKey.
 pub fn parseNamespaceUnmergeResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver reviews
@@ -1028,7 +1029,7 @@ pub const NamespaceReviewResolverMentionPathParams = struct {
 
 /// Parse the JSON request body for namespaceReviewResolverMention.
 pub fn parseNamespaceReviewResolverMentionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverReviewDecision) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver suppressions
@@ -1049,7 +1050,7 @@ pub const NamespaceSuppressResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for namespaceSuppressResolverKeys.
 pub fn parseNamespaceSuppressResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverSuppressionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress resolver key
@@ -1063,7 +1064,7 @@ pub const NamespaceUnsuppressResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for namespaceUnsuppressResolverKey.
 pub fn parseNamespaceUnsuppressResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// set resolver namespace
@@ -1076,7 +1077,7 @@ pub const NamespaceSetResolverNamespacePathParams = struct {
 
 /// Parse the JSON request body for namespaceSetResolverNamespace.
 pub fn parseNamespaceSetResolverNamespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverNamespaceRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// render resolver key
@@ -1089,7 +1090,7 @@ pub const NamespaceRenderResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for namespaceRenderResolverKey.
 pub fn parseNamespaceRenderResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverRenderRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// resolve resolver query
@@ -1102,7 +1103,7 @@ pub const NamespaceResolveResolverQueryPathParams = struct {
 
 /// Parse the JSON request body for namespaceResolveResolverQuery.
 pub fn parseNamespaceResolveResolverQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverResolveRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restore an explicit namespace table from backup
@@ -1117,7 +1118,7 @@ pub const RestoreNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for restoreNamespaceTable.
 pub fn parseRestoreNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RestoreRequest) {
-    return std.json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Atomically replace or delete version-conditional typed rows
@@ -1129,7 +1130,7 @@ pub const MutateNamespaceRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for mutateNamespaceRelationalRows.
 pub fn parseMutateNamespaceRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Query projected typed relational rows
@@ -1141,7 +1142,7 @@ pub const QueryNamespaceRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for queryNamespaceRelationalRows.
 pub fn parseQueryNamespaceRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowQueryRequest) {
-    return std.json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Replace a table's schema
@@ -1156,7 +1157,7 @@ pub const UpdateNamespaceTableSchemaPathParams = struct {
 
 /// Parse the JSON request body for updateNamespaceTableSchema.
 pub fn parseUpdateNamespaceTableSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_schema_openapi.TableSchema) {
-    return std.json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Patch a table's schema
@@ -1171,7 +1172,7 @@ pub const PatchNamespaceTableSchemaPathParams = struct {
 
 /// Parse the JSON request body for patchNamespaceTableSchema.
 pub fn parsePatchNamespaceTableSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableSchemaPatch) {
-    return std.json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe an exact namespaced validation-only schema publication
@@ -1192,7 +1193,7 @@ pub const SetNamespaceTableTablespacePathParams = struct {
 
 /// Parse the JSON request body for setNamespaceTableTablespace.
 pub fn parseSetNamespaceTableTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CatalogTablespaceBindingRequest) {
-    return std.json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Clear namespace tablespace
@@ -1214,7 +1215,7 @@ pub const SetNamespaceTablespacePathParams = struct {
 
 /// Parse the JSON request body for setNamespaceTablespace.
 pub fn parseSetNamespaceTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CatalogTablespaceBindingRequest) {
-    return std.json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Clear namespace tablespace
@@ -1232,7 +1233,7 @@ pub const RenameDatabasePathParams = struct {
 
 /// Parse the JSON request body for renameDatabase.
 pub fn parseRenameDatabaseBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Set database tablespace
@@ -1243,7 +1244,7 @@ pub const SetDatabaseTablespacePathParams = struct {
 
 /// Parse the JSON request body for setDatabaseTablespace.
 pub fn parseSetDatabaseTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CatalogTablespaceBindingRequest) {
-    return std.json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Clear database tablespace
@@ -1254,7 +1255,7 @@ pub const ClearDatabaseTablespacePathParams = struct {
 
 /// Parse the JSON request body for evaluate.
 pub fn parseEvaluateBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_eval_openapi.EvalRequest) {
-    return std.json.parseFromSlice(antfly_eval_openapi.EvalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_eval_openapi.EvalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get graph
@@ -1269,7 +1270,7 @@ pub const CreateGraphPathParams = struct {
 
 /// Parse the JSON request body for createGraph.
 pub fn parseCreateGraphBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphDefinition) {
-    return std.json.parseFromSlice(types.GraphDefinition, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GraphDefinition, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Update graph definition
@@ -1279,7 +1280,7 @@ pub const UpdateGraphPathParams = struct {
 
 /// Parse the JSON request body for updateGraph.
 pub fn parseUpdateGraphBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphDefinitionUpdate) {
-    return std.json.parseFromSlice(types.GraphDefinitionUpdate, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GraphDefinitionUpdate, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop graph
@@ -1294,17 +1295,17 @@ pub const ExecuteGraphQueryPathParams = struct {
 
 /// Parse the JSON request body for executeGraphQuery.
 pub fn parseExecuteGraphQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphQueryRequest) {
-    return std.json.parseFromSlice(types.GraphQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GraphQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for globalQuery.
 pub fn parseGlobalQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GlobalStatefulQueryRequest) {
-    return std.json.parseFromSlice(types.GlobalStatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GlobalStatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for restore.
 pub fn parseRestoreBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ClusterRestoreRequest) {
-    return std.json.parseFromSlice(types.ClusterRestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ClusterRestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListRestoreJobsParams = struct {
@@ -1333,7 +1334,7 @@ pub const PutSecretPathParams = struct {
 
 /// Parse the JSON request body for putSecret.
 pub fn parsePutSecretBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SecretWriteRequest) {
-    return std.json.parseFromSlice(types.SecretWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SecretWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete a secret
@@ -1344,7 +1345,7 @@ pub const DeleteSecretPathParams = struct {
 
 /// Parse the JSON request body for administerSqlSettings.
 pub fn parseAdministerSqlSettingsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SqlSettingMutationRequest) {
-    return std.json.parseFromSlice(types.SqlSettingMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SqlSettingMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get saved query source
@@ -1359,7 +1360,7 @@ pub const CreateQuerySourcePathParams = struct {
 
 /// Parse the JSON request body for createQuerySource.
 pub fn parseCreateQuerySourceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop saved query source
@@ -1369,12 +1370,12 @@ pub const DropQuerySourcePathParams = struct {
 
 /// Parse the JSON request body for executeSQL.
 pub fn parseExecuteSQLBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLRequest) {
-    return std.json.parseFromSlice(types.SQLRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for openSQLConnection.
 pub fn parseOpenSQLConnectionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLConnectionOpenRequest) {
-    return std.json.parseFromSlice(types.SQLConnectionOpenRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLConnectionOpenRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Close an idle SQL connection and its prepared resources
@@ -1389,17 +1390,17 @@ pub const PollSQLNotificationsPathParams = struct {
 
 /// Parse the JSON request body for pollSQLNotifications.
 pub fn parsePollSQLNotificationsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLNotificationPollRequest) {
-    return std.json.parseFromSlice(types.SQLNotificationPollRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLNotificationPollRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for getSQLCatalogOperation.
 pub fn parseGetSQLCatalogOperationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLCatalogRecoveryRequest) {
-    return std.json.parseFromSlice(types.SQLCatalogRecoveryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLCatalogRecoveryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for prepareSQL.
 pub fn parsePrepareSQLBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLPrepareRequest) {
-    return std.json.parseFromSlice(types.SQLPrepareRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLPrepareRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Release a durable prepared SQL resource
@@ -1414,17 +1415,17 @@ pub const ExecutePreparedSQLPathParams = struct {
 
 /// Parse the JSON request body for executePreparedSQL.
 pub fn parseExecutePreparedSQLBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLPreparedExecutionRequest) {
-    return std.json.parseFromSlice(types.SQLPreparedExecutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLPreparedExecutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for enrollStoreRoot.
 pub fn parseEnrollStoreRootBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StoreRootEnrollmentRequest) {
-    return std.json.parseFromSlice(types.StoreRootEnrollmentRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StoreRootEnrollmentRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for getStoreRootEnrollmentStatus.
 pub fn parseGetStoreRootEnrollmentStatusBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StoreRootEnrollmentIdentity) {
-    return std.json.parseFromSlice(types.StoreRootEnrollmentIdentity, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StoreRootEnrollmentIdentity, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListTablesParams = struct {
@@ -1452,7 +1453,7 @@ pub const CreateTablePathParams = struct {
 
 /// Parse the JSON request body for createTable.
 pub fn parseCreateTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateTableRequest) {
-    return std.json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop a table
@@ -1477,7 +1478,7 @@ pub const PutArtifactEnrichmentPathParams = struct {
 
 /// Parse the JSON request body for putArtifactEnrichment.
 pub fn parsePutArtifactEnrichmentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.EnrichmentConfig) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.EnrichmentConfig, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.EnrichmentConfig, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete an artifact enrichment
@@ -1498,7 +1499,7 @@ pub const ReplaceArtifactModelPathParams = struct {
 
 /// Parse the JSON request body for replaceArtifactModel.
 pub fn parseReplaceArtifactModelBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ArtifactModelReplacement) {
-    return std.json.parseFromSlice(types.ArtifactModelReplacement, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ArtifactModelReplacement, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Reprocess a derived artifact across a table range
@@ -1511,7 +1512,7 @@ pub const ReprocessDocumentArtifactRangePathParams = struct {
 
 /// Parse the JSON request body for reprocessDocumentArtifactRange.
 pub fn parseReprocessDocumentArtifactRangeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.DocumentArtifactTableReprocessRequest) {
-    return std.json.parseFromSlice(types.DocumentArtifactTableReprocessRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.DocumentArtifactTableReprocessRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Create a derived document artifact reprocess job
@@ -1524,7 +1525,7 @@ pub const StartDocumentArtifactReprocessJobPathParams = struct {
 
 /// Parse the JSON request body for startDocumentArtifactReprocessJob.
 pub fn parseStartDocumentArtifactReprocessJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.DocumentArtifactReprocessJobStartRequest) {
-    return std.json.parseFromSlice(types.DocumentArtifactReprocessJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.DocumentArtifactReprocessJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get derived document artifact reprocess job status
@@ -1565,7 +1566,7 @@ pub const BackupTablePathParams = struct {
 
 /// Parse the JSON request body for backupTable.
 pub fn parseBackupTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BackupRequest) {
-    return std.json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Perform batch inserts and deletes on a table
@@ -1576,7 +1577,7 @@ pub const BatchWritePathParams = struct {
 
 /// Parse the JSON request body for batchWrite.
 pub fn parseBatchWriteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BatchRequest) {
-    return std.json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Repair version-conditional rows after failed or diagnosed constraint activation
@@ -1586,7 +1587,7 @@ pub const RepairRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for repairRelationalConstraints.
 pub fn parseRepairRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retire unique and foreign-key definitions safely
@@ -1596,7 +1597,7 @@ pub const RetireRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retireRelationalConstraints.
 pub fn parseRetireRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetirementRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
@@ -1606,7 +1607,7 @@ pub const RetryRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retryRelationalConstraints.
 pub fn parseRetryRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetryRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
@@ -1633,7 +1634,7 @@ pub const ProposeCurationPathParams = struct {
 
 /// Parse the JSON request body for proposeCuration.
 pub fn parseProposeCurationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getCurationProposal
@@ -1650,7 +1651,7 @@ pub const AcceptCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for acceptCurationProposal.
 pub fn parseAcceptCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// rejectCurationProposal
@@ -1661,7 +1662,7 @@ pub const RejectCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for rejectCurationProposal.
 pub fn parseRejectCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Find generated artifacts that consumed a source document
@@ -1672,7 +1673,7 @@ pub const AnalyzeDependencyImpactPathParams = struct {
 
 /// Parse the JSON request body for analyzeDependencyImpact.
 pub fn parseAnalyzeDependencyImpactBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.DependencyImpactRequest) {
-    return std.json.parseFromSlice(types.DependencyImpactRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.DependencyImpactRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Adopt stored write destinations with the current credential
@@ -1689,7 +1690,7 @@ pub const ScanKeysPathParams = struct {
 
 /// Parse the JSON request body for scanKeys.
 pub fn parseScanKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ScanKeysRequest) {
-    return std.json.parseFromSlice(types.ScanKeysRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ScanKeysRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retrieve a document by key
@@ -1774,7 +1775,7 @@ pub const CountEnrichmentOutputsPathParams = struct {
 
 /// Parse the JSON request body for countEnrichmentOutputs.
 pub fn parseCountEnrichmentOutputsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.EnrichmentCountsRequest) {
-    return std.json.parseFromSlice(types.EnrichmentCountsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.EnrichmentCountsRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List a bounded page of entity consumer replay progress
@@ -1802,7 +1803,7 @@ pub const PinEntitiesDistinctPathParams = struct {
 
 /// Parse the JSON request body for pinEntitiesDistinct.
 pub fn parsePinEntitiesDistinctBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityDistinctRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// merge entity
@@ -1813,7 +1814,7 @@ pub const MergeEntityPathParams = struct {
 
 /// Parse the JSON request body for mergeEntity.
 pub fn parseMergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// suppress entity
@@ -1824,7 +1825,7 @@ pub const SuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for suppressEntity.
 pub fn parseSuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntitySuppressRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge entity
@@ -1835,7 +1836,7 @@ pub const UnmergeEntityPathParams = struct {
 
 /// Parse the JSON request body for unmergeEntity.
 pub fn parseUnmergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress entity
@@ -1846,7 +1847,7 @@ pub const UnsuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for unsuppressEntity.
 pub fn parseUnsuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect an index alias
@@ -1863,7 +1864,7 @@ pub const PutTableIndexAliasPathParams = struct {
 
 /// Parse the JSON request body for putTableIndexAlias.
 pub fn parsePutTableIndexAliasBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexAliasRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Conditionally delete an index alias
@@ -1896,7 +1897,7 @@ pub const CreateIndexPathParams = struct {
 
 /// Parse the JSON request body for createIndex.
 pub fn parseCreateIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.CreateIndexRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop an index from a table
@@ -1933,7 +1934,7 @@ pub const RepairIndexPathParams = struct {
 
 /// Parse the JSON request body for repairIndex.
 pub fn parseRepairIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retry a failed index build
@@ -1944,7 +1945,7 @@ pub const RetryIndexPathParams = struct {
 
 /// Parse the JSON request body for retryIndex.
 pub fn parseRetryIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getLakeCatalog
@@ -1959,7 +1960,7 @@ pub const InitializeLakeCatalogPathParams = struct {
 
 /// Parse the JSON request body for initializeLakeCatalog.
 pub fn parseInitializeLakeCatalogBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.LakeCatalogCreateRequest) {
-    return std.json.parseFromSlice(types.LakeCatalogCreateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.LakeCatalogCreateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// ingestLakeChanges
@@ -1969,7 +1970,7 @@ pub const IngestLakeChangesPathParams = struct {
 
 /// Parse the JSON request body for ingestLakeChanges.
 pub fn parseIngestLakeChangesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// commitLakeCatalog
@@ -1979,7 +1980,7 @@ pub const CommitLakeCatalogPathParams = struct {
 
 /// Parse the JSON request body for commitLakeCatalog.
 pub fn parseCommitLakeCatalogBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.LakeCatalogCommitRequest) {
-    return std.json.parseFromSlice(types.LakeCatalogCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.LakeCatalogCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getLakeCommitOutcome
@@ -1999,7 +2000,7 @@ pub const MaintainLakeTablePathParams = struct {
 
 /// Parse the JSON request body for maintainLakeTable.
 pub fn parseMaintainLakeTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Synchronize data from external sources (Shopify, Postgres, S3) using a linear merge
@@ -2010,7 +2011,7 @@ pub const LinearMergePathParams = struct {
 
 /// Parse the JSON request body for linearMerge.
 pub fn parseLinearMergeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.LinearMergeRequest) {
-    return std.json.parseFromSlice(types.LinearMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.LinearMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read table privacy policy and coverage
@@ -2025,7 +2026,7 @@ pub const PutTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for putTablePrivacy.
 pub fn parsePutTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPolicy) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List current privacy findings
@@ -2049,7 +2050,7 @@ pub const QueryTablePrivacyFindingsPathParams = struct {
 
 /// Parse the JSON request body for queryTablePrivacyFindings.
 pub fn parseQueryTablePrivacyFindingsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyFindingsRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect a bounded sample without saving the policy
@@ -2059,7 +2060,7 @@ pub const PreviewTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for previewTablePrivacy.
 pub fn parsePreviewTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPreviewRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable privacy rescan
@@ -2069,7 +2070,7 @@ pub const StartTablePrivacyScanPathParams = struct {
 
 /// Parse the JSON request body for startTablePrivacyScan.
 pub fn parseStartTablePrivacyScanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyScanRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read privacy scan progress
@@ -2086,7 +2087,7 @@ pub const QueryTablePathParams = struct {
 
 /// Parse the JSON request body for queryTable.
 pub fn parseQueryTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryRequest) {
-    return std.json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable index control job
@@ -2097,7 +2098,7 @@ pub const StartTableRepairControlJobPathParams = struct {
 
 /// Parse the JSON request body for startTableRepairControlJob.
 pub fn parseStartTableRepairControlJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableRepairControlJobStartRequest) {
-    return std.json.parseFromSlice(types.TableRepairControlJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableRepairControlJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List table repair issues
@@ -2108,7 +2109,7 @@ pub const ListTableRepairIssuesPathParams = struct {
 
 /// Parse the JSON request body for listTableRepairIssues.
 pub fn parseListTableRepairIssuesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RepairIssueListRequest) {
-    return std.json.parseFromSlice(types.RepairIssueListRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RepairIssueListRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable table repair job
@@ -2119,7 +2120,7 @@ pub const StartTableRepairJobPathParams = struct {
 
 /// Parse the JSON request body for startTableRepairJob.
 pub fn parseStartTableRepairJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableRepairJobStartRequest) {
-    return std.json.parseFromSlice(types.TableRepairJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableRepairJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get a table repair job
@@ -2154,7 +2155,7 @@ pub const RunTableRepairPathParams = struct {
 
 /// Parse the JSON request body for runTableRepair.
 pub fn parseRunTableRepairBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RepairRunRequest) {
-    return std.json.parseFromSlice(types.RepairRunRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RepairRunRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolvers
@@ -2188,7 +2189,7 @@ pub const MergeResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for mergeResolverKeys.
 pub fn parseMergeResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge resolver key
@@ -2204,7 +2205,7 @@ pub const UnmergeResolverKeyParams = struct {
 
 /// Parse the JSON request body for unmergeResolverKey.
 pub fn parseUnmergeResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver reviews
@@ -2227,7 +2228,7 @@ pub const ReviewResolverMentionPathParams = struct {
 
 /// Parse the JSON request body for reviewResolverMention.
 pub fn parseReviewResolverMentionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverReviewDecision) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver suppressions
@@ -2244,7 +2245,7 @@ pub const SuppressResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for suppressResolverKeys.
 pub fn parseSuppressResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverSuppressionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress resolver key
@@ -2256,7 +2257,7 @@ pub const UnsuppressResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for unsuppressResolverKey.
 pub fn parseUnsuppressResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// set resolver namespace
@@ -2267,7 +2268,7 @@ pub const SetResolverNamespacePathParams = struct {
 
 /// Parse the JSON request body for setResolverNamespace.
 pub fn parseSetResolverNamespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverNamespaceRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// render resolver key
@@ -2278,7 +2279,7 @@ pub const RenderResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for renderResolverKey.
 pub fn parseRenderResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverRenderRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// resolve resolver query
@@ -2289,7 +2290,7 @@ pub const ResolveResolverQueryPathParams = struct {
 
 /// Parse the JSON request body for resolveResolverQuery.
 pub fn parseResolveResolverQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverResolveRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restore a table from backup
@@ -2300,7 +2301,7 @@ pub const RestoreTablePathParams = struct {
 
 /// Parse the JSON request body for restoreTable.
 pub fn parseRestoreTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RestoreRequest) {
-    return std.json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Atomically replace or delete version-conditional typed rows
@@ -2310,7 +2311,7 @@ pub const MutateRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for mutateRelationalRows.
 pub fn parseMutateRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Query projected typed relational rows
@@ -2320,7 +2321,7 @@ pub const QueryRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for queryRelationalRows.
 pub fn parseQueryRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowQueryRequest) {
-    return std.json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Replace a table's schema
@@ -2336,7 +2337,7 @@ pub const UpdateSchemaParams = struct {
 
 /// Parse the JSON request body for updateSchema.
 pub fn parseUpdateSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_schema_openapi.TableSchema) {
-    return std.json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Patch a table's schema
@@ -2352,7 +2353,7 @@ pub const PatchSchemaParams = struct {
 
 /// Parse the JSON request body for patchSchema.
 pub fn parsePatchSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableSchemaPatch) {
-    return std.json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe an exact validation-only schema publication
@@ -2367,7 +2368,7 @@ pub const CreateTableStorageMigrationPathParams = struct {
 
 /// Parse the JSON request body for createTableStorageMigration.
 pub fn parseCreateTableStorageMigrationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read a table storage migration receipt
@@ -2384,7 +2385,7 @@ pub const AdvanceTableStorageMigrationPathParams = struct {
 
 /// Parse the JSON request body for advanceTableStorageMigration.
 pub fn parseAdvanceTableStorageMigrationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get tablespace
@@ -2401,7 +2402,7 @@ pub const CreateTablespacePathParams = struct {
 
 /// Parse the JSON request body for createTablespace.
 pub fn parseCreateTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateTablespaceRequest) {
-    return std.json.parseFromSlice(types.CreateTablespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateTablespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop tablespace
@@ -2417,12 +2418,12 @@ pub const RenameTablespacePathParams = struct {
 
 /// Parse the JSON request body for renameTablespace.
 pub fn parseRenameTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for beginTransaction.
 pub fn parseBeginTransactionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionBeginRequest) {
-    return std.json.parseFromSlice(types.TransactionBeginRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionBeginRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const CleanupTransactionSessionsParams = struct {
@@ -2431,7 +2432,7 @@ pub const CleanupTransactionSessionsParams = struct {
 
 /// Parse the JSON request body for commitTransaction.
 pub fn parseCommitTransactionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionCommitRequest) {
-    return std.json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get transaction session details
@@ -2451,7 +2452,7 @@ pub const CommitTransactionSessionPathParams = struct {
 
 /// Parse the JSON request body for commitTransactionSession.
 pub fn parseCommitTransactionSessionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionCommitRequest) {
-    return std.json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Stage a transaction delete
@@ -2461,7 +2462,7 @@ pub const StageTransactionDeletePathParams = struct {
 
 /// Parse the JSON request body for stageTransactionDelete.
 pub fn parseStageTransactionDeleteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionStageDeleteRequest) {
-    return std.json.parseFromSlice(types.TransactionStageDeleteRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionStageDeleteRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Stage a transaction read version
@@ -2471,7 +2472,7 @@ pub const StageTransactionReadPathParams = struct {
 
 /// Parse the JSON request body for stageTransactionRead.
 pub fn parseStageTransactionReadBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionStageReadRequest) {
-    return std.json.parseFromSlice(types.TransactionStageReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionStageReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Create a transaction savepoint
@@ -2492,7 +2493,7 @@ pub const StageTransactionSessionPathParams = struct {
 
 /// Parse the JSON request body for stageTransactionSession.
 pub fn parseStageTransactionSessionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionCommitRequest) {
-    return std.json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect your transaction receipt
@@ -2507,7 +2508,7 @@ pub const StageTransactionWritePathParams = struct {
 
 /// Parse the JSON request body for stageTransactionWrite.
 pub fn parseStageTransactionWriteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionStageWriteRequest) {
-    return std.json.parseFromSlice(types.TransactionStageWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionStageWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Route metadata for all operations.

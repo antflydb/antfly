@@ -7,6 +7,356 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Follow-up on the encryption qualification branch
+
+### SQL session ownership
+
+A guarded completion must carry the original transaction session tenure
+through the terminal write, coordinator acknowledgment and acknowledgment
+receipt. Reading the latest session to rebuild that guard could let an
+expired owner overwrite a newer commit. On 2eba75b539 the 35 session
+maintenance tests passed, including delayed completion by an expired owner.
+The Lite native crash and redo filters passed 35, 1 and 8 tests. The C API
+relational sweep passed both steps (2 and 3 tests). With
+`ANTFLY_TEST_FAIL_ON_ERROR_LOGS=1` all three targets passed without leaks
+or unexpected errors. The native tests matched twelve injected diagnostics
+and the maintenance tests matched one. The vacuum oracle checks the actual
+durable prefix after an injected publication failure.
+
+An isolated integration at 828fa7f2cd included the separate mixed-table
+transaction work from #2303 at 3ae140e68a. Before the retained BEGIN fix
+the same six cases failed on 3b4f35570c. The signed roster contained both
+the document and private control table lineages. Ordered validation rejected
+that combination even though the transaction coordinator had admitted it.
+After the change the ranked cohort steps passed 22 and 160 tests and all
+six public cases passed with the same fixture. Run these cases in
+`zig/e2e/antfly/test_tenant_failover.py` on pgwire-rw, Raft and QuePaxa.
+
+- `test_tenant_managed_sql_after_writer_barrier`
+- `test_tenant_pgwire_transactions_after_writer_barrier`
+
+These were stripped, single-job builds with local inference disabled for
+the server. Repeat the tests on the release tree. The separate integration
+does not establish mixed-table support on #2300 by itself. Also verify
+coordinator receipt custody across the full retention period, response
+loss before the session receipt becomes durable and ownership handoff.
+
+## Post-merge checks for 2316
+
+The [follow-up](https://github.com/antflydb/antfly/pull/2316) compares
+against 977aae4178, the merge of #2312. The initial checkpoint and
+ff726aef65 have the same tree. Test counts below are per step.
+They can overlap.
+
+### Optimized paired hourly diagnostic
+
+Run `pair165a` used the native comparison command without `--release-series`
+on the 14-CPU Stinkbug host. Main was 977aae4178 and the candidate was
+a4179b8098. Both used ReleaseFast, local inference and terminal tracing
+disabled, a stripped binary and one build job. Each process started
+with 120,000 documents on 16 skewed shards, a 5 ms control tick and
+four 100 ms readers. Three requested materialized histograms and one
+forced exact execution. Each trial confirmed all 1,200 alternating 24-
+and 120-document indexed replacements. The four trial logs had no host
+exclusions, wrong buckets or rejected requests. Missed slots are separate
+from the 29,315 successful reads.
+
+| Trial | Reads | Missed slots | Acquisition | Materialized | Exact | Indexed commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Main 1 | 7,499 | 1 | 57.900 | 87.121 | 113.017 | 320.054 |
+| Candidate 1 | 7,143 | 1 | 52.480 | 64.362 | 92.057 | 263.405 |
+| Candidate 2 | 7,410 | 10 | 52.724 | 77.608 | 102.582 | 290.269 |
+| Main 2 | 7,263 | 1 | 48.477 | 58.625 | 85.633 | 279.496 |
+
+All times are p99 milliseconds. Recomputing the admission mix and
+offered-slot checks from these clocks meets the revised latency limits.
+The original supervisor failed the tighter engineering objectives. The
+two pairs reverse order, so this does not establish a speedup. The
+slowest candidate query took 351 ms, with 294 ms attributed to visibility
+alignment. The median commit for the last 200 replacements exceeded
+the first 200 by 18–28 ms in all four trials. This run predates complete
+read-start clocks and the third candidate requirement. Keep it outside
+the release series. Its manifest SHA-256 is
+`e6e57f3c335f81f0c8748dfad69d7ea2e750d529fe3fd0ee59f0ffbd06ac7237`.
+
+For separate diagnostics enable `ANTFLY_COMPARISON_DRAIN=1` and
+`ANTFLY_COMPARISON_DEBT=1` in the direct fixture. Set
+`ANTFLY_COMPARISON_PAUSE_EVERY=600` and compare
+`ANTFLY_COMPARISON_PAUSE_MS=0` with `15000`. On a4179b8098 both
+runs detected compiler overlap and must be excluded from timing.
+The uninterrupted run made 7,616 correct reads. It observed one
+immutable table at 9.1 seconds and clean samples at 19.2 and 30.6
+seconds. This failed the 30-second confirmation deadline. An initial
+pause trial stopped at the disk floor after 870 writes. After clearing
+old test objects, the paused run returned 8,170 correct reads and
+confirmed drain at 23.8 seconds. The 100 commits before and after the
+pause had medians of 155 and 153 ms. This gives no clear evidence of a
+latency reset. Investigate continued commit drift and verify both
+independent samples within the existing deadline on the final build.
+
+### Public recovery rerun and indexed delivery
+
+On a4179b8098 all 81 tests in the 37 public selectors passed with zero
+skips. This included reparenting, 16 shared conformance cases, four
+schema-change variants, membership changes, rolling restarts, lagging
+voters and minimum revision admission. The graph policy and retirement
+checks (25), participants (236), ranked cohorts (170), SQL lifecycle
+(30), availability (21), lineage (7), graph owner (12), catalog timing
+(4), public admission (38), catalog peers (1) and grepaf (51) all passed.
+These are step totals. A test may run in several steps.
+
+Using the same server, two new public cases in feb95ac3e2 passed on
+Raft and QuePaxa. Each submitted one anonymous cross-table `full_index`
+write, lost the external participant cleanup reply after dispatch and
+required a terminal 201 with unchanged document versions after cold
+restart. Blocking delivery before visibility must still yield 202.
+Reproduce with `ANTFLY_E2E_QUEPAXA=1` and
+`test_graph.py::test_hosted_dag_transactions_across_replica_sets`
+on the isolated cluster fixture. The release ladder now requires six
+cases there and 83 across the full public selection.
+
+The optimized build on a4179b8098 exceeded its memory claim. On
+native arm64 macOS, Zig 0.17.0 reported 25,020,006,400 bytes for
+`antfly-runtime-api_kernel`, above its previous 24,432,397,568-byte
+claim. The stripped fast profile in 2ea5e8b41e uses the measured peak
+with the existing 20% allowance. The resulting 30,024,007,680-byte
+reservation fits the 30,923,764,531-byte host budget. The build exited
+successfully and produced a verified binary despite the overrun. Keep
+its comparison as a diagnostic control and qualify the updated build
+separately.
+
+### Lite resolver and catalog reads
+
+Using the prebuilt server a4179b8098 and the fixture in 26cbe636e4,
+the navigation, batch and completion cases passed on local and Lite.
+The completion fixture waits for primary durability before observing the
+blocked generator. Waiting for `full_index` there depended on the same
+test releasing the generator. A retained enumeration before completion
+must return an empty lower bound and preserve it after publication.
+A new read must see the generated member. Lite checks fresh statements
+on either side without requiring retained pagination.
+
+The eleven-case Lite smoke passed. An extended run also exercised
+knowledge resolution. With data in one Lite file, prefix resolution
+returned 500 `InvalidCatalogRecord`. Ordinary, migration and private
+domain renders each returned 404 `ResolverNotFound`. The unmodified
+optimized binary from 977aae4178 reproduced all four outcomes. Inspect
+`resolverQueryDescriptorsTxn` when values from a cursor need to survive
+another step or close. The stored descriptor must own its string fields
+through sibling selection, expansion and encoding.
+
+For the synthetic graph workload set `ANTFLY_SOURCES_KNOWLEDGE_SCALE=125`
+and run `TestNativeSourceKnowledgeCardinality` on a disposable Lite
+server. Use the same two physical tables, eight readers and 5 ms control
+tick. The optimized 977aae4178 control on a busy local host completed
+all 375 measured graph reads but logged 11 routing timeouts in the
+sequence including PDF and multimodal checks. On the stripped Debug
+a4179b8098 server, one reader alone still produced 11 routing timeouts.
+With eight clients and query profiling, 379 requests including readiness
+probes averaged 46 ms for routing, 18 ms for preparation and 1,922 ms for
+execution and release. These are diagnostic runs, separate from the
+distributed hourly benchmark. Record both public failures and internal
+timeouts when rerunning. Keep the catalog durability fence until the
+native read is pinned. Subsequent expansion can then run independently
+of catalog writers.
+
+Commit b87066f487 made the resolver retain the descriptor before the
+cursor moves. Commit 867fd8cd92 keeps graph contributor selection inside
+the statement and shares the expansion limit. On 15547fd5bf the four
+previously failing knowledge cases passed. The same eight-client
+stripped Debug test completed 125 cold and 250 hot reads. Hot p99 fell
+from 3,061 ms on a662233db8 to 53 ms and internal catalog timeouts fell
+from eight to zero. These loopback timings include client overhead.
+
+Local storage passed all 597 Sources cases and two more after restart.
+Two full Lite runs on 15547fd5bf passed 596 and 595 of the 597 cases
+respectively. Both passed the two restart probes with no catalog
+timeouts. Both saw HTTP 500 during PDF search with `FileBusy` at
+snapshot capture. The second also failed the multimodal test. The
+PDF test passed alone. Keep the full-suite failure open until a causal
+test covers the retained image and the full run passes.
+
+### Restore and standby boundaries
+
+On 95f26f2909 the Lite reclamation suite passed 79 cases. Targeted redo
+tests passed 132 with one skip. On 40dc38721b the opaque storage owner
+finished the restore that previously stalled in generated projection
+replay. The graph runtime target passed 220 checks including hot standby
+retirement. The new standalone missing-projection fixture failed on
+reopen with `InvalidIndexRootPointer`. Fault injection must remove only
+postings from the physical generation and preserve its manifest, primary
+artifacts and ID mappings. Require both vectors and the expected generated
+manifest after a cold reopen.
+
+### Recovery and graph integrity
+
+With local inference disabled on 711cd51df3, tests passed for ranked
+cohorts (169), transaction participants (236), SQL lifecycle (30),
+availability (21), split lineage (7), graph owners (12) and build
+memory accounting (42). The public suite completed 80 of 81 cases.
+Both quorum protocols recovered the forced binding refusal. Raft
+drained the held follower live and after restart. All 16 shared
+conformance cases passed, four each for standalone, hot standby,
+Raft and QuePaxa.
+
+In `test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting`
+the server rejected six cycles. The next valid edge-only write took
+345 ms and returned `committed_pending` after `CatalogGenerationChanged`
+during delivery. The log does not establish which worker advanced the
+operation. On a5939a073c the deterministic control in `antfly-api-transactions-test`
+lost a resolution race to a worker with the same sealed owner. It
+returned `CommitPropagationIncomplete` despite a resolved record.
+Require matching ownership, a committed decision and all requested
+barriers. Only a confirmed, anonymous write-level PREPARE can use
+later operation absence in the same registry as proof of handoff.
+A missing PREPARE reply cannot establish that proof.
+
+On ece91eda8a all 236 participant checks passed, including the
+previously failing lost resolution. This test used a confirmed PREPARE.
+The lost PREPARE and lost final acknowledgment cases need separate
+coverage. A resolved record can prove indexing, even when the caller
+cannot observe retirement. An unavailable receipt cannot turn an unknown
+decision into a successful write.
+
+The separate DAG reopen group passed 9 of 10 on 711cd51df3. Reopening a
+promoted graph failed with `ArtifactRepairRequired` on afc7a2406a as
+well. On 859ce23631 the checkpoint still named the prior definition.
+A policy-only change must preserve the physical replay prefix while
+rebinding the configuration in the catalog transaction. On 580ff9f6b9
+all ten checks passed, including rollback with an unrelated checkpoint,
+replay of outstanding work on reopen and an identity-preserving restore.
+
+The eleventh case on ece91eda8a failed. A repaired graph also has
+an immutable `READY` manifest. Changing the checkpoint alone leaves
+the manifest bound to the preceding definition. On 9c813fb639 the
+promotion records the selected manifest's original identity in the
+receiver's configuration transaction. Keep the original generation
+immutable. A subsequent repair that rolls back must recover both
+the predecessor root and the exact cursor belonging to that root.
+Test an altered manifest separately from an ordinary policy change.
+
+On bc498d1a0c, 12 graph reopen and integrity tests, 236 participant
+tests and 170 ranked tests passed. The prebuilt QuePaxa server also
+passed `graph:stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting`
+in isolation. This does not explain the earlier pending response.
+On 5eaf45c9ae, corrupting the replacement after its clean checkpoint
+left the selected predecessor unusable. On 371abb258b, a lost participant
+release reply raced another worker's retirement and returned
+`CommitDecisionUnknown` even after a proven anonymous full-index write.
+The expanded graph filters on b99dab5da5 through 371abb258b were rejected
+by the fixed statement target's inventory. They produced no graph result.
+
+The follow-up requires the predecessor's projection epoch and journal
+suffix to survive through rollback. Exercise a rewind between the two
+retirement samples and repeat cleanup after both pointer loss and a
+well-formed pointer to a missing replacement. A completed successor must
+permit reclamation. Exercise lost release and handoff replies with and
+without repair debt. A confirmed anonymous outcome need not imply
+retirement. An identified or session operation still needs its receipt.
+
+On 7f23962cab the missing-pointer case passed, but both canonical and
+adopted predecessors still failed rollback. The native store deletes
+**through** its requested sequence and Lite deletes **before** it.
+Giving both stores the consumer's exclusive limit N + 1 allowed native
+cleanup to delete the first unapplied entry. 876e8c1dd8 translates the
+limit to the physical store's boundary *before* clamping the requested
+watermark. Truncating the request itself would leak its final eligible
+entry. A durable rewind invalidates any outstanding sample that paired
+the successor cursor with a released rollback pin.
+
+On 7ecd40c1ed the targeted `statement-admission-test` run passed
+25 cases with no skips or detected leaks, including both rollbacks,
+the malformed and missing pointer tests, and physical deletion with
+a slower managed or external consumer. The earlier `graph-admission-test`
+filter on a160edc4dc did not select these tests. The intervening
+`count` name collision prevented runs through 98f5481ea8. Neither
+kind of build failure counts as exercising a test.
+
+On a160edc4dc the extended participant test reproduced another false
+negative after a lost routed acknowledgment. On 7ecd40c1ed both
+transaction suites passed all 236 cases without skips or leaks. The
+resolved graph case covers timeout before dispatch, a lost release
+reply, leader unavailability and a lost final handoff. It checks both
+a satisfied index barrier and an exact repair result. No roster release
+is issued after expiry. Session commits, ownership conflicts and an
+incomplete barrier cannot use this shortcut.
+
+Reproduce the recovery checks under `zig/` with
+`python3 tools/run_bounded_zig_build.py -- build statement-admission-test antfly-api-transactions-test -Dstatement-terminal-trace=true -Dstatement-test-faults=true -Dlocal-inference=false -Dstrip=true -j1`.
+The 25-case subset selects DAG activation and graph transaction cases,
+repair pins, shadow cleanup and both stores' retirement checks. Run the
+complete target for release.
+
+### Inference-free clients
+
+On 711cd51df3 the native Sources checks passed all 12 tests. The runner
+also counted six stream and transcript subtests separately.
+The matching grepaf run passed 51 Zig tests, 13 Python tests and
+34 top-level Go tests with no skips. These are synthetic provider and
+authorization checks. Live consent, search and revocation still require
+the managed environment.
+
+### Ready readers and close delivery
+
+The ranked cohort control on 89b81c4805 failed two of 170 tests.
+When a remote and local owner tied at the lowest published frontier,
+the waiter missed its eligible local notification. A delayed retry also
+won before an eligible sibling in the close worker. Both passed on
+4a2635c349, along with the other 168 tests in `antfly-api-ranked-cohort-test`.
+These checks establish wakeup and ordering behavior. Measure the impact
+on read and commit latency independently. For the follow-up, require
+that repeated unproductive notifications cannot spin and a yielded
+vote cannot jump ahead of a waiting retry.
+
+### Timer control
+
+Run 2127m130timer reused the exact c05aa09e80 optimized server and
+the ff726aef65 client timer on the skewed fixture. All 1,200 indexed
+replacements and 7,619 reads passed. Of 5,715 materialized reads,
+446 included pending corrections. The other 1,904 reads forced scans.
+The client missed 17 of 7,636 offered slots. The host monitor detected
+an unrelated Zig process starting at batch 1,171. Exclude the entire
+trial from latency comparisons. Of 565 admissions at or above 20 ms,
+533 needed to pin readers again. Analyze alignment and initial catalog
+binding separately before assigning a cause.
+
+The clean repeat `2127m130timer2` used the same binary and timer,
+120,000 documents, 16 shards, a 5 ms control tick and four readers at
+100 ms periods. All 7,768 slots produced correct responses. There were
+5,826 materialized reads, including 439 corrected for pending changes,
+1,942 forced scans and 1,200 confirmed writes. No host or timing
+exclusions were reported. The timer caps throughput at about 40 reads/s.
+This is a control for the fixture on c05aa09e80. The native-main
+comparison uses independently identified optimized binaries.
+
+| Measurement | Samples | p99 in ms | Objective in ms |
+| --- | ---: | ---: | ---: |
+| Statement acquisition | 7,768 | 52.055 | < 20 |
+| Materialized response | 5,826 | 79.500 | < 50 |
+| Forced exact response | 1,942 | 101.165 | < 200 |
+| Fully indexed confirmation | 1,200 | 313.017 | < 250 |
+
+Of the 584 acquisitions at or above 20 ms, 556 acquired readers again.
+The 6,655 first attempts without repinning had a 17.38 ms p99. The
+1,098 first attempts with repinning had a 77.47 ms p99 and another 15
+needed multiple attempts. Across slow admissions, alignment waiting
+accounted for at least half of elapsed time in 245 requests and capture
+backoff in 188. These timings describe overlapping phases. All 3,378
+selective repins followed disjoint visibility intervals. This does not
+attribute the delay to opening the readers. Compare the responsible
+waits and the owner apply path before changing admission policy.
+
+The comparison driver now stores the delay between each assigned slot
+and actual dispatch. It checks the 50 ms and 200 ms client budgets
+against that delay plus the corresponding end-to-end response. It also
+recomputes the 3:1 admission percentile from the original nanoseconds.
+An admission cannot exceed its own buffered HTTP duration. When legacy
+reports lack delivery clocks entirely, only the outer client duration
+can be checked. Missing live fixture processes, probe errors and
+unreadable competing process clocks disqualify new timing runs. Linux
+uses process CPU ticks instead of whole seconds. Earlier control data
+cannot establish these additional checks retroactively.
+
 ## Follow-up recovery on main
 
 The control for [#2312](https://github.com/antflydb/antfly/pull/2312)

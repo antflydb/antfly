@@ -17,6 +17,8 @@
 //! the normal observation/coalescer/receipt/transaction pipeline; no schema,
 //! trigger VM, defaults or additional transaction decision is synthesized.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const execution = @import("execution.zig");
@@ -60,7 +62,7 @@ pub const Owner = struct {
         private.sql_command_fence = null;
         const encoded = try server.source.systemCatalog(a, private, .{ .sql_trigger_snapshot = .{ .table_id = table.table_id, .expected_revision = revision } });
         if (encoded.len > snapshot.max_snapshot_bytes) return error.SqlWorkingMemoryLimitExceeded;
-        const cut = try std.json.parseFromSliceLeaky(snapshot.Snapshot, a, encoded, .{ .allocate = .alloc_always });
+        const cut = try record_reader.parseFromSliceLeaky(snapshot.Snapshot, a, encoded, .{ .allocate = .alloc_always });
         if (cut.record.table_id != table.table_id or !std.mem.eql(u8, cut.record.name, table.name) or cut.record.schema_json.len != 0 or cut.incoming_tables.len != 0 or cut.incoming_records.len != 0 or cut.incoming_stamp.active_count != 0 or cut.source.value != .table) return error.CatalogGenerationChanged;
         try cut.source.value.table.binding.requireRequestAccess(context.native_service, context.sql_relation_owner);
         if ((try server.rowPolicyWriteProofForPurpose(a, context, table.table_id, table.name, cut.source.target.database, null, .sql_write)) != null) return error.RowPolicyCatalogChanged;
@@ -107,12 +109,12 @@ pub const Owner = struct {
             if (err != error.MetadataMutationOutcomeUnknown and !std.mem.eql(u8, execution.diagnostic(err).code, "40003")) return err;
             const known = try self.server.source.systemCatalog(self.a, private, .{ .sql_graph_preparation_outcome = observed });
             if (known.len > graph.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-            const value = (try std.json.parseFromSliceLeaky(?graph.outcomes.Outcome, self.a, known, .{})) orelse return error.SqlReadRetryRequired;
+            const value = (try record_reader.parseFromSliceLeaky(?graph.outcomes.Outcome, self.a, known, .{})) orelse return error.SqlReadRetryRequired;
             _ = try value.result();
             return source.admitted(self.captured.metadata_group_id);
         };
         if (bytes.len > graph.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-        _ = try (try std.json.parseFromSliceLeaky(graph.outcomes.Outcome, self.a, bytes, .{})).result();
+        _ = try (try record_reader.parseFromSliceLeaky(graph.outcomes.Outcome, self.a, bytes, .{})).result();
         return source.admitted(self.captured.metadata_group_id);
     }
     pub fn prepare(self: *Owner, input: contract.TableCommitRequest, reads: anytype) !contract.TableCommitRequest {
@@ -207,7 +209,7 @@ pub const Owner = struct {
             absent.schema_present = false;
             try absent.requireNoSchema();
             const program: manifest.Manifest = .{ .format = 2, .metadata_incarnation = proof.incarnation, .catalog_revision = self.captured.revision, .table = try absent.table(), .absence = absent, .routines = &.{}, .clock = self.clock };
-            std.mem.sort(handoff.Row, rows.items, {}, struct {
+            stable_sort.sort(handoff.Row, rows.items, {}, struct {
                 fn less(_: void, left: handoff.Row, right: handoff.Row) bool {
                     return std.mem.lessThan(u8, left.key, right.key);
                 }

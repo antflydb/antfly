@@ -17,6 +17,7 @@
 //! pages evict independently; probes decode payload keys only after a complete
 //! 64-bit hash match. Bounded tiles share directory and leaf page pins.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const paging = @import("execution_pager.zig");
 const spill = @import("spill.zig");
 const width = 512;
@@ -150,7 +151,7 @@ pub const Index = struct {
                     pending += 1;
                 };
                 if (pending == 0) break;
-                std.mem.sort(usize, lanes[0..pending], &ids, struct {
+                stable_sort.sort(usize, lanes[0..pending], &ids, struct {
                     fn less(values: *const [512]usize, l: usize, r: usize) bool {
                         return values[l] < values[r];
                     }
@@ -174,7 +175,7 @@ pub const Index = struct {
                 order[size] = lane;
                 size += 1;
             };
-            std.mem.sort(usize, order[0..size], &tables, struct {
+            stable_sort.sort(usize, order[0..size], &tables, struct {
                 fn less(values: *const [512]u64, l: usize, r: usize) bool {
                     return values[l] < values[r];
                 }

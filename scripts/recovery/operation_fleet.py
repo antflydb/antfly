@@ -34,6 +34,7 @@ import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -42,11 +43,18 @@ from unicodedata import normalize
 
 from managed_lifecycle import read_secret
 
-from . import lifecycle, managed, operation_restore as restore, operations
+from . import (
+    lifecycle,
+    managed,
+    operation_control,
+    operation_restore as restore,
+    operations,
+)
 from .authority import managed_inputs, pin_file, read_bytes
 from .evidence import canonical_json_sha256 as digest, unique_fields
 from .generations import current_generations
-from .operation_managed import ADAPTERS, managed_cold_bytes
+from .operation_managed import ADAPTERS
+from .lifecycle import managed_cold_bytes
 from .operations import Step, require
 
 # Leave room for both historical receipts and the private replay state.
@@ -509,13 +517,16 @@ class _BarrierBudget:
 
     def limits(self, key):
         limits = dict(self.fleet.plans[key]["limits"])
-        if self.sizes and (
-            self.fleet.restoring
-            or self.fleet.operation == "rewrap"
-            or self.ctx.phase != "execute"
-        ):
-            # Bound native expansion before dispatch. Leave enough room for
-            # every sibling, including ones yet to produce their first page.
+        # A read-only history check reserves the primary and predecessor
+        # together under the fleet lock before opening the predecessor.
+        history_scan = self.ctx.phase == "execute" and self.fleet.operation in (
+            "recover",
+            "retire",
+        )
+        if self.sizes and not history_scan:
+            # Keep sibling reservations through every copy window, not just
+            # cold verification. A resumed migration or rotation may still
+            # grow its candidate while the other members remain pinned.
             remaining = self.ctx.max_bytes - sum(self.sizes.values()) + self.sizes[key]
             limits["max_bytes"] = min(limits["max_bytes"], remaining)
         return limits
@@ -684,7 +695,16 @@ class _Turn:
             ctx = self.context(key, phase, advance=advance)
         member.retain_pins = retain
         try:
-            result = getattr(member, phase)(ctx, deepcopy(state))
+            with operation_control.admitted(
+                ctx.deadline,
+                dict(
+                    max_rows=ctx.max_rows,
+                    memory_bytes=ctx.memory_bytes,
+                    max_bytes=ctx.max_bytes,
+                    concurrency=1,
+                ),
+            ):
+                result = getattr(member, phase)(ctx, deepcopy(state))
         finally:
             del member.retain_pins
         with self.guard:
@@ -776,7 +796,13 @@ class _Turn:
                             )
                         )
                     try:
-                        batch = list(workers.map(verify, group))
+                        # Each thread receives an independent copy of the
+                        # same stop request and parent budget.
+                        futures = [
+                            workers.submit(copy_context().run, verify, key)
+                            for key in group
+                        ]
+                        batch = [future.result() for future in futures]
                     except Exception:
                         # Preserve the first cause even when an earlier
                         # plan member stopped because its peer failed.

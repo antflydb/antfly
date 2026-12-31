@@ -18,6 +18,7 @@
 //! replacing an unpublished empty image, metadata records a successor attempt
 //! and invalidates its old image-bound acceptance in that same transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const attestation = @import("attestation.zig");
 const boots = @import("boots.zig");
 const staging = @import("../../restore_staging.zig");
@@ -221,7 +222,7 @@ pub fn readAttempts(a: A, reader: anytype, group: u64, scope: attestation.Creati
     };
     var key: [320]u8 = undefined;
     const raw = (try optional(reader, try staging.nativeBindingKey(&key, group, scope.plan_id, table))) orelse return .{};
-    const before = try std.json.parseFromSliceLeaky(attestation.SignedBinding, a, raw, .{});
+    const before = try record_reader.parseFromSliceLeaky(attestation.SignedBinding, a, raw, .{});
     if (before.metadata_group_id != group or before.binding.table_id != table) return error.InvalidSqlRelationPersistence;
     const digest = try originalAttemptDigest(scope, before);
     try before.verifyRetainedPq(reader, group);
@@ -403,7 +404,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
                 const a = plan_region.allocator();
                 const raw = (try optional(reader, try staging.jobKey(&key, group, selected.plan_id))) orelse return error.InvalidSqlRelationPersistence;
                 if (raw.len > staging.max_encoded_bytes) return error.InvalidSqlRelationPersistence;
-                current_plan = try std.json.parseFromSliceLeaky(staging.Job, a, raw, .{ .allocate = .alloc_always });
+                current_plan = try record_reader.parseFromSliceLeaky(staging.Job, a, raw, .{ .allocate = .alloc_always });
                 if (!std.mem.eql(u8, &current_plan.?.plan.id, &selected.plan_id) or !std.mem.eql(u8, &try current_plan.?.plan.digest(a), &current_plan.?.plan_digest)) return error.InvalidSqlRelationPersistence;
             }
             const job = current_plan.?;
@@ -415,7 +416,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
             if (target.table.sql_persistence == null or target.ranges.len != 1) return error.InvalidSqlRelationPersistence;
             current_head = try readHead(reader, group, scope, current_table);
             const raw_original = (try optional(reader, try staging.nativeBindingKey(&key, group, scope.plan_id, current_table))) orelse return error.InvalidSqlRelationPersistence;
-            original = try std.json.parseFromSliceLeaky(attestation.SignedBinding, row_alloc, raw_original, .{});
+            original = try record_reader.parseFromSliceLeaky(attestation.SignedBinding, row_alloc, raw_original, .{});
             try original.?.verify();
             try original.?.verifyRetainedPq(reader, group);
             if (original.?.metadata_group_id != group or original.?.binding.table_id != current_table or !original.?.binding.descriptor.eql(target.table.sql_persistence.?)) return error.InvalidSqlRelationPersistence;

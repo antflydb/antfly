@@ -15,6 +15,7 @@
 
 //! Admit commands by request identity on a Raft replica returned from QuePaxa.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const raft = @import("raft_engine");
 const handoff = @import("../replication/handoff.zig");
 const request_identity = @import("../replication/request_identity.zig");
@@ -99,7 +100,7 @@ pub const NativeAuthorizations = struct {
         errdefer arena.deinit();
         const scratch = arena.allocator();
         const Item = struct { plan: handoff.ReturnPlan, authorized: []const u8 };
-        const supplied = try std.json.parseFromSliceLeaky([]const Item, scratch, encoded, .{ .allocate = .alloc_always });
+        const supplied = try record_reader.parseFromSliceLeaky([]const Item, scratch, encoded, .{ .allocate = .alloc_always });
         const entries = try scratch.alloc(NativeAuthorization, supplied.len);
         for (entries, supplied) |*entry, item| {
             entry.plan = item.plan;

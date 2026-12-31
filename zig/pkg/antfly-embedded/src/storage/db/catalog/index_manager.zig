@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const write_stage_profile = @import("../../write_stage_profile.zig");
 const ordinal_core = @import("storage_ordinals");
 const builtin = @import("builtin");
@@ -176,6 +178,7 @@ fn restoredNativeGenerationId(index_name: []const u8, config_hash: u64, restore_
     return if (value == 0) 1 else value;
 }
 const index_generation_manifest = @import("../derived/index_generation_manifest.zig");
+const index_repair_state = @import("../derived/index_repair_state.zig");
 
 fn checkRepairCancelled(cancel_check: ?types.RepairCancelCheck) !void {
     if (cancel_check) |check| {
@@ -1652,6 +1655,8 @@ pub const IndexManager = struct {
     artifact_projection_root: u128 = 0,
     /// 0 = idle, 1 = queued/running, 2 = rerun requested while active.
     repair_cleanup_state: std.atomic.Value(u8) = .init(0),
+    /// Borrowed from the DB until its cleanup lane has drained.
+    repair_cleanup_checkpoint: ?index_repair_state.Location = null,
     /// Durable generated-artifact cleanup uses the same single-flight shape,
     /// but runs in bounded pages so it cannot monopolize structural locks.
     artifact_cleanup_state: std.atomic.Value(u8) = .init(0),
@@ -1708,8 +1713,9 @@ pub const IndexManager = struct {
     retired_lsm_owner_labels_collapsed: [2]u64 = .{ 0, 0 },
     sparse_indexes: std.ArrayListUnmanaged(SparseIndex),
     graph_indexes: std.ArrayListUnmanaged(GraphIndex),
-    graph_read_owners_mutex: std.atomic.Mutex = .unlocked,
-    retired_graph_read_owners: ?*GraphReadOwner = null,
+    graph_read_owners_mutex: std.Io.Mutex = .init,
+    graph_read_owners_drained: std.Io.Condition = .init,
+    graph_read_owners: ?*GraphReadOwner = null,
     /// The DB-owned lazy metric runtime is notified only after a graph metric
     /// configuration is installed. The callback must not take catalog_mutex.
     graph_metric_notify: ?GraphMetricNotify = null,
@@ -4158,19 +4164,21 @@ pub const IndexManager = struct {
             if (self.retired) |*entry| manager.deinitGraphIndexEntry(entry, self.abandon);
             // Keep the namespace fenced through physical close, including its
             // deferred flushes. Cleanup/recreation can proceed only afterward.
-            manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-            var link = &manager.retired_graph_read_owners;
+            const io = manager.checkpointIo();
+            manager.graph_read_owners_mutex.lockUncancelable(io);
+            defer manager.graph_read_owners_mutex.unlock(io);
+            var link = &manager.graph_read_owners;
             while (link.*) |owner| {
                 if (owner == self) {
                     link.* = owner.next;
                     break;
                 }
                 link = &owner.next;
-            }
-            manager.graph_read_owners_mutex.unlock();
+            } else unreachable;
             manager.alloc.free(self.path);
             manager.alloc.free(self.name);
             manager.alloc.destroy(self);
+            if (manager.graph_read_owners == null) manager.graph_read_owners_drained.broadcast(io);
         }
     };
 
@@ -4184,6 +4192,14 @@ pub const IndexManager = struct {
                 const owned_name = try self.alloc.dupe(u8, name);
                 errdefer self.alloc.free(owned_name);
                 owner.* = .{ .manager = self, .name = owned_name, .path = try self.alloc.dupe(u8, entry.rebuild_root_path) };
+                // Register before exposing the first reader. Pointer publication
+                // can detach this entry and release the catalog long before the
+                // predecessor reaches deinitGraphIndexEntry.
+                const io = self.checkpointIo();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+                defer self.graph_read_owners_mutex.unlock(io);
+                owner.next = self.graph_read_owners;
+                self.graph_read_owners = owner;
                 entry.read_owner = owner;
             }
             const owner = entry.read_owner.?;
@@ -4195,9 +4211,10 @@ pub const IndexManager = struct {
 
     fn graphRootRetained(self: *const IndexManager, path: []const u8) bool {
         const manager = @constCast(self);
-        manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-        defer manager.graph_read_owners_mutex.unlock();
-        var owner = manager.retired_graph_read_owners;
+        const io = manager.checkpointIo();
+        manager.graph_read_owners_mutex.lockUncancelable(io);
+        defer manager.graph_read_owners_mutex.unlock(io);
+        var owner = manager.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.path, path) or
                 (retained.path.len > path.len and std.mem.startsWith(u8, retained.path, path) and retained.path[path.len] == '/')) return true;
@@ -4211,6 +4228,8 @@ pub const IndexManager = struct {
         relation_drops: types.GraphRelationDrops = .{},
 
         read_owner: ?*GraphReadOwner = null,
+        /// Physical identity retained at open or successful repair adoption.
+        ready_identity: ?[32]u8 = null,
         /// Volatile source refresh frontier for enrichment adjacency. Protected
         /// by apply_mutex; never certifies consumer completion or replay retention.
         /// A recreated/reopened generation starts from its durable checkpoint.
@@ -4413,7 +4432,20 @@ pub const IndexManager = struct {
         return self.analysis_contributions;
     }
 
+    /// Standalone fixtures have no primary. Production opens must derive the
+    /// protection requirement from the mounted primary before allocating any
+    /// cache, scratch directory, or physical index backend.
     pub fn initWithOptions(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions) !IndexManager {
+        if (!builtin.is_test) @compileError("open indexes through the primary storage mount");
+        return initBound(alloc, base_path, opts, opts.protection);
+    }
+
+    pub fn initMounted(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, mount: @import("../protection.zig").Mount) !IndexManager {
+        return initBound(alloc, base_path, opts, mount.indexes());
+    }
+
+    fn initBound(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, inherited: db_config.IndexProtection) !IndexManager {
+        const protection = opts.resolveProtection(inherited);
         var owned_resource_manager: ?*resource_manager_mod.ResourceManager = null;
         const resource_manager = opts.resource_manager orelse blk: {
             const manager = try alloc.create(resource_manager_mod.ResourceManager);
@@ -4494,7 +4526,7 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
-            .protection = opts.resolveProtection(opts.protection),
+            .protection = protection,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -5935,7 +5967,7 @@ pub const IndexManager = struct {
         for (records, 0..) |record, position| {
             if (record.kind == .upsert) try reads.append(alloc, .{ .key = record.key, .position = position });
         }
-        std.mem.sort(Read, reads.items, {}, Read.lessThan);
+        stable_sort.sort(Read, reads.items, {}, Read.lessThan);
         if (references) {
             // Probe multi-get captures mutable hits and the immutable layout
             // under one backend lock. One batch selects a coherent tip without
@@ -7609,7 +7641,7 @@ pub const IndexManager = struct {
             const new_config_json = try algebraic_mod.schema_capability.configJsonFromSchemaJsonAlloc(self.alloc, cur.table, schema_json);
             defer self.alloc.free(new_config_json);
 
-            var new_parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, self.alloc, new_config_json, .{ .allocate = .alloc_always });
+            var new_parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, self.alloc, new_config_json, .{ .allocate = .alloc_always });
             defer new_parsed.deinit();
 
             // Skip when the schema-derived capability is unchanged. Compare the
@@ -7791,7 +7823,7 @@ pub const IndexManager = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
+        stable_sort.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
             fn lessThan(_: void, lhs: AssetContentTypeSnapshot.Entry, rhs: AssetContentTypeSnapshot.Entry) bool {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
@@ -8586,11 +8618,7 @@ pub const IndexManager = struct {
             } else try names.value_ptr.append(alloc, name);
         }
         var page_outputs = pdf_page_outputs.valueIterator();
-        while (page_outputs.next()) |names| std.mem.sort([]const u8, names.items, {}, struct {
-            fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.mem.lessThan(u8, lhs, rhs);
-            }
-        }.less);
+        while (page_outputs.next()) |names| @import("../../sort_strings.zig").sort(names.items);
         var seed_catalog = try enrichment_catalog.SeedCatalog.init(alloc, self.enrichments.items);
         errdefer seed_catalog.deinit(alloc);
         const arena = completion_plan.arena.allocator();
@@ -9266,12 +9294,11 @@ pub const IndexManager = struct {
     fn deinitGraphIndexEntry(self: *IndexManager, entry: *GraphIndex, abandon_after_crash: bool) void {
         if (entry.read_owner) |owner| {
             entry.read_owner = null;
-            self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
+            std.debug.assert(owner.manager == self);
+            // The catalog reference keeps the owner alive until both fields
+            // are published by the release below.
             owner.retired = entry.*;
             owner.abandon = abandon_after_crash;
-            owner.next = self.retired_graph_read_owners;
-            self.retired_graph_read_owners = owner;
-            self.graph_read_owners_mutex.unlock();
             owner.release();
             return;
         }
@@ -9292,6 +9319,26 @@ pub const IndexManager = struct {
         if (entry.artifact_sources.len > 0) self.alloc.free(entry.artifact_sources);
         self.alloc.free(entry.rebuild_root_path);
         entry.config.deinit(self.alloc);
+    }
+
+    /// Only final manager shutdown waits for retired roots. A normal logical
+    /// drop or repair never waits under the catalog or apply lock. The last
+    /// reader may still need the manager to close stores and clear their keys.
+    fn waitForGraphReadOwners(self: *IndexManager) void {
+        const io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(io);
+        defer self.graph_read_owners_mutex.unlock(io);
+        while (self.graph_read_owners != null) {
+            if (comptime builtin.os.tag == .freestanding or builtin.single_threaded)
+                @panic("cannot close index manager with outstanding graph readers");
+            if (self.io != null) {
+                self.graph_read_owners_drained.waitUncancelable(io, &self.graph_read_owners_mutex);
+            } else {
+                self.graph_read_owners_mutex.unlock(io);
+                @import("antfly_platform").time.yieldNow();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+            }
+        }
     }
 
     fn waitForGraphMetricSchedulePins(self: *IndexManager) void {
@@ -9381,6 +9428,7 @@ pub const IndexManager = struct {
         for (self.graph_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonGraphIndexEntryAfterCrash(entry) else self.freeGraphIndexEntry(entry);
         }
+        self.waitForGraphReadOwners();
         for (self.algebraic_indexes.items) |*entry| {
             self.freeAlgebraicIndexEntry(entry);
         }
@@ -13978,8 +14026,9 @@ pub const IndexManager = struct {
         const index = entry.index;
         // A portable import can rebuild a managed posting sidecar while its
         // LSM retains mutation authority. The installed sidecar writer still
-        // owns its encrypted WAL extent. Closing it must never mint AUTHORITY.
-        if (!denseIndexUsesVectorBlocks(entry) or (boundary == .idle and !index.experimentalPostingWalAuthoritative())) return null;
+        // owns its encrypted WAL extent, including during idle publication.
+        // Store.captureWalBoundary excludes serving and backup handles.
+        if (!denseIndexUsesVectorBlocks(entry)) return null;
         if (!index.experimental_posting_checkpoint_build_mu.tryLock()) return busy;
         defer if (!claimed) index.experimental_posting_checkpoint_build_mu.unlock();
         if (!index.experimental_posting_sidecar_managed) return null;
@@ -14171,7 +14220,7 @@ pub const IndexManager = struct {
                         missing_count += 1;
                     }
                 }
-                std.mem.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
+                stable_sort.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
                 for (misses[0..missing_count], 0..) |miss, i| missing_ids[i] = miss.id;
                 var selected: hbc_mod.HBCIndex.MetadataRows = .{};
                 defer self.metadata.releaseRows(&selected);
@@ -15183,23 +15232,23 @@ pub const IndexManager = struct {
         const entry = self.graphIndex(cfg.name) orelse return false;
         if (coverageGenerationForConfig(entry.config) != coverageGenerationForConfig(cfg) or
             !try @import("../../../api/index_metadata.zig").isDagPromotion(self.alloc, entry.config.config_json, cfg.config_json)) return false;
-        var runtime_store = try initRuntimeStore(self.alloc, store);
-        defer runtime_store.deinit();
-        {
-            var read = try runtime_store.store.beginRead();
-            defer read.abort();
-            try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&read);
-            const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) orelse return error.GraphConstraintNotReady;
-            try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
-        }
         const old = entry.config;
+        const live = try self.activeIndexSelectionForConfig(old);
+        defer self.alloc.free(live.path);
+        if (!std.mem.eql(u8, live.path, entry.rebuild_root_path) or
+            !std.meta.eql(live.graph_ready, entry.ready_identity)) return error.IndexRootPointerChanged;
         const json = try self.alloc.dupe(u8, cfg.config_json);
         errdefer self.alloc.free(json);
         entry.config.config_json = json;
         entry.config.coverage_config_fingerprint = null;
         errdefer entry.config = old;
         try populateCoverageConfigFingerprint(self.alloc, &entry.config);
-        try self.persistCatalog(store);
+        try self.persistCatalogWithAtomicMutation(store, null, .{ .dag_promotion = .{
+            .prior_hash = types.indexConfigHash(old),
+            .config = &entry.config,
+            .ready = live.graph_ready,
+            .relative = if (live.graph_ready != null) live.path[self.base_path.len + 1 ..] else "",
+        } });
         self.alloc.free(old.config_json);
         return true;
     }
@@ -15477,7 +15526,7 @@ pub const IndexManager = struct {
         var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
         while (row) |kv| : (row = try cursor.next()) {
             if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-            try jobs.append(arena.allocator(), try std.json.parseFromSliceLeaky(GraphReplacementBuild, arena.allocator(), kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }));
+            try jobs.append(arena.allocator(), try record_reader.parseFromSliceLeaky(GraphReplacementBuild, arena.allocator(), kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }));
         }
         const owner = try alloc.create(std.heap.ArenaAllocator);
         owner.* = arena;
@@ -15604,7 +15653,7 @@ pub const IndexManager = struct {
             var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
             while (row) |kv| : (row = try cursor.next()) {
                 if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-                try builds.append(a, .{ .key = try a.dupe(u8, kv.key), .build = try std.json.parseFromSliceLeaky(GraphReplacementBuild, a, kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) });
+                try builds.append(a, .{ .key = try a.dupe(u8, kv.key), .build = try record_reader.parseFromSliceLeaky(GraphReplacementBuild, a, kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) });
             }
         }
         for (builds.items) |item| {
@@ -15781,7 +15830,7 @@ pub const IndexManager = struct {
             if (status) |removal| removal.commit(self);
         } else {
             const scanned = if (backfill == .retained_external) backfill.retained_external.count else null;
-            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .name = stored_cfg.name, .value = value } else null);
+            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .dense_target = .{ .name = stored_cfg.name, .value = value } } else null);
         }
         admission_committed = true;
         if (replaces == null) self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
@@ -17693,16 +17742,17 @@ pub const IndexManager = struct {
             self.catalog_mutex.unlockExclusive();
             return error.IndexGenerationStillActive;
         }
-        self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
-        var owner = self.retired_graph_read_owners;
+        const graph_io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(graph_io);
+        var owner = self.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.name, name)) {
-                self.graph_read_owners_mutex.unlock();
+                self.graph_read_owners_mutex.unlock(graph_io);
                 self.catalog_mutex.unlockExclusive();
                 return error.IndexGenerationStillActive;
             }
         }
-        self.graph_read_owners_mutex.unlock();
+        self.graph_read_owners_mutex.unlock(graph_io);
         if (active_path) |path| self.invalidateIndexPathCaches(path);
         self.invalidateIndexPathCaches(canonical_path);
         self.catalog_mutex.unlockExclusive();
@@ -17930,6 +17980,15 @@ pub const IndexManager = struct {
     pub fn detachReplacementIndex(self: *IndexManager, name: []const u8) !DetachedIndex {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
+        // A private replacement can be adopted by a different manager. Never
+        // move its old manager's registration, or any reader that borrows it.
+        if (self.graphIndex(name)) |entry| {
+            if (entry.read_owner) |owner| {
+                if (owner.references.load(.acquire) != 1) return error.IndexGenerationStillActive;
+                entry.read_owner = null;
+                owner.release();
+            }
+        }
         const detached = self.detachInMemoryNoLock(name) orelse return error.IndexNotFound;
         self.invalidateWritePlanSnapshot();
         return detached;
@@ -17986,6 +18045,10 @@ pub const IndexManager = struct {
             .dense_vector => |*dense| {
                 if (native and !dense.index.experimentalPostingWalAuthoritative()) return error.InvalidIndexRootPointer;
                 dense.native_physical_v2 = native;
+            },
+            .graph => |*graph| {
+                if (native) return error.InvalidIndexRootPointer;
+                graph.ready_identity = manifest.identity(replacement_relative_path);
             },
             else => if (native) return error.InvalidIndexRootPointer,
         }
@@ -18051,9 +18114,8 @@ pub const IndexManager = struct {
         protection: db_config.IndexProtection,
     ) !void {
         if (is_hostless) return error.Unsupported;
-        var manager = try IndexManager.init(alloc, db_root);
+        var manager = try initBound(alloc, db_root, .{}, protection);
         defer manager.deinit();
-        manager.protection = protection;
 
         const canonical_path = try manager.indexPath(index_name);
         defer alloc.free(canonical_path);
@@ -18260,21 +18322,15 @@ pub const IndexManager = struct {
             try entry.index.retireLegacyLsmArtifactsAfterCatalogFence();
         }
 
-        // Once no durable repair intent protects rollback, canonical roots
-        // selected through a pointer contain only stale generation data plus
-        // the pointer file. Prune that stale data before collecting orphaned
-        // shadow roots.
-        for (self.text_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.dense_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.sparse_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.graph_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.algebraic_indexes.items) |entry| {
-            if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(entry.config.name)) return true;
-        }
-        for (self.status_only_index_configs) |cfg| switch (cfg.kind) {
-            .algebraic => if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(cfg.name)) return true,
-            else => self.cleanupCanonicalRootAfterPointer(cfg.name),
-        };
+        // A scheduled cleanup can execute after another repair installed
+        // its pointer and before it retired the rollback anchor. Inspect
+        // the live checkpoint at execution, including on a reopened owner.
+        var repairs = try self.repairCleanupState();
+        defer if (repairs) |*state| state.deinit(self.alloc);
+        var canonical: std.ArrayListUnmanaged(*const types.IndexConfig) = .empty;
+        defer canonical.deinit(self.alloc);
+        var orphans: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer orphans.deinit(self.alloc);
 
         var active_roots = std.StringHashMapUnmanaged(void).empty;
         defer {
@@ -18282,18 +18338,16 @@ pub const IndexManager = struct {
             while (it.next()) |entry| self.alloc.free(entry.key_ptr.*);
             active_roots.deinit(self.alloc);
         }
-        // The filesystem pointer is the publication authority even when this
-        // manager has not loaded the corresponding catalog row yet. That is a
-        // normal window during Raft apply/restart and between cooperating DB
-        // handles. Restricting liveness to the in-memory catalog lets a stale
-        // cleanup view collect a newly published generation after its
-        // construction marker is cleared, leaving a fail-closed pointer to a
-        // missing root. Discover every canonical pointer before considering a
-        // repair-shadow root orphaned; roots are unique, so the construction
-        // marker protects the pre-pointer window and the pointer protects the
-        // post-publication window.
-        try self.collectPublishedRepairShadowRoots(&active_roots);
-        try self.collectActiveRepairShadowRoots(&active_roots);
+        try self.collectActiveRepairShadowRoots(&active_roots, &canonical);
+        if (repairs) |state| for (state.entries.items) |entry| {
+            const intent = entry.intent;
+            for ([_]?[]const u8{ intent.candidate_relative_path, intent.previous_active_relative_path }) |path| {
+                const relative = path orelse continue;
+                // Paths were validated by the repair decoder.
+                const root = relative[0..std.mem.indexOfScalar(u8, relative, '/').?];
+                try self.keepRepairShadowRoot(&active_roots, root);
+            }
+        };
         if (builtin.is_test) {
             if (test_repair_shadow_cleanup_after_pointer_snapshot) |hook| try hook.callback(hook.context);
         }
@@ -18315,14 +18369,37 @@ pub const IndexManager = struct {
             const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, name });
             defer self.alloc.free(path);
             if (self.graphRootRetained(path) or self.repairShadowInProgress(path)) continue;
-            // The inventory above is only a scan optimization. A cooperating
-            // manager may publish this root and durably clear its construction
-            // marker after that scan. Re-read canonical publication authority
-            // now, after observing marker absence and before deleting either
-            // primary or algebraic state. The publisher's marker -> pointer ->
-            // marker-clear order makes one of these two checks protect every
-            // live generation.
-            if (try self.publishedRepairShadowRootSelected(io, name)) continue;
+            try orphans.append(self.alloc, name);
+        }
+        // Publication writes a pointer before clearing the construction
+        // marker. Inspect locators after observing absence of every candidate
+        // marker, even if this owner has not loaded the catalog entry yet.
+        orphans.items.len = try self.filterRepairShadowOrphans(io, orphans.items);
+        if (canonical.items.len == 0 and orphans.items.len == 0) return false;
+
+        // Pointer installation and rollback both require a durable intent
+        // first. Retry the page if a cooperating owner advanced its checkpoint
+        // during discovery. Never hold the checkpoint lock over deletion.
+        if (self.repair_cleanup_checkpoint != null) {
+            var current = try self.repairCleanupState();
+            defer if (current) |*state| state.deinit(self.alloc);
+            if ((current == null) != (repairs == null)) return true;
+            if (current) |state| {
+                if (!state.identity.eql(repairs.?.identity) or state.control_revision != repairs.?.control_revision) return true;
+            }
+        }
+        for (canonical.items) |cfg| {
+            if (repairs) |state| if (state.findIndex(cfg.name)) |i| {
+                const intent = state.entries.items[i].intent;
+                if (intent.previous_pointer_captured and intent.previous_active_relative_path == null) continue;
+            };
+            if (cfg.kind == .algebraic) {
+                if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(cfg.name)) return true;
+            } else self.cleanupCanonicalRootAfterPointer(cfg.name);
+        }
+        for (orphans.items) |name| {
+            const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, name });
+            defer self.alloc.free(path);
             if (try self.cleanupAlgebraicNamespacesInRepairRootPage(io, path, name)) return true;
             try self.deleteIndexDirUsingIoIfPresentFallible(path);
         }
@@ -19750,7 +19827,7 @@ pub const IndexManager = struct {
             if (root.len == 0 and request.embedding_name.len > 0) root = self.assetGroupRoot(request.embedding_name);
             if (root.len == 0) continue;
             const cfg = self.getEnrichment(.asset, root).?;
-            const source = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
+            const source = try record_reader.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
             defer source.deinit();
             request.group_artifact_name = try alloc.dupe(u8, root);
             request.group_configuration = @import("../group_sources.zig").definitionDigest(root, source.value);
@@ -26385,7 +26462,7 @@ pub const IndexManager = struct {
         }
         if (pending_artifact_loads.items.len == 0) return;
 
-        std.mem.sort(PendingSparseArtifactValidationLoad, pending_artifact_loads.items, {}, struct {
+        stable_sort.sort(PendingSparseArtifactValidationLoad, pending_artifact_loads.items, {}, struct {
             fn lessThan(_: void, a: PendingSparseArtifactValidationLoad, b: PendingSparseArtifactValidationLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -27678,7 +27755,92 @@ pub const IndexManager = struct {
         return (try self.activeIndexSelectionForConfig(cfg)).path;
     }
 
-    const ActiveIndexSelection = struct { path: []u8, native_v2: bool = false };
+    /// The immutable READY file describes the physical graph built by repair.
+    /// An integrity-only promotion changes its logical policy in the catalog.
+    /// Bind the two in the same primary commit as the new replay checkpoint,
+    /// without rewriting READY or including receiver-local data in the schema.
+    const PromotedGraph = struct {
+        const prefix = "\x00\x00__metadata__:dag_ready_v1:";
+        const Hash = std.crypto.hash.sha2.Sha256;
+
+        fn key(name: []const u8) [prefix.len + 32]u8 {
+            var out: [prefix.len + 32]u8 = undefined;
+            @memcpy(out[0..prefix.len], prefix);
+            Hash.hash(name, out[prefix.len..], .{});
+            return out;
+        }
+
+        fn remove(txn: anytype, name: []const u8) !void {
+            txn.delete(&key(name)) catch |err| if (err != error.NotFound) return err;
+        }
+
+        // Keep the root, projection epoch and exact shadow identity readable
+        // without a loaded catalog, a valid pointer or a readable READY file.
+        const Value = [88]u8;
+
+        fn read(txn: anytype, name: []const u8) !?Value {
+            const raw = txn.get(&key(name)) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            if (raw.len != @sizeOf(Value)) return error.IndexGenerationManifestMismatch;
+            return raw[0..@sizeOf(Value)].*;
+        }
+
+        fn localTo(value: *const Value, root: u128) bool {
+            return std.mem.readInt(u128, value[0..16], .little) == root;
+        }
+
+        fn retains(txn: anytype, root: u128, name: []const u8, shadow: []const u8) !bool {
+            const value = (read(txn, name) catch |err| switch (err) {
+                error.IndexGenerationManifestMismatch => return true,
+                else => return err,
+            }) orelse return false;
+            if (!localTo(&value, root)) return false;
+            var id: [32]u8 = undefined;
+            Hash.hash(shadow, &id, .{});
+            if (!std.mem.eql(u8, &id, value[24..56])) return false;
+            // A completed replacement supersedes this binding. An in-flight
+            // replacement separately retains its previous root in the intent.
+            const progress = (try apply_state.loadProgressTxn(txn, name)) orelse return true;
+            return progress.generation <= std.mem.readInt(u64, value[16..24], .little);
+        }
+
+        fn seal(root: u128, cfg: types.IndexConfig, generation: u64, ready: [32]u8, relative: []const u8) !Value {
+            if (root == 0 or generation == 0) return error.ArtifactRepairRequired;
+            var value: Value = undefined;
+            std.mem.writeInt(u128, value[0..16], root, .little);
+            std.mem.writeInt(u64, value[16..24], generation, .little);
+            Hash.hash(std.mem.sliceTo(relative, '/'), value[24..56], .{});
+            var material: [104]u8 = undefined;
+            @memcpy(material[0..56], value[0..56]);
+            std.mem.writeInt(u64, material[56..64], coverageGenerationForConfig(cfg), .little);
+            std.mem.writeInt(u64, material[64..72], types.indexConfigHash(cfg), .little);
+            @memcpy(material[72..], &ready);
+            Hash.hash(&material, value[56..], .{});
+            return value;
+        }
+    };
+
+    fn verifyPromotedGraph(self: *const IndexManager, cfg: types.IndexConfig, ready: ?[32]u8, relative: []const u8) !void {
+        const mismatch = error.IndexGenerationManifestMismatch;
+        const store = self.primary_store orelse return if (ready == null) {} else mismatch;
+        var txn = try store.beginProbeTxn();
+        defer txn.abort();
+        const value = try PromotedGraph.read(&txn, cfg.name) orelse return if (ready == null) {} else mismatch;
+        // Native snapshots flatten graph files to the canonical path on
+        // a new root. Loss of the selected pointer on this root is an error.
+        if (ready == null) {
+            if (PromotedGraph.localTo(&value, self.artifact_projection_root)) return error.InvalidIndexRootPointer;
+            return;
+        }
+        const progress = (try apply_state.loadProgressTxn(&txn, cfg.name)) orelse return mismatch;
+        if (progress.config_hash != types.indexConfigHash(cfg)) return mismatch;
+        const expected = try PromotedGraph.seal(self.artifact_projection_root, cfg, progress.generation, ready.?, relative);
+        if (!std.mem.eql(u8, &expected, &value)) return mismatch;
+    }
+
+    const ActiveIndexSelection = struct { path: []u8, native_v2: bool = false, graph_ready: ?[32]u8 = null };
 
     /// Pin path and format to one locator and one ready manifest before the
     /// backend can create files. A crash between the native manifest and v2
@@ -27689,17 +27851,18 @@ pub const IndexManager = struct {
         if (comptime builtin.os.tag == .freestanding) return .{ .path = canonical_path };
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
-        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, cfg.name)) orelse return .{ .path = canonical_path };
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, cfg.name)) orelse {
+            if (cfg.kind == .graph) try self.verifyPromotedGraph(cfg, null, "");
+            return .{ .path = canonical_path };
+        };
         defer self.alloc.free(pointer.relative);
         const active_path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, pointer.relative });
         errdefer self.alloc.free(active_path);
-        var manifest = index_generation_manifest.loadReadyWithStorage(
+        var manifest = index_generation_manifest.loadNamedWithStorage(
             self.generationContext(),
             self.alloc,
             active_path,
-            null,
             cfg.name,
-            types.indexConfigHash(cfg),
         ) catch |err| switch (err) {
             error.FileNotFound, error.InvalidIndexGenerationManifest => {
                 if (pointer.native_v2) return error.InvalidIndexRootPointer;
@@ -27712,8 +27875,13 @@ pub const IndexManager = struct {
         if (native != pointer.native_v2) return error.InvalidIndexRootPointer;
         if (native and (cfg.kind != .dense_vector or !try self.hasNativePostingAuthority(active_path, cfg.name)))
             return error.InvalidIndexRootPointer;
+        const ready = if (cfg.kind == .graph) manifest.identity(pointer.relative) else null;
+        if (manifest.config_hash != types.indexConfigHash(cfg)) {
+            if (ready == null) return error.IndexGenerationManifestMismatch;
+            try self.verifyPromotedGraph(cfg, ready, pointer.relative);
+        }
         self.alloc.free(canonical_path);
-        return .{ .path = active_path, .native_v2 = native };
+        return .{ .path = active_path, .native_v2 = native, .graph_ready = ready };
     }
 
     fn relativeRepairIndexRootForActivePath(self: *const IndexManager, name: []const u8, active_path: []const u8) ![]u8 {
@@ -27724,116 +27892,109 @@ pub const IndexManager = struct {
         return try self.alloc.dupe(u8, relative);
     }
 
-    fn collectActiveRepairShadowRoots(self: *IndexManager, active_roots: *std.StringHashMapUnmanaged(void)) !void {
-        for (self.text_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.dense_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.sparse_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.graph_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.algebraic_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.status_only_index_configs) |cfg| try self.collectActiveRepairShadowRoot(active_roots, cfg.name);
-    }
-
-    /// Collect generation roots named by durable canonical pointers without
-    /// consulting the in-memory catalog or validating the pointed-to payload.
-    /// Payload validation belongs to serving/open. Cleanup must instead treat
-    /// even a corrupt or temporarily unavailable published generation as live:
-    /// corruption is repair debt, never deletion authority.
-    fn collectPublishedRepairShadowRoots(
-        self: *IndexManager,
-        active_roots: *std.StringHashMapUnmanaged(void),
-    ) !void {
-        if (builtin.os.tag == .freestanding) return;
-        const indexes_path = try std.fs.path.join(self.alloc, &.{ self.base_path, "indexes" });
-        defer self.alloc.free(indexes_path);
-
-        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
-        defer io_impl.deinit();
-        const io = io_impl.io();
-        const names = try self.generationDirectoryNamesAlloc(indexes_path);
-        defer lsm_backend_mod.Storage.freeFileNames(self.alloc, names);
-        for (names) |name| {
-            const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
-            defer self.alloc.free(canonical_path);
-            const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
-                error.InvalidIndexRootPointer => continue,
-                else => return err,
-            }) orelse continue;
-            const relative = pointer.relative;
-            defer self.alloc.free(relative);
-            const separator = std.mem.indexOfScalar(u8, relative, '/') orelse continue;
-            const root = relative[0..separator];
-            if (active_roots.contains(root)) continue;
-            try active_roots.put(self.alloc, try self.alloc.dupe(u8, root), {});
-        }
-    }
-
-    fn repairShadowRootContainsIndex(
-        self: *const IndexManager,
-        io: std.Io,
-        candidate_root: []const u8,
-        index_name: []const u8,
-    ) !bool {
-        const candidate_index_path = try std.fs.path.join(self.alloc, &.{
-            self.base_path,
-            candidate_root,
-            "indexes",
-            index_name,
-        });
-        defer self.alloc.free(candidate_index_path);
-        if (self.generation_storage) |storage| {
-            const files = try storage.listFileNamesAlloc(self.alloc, candidate_index_path);
-            defer lsm_backend_mod.Storage.freeFileNames(self.alloc, files);
-            if (files.len != 0) return true;
-            const dirs = try storage.listDirectoryNamesAlloc(self.alloc, candidate_index_path);
-            defer lsm_backend_mod.Storage.freeFileNames(self.alloc, dirs);
-            return dirs.len != 0;
-        }
-        std.Io.Dir.cwd().access(io, candidate_index_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return false,
+    fn repairCleanupState(self: *IndexManager) !?index_repair_state.State {
+        const location = self.repair_cleanup_checkpoint orelse return null;
+        // An absent or foreign binding cannot certify that an old generation
+        // is reclaimable, even if no checkpoint exists at that location.
+        if (location.parent != self.protection.directoryParent()) return error.LsmDirectoryIndexProtectionRequired;
+        return index_repair_state.loadAt(self.alloc, location) catch |err| switch (err) {
+            error.FileNotFound => null,
             else => return err,
         };
-        return true;
     }
 
-    /// Revalidate deletion authority for one candidate without requiring its
-    /// catalog row or pointed-to payload to be readable. A malformed pointer
-    /// protects every candidate that contains that pointer owner's index, but
-    /// does not prevent unrelated generations from being reclaimed. This is
-    /// the narrowest fail-closed boundary available without trusting corrupt
-    /// pointer bytes.
-    fn publishedRepairShadowRootSelected(self: *IndexManager, io: std.Io, candidate_root: []const u8) !bool {
-        if (builtin.os.tag == .freestanding) return false;
+    fn keepRepairShadowRoot(self: *IndexManager, active_roots: *std.StringHashMapUnmanaged(void), root: []const u8) !void {
+        if (active_roots.contains(root)) return;
+        const owned = try self.alloc.dupe(u8, root);
+        errdefer self.alloc.free(owned);
+        try active_roots.put(self.alloc, owned, {});
+    }
+
+    fn collectActiveRepairShadowRoots(
+        self: *IndexManager,
+        active_roots: *std.StringHashMapUnmanaged(void),
+        canonical: *std.ArrayListUnmanaged(*const types.IndexConfig),
+    ) !void {
+        inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items, self.graph_indexes.items, self.algebraic_indexes.items }) |indexes| {
+            for (indexes) |*entry| try self.collectActiveRepairShadowRoot(active_roots, canonical, &entry.config);
+        }
+        for (self.status_only_index_configs) |*cfg| try self.collectActiveRepairShadowRoot(active_roots, canonical, cfg);
+    }
+
+    /// Compact the candidate list after a single pass over durable locators.
+    /// A pointer protects its root even if its payload is unreadable. A
+    /// malformed pointer protects only shadows containing that index name.
+    fn filterRepairShadowOrphans(self: *IndexManager, io: std.Io, candidates: [][]const u8) !usize {
+        if (builtin.os.tag == .freestanding or candidates.len == 0) return candidates.len;
         const indexes_path = try std.fs.path.join(self.alloc, &.{ self.base_path, "indexes" });
         defer self.alloc.free(indexes_path);
-
         const names = try self.generationDirectoryNamesAlloc(indexes_path);
         defer lsm_backend_mod.Storage.freeFileNames(self.alloc, names);
+        var published = std.StringHashMapUnmanaged(void).empty;
+        defer {
+            var it = published.keyIterator();
+            while (it.next()) |key| self.alloc.free(key.*);
+            published.deinit(self.alloc);
+        }
+        var malformed = std.StringHashMapUnmanaged(void).empty;
+        defer malformed.deinit(self.alloc);
         for (names) |name| {
             const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
             defer self.alloc.free(canonical_path);
             const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
                 error.InvalidIndexRootPointer => {
-                    if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
+                    try malformed.put(self.alloc, name, {});
                     continue;
                 },
                 else => return err,
             }) orelse continue;
-            const relative = pointer.relative;
-            defer self.alloc.free(relative);
-            const separator = std.mem.indexOfScalar(u8, relative, '/') orelse {
-                if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
+            defer self.alloc.free(pointer.relative);
+            const separator = std.mem.indexOfScalar(u8, pointer.relative, '/') orelse {
+                try malformed.put(self.alloc, name, {});
                 continue;
             };
-            if (std.mem.eql(u8, relative[0..separator], candidate_root)) return true;
+            try self.keepRepairShadowRoot(&published, pointer.relative[0..separator]);
         }
-        return false;
+
+        var kept_orphans: usize = 0;
+        next: for (candidates) |root| {
+            if (published.contains(root)) continue;
+            if (malformed.count() != 0 or self.primary_store != null) {
+                // A lost canonical directory cannot erase the durable
+                // binding of a promoted graph to its receiver and epoch.
+                const path = try std.fs.path.join(self.alloc, &.{ self.base_path, root, "indexes" });
+                defer self.alloc.free(path);
+                const children = try self.generationDirectoryNamesAlloc(path);
+                defer lsm_backend_mod.Storage.freeFileNames(self.alloc, children);
+                for (children) |name| if (malformed.contains(name)) continue :next;
+                if (children.len != 0) {
+                    if (self.primary_store) |store| {
+                        var txn = try store.beginProbeTxn();
+                        defer txn.abort();
+                        for (children) |name| {
+                            if (try PromotedGraph.retains(&txn, self.artifact_projection_root, name, root)) continue :next;
+                        }
+                    }
+                }
+            }
+            candidates[kept_orphans] = root;
+            kept_orphans += 1;
+        }
+        return kept_orphans;
+    }
+
+    fn publishedRepairShadowRootSelected(self: *IndexManager, io: std.Io, candidate_root: []const u8) !bool {
+        var roots = [_][]const u8{candidate_root};
+        return try self.filterRepairShadowOrphans(io, &roots) == 0;
     }
 
     fn collectActiveRepairShadowRoot(
         self: *IndexManager,
         active_roots: *std.StringHashMapUnmanaged(void),
-        index_name: []const u8,
+        canonical: *std.ArrayListUnmanaged(*const types.IndexConfig),
+        cfg: *const types.IndexConfig,
     ) !void {
+        const index_name = cfg.name;
         const canonical_path = try self.indexPath(index_name);
         defer self.alloc.free(canonical_path);
         const relative = (self.readActiveIndexRootPointer(canonical_path, index_name) catch |err| switch (err) {
@@ -27844,10 +28005,8 @@ pub const IndexManager = struct {
             else => return err,
         }) orelse return;
         defer self.alloc.free(relative);
-        var iter = std.mem.splitScalar(u8, relative, '/');
-        const root = iter.next() orelse return;
-        if (active_roots.contains(root)) return;
-        try active_roots.put(self.alloc, try self.alloc.dupe(u8, root), {});
+        try canonical.append(self.alloc, cfg);
+        try self.keepRepairShadowRoot(active_roots, relative[0..std.mem.indexOfScalar(u8, relative, '/').?]);
     }
 
     fn deleteIndexRootForName(self: *const IndexManager, name: []const u8, canonical_path: []const u8) void {
@@ -28645,7 +28804,7 @@ pub const IndexManager = struct {
                             cfg.name,
                         );
                         posting_sequence = applied_sequence;
-                        index.activateExperimentalPostingReads(applied_sequence) catch |err| switch (err) {
+                        index.activateMountedPostingSidecar(applied_sequence, read_only) catch |err| switch (err) {
                             error.MissingPostingCheckpoint, error.PostingCheckpointSequenceMismatch => {
                                 if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
                                     std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
@@ -28921,7 +29080,8 @@ pub const IndexManager = struct {
                     graph_cfg.shorthand_asset = null;
                 }
 
-                const path = try self.activeIndexPathForConfig(cfg);
+                const selection = try self.activeIndexSelectionForConfig(cfg);
+                const path = selection.path;
                 defer self.alloc.free(path);
 
                 const forward_path = try std.fmt.allocPrint(self.alloc, "{s}/forward", .{path});
@@ -28960,8 +29120,7 @@ pub const IndexManager = struct {
                     .reverse_lsm_root_generation = self.lsm_root_generation,
                     .edge_type_configs = graph_cfg.edge_type_configs,
                     .metric_configs = graph_cfg.metric_configs,
-                    .rebuild_root_path = path,
-                    .rebuild_owner_generation = coverageGenerationForConfig(cfg),
+                    .rebuild_state = self.rebuildState(.graph, path, cfg),
                     .algebraic_semiring_traversal = graph_cfg.algebraic_semiring_traversal,
                     .ttl_duration_ns = graph_cfg.ttl_duration_ns,
                 });
@@ -28973,6 +29132,7 @@ pub const IndexManager = struct {
                 errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
 
                 var entry = GraphIndex{
+                    .ready_identity = selection.graph_ready,
                     .apply_mutex = apply_mutex,
                     .config = cloned_cfg,
                     .edge_type_configs = graph_cfg.edge_type_configs,
@@ -29203,11 +29363,16 @@ pub const IndexManager = struct {
         try self.persistCatalogWithAtomicMutation(store, null, null);
     }
 
+    const CatalogProjection = union(enum) {
+        dense_target: struct { name: []const u8, value: u64 },
+        dag_promotion: struct { prior_hash: u64, config: *const types.IndexConfig, ready: ?[32]u8, relative: []const u8 },
+    };
+
     fn persistCatalogWithAtomicMutation(
         self: *IndexManager,
         store: anytype,
         atomic_mutation: ?AtomicCatalogMutation,
-        dense_target: ?struct { name: []const u8, value: u64 },
+        projection: ?CatalogProjection,
     ) !void {
         const data = try serializeCatalog(self.alloc, self);
         defer self.alloc.free(data);
@@ -29217,7 +29382,20 @@ pub const IndexManager = struct {
         errdefer txn.abort();
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try txn.put(index_catalog_key, data);
-        if (dense_target) |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value);
+        if (projection) |effect| switch (effect) {
+            .dense_target => |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value),
+            .dag_promotion => |promotion| {
+                const cfg = promotion.config.*;
+                try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&txn);
+                const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&txn)) orelse return error.GraphConstraintNotReady;
+                try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &txn, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+                const generation = try apply_state.rebindProjectionConfigTxn(&txn, cfg.name, promotion.prior_hash, types.indexConfigHash(cfg));
+                if (promotion.ready) |ready| {
+                    const value = try PromotedGraph.seal(self.artifact_projection_root, cfg, generation orelse return error.ArtifactRepairRequired, ready, promotion.relative);
+                    try txn.put(&PromotedGraph.key(cfg.name), &value);
+                }
+            },
+        };
         if (atomic_mutation) |mutation| switch (mutation) {
             .batch => |batch| {
                 for (batch.puts) |write| try txn.put(write.key, write.value);
@@ -29407,6 +29585,7 @@ pub const IndexManager = struct {
         }
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try @import("../artifact_projection_certificate.zig").remove(&txn, excluded_name);
+        try PromotedGraph.remove(&txn, excluded_name);
         try txn.put(index_catalog_key, data);
         if (delete_scope) |scope| try txn.deleteIndexCatalogScope(scope);
         var retiring_names: std.ArrayList([]const u8) = .empty;
@@ -29795,7 +29974,7 @@ pub const IndexManager = struct {
         }
         var removed_sources: u64 = 0;
         if (txn.get(enrichment_catalog_key)) |previous| {
-            const old = try std.json.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
+            const old = try record_reader.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
             for (old) |cfg| {
                 if (cfg.group_source_json.len == 0) continue;
                 const retained = for (self.enrichments.items) |current| {
@@ -29805,7 +29984,7 @@ pub const IndexManager = struct {
                 removed_sources += 1;
                 if (table == 0) continue;
                 const groups = @import("../group_sources.zig");
-                const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+                const source = try record_reader.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
                 try @import("../group_source_baseline.zig").invalidate(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
             }
         } else |err| if (err != error.NotFound) return err;
@@ -29813,7 +29992,7 @@ pub const IndexManager = struct {
         if (table != 0) for (self.enrichments.items) |cfg| {
             if (cfg.group_source_json.len == 0) continue;
             const groups = @import("../group_sources.zig");
-            const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+            const source = try record_reader.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
             try @import("../group_source_baseline.zig").pinIncarnation(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
         };
         try txn.put(enrichment_catalog_key, data);
@@ -29965,7 +30144,7 @@ pub const IndexManager = struct {
             var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
             while (row) |kv| : (row = try cursor.next()) {
                 if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-                var job = try std.json.parseFromSlice(GraphReplacementBuild, self.alloc, kv.value, .{ .ignore_unknown_fields = true });
+                var job = try record_reader.parseFromSlice(GraphReplacementBuild, self.alloc, kv.value, .{ .ignore_unknown_fields = true });
                 defer job.deinit();
                 pending_version = @max(pending_version, if (replacementNeedsProducerReader(job.value)) @as(u32, 3) else 2);
                 if (job.value.config) |config| {
@@ -30200,11 +30379,7 @@ pub const IndexManager = struct {
                 !std.mem.eql(u8, sibling.source_artifact, cfg.source_artifact)) continue;
             try labels.appendSlice(a, sibling.labels);
         }
-        std.mem.sort([]const u8, labels.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(labels.items);
         return try std.json.Stringify.valueAlloc(a, labels.items, .{});
     }
 
@@ -30223,11 +30398,7 @@ pub const IndexManager = struct {
         var result: std.StringHashMapUnmanaged([]const u8) = .empty;
         var it = buckets.iterator();
         while (it.next()) |entry| {
-            std.mem.sort([]const u8, entry.value_ptr.items, {}, struct {
-                fn less(_: void, l: []const u8, rhs: []const u8) bool {
-                    return std.mem.lessThan(u8, l, rhs);
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(entry.value_ptr.items);
             try result.put(a, entry.key_ptr.*, try std.json.Stringify.valueAlloc(a, entry.value_ptr.items, .{}));
         }
         return result;
@@ -30589,7 +30760,7 @@ pub const IndexManager = struct {
             }
             try validateEnrichmentConfig(self, cfg);
             if (cfg.prior_context_json.len > 0) {
-                const context = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, self.alloc, cfg.prior_context_json, .{});
+                const context = try record_reader.parseFromSlice(@import("../group_sources.zig").PriorContext, self.alloc, cfg.prior_context_json, .{});
                 defer context.deinit();
                 if (!enrichment_config_validation.priorSharesGroup(self.enrichments.items, cfg.name, context.value.artifact)) return error.InvalidEnrichmentConfig;
             }
@@ -33233,7 +33404,7 @@ pub const IndexManager = struct {
             }
         }
 
-        std.mem.sort(Candidate, candidates[0..filled], {}, Candidate.less);
+        stable_sort.sort(Candidate, candidates[0..filled], {}, Candidate.less);
         var unique_count: usize = 0;
         for (candidates[0..filled]) |candidate| {
             if (unique_count != 0 and candidates[unique_count - 1].id == candidate.id) {
@@ -34431,7 +34602,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return docs;
 
-        std.mem.sort(PendingOrdinalLookup, pending.items, {}, struct {
+        stable_sort.sort(PendingOrdinalLookup, pending.items, {}, struct {
             fn lessThan(_: void, lhs: PendingOrdinalLookup, rhs: PendingOrdinalLookup) bool {
                 return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
             }
@@ -36298,7 +36469,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return false;
 
-        std.mem.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
+        stable_sort.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
             fn lessThan(_: void, a: PendingDenseArtifactLoad, b: PendingDenseArtifactLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -36428,7 +36599,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return false;
 
-        std.mem.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
+        stable_sort.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
             fn lessThan(_: void, a: PendingDenseArtifactLoad, b: PendingDenseArtifactLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -37147,7 +37318,7 @@ pub const IndexManager = struct {
         }
 
         if (leaf_sizes.items.len > 0) {
-            std.mem.sort(usize, leaf_sizes.items, {}, struct {
+            stable_sort.sort(usize, leaf_sizes.items, {}, struct {
                 fn lessThan(_: void, a: usize, b: usize) bool {
                     return a < b;
                 }
@@ -37771,7 +37942,7 @@ pub const IndexManager = struct {
         }
         if (key_count == 0) return;
 
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = try manager.alloc.alloc([]const u8, key_count);
         defer manager.alloc.free(artifact_keys);
@@ -37896,7 +38067,7 @@ pub const IndexManager = struct {
                 reads[i] = DenseArtifactReadKey.init(key, slot);
                 owned += 1;
             }
-            std.mem.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
+            stable_sort.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
             for (reads[0..wave_count], 0..) |read, i| keys[i] = read.key;
             try session.getManySorted(store, keys[0..wave_count], values[0..wave_count]);
             var artifacts: [wave_size]DenseArtifactReadKey = undefined;
@@ -37921,7 +38092,7 @@ pub const IndexManager = struct {
             // may recycle the session's raw read storage.
             if (artifact_count != 0) {
                 const artifact_reads = artifacts[0..artifact_count];
-                std.mem.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
+                stable_sort.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
                 for (artifact_reads, 0..) |artifact, i| keys[i] = artifact.key;
                 try session.getManySorted(store, keys[0..artifact_count], values[0..artifact_count]);
                 for (artifact_reads, values[0..artifact_count]) |artifact, maybe_raw| {
@@ -38079,7 +38250,7 @@ pub const IndexManager = struct {
         }
         if (vector_block_generation) |generation| {
             const shard_count = generation.opened.store.manifest.?.shard_count;
-            std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
+            stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
             var read_buffer: vector_block_store_mod.ExactReadBuffer = .{};
             defer read_buffer.deinit(manager.alloc);
@@ -38238,7 +38409,7 @@ pub const IndexManager = struct {
             return loadDenseInlinePrimaryMatrix(loader, entry, session, metadata, artifact_reads[0..key_count], matrix_positions, matrix, scratch, dims, index, transform);
         }
 
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = try manager.alloc.alloc([]const u8, key_count);
         defer manager.alloc.free(artifact_keys);
@@ -38499,7 +38670,7 @@ pub const IndexManager = struct {
             key_count += 1;
         }
         const shard_count = generation.opened.store.manifest.?.shard_count;
-        std.mem.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
+        stable_sort.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
         const requests = try read_alloc.alloc(vector_block_store_mod.ProjectionReadRequest, reads.len);
         defer read_alloc.free(requests);
         for (reads, 0..) |read, i| {
@@ -39386,7 +39557,7 @@ pub const IndexManager = struct {
         }
         if (vector_block_generation) |generation| {
             const shard_count = generation.opened.store.manifest.?.shard_count;
-            std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
+            stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             const block_read_start = platform_time.monotonicNs();
             const locations = try key_alloc.alloc(?vector_block_store_mod.LocatedValue, key_count);
             @memset(locations, null);
@@ -39581,7 +39752,7 @@ pub const IndexManager = struct {
         // The primary LSM multi-get contract requires lexical ordering. This
         // is also the only sort paid when no matching native generation is
         // installed.
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = scratch.artifact_keys[0..key_count];
         for (artifact_reads[0..key_count], 0..) |artifact_read, i| artifact_keys[i] = artifact_read.key;
@@ -39796,7 +39967,7 @@ pub const IndexManager = struct {
             read_count += 1;
         }
         if (read_count == 0) return;
-        std.mem.sort(DenseArtifactReadKey, reads[0..read_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, reads[0..read_count], {}, DenseArtifactReadKey.lessThan);
         const keys = scratch.artifact_keys[0..read_count];
         for (reads[0..read_count], 0..) |read, i| keys[i] = read.key;
         const values = scratch.raw_values[0..read_count];
@@ -40004,7 +40175,7 @@ pub const IndexManager = struct {
                 if (meta.len == 0) continue;
                 try reads.append(scratch, .{ .key = try denseVectorArtifactKeyForMetadataAlloc(scratch, entry, meta), .slot = slot });
             }
-            std.mem.sort(Read, reads.items, {}, Read.less);
+            stable_sort.sort(Read, reads.items, {}, Read.less);
             const keys = try scratch.alloc([]const u8, reads.items.len);
             const values = try scratch.alloc(?[]const u8, reads.items.len);
             for (reads.items, keys) |item, *key| key.* = item.key;
@@ -40396,7 +40567,7 @@ pub const IndexManager = struct {
 
         if (pending_artifact_loads.items.len > 0) {
             const sort_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
-            std.mem.sort(PendingSparseArtifactLoad, pending_artifact_loads.items, {}, struct {
+            stable_sort.sort(PendingSparseArtifactLoad, pending_artifact_loads.items, {}, struct {
                 fn lessThan(_: void, a: PendingSparseArtifactLoad, b: PendingSparseArtifactLoad) bool {
                     return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
                 }
@@ -40821,7 +40992,7 @@ pub const IndexManager = struct {
             if (i % 256 == 0) try control.check();
             id.* = iter.next().?.*;
         }
-        std.mem.sort(u64, result, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, result, {}, std.sort.asc(u64));
         try control.check();
         return result;
     }
@@ -43134,12 +43305,12 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         };
     }
     if (cfg.group_source_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
+        const parsed = try record_reader.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
         defer parsed.deinit();
         out.source = try parsed.value.clone(alloc);
     }
     if (cfg.prior_context_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, alloc, cfg.prior_context_json, .{});
+        const parsed = try record_reader.parseFromSlice(@import("../group_sources.zig").PriorContext, alloc, cfg.prior_context_json, .{});
         defer parsed.deinit();
         out.prior_context = try parsed.value.clone(alloc);
     }
@@ -43654,7 +43825,7 @@ pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
             break :blk text.source_artifact_name == null and text.source_artifact_names.len == 0;
         },
         .algebraic => blk: {
-            var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const algebraic = parsed.value;
             if (algebraic.version != 2 or algebraic.table.len == 0 or algebraic.capability_fingerprint.len == 0 or
@@ -45700,6 +45871,40 @@ test "repair shadow cleanup revalidates a pointer published after inventory" {
     try std.testing.expect(try cleaner.publishedRepairShadowRootSelected(std.testing.io, root_name));
 }
 
+test "repair shadow cleanup rechecks the rollback inventory before collecting an orphan" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(base);
+    const path = try index_repair_state.checkpointPathAlloc(alloc, base);
+    defer alloc.free(path);
+    const orphan = try std.fs.path.join(alloc, &.{ base, ".repair-shadow-unclaimed" });
+    defer alloc.free(orphan);
+    try fs_paths.createDirPathPortable(std.testing.io, orphan);
+    var manager = try IndexManager.init(alloc, base);
+    defer manager.deinit();
+    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io, manager.protection.directoryParent());
+    const Restart = struct {
+        location: index_repair_state.Location,
+
+        fn run(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var state = try index_repair_state.loadOrCreateAt(std.testing.allocator, self.location, 1);
+            defer state.deinit(std.testing.allocator);
+        }
+    };
+    {
+        var restart: Restart = .{ .location = manager.repair_cleanup_checkpoint.? };
+        test_repair_shadow_cleanup_after_pointer_snapshot = .{ .context = &restart, .callback = Restart.run };
+        defer test_repair_shadow_cleanup_after_pointer_snapshot = null;
+        try std.testing.expect(try manager.cleanupInactiveRepairShadowRootsPage());
+        try std.Io.Dir.cwd().access(std.testing.io, orphan, .{});
+    }
+    try std.testing.expect(!try manager.cleanupInactiveRepairShadowRootsPage());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, orphan, .{}));
+}
+
 test "repair shadow cleanup isolates malformed pointer ownership" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -46028,6 +46233,109 @@ test "native pointer validation reads authority through configured storage" {
         defer alloc.free(selected);
         try std.testing.expectEqualStrings(relative, selected);
     }
+}
+
+test "db DAG catalog activation accepts only the promoted receiver and physical graph generation" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg: types.IndexConfig = .{
+        .name = "taxonomy",
+        .kind = .graph,
+        .config_json =
+        \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
+        ,
+        .coverage_generation = 41,
+    };
+    const relative = ".repair-shadow-9/indexes/taxonomy";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, root);
+    defer manager.deinit();
+    manager.primary_store = &store;
+    manager.artifact_projection_root = 19;
+    const target = try std.fs.path.join(alloc, &.{ root, relative });
+    defer alloc.free(target);
+    const canonical = try manager.indexPath(cfg.name);
+    defer alloc.free(canonical);
+    const context = manager.generationContext();
+    const write = index_generation_manifest.writeReadyForPhysicalFormatWithStorage;
+    try write(context, alloc, target, 9, cfg.name, 17, 13, .legacy_lsm);
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const checkpoint: apply_state.ProjectionCheckpoint = .{
+        .applied_sequence = 18,
+        .generation = 2,
+        .config_hash = types.indexConfigHash(cfg),
+    };
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, checkpoint);
+    const mismatch = error.IndexGenerationManifestMismatch;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    const binding = IndexManager.PromotedGraph;
+    var manifest = try index_generation_manifest.loadReadyWithStorage(context, alloc, target, 9, cfg.name, 17);
+    defer manifest.deinit(alloc);
+    const bound = try binding.seal(manager.artifact_projection_root, cfg, checkpoint.generation, manifest.identity(relative), relative);
+    try store.put(&binding.key(cfg.name), &bound);
+    const active = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(active.path);
+    try std.testing.expectEqualStrings(target, active.path);
+    // Matching catalog and checkpoint hashes alone cannot bless a different
+    // receiver, coverage generation or same-path replacement.
+    manager.artifact_projection_root += 1;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    manager.artifact_projection_root -= 1;
+    var other = cfg;
+    other.coverage_generation += 1;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(other));
+    try write(context, alloc, target, 10, cfg.name, 17, 13, .legacy_lsm);
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    try write(context, alloc, target, 9, cfg.name, 17, 13, .legacy_lsm);
+    var successor = checkpoint;
+    successor.generation += 1;
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, successor);
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, checkpoint);
+    try manager.clearActiveIndexRootPointer(canonical);
+    try std.testing.expectError(error.InvalidIndexRootPointer, manager.activeIndexSelectionForConfig(cfg));
+    // Even losing the entire locator directory must protect precisely
+    // the attested shadow, without leaking an unrelated same-name root.
+    try std.Io.Dir.cwd().deleteDir(io, canonical);
+    const stale = try std.fs.path.join(alloc, &.{ root, ".repair-shadow-8/indexes/taxonomy" });
+    defer alloc.free(stale);
+    try write(context, alloc, stale, 8, cfg.name, 17, 12, .legacy_lsm);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, stale, .{}));
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const recovered = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(recovered.path);
+    try std.testing.expectEqualStrings(target, recovered.path);
+
+    // A well-formed pointer alone is not proof of a successor. Lose the
+    // intended successor before the checkpoint moves, then restore A.
+    const next_relative = ".repair-shadow-10/indexes/taxonomy";
+    try manager.writeActiveIndexRootPointer(canonical, next_relative);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const original = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(original.path);
+    try std.testing.expectEqualStrings(target, original.path);
+
+    // A completed replacement can release the old directory even when the
+    // logical policy is unchanged and the original binding is still on disk.
+    const next_target = try std.fs.path.join(alloc, &.{ root, next_relative });
+    defer alloc.free(next_target);
+    try write(context, alloc, next_target, 10, cfg.name, checkpoint.config_hash, 18, .legacy_lsm);
+    try manager.writeActiveIndexRootPointer(canonical, next_relative);
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, successor);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target, .{}));
+    const replaced = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(replaced.path);
+    try std.testing.expectEqualStrings(next_target, replaced.path);
 }
 
 test "native pointer validation rejects interrupted activation and preserves legacy generations" {
@@ -48936,7 +49244,7 @@ fn runIndexManagerReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -48990,7 +49298,7 @@ fn runModeledIndexManagerReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -49097,7 +49405,7 @@ fn runModeledIndexManagerCrashFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -56634,7 +56942,7 @@ pub fn testHourlyConfigAlloc(alloc: Allocator, schema: []const u8) ![]u8 {
         \\{"type":"algebraic","derive_from_schema":true,"aggregates":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
     , schema);
     defer alloc.free(public);
-    const parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, public, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, alloc, public, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });
 }
@@ -64583,6 +64891,70 @@ test "detached posting input pins native references across source replacement an
     try std.testing.expect(prepared.input == null);
     const result = try manager.publishPreparedDensePostingRefresh(prepared);
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
+}
+
+test "graph read ownership fences detached encrypted roots through final storage close" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-repair-root");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var protection = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(73), @splat(5));
+    defer protection.deinit();
+    protection.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(a, std.mem.span(path), .{ .protection = .{ .directory = &protection } });
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const root = try a.dupe(u8, manager.graphIndex("g").?.rebuild_root_path);
+    defer a.free(root);
+    {
+        const owner = try manager.retainGraphReadOwner("g");
+        defer owner.release();
+        var cut = try manager.graphIndex("g").?.index.beginEdgeReadContext(.both);
+        defer cut.deinit();
+        // A private candidate cannot transfer an outstanding reader to
+        // another manager. A serving predecessor can still be displaced.
+        try std.testing.expectError(error.IndexGenerationStillActive, manager.detachReplacementIndex("g"));
+        {
+            var predecessor = manager.detachInMemoryNoLock("g") orelse return error.TestUnexpectedResult;
+            defer manager.destroyDetachedReplacementIndex(&predecessor);
+            try std.testing.expect(manager.graphRootRetained(root));
+        }
+        try std.testing.expect(manager.graphRootRetained(root));
+        const rows = try cut.boundedAt(a, "absent", &.{}, .out, 8, 4096, 1);
+        defer graph_mod.GraphIndex.freeEdges(a, rows);
+        try std.testing.expectEqual(0, rows.len);
+    }
+    try std.testing.expect(!manager.graphRootRetained(root));
+}
+
+test "graph read ownership drains before the manager and its resource budget disappear" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-manager-close");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(a, std.mem.span(path));
+    var local_close = true;
+    defer if (local_close) manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const owner = try manager.retainGraphReadOwner("g");
+    defer if (local_close) owner.release();
+    const thread = try std.Thread.spawn(.{}, IndexManager.deinit, .{&manager});
+    local_close = false;
+    defer thread.join();
+    defer owner.release();
+    // The manager has relinquished its catalog reference. Only this reader
+    // can now close the index and signal the teardown waiter.
+    while (owner.references.load(.acquire) != 1) @import("antfly_platform").time.yieldNow();
+    try std.testing.expect(manager.graphRootRetained(owner.path));
 }
 
 test "graph artifact rebuild lease drains scheduler pins and excludes new snapshots" {

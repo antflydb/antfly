@@ -18,6 +18,7 @@
 //! Prefer the host's injected replica transport. Embedded sessions may
 //! construct an executor scoped to a single operation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const CatalogSession = @import("catalog_session.zig");
 const ActivationPolicy = @import("catalog_lifecycle.zig").ActivationPolicy;
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
@@ -245,7 +246,7 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     const bytes = try store.managedCohortFileWorkJson(a, service.metadata_group_id, request);
     defer a.free(bytes);
     if (bytes.len > files.ReservationWork.max_bytes) return error.InvalidCatalogRecord;
-    const work = try std.json.parseFromSlice(files.ReservationWork, a, bytes, .{});
+    const work = try record_reader.parseFromSlice(files.ReservationWork, a, bytes, .{});
     defer work.deinit();
     if (work.value.missing.len == 0) return std.json.Stringify.valueAlloc(a, files.ReservationProgress{ .reserved = 0, .pending = 0 }, .{});
     const Writer = struct {
@@ -289,7 +290,7 @@ pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input:
     else
         try store.nativePrimaryCreatePlanJson(a, service.metadata_group_id, table);
     defer a.free(bytes);
-    var plan = try std.json.parseFromSlice(@import("native_primary_birth.zig").CreatePlan, a, bytes, .{});
+    var plan = try record_reader.parseFromSlice(@import("native_primary_birth.zig").CreatePlan, a, bytes, .{});
     defer plan.deinit();
     const table_id = switch (plan.value) {
         .reserve => |reservation| blk: {
@@ -342,7 +343,7 @@ pub fn advanceNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: 
     for (status.pending_groups) |group| {
         const bytes = try store.nativePrimaryPreparationCutJson(a, service.metadata_group_id, group);
         defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(?native_birth.PreparationCut, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(?native_birth.PreparationCut, a, bytes, .{});
         defer parsed.deinit();
         const collector = @import("native_primary_coordinator.zig");
         const admission = if (parsed.value) |*preparation| blk: {
@@ -387,7 +388,7 @@ pub fn prepareNativePrimaryMounts(service: anytype, a: std.mem.Allocator, input:
         try context.ensureActive();
         const bytes = try store.nativePrimaryWriterCutJson(a, group, data_group);
         defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(?@import("native_primary_birth.zig").PreparationCut, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(?@import("native_primary_birth.zig").PreparationCut, a, bytes, .{});
         defer parsed.deinit();
         const cut = if (parsed.value) |*value| value else return error.CatalogGenerationChanged;
         if (cut.table.table_id != table_id or cut.authority.metadata_group_id != group)
@@ -566,14 +567,14 @@ fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, cont
     const bytes = try store.nativePrimaryRetirementRouteJson(a, group, data_group);
     defer a.free(bytes);
     const birth = @import("native_primary_birth.zig");
-    const route = try std.json.parseFromSlice(?birth.Retirement.Route, a, bytes, .{});
+    const route = try record_reader.parseFromSlice(?birth.Retirement.Route, a, bytes, .{});
     defer route.deinit();
     var canceled_route: ?std.json.Parsed(?birth.CanceledRestoreRange) = null;
     defer if (canceled_route) |parsed| parsed.deinit();
     const scope = if (route.value) |published| published.fenceScope() else canceled: {
         const canceled_bytes = try store.nativeCanceledRestoreRangeJson(a, group, data_group);
         defer a.free(canceled_bytes);
-        const parsed = try std.json.parseFromSlice(?birth.CanceledRestoreRange, a, canceled_bytes, .{ .allocate = .alloc_always });
+        const parsed = try record_reader.parseFromSlice(?birth.CanceledRestoreRange, a, canceled_bytes, .{ .allocate = .alloc_always });
         canceled_route = parsed;
         const range = parsed.value orelse return error.CatalogGenerationChanged;
         break :canceled try range.fenceScope();
@@ -648,7 +649,7 @@ pub fn advanceNativeCanceledRestoreRange(service: anytype, a: std.mem.Allocator,
     const bytes = try store.nativeCanceledRestoreRangeJson(a, group, data_group);
     defer a.free(bytes);
     if (bytes.len > Scope.max_encoded_bytes) return error.CatalogCommandTooLarge;
-    const parsed = try std.json.parseFromSlice(?Scope, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(?Scope, a, bytes, .{});
     defer parsed.deinit();
     const scope = parsed.value orelse return error.CatalogGenerationChanged;
     if (scope.admitted_plan != null and scope.fenced == null) {
@@ -693,7 +694,7 @@ pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, in
     const initial_json = try store.nativePrimaryRetirementProgressJson(a, group, publication);
     defer a.free(initial_json);
     if (initial_json.len > wire.Progress.max_encoded_bytes) return error.CatalogCommandTooLarge;
-    const initial = try std.json.parseFromSlice(wire.Progress, a, initial_json, .{});
+    const initial = try record_reader.parseFromSlice(wire.Progress, a, initial_json, .{});
     defer initial.deinit();
     if (!std.meta.eql(initial.value.publication, publication)) return error.CatalogGenerationChanged;
     // All metadata readers must enforce the terminal writer cut before
@@ -728,7 +729,7 @@ pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: ap
     const bytes = try store.nativePrimaryDrainEndpointsJson(a, group, publication);
     defer a.free(bytes);
     if (bytes.len > birth.max_cut_bytes) return error.CatalogCommandTooLarge;
-    const endpoints = try std.json.parseFromSlice([]const birth.PointRoute.Endpoint, a, bytes, .{});
+    const endpoints = try record_reader.parseFromSlice([]const birth.PointRoute.Endpoint, a, bytes, .{});
     defer endpoints.deinit();
     if (endpoints.value.len == 0)
         return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = &.{} }, .{});
@@ -753,7 +754,7 @@ pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: ap
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
     const remaining = store.nativePrimaryDrainEndpointsJson(a, group, publication) catch return error.MetadataMutationOutcomeUnknown;
     defer a.free(remaining);
-    const unresolved = try std.json.parseFromSlice([]const birth.PointRoute.Endpoint, a, remaining, .{});
+    const unresolved = try record_reader.parseFromSlice([]const birth.PointRoute.Endpoint, a, remaining, .{});
     defer unresolved.deinit();
     const pending = try a.alloc(birth.Target, unresolved.value.len);
     defer a.free(pending);
@@ -824,14 +825,14 @@ pub fn dropNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api
     const retired = try advanceNativePrimaryRetirement(service, a, context, publication);
     defer a.free(retired);
     context.markSQLSubmission();
-    const retirement = std.json.parseFromSlice(birth.Retirement.Progress, a, retired, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    const retirement = record_reader.parseFromSlice(birth.Retirement.Progress, a, retired, .{}) catch return error.MetadataMutationOutcomeUnknown;
     defer retirement.deinit();
     if (!std.meta.eql(retirement.value.publication, publication) or !retirement.value.retiring or retirement.value.pending_groups.len != 0)
         return error.MetadataMutationOutcomeUnknown;
 
     const drained = drainNativePrimaryTable(service, a, context, publication) catch return error.MetadataMutationOutcomeUnknown;
     defer a.free(drained);
-    const drain = std.json.parseFromSlice(birth.Retirement.DrainProgress, a, drained, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    const drain = record_reader.parseFromSlice(birth.Retirement.DrainProgress, a, drained, .{}) catch return error.MetadataMutationOutcomeUnknown;
     defer drain.deinit();
     if (!std.meta.eql(drain.value.publication, publication) or drain.value.pending_targets.len != 0)
         return error.MetadataMutationOutcomeUnknown;

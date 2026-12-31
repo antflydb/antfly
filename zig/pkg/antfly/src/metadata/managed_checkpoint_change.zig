@@ -19,6 +19,7 @@
 //! All reads use the same metadata transaction. The caller supplies an arena
 //! and must abort the transaction on any write failure.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const signing = local.storage_db_root_signing_identity;
 const cohort = @import("managed_replica_cohort.zig");
@@ -207,7 +208,7 @@ pub fn isRecordKey(key: []const u8) bool {
 fn parse(comptime T: type, a: A, raw: []const u8, limit: usize) !T {
     if (raw.len == 0 or raw.len > limit) return error.InvalidCheckpointActivation;
     // The next transaction read can invalidate both string and byte slices.
-    return std.json.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return record_reader.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidCheckpointActivation,
     };

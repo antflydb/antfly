@@ -15,6 +15,7 @@
 
 //! Lazy authenticated contribution lookup and copy-on-write live-set updates.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.metadata_lake_index_catalog;
 const tree = @import("../serverless/graph_segment/page_tree.zig");
@@ -71,7 +72,7 @@ pub const Index = struct {
         defer cursor.deinit();
         const entry = try cursor.next() orelse return null;
         if (!std.mem.eql(u8, entry.key, &key)) return null;
-        const value = try std.json.parseFromSliceLeaky(catalog.FileContribution, a, entry.value, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSliceLeaky(catalog.FileContribution, a, entry.value, .{ .allocate = .alloc_always });
         try validate(value);
         if (!std.mem.eql(u8, &key, &identity(value))) return error.InvalidLakeIndexCatalog;
         return value;
@@ -148,11 +149,7 @@ pub const Index = struct {
         const keys = try a.alloc(catalog.Digest, self.roots.count());
         var iterator = self.roots.keyIterator();
         for (keys) |*key| key.* = iterator.next().?.*;
-        std.mem.sort(catalog.Digest, keys, {}, struct {
-            fn less(_: void, left: catalog.Digest, right: catalog.Digest) bool {
-                return std.mem.order(u8, &left, &right) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sortDigests(keys);
         return keys;
     }
     pub fn update(self: *Index, values: []const catalog.FileContribution) !?tree.Ref {
@@ -202,16 +199,8 @@ pub const Index = struct {
             keep[next] = try a.dupe(u8, entry.key_ptr);
             next += 1;
         }
-        std.mem.sort([]const u8, keep, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.order(u8, l, r) == .lt;
-            }
-        }.less);
-        std.mem.sort(tree.Mutation, changes.items, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.order(u8, l.key, r.key) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sort(keep);
+        tree.Mutation.sortByKey(changes.items);
         const base = try tree.retainKnown(std.heap.page_allocator, self.cache.store(), self.root, keep);
         const result = try tree.apply(std.heap.page_allocator, self.cache.store(), base, changes.items);
         if (result) |root| if (root.records > catalog.max_contributions) return error.InvalidLakeIndexCatalog;
@@ -252,11 +241,7 @@ pub const Index = struct {
             if ((bytes == null and original == null) or (bytes != null and original != null and std.mem.eql(u8, bytes.?, original.?))) continue;
             try changes.append(a, .{ .key = try a.dupe(u8, entry.key_ptr), .value = bytes });
         }
-        std.mem.sort(tree.Mutation, changes.items, {}, struct {
-            fn less(_: void, left: tree.Mutation, right: tree.Mutation) bool {
-                return std.mem.order(u8, left.key, right.key) == .lt;
-            }
-        }.less);
+        tree.Mutation.sortByKey(changes.items);
         const root = try tree.apply(std.heap.page_allocator, self.cache.store(), self.root, changes.items);
         if (root) |ref| if (ref.records > catalog.max_contributions) return error.InvalidLakeIndexCatalog;
         return root;

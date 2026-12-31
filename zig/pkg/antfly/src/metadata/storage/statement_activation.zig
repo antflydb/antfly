@@ -17,6 +17,7 @@
 //! or successor. A new coordinator recovers those identities and collects
 //! acknowledgments again. Readers require the published owner proofs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Timeline = local.common_topology_records.TableRecord.StatementTimeline;
 const Placement = local.storage_read_consistency.ReadSafetyBarrier.Placement;
@@ -45,8 +46,7 @@ pub const SignerClaim = struct {
             .classical = member.replica_root_public_key,
         };
         const pin = try catalog.statementSignerPin(group, claim, budget) orelse return error.StatementStoreRootEnrollmentRequired;
-        if (!std.meta.eql(claim.classical, pin.classical) or std.mem.allEqual(u8, &pin.pq_id, 0))
-            return error.InvalidTimelineOwner;
+        if (!pin.complete() or !std.meta.eql(claim.classical, pin.classical)) return error.InvalidTimelineOwner;
         return pin;
     }
 };
@@ -2336,25 +2336,26 @@ pub const Ack = struct {
     /// the immutable cover once. Each receipt still checks its own owner,
     /// position and binding, and receives an independent hybrid signature.
     pub fn signCover(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signer: *const StatementSigner) ![]Ack {
-        return signCoverUsing(a, intent, installed, &.{signer});
+        return signCoverUsing(a, intent, installed, &.{signer}, null);
     }
 
     /// Simulate independent installers in one process without hashing the
     /// entire preparation once per range. Only tests possess multiple roots.
-    pub fn signCoverFixture(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner) ![]Ack {
+    pub fn signCoverFixture(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner, prefixes: ?[]const QuePaxaPrefix) ![]Ack {
         if (!@import("builtin").is_test) @compileError("multiple statement signers are test-only");
         if (signers.len != installed.len) return error.InvalidTableTransitionFence;
-        return signCoverUsing(a, intent, installed, signers);
+        return signCoverUsing(a, intent, installed, signers, prefixes);
     }
 
-    fn signCoverUsing(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner) ![]Ack {
+    fn signCoverUsing(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner, prefixes: ?[]const QuePaxaPrefix) ![]Ack {
+        if (prefixes) |cuts| if (cuts.len != installed.len) return error.InvalidTableTransitionFence;
         if (installed.len != intent.ranges.len) return error.InvalidTableTransitionFence;
         const challenge = try intent.digest(a);
         const replies = try a.alloc(Ack, installed.len);
         errdefer a.free(replies);
         for (installed, replies, 0..) |baseline, *reply, i| {
             const signer = signers[if (signers.len == 1) 0 else i];
-            reply.* = try signChecked(challenge, intent, i, baseline, signer, null);
+            reply.* = try signChecked(challenge, intent, i, baseline, signer, if (prefixes) |cuts| cuts[i] else null);
         }
         return replies;
     }
@@ -2467,7 +2468,7 @@ pub fn decode(a: std.mem.Allocator, comptime T: type, bytes: []const u8) !T {
             else => return error.InvalidTableTransitionFence,
         };
     }
-    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTableTransitionFence,
     };
@@ -3313,6 +3314,23 @@ test "metadata raft apply store statement frontier requires both enrolled keys a
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(Seal, a, "{\"classical\":[],\"digest\":\"\"}", .{}));
     const enrolled = try std.json.Stringify.valueAlloc(a, pin, .{});
     defer a.free(enrolled);
+    const tolerant = std.json.ParseOptions{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last };
+    // Proof fields never inherit compatibility exceptions from an envelope.
+    const extra = try std.mem.concat(a, u8, &.{ "{\"extra\":true,", encoded[1..] });
+    defer a.free(extra);
+    try std.testing.expectError(error.UnknownField, record_reader.parseFromSlice(Seal, a, extra, tolerant));
+    const duplicate = try std.mem.concat(a, u8, &.{ enrolled[0 .. enrolled.len - 1], ",", enrolled[1..] });
+    defer a.free(duplicate);
+    try std.testing.expectError(error.DuplicateField, record_reader.parseFromSlice(StatementPin, a, duplicate, tolerant));
+    for ([_]StatementPin{
+        .{ .classical = @splat(0), .pq_id = pin.pq_id },
+        .{ .classical = pin.classical, .pq_id = @splat(0) },
+    }) |missing| {
+        const invalid = try std.json.Stringify.valueAlloc(a, missing, .{});
+        defer a.free(invalid);
+        try std.testing.expectError(error.UnexpectedToken, record_reader.parseFromSlice(StatementPin, a, invalid, tolerant));
+        try std.testing.expectError(error.InvalidTimelineOwner, sealed.verify(.statement_owner, missing, payload));
+    }
     try std.testing.expect(std.mem.indexOf(u8, enrolled, "\"pq_id\":\"") != null);
     var decoded_pin = try std.json.parseFromSlice(StatementPin, a, enrolled, .{});
     defer decoded_pin.deinit();
@@ -3402,6 +3420,15 @@ test "metadata raft apply store statement frontier distinguishes a voter prefix 
     const wire = try std.json.Stringify.valueAlloc(a, .{ .installed = ack }, .{});
     defer a.free(wire);
     try std.testing.expect(wire.len <= local.api_distributed_txn_contract.max_split_install_reply_bytes);
+    // Exercise the owner HTTP writer and the direct reply reader using a
+    // real enrolled proof. Compare against the separately selected pin.
+    const Reply = union(enum) { installed: Ack };
+    const sent = try @import("antfly-json").internal.valueAlloc(a, Reply{ .installed = ack }, .{});
+    defer a.free(sent);
+    try std.testing.expectEqualStrings(wire, sent);
+    const received = try record_reader.parseFromSlice(Reply, a, sent, .{});
+    defer received.deinit();
+    try received.value.installed.verifyPrefix(digest, route, signer.pin(), prefix);
     const inspected = try OwnerProof.signPrefix(challenge, 9, 8, position, 11, prefix, &signer, false);
     try inspected.verifyPrefix(challenge, 9, 8, signer.pin(), config);
     try std.testing.expectError(error.InvalidTimelineOwner, inspected.verify(challenge, 9, 8, signer.pin()));

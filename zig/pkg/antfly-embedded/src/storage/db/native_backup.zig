@@ -22,6 +22,8 @@
 //! deferred runtime-repair restore path.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -529,7 +531,7 @@ fn finishPinnedArtifacts(
     pin_root: []const u8,
     files: *std.ArrayListUnmanaged(PinnedArtifactFile),
 ) !PinnedGeneratedArtifacts {
-    std.mem.sort(PinnedArtifactFile, files.items, {}, struct {
+    stable_sort.sort(PinnedArtifactFile, files.items, {}, struct {
         fn lessThan(_: void, lhs: PinnedArtifactFile, rhs: PinnedArtifactFile) bool {
             return std.mem.order(u8, lhs.relative_path, rhs.relative_path) == .lt;
         }
@@ -832,7 +834,7 @@ pub fn finalizeCaptureGenerationFromReceiptsWithCancellation(
     try ensureActive(cancellation);
     try validateProjectionInventory(capture_target_sequence, collector.projections);
     try validatePrimary(primary);
-    std.mem.sort(OwnedArtifact, collector.artifacts.items, {}, struct {
+    stable_sort.sort(OwnedArtifact, collector.artifacts.items, {}, struct {
         fn lessThan(_: void, lhs: OwnedArtifact, rhs: OwnedArtifact) bool {
             return std.mem.order(u8, lhs.path, rhs.path) == .lt;
         }
@@ -987,7 +989,7 @@ pub fn validateAndMaterializeWithCancellation(
 pub fn parseManifestBytes(alloc: Allocator, raw: []const u8) !LoadedManifest {
     if (raw.len == 0 or raw.len > max_manifest_bytes)
         return error.InvalidNativeBackupManifest;
-    const parsed = std.json.parseFromSlice(Manifest, alloc, raw, .{ .allocate = .alloc_always }) catch
+    const parsed = record_reader.parseFromSlice(Manifest, alloc, raw, .{ .allocate = .alloc_always }) catch
         return error.InvalidNativeBackupManifest;
     var loaded = LoadedManifest{ .alloc = alloc, .parsed = parsed };
     errdefer loaded.deinit();
@@ -1314,7 +1316,7 @@ fn collectArtifacts(
             else => return error.UnsupportedFileType,
         }
     }
-    std.mem.sort(OwnedArtifact, result.items, {}, struct {
+    stable_sort.sort(OwnedArtifact, result.items, {}, struct {
         fn lessThan(_: void, lhs: OwnedArtifact, rhs: OwnedArtifact) bool {
             return std.mem.order(u8, lhs.path, rhs.path) == .lt;
         }
@@ -2217,7 +2219,7 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     var enrolled = try StreamingEnrollment.init(a, key, try inventory.encodeMainlineFixture(a, cut, 10), 2);
     defer enrolled.deinit();
     try std.testing.expect(std.mem.indexOf(u8, enrolled.manifest, "private-run-key") == null);
-    var material = try directory_key.open(a, key, enrolled.envelope);
+    var material = try directory_key.open(a, key, enrolled.recipient.encoded);
     defer material.deinit();
     var scope = DirectoryProtection.initForManaged(io, &material);
     defer scope.deinit();
@@ -2234,7 +2236,7 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     // the donor controls during initialization.
     const target = directory_key.Managed{ .io = io, .provider = ring.provider(), .owner = "replacement" };
     var replacement = blk: {
-        const envelope = try a.dupe(u8, enrolled.envelope);
+        const envelope = try a.dupe(u8, enrolled.recipient.encoded);
         defer a.free(envelope);
         const ciphertext = try a.dupe(u8, enrolled.manifest);
         var control: StreamingEnrollment.EncryptedControl = .{ .bytes = ciphertext, .owned = ciphertext };
@@ -2243,8 +2245,26 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
         break :blk prepared;
     };
     defer replacement.deinit();
-    var renewed = try directory_key.open(a, target, replacement.envelope);
+    var renewed = try directory_key.open(a, target, replacement.recipient.encoded);
     defer renewed.deinit();
+    try std.testing.expect(enrolled.source == null);
+    try std.testing.expect(enrolled.recipient.dependency.eql(material.registration.?.value));
+    try std.testing.expect(replacement.source.?.registration.value.eql(enrolled.recipient.dependency));
+    try std.testing.expect(replacement.recipient.dependency.eql(renewed.registration.?.value));
+    try std.testing.expect(!replacement.recipient.dependency.eql(replacement.source.?.registration.value));
+
+    // An exported primary can consume borrowed controls. Its receipt
+    // must survive release of those bytes before the first run is read.
+    {
+        var portable = blk: {
+            const envelope = try a.dupe(u8, enrolled.recipient.encoded);
+            defer a.free(envelope);
+            break :blk try PortablePrimary.init(a, key, envelope, enrolled.manifest, target);
+        };
+        defer portable.deinit();
+        try std.testing.expect(portable.source_registration.value.eql(enrolled.recipient.dependency));
+        try std.testing.expect(portable.recipient.dependency.eql(renewed.registration.?.value));
+    }
     try std.testing.expect(!std.mem.eql(u8, &renewed.store_id, &material.store_id));
     try std.testing.expect(!std.crypto.timing_safe.eql([32]u8, renewed.key, material.key));
     var renewed_scope = DirectoryProtection.initForManaged(io, &renewed);
@@ -2298,20 +2318,20 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     try replacement.finish();
     ring.path = path;
 
-    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, key, 2));
-    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, plain, target, 2));
-    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 1));
+    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, key, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, plain, target, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, target, 1));
     const damaged = try a.dupe(u8, enrolled.manifest);
     damaged[damaged.len - 1] ^= 1;
     var invalid: StreamingEnrollment.EncryptedControl = .{ .bytes = damaged, .owned = damaged };
-    try std.testing.expectError(error.AuthenticationFailed, StreamingEnrollment.initManagedControl(a, key, enrolled.envelope, &invalid, target, 2));
+    try std.testing.expectError(error.AuthenticationFailed, StreamingEnrollment.initManagedControl(a, key, enrolled.recipient.encoded, &invalid, target, 2));
     try std.testing.expect(invalid.owned == null and invalid.bytes.len == 0);
 
     // A damaged page after a full output batch and a different footer on
     // the forward read both invalidate the entire unpublished generation.
     const WireFault = enum { late_page, footer_tag, changed_footer, short };
     for (std.enums.values(WireFault)) |fault| {
-        var failed = try StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 2);
+        var failed = try StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, target, 2);
         defer failed.deinit();
         const copy = try a.dupe(u8, donor_run.?);
         defer a.free(copy);
@@ -3037,8 +3057,7 @@ test "backup preflight authenticates the native repair checkpoint" {
     defer parent.deinit();
     const path = try repair_checkpoint.checkpointPathAlloc(a, root);
     defer a.free(path);
-    var location = repair_checkpoint.Location.nativeWithIo(path, io);
-    location.parent = &parent;
+    const location = repair_checkpoint.Location.nativeWithIo(path, io, &parent);
     var initial = try repair_checkpoint.loadOrCreateAt(a, location, 1);
     defer initial.deinit(a);
     const bytes = try tmp.dir.readFileAlloc(io, repair_checkpoint_file_name, a, .limited(repair_checkpoint.max_sealed_bytes));

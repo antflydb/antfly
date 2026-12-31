@@ -9490,11 +9490,156 @@ def test_clustered_managed_relational_range_reads(
             (scan,) = [node for node in runtime["nodes"] if node.get("managed_access")]
             return runtime["result_rows"], scan["managed_work"]
 
+        def nested_values(minimum=5):
+            return reads.execute(
+                "WITH chosen AS MATERIALIZED (SELECT visits, notes AS payload "
+                "FROM range_records WHERE visits >= %s) "
+                "SELECT visits, octet_length(payload) FROM chosen ORDER BY visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_public(minimum=5):
+            # The unused value still requires its grant at bind. Its bytes
+            # need not enter the physical result or the outer sort.
+            return reads.execute(
+                "SELECT x.visits FROM (SELECT visits, notes AS ignored "
+                "FROM range_records WHERE visits >= %s) x ORDER BY x.visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_scalar(minimum=5):
+            return reads.execute(
+                "SELECT (SELECT max(octet_length(notes)) FROM range_records "
+                "WHERE visits >= %s) AS secret_length",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_rank(minimum=5):
+            return reads.execute(
+                "SELECT visits, row_number() OVER (PARTITION BY notes ORDER BY visits) "
+                "FROM range_records WHERE visits >= %s ORDER BY visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_join():
+            return reads.execute(
+                "WITH chosen AS (SELECT visits, notes FROM range_records) "
+                "SELECT c.id, octet_length(x.notes) FROM chosen x JOIN range_counts c "
+                "ON x.visits = c.visits",
+                prepare=True,
+            ).fetchall()
+
+        def nested_unused_join(minimum=3):
+            # Admission must bind notes. The join only consumes visits, so
+            # evaluating the private expression at visits=3 would be an error.
+            return reads.execute(
+                "SELECT sum(c.visits), count(*) FROM "
+                "(SELECT visits, octet_length(notes) / (visits - 3) AS unused "
+                "FROM range_records WHERE visits >= %s ORDER BY visits) q "
+                "JOIN range_counts c ON q.visits = c.visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_unused_union(visits=3):
+            # Alias names differ. An unused UNION ALL output still needs
+            # both grants, but neither arm may evaluate the division at 3.
+            return reads.execute(
+                "SELECT sum(d.n), count(*) FROM ("
+                "SELECT visits AS n, octet_length(notes)/(visits-3) AS unused "
+                "FROM range_records WHERE visits = %s UNION ALL "
+                "SELECT visits AS other, octet_length(notes)/(visits-3) AS unneeded "
+                "FROM range_records WHERE visits = %s) d",
+                (visits, visits),
+                prepare=True,
+            ).fetchall()
+
+        def nested_distinct_union(visits=3):
+            # The two public columns match, but the private expressions
+            # differ. Deduplicating after dropping those would lose one row.
+            return reads.execute(
+                "SELECT sum(d.n), count(*) FROM ("
+                "SELECT visits AS n, octet_length(notes) AS hidden "
+                "FROM range_records WHERE visits = %s UNION "
+                "SELECT visits AS other, octet_length(notes)+1 AS unneeded "
+                "FROM range_records WHERE visits = %s) d",
+                (visits, visits),
+                prepare=True,
+            ).fetchall()
+
+        def nested_shared_demand(visits=3):
+            # The reader of d needs only the public value. The second
+            # subscriber reaches the private length through another CTE.
+            # Neither consumer may evaluate the unused division by zero.
+            return reads.execute(
+                "WITH d AS MATERIALIZED ("
+                "SELECT visits AS n, octet_length(notes) AS bytes_needed, "
+                "octet_length(notes)/(visits-3) AS unused FROM range_records "
+                "WHERE visits = %s), e AS MATERIALIZED (SELECT bytes_needed FROM d) "
+                "SELECT sum(n), count(*) FROM "
+                "(SELECT n FROM d UNION ALL SELECT bytes_needed FROM e) q",
+                (visits,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_lateral(minimum=3):
+            # The range owner must check the private grant even when all
+            # consumers read only a computed value from the lateral frame.
+            return reads.execute(
+                "SELECT d.v FROM (VALUES(3),(5)) p(n) JOIN LATERAL "
+                "(WITH q AS MATERIALIZED (SELECT visits+p.n AS v,visits,notes "
+                "FROM range_records WHERE visits=p.n AND visits>=%s) "
+                "SELECT v,visits FROM q UNION ALL SELECT v,visits FROM q) d "
+                "ON d.visits=p.n ORDER BY d.v",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_repeated_value(visits=3):
+            # Both branches need the protected projection of the same CTE.
+            # Combining repeated rows must preserve aggregate multiplicity.
+            return reads.execute(
+                "WITH cached AS MATERIALIZED ("
+                "SELECT octet_length(notes) AS n FROM range_records WHERE visits = %s) "
+                "SELECT sum(n), count(*) FROM "
+                "(SELECT n FROM cached UNION ALL SELECT n FROM cached) d",
+                (visits,),
+                prepare=True,
+            ).fetchall()
+
+        def check_nested_reads():
+            assert nested_values() == [(5, len(rows[-1][2]))]
+            assert nested_public() == [(5,)]
+            assert nested_scalar() == [(len(rows[-1][2]),)]
+            assert nested_rank() == [(5, 1)]
+            assert nested_join() == [("three", len(rows[0][2]))]
+            assert nested_unused_join() == [(3, 1)]
+            assert nested_unused_union() == [(6, 2)]
+            assert nested_distinct_union() == [(6, 2)]
+            assert nested_repeated_value() == [(2 * len(rows[0][2]), 2)]
+            assert nested_shared_demand() == [(3 + len(rows[0][2]), 2)]
+            assert nested_lateral() == [(6,), (6,), (10,), (10,)]
+
         def check_bare_denied():
             # An empty filtered point must still check the decrypt grant.
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 private_point(split_key, 6)
             for query in (
+                lambda: nested_values(100),
+                lambda: nested_scalar(100),
+                lambda: nested_public(100),
+                lambda: nested_rank(100),
+                lambda: nested_unused_join(100),
+                lambda: nested_unused_union(100),
+                lambda: nested_distinct_union(100),
+                lambda: nested_repeated_value(100),
+                lambda: nested_shared_demand(100),
+                lambda: nested_lateral(100),
+                nested_join,
                 lambda: protected_cast_group(100),
                 lambda: explain_sparse(100),
                 lambda: read_length(ranked_lengths, 3),
@@ -9531,6 +9676,7 @@ def test_clustered_managed_relational_range_reads(
             private_rows()
 
         change_grant(2, grant=True)
+        check_nested_reads()
         for key, visits, notes in rows:
             assert private_point(key, visits) == [(notes,)]
             assert private_point(key, visits + 1) == []
@@ -12573,6 +12719,7 @@ def test_clustered_managed_relational_range_reads(
         assert read_after_election(joined_private) == expected_private
         assert read_after_election(joined_rows) == expected_join
         check_private_keys()
+        read_after_election(check_nested_reads)
         assert read_after_election(protected_cast_group) == grouped
         assert read_after_election(explain_sparse)
         change_grant(4, grant=True)
@@ -12601,6 +12748,8 @@ def test_clustered_managed_relational_range_reads(
         _managed_sql_check(record_property, "mixed-mapping-grants")
         _managed_sql_check(record_property, "composite-mapping-grants")
         check_bare_denied()
+        _managed_sql_check(record_property, "set-projection-grants")
+        _managed_sql_check(record_property, "shared-projection-grants")
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 explain_mixed(analyze)

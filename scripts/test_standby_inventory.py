@@ -50,6 +50,16 @@ def capture(root, generation, *, auth=True):
     return seed
 
 
+def capture_inventory(root, copies):
+    return json.dumps(
+        {
+            "version": 1,
+            "copies": copies,
+            "standby_roots": {str(root): {"kind": "capture", "seed_count": 2}},
+        }
+    )
+
+
 @pytest.fixture
 def captures(tmp_path):
     root = tmp_path.resolve() / "captures"
@@ -103,7 +113,7 @@ def test_capture_roster(captures, fault):
         seed.symlink_to(backup)
     elif fault == "duplicate":
         copies.append(dict(copies[0], ref="duplicate"))
-    raw = json.dumps({"version": 1, "copies": copies})
+    raw = capture_inventory(root, copies)
     if fault:
         with pytest.raises(ValueError):
             local.inventory(raw, mount_pins={})
@@ -150,6 +160,37 @@ def test_mounted_capture_inventory(captures, fault):
         )
 
 
+@pytest.mark.parametrize(
+    "change", [None, "new_generation", "pending", "credentials", "alias", "role"]
+)
+def test_fleet_rechecks_capture_root_after_collection(captures, change):
+    root, seed, copies = captures
+    paths = fleet.SnapshotPaths()
+    for row in copies:
+        paths.register(root, row, {})
+    policy = dict(directory_envelope_roots=[], repository_roots=[])
+    owners = fleet.check_mounts([("mount", policy, paths.paths)], {"mount"})
+    inventory = fleet.SnapshotPaths()
+    inventory.include(paths)
+    if change == "new_generation":
+        capture(root, "missed")
+    elif change == "pending":
+        (root / ".capturing-next").mkdir()
+    elif change == "credentials":
+        (seed.parent / "restored.tmp").touch()
+    elif change == "alias":
+        (root / "generations/alias").symlink_to(seed.parents[2])
+    elif change == "role":
+        activated_seed(root, "also-activated")
+    if change:
+        with pytest.raises((ValueError, OSError)):
+            fleet.verify_mounted_files(owners, {"mount"}, {}, inventory=inventory)
+    else:
+        assert owners[root] == "mount"
+        result = fleet.verify_mounted_files(owners, {"mount"}, {}, inventory=inventory)
+        assert result["verified_payloads"] == 4
+
+
 def test_live_directory_requires_seed_receipts(captures):
     root, _, _ = captures
     result = local.reconcile_directory_envelopes(
@@ -175,7 +216,7 @@ def test_unlisted_physical_capture_blocks_collection_and_replay(captures, locati
     with pytest.raises(ValueError, match="unlisted standby credential"):
         discover(root, {})
     with pytest.raises(ValueError, match="unlisted standby credential"):
-        local.inventory(json.dumps({"version": 1, "copies": copies}), mount_pins={})
+        local.inventory(capture_inventory(root, copies), mount_pins={})
 
 
 def test_standby_physical_subtrees_remain_pinned(captures):
@@ -184,7 +225,7 @@ def test_standby_physical_subtrees_remain_pinned(captures):
     nested.mkdir(parents=True)
     (nested / "data").touch()
     pins = {}
-    raw = json.dumps({"version": 1, "copies": copies})
+    raw = capture_inventory(root, copies)
     assert local.inventory(raw, mount_pins=pins) == copies
     assert nested in pins and nested / "data" not in pins
     (nested / "auth").mkdir()
@@ -343,7 +384,7 @@ def test_metadata_dependencies_cannot_be_hidden(tmp_path, fault):
         del copies[-1]["topology_sha256"]
     elif fault == "topology":
         (seed.parent / "TOPOLOGY.json").write_text("{}")
-    raw = json.dumps(dict(version=1, copies=copies))
+    raw = capture_inventory(root, copies)
     with pytest.raises(ValueError):
         local.inventory(raw, mount_pins={})
     if fault in {"wrong_pin", "wrong_role", "misplaced", "detached"}:
@@ -476,6 +517,51 @@ def test_standby_inventory_binds_seed_reader_to_topology(
             discover(root, {}, activation=activation)
 
 
+def test_standby_roster_survives_losing_every_seed_under_one_root(tmp_path, capsys):
+    base = tmp_path.resolve()
+    source, target = base / "source", base / "target"
+    seed = capture_metadata(source, "g", auth=False)
+    active = activated_seed(target, "g", auth=False)
+    stopped_store(target / "live-generations" / "g")
+    main([str(source), "--activation-root", str(target)])
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["standby_roots"] == {
+        str(source): {"kind": "capture", "seed_count": 1},
+        str(target): {"kind": "activation", "seed_count": 1},
+    }
+    assert local.inventory(
+        json.dumps(doc), key_descriptors=True, mount_pins={}
+    ) == fleet.local_inventory(json.dumps(doc), key_descriptors=True)
+
+    def reject(proposal):
+        raw = json.dumps(proposal)
+        with pytest.raises(ValueError, match="incomplete or changed standby"):
+            local.inventory(raw, key_descriptors=True, mount_pins={})
+        with pytest.raises(ValueError, match="incomplete or changed standby"):
+            fleet.local_inventory(raw, key_descriptors=True)
+
+    for omitted in ({seed}, {active}, {seed, active}):
+        reject(
+            {
+                **doc,
+                "copies": [c for c in doc["copies"] if Path(c["path"]) not in omitted],
+            }
+        )
+    reject({"version": 1, "copies": doc["copies"]})
+    for roster in (None, [], {}, {str(target): doc["standby_roots"][str(target)]}):
+        reject({**doc, "standby_roots": roster})
+    for patch in (
+        {"kind": "activation"},
+        {"seed_count": True},
+        {"seed_count": 1.0},
+        {"seed_count": 0},
+        {"extension": True},
+    ):
+        roster = dict(doc["standby_roots"])
+        roster[str(source)] = {**roster[str(source)], **patch}
+        reject({**doc, "standby_roots": roster})
+
+
 @pytest.mark.parametrize("include_source", [True, False])
 def test_activation_inventory_replays_all_stopped_copies(
     tmp_path, include_source, capsys
@@ -519,7 +605,7 @@ def test_activation_inventory_replays_all_stopped_copies(
         omitted = [row for row in copies if row["path"] != str(path)]
         with pytest.raises(ValueError):
             local.inventory(
-                json.dumps(dict(version=1, copies=omitted)),
+                json.dumps({**json.loads(raw), "copies": omitted}),
                 key_descriptors=True,
                 mount_pins={},
             )
@@ -640,7 +726,7 @@ def test_activation_binds_live_auth_and_both_seeds(tmp_path, capsys, explicit):
         lambda row: row.get("owner") != STANDALONE_METADATA_OWNER,
     ):
         missing = json.dumps(
-            dict(version=1, copies=[row for row in copies if keep(row)])
+            {**json.loads(text), "copies": [row for row in copies if keep(row)]}
         )
         with pytest.raises(ValueError):
             local.inventory(missing, key_descriptors=True, mount_pins={})

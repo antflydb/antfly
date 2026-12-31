@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly = @import("../lite_cli_root.zig");
 const antfly_client = @import("antfly-client");
 const cli = @import("cli/io.zig");
@@ -317,7 +318,7 @@ fn indexCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, arg
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var parsed = try std.json.parseFromSlice(db_types.IndexConfig, allocator, body, .{
+    var parsed = try record_reader.parseFromSlice(db_types.IndexConfig, allocator, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -388,7 +389,7 @@ fn enrichmentCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var parsed = try std.json.parseFromSlice(db_types.EnrichmentConfig, allocator, body, .{
+    var parsed = try record_reader.parseFromSlice(db_types.EnrichmentConfig, allocator, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -510,42 +511,42 @@ fn backupWithFileKey(file_ring: ?*Keyring, allocator: Allocator, io: std.Io, arg
     };
 
     if (options.keyring) |keyring_path| {
-        var staged = try backup_files.StagedOutput.create(allocator, io, out_path);
-        defer staged.deinit(allocator, io);
         var buffer: [8192]u8 = undefined;
-        var writer = staged.file.writer(io, &buffer);
         var keyring: Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path };
         const cipher: ?backup_encryption.Cipher = if (options.cipher) |requested| switch (requested) {
             .aes256_gcm => .aes256_gcm,
         } else null;
-        var sealer = try backup_encryption.Sealer.initWithCipher(allocator, io, keyring.provider(), cipher, "", &writer.interface);
-        defer sealer.deinit(allocator);
-        try exportSingleTableArchive(allocator, &lite, &sealer.interface);
-        try sealer.finish();
-        try writer.end();
-        try staged.publish(io);
+        var archive: backup_files.ArchiveOutput = undefined;
+        const writer = try archive.begin(allocator, io, out_path, .{ .sealed = .{ .provider = keyring.provider(), .cipher = cipher } }, &buffer, .{});
+        defer archive.deinit();
+        try exportSingleTableArchive(allocator, &lite, writer);
+        _ = try archive.commit();
         cli.writeStdout(io, "{\"format\":\"afe\",\"path\":");
     } else {
-        var staged = try backup_files.StagedOutput.createReplacement(allocator, io, out_path, &inputs, .{ .make_path = true, .read = true });
-        defer staged.deinit(allocator, io);
         var buffer: [8192]u8 = undefined;
-        defer std.crypto.secureZero(u8, &buffer);
-        var writer = staged.file.writer(io, &buffer);
-        var limited = lite_restore_staging.LimitedWriter.init(&writer.interface, lite_restore_staging.max_afb_file_bytes);
+        var archive: backup_files.ArchiveOutput = undefined;
+        const writer = try archive.begin(allocator, io, out_path, .{ .replace_plaintext = .{
+            .inputs = &inputs,
+            .make_path = true,
+            .validate = validateLiteExport,
+        } }, &buffer, .{});
+        defer archive.deinit();
+        var limited = lite_restore_staging.LimitedWriter.init(writer, lite_restore_staging.max_afb_file_bytes);
         exportSingleTableArchive(allocator, &lite, &limited.interface) catch |err| {
             if (limited.exceeded) return error.BackupExpansionLimitExceeded;
             return err;
         };
-        try writer.end();
-        const generation = try staged.file.stat(io);
-        try portable_backup.validatePortableFileWithLimits(allocator, io, staged.file, .{
-            .max_input_bytes = lite_restore_staging.max_afb_file_bytes,
-        });
-        try staged.replaceVerified(io, generation);
+        _ = try archive.commit();
         cli.writeStdout(io, "{\"format\":\"afb\",\"path\":");
     }
     try writeJsonString(allocator, io, out_path);
     cli.writeStdout(io, "}\n");
+}
+
+fn validateLiteExport(allocator: Allocator, io: std.Io, file: std.Io.File) !void {
+    try portable_backup.validatePortableFileWithLimits(allocator, io, file, .{
+        .max_input_bytes = lite_restore_staging.max_afb_file_bytes,
+    });
 }
 
 fn exportSingleTableArchive(allocator: Allocator, lite: *LiteDb, writer: *std.Io.Writer) !void {
@@ -1234,7 +1235,7 @@ fn statusJson(allocator: Allocator, lite: *LiteDb, profile: antfly.lite.backend.
 fn parseLookupRequest(alloc: Allocator, body: []const u8) !OwnedLookupRequest {
     if (body.len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(ParsedLookupRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(ParsedLookupRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -1257,7 +1258,7 @@ fn parseLookupRequest(alloc: Allocator, body: []const u8) !OwnedLookupRequest {
 fn parseScanRequest(alloc: Allocator, body: []const u8) !OwnedScanRequest {
     if (body.len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(ParsedScanRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(ParsedScanRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -1909,66 +1910,6 @@ test "lite backup writer handles absolute output paths" {
     const body = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64));
     defer allocator.free(body);
     try std.testing.expectEqualStrings("portable-backup", body);
-}
-
-test "lite backup changed staging file cannot replace the earlier archive" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/prev.afb", .{tmp.sub_path});
-    defer a.free(path);
-    try tmp.dir.writeFile(io, .{ .sub_path = "prev.afb", .data = "earlier" });
-    {
-        var stage = try backup_files.StagedOutput.createReplacement(a, io, path, &.{}, .{ .read = true });
-        defer stage.deinit(a, io);
-        try backup_files.Publication.writeAndSync(io, stage.file, "checked", .none);
-        const verified = try stage.file.stat(io);
-        try stage.file.setLength(io, 1);
-        try std.testing.expectError(error.SourceFileChanged, stage.replaceVerified(io, verified));
-    }
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("earlier", try tmp.dir.readFile(io, "prev.afb", &buf));
-    var entries = tmp.dir.iterate();
-    try std.testing.expectEqualStrings("prev.afb", (try entries.next(io)).?.name);
-    try std.testing.expect(try entries.next(io) == null);
-}
-
-test "lite backup cleanup leaves an unrelated file at a replaced stage name" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/prev.afb", .{tmp.sub_path});
-    defer a.free(path);
-    try tmp.dir.writeFile(io, .{ .sub_path = "prev.afb", .data = "earlier" });
-    var buf: [32]u8 = undefined;
-    for ([_]bool{ true, false }) |replace| {
-        const name = blk: {
-            var stage = if (replace)
-                try backup_files.StagedOutput.createReplacement(a, io, path, &.{}, .{})
-            else
-                try backup_files.StagedOutput.create(a, io, path);
-            defer stage.deinit(a, io);
-            try backup_files.Publication.writeAndSync(io, stage.file, "checked", .none);
-            const verified = try stage.file.stat(io);
-            const name = std.fs.path.basename(stage.path);
-            try tmp.dir.rename(name, tmp.dir, "moved", io);
-            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "other writer" });
-            if (replace) {
-                try std.testing.expectError(error.SourceFileChanged, stage.replaceVerified(io, verified));
-            } else {
-                try std.testing.expectError(error.SourceFileChanged, stage.publish(io));
-            }
-            break :blk try a.dupe(u8, name);
-        };
-        defer a.free(name);
-        try std.testing.expectEqualStrings("other writer", try tmp.dir.readFile(io, name, &buf));
-        try std.testing.expectEqualStrings("earlier", try tmp.dir.readFile(io, "prev.afb", &buf));
-        try std.testing.expectEqualStrings("checked", try tmp.dir.readFile(io, "moved", &buf));
-        try tmp.dir.deleteFile(io, "moved");
-    }
 }
 
 test "lite backup preserves an input database and keyring aliased by the output" {

@@ -61,6 +61,11 @@ test {
     _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
     _ = @import("raft/host.zig");
     _ = @import("data/managed_replica.zig");
+    _ = @import("api/context_host.zig");
+    _ = @import("metadata/quepaxa_snapshot.zig");
+    _ = @import("quepaxa/handoff_client.zig");
+    _ = @import("quepaxa/application_snapshot.zig");
+    _ = @import("raft/storage/catalog.zig");
     _ = @import("data/managed_learner.zig");
     _ = @import("data/managed_learner_transfer.zig");
     _ = @import("data/managed_membership_admission.zig");
@@ -74,6 +79,7 @@ test {
     _ = @import("raft/transport/managed_cohort.zig");
     _ = @import("raft/transport/managed_snapshot_peer.zig");
     _ = @import("raft/transport/managed_checkpoint_activation.zig");
+    _ = @import("storage/retained_receipt.zig");
     _ = @import("raft/transport/managed_checkpoint_proof.zig");
     _ = @import("metadata/detached_proof.zig");
     _ = @import("raft/transport/managed_checkpoint_signer.zig");

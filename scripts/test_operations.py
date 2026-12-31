@@ -46,6 +46,7 @@ def test_streamed_plan_needs_eof_before_the_deadline():
 
 def test_waiting_for_streamed_plan_observes_a_stop_request(monkeypatch):
     import encryption_operation as cli
+    from recovery import operation_control
 
     previous = signal.getsignal(signal.SIGTERM)
 
@@ -59,7 +60,7 @@ def test_waiting_for_streamed_plan_observes_a_stop_request(monkeypatch):
             signal.raise_signal(signal.SIGTERM)
             return []
 
-    monkeypatch.setattr(cli.select, "poll", Poll)
+    monkeypatch.setattr(operation_control.select, "poll", Poll)
     with cli._interrupt_checks() as check, pytest.raises(InterruptedError):
         cli._streamed_plan(-1, time.monotonic() + 60, check)
     assert signal.getsignal(signal.SIGTERM) == previous
@@ -95,6 +96,7 @@ class Owner:
         self.serving = True
         self.started = []
         self.committed = set()
+        self.publication = {"verified": True}
         self.interrupt = None
         self.block = False
 
@@ -120,7 +122,7 @@ class Owner:
     def _step(self, ctx, data):
         self.started.append((ctx.phase, ctx.retry))
         ctx.check()
-        receipt = (ctx.phase, data.get("rows", 0))
+        receipt = (ctx.phase, data.get("rows", 0), data.get("stopped_verified"))
         self.committed.add(receipt)
         if ctx.phase == self.interrupt:
             self.interrupt = None
@@ -135,12 +137,15 @@ class Owner:
             )
         if ctx.phase == "publish":
             assert ctx.evidence["verify"] == {"verified": True}
+            return ops.Step(data, evidence=self.publication)
         if ctx.phase == "retire":
-            assert ctx.evidence["publish"] == {"verified": True}
+            assert ctx.evidence["publish"] == self.publication
+            if self.publication.get("requires_stopped_recovery") and not data.get(
+                "stopped_verified"
+            ):
+                return ops.Step(dict(data, stopped_verified=True), done=False)
         evidence = (
-            {"verified": True}
-            if ctx.phase in ("verify", "publish", "retire", "cancel")
-            else None
+            {"verified": True} if ctx.phase in ("verify", "retire", "cancel") else None
         )
         return ops.Step(data, evidence=evidence)
 
@@ -171,12 +176,19 @@ def case(tmp_path):
 
 
 @pytest.fixture
-def cli_turn(case, monkeypatch, capsys):
+def cli_turn(case, monkeypatch, capsys, request):
     import encryption_operation as cli
 
     owner, plan, pin, turn = case
-    route = (plan["backend"], plan["operation"], "")
+    route = getattr(request, "param", (plan["backend"], plan["operation"], ""))
+    plan["backend"], plan["operation"], scope = route
+    if scope:
+        plan["spec"]["scope"] = scope
     capability = replace(cli.ROUTES[route], factory=lambda *_: owner)
+    if capability.cold_rejoin:
+        owner.publication["requires_cold_rejoin"] = True
+        if plan["operation"] == "rotate":
+            owner.publication["requires_stopped_recovery"] = True
     monkeypatch.setitem(cli.ROUTES, route, capability)
     path = pin.parent / "plan.json"
     path.write_text(json.dumps(plan))
@@ -208,6 +220,137 @@ def cli_turn(case, monkeypatch, capsys):
     return invoke
 
 
+def _registered_routes(*, rejoin_only=False):
+    import encryption_operation as cli
+
+    return [
+        pytest.param(key, id="-".join(filter(None, key)))
+        for key in sorted(cli.ROUTES)
+        if not rejoin_only or cli.ROUTES[key].cold_rejoin
+    ]
+
+
+@pytest.mark.parametrize("cli_turn", _registered_routes(), indirect=True)
+def test_registered_route_reacquires_budget_and_authority_at_every_turn(
+    case, cli_turn, monkeypatch
+):
+    """Exercise CLI dispatch and real journals with a deterministic adapter."""
+    from recovery import operation_control
+
+    owner, plan, pin, _ = case
+    admissions = []
+    admit = owner.admit
+
+    @contextmanager
+    def observed(ctx, data):
+        budget = operation_control.current()
+        assert ctx.operation_id == plan["operation_id"]
+        assert ctx.deadline == budget.deadline
+        for field, expected in plan["limits"].items():
+            assert getattr(ctx, field) == getattr(budget, field) == expected
+        admissions.append((ctx.phase, ctx.retry, owner.term, ctx.deadline))
+        with admit(ctx, data) as guard:
+            yield guard
+
+    monkeypatch.setattr(owner, "admit", observed)
+    preview = cli_turn("plan")
+    assert not pin.exists() and not admissions
+    owner.interrupt = "execute"
+    with pytest.raises(Crash):
+        cli_turn(
+            "advance", "--max-turns", "3", "--if-match", preview["checkpoint_sha256"]
+        )
+    assert operation_control.current() is None
+    assert [phase for phase, *_ in admissions] == ["validate", "prepare", "execute"]
+    assert len({info[-1] for info in admissions}) == 1
+    current = cli_turn("status")
+    assert current["phase"] == "execute" and current["claimed"]
+    assert cli_turn("pause", "--if-match", current["checkpoint_sha256"])["paused"]
+    owner.term += 1
+    resumed = cli_turn("resume")
+    assert len(admissions) == 3
+    result = cli_turn(
+        "advance", "--max-turns", "6", "--if-match", resumed["checkpoint_sha256"]
+    )
+    assert admissions[3][:3] == ("execute", True, owner.term)
+    assert len({info[-1] for info in admissions[3:]}) == 1
+    assert admissions[3][-1] > admissions[0][-1]
+    if plan["operation"] == "retire":
+        assert result["wait_for"] == "retirement_approval"
+        assert admissions[-1][0] == "publish"
+        result = cli_turn(
+            "advance", "--retirement-approval", result["required_approval"]
+        )
+    stopped = owner.publication.get("requires_stopped_recovery", False)
+    if stopped:
+        assert result["wait_for"] == "stopped_recovery"
+        result = cli_turn("advance", "--max-turns", "6")
+    if owner.publication.get("requires_cold_rejoin"):
+        assert result["wait_for"] == "cold_rejoin"
+        result = cli_turn("advance")
+    assert result["finished"] and result["phase"] == "complete"
+    assert result["turns"] == len(owner.committed) == 7 + int(stopped)
+    assert [row[:2] for row in admissions] == owner.started
+    assert cli_turn("status") == result
+    assert operation_control.current() is None
+
+
+@pytest.mark.parametrize(
+    "cli_turn", _registered_routes(rejoin_only=True), indirect=True
+)
+def test_registered_route_requires_recovery_on_publication_and_replay(case, cli_turn):
+    owner, plan, pin, turn = case
+    required = (
+        "requires_stopped_recovery"
+        if plan["operation"] == "rotate"
+        else "requires_cold_rejoin"
+    )
+    del owner.publication[required]
+    rejected = cli_turn("advance", "--max-turns", "10", code=1)
+    assert rejected["phase"] == "publish" and rejected["error"] == "rejected"
+    assert rejected["claimed"] and "publish" not in rejected["evidence"]
+    owner.publication[required] = True
+    assert cli_turn("advance", "--max-turns", "10")["phase"] == "retire"
+    assert owner.started[-1] == ("publish", True)
+
+    # Even an authenticated checkpoint must satisfy the registered contract
+    # before controls replay it or a new admission can run.
+    state = json.loads(pin.read_bytes())["state"]
+    del state["evidence"]["publish"][required]
+    raw, _ = ops._checkpoint_bytes(state, turn.keywords["operator_secret"])
+    pin.write_bytes(raw)
+    owner.serving = False
+    for action in ("status", "pause", "advance"):
+        assert cli_turn(action, code=1) == {
+            "version": 1,
+            "finished": False,
+            "error": "rejected",
+        }
+    assert pin.read_bytes() == raw
+
+
+@pytest.mark.parametrize("cli_turn", _registered_routes(), indirect=True)
+def test_registered_route_cancellation_replays_the_verified_receipt(case, cli_turn):
+    owner, _, _, _ = case
+    started = cli_turn("advance", "--max-turns", "2")
+    assert started["phase"] == "execute"
+    owner.interrupt = "cancel"
+    with pytest.raises(Crash):
+        cli_turn("cancel", "--if-match", started["checkpoint_sha256"])
+    saved = cli_turn("status")
+    assert saved["phase"] == "cancel" and saved["claimed"]
+    owner.term += 1
+    cancelled = cli_turn("cancel", "--if-match", saved["checkpoint_sha256"])
+    assert cancelled["phase"] == "cancelled" and cancelled["finished"]
+    assert cli_turn("cancel") == cancelled
+    assert owner.started == [
+        ("validate", False),
+        ("prepare", False),
+        ("cancel", False),
+        ("cancel", True),
+    ]
+
+
 def test_cli_redacts_argument_and_setup_failures(cli_turn, case):
     owner, _, pin, _ = case
     rejected = {"version": 1, "error": "rejected", "finished": False}
@@ -220,6 +363,55 @@ def test_cli_redacts_argument_and_setup_failures(cli_turn, case):
     owner.describe = fail
     assert cli_turn("advance", code=1) == dict(rejected, error="adapter")
     assert not pin.exists()
+
+
+def test_cli_inherits_parent_budget_through_output(cli_turn, case, monkeypatch):
+    from recovery import operation_control
+
+    _, plan, _, _ = case
+    encode = operation_control.encode_report
+    seen = []
+
+    def collect(report):
+        seen.append(operation_control.current())
+        return encode(report)
+
+    monkeypatch.setattr(operation_control, "encode_report", collect)
+    with operation_control.admitted(time.monotonic() + 5, plan["limits"]) as parent:
+        assert cli_turn("advance", "--max-turns", "2")["turns"] == 2
+        assert seen == [parent]
+        assert operation_control.current() is parent
+
+
+def test_cli_rejects_plan_over_declared_memory_before_authority(cli_turn, case):
+    _, plan, pin, _ = case
+    plan["limits"]["memory_bytes"] = 4 << 20
+    plan["spec"]["object"] = "x" * (1 << 18)
+    (pin.parent / "plan.json").write_text(json.dumps(plan))
+    assert cli_turn("advance", code=1)["error"] == "rejected"
+    assert not pin.exists()
+
+
+@pytest.mark.parametrize(
+    "name", ["managed_lifecycle", "managed_fleet", "rewrap_stopped_voter"]
+)
+def test_offline_reports_bounded_before_release(monkeypatch, name):
+    import importlib
+    from recovery import operation_control
+
+    command = importlib.import_module(name)
+    requests = {
+        "managed_lifecycle": "--directory d --options o --operator-secret-file k pending-migrations",
+        "managed_fleet": "--plan p --state-dir d --operator-secret-file k",
+        "rewrap_stopped_voter": "--root d --backend raft --root-id 1 --group 1 --current k --successor s",
+    }
+    argv = ["--memory-bytes", str(4 << 20), *requests[name].split()]
+    monkeypatch.setattr(command, "_run", lambda *_: {"status": "ok"})
+    assert command.run(argv) == json.loads(command.run(argv, encoded=True))
+    monkeypatch.setattr(command, "_run", lambda *_: {"receipt": "x" * (1 << 19)})
+    with pytest.raises(operation_control.ReportTooLarge):
+        command.run(argv, encoded=True)
+    assert operation_control.current() is None
 
 
 @pytest.mark.parametrize("invalid", [{"backend": []}, {"spec": []}, {"limits": {}}])
@@ -487,6 +679,90 @@ def test_mandatory_recovery_before_publication(case):
     assert "publish" not in {phase for phase, _ in owner.started}
     with pytest.raises(ValueError, match="plan"):
         ops.run(dict(plan, backend="raft"), pin, **turn.keywords)
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {"": True},
+        {"rejoin\n": True},
+        {"requires_cold_rejoin": 1},
+        {"requires_cold_rejoin": "true"},
+        {"requires_cold_rejoin": True, "requires_stopped_recovery": 1},
+        {"requires_stopped_recovery": True},
+    ],
+)
+def test_invalid_publication_cannot_suppress_operator_gates(case, cli_turn, receipt):
+    owner, _, _, _ = case
+    owner.publish = lambda ctx, data: ops.Step(data, evidence=receipt)
+    report = cli_turn("advance", "--max-turns", "10", code=1)
+    assert report["phase"] == "publish" and report["error"] == "rejected"
+    assert report["claimed"] and report["publication_started"]
+    assert report["evidence"] == {"verify": {"verified": True}}
+    assert cli_turn("status") == report
+    owner.publish = owner._step
+    assert cli_turn("advance", "--max-turns", "2")["finished"]
+    assert owner.started[-2:] == [("publish", True), ("retire", False)]
+
+
+def test_verified_rejoin_requirement_survives_publication_and_resume(case, cli_turn):
+    owner, _, _, _ = case
+    gate = {"requires_cold_rejoin": True}
+    owner.verify = lambda ctx, data: ops.Step(data, evidence=gate)
+    owner.publish = lambda ctx, data: ops.Step(data, evidence={"published": True})
+    failed = cli_turn("advance", "--max-turns", "10", code=1)
+    assert failed["phase"] == "publish" and failed["error"] == "rejected"
+    owner.publish = owner.verify
+    pending = cli_turn("advance", "--max-turns", "10")
+    assert pending["wait_for"] == "cold_rejoin"
+    assert cli_turn("pause")["wait_for"] == "resume"
+    assert cli_turn("resume")["wait_for"] == "cold_rejoin"
+    owner.retire = owner.verify
+    failed = cli_turn("advance", code=1)
+    assert failed["error"] == "rejected" and failed["wait_for"] == "cold_rejoin"
+    owner.retire = lambda ctx, data: ops.Step(data, evidence={"cold_recovery": True})
+    assert cli_turn("advance")["finished"]
+
+
+@pytest.mark.parametrize("cli_turn", [("raft", "rotate", "")], indirect=True)
+def test_stopped_recovery_must_be_checkpointed_before_cold_rejoin(case, cli_turn):
+    owner, _, _, _ = case
+    gates = {"requires_cold_rejoin": True, "requires_stopped_recovery": True}
+    owner.publish = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=True), evidence=gates
+    )
+    failed = cli_turn("advance", "--max-turns", "10", code=1)
+    assert failed["phase"] == "publish" and failed["error"] == "rejected"
+    owner.publish = lambda ctx, data: ops.Step(data, evidence=gates)
+    assert cli_turn("advance", "--max-turns", "10")["wait_for"] == "stopped_recovery"
+    owner.retire = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=True), evidence={"cold_recovery": True}
+    )
+    failed = cli_turn("advance", code=1)
+    assert failed["error"] == "rejected" and failed["wait_for"] == "stopped_recovery"
+    owner.retire = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=1), done=False
+    )
+    assert cli_turn("advance", code=1)["error"] == "rejected"
+    owner.retire = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=True), done=False
+    )
+    stopped = cli_turn("advance", "--max-turns", "10")
+    assert (
+        stopped["wait_for"] == "cold_rejoin" and stopped["progress"]["stopped_verified"]
+    )
+    assert cli_turn("status") == stopped
+    owner.retire = lambda ctx, data: ops.Step(data, evidence={"cold_recovery": True})
+    assert cli_turn("advance")["finished"]
+
+
+@pytest.mark.parametrize("cli_turn", [("raft", "retire", "")], indirect=True)
+def test_retirement_approval_cannot_mask_an_outstanding_rejoin(case, cli_turn):
+    owner, _, _, _ = case
+    owner.publication["requires_cold_rejoin"] = True
+    failed = cli_turn("advance", "--max-turns", "10", code=1)
+    assert failed["phase"] == "publish" and failed["error"] == "rejected"
+    assert "required_approval" not in failed
 
 
 def test_retirement_requires_checkpoint_bound_evidence(case):
@@ -790,6 +1066,7 @@ def test_invalid_evidence_is_not_a_timeout(case, error, code):
         ("quepaxa", "rewrap", "1", False),
         ("raft", "restore", 1, False),
         ("raft", "restore", "007", False),
+        ("raft", "restore", "9223372036854775808", False),
         ("quepaxa", "migrate", "9" * 20, False),
         ("raft", "restore", "/private/input", False),
     ],
@@ -909,3 +1186,471 @@ def test_expired_completed_evidence_is_never_reissued(case, action):
         turn(action=action)
     assert len(verified) == 2
     assert path.read_bytes() == receipt
+
+
+def test_nested_reports_inherit_budget_and_cannot_extend_deadline(case, monkeypatch):
+    import subprocess
+    from recovery import native, operation_control
+
+    owner, plan, _, turn = case
+    budget = plan["limits"]
+    deadline = time.monotonic() + 5
+    calls = []
+
+    def bounded(command, *, timeout, memory_bytes, **kwargs):
+        assert 0 < timeout <= 5
+        calls.append(memory_bytes)
+        return subprocess.CompletedProcess(command, 0, b'{"proof":true}')
+
+    monkeypatch.setattr(native, "_bounded_report", bounded)
+    monkeypatch.setattr(
+        native.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("unbounded maintenance report"),
+    )
+
+    def validate(ctx, data):
+        assert operation_control.current().deadline == deadline
+        assert native.native_report(["read"], 300) == {"proof": True}
+        assert native.native_report(
+            ["read"], deadline=deadline + 3600, memory_bytes=budget["memory_bytes"] * 2
+        ) == {"proof": True}
+        with operation_control.admitted(
+            deadline, dict(budget, memory_bytes=budget["memory_bytes"] // 2)
+        ):
+            assert native.native_report(["read"], 300) == {"proof": True}
+        return ops.Step(data)
+
+    owner.validate = validate
+    assert turn(deadline=deadline)["phase"] == "prepare"
+    assert calls == [budget["memory_bytes"]] * 2 + [budget["memory_bytes"] // 2]
+    assert operation_control.current() is None
+
+
+@pytest.mark.parametrize("field", ["max_rows", "memory_bytes", "max_bytes", "deadline"])
+def test_child_operation_may_only_narrow_invocation_limits(case, field):
+    from recovery import operation_control
+
+    owner, plan, _, turn = case
+
+    def validate(ctx, data):
+        limits = dict(plan["limits"], deadline=ctx.deadline)
+        limits[field] += 1
+        with pytest.raises(ValueError, match="exceeds parent"):
+            operation_control.worker_arguments(replace(ctx, **{field: limits[field]}))
+        with operation_control.admitted(limits.pop("deadline"), limits):
+            pytest.fail("admitted a child beyond its parent")
+        return ops.Step(data)
+
+    owner.validate = validate
+    with pytest.raises(ops.OperationFailed, match="rejected") as stopped:
+        turn()
+    assert stopped.value.report["phase"] == "validate"
+    assert operation_control.current() is None
+
+
+@pytest.fixture
+def observation(case):
+    import hashlib
+    from types import SimpleNamespace
+    from recovery.operation_observer import Observer
+
+    _, plan, path, _ = case
+    directory = path.resolve().parent / "observations"
+    directory.mkdir(mode=0o700)
+    secret = path.parent / "observe"
+    secret.write_bytes(os.urandom(32))
+    secret.chmod(0o600)
+    plan.update(
+        backend="raft",
+        operation="rewrap",
+        spec=dict(
+            observer_dir=str(directory),
+            observer_secret=str(secret),
+            observer_sha256=hashlib.sha256(secret.read_bytes()).hexdigest(),
+        ),
+    )
+    adapter = SimpleNamespace(**plan)
+    ctx = ops.Context(
+        operation_id=plan["operation_id"],
+        phase="verify",
+        deadline=time.monotonic() + 30,
+        check_current=lambda: None,
+        evidence={},
+        retry=False,
+        **plan["limits"],
+    )
+    return Observer(b"test/observation/"), adapter, ctx, directory
+
+
+@pytest.mark.parametrize("mailbox", [True, False])
+def test_observer_inherits_member_limits_and_challenge_expiry(observation, mailbox):
+    from contextlib import nullcontext
+    from recovery import operation_control
+    from recovery.evidence import canonical_json_sha256
+
+    observer, adapter, ctx, directory = observation
+    active = []
+    deadline = time.monotonic_ns() + 2_000_000_000
+
+    def capture(challenge):
+        turn = operation_control.current()
+        active.append(
+            (turn, challenge["deadline"], operation_control.request_timeout(5))
+        )
+        return {"healthy": True}
+
+    def reply(challenge):
+        return [canonical_json_sha256(challenge), capture(challenge)]
+
+    server = observer.serve(vars(adapter), capture) if mailbox else nullcontext()
+    with operation_control.admitted(ctx.deadline, adapter.limits) as parent, server:
+        sample = observer.sample(
+            adapter, ctx, observe=None if mailbox else reply, deadline=deadline
+        )
+        assert sample == {"healthy": True}
+        assert operation_control.current() is parent
+    [(turn, cutoff, timeout)] = active
+    assert cutoff == deadline and 0 < timeout <= 2
+    assert turn == operation_control.Budget(
+        deadline / 1e9, disposable_readers=True, **adapter.limits
+    )
+    assert not list(directory.iterdir())
+
+
+def test_withdrawing_observer_request_cancels_nested_reads(observation):
+    import threading
+    from recovery import operation_control
+
+    observer, adapter, ctx, directory = observation
+    started, stopped = threading.Event(), threading.Event()
+
+    def capture(_):
+        started.set()
+        try:
+            while not stopped.wait(0.01):
+                operation_control.check()
+        except InterruptedError:
+            stopped.set()
+            raise
+
+    def cancel():
+        if started.is_set():
+            raise InterruptedError("revoked")
+
+    with observer.serve(vars(adapter), capture):
+        with pytest.raises(InterruptedError, match="revoked"):
+            observer.sample(adapter, replace(ctx, check_current=cancel))
+        assert stopped.wait(1)
+    assert not list(directory.iterdir())
+
+
+@pytest.mark.parametrize("after_rename", [True, False])
+def test_observation_withdrawn_during_sync(observation, monkeypatch, after_rename):
+    observer, adapter, ctx, directory = observation
+    sync = os.fsync
+    withdrawn = False
+
+    def revoke(fd):
+        nonlocal withdrawn
+        sync(fd)
+        if stat.S_ISDIR(os.fstat(fd).st_mode) == after_rename:
+            withdrawn = True
+
+    def check():
+        if withdrawn:
+            raise InterruptedError("revoked")
+
+    monkeypatch.setattr(os, "fsync", revoke)
+    with pytest.raises(InterruptedError, match="revoked"):
+        observer.sample(adapter, replace(ctx, check_current=check))
+    assert not list(directory.iterdir())
+
+
+def test_report_budget_counts_encoded_bytes_and_final_newline(case):
+    from recovery import operation_control
+    from recovery.evidence import VerificationError
+
+    _, plan, _, _ = case
+    report = {"checks": ["reopened", "retained", "𐅂"]}
+    expected = json.dumps(report, sort_keys=True)
+    with operation_control.admitted(time.monotonic() + 1, plan["limits"]):
+        assert (
+            operation_control.encode_report(report, limit=len(expected) + 1) == expected
+        )
+        with pytest.raises(VerificationError, match="report exceeds"):
+            operation_control.encode_report(report, limit=len(expected))
+
+
+@pytest.mark.parametrize("value", ["x" * 2048, "𐅂" * 1024, "\x01" * 1024])
+def test_oversized_receipt_rejected_before_full_encoding(case, monkeypatch, value):
+    from recovery import operation_control
+
+    _, plan, _, _ = case
+    monkeypatch.setattr(
+        json.JSONEncoder, "iterencode", lambda *_: pytest.fail("encoded")
+    )
+    with (
+        operation_control.admitted(time.monotonic() + 1, plan["limits"]),
+        pytest.raises(operation_control.ReportTooLarge),
+    ):
+        operation_control.encode_report({"evidence": value}, limit=2048)
+
+
+@pytest.mark.parametrize("source_check", [None, lambda: None])
+def test_disposable_native_scans_poll_stop_requests_but_writers_keep_the_lease(
+    case, monkeypatch, source_check
+):
+    import subprocess
+    from types import SimpleNamespace
+    from recovery import native, operation_control
+
+    _, plan, _, _ = case
+    calls = []
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def process(command, **kwargs):
+        calls.append(tuple(command))
+        if command[0] == "writer":
+            assert "read_check" not in kwargs
+            return subprocess.CompletedProcess(command, 0, b"{}")
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler) and handler != previous
+        handler(signal.SIGTERM, None)
+        kwargs["read_check"]()
+        pytest.fail("a stopped reader released a result")
+
+    monkeypatch.setattr(native, "_bounded_report", process)
+    args = SimpleNamespace(**plan["limits"])
+    with pytest.raises(InterruptedError):
+        with operation_control.offline(args) as budget:
+            native.native_report(["writer"], timeout=1)
+            with operation_control.offline(args, disposable_readers=True):
+                with budget.after_reserving(1):
+                    native.native_report(["reader"], timeout=1, read_check=source_check)
+    assert calls == [("writer",), ("reader",)]
+    assert signal.getsignal(signal.SIGTERM) == previous
+    assert operation_control.current() is None
+
+
+@pytest.mark.parametrize("method", ["hash", "stream"])
+@pytest.mark.parametrize("stop", ["signal", "deadline"])
+def test_inventory_reads_stop_within_the_admitted_turn(monkeypatch, method, stop):
+    from recovery import evidence, operation_control
+
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    class Reader:
+        reads = 0
+
+        def read1(self, size):
+            nonlocal now
+            self.reads += 1
+            if stop == "signal":
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                now += 2
+            return b"x" * min(1, size)
+
+        def readinto1(self, buffer):
+            buffer[:1] = self.read1(1)
+            return 1
+
+        def read(self, size):
+            raise AssertionError("unexpected read beyond cutoff")
+
+    reader = Reader()
+    limits = dict(max_rows=1, max_bytes=100, memory_bytes=4 << 20, concurrency=1)
+    expected = (
+        InterruptedError if stop == "signal" else evidence.RecoveryDeadlineExceeded
+    )
+    with operation_control.interrupt_checks():
+        with pytest.raises(expected):
+            with operation_control.admitted(101.0, limits):
+                if method == "hash":
+                    # Nested snapshot scans did not receive a deadline argument.
+                    evidence.hash_generation(reader, 16)
+                else:
+                    # A leaf must not extend its parent deadline.
+                    list(evidence.bounded_recovery_chunks(reader, 16, 200.0))
+    assert reader.reads == 1
+
+
+@pytest.mark.parametrize("stop", ["signal", "deadline"])
+def test_tree_revalidation_cannot_swallow_interruption(tmp_path, monkeypatch, stop):
+    from recovery import evidence, generations, operation_control
+
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    (tmp_path / "payload").write_bytes(b"")
+    calls = []
+
+    def check_member(path, _info):
+        nonlocal now
+        calls.append(path)
+        if len(calls) == 2:
+            if stop == "signal":
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                now += 2
+
+    pin = generations.root_generation(tmp_path, 0, check_member=check_member)
+    limits = dict(max_rows=1, max_bytes=1, memory_bytes=4 << 20, concurrency=1)
+    expected = (
+        InterruptedError if stop == "signal" else evidence.RecoveryDeadlineExceeded
+    )
+    with operation_control.interrupt_checks():
+        with pytest.raises(expected):
+            with operation_control.admitted(101.0, limits):
+                pin.matches(tmp_path)
+                pytest.fail("returned a decision after the operation was interrupted")
+    assert len(calls) == 2
+
+
+def test_tree_walk_budgets_include_empty_directories_and_release_siblings(tmp_path):
+    from recovery import generations, operation_control
+
+    # A byte-only or file-count-only bound would admit both trees.
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    for index in range(128):
+        (wide / str(index)).mkdir()
+    deep = tmp_path / "deep"
+    (deep / "/".join(["d"] * 65)).mkdir(parents=True)
+    limits = dict(max_rows=1, max_bytes=1, memory_bytes=4 << 20, concurrency=1)
+    with operation_control.admitted(time.monotonic() + 15, limits):
+        assert generations.root_generation(wide, 0).matches(wide)
+        with pytest.raises(ValueError, match="memory budget"):
+            generations.root_generation(deep, 0)
+        (wide / "payload").write_bytes(b"ab")
+        with pytest.raises(ValueError, match="scan limits"):
+            generations.root_generation(wide, 10)
+
+
+def test_inherited_native_timeout_records_a_retryable_deadline(case, monkeypatch):
+    import subprocess
+    from recovery import native
+
+    owner, _, _, turn = case
+
+    def expired(command, **opts):
+        raise subprocess.TimeoutExpired(command, opts["timeout"])
+
+    def validate(ctx, progress):
+        return native.native_report(["private"], timeout=1)
+
+    monkeypatch.setattr(native, "_bounded_report", expired)
+    owner.validate = validate
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert failure.value.report["error"] == "deadline"
+    assert "private" not in json.dumps(failure.value.report)
+    assert turn(action="status")["phase"] == "validate"
+
+
+def test_sdk_dispatch_cannot_extend_parent_budget(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from recovery import lifecycle, operation_control
+
+    now = 50.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    limits = dict(max_rows=1, max_bytes=1024, memory_bytes=4 << 20, concurrency=1)
+    plan = dict(
+        operation="rotate",
+        operation_id="1" * 32,
+        expected_file_id="2" * 32,
+        file_key_id="next",
+        field_key_id="field",
+        max_rows=1,
+    )
+    table = Mock()
+    table.rekey_field.return_value = dict(
+        cancelled=False, complete=False, rows_copied=1
+    )
+    with operation_control.admitted(now + 2, limits):
+        now += 1.5
+        lifecycle.rotation_window(
+            table, plan, {}, b"", lambda: None, deadline=500, memory_bytes=64 << 20
+        )
+        call = table.rekey_field.call_args.kwargs
+        assert (call["timeout_ms"], call["max_batch_bytes"]) == (500, 1 << 20)
+        assert lifecycle._native_timeout(None) == {"timeout_ms": 500}
+        with pytest.raises(ValueError, match="rotation exceeds row limit"):
+            lifecycle.rotation_window(
+                table, dict(plan, max_rows=2), {}, b"", lambda: None, deadline=500
+            )
+        table.rekey_field.assert_called_once()
+        with pytest.raises(ValueError, match="migration exceeds row limit"):
+            lifecycle.migration_window(
+                table,
+                {},
+                b"",
+                lambda: None,
+                SimpleNamespace(max_rows=2),
+                (),
+                operation_id=plan["operation_id"],
+                after=0,
+            )
+        table.migrate_plaintext_table.assert_not_called()
+        with pytest.raises(ValueError, match="file rewrap exceeds byte limit"):
+            lifecycle.dispatch_file_rewrap(
+                table,
+                {},
+                b"",
+                plan["operation_id"],
+                None,
+                publishing=False,
+                allowance=1025,
+                deadline=500,
+            )
+        table.rewrap_key.assert_not_called()
+
+
+def test_managed_mutations_share_the_lifecycle_dispatchers():
+    """Public commands and fleet adapters cannot add an independent SDK writer."""
+    import ast
+    from pathlib import Path
+
+    scripts = Path(__file__).parent
+    owner = scripts / "recovery/lifecycle.py"
+    methods = {
+        "migrate_plaintext_table": 1,
+        "finish_plaintext_migration": 1,
+        "cancel_plaintext_copy": 1,
+        "rekey_field": 2,  # one window or exact cancellation
+        "rewrap_key": 3,  # file window, file cancellation, field envelope
+        "verify_retired_file": 1,
+        "reclaim_retired_file": 1,
+    }
+    found = {name: 0 for name in methods}
+    for path in [*scripts.glob("*.py"), *(scripts / "recovery").rglob("*.py")]:
+        if path.name.startswith("test_"):
+            continue
+        source = path.read_text()
+        if not any(method in source for method in methods):
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, ast.Attribute
+            ):
+                continue
+            method = node.func.attr
+            if method not in methods:
+                continue
+            assert path == owner, f"uncontrolled {method} at {path.name}:{node.lineno}"
+            found[method] += 1
+            args = {kw.arg: kw.value for kw in node.keywords}
+            if method == "migrate_plaintext_table":
+                assert {"after_rows", "max_rows", "operation_id"} <= args.keys()
+                assert ast.literal_eval(args["stage_only"]) is True
+            if method == "finish_plaintext_migration":
+                assert {"reservation", "publish", "timeout_ms"} <= args.keys()
+            if method == "rekey_field" and "cancel" not in args:
+                assert {"after_rows", "stage_only", "verified_successor"} <= args.keys()
+            if method == "rewrap_key" and ast.literal_eval(node.args[0]) == "file":
+                assert "operation_id" in args
+                if "cancel" not in args:
+                    assert {"stage_only", "max_file_bytes"} <= args.keys()
+    assert found == methods

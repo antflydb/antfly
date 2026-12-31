@@ -50,6 +50,40 @@ def test_threading_mode_is_serialized(tmp_path: Path) -> None:
         assert caps["threading"] == "serialized"
 
 
+@pytest.mark.parametrize("manual", [True, False])
+def test_encrypted_first_ranked_snapshot_admission(tmp_path: Path, manual: bool) -> None:
+    from test_file_encryption import write_ring
+
+    create = antfly_embedded.create_hosted if manual else antfly_embedded.create
+    query = {"full_text_search": {"match": {"field": "body", "text": "first publication"}}, "limit": 5}
+    published = {**query, "consistency": {"mode": "published"}}
+    with create(tmp_path / "first.aflite", file_keyring=write_ring(tmp_path / "first.keys")) as db:
+        db.batch([antfly_embedded.WriteIntent("doc:first", b'{"body":"first publication"}')], 1)
+        if manual:
+            # No worker can advance this connection. Neither request is
+            # allowed to manufacture an empty result while replay is pending.
+            for request in (query, published):
+                with pytest.raises(antfly_embedded.BusyError, match="IndexRebuilding"):
+                    db.search(request)
+            db.run_until_idle()
+        # The native connection has to give its publisher a chance to
+        # acquire the gate. The caller does not drain it or poll for success.
+        for request in (query, published):
+            (response,) = db.search(request)["responses"]
+            assert response["consistency"] == {"mode": "published", "read_revision": 1}
+            assert response["freshness"] == {"target_revision": 1, "caught_up": True}
+            (hit,) = response["hits"]["hits"]
+            assert hit["_id"] == "doc:first" and hit["_source"] == {"body": "first publication"}
+        # A later generation may legitimately have no matches. Admission
+        # waits for a usable publication, never for a nonempty result.
+        db.batch([antfly_embedded.WriteIntent("doc:first", delete=True)], 2)
+        db.run_until_idle()
+        (empty,) = db.search(published)["responses"]
+        assert empty["consistency"] == {"mode": "published", "read_revision": 2}
+        assert empty["freshness"] == {"target_revision": 2, "caught_up": True}
+        assert empty["hits"]["hits"] == []
+
+
 def test_concurrent_calls_on_one_handle(tmp_path: Path) -> None:
     db = antfly_embedded.create(tmp_path / "concurrent.aflite", no_sync=True)
     try:

@@ -16,6 +16,7 @@
 //! Authenticated terminal recovery transport; accepted positions and exact
 //! local outcomes remain separate from source ACK or global drainage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const legacy = local.storage_source_legacy_terminal_ordered;
 const scope = local.storage_source_scope;
@@ -95,7 +96,7 @@ pub fn decodeRequest(a: A, bytes: []const u8) !Request {
     const command_bytes = try std.json.Stringify.valueAlloc(a, raw.value.object.get("command").?, .{});
     defer a.free(command_bytes);
     _ = try legacy.policy.decodeLegacyTerminalCommand(a, command_bytes);
-    var parsed = std.json.parseFromValue(Request, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromValue(Request, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -114,7 +115,7 @@ pub fn decodeReply(a: A, request: Request, bytes: []const u8) !Reply {
     defer raw.deinit();
     if (raw.value != .object) return error.SourceAdmissionCorrupt;
     for ([_][]const u8{ "version", "request_digest", "receipt", "outcome" }) |field| if (!raw.value.object.contains(field)) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromValue(Reply, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromValue(Reply, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     const observed = raw.value.object.get("outcome").?;
     if (observed != .null) {

@@ -25,7 +25,6 @@ import hashlib
 import json
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
 from pathlib import Path
 
 from managed_lifecycle import read_secret
@@ -34,15 +33,7 @@ from .authority import managed_inputs, open_pinned, pin_file
 from .evidence import canonical_json_sha256 as digest, hash_generation
 from .generations import current_generations
 from .operations import Step, require
-
-
-def _copy_limits(ctx):
-    # Recompute immediately before dispatch. Opening and authenticating the
-    # store have already consumed part of this invocation's shared deadline.
-    return dict(
-        timeout_ms=native.remaining_timeout_ms(ctx.deadline),
-        max_batch_bytes=min(2 << 20, ctx.memory_bytes // 4),
-    )
+from .lifecycle import managed_cold_bytes
 
 
 def _before_dispatch(ctx, check, *, installed=False):
@@ -54,29 +45,9 @@ def _before_dispatch(ctx, check, *, installed=False):
     check()
 
 
-def managed_cold_bytes(pin, plan):
-    """Count each protected generation opened for this recovery cut once."""
-    operation = plan["operation"]
-    file_rewrap = operation == "rewrap" and plan["scope"] == "file"
-    files = set()
-    if pin.stage is not None:
-        files.update(pin.stage[2][1:])
-    if pin.active is not None:
-        files.add(pin.active[1])
-    # A file rewrap opens both the source and a private rewrapped copy.
-    # Reserve one source length for the copy until its size is known.
-    if file_rewrap or operation in ("recover", "retire"):
-        if pin.predecessor is not None:
-            files.add(pin.predecessor[1])
-        elif file_rewrap and pin.active is not None:
-            return 2 * pin.active[1][2]
-    files.discard(None)
-    return sum(generation[2] for generation in files) if files else None
-
-
 def _migration_input(ctx, plan):
     pins = pin_file(plan["source"])
-    require(0 < pins[-1][1][2] <= ctx.max_bytes, "migration source exceeds byte limit")
+    native.check_source_size(pins, ctx)
     return pins, digest([[str(name), list(generation)] for name, generation in pins])
 
 
@@ -228,17 +199,14 @@ class ManagedAdapter:
             require(current_generations(observed), "managed operation inputs changed")
             location()
             pin.check()
-            if (
-                self.kind == "migrate"
-                and pin.stage is not None
-                and ctx.phase != "cancel"
-            ):
-                # A small plaintext source may expand into a larger Lite file.
-                # StorePin binds exactly one location, including resumed renames.
-                _, staged, installed = pin.stage[2]
+            if self.kind in ("migrate", "rotate") and ctx.phase != "cancel":
+                # A small source can expand into a larger Lite generation.
+                # Recheck each pin before dispatch and after a writable close.
+                size = managed_cold_bytes(pin, self.plan)
+                label = "migration" if self.kind == "migrate" else "rotation"
                 require(
-                    (staged or installed)[2] <= ctx.max_bytes,
-                    "staged migration exceeds byte limit",
+                    size is None or size <= ctx.max_bytes,
+                    f"staged {label} exceeds byte limit",
                 )
             ctx.check()
 
@@ -449,36 +417,22 @@ class Migration(ManagedAdapter):
             require(
                 progress["input_generation"] == generation, "migration source changed"
             )
-            with open_pinned(pins):
-                check()
-                receipt = db.migrate_plaintext_table(
-                    self.table,
-                    self.plan["schema"],
-                    source=self.plan["source"],
-                    source_sha256=self.plan["source_sha256"],
-                    operator_secret=secret,
-                    stage_only=True,
-                    max_rows=ctx.max_rows,
-                    after_rows=after,
-                    operation_id=ctx.operation_id,
-                    **_copy_limits(ctx),
-                )
-                check()
-                require(
-                    current_generations(pins), "migration source changed during copy"
-                )
-            file_id = native._hex(receipt["file_id"], 32)
+            if jobs:
+                pin.check_stage_size(jobs[0], ctx.max_bytes, after=after)
+            receipt = native.migration_window(
+                db,
+                self.plan,
+                secret,
+                check,
+                ctx,
+                pins,
+                operation_id=ctx.operation_id,
+                after=after,
+                expected=jobs[0]["file_id"] if jobs else None,
+            )
+            file_id = receipt["file_id"]
             count = receipt["rows"]
             verified = receipt["verified"]
-            require(
-                type(verified) is bool
-                and type(count) is int
-                and after <= count <= after + ctx.max_rows
-                and (verified or count > after)
-                and receipt["source_sha256"] == self.plan["source_sha256"]
-                and (not jobs or jobs[0]["file_id"] == file_id),
-                "invalid migration window receipt",
-            )
             if verified:
                 stage = native._verified_stage(
                     db,
@@ -578,6 +532,7 @@ class Migration(ManagedAdapter):
                 before_publish=lambda installed: _before_dispatch(
                     ctx, check, installed=installed
                 ),
+                store_pin=pin,
             )
             require(result["phase"] == "complete", "migration did not publish")
             check()
@@ -731,30 +686,19 @@ class Rotate(ManagedAdapter):
                     # successor. Reopen it without repeating the mutation.
                     return self._published(table, progress, secret, pin)
                 _before_dispatch(ctx, check)
-            response = table.rekey_field(
-                **{k: plan[k] for k in native._FIELDS["rotate"]},
-                operator_secret=secret,
-                stage_only=not publish,
-                after_rows=None if seal else progress.get("rows", 0),
-                verified_successor=claim,
-                **_copy_limits(ctx),
+            response = native.rotation_window(
+                table,
+                plan,
+                progress,
+                secret,
+                ctx.check,
+                deadline=ctx.deadline,
+                memory_bytes=ctx.memory_bytes,
+                claim=claim,
+                publish=publish,
             )
-            ctx.check()
             count = response["rows_copied"]
-            require(
-                response["cancelled"] is False
-                and response["complete"] is publish
-                and type(count) is int
-                and 0 <= count - progress.get("rows", 0) <= plan["max_rows"]
-                and count < 2**64,
-                "unexpected rotation outcome",
-            )
             if publish:
-                require(
-                    response["file_id"] == progress["file_id"]
-                    and count == progress["rows"],
-                    "rotation receipt mismatch",
-                )
                 return self._published(table, progress, secret, pin)
             policy = table.policy()
             file_id = native._rotation_file(policy, plan)
@@ -766,9 +710,6 @@ class Rotate(ManagedAdapter):
             )
             pin.pin_cold_active(policy["policy"]["table_id"], file_id)
             check()
-            require(
-                pin.active[1][2] <= ctx.max_bytes, "staged rotation exceeds byte limit"
-            )
             finished = "staged_file_id" in response
             if finished:
                 require(
@@ -874,12 +815,11 @@ class Rotate(ManagedAdapter):
             state = dict(progress, phase="cancelling")
             native._require_rotation_file(table, self.plan, state, secret, cancel=True)
             check()
-            result = native._rotate(
+            result = native._cancel_rotation(
                 table,
                 self.plan,
                 state,
                 secret,
-                True,
                 pin.pin_cold_active,
                 pin.pin_predecessor,
                 deadline=ctx.deadline,
@@ -893,96 +833,19 @@ class Rotate(ManagedAdapter):
             )
 
 
-@dataclass(frozen=True)
-class _FileRewrap:
-    active: dict
-    published: bool
-    pending: bool
-    reservation: dict
-    successor: dict | None
-
-
 class Rewrap(ManagedAdapter):
     def _observe_file(self, ctx, progress, table, secret, pin, *, final=False):
-        """Pin both halves of the cutover before the second SDK inventory."""
-        publishing = ctx.phase in ("publish", "retire")
-        cancellation = progress if "rewrap_version" in progress else None
-
-        def current(table_id, version):
-            # Keep the same physical pin for each generation across the
-            # catalog swap. Only the file receiving a fence change may be
-            # written in place, never replaced under the checked name.
-            if publishing and version == self.plan["version"]:
-                pin.pin_predecessor(table_id, version, "file")
-            elif final or ctx.phase in ("verify", "retire"):
-                pin.pin_cold_active(table_id, version)
-            else:
-                pin.pin_active(table_id, version)
-
-        with native._active_inventory(
+        require("source" in progress, "missing rewrap source")
+        return native.observe_file_rewrap(
             table,
-            self.plan["expected_file_id"],
+            self.plan,
             secret,
-            allow_pending=True,
-            pin_active=current,
-        ) as inventory:
-            active, published, pending, candidate = native._rewrap_state(
-                inventory,
-                self.plan,
-                pin.pin_predecessor,
-                cancellation,
-                True,
-                operation_id=ctx.operation_id,
-            )
-            _, _, policy, selected = inventory
-            job = policy.get("file_rewrap")
-            if not published:
-                require(digest(active) == progress["source"], "rewrap source changed")
-            if candidate:
-                version = candidate["rewrap_version"]
-                presence = candidate["rewrap_presence"]
-                require(
-                    managed._valid_generation_id(version), "invalid file rewrap version"
-                )
-                table_id = policy["policy"]["table_id"]
-                if publishing:
-                    require(presence == "file", "missing verified rewrap candidate")
-                    pin.pin_active(table_id, version)
-                elif presence == "file" or ctx.phase == "cancel":
-                    pin.pin_predecessor(table_id, version, presence)
-            receipt = None
-            if job is not None and job.get("verified_envelope_sha256") is not None:
-                sealed = native._raw(job["verified_envelope_sha256"]).hex()
-                require(
-                    job["source_fenced"] is True
-                    and native.valid_nonempty_pin(sealed)
-                    and sealed != self.plan["file_envelope_sha256"]
-                    and (published or candidate["rewrap_presence"] == "file"),
-                    "invalid sealed rewrap candidate",
-                )
-                receipt = dict(
-                    version=native._raw(job["successor"]["version"]).hex(),
-                    file_envelope_sha256=sealed,
-                )
-            if published:
-                installed = dict(
-                    version=selected["version"],
-                    file_envelope_sha256=active["key_dependencies"][
-                        "file_envelope_sha256"
-                    ],
-                )
-                require(
-                    not pending or receipt == installed, "published file rewrap changed"
-                )
-                receipt = installed
-            if "successor" in progress and (
-                pending or published or cancellation is None
-            ):
-                require(
-                    receipt == progress["successor"],
-                    "verified rewrap successor changed",
-                )
-            return _FileRewrap(active, published, pending, candidate, receipt)
+            progress,
+            ctx.operation_id,
+            ctx.phase,
+            pin,
+            final=final,
+        )
 
     @staticmethod
     def _file_proof(progress):
@@ -1019,43 +882,22 @@ class Rewrap(ManagedAdapter):
             source = pin.predecessor if publishing else pin.active
             allowance = ctx.max_bytes - source[1][2]
             require(allowance > 0, "file rewrap exceeds byte limit")
-            # A lost stage reply can leave a signed seal but no controller
-            # receipt. Resume that exact seal without invoking the copy path.
-            claim = {}
-            if before.successor is not None:
-                claim["verified_successor"] = dict(before.successor)
             check()
             if publishing:
                 _before_dispatch(ctx, check, installed=before.published)
-            changed = table.rewrap_key(
-                "file",
-                self.plan["key_id"],
-                operator_secret=secret,
-                operation_id=ctx.operation_id,
-                stage_only=not publishing,
-                max_file_bytes=allowance,
-                timeout_ms=native.remaining_timeout_ms(ctx.deadline),
-                **claim,
+            native.dispatch_file_rewrap(
+                table,
+                self.plan,
+                secret,
+                ctx.operation_id,
+                before,
+                publishing=publishing,
+                allowance=allowance,
+                deadline=ctx.deadline,
             )
             ctx.check()
-            require(
-                changed is True
-                or (changed is False and before.published and not before.pending),
-                "unexpected file rewrap result",
-            )
             after = self._observe_file(ctx, progress, table, secret, pin, final=True)
-            require(
-                after.published is publishing
-                and after.pending is not publishing
-                and after.successor is not None
-                and (
-                    not before.reservation
-                    or before.reservation["rewrap_version"]
-                    == after.successor["version"]
-                )
-                and (before.successor is None or after.successor == before.successor),
-                "file rewrap successor not confirmed",
-            )
+            native.confirm_file_rewrap(before, after, publishing=publishing)
             self._reserve(ctx, pin, "file rewrap")
             check()
         if publishing:
@@ -1098,17 +940,8 @@ class Rewrap(ManagedAdapter):
                     "file rewrap cancellation changed",
                 )
                 check()
-                require(
-                    table.rewrap_key(
-                        "file",
-                        self.plan["key_id"],
-                        operator_secret=secret,
-                        operation_id=ctx.operation_id,
-                        cancel=True,
-                        timeout_ms=native.remaining_timeout_ms(ctx.deadline),
-                    )
-                    is True,
-                    "unexpected file rewrap cancellation result",
+                native.cancel_file_rewrap(
+                    table, self.plan, secret, ctx.operation_id, ctx.deadline
                 )
                 ctx.check()
             else:

@@ -250,7 +250,7 @@ pub fn bind(alloc: Allocator, backend: catalog.Backend, compiled: *const compile
     var input_compiled = compiled.*;
     input_compiled.statement = .{ .select = input_statement };
     const input = try alloc.create(describe.BoundStatement);
-    input.* = try describe.bindInternal(alloc, pinned_backend, &input_compiled, inferred);
+    input.* = try describe.bindProjectionInput(alloc, pinned_backend, &input_compiled, inferred);
     for (builder.sorts.items) |sort| {
         for (sort.partition) |slot_| if (input.columns[slot_].type == .void) return error.SqlUndefinedFunction;
         for (sort.order) |slot_| if (input.columns[slot_].type == .void) return error.SqlUndefinedFunction;

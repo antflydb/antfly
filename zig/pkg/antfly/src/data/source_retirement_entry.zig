@@ -16,6 +16,7 @@
 //! Source attempt retirement has its own activated Raft envelope. It is
 //! never an empty document batch and never manufactures document history.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const descriptor = @import("../storage/kernel_owner_descriptor.zig");
 const local = @import("antfly_local_sources");
 pub const wire = local.storage_source_scope_retirement_ordered;
@@ -73,7 +74,7 @@ pub fn decodeValue(a: std.mem.Allocator, value: std.json.Value) !Owned {
     const owner = value.object.get("storage_owner").?;
     if (owner != .object) return error.InvalidReplicatedBatch;
     for ([_][]const u8{ "lsm_root_generation", "identity", "schema_json", "indexes_json", "initial_range", "table_storage" }) |name| if (!owner.object.contains(name)) return error.InvalidReplicatedBatch;
-    var parsed = try std.json.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     errdefer parsed.deinit();
     try parsed.value.validate();
     const command = try local.storage_source_scope_retirement.encodeCommand(a, parsed.value.source_retirement);

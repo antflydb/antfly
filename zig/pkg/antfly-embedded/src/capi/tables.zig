@@ -18,6 +18,7 @@
 const h = @import("handles.zig");
 const api = @import("db.zig");
 const std = h.std;
+const stable_sort = @import("../common/stable_sort.zig");
 const catalog = @import("../storage/lite/embedded_catalog.zig");
 const protected = @import("protected_tables.zig");
 pub const catalog_key = catalog.key;
@@ -214,7 +215,7 @@ fn persist(handle: *h.Handle) !void {
         const table = iterator.next().?;
         record.* = .{ .name = table.key_ptr.*, .id = table.value_ptr.*, .protection = if (handle.protected_records.get(table.value_ptr.*)) |policy| policy.value else null };
     }
-    std.mem.sort(Record, records, {}, struct {
+    stable_sort.sort(Record, records, {}, struct {
         fn less(_: void, a: Record, b: Record) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
@@ -223,7 +224,7 @@ fn persist(handle: *h.Handle) !void {
     defer handle.alloc.free(reservations);
     var pending = handle.pending_enrollments.valueIterator();
     for (reservations) |*reserved| reserved.* = pending.next().?.value;
-    std.mem.sort(catalog.Reservation, reservations, {}, struct {
+    stable_sort.sort(catalog.Reservation, reservations, {}, struct {
         fn less(_: void, left: catalog.Reservation, right: catalog.Reservation) bool {
             return left.protection.policy.table_id < right.protection.policy.table_id;
         }
@@ -1244,11 +1245,7 @@ pub fn antfly_db_list_tables_json(ptr: ?*anyopaque, out: *h.capi.Buffer) callcon
     names[0] = "default";
     var iterator = handle.embedded_table_records.keyIterator();
     for (names[1..]) |*name| name.* = iterator.next().?.*;
-    std.mem.sort([]const u8, names, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    @import("../storage/sort_strings.zig").sort(names);
     out.* = api.stringifyJson(names) catch |err| return h.capi.mapErrorContext(err, @src().fn_name);
     return .ok;
 }

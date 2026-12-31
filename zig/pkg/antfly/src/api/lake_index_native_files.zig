@@ -17,6 +17,7 @@
 //! port. Each independently authenticated block is shared by the lake cache;
 //! authorization, cancellation, and reader leases remain query-owned.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -319,7 +320,7 @@ pub fn checkpointExtents(out: A, checkpoint: *const local.storage_lsm_backend.Ba
     return result;
 }
 pub fn sortExtents(extents: []Extent) void {
-    std.mem.sort(Extent, extents, {}, struct {
+    stable_sort.sort(Extent, extents, {}, struct {
         fn less(_: void, l: Extent, r: Extent) bool {
             return std.mem.lessThan(u8, l.path, r.path);
         }
@@ -403,7 +404,7 @@ pub fn publishCheckpoint(a: A, out: A, checkpoint: *const local.storage_lsm_back
         const size = try checkpoint.storage.fileSize(physical);
         file.* = try publishPrefix(a, out, checkpoint.storage, physical, relative, size, store, cancellation, budget, reuse);
     }
-    std.mem.sort(File, files, {}, struct {
+    stable_sort.sort(File, files, {}, struct {
         fn less(_: void, l: File, r: File) bool {
             return std.mem.order(u8, l.path, r.path) == .lt;
         }
@@ -441,7 +442,7 @@ pub fn publishCheckpointPaged(a: A, checkpoint: *const local.storage_lsm_backend
             file = try native_directory.pageFile(a, out, store, prior.domain, file, token, budget.work);
             change.* = .{ .path = file.path, .file = file };
         }
-        std.mem.sort(native_directory.FileChange, changes, {}, struct {
+        stable_sort.sort(native_directory.FileChange, changes, {}, struct {
             fn less(_: void, left: native_directory.FileChange, right: native_directory.FileChange) bool {
                 return std.mem.lessThan(u8, left.path, right.path);
             }
@@ -487,7 +488,7 @@ pub fn publishFiles(a: A, out: A, source: Storage, source_root: []const u8, path
         }
         file.* = .{ .path = try out.dupe(u8, path), .bytes = size, .chunks = chunks };
     }
-    std.mem.sort(File, files, {}, struct {
+    stable_sort.sort(File, files, {}, struct {
         fn less(_: void, left: File, right: File) bool {
             return std.mem.order(u8, left.path, right.path) == .lt;
         }
@@ -1339,7 +1340,7 @@ pub const Overlay = struct {
             };
             try names.put(a, copy_name, {});
         }
-        std.mem.sort([]u8, result.items, {}, struct {
+        stable_sort.sort([]u8, result.items, {}, struct {
             fn less(_: void, l: []u8, r: []u8) bool {
                 return std.mem.order(u8, l, r) == .lt;
             }
@@ -1828,6 +1829,15 @@ test "external lake protected filesystem artifacts seal staged uploads and authe
     });
     var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key };
     const config = Fs.Protection{ .provider = ring.provider(), .owner = "tenant/42/lake" };
+    const policy: Fs.DirectoryPolicy = .{ .managed = .{ .io = io, .config = config } };
+    try std.testing.expectError(error.FileNotFound, Fs.openDirectory(a, root, policy, .existing));
+    // Interrupted and plaintext roots must use an explicit migration. Opening
+    // the store must never install an envelope over existing bytes.
+    try dir.dir.createDir(io, "empty", .default_dir);
+    const empty = try std.fs.path.join(a, &.{ parent, "empty" });
+    defer a.free(empty);
+    try std.testing.expectError(error.FileNotFound, Fs.openDirectory(a, empty, policy, .open_or_create));
+    try std.testing.expectError(error.InvalidArtifactStoreOptions, Fs.openDirectory(a, root, .{ .provider_inventory = empty }, .open_or_create));
     const payload = try a.alloc(u8, 300001);
     defer a.free(payload);
     @memset(payload, 57);
@@ -1835,7 +1845,7 @@ test "external lake protected filesystem artifacts seal staged uploads and authe
     @memcpy(payload[4098..][0..marker.len], marker);
     const scope = stores.UploadScope{ .domain = @splat(3), .attempt = @splat(4) };
     var meta = blk: {
-        var fs = try Fs.createProtected(a, root, config);
+        var fs = try Fs.openDirectory(a, root, policy, .open_or_create);
         defer fs.deinit();
         var store = fs.artifactStore();
         for ([_][]const u8{ "", "small", payload }) |bytes| {
@@ -1849,9 +1859,11 @@ test "external lake protected filesystem artifacts seal staged uploads and authe
     };
     defer meta.deinit(a);
     try std.testing.expectError(error.PathAlreadyExists, Fs.createProtected(a, root, config));
-    try std.testing.expectError(error.ArtifactKeyRequired, Fs.initExisting(a, root));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.openDirectory(a, root, .plaintext, .existing));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.openDirectory(a, root, .plaintext, .open_or_create));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.openDirectory(a, root, .{ .provider_inventory = empty }, .existing));
     try std.testing.expectError(error.CorruptInput, Fs.openProtected(a, root, .{ .provider = ring.provider(), .owner = "tenant/43/lake" }));
-    var fs = try Fs.openProtected(a, root, config);
+    var fs = try Fs.openDirectory(a, root, policy, .existing);
     defer fs.deinit();
     try std.testing.expectEqualStrings("a", fs.keyDependency().?.key_id);
     var store = fs.artifactStore();

@@ -18,6 +18,7 @@
 //! preventing silent cross-generation score mixing.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const metric_segment = @import("../graph_metric_segment/mod.zig");
 const graph_mod = @import("antfly_local_sources").graph_graph;
@@ -708,7 +709,7 @@ fn candidateOrderValidatedScopedAlloc(alloc: Allocator, session: *runtime_mod.Qu
             };
         }
     };
-    std.mem.sort(u32, order, Order{ .ids = node_ids, .heads = heads, .prefix = prefix_len }, Order.less);
+    stable_sort.sort(u32, order, Order{ .ids = node_ids, .heads = heads, .prefix = prefix_len }, Order.less);
     try session.checkCancellation();
     return .{ .rows = order, .memory = memory.split(node_ids.len * @sizeOf(u32)) };
 }
@@ -796,7 +797,7 @@ pub fn benchmarkCandidatePlanningAlloc(alloc: Allocator, session: *runtime_mod.Q
             const rows = try alloc.alloc(Pending, node_ids.len);
             map.* = rows;
             for (node_ids, rows, 0..) |id, *row, i| row.* = .{ .block = routing.findIndex(id) orelse return error.InvalidBenchmarkResult, .row = i };
-            std.mem.sort(Pending, rows, {}, Pending.less);
+            stable_sort.sort(Pending, rows, {}, Pending.less);
             for (rows) |row| sum +%= row.row * 31 + row.block;
         }
     } else {

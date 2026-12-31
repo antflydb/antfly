@@ -18,6 +18,7 @@
 //! because they have no generated-enrichment request. A node is a requirement,
 //! never proof that its effects have been accepted or its scope set is closed.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const inventory = @import("artifact_inventory.zig");
 const publication = @import("artifact_publication.zig");
 const types = @import("types.zig");
@@ -322,7 +323,7 @@ fn compileWithChildren(alloc: std.mem.Allocator, catalog: publication.Digest, te
         node.target_table = try a.dupe(u8, node.target_table);
         node.id = node.digest();
     }
-    std.mem.sort(Node, nodes[0..next], {}, struct {
+    stable_sort.sort(Node, nodes[0..next], {}, struct {
         fn less(_: void, left: Node, right: Node) bool {
             // Only a blocked unit requirement can dispatch missing unit jobs.
             // Visiting a dependent vector or projection first can permanently
@@ -373,7 +374,7 @@ fn compileWithChildren(alloc: std.mem.Allocator, catalog: publication.Digest, te
         const next_entry = root_iterator.next() orelse return error.ArtifactCatalogCorrupt;
         entry.* = .{ .name = next_entry.key_ptr.*, .scope = next_entry.value_ptr.* };
     }
-    std.mem.sort(RootEntry, root_entries, {}, struct {
+    stable_sort.sort(RootEntry, root_entries, {}, struct {
         fn less(_: void, left: RootEntry, right: RootEntry) bool {
             return std.mem.order(u8, left.name, right.name) == .lt;
         }

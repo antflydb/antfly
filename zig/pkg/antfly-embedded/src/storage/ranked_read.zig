@@ -17,6 +17,7 @@
 //! physical owner sees the DB and its transaction. The caller holds the
 //! database lease and the prepared request until release.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const types = @import("db/types.zig");
 const callbacks = @import("../runtime_callback_abi.zig");
 const Allocator = std.mem.Allocator;
@@ -77,7 +78,7 @@ pub const Read = struct {
             const canonical = try artifact_ids.artifactPublicIdAlloc(a, ref);
             defer a.free(canonical);
             if (!std.mem.eql(u8, self.id, canonical)) return error.InvalidChunkArtifact;
-            const parsed = try std.json.parseFromSlice(struct { _hierarchy_unit_revision_token: []const u8 }, a, self.envelope, .{});
+            const parsed = try record_reader.parseFromSlice(struct { _hierarchy_unit_revision_token: []const u8 }, a, self.envelope, .{});
             defer parsed.deinit();
             if (parsed.value._hierarchy_unit_revision_token.len == 0) return error.InvalidChunkArtifact;
         }

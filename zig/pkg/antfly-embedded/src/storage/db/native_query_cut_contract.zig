@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Namespace = @import("doc_identity_namespace.zig").Namespace;
 pub const ttl_ms: u64 = 300_000;
 pub const max_ttl_ms: u64 = std.time.ms_per_hour;
@@ -104,7 +105,7 @@ fn bindValue(a: std.mem.Allocator, value: *std.json.Value, group_id: u64) !bool 
     if (value.* != .object) return false;
     if (value.object.getPtr("_native_cut")) |input| {
         const bytes = try std.json.Stringify.valueAlloc(a, input.*, .{});
-        const cut = try std.json.parseFromSliceLeaky(Request, a, bytes, .{});
+        const cut = try record_reader.parseFromSliceLeaky(Request, a, bytes, .{});
         if (!cut.create or cut.cover.len == 0) return false;
         const selected = try cut.forGroup(group_id);
         input.* = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, selected, .{}), .{});

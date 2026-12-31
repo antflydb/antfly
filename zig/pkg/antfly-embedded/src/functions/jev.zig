@@ -16,6 +16,7 @@
 //! Jev's image transport follows the official TypeSafe SDK: a JSON `request`
 //! multipart part, an assets map, and one binary part per referenced image.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const d = @import("decisions.zig");
 const evidence = @import("decision_input.zig");
 
@@ -27,7 +28,7 @@ pub fn request(a: std.mem.Allocator, io: std.Io, cfg: d.DeciderConfig, input: d.
     var random: [16]u8 = undefined;
     io.random(&random);
     const boundary = try std.fmt.allocPrint(a, "antfly-{s}", .{std.fmt.bytesToHex(random, .lower)});
-    var root = try std.json.parseFromSliceLeaky(d.Json, a, try d.wireRequest(a, cfg, "", questions), .{});
+    var root = try record_reader.parseFromSliceLeaky(d.Json, a, try d.wireRequest(a, cfg, "", questions), .{});
     var state: d.Json = .{ .array = std.array_list.Managed(d.Json).init(a) };
     var assets = d.jsonObject();
     const Part = struct { header: []const u8, bytes: []const u8 };

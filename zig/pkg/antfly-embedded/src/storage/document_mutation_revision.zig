@@ -17,6 +17,7 @@
 //! Revisions advance atomically with mutations, independently of TTL clocks.
 //! Keep tombstones after deletion to reject delete/reinsert ABA.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const keys = @import("internal_keys.zig");
 const projection = @import("document_projection.zig");
 const value_identity = @import("source_value_identity.zig");
@@ -158,7 +159,7 @@ pub fn loadWindowWithRevisions(txn: anytype, a: std.mem.Allocator, physical: []c
         entries[i * 2] = .{ .key = combined, .row = i, .kind = .combined };
         entries[i * 2 + 1] = .{ .key = ttl, .row = i, .kind = .timestamp };
     }
-    std.mem.sort(Entry, entries, {}, Entry.less);
+    stable_sort.sort(Entry, entries, {}, Entry.less);
     var sorted: [128][]const u8 = undefined;
     var values: [128]?[]const u8 = undefined;
     var count: usize = 0;

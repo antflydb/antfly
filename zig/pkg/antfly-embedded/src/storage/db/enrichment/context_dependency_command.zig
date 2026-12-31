@@ -34,6 +34,7 @@
 //! command that deletes them in the same commit.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const store = @import("context_dependency_store.zig");
@@ -620,7 +621,7 @@ pub fn rebuildIntentKeyAlloc(alloc: Allocator, rebuild: Command.Rebuild) ![]u8 {
 
 /// Decode a stored rebuild intent (JSON of `Command.Rebuild`, hex fields).
 pub fn decodeRebuildIntentAlloc(alloc: Allocator, value: []const u8) !struct { artifact: []u8, doc_key: []u8 } {
-    const parsed = try std.json.parseFromSlice(Command.Rebuild, alloc, value, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(Command.Rebuild, alloc, value, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const artifact = try unhexAlloc(alloc, parsed.value.artifact);
     errdefer alloc.free(artifact);

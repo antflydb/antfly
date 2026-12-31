@@ -16,6 +16,7 @@
 //! Publication-owned ordered endpoints. Unknown/mixed layouts withdraw the
 //! complete-cover proof; historical publications retain ordinary routing.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const corpus = @import("lake_index_native_text.zig");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
 const Bound = @import("lake_index_sort_bounds.zig").Bound;
@@ -190,7 +191,7 @@ pub fn reduce(a: A, entries: []const tree.Entry, height: u8) ![]u8 {
 }
 pub fn decode(a: A, bytes: []const u8) !Record {
     if (bytes.len <= 32) return error.InvalidNativeLakeTextCorpus;
-    const record = try std.json.parseFromSliceLeaky(Record, a, bytes[32..], .{});
+    const record = try record_reader.parseFromSliceLeaky(Record, a, bytes[32..], .{});
     if (!std.mem.eql(u8, bytes[0..32], &try layout(a, record.bound))) return error.InvalidNativeLakeTextCorpus;
     return record;
 }

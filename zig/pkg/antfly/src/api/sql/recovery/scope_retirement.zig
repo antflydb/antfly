@@ -16,6 +16,7 @@
 //! Public ancestor DROP retains one admission query. Recovery observes its
 //! native outcome; it never resubmits a name-based DROP or starts a new job.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const contract = local.system_catalog_domain.scope_retirement;
@@ -90,7 +91,7 @@ fn applyObservation(token: Token, observed: wire.Observation, result: *catalog.C
 }
 fn observe(server: *http.ApiHttpServer, context: Context, a: A, token: Token, result: *catalog.CatalogOperationReceipt) !void {
     const response = try server.source.systemCatalog(a, context, .{ .scope_retirement_observation = token.query });
-    try applyObservation(token, try std.json.parseFromSliceLeaky(wire.Observation, a, response, .{}), result);
+    try applyObservation(token, try record_reader.parseFromSliceLeaky(wire.Observation, a, response, .{}), result);
 }
 pub fn recoverIfScope(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, input: Context, a: A, encoded: []const u8) !?catalog.CatalogOperationReceipt {
     if (encoded.len == 0 or encoded.len > @import("catalog_recovery.zig").max_token_bytes) return error.InvalidSqlRecoveryToken;
@@ -100,9 +101,9 @@ pub fn recoverIfScope(server: *http.ApiHttpServer, identity: ?http.Authenticated
     const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSqlRecoveryToken;
     const bytes = try scratch.alloc(u8, size);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const header = std.json.parseFromSliceLeaky(struct { version: u8 }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
+    const header = record_reader.parseFromSliceLeaky(struct { version: u8 }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version != 12) return null;
-    const token = try std.json.parseFromSliceLeaky(Token, scratch, bytes, .{});
+    const token = try record_reader.parseFromSliceLeaky(Token, scratch, bytes, .{});
     try token.validate();
     try authorize(server, identity, scratch, token.kind, token.database, token.name);
     const owned = try a.dupe(u8, encoded);
@@ -155,7 +156,7 @@ fn executeScope(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
         if (ddl.conditional and err == (if (namespace_drop) error.NamespaceNotFound else error.DatabaseNotFound)) return .{};
         return err;
     };
-    const manifest = try std.json.parseFromSliceLeaky(contract.Manifest, a, body, .{});
+    const manifest = try record_reader.parseFromSliceLeaky(contract.Manifest, a, body, .{});
     if (manifest.scope.kind != scope_kind or
         !std.mem.eql(u8, manifest.scope.database.name, target_database) or
         (namespace_drop and (manifest.scope.namespace == null or !std.mem.eql(u8, manifest.scope.namespace.?.name, ddl.name.table) or !std.meta.eql(manifest.scope.namespace.?.sql_temporary_owner, captured_owner))) or
@@ -163,7 +164,7 @@ fn executeScope(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
         !manifest.creator.eql(actor.session_user) or manifest.force != ddl.force) return error.InvalidSqlBackendResponse;
     var selected = manifest.retiringTables();
     while (selected.next()) |table| {
-        const record = try std.json.parseFromSliceLeaky(local.common_topology_records.TableRecord, a, table.preimage, .{});
+        const record = try record_reader.parseFromSliceLeaky(local.common_topology_records.TableRecord, a, table.preimage, .{});
         var schema = try local.schema_mod.parseValidatedTableSchema(a, if (record.schema_json.len == 0) "{}" else record.schema_json);
         defer schema.deinit(a);
         // Validate the complete physical capability footprint before admitting
@@ -192,7 +193,7 @@ fn executeScope(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
         error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return .{ .catalog_receipt = result },
         else => return err,
     };
-    const admitted = std.json.parseFromSliceLeaky(wire.Observation, a, response, .{}) catch return .{ .catalog_receipt = result };
+    const admitted = record_reader.parseFromSliceLeaky(wire.Observation, a, response, .{}) catch return .{ .catalog_receipt = result };
     if (admitted.outcome) |outcome| if (outcome.result == .rejected) return outcome.result.rejected.toError();
     try applyObservation(token, admitted, &result);
     const time = @import("antfly_platform").time;

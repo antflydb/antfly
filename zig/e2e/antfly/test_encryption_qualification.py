@@ -17,6 +17,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 
 import pytest
 
@@ -49,8 +50,21 @@ def _marks(backend):
 def test_replication_encryption_lifecycle(request, monkeypatch, backend, mode):
     with encrypted_disk("replication-migration", size_gib=8) as (work, offline):
         assert work.is_mount()
-        result = qualify(work, offline, monkeypatch, backend, mode)
-    record_volume_evidence(request)
+        remounted = False
+
+        @contextmanager
+        def cold_reopen():
+            nonlocal remounted
+            assert not remounted and work.is_mount()
+            with offline():
+                assert not work.is_mount()
+                yield
+            assert work.is_mount()
+            remounted = True
+
+        result = qualify(work, cold_reopen, monkeypatch, backend, mode)
+        assert remounted, "migration did not recover across a volume remount"
+    record_volume_evidence(request, migration_remount=True)
     request.node.user_properties.append(
         ("encryption_migration", json.dumps(result, sort_keys=True))
     )

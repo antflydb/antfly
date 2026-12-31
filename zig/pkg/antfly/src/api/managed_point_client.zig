@@ -15,6 +15,7 @@
 
 //! Coordinator transport for the exact voters selected by the metadata cut.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ops = @import("managed_point_operations.zig");
 const birth = @import("../metadata/managed_table_birth.zig");
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
@@ -122,7 +123,7 @@ pub const Client = struct {
             return responseFailure(response.status);
         }
         if (!std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) return error.ManagedWriteOutcomeUnknown;
-        const decoded = std.json.parseFromSlice(ops.WriteReceipt, a, response.body, .{}) catch return error.ManagedWriteOutcomeUnknown;
+        const decoded = record_reader.parseFromSlice(ops.WriteReceipt, a, response.body, .{}) catch return error.ManagedWriteOutcomeUnknown;
         defer decoded.deinit();
         if (decoded.value.term == 0 or decoded.value.index == 0) return error.ManagedWriteOutcomeUnknown;
         if (request.operation != null) {

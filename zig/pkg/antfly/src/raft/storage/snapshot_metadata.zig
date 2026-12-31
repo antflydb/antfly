@@ -16,6 +16,7 @@
 //! Immutable original Raft snapshot metadata. This is an archive identity,
 //! never the current configuration, a quorum proof, or installation authority.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 pub const Metadata = @import("raft_engine").core.types.SnapshotMetadata;
 pub const max_members_per_set = 1024;
 
@@ -36,7 +37,7 @@ pub fn digest(group: u64, metadata: Metadata) ![32]u8 {
     for ([_][]const u64{ conf.voters, conf.voters_outgoing, conf.learners, conf.learners_next }) |members| {
         if (members.len > max_members_per_set) return error.InvalidSnapshotRetention;
         @memcpy(scratch[0..members.len], members);
-        std.mem.sort(u64, scratch[0..members.len], {}, std.sort.asc(u64));
+        stable_sort.sort(u64, scratch[0..members.len], {}, std.sort.asc(u64));
         for (scratch[0..members.len], 0..) |node, i| if (node == 0 or (i > 0 and scratch[i - 1] == node)) return error.InvalidSnapshotRetention;
         std.mem.writeInt(u64, &encoded, members.len, .little);
         hash.update(&encoded);

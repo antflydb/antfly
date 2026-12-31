@@ -70,10 +70,14 @@ on the same candidate before promoting it.
 | [Hourly comparison](published-search-reads-evidence.md#hourly-sentinel-and-the-six-rejected-trials) | All six trials failed the final sentinel because the harness changed the write destination. The small control now observes both changed histograms. A moving baseline invalidates the series. | Repeat on the integrated candidate with clean machine and timing records, including the final indexed write. |
 | [Recovery owner](published-search-reads-evidence.md#follow-up-recovery-on-main) | cbb802bdf1 stopped the stale worker before retirement and allowed the owner to resume. | Repeat lost replies and successor races with both quorum protocols. |
 | [Vote read](published-search-reads-evidence.md#lost-vote-observation) | A dropped reply produced HTTP 500. Both trials on fb8fee26a3 recovered the identical vote from a surviving voter under one client submission. | Verify the full suite with that fault active. |
-| [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | c05aa09e80 rejected a valid reparent after a cycle. Both backends reproduced the forced refusal. | Require one POST and the same catalog fence and read controls on the repeated evidence read. |
-| [Follower delivery](published-search-reads-evidence.md#resolving-a-decision-during-dag-installation) | On c05aa09e80 all 16 common adapter cases passed. The extended suite passed 77 of 79 cases. | Release the prepared follower after declaring a DAG, live and after restart. Preserve the original graph, retire the commit and reject the cycle without exposing keys. |
-| [Provider checks](published-search-reads-evidence.md#sources-and-viewer-checks) | All twelve native Sources tests passed on c05aa09e80. | Run the client and server from one build and verify live permissions independently. |
+| [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | On 711cd51df3 both protocols recovered the forced busy read under one POST. | Require the same catalog fence and read controls on the release build. |
+| [Delivery](published-search-reads-evidence.md#recovery-and-graph-integrity) | All 81 public checks passed on a4179b8098, including reparenting and all 16 shared cases. Two additional lost cleanup replies passed separately on the same server. | Require all 83 together on the final binary. Preserve exact outcomes through PREPARE, delivery, release and handoff reply loss without inventing a receipt. |
+| [Graph policy](published-search-reads-evidence.md#recovery-and-graph-integrity) | All 25 graph, repair and journal tests passed on a4179b8098, including both previously failing rollbacks. | Repeat with the complete release ladder. Require continued replay after cleanup and eventual reclamation after successful replacement. |
+| [Provider checks](published-search-reads-evidence.md#inference-free-clients) | On 15547fd5bf the four failing knowledge reads, 375 concurrent Lite reads and both restart probes passed. Local storage passed all 597 Sources cases. | Close the separate [Lite retained snapshot failure](published-search-reads-evidence.md#lite-resolver-and-catalog-reads) in the full suite. Verify live permissions and revocation. |
+| [Readiness](published-search-reads-evidence.md#ready-readers-and-close-delivery) | All 170 ranked cases and both catalog timing and admission checks passed on a4179b8098. | Bound retries after unrelated notifications and preserve ready order under load. |
+| [Earlier comparison](published-search-reads-evidence.md#optimized-paired-hourly-diagnostic) | Two clean a4179b8098 trials met the new latency limits. Both builds showed rising median commits. A separate diagnostic missed drain confirmation by 0.6 s. | Run the six-trial series on the final binary. Check every slot, same-size commit drift, resource recovery and two successive clean drain samples within 30 s. |
 | [Measurement](published-search-reads-evidence.md#optimized-native-main-comparison) | Three consecutive candidate trials met the release limits with 22,887 correct reads, nine missed slots and 3,600 confirmed replacements. Median commit latency rose on both arms. | Attribute the increase. Repeat on the final tree with the balanced, read-only, saturation, reclamation and slow-reader controls. |
+| [SQL session ownership](published-search-reads-evidence.md#sql-session-ownership) | Test terminal persistence and ACK delivery against the original admitted owner. | Verify public COMMIT and replay under owner replacement on the exact release revision. |
 
 See [earlier public checks](published-search-reads-evidence.md#earlier-public-recovery-and-placement-checks)
 for failover and topology results. The earlier [medium 504 and ambiguous metadata outcomes](published-search-reads-evidence.md#main-run-2127k4)
@@ -282,17 +286,59 @@ from the candidate checkout with an unused output path in that worktree.
 uv run --frozen --project zig/e2e/antfly python \
   scripts/ci/zig-statement-compare.py ../bench-main \
   zig/.zig-cache/statement-paced --native-main --size release \
-  --reader-period-ms 100
+  --reader-period-ms 100 --release-series
 ```
 
 The comparison builds each revision serially with `--release=fast`,
 `-Dlocal-inference=false -Dstatement-terminal-trace=false -Dstrip=true -j1`.
 Both servers omit the unused local model runtime. Each trial uses a
-new data directory and the candidate's fixture. The release order
-is main, candidate, candidate, main. Both arms must prove native
-coverage, revision progress, correct buckets and complete admission
-clocks. A control above a latency target still measures the baseline.
-The engineering targets apply to the candidate. Never pool the repeats.
+new data directory and the candidate's fixture. The default order is main,
+candidate, candidate, main. `--release-series` adds a third candidate
+and a final main trial in the same invocation. Each trial must prove native
+coverage, revision progress, correct buckets and complete admission clocks.
+A slow control still measures the baseline. Only the candidates must pass
+the absolute limits. Reject a failed or contaminated series intact. Never
+pool the repeats or substitute a later trial for a failed one.
+
+The manifest preserves the engineering observations in `metrics`.
+Each trial's `release` replays the same raw request clocks at the release
+limits. Require the 100 ms limit for the normal stream including fallback,
+200 ms for forced scans and 75 ms for fixed 3:1 admission. Check both issued
+requests and scheduled deadlines, including dispatch delay. Replay each
+reader's own slots across all routes. A different idle reader cannot cover
+a missed slot. Use client validation completion for throughput and HTTP
+delivery for the overlap with confirmed writes. Require both materialized
+and exact reads to observe advancing data during that overlap. The
+`three_clean_candidates` result covers timing and workload validity.
+`performance_review` stays pending for the comparison against main,
+within-run drift and independent resource checks.
+
+```sh
+uv run --frozen --project zig/e2e/antfly python \
+  scripts/ci/zig-statement-latency.py \
+  zig/.zig-cache/statement-paced/manifest.json --window 200
+uv run --frozen --project zig/e2e/antfly python \
+  scripts/ci/zig-statement-latency.py --compare \
+  zig/.zig-cache/statement-paced/manifest.json --window 200
+```
+
+Check write latency by batch size and read latency by route in each
+200-replacement window. Assign reads by the last confirmed replacement
+at dispatch. Preserve the matching admission, delivery and validation times
+of slow requests. Earlier reports without read start times support whole-run
+read analysis only. Replaying a report never changes its original verdict.
+For commit diagnosis use a separate run with `ANTFLY_COMPARISON_DEBT=1`
+and `ANTFLY_SLOW_OPERATION_MS=0`. The median and p99 samples report
+matched clocks only when one transaction can be paired with its write.
+Check whether the critical worker was applying the mutation or waiting for
+index visibility. Nested timings overlap. Missing clocks stay absent.
+
+On a shared build host, replace `--release-series` with `--build-main-only`
+to reserve one build slot for the control. Its output has no timings.
+From the qualified candidate, choose a new output path and pass
+`--reuse-main CONTROL_DIRECTORY`. This checks the control's source,
+host, toolchain, flags and binary digest, builds the candidate and
+runs the requested trials. Any change to `origin/main` requires a new control.
 
 For paced trials both arms use the same client and monotonic origin.
 Each reader waits on its own selector. The final write closes a shared
@@ -346,15 +392,18 @@ report any fallback separately. These short runs are diagnostics.
 The release ladder also runs a separate traced convergence workload
 with 120,000 rows and 1,200 replacements. Require every decision to retire
 and two independent debt-free observations within 30 seconds of the last
-receipt. Exclude those probes from the timing comparison.
+receipt. Check both pending flushes and retired immutables still held by
+readers. Record obsolete paths by pin or retry reason. The component suite
+also releases exact readers out of order and verifies reclamation while
+newer readers remain active. Exclude these probes from timed trials.
 
 Use a clean `origin/main` checkout as the control.
 A commit ID is only a diagnostic control. Reuse requires a matching base
 ref, commit, platform and binary provenance.
 
-Use `--size release --reader-period-ms 100` for the paced latency gate.
-Omit the period for the separate saturation run. Both enforce the p99
-targets. Report all measured durations. For a release comparison, each
+Use `--size release --reader-period-ms 100 --release-series` for the paced gate.
+Omit the period and series flag for the separate saturation run. Both enforce
+the release p99 limits. Report all measured durations. For a release comparison, each
 population must contain enough replies to distinguish the nearest p99
 rank from the maximum rank (at least 100 per repeat). This establishes rank
 resolution. Statistical confidence requires additional evidence. A busy server
@@ -412,7 +461,7 @@ Record four p99 targets for acquisition, materialized requests, forced
 scans and confirmed full-index writes. Report ordinary requests including
 scan fallback separately. Require a verified accelerated response before
 the last write completes on every arm. A release comparison requires
-both repeats of each control to cover ordinary, accelerated and forced
+every repeat of each control to cover ordinary, accelerated and forced
 reads and every confirmed write. Legacy servers may lack the internal
 admission timer. The manifest lists missing comparisons separately
 from target misses. A normal request may fall back during replay
@@ -432,6 +481,16 @@ response has been encoded. It separates reader checks, local authority,
 current policy and pin release. Missing values indicate unmeasured stages.
 The full post-execution interval can also include encoding, caller
 authorization, delivery and cleanup.
+
+With `ANTFLY_SLOW_OPERATION_MS=0`, the public binding also reports
+`preparation.catalog`. Compare RPC attempts and total RPC time with
+the accepted catalog owner's local durations for identity validation,
+the metadata barrier, projection and encoding. Apply wait is a subset
+of projection. Count it only when the owner supplied a sample. Rejected
+peers contribute to transport time but cannot supply accepted owner
+timings. If no peer supplied a complete profile, leave the missing clocks
+unknown. Neither peer clocks nor elapsed durations authorize a read.
+Record this diagnostic separately from a tracing-disabled comparison.
 
 The diagnostic report groups terminal events in `logged_execution` by
 the route that supplied the result. Each successful sample partitions its

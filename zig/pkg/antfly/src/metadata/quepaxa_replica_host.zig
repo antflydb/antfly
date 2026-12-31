@@ -15,6 +15,7 @@
 
 //! Owns the storage and peer registration of one QuePaxa metadata replica.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
@@ -78,6 +79,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         router: *Router,
         owns_router: bool,
         registration: Router.Registration,
+        // WAL maintenance needs the selected directory. Donor reads use
+        // the verified file held by the peer.
         snapshot_dir: ?std.Io.Dir,
 
         pub fn open(a: std.mem.Allocator, io: std.Io, profile: Profile, node: u64, peers: anytype, root: []const u8, key: [32]u8, context: ?*anyopaque) !*Self {
@@ -107,7 +110,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 member.* = peer.node_id;
                 try self.resolver.upsert(profile.group, peer.node_id, &.{.{ .protocol = .http, .address = peer.raft_url }});
             }
-            std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+            stable_sort.sort(u64, &members, {}, comptime std.sort.asc(u64));
             const cfg: Log.Config = .{ .node = node, .group = profile.group, .members = members, .epoch = 1, .ordered_membership = true, .incarnation = profile.incarnation, .application = Application.id };
             const parent_path = std.fs.path.dirname(root) orelse ".";
             if (profile.mode == .provision) try fs.createDirPathPortable(io, parent_path);
@@ -144,6 +147,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer if (@hasDecl(Voter, "deinit")) self.voter.deinit();
             self.snapshot_dir = null;
             errdefer if (self.snapshot_dir) |dir| dir.close(io);
+            errdefer self.voter.peer.selectCatalogSnapshot(null);
             if (catalog_checkpoints) {
                 if (generation) |selected| try self.recoverCatalogCheckpoint(selected, key);
                 if (profile.compact_after_entries) |threshold| {
@@ -158,10 +162,6 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                             generation = next;
                         }
                     }
-                }
-                if (generation) |selected| {
-                    self.snapshot_dir = try selected.openDir(io, self.genesis.dir);
-                    self.voter.peer.voter_snapshot_dir = self.snapshot_dir;
                 }
                 try voter_wal.Generation.reclaimSuperseded(generation, io, self.genesis.dir);
             }
@@ -179,6 +179,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         pub fn deinit(self: *Self) void {
             self.registration.unmount() catch unreachable;
             self.voter.peer.closeVoterSnapshotTransfers();
+            self.voter.peer.selectCatalogSnapshot(null);
             self.deinitOwnedRouter();
             if (@hasDecl(Voter, "deinit")) self.voter.deinit();
             self.http.deinit();
@@ -242,6 +243,34 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
 
         pub const WalRecovery = enum { healthy, waiting, reopened };
 
+        /// Slot zero is the selected file, followed by one transfer slot
+        /// per voter. Match the sender's transfer-before-peer lock order.
+        /// No descriptor borrows an opener or outlives its copied member.
+        pub fn catalogSnapshotEnvelopes(self: *Self) ![voters + 1]?metadata_snapshot.FileReceipt {
+            const peer = &self.voter.peer;
+            const io = self.genesis.io;
+            var locked: usize = 0;
+            defer for (peer.voter_snapshot_transfers[0..locked]) |*transfer| transfer.mutex.unlock(io);
+            for (&peer.voter_snapshot_transfers) |*transfer| {
+                try transfer.mutex.lock(io);
+                locked += 1;
+            }
+            try peer.mutex.lock(io);
+            defer peer.mutex.unlock(io);
+            if (!self.journal_open or self.log.store.poisoned or
+                (self.snapshot_dir != null) != (peer.catalog_snapshot != null))
+                return error.CatalogWalSelectionUncertain;
+            var receipts: [voters + 1]?metadata_snapshot.FileReceipt = @splat(null);
+            if (peer.catalog_snapshot) |file| receipts[0] = file.envelope;
+            for (&peer.voter_snapshot_transfers, 1..) |*transfer, i| {
+                if (transfer.image) |image| switch (image.source) {
+                    .catalog => |file| receipts[i] = file.envelope,
+                    .data => return error.CatalogWalSelectionUncertain,
+                };
+            }
+            return receipts;
+        }
+
         /// Only the catalog maintenance worker can replace the journal.
         /// Keep the old log fenced throughout replay, including failures.
         pub fn recoverDiskFullCatalog(self: *Self, root: []const u8, key: [32]u8) !WalRecovery {
@@ -283,11 +312,14 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (replayed.store.last_lsn < prior_lsn or
                 !std.mem.eql(u8, &prior_prefix, &try replayed.prefixHash(prior_commit)))
                 return error.WrongApplicationHistory;
+            var source: ?*metadata_snapshot.SnapshotFile = null;
+            defer if (source) |file| file.release();
             if (generation) |selected| {
                 const dir = try selected.openDir(io, self.genesis.dir);
                 defer dir.close(io);
                 var image = try self.loadCatalogCheckpoint(dir, selected, key);
                 defer image.deinit();
+                source = image.source.retain();
             }
 
             try peer.mutex.lock(io);
@@ -298,6 +330,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (generation != null)
                 try replayed.confirmCompactedApplication(.{ .index = applied, .hash = try replayed.prefixHash(applied) });
 
+            if ((generation != null) != (peer.catalog_snapshot != null) or
+                (generation != null) != (self.snapshot_dir != null))
+                return error.CatalogWalSelectionUncertain;
+            peer.selectCatalogSnapshot(source);
             self.journal = journal;
             self.journal_open = true;
             self.log.exchangeVoterHistory(&replayed);
@@ -316,11 +352,19 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             return image;
         }
 
+        /// Take the directory and retain the authenticated file together.
+        /// Only called before router admission or under the peer mutex.
+        fn selectCatalogSnapshot(self: *Self, dir: std.Io.Dir, source: *metadata_snapshot.SnapshotFile) void {
+            self.voter.peer.selectCatalogSnapshot(source);
+            if (self.snapshot_dir) |prior| prior.close(self.genesis.io);
+            self.snapshot_dir = dir;
+        }
+
         /// The selector is synced before replacing the projection. A crash
         /// between them reopens the same candidate and retries the exact install.
         fn recoverCatalogCheckpoint(self: *Self, generation: voter_wal.Generation, key: [32]u8) !void {
             const dir = try generation.openDir(self.genesis.io, self.genesis.dir);
-            defer dir.close(self.genesis.io);
+            errdefer dir.close(self.genesis.io);
             var image = try self.loadCatalogCheckpoint(dir, generation, key);
             defer image.deinit();
             const group = self.log.config.group;
@@ -329,6 +373,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             try self.store.requireMetadataIncarnation(group, self.log.config.incarnation);
             const applied = try self.voter.catalog.appliedIndex(group);
             try self.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
+            self.selectCatalogSnapshot(dir, image.source);
         }
 
         /// Stage an online checkpoint from the applied catalog cut. Live
@@ -397,6 +442,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             }
             // Verify the staged file before it can replace the recovery root.
             var verified = try self.loadCatalogCheckpoint(dir, generation, key);
+            const source = verified.source.retain();
+            defer source.release();
             verified.deinit();
             const path = try generation.walPath(self.a, root);
             defer if (!installed) self.a.free(path);
@@ -413,15 +460,14 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
             try candidate.sync(true);
-            try self.publishLiveGenerationLocked(&publishing, generation, dir, path, &candidate, &rewrite.log, null);
+            try self.publishLiveGenerationLocked(&publishing, generation, dir, source, path, &candidate, &rewrite.log, null);
             installed = true;
             return true;
         }
 
         const ProjectionInstall = struct { bytes: []const u8, prior: ?[32]u8 };
 
-        fn publishLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, dir: std.Io.Dir, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
-            const io = self.genesis.io;
+        fn publishLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, dir: std.Io.Dir, source: *metadata_snapshot.SnapshotFile, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
             // Rename or projection application may already be durable when
             // an operation fails. Keep both generations and stop voting.
             self.selectLiveGenerationLocked(publishing, generation, projection, replacement) catch |err| {
@@ -439,9 +485,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.log.store.wal = &self.journal;
             replacement.store.wal = candidate;
             self.log.store.capacity_observer = .{ .ptr = self, .freeBytes = walFreeBytes };
-            if (self.snapshot_dir) |old| old.close(io);
-            self.snapshot_dir = dir;
-            self.voter.peer.voter_snapshot_dir = dir;
+            self.selectCatalogSnapshot(dir, source);
         }
 
         fn selectLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, projection: ?ProjectionInstall, replacement: *Log) !void {
@@ -544,7 +588,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (!try pinned.finishCatchUp(&self.log, &replacement)) return false;
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
-            try self.publishLiveGenerationLocked(&publishing, generation, dir, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
+            try self.publishLiveGenerationLocked(&publishing, generation, dir, image.source, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
             installed = true;
             return true;
         }

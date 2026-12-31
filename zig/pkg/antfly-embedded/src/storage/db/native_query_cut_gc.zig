@@ -15,6 +15,7 @@
 
 //! Independent, resumable expiry of private query caches. Never captures data.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cut = @import("native_query_cut.zig");
 const backup = @import("native_backup.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -156,7 +157,7 @@ pub const Collector = struct {
                 defer if (bytes) |v| self.a.free(v);
                 if (bytes) |v| {
                     read_bytes += v.len;
-                    const parsed = std.json.parseFromSlice(cut.Manifest, self.a, v, .{}) catch |err| switch (err) {
+                    const parsed = record_reader.parseFromSlice(cut.Manifest, self.a, v, .{}) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => null,
                     };

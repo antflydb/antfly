@@ -2056,9 +2056,10 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
         fn close(_: Allocator, ptr: *anyopaque) void {
             const state = unbox(ptr);
             const box_allocator = state.allocator;
+            const parent_owner = state.parent;
             state.handle.close();
-            if (state.parent) |retained_parent| retained_parent.release(retained_parent.ptr);
             box_allocator.destroy(state);
+            if (parent_owner) |owner| owner.release(owner.ptr);
         }
 
         fn first(ptr: *anyopaque) anyerror!?Entry {
@@ -3985,7 +3986,7 @@ fn TestForeignDispatch(comptime Interface: type) type {
     };
 }
 
-test "erased read handles preserve missing-key errors through the owning dispatcher" {
+test "erased read handles preserve missing-key errors through the owning dispatcher for row heap reads" {
     const Mock = struct {
         fn abort(_: Allocator, _: *anyopaque) void {}
         fn get(_: *anyopaque, _: []const u8) anyerror![]const u8 {
@@ -4014,6 +4015,9 @@ test "erased read handles preserve missing-key errors through the owning dispatc
     try std.testing.expectError(error.NotFound, read.forkRead());
     try std.testing.expectError(error.NotFound, read.openReadScope(std.testing.allocator));
     try std.testing.expectEqual(@as(usize, 5), Foreign.calls);
+    const heap = @import("row_heap.zig").Reader.from(ReadTxn, &read);
+    try std.testing.expectError(error.NotFound, heap.get("missing"));
+    try std.testing.expectEqual(@as(usize, 6), Foreign.calls);
 
     const ProbeForeign = TestForeignDispatch(ProbeTxn);
     ProbeForeign.calls = 0;
@@ -4023,6 +4027,9 @@ test "erased read handles preserve missing-key errors through the owning dispatc
     try std.testing.expectError(error.NotFound, probe.getLeased("missing"));
     try std.testing.expect(!try probe.contains("missing"));
     try std.testing.expectEqual(@as(usize, 3), ProbeForeign.calls);
+    const probe_heap = @import("row_heap.zig").Reader.from(ProbeTxn, &probe);
+    try std.testing.expectError(error.NotFound, probe_heap.get("missing"));
+    try std.testing.expectEqual(@as(usize, 4), ProbeForeign.calls);
 }
 
 test "erased read scopes dispatch bounded reads and score operations by their exact method" {

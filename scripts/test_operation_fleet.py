@@ -29,7 +29,13 @@ import pytest
 
 import encryption_operation as cli
 import test_operation_restore as restore_cases
-from recovery import lifecycle, managed, operation_restore as restore, operations
+from recovery import (
+    lifecycle,
+    managed,
+    operation_control,
+    operation_restore as restore,
+    operations,
+)
 from recovery.evidence import RecoveryDeadlineExceeded
 from recovery.operation_fleet import MAX_MEMBERS, FleetAdapter
 from recovery.operation_managed import Migration
@@ -482,6 +488,33 @@ def test_managed_aggregate_footprint_is_rechecked_across_restarts(
     assert not fleet.active
     assert fleet("cancel")["phase"] == "cancel"
     assert fleet("cancel")["phase"] == "cancelled"
+
+
+def test_each_copy_turn_reserves_every_pinned_sibling_before_dispatch(
+    fleet, monkeypatch
+):
+    fleet.plan["limits"]["max_bytes"] = 10
+    for store, member, size in zip(fleet.stores, fleet.members, (6, 4), strict=True):
+        member["limits"]["max_bytes"] = 10
+        (store.root / "embedded/tables/2.aflite").write_bytes(b"x" * size)
+    original = Migration.execute
+    budgets = []
+
+    def measure(self, ctx, state):
+        budgets.append((ctx.operation_id, ctx.max_bytes))
+        assert operation_control.current().max_bytes == ctx.max_bytes
+        result = original(self, ctx, state)
+        pin = managed.StorePin(self.spec["directory"], "node", migration=True)
+        pin.pin_stage(2, "bc" * 16)
+        self.retain_pins(pin, ())
+        return result
+
+    monkeypatch.setattr(Migration, "execute", measure)
+    advance_to(fleet, "verify")
+    first, second = fleet.keys
+    # An unseen sibling needs at least one byte. After its first page,
+    # every fresh controller process must reserve the actual file size.
+    assert budgets == [(first, 9), (second, 4), (first, 6), (second, 4)]
 
 
 @pytest.mark.parametrize("capacity,parallel", [(128, 2), (127, 1), (64, 1)])
@@ -1116,6 +1149,28 @@ def rotating(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lifecycle, "open_offline", opened)
     return turn
+
+
+@pytest.mark.parametrize("phase", ["execute", "verify", "publish"])
+def test_rotation_rechecks_pending_bytes_before_reopening_writer(
+    rotating, monkeypatch, phase
+):
+    turn = rotating
+    for plan in [turn.plan, *turn.members]:
+        plan["limits"]["max_bytes"] = 18
+    advance_to(turn, phase)
+    if phase == "execute":
+        turn.lose(monkeypatch, "batches")
+    left, right = turn.stores
+    writes = left.table.rekey_field.call_count
+    # The left candidate fits alone. Its sibling needs at least the six
+    # bytes of the source measured before the interrupted first copy.
+    left.candidate.write_bytes(b"x" * 13)
+    with pytest.raises(operations.OperationFailed) as failed:
+        turn()
+    assert "staged rotation exceeds byte limit" in str(failed.value.__cause__)
+    assert writes and left.table.rekey_field.call_count == writes
+    assert left.files[0]["role"] == right.files[0]["role"] == "active"
 
 
 @pytest.mark.parametrize("cohort", [False, True])

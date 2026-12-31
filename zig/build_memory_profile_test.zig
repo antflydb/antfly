@@ -120,7 +120,7 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.darwin_debug, "antfly-storage-engine", .debug, 11_000_000_000);
     try expectReservation(.darwin_debug, "antfly-debug-entry", .debug, 442_000_000);
     try expectReservation(.darwin_debug, "antfly-native-executable-runtime", .fast, 169_000_000);
-    try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 20_360_331_264);
+    try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 25_020_006_400);
     try expectReservation(.darwin_fast, "antfly-storage-engine", .fast, 22_377_906_176);
     try expectReservation(.darwin_fast, "antfly-runtime-distributed", .fast, 16_098_738_176);
     try expectReservation(.darwin_fast, "antfly-runtime-serverless", .fast, 7_719_124_992);

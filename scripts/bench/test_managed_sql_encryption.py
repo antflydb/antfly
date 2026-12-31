@@ -14,6 +14,9 @@
 # limitations under the License.
 
 import json
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
 
 import managed_sql_encryption as bench
 import pytest
@@ -37,6 +40,18 @@ def test_queries_have_independent_results_and_disclosure_limits():
     assert cases["ranked"].expected[:2] == [["r000127", "512"], ["r000255", "512"]]
 
 
+@pytest.mark.parametrize("rows,twos,fours", [(129, 2, 2), (130, 4, 2), (257, 4, 4)])
+def test_lateral_producer_retains_both_consumers_without_reading_private_cells(
+    rows, twos, fours
+):
+    case = next(
+        item for item in bench.cases(rows, 128) if item.name == "lateral_public"
+    )
+    assert "CROSS JOIN LATERAL" in case.sql and "notes" in case.sql
+    assert case.opened == 0
+    assert case.expected == [["2"]] * twos + [["4"]] * fours
+
+
 def profile():
     return {
         "result_rows": 1,
@@ -57,6 +72,148 @@ def profile():
             },
         ],
     }
+
+
+def union_pair(count, width):
+    cases = {case.name: case for case in bench.cases(count, width)}
+    return cases["union_all_public"], cases["union_all_private"]
+
+
+@pytest.mark.parametrize("count,width", [(129, 32768), (4096, 1024), (16384, 2048)])
+def test_union_pair_has_equal_bounded_outputs_and_opposite_disclosure(count, width):
+    public, private = union_pair(count, width)
+    assert (
+        public.sql.replace("SUM(q.declared_bytes)", "SUM(q.note_bytes)") == private.sql
+    )
+    assert public.sql.count("UNION ALL") == 1
+    assert public.sql.count("octet_length(") == 2
+    assert public.parameters == private.parameters == (width,)
+    assert public.rows_per_arm == private.rows_per_arm == count
+    assert public.opened == 0 and private.opened == 2 * count
+    assert public.expected == private.expected
+    assert len(public.expected) == 128
+    assert sum(int(row[1]) for row in public.expected) == 2 * count
+    assert sum(int(row[2]) for row in public.expected) == 2 * count * width
+
+
+@pytest.mark.parametrize("name,opened", [("shared_private", 257), ("shared_public", 0)])
+def test_shared_producer_charges_one_physical_scan_and_all_references(name, opened):
+    cases = {case.name: case for case in bench.cases(257, 1024)}
+    case = cases[name]
+    assert case.expected == cases["union_all_public"].expected
+    assert case.sql.count("FROM cached") == 2 and case.sql.count("FROM reports") == 1
+    assert case.parameters == (1024,) and case.opened == opened
+    runtime = profile()
+    runtime["result_rows"] = len(case.expected)
+    scan = runtime["nodes"][-1]
+    scan["rows"] = 257
+    scan["managed_work"].update(records_examined=258, decrypted_cells=opened)
+    result = bench.counters(json.dumps({"runtime": runtime}), case)
+    assert result["decrypted_cells"] == opened
+    # A second physical scan is wrong even if it opened no cells.
+    other = profile()["nodes"][-1]
+    other["managed_work"].update(records_examined=257, decrypted_cells=0)
+    other["rows"] = 257
+    runtime["nodes"].append(other)
+    with pytest.raises(ValueError, match="per-arm"):
+        bench.counters(json.dumps({"runtime": runtime}), case)
+
+
+def union_profile(case):
+    result = profile()
+    result["result_rows"] = len(case.expected)
+    result["nodes"].append(profile()["nodes"][-1])
+    for node in result["nodes"][1:]:
+        node["rows"] = case.rows_per_arm
+        node["managed_work"].update(
+            records_examined=case.rows_per_arm, decrypted_cells=case.opened // 2
+        )
+    return result
+
+
+def test_union_measurements_check_live_values_and_exclude_warmup(monkeypatch):
+    # An independent SQL evaluator checks the fixture arithmetic. The fake
+    # profile below tests reporting only, never Antfly's execution behavior.
+    public, private = union_pair(257, 8)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.create_function("octet_length", 1, len, deterministic=True)
+        db.execute("CREATE TABLE reports(visits INTEGER, notes BLOB)")
+        db.executemany(
+            "INSERT INTO reports VALUES (?, ?)",
+            ((i % 128, i.to_bytes(8, "big")) for i in range(257)),
+        )
+
+        def select(proof, sql, params, *, decrypt):
+            assert proof == b"grant" and decrypt and params == [8]
+            if sql.startswith("EXPLAIN"):
+                case = public if sql.endswith(public.sql) else private
+                return {"rows": [[json.dumps({"runtime": union_profile(case)})]]}
+            # SQLite treats the repeated PostgreSQL $1 as a named bind.
+            rows = db.execute(sql, {"1": params[0]})
+            return {"rows": [list(map(str, row)) for row in rows]}
+
+        table = SimpleNamespace(select=select)
+        for case in (public, private):
+            ticks = iter([0, 999, 1000, 1010, 1100, 1120])
+            monkeypatch.setattr(
+                bench, "time", SimpleNamespace(perf_counter_ns=ticks.__next__)
+            )
+            result = bench.verify(table, case, lambda: b"grant", 2)
+            assert result["select_ns"] == [10, 20] and result["median_ns"] == 15
+            assert result["rows_per_arm"] == 257
+            assert result["records_examined"] == 514
+            assert result["decrypted_cells"] == case.opened
+            assert result["paths"] == ["range", "range"]
+            assert result["result_rows"] == 128
+
+        # A different private length must change the measured total in
+        # both arms without altering the public result.
+        db.execute("UPDATE reports SET notes=zeroblob(9) WHERE rowid=1")
+        assert (
+            select(b"grant", public.sql, [8], decrypt=True)["rows"] == public.expected
+        )
+        assert private.expected[0] == ["0", "6", "48"]
+        assert select(b"grant", private.sql, [8], decrypt=True)["rows"][0] == [
+            "0",
+            "6",
+            "50",
+        ]
+
+
+def test_union_charges_page_boundary_rechecks_without_double_decryption():
+    _, case = union_pair(257, 1024)
+    runtime = union_profile(case)
+    for node in runtime["nodes"][1:]:
+        node["managed_work"].update(owner_pages=3, records_examined=258)
+    work = bench.counters(json.dumps({"runtime": runtime}), case)
+    assert work["records_examined"] == 516
+    assert work["decrypted_cells"] == 514
+    runtime["nodes"][1]["managed_work"]["records_examined"] = 260
+    with pytest.raises(ValueError, match="per-arm"):
+        bench.counters(json.dumps({"runtime": runtime}), case)
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "rows", "records_examined", "decrypted_cells", "negative"]
+)
+def test_union_measurements_require_both_arms_even_when_totals_match(fault):
+    public, private = union_pair(129, 8)
+    case = public if fault in ("missing", "negative") else private
+    runtime = union_profile(case)
+    left, right = (node["managed_work"] for node in runtime["nodes"][1:])
+    if fault == "missing":
+        runtime["nodes"].pop()
+        left["records_examined"] *= 2
+    elif fault == "rows":
+        runtime["nodes"][1]["rows"] -= 1
+        runtime["nodes"][2]["rows"] += 1
+    elif fault == "negative":
+        left["decrypted_cells"], right["decrypted_cells"] = -1, 1
+    else:
+        left[fault] -= 1
+        right[fault] += 1
+    with pytest.raises(ValueError, match="per-arm|decrypted_cells"):
+        bench.counters(json.dumps({"runtime": runtime}), case)
 
 
 @pytest.mark.parametrize(

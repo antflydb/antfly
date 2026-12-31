@@ -16,6 +16,7 @@
 //! Pure catalog transformations. The caller commits the returned index catalog
 //! with the existing table-definition CAS; no process-local alias state exists.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const V = std.json.Value;
 pub const key = "_index_aliases";
@@ -206,7 +207,7 @@ pub fn replay(a: A, root: V, name: []const u8, request: Request) !?Resource {
     const entries = ledger.object.get(name) orelse return null;
     if (entries != .array) return error.InvalidTableIndexMetadata;
     for (entries.array.items) |entry| {
-        const receipt = try std.json.parseFromValueLeaky(Receipt, a, entry, .{});
+        const receipt = try record_reader.parseFromValueLeaky(Receipt, a, entry, .{});
         if (!std.mem.eql(u8, receipt.request.idempotency_key, request.idempotency_key)) continue;
         if (!std.mem.eql(u8, receipt.request.index, request.index) or receipt.request.require != request.require or
             !optionalEqual(receipt.request.expected_index, request.expected_index)) return error.IndexAliasIdempotencyConflict;
@@ -762,7 +763,7 @@ pub fn put(a: A, bytes: []const u8, name: []const u8, request: Request, readines
     if (current == null and aliases.object.count() >= max_aliases_per_table) return error.IndexAliasReceiptCapacity;
     var previous: ?[]const u8 = null;
     if (current) |value| {
-        const resource = try std.json.parseFromValueLeaky(Resource, scratch, value, .{});
+        const resource = try record_reader.parseFromValueLeaky(Resource, scratch, value, .{});
         // Reconcile a lost response before checking the caller's old expected
         // target or today's readiness. A retry never performs a second swap.
         if (std.mem.eql(u8, resource.idempotency_key, request.idempotency_key)) {
@@ -796,7 +797,7 @@ pub fn put(a: A, bytes: []const u8, name: []const u8, request: Request, readines
         if (old.* != .array) return error.InvalidTableIndexMetadata;
         var retained = V{ .array = std.array_list.Managed(V).init(scratch) };
         for (old.array.items) |entry| {
-            const receipt = try std.json.parseFromValueLeaky(Receipt, scratch, entry, .{});
+            const receipt = try record_reader.parseFromValueLeaky(Receipt, scratch, entry, .{});
             if (now_ms -| receipt.response.swapped_at_ms <= receipt_lifetime_ms) try retained.array.append(entry);
         }
         old.* = retained;
@@ -805,7 +806,7 @@ pub fn put(a: A, bytes: []const u8, name: []const u8, request: Request, readines
     if (entries.array.items.len >= max_receipts_per_alias) return error.IndexAliasReceiptCapacity;
     const receipt = try std.json.Stringify.valueAlloc(scratch, Receipt{
         .request = request,
-        .response = try std.json.parseFromSliceLeaky(Resource, scratch, encoded, .{}),
+        .response = try record_reader.parseFromSliceLeaky(Resource, scratch, encoded, .{}),
     }, .{});
     try entries.array.append(try std.json.parseFromSliceLeaky(V, scratch, receipt, .{}));
     try ledger.object.put(scratch, name, entries);

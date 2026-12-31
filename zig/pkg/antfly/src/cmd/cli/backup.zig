@@ -25,8 +25,6 @@ const backup_bundle_io = antfly.backup_bundle_io;
 const backups_api = antfly.public_api.backups;
 const fs_paths = antfly.common.fs_paths;
 const encrypted = @import("antfly_local_sources").common_backup_files;
-const publishTemporaryFileNoReplace = encrypted.publishTemporaryFileNoReplace;
-const deleteFile = encrypted.deleteFile;
 
 const default_restore_wait_timeout_ms: u64 = 30 * 60 * 1000;
 const restore_poll_ambiguous_grace_polls = backup_wait.restore_poll_ambiguous_grace_polls;
@@ -304,11 +302,7 @@ fn readManifestSignature(alloc: std.mem.Allocator, io: std.Io, path: []const u8,
 }
 
 fn writeManifestArtifact(io: std.Io, path: []const u8, bytes: []const u8) !void {
-    const file = try fs_paths.createFilePortable(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    errdefer deleteFile(io, path) catch {};
-    defer file.close(io);
-    try file.writePositionalAll(io, bytes, 0);
-    try file.sync(io);
+    try encrypted.Publication.writeControlFile(io, path, bytes);
 }
 
 fn parseInspectArgs(args: *std.process.Args.Iterator) !InspectArgs {
@@ -574,27 +568,26 @@ fn writeBundleFromLocalBackup(
     var manifest_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(source_manifest_bytes, &manifest_digest, .{});
 
-    var staged = try encrypted.StagedOutput.create(allocator, io, output_path);
-    defer staged.deinit(allocator, io);
     var writer_buffer: [256 * 1024]u8 = undefined;
-    var writer = staged.file.writer(io, &writer_buffer);
     var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path orelse "" };
-    var sealer = if (keyring_path != null)
-        try @import("antfly_local_sources").storage_encrypted_backup.Sealer.initWithCipher(allocator, io, ring.provider(), archive_cipher, "", &writer.interface)
+    const protection: encrypted.ArchiveOutput.Protection = if (keyring_path != null)
+        .{ .sealed = .{ .provider = ring.provider(), .cipher = archive_cipher } }
+    else if (archive_cipher != null)
+        return error.BackupKeyRequired
     else
-        null;
-    defer if (sealer) |*cipher| cipher.deinit(allocator);
+        .plaintext;
+    var archive: encrypted.ArchiveOutput = undefined;
+    const writer = try archive.begin(allocator, io, output_path, protection, &writer_buffer, .{});
+    defer archive.deinit();
     try backup_bundle_io.packFilePathsToWriter(
         allocator,
         io,
         backup_root,
         selected.items,
-        if (sealer) |*cipher| &cipher.interface else &writer.interface,
+        writer,
         .{ .backup_id = backup_id, .table_name = manifest.table_name, .verified_trees = verified_trees, .portable_shards = portable_files, .verified_manifest = .{ .path = metadata_path, .sha256 = manifest_digest } },
     );
-    if (sealer) |*cipher| try cipher.finish();
-    try writer.end();
-    try staged.publish(io);
+    _ = try archive.commit();
 }
 
 fn publishPortableBackup(
@@ -619,45 +612,11 @@ fn publishPortableBackup(
         error.FileNotFound => {},
         else => return err,
     }
-    var nonce: [16]u8 = undefined;
-    try io.randomSecure(&nonce);
-    const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
-    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.partial-{s}", .{ output_path, &nonce_hex });
-    defer allocator.free(temporary_path);
-    const temporary_companion = try std.fmt.allocPrint(allocator, "{s}.json", .{temporary_path});
-    defer allocator.free(temporary_companion);
-    var reserved = try fs_paths.createFilePortable(io, temporary_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    reserved.close(io);
-    defer deleteFile(io, temporary_path) catch {};
-    const stat = try std.Io.Dir.cwd().statFile(io, source_path, .{});
-    if (stat.size != manifest.shards[0].artifact_size_bytes) return error.BackupArtifactIntegrityMismatch;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    try @import("antfly_local_sources").api_local_backups.copyFileAndHashCancellable(io, source_path, temporary_path, stat, &hasher, .none);
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), manifest.shards[0].artifact_sha256))
-        return error.BackupArtifactIntegrityMismatch;
-
-    {
-        var file = try fs_paths.createFilePortable(io, temporary_companion, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        defer file.close(io);
-        errdefer deleteFile(io, temporary_companion) catch {};
-        try file.writePositionalAll(io, companion, 0);
-        try file.sync(io);
-    }
-    defer deleteFile(io, temporary_companion) catch {};
-    publishTemporaryFileNoReplace(io, temporary_companion, companion_path) catch |err| switch (err) {
-        error.PathAlreadyExists => {
-            const existing = try cli.readFileAlloc(io, allocator, companion_path, backups_api.max_backup_manifest_bytes);
-            defer allocator.free(existing);
-            if (!std.mem.eql(u8, existing, companion)) return error.PathAlreadyExists;
-            try fs_paths.syncDirPortable(io, std.fs.path.dirname(companion_path) orelse ".");
-        },
-        else => return err,
-    };
-    // The archive is the commit marker. An interrupted attempt can leave the
-    // companion, which an identical retry can reuse without replacing it.
-    try publishTemporaryFileNoReplace(io, temporary_path, output_path);
+    const shard = manifest.shards[0];
+    try encrypted.copyPlainArchive(allocator, io, source_path, output_path, .{
+        .size = shard.artifact_size_bytes,
+        .sha256 = shard.artifact_sha256,
+    }, companion);
 }
 
 pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, args: *std.process.Args.Iterator) !void {

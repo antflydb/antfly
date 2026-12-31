@@ -15,6 +15,7 @@
 
 pub const physical_local_write = if (@import("storage_source_options").control_only) struct {} else @import("antfly_source_root").antfly_sources.local_write;
 pub const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const source_admission = @import("../storage/source_admission.zig");
 pub const source_effects = @import("../storage/source_effects.zig");
 pub const storage_source_options = @import("storage_source_options");
@@ -255,7 +256,7 @@ pub const BoundTableWriteSource = struct {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         _ = group_id;
         if (!std.mem.eql(u8, table_name, self.table_name)) return null;
-        var command = try std.json.parseFromSlice(@import("../common/vector_migration.zig").Command, alloc, request_json, .{});
+        var command = try record_reader.parseFromSlice(@import("../common/vector_migration.zig").Command, alloc, request_json, .{});
         defer command.deinit();
         return try (try self.activeDb()).vectorMigrationCommand(alloc, command.value);
     }
@@ -1219,7 +1220,7 @@ pub const BoundTableWriteSource = struct {
     ) !?void {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
-        var parsed = try std.json.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
+        var parsed = try record_reader.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         });

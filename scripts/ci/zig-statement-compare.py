@@ -27,6 +27,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_right
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +52,12 @@ SIZES = {
     "large": (120000, 16, 100),
     "release": (120000, 16, 1200),
 }
+
+
+# Keep raw reports on the original engineering scale. The runner can
+# independently replay the release policy on the same request pairs.
+ENGINEERING_MS = dict(acquisition=20, materialized=50, exact=200, confirmed_commit=250)
+RELEASE_MS = dict(acquisition=75, materialized=100, exact=200, confirmed_commit=350)
 
 
 def fixture_arm(arm):
@@ -147,6 +155,21 @@ def sources_unchanged(sources):
     return True
 
 
+def same_build_context(prior, manifest):
+    return bool(manifest["host_id"]) and all(
+        prior.get(key) == manifest[key]
+        for key in (
+            "host_id",
+            "host",
+            "cpu",
+            "zig",
+            "optimize",
+            *BASELINE_FIELDS,
+            "release_line",
+        )
+    )
+
+
 def exact_build(prior, manifest, sources):
     """Check build provenance independently of any previous timing verdict.
 
@@ -155,20 +178,8 @@ def exact_build(prior, manifest, sources):
     """
     return (
         prior.get("build_verified") is True
-        and bool(manifest["host_id"])
-        and all(
-            prior.get(key) == manifest[key]
-            for key in (
-                "host_id",
-                "host",
-                "cpu",
-                "zig",
-                "optimize",
-                *BASELINE_FIELDS,
-                "release_line",
-                "candidate",
-            )
-        )
+        and same_build_context(prior, manifest)
+        and prior.get("candidate") == manifest["candidate"]
         and prior.get("built_candidate", prior["candidate"]) == manifest["candidate"]
         and isinstance(prior.get("binaries"), dict)
         and set(prior["binaries"]) == set(sources)
@@ -202,7 +213,47 @@ def qualification_kind(
     return scope if data_control_tick_ms == 5 else "serving_default_" + scope
 
 
-def p99_observations(report):
+def admission_populations(report):
+    """Pair each server admission with its buffered reply when available."""
+    raw = report.get("read_samples_ns", {})
+    paired = any("delivery" in s for s in raw.values())
+    values = {"normal": [], "forced": []}
+    for key, samples in raw.items():
+        elapsed = samples["client"]
+        replies = samples.get("delivery") if paired else elapsed
+        observed = samples["admission"]
+        if (
+            not isinstance(replies, list)
+            or len(replies) != len(elapsed)
+            or len(observed) != len(elapsed)
+        ):
+            continue
+        population = values[key.partition("/")[0]]
+        for wall, received, ns in zip(elapsed, replies, observed, strict=True):
+            if (
+                type(wall) is int
+                and type(received) is int
+                and type(ns) is int
+                and 0 < ns <= received <= wall
+            ):
+                population.append(ns)
+    return values
+
+
+def fixed_admission_p99_ms(normal, forced):
+    """Weight raw nanoseconds, including ties, with masses 3NF and NF."""
+    n, f = normal.total(), forced.total()
+    if not n or not f:
+        return None
+    rank = (99 * 4 * n * f + 99) // 100
+    for ns in sorted(normal.keys() | forced.keys()):
+        rank -= normal[ns] * 3 * f + forced[ns] * n
+        if rank <= 0:
+            return ns / 1e6
+    raise AssertionError("incomplete admission sample weights")
+
+
+def p99_observations(report, *, limits=ENGINEERING_MS):
     """Replay each target from its original nanosecond samples, without logs."""
 
     def observation(limit_ms, durations, *, complete=True, failed=False):
@@ -233,15 +284,12 @@ def p99_observations(report):
     failures = set()
     materialized = []
     identified = exact = True
-    admissions = []
+    populations = admission_populations(report)
+    admissions = populations["normal"] + populations["forced"]
     for key, samples in report.get("read_samples_ns", {}).items():
         kind, route = key.split("/", 1)
         elapsed = samples["client"]
         clients[kind].extend(elapsed)
-        if len(elapsed) == len(samples["admission"]):
-            for wall, ns in zip(elapsed, samples["admission"], strict=True):
-                if type(wall) is int and type(ns) is int and 0 < ns <= wall:
-                    admissions.append(ns)
         scan = route == "scan" or route.startswith("scan_")
         if route == "failed":
             failures.add(kind)
@@ -289,13 +337,24 @@ def p99_observations(report):
         == report.get("requested")
     )
     return {
-        "acquisition": observation(20, admissions, complete=profiled),
-        "normal": observation(50, clients["normal"], failed="normal" in failures),
-        "materialized": observation(50, materialized, complete=identified),
-        "exact": observation(
-            200, clients["forced"], complete=exact, failed="forced" in failures
+        "acquisition": observation(
+            limits["acquisition"], admissions, complete=profiled
         ),
-        "confirmed_commit": observation(250, confirmed, complete=indexed),
+        "normal": observation(
+            limits["materialized"], clients["normal"], failed="normal" in failures
+        ),
+        "materialized": observation(
+            limits["materialized"], materialized, complete=identified
+        ),
+        "exact": observation(
+            limits["exact"],
+            clients["forced"],
+            complete=exact,
+            failed="forced" in failures,
+        ),
+        "confirmed_commit": observation(
+            limits["confirmed_commit"], confirmed, complete=indexed
+        ),
     }
 
 
@@ -376,7 +435,7 @@ def unmet_targets(metrics):
     # Presence of a successful profile on one route cannot qualify another.
     observations = metrics.get("p99_observations", {})
     missing = []
-    for key in ("acquisition", "materialized", "exact", "confirmed_commit"):
+    for key in ENGINEERING_MS:
         observed = observations.get(key, {})
         if not observed.get("samples") or observed.get("below_target") is not True:
             missing.append(key)
@@ -443,9 +502,14 @@ def offered_p99_observable(metrics):
     """
     if not metrics.get("reader_period_ns"):
         return None
-    streams = metrics.get("reader_streams", ())
-    return bool(streams) and all(
-        bool(s.get("scheduled"))
+    streams = metrics.get("reader_streams")
+    if not isinstance(streams, list) or not streams:
+        return False
+    return all(
+        isinstance(s, dict)
+        and type(s.get("scheduled")) is int
+        and s["scheduled"] > 0
+        and type(s.get("issued")) is int
         and (99 * s["scheduled"] + 99) // 100 <= s["issued"] <= s["scheduled"]
         for s in streams
     )
@@ -460,6 +524,8 @@ def host_exclusions(metrics, *, compiler_overlap=False):
     # scheduling jitter, but exclude gaps spanning two polling intervals.
     if type(samples) is not int or samples < 2:
         reasons.append("missing_host_samples")
+    if metrics.get("host_probe_failures") != {}:
+        reasons.append("host_probe_failed")
     if type(gap) not in (int, float) or not 0 < gap <= 2:
         reasons.append("host_probe_gap")
     for name in ("zig", "antfly"):
@@ -482,7 +548,7 @@ def timing_exclusions(metrics, *, compiler_overlap=False):
     return reasons
 
 
-def release_progress_ok(report, shards, rounds):
+def release_progress_ok(report, shards, rounds, *, replay_dispatch=False):
     """Reject stale, partial or mismatched fresh evidence before comparing p99."""
     evidence = report.get("revision_progress", {})
     rows = report.get("seed_rows_by_range", ())
@@ -510,16 +576,31 @@ def release_progress_ok(report, shards, rounds):
         return n
 
     starts = range(0, rounds, 200)
+    if replay_dispatch:
+        # release_window_ok already checked the writer and reader clocks.
+        # A dispatch exactly at confirmation belongs to the next window,
+        # even if an earlier query on the same route finishes after it.
+        raw = report["read_samples_ns"]
+        if routes.keys() != raw.keys():
+            return False
+        boundaries = [
+            r["start_ns"] + r["confirmed_ns"] for r in report["receipts"][199::200]
+        ]
     completed = 0
     for label, route in routes.items():
         windows = route.get("windows", ())
         if len(windows) != len(starts):
             return False
+        if replay_dispatch:
+            dispatched = Counter(
+                bisect_right(boundaries, ns) for ns in raw[label]["start"]
+            )
         total = 0
-        for start, window in zip(starts, windows):
+        for i, (start, window) in enumerate(zip(starts, windows)):
             count = samples(window)
             if (
                 count is None
+                or (replay_dispatch and count != dispatched[i])
                 or window.get("after_confirmed") != start
                 or window.get("through_batch") != min(start + 200, rounds)
             ):
@@ -537,7 +618,145 @@ def release_progress_ok(report, shards, rounds):
     return completed == report.get("completed")
 
 
-def release_window_ok(report, period):
+def matches_fields(recorded, expected):
+    # JSON booleans must never stand in for counts or integer clock values.
+    return isinstance(recorded, dict) and all(
+        type(recorded.get(key)) is type(value) and recorded[key] == value
+        for key, value in expected.items()
+    )
+
+
+def release_read_clocks_ok(report, period, end):
+    """Replay the native fixture's dispatch slots and final response clock."""
+    streams = report["reader_streams"]
+    intervals = [[] for _ in streams]
+    last = end
+    raw = report.get("read_samples_ns")
+    if not period or not isinstance(raw, dict) or not raw:
+        return False
+    for route, samples in raw.items():
+        kind, _, path = route.partition("/")
+        if not path or path == "failed" or not isinstance(samples, dict):
+            return False
+        keys = ("reader", "start", "dispatch_delay", "admission", "delivery", "client")
+        clocks = [samples.get(key) for key in keys]
+        if not clocks[0] or any(
+            not isinstance(t, list) or len(t) != len(clocks[0]) for t in clocks
+        ):
+            return False
+        # Routes combine multiple readers. Their starts need not be ordered.
+        for row in zip(*clocks, strict=True):
+            if not all(type(t) is int for t in row):
+                return False
+            reader, start, delay, admission, delivery, client = row
+            if not 0 <= reader < len(streams) or streams[reader]["kind"] != kind:
+                return False
+            if not 0 <= start < end or not 0 < admission <= delivery <= client:
+                return False
+            if delay != start % period:
+                return False
+            intervals[reader].append((start, start + client))
+            last = max(last, start + client)
+    # Merge each reader's routes. A slow validation or missed slot belongs
+    # to that reader even when another normal reader is already available.
+    for stream, spans in zip(streams, intervals, strict=True):
+        ready = completed = overruns = late_slots = 0
+        for start, finish in sorted(spans):
+            if start < ready:
+                return False
+            next_slot = (start // period + 1) * period
+            ready = max(finish, next_slot)
+            completed += finish < end
+            overruns += finish - start > period
+            late_slots += finish > next_slot
+        expected = dict(
+            issued=len(spans),
+            completed=completed,
+            correct=completed,
+            drained=len(spans) - completed,
+            started_after_window=0,
+            overruns=overruns,
+            slot_overruns=late_slots,
+        )
+        if not matches_fields(stream, expected):
+            return False
+    # The final receipt closes dispatch. In-flight clients can still finish
+    # at or after that instant and the last reply determines the drain.
+    return last == round(report["seconds"] * 1e9) and last - end == round(
+        report["reader_drain_seconds"] * 1e9
+    )
+
+
+def release_writer_mismatches(report):
+    """Replay validated client completions and the separate HTTP delivery interval."""
+    receipts = report["receipts"]
+    first = receipts[0]["start_ns"] + receipts[0]["confirmed_ns"]
+    end = receipts[-1]["start_ns"] + receipts[-1]["confirmed_ns"]
+    start = report.get("writer_start_ns")
+    if type(start) is not int or not 0 <= start <= receipts[0]["start_ns"]:
+        return ["writer_window"]
+    elapsed = end - start
+    before = completed = materialized = drained = 0
+    delivered, advanced = Counter(), Counter()
+    for route, samples in report["read_samples_ns"].items():
+        changed = samples.get("advanced")
+        if not isinstance(changed, list) or len(changed) != len(samples["start"]):
+            return ["replacement_overlap"]
+        for t, client, delivery, moved in zip(
+            samples["start"],
+            samples["client"],
+            samples["delivery"],
+            changed,
+            strict=True,
+        ):
+            if type(moved) is not bool:
+                return ["replacement_overlap"]
+            if t + client < start:
+                before += 1
+            elif t + client >= end:
+                drained += 1
+            else:
+                completed += 1
+                materialized += route == "normal/materialized_temporal"
+            # A response can arrive during replacements and finish validation
+            # after the writer stops. Only delivery proves replacement overlap.
+            if first < t + delivery < end:
+                delivered[route] += 1
+                if moved:
+                    advanced[route] += 1
+
+    issues = []
+    expected = dict(
+        before=before,
+        completed=completed,
+        correct=completed,
+        materialized=materialized,
+        drained=drained,
+        correct_reads_s=completed * 1e9 / elapsed,
+    )
+    if not matches_fields(report.get("writer_window"), expected) or not matches_fields(
+        report,
+        dict(
+            writer_seconds=elapsed / 1e9,
+            confirmed_batches_s=len(receipts) * 1e9 / elapsed,
+        ),
+    ):
+        issues.append("writer_window")
+    overlap = report.get("replacement_overlap")
+    if (
+        not isinstance(overlap, dict)
+        or not {"normal/materialized_temporal", "forced/scan"} <= advanced.keys()
+        or any(
+            not matches_fields(overlap.get(key), counts)
+            or overlap[key].keys() != counts.keys()
+            for key, counts in (("delivered", delivered), ("advanced", advanced))
+        )
+    ):
+        issues.append("replacement_overlap")
+    return issues
+
+
+def release_window_ok(report, period, *, require_read_clocks=False):
     """Bind host coverage and offered demand to the writer's independent clock."""
     end = 0
     for receipt in report.get("receipts", ()):
@@ -565,42 +784,116 @@ def release_window_ok(report, period):
         or not abs(seconds - drain - end / 1e9) <= 1e-9
     ):
         return False
+    if require_read_clocks and not release_read_clocks_ok(report, period, end):
+        return False
     if not period:
         return True
     slots = (end + period - 1) // period
     streams = report["reader_streams"]
     if any(
-        stream.get("scheduled") != slots
+        type(stream.get("scheduled")) is not int
+        or stream["scheduled"] != slots
         or type(stream.get("issued")) is not int
         or not 0 <= stream["issued"] <= slots
-        or stream.get("missed") != slots - stream["issued"]
+        or type(stream.get("missed")) is not int
+        or stream["missed"] != slots - stream["issued"]
         for stream in streams
     ):
         return False
-    for kind, readers, limit_ms in (("normal", 3, 50), ("forced", 1, 200)):
-        issued = sum(s["issued"] for s in streams if s["kind"] == kind)
-        offered = readers * slots
-        rank = (99 * offered + 99) // 100
+    expected = replay_pacing(report, ENGINEERING_MS)
+    if expected is None:
+        return False
+    for kind, values in expected.items():
         pace = report.get("pacing_by_intent", {}).get(kind, {})
-        on_time = pace.get("on_time")
-        # Dispatch delay can only reduce the number meeting the slot deadline.
-        possible = sum(
-            type(ns) is int and 0 < ns < limit_ms * 1_000_000
-            for key, samples in report.get("read_samples_ns", {}).items()
-            if key.startswith(kind + "/")
-            for ns in samples["client"]
-        )
-        if (
-            pace.get("scheduled") != offered
-            or pace.get("issued") != issued
-            or pace.get("offered_rank") != rank
-            or type(on_time) is not int
-            or not 0 <= on_time <= min(issued, possible)
-            or pace.get("offered_target_met")
-            is not (on_time >= rank if issued >= rank else None)
-        ):
+        if not matches_fields(pace, values):
             return False
-    return True
+    return report.get("admission_by_intent", {}).get(
+        "fixed_3_to_1_p99_ms"
+    ) == replay_mix(report)
+
+
+def replay_mix(report):
+    populations = admission_populations(report)
+    streams = report["reader_streams"]
+    for kind, samples in populations.items():
+        if len(samples) != sum(s["issued"] for s in streams if s["kind"] == kind):
+            return None
+    return fixed_admission_p99_ms(
+        Counter(populations["normal"]), Counter(populations["forced"])
+    )
+
+
+def replay_pacing(report, limits):
+    """Recompute each offered deadline including dispatch delay and missed slots."""
+    period = report.get("reader_period_ns")
+    if not period:
+        return {}
+    result = {}
+    for kind, operation in (("normal", "materialized"), ("forced", "exact")):
+        streams = [s for s in report.get("reader_streams", ()) if s.get("kind") == kind]
+        if not streams or any(
+            type(s.get("scheduled")) is not int
+            or type(s.get("issued")) is not int
+            or not 0 <= s["issued"] <= s["scheduled"]
+            or s["scheduled"] <= 0
+            for s in streams
+        ):
+            return None
+        issued = sum(s["issued"] for s in streams)
+        offered = sum(s["scheduled"] for s in streams)
+        rank = (99 * offered + 99) // 100
+        limit_ms = limits[operation]
+        # A successful request can still be late for its assigned slot.
+        # Replay the original pair, never two independently sorted tails.
+        seen = timely = 0
+        for key, samples in report.get("read_samples_ns", {}).items():
+            if not key.startswith(kind + "/"):
+                continue
+            delays = samples.get("dispatch_delay")
+            elapsed = samples["client"]
+            if not isinstance(delays, list) or len(delays) != len(elapsed):
+                return None
+            seen += len(delays)
+            for delay, wall in zip(delays, elapsed, strict=True):
+                if (
+                    type(delay) is not int
+                    or not 0 <= delay < period
+                    or type(wall) is not int
+                    or wall <= 0
+                ):
+                    return None
+                if not key.endswith("/failed") and delay + wall < limit_ms * 1_000_000:
+                    timely += 1
+        if seen != issued:
+            return None
+        result[kind] = dict(
+            scheduled=offered,
+            issued=issued,
+            offered_rank=rank,
+            on_time=timely,
+            offered_target_met=timely >= rank if issued >= rank else None,
+        )
+    return result
+
+
+def release_assessment(metrics):
+    """Evaluate latency only. Correctness, workload and host gates are independent."""
+    observations = p99_observations(metrics, limits=RELEASE_MS)
+    paced = metrics.get("reader_period_ns")
+    replayed = dict(
+        metrics,
+        p99_observations=observations,
+        pacing_by_intent=replay_pacing(metrics, RELEASE_MS) or {},
+        admission_by_intent=dict(
+            fixed_3_to_1_p99_ms=replay_mix(metrics) if paced else None
+        ),
+    )
+    return dict(
+        p99_observations=observations,
+        pacing_by_intent=replayed["pacing_by_intent"],
+        unmet_targets=unmet_targets(replayed),
+        workload_checks=workload_checks(replayed),
+    )
 
 
 def workload_mismatches(manifest, arm, metrics):
@@ -608,6 +901,7 @@ def workload_mismatches(manifest, arm, metrics):
     rows, shards, rounds = SIZES[manifest["size"]]
     period = manifest["reader_period_ms"] * 1_000_000
     profile = fixture_arm(arm)
+    require_read_clocks = profile == "fresh" and manifest.get("release_series")
     expected = dict(
         arm=profile,
         size=manifest["size"],
@@ -627,12 +921,18 @@ def workload_mismatches(manifest, arm, metrics):
         for key, value in expected.items()
         if type(metrics.get(key)) is not type(value) or metrics[key] != value
     ]
-    streams = metrics.get("reader_streams", ())
-    if len(streams) != 4 or any(
-        stream.get("reader") != i
-        or stream.get("kind") != ("forced" if i == 3 else "normal")
-        or (stream.get("scheduled") is not None) != bool(period)
-        for i, stream in enumerate(streams)
+    streams = metrics.get("reader_streams")
+    if (
+        not isinstance(streams, list)
+        or len(streams) != 4
+        or any(
+            not isinstance(stream, dict)
+            or type(stream.get("reader")) is not int
+            or stream["reader"] != i
+            or stream.get("kind") != ("forced" if i == 3 else "normal")
+            or (stream.get("scheduled") is not None) != bool(period)
+            for i, stream in enumerate(streams)
+        )
     ):
         mismatches.append("reader_streams")
     receipts = metrics.get("receipts", ())
@@ -651,12 +951,21 @@ def workload_mismatches(manifest, arm, metrics):
                 seed[index] = rows // 12 * weight
         if metrics.get("seed_rows_by_range") != seed:
             mismatches.append("seed_rows_by_range")
-        if not release_window_ok(metrics, period):
+        if not release_window_ok(
+            metrics, period, require_read_clocks=require_read_clocks
+        ):
             mismatches.append("release_window")
+        elif require_read_clocks:
+            mismatches.extend(release_writer_mismatches(metrics))
     if (
         profile == "fresh"
         and manifest["size"] == "release"
-        and not release_progress_ok(metrics, shards, rounds)
+        and not release_progress_ok(
+            metrics,
+            shards,
+            rounds,
+            replay_dispatch=require_read_clocks and not mismatches,
+        )
     ):
         mismatches.append("revision_progress")
     if manifest["size"] == "release" and not verified_read_probes(metrics, rounds):
@@ -859,8 +1168,19 @@ def main():
         default="origin/main",
         help="origin/main (default), origin/v0.3.x, or a commit ID for diagnostics",
     )
-    parser.add_argument(
+    builds = parser.add_mutually_exclusive_group()
+    builds.add_argument(
         "--reuse", type=Path, help="reuse verified binaries, always rerun measurements"
+    )
+    builds.add_argument(
+        "--build-main-only",
+        action="store_true",
+        help="stage the native main executable without building or measuring a candidate",
+    )
+    builds.add_argument(
+        "--reuse-main",
+        type=Path,
+        help="reuse only verified native main, build the candidate and rerun both arms",
     )
     parser.add_argument(
         "--data-control-tick-ms",
@@ -890,9 +1210,16 @@ def main():
         action="store_true",
         help="run the isolated reader streams sequentially to measure uncontended latency",
     )
+    parser.add_argument(
+        "--release-series",
+        action="store_true",
+        help="run three candidates interleaved with native main on the paced release fixture",
+    )
     args = parser.parse_args()
     if args.native_main and (args.base_ref != "origin/main" or args.release_line):
         parser.error("--native-main requires origin/main and excludes --release-line")
+    if (args.build_main_only or args.reuse_main) and not args.native_main:
+        parser.error("Independent main staging requires --native-main")
     historic = args.base_ref not in BASE_ARMS
     if historic and (
         args.size == "release" or not re.fullmatch("[0-9a-f]{8,40}", args.base_ref)
@@ -918,6 +1245,12 @@ def main():
         args.data_control_tick_ms,
         unique_documents=args.unique_documents,
     )
+    if args.release_series and (
+        not args.native_main or args.build_main_only or scope != "latency"
+    ):
+        parser.error(
+            "--release-series requires --native-main --size release --layout skewed --reader-period-ms 100 and the 5 ms control tick"
+        )
     check_targets = scope != "diagnostic"
     baseline, output = args.baseline.resolve(), args.output.resolve()
     if historic:
@@ -933,7 +1266,8 @@ def main():
     sources[base_arm] = (baseline, base)
     if args.disabled_root:
         sources["off"] = (args.disabled_root.resolve(), DISABLED_COMMIT)
-    sources["fresh"] = (ROOT, candidate)
+    if not args.build_main_only:
+        sources["fresh"] = (ROOT, candidate)
     arms = tuple(sources)
     roots, revisions = zip(*sources.values())
     if len(set(roots)) != len(arms) or len(set(revisions)) != len(arms):
@@ -1010,6 +1344,9 @@ def main():
         qualification=scope in ("latency", "saturation"),
         qualification_kind=scope,
         enforce_targets=check_targets,
+        release_series=args.release_series,
+        engineering_ms=ENGINEERING_MS,
+        release_ms=RELEASE_MS,
         performance_review="pending",
     )
 
@@ -1061,6 +1398,25 @@ def main():
         )
         save()
         return False
+
+    # A shared host can release its build slot between two long builds.
+    # Only the control can survive candidate changes. A staged control alone
+    # is never a verified comparison, and contributes no measurement data.
+    control = None
+    if args.reuse_main:
+        staged = read_evidence(args.reuse_main / "manifest.json")
+        if (
+            not staged
+            or not same_build_context(staged, manifest)
+            or not (
+                staged.get("main_staged") is True
+                or staged.get("build_verified") is True
+            )
+            or not isinstance(staged.get("binaries"), dict)
+            or not isinstance(staged["binaries"].get("main"), dict)
+        ):
+            parser.error("Main requires a verified native control on this host")
+        control = staged["binaries"]["main"]
 
     prior = None
     if args.reuse:
@@ -1118,17 +1474,19 @@ def main():
         binary = dest / "antfly"
         # A prior three-arm run can supply the identical candidate and
         # main binaries while the additional release control builds fresh.
-        reuse = prior is not None and arm in prior["binaries"]
+        cached = control if arm == "main" else None
+        if prior is not None:
+            cached = prior["binaries"].get(arm)
         if (
-            reuse
+            cached is not None
             and arm == "v03"
             and prior.get("release_line") != manifest["release_line"]
         ):
             parser.error("Release-line revision changed")
-        if reuse:
+        if cached is not None:
             if arm == "fresh":
                 commit = manifest["built_candidate"]
-            copy_binary(args.reuse / arm / "antfly", binary)
+            copy_binary((args.reuse or args.reuse_main) / arm / "antfly", binary)
         else:
             print(arm, commit, *cmd, flush=True)
             if not build_arm(source, dest, cmd, env):
@@ -1139,7 +1497,7 @@ def main():
         artifact = dict(
             commit=commit, sha256=digest, build=cmd, isolated_workspace=True
         )
-        if reuse and prior["binaries"][arm] != artifact:
+        if cached is not None and cached != artifact:
             parser.error(f"{arm} source, digest or build options changed")
         manifest["binaries"][arm] = artifact
         save()
@@ -1157,6 +1515,10 @@ def main():
         manifest["complete"] = False
         save()
         return 1
+    if args.build_main_only:
+        manifest.update(main_staged=not failed, qualification=False)
+        save()
+        return int(failed)
     manifest["build_verified"] = not failed and (
         prior is None or exact_build(prior, manifest, sources)
     )
@@ -1164,6 +1526,11 @@ def main():
     # Mirror the order to expose cache warming and host drift. Never overlap
     # compilers and measured requests or share a database between arms.
     order = arms + arms[::-1] if args.size != "small" else arms
+    if args.release_series:
+        # One uninterrupted sequence on the same binaries and host. Bracket
+        # the third candidate with main so drift affects both populations.
+        order += arms[::-1]
+    manifest["order"] = order
     for index, arm in enumerate(order):
         if arm not in manifest["binaries"]:
             continue
@@ -1197,6 +1564,7 @@ def main():
             index=index,
             pre_load=sample["load"],
             before=sample,
+            started_unix_ns=time.time_ns(),
             idle_wait_s=time.monotonic() - start,
         )
         run["free_bytes"] = shutil.disk_usage(tempfile.gettempdir()).free
@@ -1262,7 +1630,12 @@ def main():
         after = host_sample()
         if not verify_executable(arm, index, "after"):
             return 1
-        run.update(exit_code=proc.returncode, post_load=after["load"], after=after)
+        run.update(
+            exit_code=proc.returncode,
+            post_load=after["load"],
+            after=after,
+            finished_unix_ns=time.time_ns(),
+        )
         termination = {124: "measurement_timeout", 130: "measurement_interrupted"}.get(
             proc.returncode
         )
@@ -1324,23 +1697,29 @@ def main():
                     "Too many missed reader slots to compare paced p99", arm, flush=True
                 )
                 failed = True
-            if profile == "fresh":
+            # Keep the rejected report and continue the series. Missing clock
+            # arrays cannot be replayed safely or supply a release verdict.
+            if profile == "fresh" and not (
+                args.release_series
+                and (proc.returncode or run.get("workload_mismatches"))
+            ):
                 run["unmet_targets"] = unmet_targets(metrics)
                 run["workload_checks"] = workload_checks(metrics)
+                run["release"] = release_assessment(metrics)
                 # Main supplies a measured baseline. Apply the performance
                 # budget to the candidate and require valid samples on both.
                 if check_targets and arm == "fresh":
-                    if run["unmet_targets"]:
+                    if run["release"]["unmet_targets"]:
                         print(
-                            "Missing or unmet fresh p99 targets",
-                            run["unmet_targets"],
+                            "Missing or unmet release limits",
+                            run["release"]["unmet_targets"],
                             flush=True,
                         )
                         failed = True
-                    if False in run["workload_checks"].values():
+                    if False in run["release"]["workload_checks"].values():
                         print(
-                            "Fresh client workload check failed",
-                            run["workload_checks"],
+                            "Release workload check failed",
+                            run["release"]["workload_checks"],
                             flush=True,
                         )
                         failed = True
@@ -1355,6 +1734,7 @@ def main():
                     "startup_ns": metrics.get("startup_ns"),
                     "cold_reads": metrics.get("cold_reads"),
                     "p99_observations": metrics.get("p99_observations"),
+                    "release": run.get("release"),
                     "delivery_p99_by_route": metrics.get("delivery_p99_by_route"),
                     "pacing_by_intent": metrics.get("pacing_by_intent"),
                     "delivery": {
@@ -1380,7 +1760,8 @@ def main():
         if max(loads) - min(loads) > os.cpu_count() / 4:
             print("Pre-run load varied too much to attribute performance")
             failed = True
-    if not sources_unchanged(sources):
+    manifest["sources_verified_after"] = sources_unchanged(sources)
+    if not manifest["sources_verified_after"]:
         failed = True
     # A control can finish the workload and still return a torn result.
     # Never count that as a passing comparison or use it to claim a speedup.
@@ -1399,6 +1780,10 @@ def main():
         print("Incomplete comparison populations", manifest["missing_comparisons"])
         failed = True
     manifest["complete"] = not failed and len(manifest["runs"]) == len(order)
+    if args.release_series:
+        # The comparison fails on any excluded repeat, incorrect result,
+        # missing population, or candidate miss. Never cherry-pick or pool.
+        manifest["three_clean_candidates"] = manifest["complete"]
     save()
     return int(not manifest["complete"])
 

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const transport_routes = @import("raft/transport/routes.zig");
 const http_common = @import("raft/transport/http_common.zig");
@@ -852,7 +853,7 @@ pub const ServerlessHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        return try std.json.parseFromSlice(T, self.alloc, resp.body, .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSlice(T, self.alloc, resp.body, .{ .allocate = .alloc_always });
     }
 
     fn requestJsonValue(
@@ -874,7 +875,7 @@ pub const ServerlessHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        return try std.json.parseFromSliceLeaky(T, self.alloc, resp.body, .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSliceLeaky(T, self.alloc, resp.body, .{ .allocate = .alloc_always });
     }
 
     fn requestJsonValueAllowConflict(
@@ -896,7 +897,7 @@ pub const ServerlessHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status != 200 and resp.status != 409) return error.UnexpectedHttpStatus;
-        return try std.json.parseFromSliceLeaky(T, self.alloc, resp.body, .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSliceLeaky(T, self.alloc, resp.body, .{ .allocate = .alloc_always });
     }
 };
 

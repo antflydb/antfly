@@ -54,14 +54,16 @@ pub const StrippedRemote = enum {
     const MB = 1_000_000;
     const GB = 1_000_000_000;
     const measurements = [_]Measurement{
-        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 20_360_331_264 },
+        // Native arm64 macOS, Zig 0.17, stripped fast, no local inference.
+        // The compiler reported this exact peak on a4179b8098.
+        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_020_006_400 },
         .{ .name = "antfly-storage-kernel", .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040 },
         .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
         .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },
         .{ .name = "antfly-runtime-serverless", .darwin_debug = 4_351_655_936, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
         .{ .name = "antfly-runtime-cli", .darwin_debug = 2_443_919_360, .linux_debug = 3 * GB, .darwin_fast = 3_580_870_656 },
         .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
-        .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_068_515_328, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
+        .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_322_975_232, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
         .{ .name = "antfly-storage-ordinals", .darwin_debug = 140 * MB, .linux_debug = 160 * MB, .darwin_fast = 121 * MB, .linux_fast = 137 * MB },
         .{ .name = "antfly-pdf-font-assets", .darwin_debug = 170 * MB, .linux_debug = 182 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
         .{ .name = "antfly-build-info", .darwin_debug = 98 * MB, .linux_debug = 94 * MB, .darwin_fast = 103 * MB, .linux_fast = 123 * MB },

@@ -17,6 +17,7 @@
 //! monotonic phase and verified-owner continuation; the exact source and
 //! replacement schema remain pinned.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const native = @import("antfly_local_sources").storage_db_relational_integrity_retirement_contract;
 const topology = @import("antfly_local_sources").common_topology_records;
 pub const Phase = enum { fencing, foreign_keys, unique, ready, published };
@@ -96,7 +97,7 @@ pub const jobIdentity = native.jobIdentity;
 
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Job) {
     if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024) return error.InvalidConstraintRetirement;
-    var result = try std.json.parseFromSlice(Job, alloc, bytes, .{ .allocate = .alloc_always });
+    var result = try record_reader.parseFromSlice(Job, alloc, bytes, .{ .allocate = .alloc_always });
     errdefer result.deinit();
     try result.value.validate();
     return result;
@@ -231,9 +232,9 @@ pub fn incomingAllowed(alloc: std.mem.Allocator, parent_name: []const u8, source
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const owned = arena.allocator();
-    const child = try std.json.parseFromSlice(Declaration, owned, child_json, .{ .ignore_unknown_fields = true });
-    const source = try std.json.parseFromSlice(Declaration, owned, source_json, .{ .ignore_unknown_fields = true });
-    const target = try std.json.parseFromSlice(Declaration, owned, job.target_schema_json, .{ .ignore_unknown_fields = true });
+    const child = try record_reader.parseFromSlice(Declaration, owned, child_json, .{ .ignore_unknown_fields = true });
+    const source = try record_reader.parseFromSlice(Declaration, owned, source_json, .{ .ignore_unknown_fields = true });
+    const target = try record_reader.parseFromSlice(Declaration, owned, job.target_schema_json, .{ .ignore_unknown_fields = true });
     for (child.value.foreign_keys orelse &.{}) |fk| {
         if (!std.mem.eql(u8, fk.parent_table, parent_name)) continue;
         if (external and job.drop) return false;

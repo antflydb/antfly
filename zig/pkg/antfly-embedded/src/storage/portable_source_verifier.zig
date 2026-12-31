@@ -18,6 +18,7 @@
 //! fixed-record disk index and never scans an already consumed corpus prefix.
 //! Hash checkpoints encode algorithm words/tail/length, not Zig struct bytes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const codec = @import("backup_codec.zig");
 const bundle = @import("backup_bundle.zig");
 const snapshot = @import("source_snapshot.zig");
@@ -187,7 +188,7 @@ fn load(alloc: Allocator, io: std.Io, path: []const u8, scope: [32]u8, cipher: ?
         if (bytes.len < 36 or !std.mem.eql(u8, bytes[0..4], "ASV1") or !std.mem.eql(u8, bytes[4..36], &digest(bytes[36..]))) return error.SourceSnapshotCorrupt;
         break :plain bytes[36..];
     };
-    var parsed = std.json.parseFromSlice(State, alloc, json, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(State, alloc, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.SourceSnapshotCorrupt,
     };

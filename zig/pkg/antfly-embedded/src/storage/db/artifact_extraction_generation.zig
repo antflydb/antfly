@@ -19,6 +19,7 @@
 //! Producer authorization and semantic output validation belong to the ordered
 //! caller. This module alone is not permission to publish an extraction head.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const generations = @import("artifact_chunk_generation.zig");
 const scopes = @import("artifact_generation_scope.zig");
 const manifest = @import("artifact_chunk_manifest.zig");
@@ -463,7 +464,7 @@ const PhysicalMembership = struct {
         if (h.generation == 0 or h.mergeState() != .complete or !std.mem.eql(u8, h._parent_doc_key, doc) or
             !std.mem.eql(u8, h._artifact_name, ref.name) or h.source_fingerprint.len == 0) return null;
         const raw = try page.scope.get(try keys.assetStateKeyAlloc(a, doc, ref.name));
-        const state = std.json.parseFromSliceLeaky(struct {
+        const state = record_reader.parseFromSliceLeaky(struct {
             fingerprint: []const u8,
             unit_descriptors: []const @import("execution_resources.zig").DocumentExtractionUnitDescriptor,
         }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {

@@ -16,6 +16,7 @@
 //! Owned wire projections. Producers capture every row in one metadata read
 //! transaction (or under the standalone metadata mutex).
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const metadata = @import("../metadata/table_manager.zig");
 const api = @import("../metadata/api.zig");
@@ -133,7 +134,7 @@ pub const validatePolicyPrograms = @import("portable_policy_contract.zig").valid
 pub fn selectPage(entries: []TableEntry, request: domain.TableList, revision: u64) !struct { entries: []TableEntry, next: ?[]const u8 } {
     if (request.revision) |expected| if (expected != revision) return error.CatalogGenerationChanged;
     if (request.limit) |limit| if (limit == 0 or limit > 1000) return error.InvalidCatalogName;
-    std.mem.sort(TableEntry, entries, {}, struct {
+    stable_sort.sort(TableEntry, entries, {}, struct {
         fn less(_: void, left: TableEntry, right: TableEntry) bool {
             return std.mem.lessThan(u8, left.name, right.name);
         }

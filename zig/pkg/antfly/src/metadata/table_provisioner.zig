@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const storage_source_options = @import("storage_source_options");
 const control_only_storage_sources = storage_source_options.control_only;
 const stored_destination_authorization = @import("antfly_local_sources").api_stored_destination_authorization;
@@ -381,7 +382,7 @@ pub fn collectLocalSchemaProgressWithOptions(
         });
     }
 
-    std.mem.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, a: table_manager.SchemaProgressRecord, b: table_manager.SchemaProgressRecord) bool {
             if (a.table_id != b.table_id) return a.table_id < b.table_id;
             return a.node_id < b.node_id;
@@ -495,7 +496,7 @@ pub fn runtimeSchemaProgressDelta(
             .schema_version = entry.value_ptr.version,
         });
     }
-    std.mem.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, x: table_manager.SchemaProgressRecord, y: table_manager.SchemaProgressRecord) bool {
             return x.table_id < y.table_id or (x.table_id == y.table_id and x.node_id < y.node_id);
         }
@@ -541,7 +542,7 @@ fn collectLocalSchemaProgressReference(
         });
     }
 
-    std.mem.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, a: table_manager.SchemaProgressRecord, b: table_manager.SchemaProgressRecord) bool {
             if (a.table_id != b.table_id) return a.table_id < b.table_id;
             return a.node_id < b.node_id;
@@ -759,7 +760,7 @@ fn collectLocalRestoreProgressFromSources(
         appended = true;
     }
 
-    std.mem.sort(table_manager.RestoreProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.RestoreProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, a: table_manager.RestoreProgressRecord, b: table_manager.RestoreProgressRecord) bool {
             if (a.table_id != b.table_id) return a.table_id < b.table_id;
             if (a.node_id != b.node_id) return a.node_id < b.node_id;
@@ -3676,7 +3677,7 @@ fn implementationTests() type {
                 }
             }
             try std.testing.expect(coverage_generation != 0);
-            const rebuild_state = db_mod.backfill_state.RebuildState.initOwned(index_root, null, coverage_generation);
+            const rebuild_state = db_mod.backfill_state.RebuildState.initOwned(index_root, null, coverage_generation).forPlaintext();
             try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
 
             // The lightweight status-only open reads the authoritative catalog
@@ -3712,7 +3713,7 @@ fn implementationTests() type {
             const index_root = try std.fmt.allocPrint(alloc, "{s}/indexes/full_text_index_v2", .{db_path});
             defer alloc.free(index_root);
             try fs_paths.createDirPathPortable(io_impl.io(), index_root);
-            const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root);
+            const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root).forPlaintext();
             try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
 
             const state_path = try rebuild_state.pathAlloc(alloc);

@@ -60,6 +60,8 @@ MANAGED_SQL_CHECKS = {
         "leader-failover",
         "mixed-mapping-grants",
         "composite-mapping-grants",
+        "set-projection-grants",
+        "shared-projection-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
@@ -399,7 +401,10 @@ VOLUME_FOCUSES = (
 )
 PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
-    "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+    "test_data_raft_requires_post_quantum_tls": (
+        "isolated-data-issuer",
+        "full-cluster",
+    ),
     "test_data_raft_rolling_peer_tls": (None,),
     "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
 }
@@ -1630,6 +1635,15 @@ def volume_profile():
     raise ValueError("volume qualification requires macOS or Linux")
 
 
+def volume_environment():
+    """Identify the actual volume fixture for this run."""
+    return {
+        "profile": volume_profile(),
+        "kernel": platform.release(),
+        "architecture": platform.machine(),
+    }
+
+
 def issuer_measurements(case, name):
     properties = [
         (item.get("name"), item.get("value"))
@@ -2508,7 +2522,14 @@ ARCHIVE_MARKER = "encrypted_archive_destination_remount"
 CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
 STANDBY_MARKER = "encrypted_standby_verifier_remount"
 METADATA_MARKER = "encrypted_standby_metadata_key_remount"
-VOLUME_MARKERS = {ARCHIVE_MARKER, CHECKPOINT_MARKER, STANDBY_MARKER, METADATA_MARKER}
+MIGRATION_MARKER = "encrypted_migration_remount"
+VOLUME_MARKERS = {
+    ARCHIVE_MARKER,
+    CHECKPOINT_MARKER,
+    STANDBY_MARKER,
+    METADATA_MARKER,
+    MIGRATION_MARKER,
+}
 DERIVED_MARKERS = {"raft_derived_storage", "quepaxa_derived_storage"}
 CASE_MEASUREMENTS = {
     *VOLUME_MARKERS,
@@ -2625,7 +2646,9 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         expected_marker = (
             CHECKPOINT_MARKER if mounted or name in VOLUME_ONLY_CASES else None
         )
-        if name in ARCHIVE_REMOUNT_CASES:
+        if name in migration.NODES:
+            expected_marker = MIGRATION_MARKER
+        elif name in ARCHIVE_REMOUNT_CASES:
             expected_marker = ARCHIVE_MARKER
         elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
             expected_marker = METADATA_MARKER
@@ -2658,9 +2681,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 pending["encryption_migration"],
                 f"missing or invalid encryption migration evidence: {name}",
             )
-            timings.setdefault("encryption_migrations", {})[name] = migration.validate(
-                name, observation
-            )
+            timings.setdefault("encryption_migrations", {})[name] = observation
         if name in migration.TAKEOVER_NODES:
             timings.setdefault("replica_takeovers", {})[name] = release_observation(
                 case,
@@ -2875,6 +2896,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             raise ValueError(f"duplicate or misplaced {CASE_EVIDENCE[prefix]} evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
+    if migrations := expected & migration.NODES.keys():
+        migration.validate_migrations(
+            timings.get("encryption_migrations"), selection=migrations
+        )
     if takeovers := expected & migration.TAKEOVER_NODES.keys():
         migration.validate_takeovers(
             timings.get("replica_takeovers"), selection=takeovers
@@ -3213,12 +3238,11 @@ def qualify_focused(
         }
     if focus in VOLUME_FOCUSES:
         report["volume_recovery"] = {
-            "profile": volume_profile(),
-            "kernel": platform.release(),
-            "architecture": platform.machine(),
+            **volume_environment(),
             "verified_cases": len(cases),
         }
         if focus in (
+            migration.FOCUS,
             NATIVE_FOCUS,
             TRANSFER_UPGRADE_FOCUS,
             STANDBY_FOCUS,

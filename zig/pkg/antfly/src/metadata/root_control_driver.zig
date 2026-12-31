@@ -18,6 +18,7 @@
 //! CAS. Accepted work uses its original receipt for read-only recovery.
 //! A known receipt is returned even when metadata persistence fails.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const control = @import("changefeed_control.zig");
 const outcome = @import("root_control_outcome.zig");
 const intent = control.root_intent;
@@ -74,7 +75,7 @@ fn mutate(svc: anytype, a: A, state: control.State, namespace: control.Namespace
     return control.mutateOnService(svc, a, .{ .id = state.id, .authority = state.authority, .owner = definition.owner, .authorization = definition.authorization, .expected_revision = state.revision, .expected_epoch = state.epoch, .mutation = .{ .root_control = .{ .namespace = namespace, .operation = operation } } }, request);
 }
 fn fence(a: A, payload: intent.Payload) !std.json.Parsed(metadata.CatalogRouteFence) {
-    return std.json.parseFromSlice(metadata.CatalogRouteFence, a, payload.fence, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    return record_reader.parseFromSlice(metadata.CatalogRouteFence, a, payload.fence, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
 }
 fn resolveFence(policy: anytype, state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table: []const u8, request: anytype) !metadata.CatalogRouteFence {
     const Policy = @typeInfo(@TypeOf(policy)).pointer.child;

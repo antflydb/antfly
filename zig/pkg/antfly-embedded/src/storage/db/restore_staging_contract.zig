@@ -15,6 +15,7 @@
 
 //! Data-only relational lifecycle contract. Physical execution stays in its owner.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const identity = @import("doc_identity_namespace.zig");
 
@@ -164,7 +165,7 @@ pub const OwnerBootstrap = struct {
     }
     pub fn decode(alloc: Allocator, bytes: []const u8) !std.json.Parsed(@This()) {
         if (bytes.len < 36 or bytes.len > 64 * 1024 * 1024 or !std.mem.eql(u8, bytes[0..4], "ARB1") or !std.mem.eql(u8, bytes[bytes.len - 32 ..], &digest(bytes[0 .. bytes.len - 32]))) return error.InvalidRestoreStagingRecord;
-        var parsed = try std.json.parseFromSlice(@This(), alloc, bytes[4 .. bytes.len - 32], .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(@This(), alloc, bytes[4 .. bytes.len - 32], .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;
@@ -794,7 +795,7 @@ pub const Progress = struct {
     pub fn decode(alloc: Allocator, bytes: []const u8) !std.json.Parsed(Progress) {
         if (bytes.len < 36 or bytes.len > 8 * 1024 * 1024 or !std.mem.eql(u8, bytes[0..4], "ARS1") or
             !std.mem.eql(u8, bytes[bytes.len - 32 ..], &digest(bytes[0 .. bytes.len - 32]))) return error.InvalidRestoreStagingRecord;
-        var parsed = try std.json.parseFromSlice(Progress, alloc, bytes[4 .. bytes.len - 32], .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Progress, alloc, bytes[4 .. bytes.len - 32], .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         if (parsed.value.phase == .reserved or (parsed.value.phase == .canceled and parsed.value.scope.source_namespace.table_id == 0 and parsed.value.rows == 0 and parsed.value.cursor.len == 0)) {
             parsed.value.scope.validateReservation() catch return error.InvalidRestoreStagingRecord;

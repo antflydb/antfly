@@ -15,6 +15,7 @@
 
 //! Authenticated internal data-node transport for managed point operations.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const birth = @import("../metadata/managed_table_birth.zig");
 const Context = local.api_operation.RequestContext;
@@ -286,7 +287,7 @@ test "managed point scratch wipes escaped values and incomplete grants" {
 pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Context) !?[]u8 {
     if (body.len == 0 or body.len > max_request_bytes) return error.InvalidCatalogMutation;
     var scratch = sensitiveScratch(a);
-    var request = std.json.parseFromSlice(Request, scratch.allocator(), body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var request = record_reader.parseFromSlice(Request, scratch.allocator(), body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCatalogMutation,
     };
@@ -417,7 +418,7 @@ fn validateBinding(lookup: birth.PointRouteRequest, expected: Binding, grant: []
 pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, context: WriteControl) !WriteReceipt {
     if (body.len == 0 or body.len > max_write_request_bytes) return error.InvalidCatalogMutation;
     var scratch = sensitiveScratch(a);
-    var request = std.json.parseFromSlice(WriteRequest, scratch.allocator(), body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var request = record_reader.parseFromSlice(WriteRequest, scratch.allocator(), body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCatalogMutation,
     };

@@ -846,6 +846,10 @@ pub const CatalogProjectionRequest = union(enum) {
     native_restore_manifest_required: void,
     managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,
 
+    pub fn jsonStringify(self: *const @This(), writer: anytype) !void {
+        return @import("../../system_catalog/tagged_request.zig").write(self, writer);
+    }
+
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return @import("../../system_catalog/tagged_request.zig").parse(@This(), allocator, source, options);
     }

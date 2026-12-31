@@ -18,6 +18,8 @@
 //! process and are released with its root database handle.
 const h = @import("handles.zig");
 const std = h.std;
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const values = @import("../storage/lite/protected_documents.zig");
 const catalog = @import("../storage/lite/embedded_catalog.zig");
@@ -53,7 +55,7 @@ pub const Mount = struct {
         self.arena = .init(a);
         errdefer self.arena.deinit();
         const owned = self.arena.allocator();
-        const opts = try std.json.parseFromSliceLeaky(Options, owned, json, .{ .allocate = .alloc_always });
+        const opts = try record_reader.parseFromSliceLeaky(Options, owned, json, .{ .allocate = .alloc_always });
         if (opts.auth_revision == 0 or opts.catalog_epoch == 0 or opts.issuer.len == 0 or opts.issuer.len > 256 or
             opts.file_keyring.len == 0 or (opts.field_keyring != null and opts.field_keyring.?.len == 0)) return error.InvalidArgument;
         try @import("../common/secret_contract.zig").validateName(opts.database);
@@ -386,7 +388,7 @@ fn inventory(handle: *h.Handle, id: u64, protection: catalog.Protection, migrati
         .role = .untracked,
         .presence = entry.value_ptr.*,
     });
-    std.mem.sort(GenerationEntry, files.items[tracked..], {}, struct {
+    stable_sort.sort(GenerationEntry, files.items[tracked..], {}, struct {
         fn less(_: void, lhs: GenerationEntry, rhs: GenerationEntry) bool {
             return std.mem.lessThan(u8, lhs.version orelse "", rhs.version orelse "");
         }

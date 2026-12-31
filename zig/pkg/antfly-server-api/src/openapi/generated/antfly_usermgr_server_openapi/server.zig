@@ -5,6 +5,7 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("antfly_usermgr_openapi");
 
+const request_json = @import("antfly-json").openApi;
 /// --- Extractors (framework-agnostic) ---
 /// List row filters for an auth subject
 pub const ListSubjectRowFiltersPathParams = struct {
@@ -48,7 +49,7 @@ pub const SetSubjectRowFilterParams = struct {
 
 /// Parse the JSON request body for setSubjectRowFilter.
 pub fn parseSetSubjectRowFilterBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove row filter for an auth subject on a table
@@ -82,7 +83,7 @@ pub const CreateUserPathParams = struct {
 
 /// Parse the JSON request body for createUser.
 pub fn parseCreateUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateUserRequest) {
-    return std.json.parseFromSlice(types.CreateUserRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateUserRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete a user
@@ -105,7 +106,7 @@ pub const CreateApiKeyPathParams = struct {
 
 /// Parse the JSON request body for createApiKey.
 pub fn parseCreateApiKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateApiKeyRequest) {
-    return std.json.parseFromSlice(types.CreateApiKeyRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateApiKeyRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete an API key
@@ -124,7 +125,7 @@ pub const UpdateUserPasswordPathParams = struct {
 
 /// Parse the JSON request body for updateUserPassword.
 pub fn parseUpdateUserPasswordBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.UpdatePasswordRequest) {
-    return std.json.parseFromSlice(types.UpdatePasswordRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.UpdatePasswordRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get user permissions
@@ -141,7 +142,7 @@ pub const AddPermissionToUserPathParams = struct {
 
 /// Parse the JSON request body for addPermissionToUser.
 pub fn parseAddPermissionToUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.Permission) {
-    return std.json.parseFromSlice(types.Permission, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.Permission, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove permission from user
@@ -174,7 +175,7 @@ pub const AddRoleToUserPathParams = struct {
 
 /// Parse the JSON request body for addRoleToUser.
 pub fn parseAddRoleToUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RoleAssignment) {
-    return std.json.parseFromSlice(types.RoleAssignment, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RoleAssignment, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove role from user
@@ -230,7 +231,7 @@ pub const SetRowFilterParams = struct {
 
 /// Parse the JSON request body for setRowFilter.
 pub fn parseSetRowFilterBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove row filter for a user on a table
@@ -334,13 +335,13 @@ pub fn ServerRouter(comptime Impl: type) type {
 
         /// Register all routes on the server with explicit instance context.
         pub fn register(self: *const @This(), server: anytype) !void {
-            try server.get("/auth/v1/me", httpx.Handler.bind(self.impl, getCurrentUser));
-            try server.get("/auth/v1/subjects", httpx.Handler.bind(self.impl, listAuthSubjects));
+            try server.get("/auth/v1/me", httpx.Handler.bind(self.impl, Impl.getCurrentUser));
+            try server.get("/auth/v1/subjects", httpx.Handler.bind(self.impl, Impl.listAuthSubjects));
             try server.get("/auth/v1/subjects/:subject/row-filters", httpx.Handler.bind(self.impl, listSubjectRowFilters));
             try server.get("/auth/v1/subjects/:subject/row-filters/:table", httpx.Handler.bind(self.impl, getSubjectRowFilter));
             try server.put("/auth/v1/subjects/:subject/row-filters/:table", httpx.Handler.bind(self.impl, setSubjectRowFilter));
             try server.delete("/auth/v1/subjects/:subject/row-filters/:table", httpx.Handler.bind(self.impl, removeSubjectRowFilter));
-            try server.get("/auth/v1/users", httpx.Handler.bind(self.impl, listUsers));
+            try server.get("/auth/v1/users", httpx.Handler.bind(self.impl, Impl.listUsers));
             try server.get("/auth/v1/users/:userName", httpx.Handler.bind(self.impl, getUserByName));
             try server.post("/auth/v1/users/:userName", httpx.Handler.bind(self.impl, createUser));
             try server.delete("/auth/v1/users/:userName", httpx.Handler.bind(self.impl, deleteUser));
@@ -360,30 +361,22 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.delete("/auth/v1/users/:userName/row-filters/:table", httpx.Handler.bind(self.impl, removeRowFilter));
         }
 
-        /// Get current authenticated user
-        /// GET /auth/v1/me
-        fn getCurrentUser(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.getCurrentUser(ctx);
-        }
-
-        /// List auth subjects
-        /// GET /auth/v1/subjects
-        fn listAuthSubjects(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listAuthSubjects(ctx);
+        fn openApiMissingParameter(ctx: *httpx.Context, code: []const u8, message: []const u8) !httpx.Response {
+            return ctx.status(400).json(.{ .@"error" = code, .message = message });
         }
 
         /// List row filters for an auth subject
         /// GET /auth/v1/subjects/{subject}/row-filters
         fn listSubjectRowFilters(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const subject = ctx.param("subject") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: subject" });
+            const subject = ctx.param("subject") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: subject");
             return impl.listSubjectRowFilters(ctx, subject);
         }
 
         /// Get row filter for an auth subject on a table
         /// GET /auth/v1/subjects/{subject}/row-filters/{table}
         fn getSubjectRowFilter(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const subject = ctx.param("subject") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: subject" });
-            const table = ctx.param("table") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table" });
+            const subject = ctx.param("subject") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: subject");
+            const table = ctx.param("table") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table");
             const query_params = GetSubjectRowFilterParams{
                 .database = try ctx.queryDecoded("database"),
                 .namespace = try ctx.queryDecoded("namespace"),
@@ -395,8 +388,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Set row filter for an auth subject on a table
         /// PUT /auth/v1/subjects/{subject}/row-filters/{table}
         fn setSubjectRowFilter(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const subject = ctx.param("subject") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: subject" });
-            const table = ctx.param("table") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table" });
+            const subject = ctx.param("subject") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: subject");
+            const table = ctx.param("table") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table");
             const query_params = SetSubjectRowFilterParams{
                 .database = try ctx.queryDecoded("database"),
                 .namespace = try ctx.queryDecoded("namespace"),
@@ -408,8 +401,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Remove row filter for an auth subject on a table
         /// DELETE /auth/v1/subjects/{subject}/row-filters/{table}
         fn removeSubjectRowFilter(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const subject = ctx.param("subject") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: subject" });
-            const table = ctx.param("table") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table" });
+            const subject = ctx.param("subject") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: subject");
+            const table = ctx.param("table") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table");
             const query_params = RemoveSubjectRowFilterParams{
                 .database = try ctx.queryDecoded("database"),
                 .namespace = try ctx.queryDecoded("namespace"),
@@ -418,83 +411,77 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.removeSubjectRowFilter(ctx, subject, table, query_params);
         }
 
-        /// List all users
-        /// GET /auth/v1/users
-        fn listUsers(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listUsers(ctx);
-        }
-
         /// Get user details
         /// GET /auth/v1/users/{userName}
         fn getUserByName(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.getUserByName(ctx, user_name);
         }
 
         /// Create a new user
         /// POST /auth/v1/users/{userName}
         fn createUser(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.createUser(ctx, user_name);
         }
 
         /// Delete a user
         /// DELETE /auth/v1/users/{userName}
         fn deleteUser(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.deleteUser(ctx, user_name);
         }
 
         /// List API keys for a user
         /// GET /auth/v1/users/{userName}/api-keys
         fn listApiKeys(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.listApiKeys(ctx, user_name);
         }
 
         /// Create a new API key
         /// POST /auth/v1/users/{userName}/api-keys
         fn createApiKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.createApiKey(ctx, user_name);
         }
 
         /// Delete an API key
         /// DELETE /auth/v1/users/{userName}/api-keys/{keyId}
         fn deleteApiKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
-            const key_id = ctx.param("keyId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: keyId" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
+            const key_id = ctx.param("keyId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: keyId");
             return impl.deleteApiKey(ctx, user_name, key_id);
         }
 
         /// Update user password
         /// PUT /auth/v1/users/{userName}/password
         fn updateUserPassword(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.updateUserPassword(ctx, user_name);
         }
 
         /// Get user permissions
         /// GET /auth/v1/users/{userName}/permissions
         fn getUserPermissions(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.getUserPermissions(ctx, user_name);
         }
 
         /// Add permission to user
         /// POST /auth/v1/users/{userName}/permissions
         fn addPermissionToUser(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.addPermissionToUser(ctx, user_name);
         }
 
         /// Remove permission from user
         /// DELETE /auth/v1/users/{userName}/permissions
         fn removePermissionFromUser(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             const query_params = RemovePermissionFromUserParams{
-                .resource = (try ctx.queryDecoded("resource")) orelse return ctx.status(400).json(.{ .@"error" = "missing_query_param", .message = "Missing required query parameter: resource" }),
-                .resource_type = (try ctx.queryDecoded("resourceType")) orelse return ctx.status(400).json(.{ .@"error" = "missing_query_param", .message = "Missing required query parameter: resourceType" }),
+                .resource = (try ctx.queryDecoded("resource")) orelse return openApiMissingParameter(ctx, "missing_query_param", "Missing required query parameter: resource"),
+                .resource_type = (try ctx.queryDecoded("resourceType")) orelse return openApiMissingParameter(ctx, "missing_query_param", "Missing required query parameter: resourceType"),
                 .database = try ctx.queryDecoded("database"),
                 .namespace = try ctx.queryDecoded("namespace"),
                 .all_tables = try ctx.queryDecoded("all_tables"),
@@ -505,23 +492,23 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// List user roles
         /// GET /auth/v1/users/{userName}/roles
         fn listUserRoles(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.listUserRoles(ctx, user_name);
         }
 
         /// Add role to user
         /// POST /auth/v1/users/{userName}/roles
         fn addRoleToUser(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.addRoleToUser(ctx, user_name);
         }
 
         /// Remove role from user
         /// DELETE /auth/v1/users/{userName}/roles
         fn removeRoleFromUser(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             const query_params = RemoveRoleFromUserParams{
-                .role = (try ctx.queryDecoded("role")) orelse return ctx.status(400).json(.{ .@"error" = "missing_query_param", .message = "Missing required query parameter: role" }),
+                .role = (try ctx.queryDecoded("role")) orelse return openApiMissingParameter(ctx, "missing_query_param", "Missing required query parameter: role"),
             };
             return impl.removeRoleFromUser(ctx, user_name, query_params);
         }
@@ -529,15 +516,15 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// List row filters for a user
         /// GET /auth/v1/users/{userName}/row-filters
         fn listRowFilters(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
             return impl.listRowFilters(ctx, user_name);
         }
 
         /// Get row filter for a user on a table
         /// GET /auth/v1/users/{userName}/row-filters/{table}
         fn getRowFilter(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
-            const table = ctx.param("table") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
+            const table = ctx.param("table") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table");
             const query_params = GetRowFilterParams{
                 .database = try ctx.queryDecoded("database"),
                 .namespace = try ctx.queryDecoded("namespace"),
@@ -549,8 +536,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Set row filter for a user on a table
         /// PUT /auth/v1/users/{userName}/row-filters/{table}
         fn setRowFilter(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
-            const table = ctx.param("table") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
+            const table = ctx.param("table") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table");
             const query_params = SetRowFilterParams{
                 .database = try ctx.queryDecoded("database"),
                 .namespace = try ctx.queryDecoded("namespace"),
@@ -562,8 +549,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Remove row filter for a user on a table
         /// DELETE /auth/v1/users/{userName}/row-filters/{table}
         fn removeRowFilter(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const user_name = ctx.param("userName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: userName" });
-            const table = ctx.param("table") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table" });
+            const user_name = ctx.param("userName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: userName");
+            const table = ctx.param("table") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table");
             const query_params = RemoveRowFilterParams{
                 .database = try ctx.queryDecoded("database"),
                 .namespace = try ctx.queryDecoded("namespace"),

@@ -16,6 +16,7 @@
 //! Authenticated inline references to already durable owner-admitted cuts.
 //! The signing key lives only in native metadata; tokens carry no credentials.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const Key = [32]u8;
 pub const max_payload = 1024 * 1024;
@@ -106,7 +107,7 @@ pub fn open(a: A, kind: Kind, scope: Scope, key: Key, token: []const u8, now: u6
         return .{ .scope = scope, .expires_ms = expires_ms, .payload = try a.dupe(u8, bytes[binary_header_bytes..]) };
     }
     // Existing cursors retain their complete horizon through upgrades.
-    const value = std.json.parseFromSliceLeaky(Envelope, a, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidQueryRequest;
+    const value = record_reader.parseFromSliceLeaky(Envelope, a, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidQueryRequest;
     if (value.version != 1 or value.payload.len == 0 or value.payload.len > max_payload) return error.CatalogGenerationChanged;
     try validateLifetime(value.issued_ms, value.expires_ms, now);
     return .{ .scope = scope, .expires_ms = value.expires_ms, .payload = value.payload };

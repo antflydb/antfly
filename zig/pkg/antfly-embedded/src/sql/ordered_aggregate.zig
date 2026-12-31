@@ -17,6 +17,7 @@
 //! pass for compatible percentile/mode requests. SQL binding/activation is a
 //! separate boundary; this operator does not claim source-case parity alone.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const scalar = @import("scalar.zig");
 const operators = @import("operators.zig");
 const spill = @import("spill.zig");
@@ -143,7 +144,7 @@ pub const State = struct {
         }
         const output = try result_arena.alloc(Datum, requests.len);
         @memset(output, .{});
-        std.mem.sort(Event, events[0..length], {}, eventLess);
+        stable_sort.sort(Event, events[0..length], {}, eventLess);
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         var run = std.heap.ArenaAllocator.init(a);

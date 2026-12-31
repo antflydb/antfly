@@ -7847,6 +7847,46 @@ test "selected owner readiness compiled timeline preparation survives store repl
     try std.testing.expectEqual(0, cursor);
 }
 
+test "selected owner readiness compiled catalog reads hand off before polling cancellation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
+    defer store.deinit();
+    const group = 7303;
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "rows" } });
+    const Handoff = struct {
+        pins: u32 = 0,
+        early_poll: bool = false,
+        fn captured(ctx: ?*anyopaque) callconv(.c) void {
+            const probe: *@This() = @ptrCast(@alignCast(ctx.?));
+            probe.pins += 1;
+        }
+        fn cancel(ctx: *const anyopaque) bool {
+            const probe: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            if (probe.pins == 0) probe.early_poll = true;
+            return true;
+        }
+    };
+    var probe: Handoff = .{};
+    const signal = @import("antfly_local_sources").api_operation.CancellationToken{ .ptr = &probe, .is_cancelled_fn = Handoff.cancel };
+    const guard: @import("antfly_local_sources").api_operation.CatalogCapture = .{ .ctx = &probe, .notify = Handoff.captured };
+    try std.testing.expectError(error.Canceled, store.resolveSystemCatalogIdentitiesWithCapture(a, group, .{
+        .targets = &.{.{ .table = "rows" }},
+    }, .{ .cancellation = signal }, guard));
+    try std.testing.expectEqual(@as(u32, 1), probe.pins);
+    try std.testing.expect(!probe.early_poll);
+    probe = .{};
+    try std.testing.expectError(error.Canceled, store.resolverCatalogReadWithBudget(a, group, .{
+        .table_name = "rows",
+        .standalone = true,
+    }, .{ .cancellation = signal }, guard));
+    try std.testing.expectEqual(@as(u32, 1), probe.pins);
+    try std.testing.expect(!probe.early_poll);
+}
+
 test "selected owner readiness compiled projections retain independent query control versions" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

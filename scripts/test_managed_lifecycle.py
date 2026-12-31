@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import sys
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -142,6 +143,7 @@ def test_rewrap_cancel_retry_binds_exact_native_copy(tmp_path, rewrap_table, pre
         )
     )
     job = policy["file_rewrap"] = dict(
+        operation_id=bytes.fromhex(table.rewrap_key.call_args.kwargs["operation_id"]),
         source_version=None,
         file_id=[171] * 16,
         published=False,
@@ -343,8 +345,14 @@ def test_offline_rewrap_pins_a_cold_file_through_close(
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
 )
-@pytest.mark.parametrize("renamed", [False, True])
-def test_native_rewrap_cancellation_across_rename(tmp_path, monkeypatch, renamed):
+@pytest.mark.parametrize(
+    "renamed,cutover",
+    [(False, False), (True, False), (True, True)],
+    ids=["before-rename", "after-rename", "publication-busy"],
+)
+def test_native_rewrap_cancellation_across_rename(
+    tmp_path, monkeypatch, renamed, cutover
+):
     from contextlib import contextmanager
 
     import antfly_embedded as af
@@ -416,9 +424,22 @@ def test_native_rewrap_cancellation_across_rename(tmp_path, monkeypatch, renamed
         assert pending["role"] == "pending" and pending["presence"] == "missing"
         version = pending["version"]
         candidate = tables / f"{inventory['table_id']}-{version}.aflite"
-        if renamed:
-            # The copy uses a private staging inode. Its new owner needs
-            # this lock only after rename, before the catalog publishes it.
+        if renamed and not cutover:
+            # Lose the native cold seal before the journal can authorize
+            # publication. The named, installed file is still cancellable.
+            def lose_seal(table, *args, **kwargs):
+                assert kwargs["stage_only"]
+                assert native(table, *args, **kwargs) is True
+                raise OSError("lost staged file reply")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(ProtectedTable, "rewrap_key", lose_seal)
+                with pytest.raises(OSError, match="lost staged file reply"):
+                    step(db)
+            assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+        if cutover:
+            # Staging uses a cold reader. Only publication requires the
+            # writer lock, by which point the seal is already durable.
             lock = Path(str(candidate) + ".aflite-lock")
             lock.mkdir()
             try:
@@ -427,6 +448,22 @@ def test_native_rewrap_cancellation_across_rename(tmp_path, monkeypatch, renamed
             finally:
                 lock.rmdir()
     assert candidate.is_file() == renamed
+
+    if cutover:
+        staged = json.loads(checkpoint.read_bytes())
+        assert staged["phase"] == "staged" and staged["successor"]["version"] == version
+
+        def finish(table, *args, **kwargs):
+            assert not kwargs["stage_only"]
+            assert kwargs["verified_successor"] == staged["successor"]
+            return native(table, *args, **kwargs)
+
+        with opened() as db, monkeypatch.context() as patch:
+            patch.setattr(ProtectedTable, "rewrap_key", finish)
+            with pytest.raises(ValueError, match="cannot cancel a verified cutover"):
+                step(db, cancel=True)
+            assert step(db)["phase"] == "complete"
+        return
 
     def lose_reply(table, *args, **kwargs):
         assert kwargs["cancel"]
@@ -476,12 +513,13 @@ def test_native_rewrap_cancellation_across_rename(tmp_path, monkeypatch, renamed
 
 
 def cancel_installed_rewrap(policy, files):
-    del policy["file_rewrap"]
+    owner = policy.pop("file_rewrap")["operation_id"]
     files[1]["role"] = "cancelled"
     policy["retired_generations"] = dict(
         files=[
             dict(
                 version=[238] * 16,
+                rewrap_operation_id=owner,
                 cancelled_rewrap=True,
                 keys=dict(
                     file_id=[171] * 16,
@@ -512,6 +550,7 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     # The native publisher fenced its source before the interruption.
     files.append(dict(role="pending", version="ee" * 16, presence="file"))
     policy["file_rewrap"] = dict(
+        operation_id=bytes.fromhex(table.rewrap_key.call_args.kwargs["operation_id"]),
         source_version=None,
         file_id=[171] * 16,
         published=False,
@@ -545,7 +584,35 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     assert table.rewrap_key.call_count == 2
 
 
-def publish_rewrap(table):
+def stage_rewrap(table, kwargs):
+    assert kwargs["stage_only"] and kwargs["max_file_bytes"] > 0
+    files = table.file_inventory.return_value["file_generations"]
+    version = files[0]["version"]
+    files.append(dict(role="pending", version="ee" * 16, presence="file"))
+    table.policy.return_value["file_rewrap"] = dict(
+        operation_id=bytes.fromhex(kwargs["operation_id"]),
+        source_version=None if version is None else bytes.fromhex(version),
+        file_id=[171] * 16,
+        published=False,
+        source_fenced=True,
+        verified_envelope_sha256=[170] * 32,
+        successor=dict(version=[238] * 16, wrapping_key_id="new"),
+    )
+    return True
+
+
+def publish_rewrap(table, kwargs, *, retain_fence=False):
+    assert not kwargs["stage_only"]
+    assert kwargs["verified_successor"] == dict(
+        version="ee" * 16, file_envelope_sha256="aa" * 32
+    )
+    owner = bytes.fromhex(kwargs["operation_id"])
+    job = table.policy.return_value["file_rewrap"]
+    assert bytes(job["operation_id"]) == owner
+    if retain_fence:
+        job["published"] = True
+    else:
+        del table.policy.return_value["file_rewrap"]
     active = table.key_dependencies.return_value
     active["file_wrapping_key_id"] = "new"
     pair = active["key_dependencies"]
@@ -558,12 +625,14 @@ def publish_rewrap(table):
     policy["retired_generations"] = dict(
         files=[
             dict(
-                version=None if version is None else bytes.fromhex(version), keys=source
+                version=None if version is None else bytes.fromhex(version),
+                keys=source,
+                rewrap_operation_id=owner,
             )
         ]
     )
     files[0]["role"] = "retired"
-    files.append(dict(role="active", version="ee" * 16, presence="file"))
+    files[1]["role"] = "active"
     return source
 
 
@@ -582,19 +651,18 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
     def step(**kwargs):
         return advance(db, plan, path, operator_secret=secret, **kwargs)
 
-    table.rewrap_key.side_effect = OSError("lost publication")
+    def publish(*args, **kwargs):
+        if kwargs["stage_only"]:
+            return stage_rewrap(table, kwargs)
+        publish_rewrap(table, kwargs, retain_fence=True)
+        raise OSError("lost publication")
+
+    table.rewrap_key.side_effect = publish
     with pytest.raises(OSError, match="lost publication"):
         step()
     policy = table.policy.return_value
     files = table.file_inventory.return_value["file_generations"]
-    source = publish_rewrap(table)
-    policy["file_rewrap"] = dict(
-        source_version=None,
-        file_id=[171] * 16,
-        published=True,
-        source_fenced=True,
-        successor=dict(version=[238] * 16, wrapping_key_id="new"),
-    )
+    source = policy["retired_generations"]["files"][0]["keys"]
     if change == "digest":
         source["file_envelope_sha256"] = [1] * 32
     elif change == "missing":
@@ -609,14 +677,14 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
         expected = "managed policy changed" if change == "late_fence" else "rewrap"
         with pytest.raises(ValueError, match=expected):
             step()
-        table.rewrap_key.assert_called_once()
-        assert json.loads(path.read_bytes())["phase"] == "planned"
+        assert table.rewrap_key.call_count == 2
+        assert json.loads(path.read_bytes())["phase"] == "staged"
         return
-    with pytest.raises(ValueError, match="source changed"):
+    with pytest.raises(ValueError, match="cannot cancel a verified cutover"):
         step(cancel=True)
 
     def finish(scope, key, **kwargs):
-        assert scope == "file" and key == "new" and not kwargs["cancel"]
+        assert scope == "file" and key == "new" and not kwargs["stage_only"]
         del policy["file_rewrap"]
         return True
 
@@ -625,12 +693,12 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
     assert step(pin_active=pin)["phase"] == "complete"
     assert pin.call_args_list == [mock_call(2, "ee" * 16)] * 2
     assert step()["phase"] == "complete"
-    assert table.rewrap_key.call_count == 2
+    assert table.rewrap_key.call_count == 3
     complete = path.read_bytes()
     for preview in (True, False):
         with pytest.raises(ValueError, match="cannot cancel published member"):
             step(cancel=True, dry_run=preview)
-    assert table.rewrap_key.call_count == 2
+    assert table.rewrap_key.call_count == 3
     assert path.read_bytes() == complete
 
 
@@ -650,7 +718,9 @@ def test_file_rewrap_retry_after_reclaim_requires_completed_receipt(
         return advance(db, plan, path, operator_secret=secret, **options)
 
     def publish(*args, **kwargs):
-        publish_rewrap(table)
+        if kwargs["stage_only"]:
+            return stage_rewrap(table, kwargs)
+        publish_rewrap(table, kwargs)
         raise OSError("lost publication reply")
 
     table.rewrap_key.side_effect = publish
@@ -667,6 +737,15 @@ def test_file_rewrap_retry_after_reclaim_requires_completed_receipt(
     complete = step()
     assert complete["phase"] == "complete"
     receipt = path.read_bytes()
+    assert complete["successor"] == dict(
+        version="ee" * 16, file_envelope_sha256="aa" * 32
+    )
+    installed = table.file_inventory.return_value["file_generations"][1]
+    installed["version"] = "ff" * 16
+    with pytest.raises(ValueError, match="verified rewrap successor"):
+        step()
+    assert path.read_bytes() == receipt
+    installed["version"] = complete["successor"]["version"]
 
     # A separate retirement can then remove the file. The signed
     # history and exact predecessor identity must still be available.
@@ -682,7 +761,7 @@ def test_file_rewrap_retry_after_reclaim_requires_completed_receipt(
     with pytest.raises(ValueError, match="rewrap predecessor"):
         step()
     assert path.read_bytes() == receipt
-    table.rewrap_key.assert_called_once()
+    assert table.rewrap_key.call_count == 2
 
 
 @pytest.mark.parametrize("role", ["active", "retired"])
@@ -875,6 +954,17 @@ def test_rotation_lost_cutover_reply_does_not_dispatch_again(tmp_path, first_pag
     def cutover(**kwargs):
         successor = "ab" * 16
         rows = 0 if first_page else 3
+        if kwargs["stage_only"]:
+            assert kwargs["after_rows"] == (0 if first_page else 2)
+            return dict(
+                file_id=plan["expected_file_id"],
+                staged_file_id=successor,
+                rows_copied=rows,
+                complete=False,
+                cancelled=False,
+            )
+        assert kwargs["verified_successor"] == dict(file_id=successor, rows_copied=rows)
+        assert json.loads(path.read_bytes())["phase"] == "staged"
         table.policy.return_value.update(
             field_rekey=rotation_job(plan, successor, rows=rows),
             retired_generations=dict(files=[rotation_source(plan)]),
@@ -898,7 +988,7 @@ def test_rotation_lost_cutover_reply_does_not_dispatch_again(tmp_path, first_pag
     with pytest.raises(ValueError, match="unexpected successor key"):
         advance(db, plan, path, operator_secret=secret)
     table.key_dependencies.return_value["file_wrapping_key_id"] = "new"
-    # A committed native cutover is ahead of the last durable page.
+    # A committed native cutover is ahead of the staged checkpoint.
     # Recovery still needs its retained source before sealing completion.
     before = path.read_bytes()
     source = table.file_inventory.return_value["file_generations"][0]
@@ -1028,9 +1118,10 @@ def test_offline_rotation_recovers_first_reservation(
             replacement.write_bytes(candidate.read_bytes())
             replacement.replace(candidate)
         else:
-            candidate.write_bytes(b"next page")
+            candidate.write_bytes(b"same page")
+        assert kwargs["after_rows"] == 0
         return dict(
-            rows_copied=4,
+            rows_copied=2,
             complete=False,
             cancelled=False,
             file_id=plan["expected_file_id"],
@@ -1073,7 +1164,7 @@ def test_offline_rotation_recovers_first_reservation(
     else:
         receipt = step()
         assert receipt["phase"] == "copying" and receipt["file_id"] == "ab" * 16
-        assert receipt["rows"] == 4
+        assert receipt["rows"] == 2
     table.file_inventory.assert_not_called()
 
 
@@ -1143,6 +1234,18 @@ def test_rotation_freezes_the_last_page_before_acknowledging_cutover(
                 cancelled=False,
                 complete=False,
             )
+        if kwargs["stage_only"]:
+            assert kwargs["after_rows"] == 2
+            candidate.write_bytes(b"last page synced")
+            return dict(
+                file_id=plan["expected_file_id"],
+                staged_file_id=version,
+                rows_copied=3,
+                cancelled=False,
+                complete=False,
+            )
+        assert kwargs["verified_successor"] == dict(file_id=version, rows_copied=3)
+        assert json.loads(path.read_bytes())["phase"] == "staged"
         candidate.write_bytes(b"published")
         table.policy.return_value.update(
             field_rekey=rotation_job(plan, rows=3),
@@ -1192,12 +1295,12 @@ def test_rotation_freezes_the_last_page_before_acknowledging_cutover(
         step()
     # A lost close reply can leave the member ahead of the caller. Either
     # checkpoint must recover the signed cutover without running another page.
-    phase = "complete" if fault == "close" else "copying"
+    phase = "complete" if fault == "close" else "staged"
     assert json.loads(path.read_bytes())["phase"] == phase
     fault = None
     candidate.write_bytes(b"published")
     assert step()["phase"] == "complete"
-    assert table.rekey_field.call_count == 2
+    assert table.rekey_field.call_count == 3
 
 
 @pytest.mark.parametrize("fault", ["rotate", "cancel", "reappear"])
@@ -1259,7 +1362,22 @@ def test_offline_rotation_first_receipt_survives_close(tmp_path, monkeypatch, fa
                 }
             ]
         }
-    table.rekey_field.return_value = result
+
+    def turn(**kwargs):
+        if kwargs.get("stage_only", False):
+            policy["field_rekey"]["rows_copied"] = None
+            return dict(
+                result,
+                file_id=plan["expected_file_id"],
+                staged_file_id=version,
+                complete=False,
+            )
+        if not cancel:
+            assert kwargs["verified_successor"] == dict(file_id=version, rows_copied=0)
+            policy["field_rekey"]["rows_copied"] = 0
+        return result
+
+    table.rekey_field.side_effect = turn
 
     @contextmanager
     def swap(*args, **kwargs):
@@ -1303,7 +1421,7 @@ def test_offline_rotation_first_receipt_survives_close(tmp_path, monkeypatch, fa
             step()
         target.unlink()
     assert step()["phase"] == ("cancelled" if cancel else "complete")
-    table.rekey_field.assert_called_once()
+    assert table.rekey_field.call_count == (1 if cancel else 2)
 
 
 @pytest.mark.parametrize("fenced", [False, True])
@@ -1920,7 +2038,8 @@ def test_embedded_lifecycle(tmp_path, monkeypatch, rewrap):
             for _ in range(4):
                 step(rotate)
     previous = (tmp_path / "rotate").read_bytes()
-    with pytest.raises(ValueError, match="source changed before cancellation"):
+    assert json.loads(previous)["phase"] == "staged"
+    with pytest.raises(ValueError, match="cannot cancel a verified cutover"):
         step(rotate, cancel=True)
     assert (tmp_path / "rotate").read_bytes() == previous
     state = step(rotate)
@@ -2177,6 +2296,23 @@ def test_first_intent_keeps_admitted_checkpoint_directory(
     assert not list(state.iterdir())
 
 
+def _sealed_import(db, receipt):
+    pending = db.pending_plaintext_migrations.return_value
+    db.pending_plaintext_migrations.return_value = []
+
+    def copy(name, schema, **kw):
+        assert kw["stage_only"] and kw["after_rows"] == 0
+        assert 0 < kw["timeout_ms"] <= 300_000
+        assert 0 < kw["max_batch_bytes"] <= 2 << 20
+        assert receipt["rows"] <= kw["max_rows"] <= 256
+        pending[0]["operation_id"] = kw["operation_id"]
+        db.pending_plaintext_migrations.return_value = pending
+        return dict(receipt, verified=True)
+
+    db.migrate_plaintext_table.side_effect = copy
+    db.finish_plaintext_migration.return_value = receipt
+
+
 @pytest.mark.parametrize("boundary", ["stage", "publish"])
 def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     secret = secrets.token_bytes(32)
@@ -2191,7 +2327,7 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
         source_sha256="ab" * 32,
     )
     receipt = dict(file_id="cd" * 16, source_sha256=plan["source_sha256"], rows=3)
-    db.migrate_plaintext_table.return_value = receipt
+    Path(plan["source"]).write_bytes(b"source")
     db.list_tables.return_value = []
     db.pending_plaintext_migrations.return_value = [
         dict(
@@ -2203,6 +2339,7 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
             file_sha256="ef" * 32,
         )
     ]
+    _sealed_import(db, receipt)
     table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
     table.file_inventory.return_value = dict(
         table_id=4, file_generations=[dict(role="active", presence="file")]
@@ -2233,10 +2370,13 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     if boundary == "publish":
         db.list_tables.side_effect = [[], ["docs"]]
     assert step()["phase"] == ("staged" if boundary == "stage" else "complete")
-    db.migrate_plaintext_table.assert_called_once()
-    assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] == (
-        boundary == "stage"
-    )
+    if boundary == "stage":
+        db.migrate_plaintext_table.assert_called_once()
+        db.finish_plaintext_migration.assert_not_called()
+    else:
+        db.migrate_plaintext_table.assert_not_called()
+        db.finish_plaintext_migration.assert_called_once()
+        assert db.finish_plaintext_migration.call_args.kwargs["publish"]
 
 
 @pytest.mark.parametrize(
@@ -2275,7 +2415,13 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
         source_sha256="ab" * 32,
     )
     receipt = dict(file_id="cd" * 16, source_sha256=plan["source_sha256"], rows=0)
-    db.migrate_plaintext_table.return_value = receipt
+    from recovery import lifecycle
+
+    source = Path(plan["source"])
+    source.write_bytes(b"source")
+    initial = lifecycle._initial(plan, "migrate", None, checkpoint=cursor)
+    db.migrate_plaintext_table.return_value = dict(receipt, verified=True)
+    db.finish_plaintext_migration.return_value = receipt
     db.list_tables.return_value = []
     table = db.protected_table.return_value
     table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
@@ -2286,6 +2432,7 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
     verified = dict(
         receipt,
         table="docs",
+        operation_id=lifecycle._member_owner(initial),
         table_id=4,
         stage_id="af" * 16,
         state="verified",
@@ -2301,6 +2448,7 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
             advance(db, plan, cursor, operator_secret=secret)
         assert json.loads(cursor.read_bytes())["phase"] == "planned"
     db.pending_plaintext_migrations.return_value = [verified]
+    source.unlink()
     staged = advance(db, plan, cursor, operator_secret=secret)
     assert staged["phase"] == "staged"
     assert staged["staged_file_sha256"] == verified["file_sha256"]
@@ -2308,6 +2456,7 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
     assert staged["table_id"] == verified["table_id"]
     original = cursor.read_bytes()
     db.migrate_plaintext_table.reset_mock()
+    db.finish_plaintext_migration.reset_mock()
     sibling = dict(
         verified, table="other", table_id=5, file_id="21" * 16, stage_id="31" * 16
     )
@@ -2321,13 +2470,15 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
     with pytest.raises(ValueError):
         advance(db, plan, cursor, operator_secret=secret)
     db.migrate_plaintext_table.assert_not_called()
+    db.finish_plaintext_migration.assert_not_called()
     assert cursor.read_bytes() == original
 
     db.pending_plaintext_migrations.return_value = [verified, sibling]
     db.list_tables.side_effect = [[], ["docs"]]
     assert advance(db, plan, cursor, operator_secret=secret)["phase"] == "complete"
-    db.migrate_plaintext_table.assert_called_once()
-    assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] is False
+    db.migrate_plaintext_table.assert_not_called()
+    db.finish_plaintext_migration.assert_called_once()
+    assert db.finish_plaintext_migration.call_args.kwargs["publish"] is True
 
 
 @pytest.mark.parametrize("lost_reply", [False, True])
@@ -2343,7 +2494,7 @@ def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
         "source_sha256": "ab" * 32,
     }
     receipt = {"file_id": "cd" * 16, "source_sha256": plan["source_sha256"], "rows": 3}
-    db.migrate_plaintext_table.return_value = receipt
+    Path(plan["source"]).write_bytes(b"source")
     db.pending_plaintext_migrations.return_value = [
         dict(
             receipt,
@@ -2354,6 +2505,7 @@ def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
             file_sha256="ef" * 32,
         )
     ]
+    _sealed_import(db, receipt)
     table = db.protected_table.return_value
     table.key_dependencies.return_value = {"file_id": receipt["file_id"]}
     table.file_inventory.return_value = {
@@ -2375,8 +2527,9 @@ def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
     with pytest.raises(ValueError, match="no longer published"):
         step()
     assert cursor.read_bytes() == staged
-    assert db.migrate_plaintext_table.call_count == int(not lost_reply)
-    db.migrate_plaintext_table.reset_mock()
+    db.migrate_plaintext_table.assert_not_called()
+    assert db.finish_plaintext_migration.call_count == int(not lost_reply)
+    db.finish_plaintext_migration.reset_mock()
     db.list_tables.side_effect = None
     db.list_tables.return_value = ["docs"]
     # A lost publication reply leaves no reservation to query. Reopening a
@@ -2392,6 +2545,7 @@ def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
     assert step()["phase"] == "complete"
     assert pin.call_args_list == [mock_call(4, None)] * 2
     db.migrate_plaintext_table.assert_not_called()
+    db.finish_plaintext_migration.assert_not_called()
 
 
 def test_scope_binds_checkpoint_to_store(tmp_path):
@@ -2866,7 +3020,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     pending = migrate("--dry-run")
     assert pending["targets"][0]["requires_native_stage_check"] is True
     approval = private("retry.json", json.dumps(pending).encode())
-    with pytest.raises(af.AntflyError):
+    with pytest.raises(FileNotFoundError):
         migrate("--expect-progress", str(approval))
     assert migrate("--dry-run") == pending
     first_source.write_bytes(first_bytes)
@@ -2916,6 +3070,9 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert preview["targets"][1]["progress"] is None
     with pytest.raises(ValueError, match="cannot skip a migration"):
         migrate("--dry-run", "--cancel")
+    reconciled = migrate()
+    assert reconciled["cursor"] == 0
+    assert reconciled["pending_file_sha256"] == first_stage["staged_file_sha256"]
     resumed = migrate()
     assert resumed["cursor"] == 1
     assert resumed["step"]["file_id"] == first_stage["file_id"]
@@ -2936,6 +3093,12 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     later.write_bytes(original)
     assert migrate("--dry-run")["cursor"] == 1
     pending = migrate()
+    if relational:
+        for copied in range(256, 1025, 256):
+            assert pending["pending_copying"] is True
+            assert pending["pending_rows"] == copied
+            assert pending["step"]["phase"] == "copying"
+            pending = migrate()
     staged = pending["step"]
     assert pending["pending_file_sha256"] == staged["staged_file_sha256"]
     assert pending["pending_table_id"] == staged["table_id"]
@@ -3381,7 +3544,11 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             patch.setattr(lifecycle, "_save", lost_rewrap)
             with pytest.raises(OSError, match="lost rewrap reply"):
                 rewrap()
-        assert rewrap("--dry-run")["targets"][0]["progress"]["phase"] == "planned"
+        lost = rewrap("--dry-run")["targets"][0]["progress"]
+        assert lost["phase"] == ("staged" if scope == "file" else "planned")
+        if scope == "file":
+            first = json.loads((tmp_path / "rewrap-file0").read_bytes())
+            assert lost["successor"]["version"] != first["version"]
         with monkeypatch.context() as patch:
             patch.setattr(
                 ProtectedTable,
@@ -3584,9 +3751,27 @@ def test_fleet_rotation_keeps_cutover_source_until_verified(tmp_path, monkeypatc
                 dict(role="retired", version=source, presence="file"),
             ],
         )
-        table.rekey_field.return_value = dict(
-            file_id=successor, rows_copied=2, complete=True, cancelled=False
-        )
+
+        def turn(*, table=table, **kwargs):
+            job = table.policy.return_value["field_rekey"]
+            if kwargs["stage_only"]:
+                job["rows_copied"] = None
+                return dict(
+                    file_id=plan["expected_file_id"],
+                    staged_file_id=successor,
+                    rows_copied=2,
+                    complete=False,
+                    cancelled=False,
+                )
+            assert kwargs["verified_successor"] == dict(
+                file_id=successor, rows_copied=2
+            )
+            job["rows_copied"] = 2
+            return dict(
+                file_id=successor, rows_copied=2, complete=True, cancelled=False
+            )
+
+        table.rekey_field.side_effect = turn
 
     target = tmp_path / f"left/embedded/tables/4-{source}.aflite"
     left = stores["left"].protected_table.return_value
@@ -3651,7 +3836,7 @@ def test_fleet_rotation_keeps_cutover_source_until_verified(tmp_path, monkeypatc
     assert call()["phase"] == "complete"
     assert control.read_bytes() == completed
     for db in stores.values():
-        db.protected_table.return_value.rekey_field.assert_called_once()
+        assert db.protected_table.return_value.rekey_field.call_count == 2
 
 
 def published_receipts(state, count):
@@ -3946,7 +4131,7 @@ def test_fleet_migration_pins_the_exact_candidate_through_close(
             file_sha256=hashlib.sha256(payload).hexdigest(),
         )
     ]
-    db.migrate_plaintext_table.return_value = receipt
+    _sealed_import(db, receipt)
     if fault != "missing":
         candidate.write_bytes(payload)
 
@@ -4021,11 +4206,17 @@ def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
     )
 
     def migrate(*args, stage_only, **kwargs):
-        if stage_only:
-            staged.write_bytes(b"published")
-        else:
-            staged.rename(active)
-            db.list_tables.return_value = ["docs"]
+        assert stage_only
+        db.pending_plaintext_migrations.return_value[0]["operation_id"] = kwargs[
+            "operation_id"
+        ]
+        staged.write_bytes(b"published")
+        return dict(receipt, verified=True)
+
+    def finish(*args, publish, **kwargs):
+        assert publish
+        staged.rename(active)
+        db.list_tables.return_value = ["docs"]
         return receipt
 
     @contextmanager
@@ -4036,6 +4227,7 @@ def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
             active.write_bytes(b"changed after authentication")
 
     db.migrate_plaintext_table.side_effect = migrate
+    db.finish_plaintext_migration.side_effect = finish
     af.open.side_effect = opened
     assert call()["pending"]
     before = (state / "fleet.json").read_bytes()
@@ -4047,7 +4239,8 @@ def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
     af.open.return_value = nullcontext(db)
     active.write_bytes(b"published")
     assert call()["cursor"] == 1
-    assert db.migrate_plaintext_table.call_count == 2
+    db.migrate_plaintext_table.assert_called_once()
+    db.finish_plaintext_migration.assert_called_once()
 
 
 def test_pending_migrations_cli_requires_the_native_stage_id(tmp_path, monkeypatch):
@@ -6271,7 +6464,8 @@ def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
                 "plan": dict(plan_sha256="ff" * 32),
                 "store": dict(store="aa" * 32),
                 "operation": dict(operation="migrate"),
-                "phase": dict(phase="staged"),
+                # Completion cannot skip the verified successor receipt.
+                "phase": dict(phase="complete", active_dependencies_sha256="ab" * 32),
                 "rows": dict(rows=True),
                 "regression": dict(rows=2),
                 "successor": dict(file_id="dd" * 16),
@@ -6296,10 +6490,11 @@ def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
     plan = dict(
         operation="migrate",
         table="docs",
-        source="source",
+        source=str(tmp_path / "source"),
         source_sha256="ea" * 32,
         schema={"managed_encryption": {"field_key_id": "approved"}},
     )
+    Path(plan["source"]).write_bytes(b"fixture")
     path = tmp_path / "migration"
     secret = secrets.token_bytes(32)
     approved = advance(db, plan, path, operator_secret=secret, dry_run=True)
@@ -6321,6 +6516,7 @@ def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
             file_sha256="ef" * 32,
         )
     ]
+    _sealed_import(db, db.migrate_plaintext_table.return_value)
     result = advance(db, plan, path, operator_secret=secret)
     assert result["plan_sha256"] == approved["plan_sha256"]
     assert db.migrate_plaintext_table.call_args.args[1] == {
@@ -6337,6 +6533,7 @@ def interrupted_migration(tmp_path):
         source_sha256="aa" * 32,
         schema={"storage_mode": "protected_document"},
     )
+    Path(plan["source"]).write_bytes(b"source")
     path = tmp_path / "copy"
     secret = secrets.token_bytes(32)
     db = Mock()
@@ -6359,6 +6556,7 @@ def interrupted_migration(tmp_path):
 
     with pytest.raises(OSError, match="copy interrupted"):
         step()
+    Path(plan["source"]).unlink()
     return step, path, job, db
 
 
@@ -7318,7 +7516,10 @@ def test_migration_pins_table_mounts_for_entire_invocation(
             tables.rename(tmp_path / "displaced")
             if fault != "remove":
                 tables.mkdir()
-        return dict(rows=1, file_id="ab" * 16, source_sha256=digest)
+        db.pending_plaintext_migrations.return_value[0]["operation_id"] = kwargs[
+            "operation_id"
+        ]
+        return dict(rows=1, file_id="ab" * 16, source_sha256=digest, verified=True)
 
     af.open.side_effect = open_store
     db.pending_plaintext_migrations.return_value = [
@@ -7628,7 +7829,10 @@ def test_fleet_rewrap_lost_cancel_reply_pins_candidate(
     monkeypatch.setitem(sys.modules, "antfly_embedded", af)
     af.open.return_value = nullcontext(db)
 
-    def interrupt(scope, key, *, cancel, operator_secret):
+    def interrupt(
+        scope, key, *, cancel=False, operator_secret, operation_id, timeout_ms, **kwargs
+    ):
+        assert 0 < timeout_ms <= 300_000
         assert (scope, key, operator_secret) == ("file", "new", secret)
         if not cancel:
             if installed:
@@ -7641,6 +7845,7 @@ def test_fleet_rewrap_lost_cancel_reply_pins_candidate(
                 )
             )
             policy["file_rewrap"] = dict(
+                operation_id=bytes.fromhex(operation_id),
                 source_version=None,
                 file_id=[171] * 16,
                 published=False,
@@ -7743,8 +7948,10 @@ def test_fleet_rewrap_pins_predecessor_through_cold_reopen(
         source.write_bytes(b"source")
 
         def publish(*args, **kwargs):
-            publish_rewrap(table)
-            (tables / f"2-{'ee' * 16}.aflite").write_bytes(b"successor")
+            if kwargs["stage_only"]:
+                (tables / f"2-{'ee' * 16}.aflite").write_bytes(b"successor")
+                return stage_rewrap(table, kwargs)
+            publish_rewrap(table, kwargs)
             return True
 
         table.rewrap_key.side_effect = publish
@@ -7753,8 +7960,18 @@ def test_fleet_rewrap_pins_predecessor_through_cold_reopen(
     (left, source), (right, _) = (
         prepare(tmp_path / row["directory"]) for row in members
     )
-    assert call()["cursor"] == 1
-    assert call()["phase"] == "verifying"
+    # Each fenced active file is six bytes. Reserve another source length
+    # before copying and the actual sealed size before admitting its peer.
+    with pytest.raises(ValueError, match="exceeds byte limit"):
+        call("--max-bytes", "11")
+    left.rewrap_key.assert_not_called()
+    assert call("--max-bytes", "15")["cursor"] == 1
+    assert left.rewrap_key.call_args.kwargs["max_file_bytes"] == 9
+    with pytest.raises(ValueError, match="exceeds byte limit"):
+        call("--max-bytes", "26")
+    right.rewrap_key.assert_not_called()
+    assert call("--max-bytes", "30")["phase"] == "verifying"
+    assert right.rewrap_key.call_args.kwargs["max_file_bytes"] == 9
     previous = (state / "fleet.json").read_bytes()
 
     replace_during_inventory_confirmation(left, source)
@@ -7797,8 +8014,8 @@ def test_fleet_rewrap_pins_predecessor_through_cold_reopen(
     with pytest.raises(ValueError, match="managed predecessor changed"):
         call("--verify-phase", "complete")
     assert (state / "fleet.json").read_bytes() == complete
-    left.rewrap_key.assert_called_once()
-    right.rewrap_key.assert_called_once()
+    assert left.rewrap_key.call_count == 2
+    assert right.rewrap_key.call_count == 2
 
 
 def test_fleet_approval_checks_member_ahead_of_coordinator(tmp_path, monkeypatch):
@@ -8357,6 +8574,8 @@ def test_native_lifecycle_resumes_after_lost_publication(
             spec.write_text(json.dumps(plan))
         target = ["--plan", str(spec), "--checkpoint", str(path)]
         base = [*common, "advance", *target]
+        if plan["operation"] == "migrate":
+            base.extend(["--max-rows", str(2 * batch)])
         command = base + (["--cancel"] if cancel else ["--reclaim"] if reclaim else [])
         preview = managed_lifecycle.run([*command, "--dry-run"])
         approval = tmp_path / "preview.json"
@@ -8382,7 +8601,17 @@ def test_native_lifecycle_resumes_after_lost_publication(
             assert os.path.samestat(before, path.stat())
         return receipt
 
-    assert run(migrate, "staged")["phase"] == "planned"
+    assert run(migrate, "copying")["phase"] == "planned"
+    copied = 0
+    while count - copied > 2 * batch:
+        page = run(migrate)
+        assert page["phase"] == "copying" and page["rows"] == copied + 2 * batch
+        copied = page["rows"]
+    interrupted = run(migrate, "staged")
+    assert interrupted["phase"] == "copying" and interrupted["rows"] == copied
+    # The final page sealed the native reservation. Reopening the source
+    # after that boundary would turn a retry into a second migration.
+    Path(migrate["source"]).rename(tmp_path / "source-offline")
     staged = run(migrate)
     assert staged["phase"] == "staged" and staged["rows"] == count
     assert run(migrate, "complete")["phase"] == "staged"
@@ -8408,12 +8637,12 @@ def test_native_lifecycle_resumes_after_lost_publication(
     assert run(migrate) == published
     assert run(plan, "copying")["phase"] == "planned"
     progress = run(plan)
-    assert progress["phase"] == "copying" and progress["rows"] == 2 * batch
+    assert progress["phase"] == "copying" and progress["rows"] == batch
     while progress["rows"] < count - 1:
         previous = progress["rows"]
         progress = run(plan)
         assert progress["phase"] == "copying" and progress["rows"] == previous + batch
-    assert run(plan, "complete")["phase"] == "copying"
+    assert run(plan, "complete")["phase"] == "staged"
     final = run(plan)
     assert final["phase"] == "complete" and final["rows"] == count
     assert final["file_id"] != published["file_id"]
@@ -8490,9 +8719,14 @@ def test_native_lifecycle_resumes_after_lost_publication(
             db.configure_protected_tables(options, signing_secret=secret)
             wrap = rewrap_plan(db.protected_table("reports"), secret, scope, "next")
             wrap["table"] = "reports"
-        assert run(wrap, "complete")["phase"] == "planned"
+        if scope == "file":
+            assert run(wrap, "staged")["phase"] == "planned"
+        receipt = run(wrap, "complete")
+        assert receipt["phase"] == ("staged" if scope == "file" else "planned")
         confirmed = run(wrap)
         assert confirmed["phase"] == "complete"
+        if scope == "file":
+            assert confirmed["successor"] == receipt["successor"]
         assert run(wrap) == confirmed
 
     # The file rewrap retained the rotated version under the same file ID.
@@ -8819,7 +9053,7 @@ def test_managed_rotation_deadline_restarts_from_durable_intent(
         if boundary == "after_page":
             lifecycle_clock.return_value = 101.0
         return dict(
-            rows_copied=2 * table.rekey_field.call_count,
+            rows_copied=kwargs["after_rows"] + 2,
             complete=False,
             cancelled=False,
             file_id=rotation()["expected_file_id"],
@@ -8849,7 +9083,101 @@ def test_managed_rotation_deadline_restarts_from_durable_intent(
     # A later budget changes neither the authenticated plan nor the successor.
     progress = managed_lifecycle.run(["--timeout-seconds", "2", *args])
     assert progress["phase"] == "copying" and progress["file_id"] == "ab" * 16
-    assert progress["rows"] == (2 if boundary == "open" else 4)
+    assert progress["rows"] == 2
+    assert all(
+        call.kwargs["after_rows"] == 0 for call in table.rekey_field.call_args_list
+    )
+
+
+@pytest.mark.parametrize("expired_read", range(1, 7))
+def test_rewrap_deadline_stops_between_inventory_reads(
+    tmp_path, rewrap_table, lifecycle_clock, expired_read
+):
+    db = Mock()
+    db.protected_table.return_value = rewrap_table
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "intent"
+    plan = rewrap_plan(rewrap_table, secret, "file", "new")
+    reads = []
+
+    def observe(name):
+        reads.append(name)
+        if len(reads) == expired_read:
+            lifecycle_clock.return_value = 101.0
+        return getattr(rewrap_table, name).return_value
+
+    for name in ("key_dependencies", "file_inventory", "policy"):
+        getattr(rewrap_table, name).side_effect = lambda name=name, **kw: observe(name)
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        advance(db, plan, checkpoint, operator_secret=secret, deadline=101.0)
+    assert len(reads) == expired_read
+    assert not checkpoint.exists()
+    rewrap_table.rewrap_key.assert_not_called()
+
+
+@pytest.mark.parametrize("stop", ["deadline", "withdrawal"])
+def test_inherited_limit_during_intent_sync_blocks_publication(
+    tmp_path, rewrap_table, lifecycle_clock, monkeypatch, stop
+):
+    from recovery import operation_control
+
+    db = Mock()
+    db.protected_table.return_value = rewrap_table
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "intent"
+    plan = rewrap_plan(rewrap_table, secret, "file", "new")
+    sync = os.fsync
+    withdrawn = False
+
+    def interrupted(fd):
+        nonlocal withdrawn
+        sync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            if stop == "withdrawal":
+                withdrawn = True
+            else:
+                lifecycle_clock.return_value = 101.0
+
+    monkeypatch.setattr(os, "fsync", interrupted)
+    error = InterruptedError if stop == "withdrawal" else VerificationError
+    with (
+        pytest.raises(error, match="withdrawn|deadline exceeded"),
+        operation_control.admitted(
+            101.0,
+            dict(max_rows=8, max_bytes=1 << 20, memory_bytes=4 << 20, concurrency=1),
+            cancelled=lambda: withdrawn,
+        ),
+    ):
+        advance(db, plan, checkpoint, operator_secret=secret)
+    assert not checkpoint.exists()
+    assert not list(tmp_path.glob(".lifecycle-*"))
+    rewrap_table.rewrap_key.assert_not_called()
+
+
+def test_retirement_expiry_preserves_verified_cut(tmp_path, lifecycle_clock):
+    plan, path, secret, store, _, receipt = verified_retirement_checkpoint(tmp_path)
+    db = Mock()
+    table = db.protected_table.return_value
+
+    def late(**kwargs):
+        lifecycle_clock.return_value = 101.0
+        return {"file_id": plan["expected_file_id"]}
+
+    table.key_dependencies.side_effect = late
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        advance(
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            store=store,
+            reclaim=True,
+            deadline=101.0,
+        )
+    assert path.read_bytes() == receipt
+    table.file_inventory.assert_not_called()
+    table.verify_retired_file.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()
 
 
 def test_rewrap_deadline_after_publication_settles_without_repeating(
@@ -8862,17 +9190,19 @@ def test_rewrap_deadline_after_publication_settles_without_repeating(
     plan = rewrap_plan(rewrap_table, secret, "file", "new")
 
     def publish(*args, **kwargs):
-        publish_rewrap(rewrap_table)
+        if kwargs["stage_only"]:
+            return stage_rewrap(rewrap_table, kwargs)
+        publish_rewrap(rewrap_table, kwargs)
         lifecycle_clock.return_value = 101.0
         return True
 
     rewrap_table.rewrap_key.side_effect = publish
     with pytest.raises(VerificationError, match="deadline exceeded"):
         advance(db, plan, checkpoint, operator_secret=secret, deadline=101.0)
-    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+    assert json.loads(checkpoint.read_bytes())["phase"] == "staged"
     result = advance(db, plan, checkpoint, operator_secret=secret, deadline=102.0)
     assert result["phase"] == "complete"
-    rewrap_table.rewrap_key.assert_called_once()
+    assert rewrap_table.rewrap_key.call_count == 2
 
 
 @pytest.mark.parametrize("kind", ["retire", "recover"])
@@ -9013,3 +9343,193 @@ def test_fleet_reclaim_requires_fresh_positive_approval_before_unlink(
     assert fleet("--timeout-seconds", "1", "--reclaim")["cursor"] == 1
     assert gate.call_count == 4
     assert removals == files[:1]
+
+
+@pytest.mark.parametrize(
+    "event", ["signal", "lost_fleet", "cancel", "oversized", "missing"]
+)
+def test_fleet_resumes_exact_private_migration_window_without_plaintext(
+    tmp_path, monkeypatch, event
+):
+    import signal
+    from recovery import lifecycle
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    db, af = Mock(), Mock()
+    af.open.side_effect = lambda *args, **kw: nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    file_id, stage_id = "bc" * 16, "ab" * 16
+    stage = tmp_path / "left/embedded/tables" / (".antfly-protected-" + stage_id)
+    candidate = stage / "table.aflite"
+    jobs = []
+    windows = []
+    previous = signal.getsignal(signal.SIGTERM)
+    db.list_tables.return_value = []
+    db.pending_plaintext_migrations.side_effect = lambda **kw: deepcopy(jobs)
+
+    def page(name, schema, **request):
+        after = request["after_rows"]
+        assert request["stage_only"]
+        assert request["max_rows"] == 2
+        assert request["max_batch_bytes"] == 1 << 20
+        assert 0 < request["timeout_ms"] <= 60_000
+        windows.append(after)
+        if after == 0:
+            assert not jobs
+            stage.mkdir(parents=True, mode=0o700)
+            candidate.write_bytes(b"page")
+            jobs.append(
+                dict(
+                    operation_id=request["operation_id"],
+                    table=name,
+                    table_id=4,
+                    stage_id=stage_id,
+                    file_id=file_id,
+                    source_sha256=request["source_sha256"],
+                    state="copying",
+                    rows=0,
+                    file_sha256=None,
+                )
+            )
+        else:
+            assert after == 2 and jobs[0]["operation_id"] == request["operation_id"]
+            candidate.write_bytes(b"sealed")
+            jobs[0].update(
+                state="verified",
+                rows=3,
+                file_sha256=hashlib.sha256(b"sealed").hexdigest(),
+            )
+            if event == "signal":
+                assert signal.getsignal(signal.SIGTERM) != previous
+                signal.raise_signal(signal.SIGTERM)
+        return dict(
+            file_id=file_id,
+            rows=2 if after == 0 else 3,
+            verified=after != 0,
+            source_sha256=request["source_sha256"],
+        )
+
+    def finish(*args, reservation, publish, **kw):
+        assert not publish and reservation == jobs[0]
+        assert not source.exists()
+        return dict(reservation)
+
+    def cancel(*args, **kw):
+        assert kw["file_id"] == jobs[0]["file_id"]
+        jobs.clear()
+        candidate.unlink()
+        stage.rmdir()
+
+    db.migrate_plaintext_table.side_effect = page
+    db.finish_plaintext_migration.side_effect = finish
+    db.cancel_plaintext_copy.side_effect = cancel
+    flags = [
+        "--timeout-seconds",
+        "60",
+        "--memory-bytes",
+        str(4 << 20),
+        "--max-rows",
+        "2",
+    ]
+    first = call(*flags)
+    assert first["pending_copying"] and first["pending_rows"] == 2
+    assert first["pending_file_id"] == file_id and first["pending_stage_id"] == stage_id
+    if event == "missing":
+        candidate.unlink()
+        with pytest.raises(
+            ValueError, match="acknowledged migration stage disappeared"
+        ):
+            call(*flags)
+        assert windows == [0]
+        return
+    if event == "oversized":
+        previous_receipt = (state / "fleet.json").read_bytes()
+        candidate.write_bytes(b"x" * 15)
+        flags.extend(("--max-bytes", "14"))
+        with pytest.raises(ValueError, match="staged migration exceeds byte limit"):
+            call(*flags)
+        assert (state / "fleet.json").read_bytes() == previous_receipt
+        assert windows == [0]
+    if event in ("cancel", "oversized"):
+        source.rename(tmp_path / "unmounted")
+        assert (
+            call(*flags, "--cancel", "--copy-file-id", file_id)["phase"] == "cancelled"
+        )
+        db.cancel_plaintext_copy.assert_called_once()
+        assert not jobs and not stage.exists() and windows == [0]
+        return
+    original = (state / "fleet.json").read_bytes()
+    save = lifecycle.LockedCheckpoint.save
+
+    def interrupt(self, progress, **options):
+        if event == "lost_fleet" and progress["operation"] == "fleet":
+            raise OSError("lost coordinator receipt")
+        return save(self, progress, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle.LockedCheckpoint, "save", interrupt)
+        with pytest.raises(
+            OSError, match="operation interrupted|lost coordinator receipt"
+        ):
+            call(*flags)
+    assert signal.getsignal(signal.SIGTERM) == previous
+    assert (state / "fleet.json").read_bytes() == original
+    source.rename(tmp_path / "unmounted")
+    resumed = call(*flags)
+    assert resumed["step"]["phase"] == "staged"
+    assert resumed["pending_rows"] == 3 and resumed["pending_file_id"] == file_id
+    assert resumed["pending_file_sha256"] == jobs[0]["file_sha256"]
+    assert windows == [0, 2]
+    assert db.finish_plaintext_migration.call_count == int(event == "signal")
+
+
+@pytest.mark.parametrize("kind", ["recover", "retire"])
+def test_member_and_fleet_budget_guard_history_before_open(tmp_path, monkeypatch, kind):
+    call, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, kind
+    )
+    # One cold verification pins six active bytes and eight retained bytes.
+    with pytest.raises(ValueError, match="exceeds byte limit"):
+        call("--max-bytes", "13")
+    left.verify_retired_file.assert_not_called()
+    assert call("--max-bytes", "14")["cursor"] == 1
+    previous = (state / "fleet.json").read_bytes()
+    with pytest.raises(ValueError, match="exceeds byte limit"):
+        call("--max-bytes", "27")
+    right.verify_retired_file.assert_not_called()
+    assert (state / "fleet.json").read_bytes() == previous
+    assert call("--max-bytes", "28")["phase"] == "verifying"
+    assert call("--max-bytes", "28")["phase"] == (
+        "verified" if kind == "retire" else "complete"
+    )
+    assert not removals and all(path.exists() for path in files)
+
+
+@pytest.mark.parametrize("retained", ["rotate", "options"])
+def test_fleet_bounds_all_retained_control_documents_before_intent(tmp_path, retained):
+    call, state, _ = mock_migration_fleet(tmp_path)
+    path = tmp_path / retained
+    document = json.loads(path.read_bytes())
+    target = document["schema"] if retained == "rotate" else document
+    target["description"] = "a" * (128 << 10)
+    path.write_text(json.dumps(document))
+    # The same file fits each individual read. The two decoded documents,
+    # receipt slots and roster do not fit the smaller invocation together.
+    with pytest.raises(ValueError, match="fleet metadata exceeds memory budget"):
+        call("--memory-bytes", str(4 << 20), "--dry-run")
+    assert call("--memory-bytes", str(8 << 20), "--dry-run")["count"] == 2
+    assert not list(state.iterdir())
+
+
+def test_fleet_limits_checked_before_first_receipt(tmp_path):
+    call, state, source = mock_migration_fleet(tmp_path)
+    with pytest.raises(ValueError, match="migration source exceeds byte limit"):
+        call("--max-bytes", "6")
+    with pytest.raises(ValueError, match="fleet migration sources exceed byte limit"):
+        call("--max-bytes", "13")
+    assert not list(state.iterdir())
+    assert source.read_bytes() == b"fixture"
+    (tmp_path / "rotate").write_text(json.dumps(rotation()))
+    with pytest.raises(ValueError, match="rotation exceeds row limit"):
+        call("--max-rows", "1")
+    assert not list(state.iterdir())

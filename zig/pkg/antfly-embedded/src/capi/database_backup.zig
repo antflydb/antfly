@@ -19,6 +19,7 @@
 //! claims without pretending that a single-table transfer owns its parents.
 const h = @import("handles.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const tables = @import("tables.zig");
 const portable = @import("../storage/portable_backup.zig");
 const store_mod = @import("../storage/docstore.zig");
@@ -257,30 +258,27 @@ pub fn exportPlainFile(handle: *h.Handle, path: []const u8, selected: ?[]const [
             }
         }
     }
-    var staged = try @import("../common/backup_files.zig").StagedOutput.createReplacement(handle.alloc, io, path, inputs.items, .{});
-    defer staged.deinit(handle.alloc, io);
     var buffer: [8192]u8 = undefined;
-    defer std.crypto.secureZero(u8, &buffer);
-    var writer = staged.file.writer(io, &buffer);
-    try exportLimited(handle, &writer.interface, selected, null);
-    try writer.end();
-    try staged.replaceVerified(io, try staged.file.stat(io));
+    var archive: @import("../common/backup_files.zig").ArchiveOutput = undefined;
+    const writer = try archive.begin(handle.alloc, io, path, .{ .replace_plaintext = .{
+        .inputs = inputs.items,
+        .make_path = false,
+    } }, &buffer, .{});
+    defer archive.deinit();
+    try exportLimited(handle, writer, selected, null);
+    _ = try archive.commit();
 }
 
 pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []const u8, selected: ?[]const []const u8) !void {
     const a = handle.alloc;
     const io = handle.db.backend_runtime.filesystemIo() orelse return error.MissingBackendRuntimeIo;
-    var staged = try @import("../common/backup_files.zig").StagedOutput.create(a, io, path);
-    defer staged.deinit(a, io);
     var buffer: [8192]u8 = undefined;
-    var writer = staged.file.writer(io, &buffer);
     var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
-    var archive = try @import("../storage/encrypted_backup.zig").Sealer.init(a, io, ring.provider(), "", &writer.interface);
-    defer archive.deinit(a);
-    try exportLimited(handle, &archive.interface, selected, staged.path);
-    try archive.finish();
-    try writer.end();
-    try staged.publish(io);
+    var archive: @import("../common/backup_files.zig").ArchiveOutput = undefined;
+    const writer = try archive.begin(a, io, path, .{ .sealed = .{ .provider = ring.provider() } }, &buffer, .{});
+    defer archive.deinit();
+    try exportLimited(handle, writer, selected, archive.stagingPath());
+    _ = try archive.commit();
 }
 
 const Reader = struct {
@@ -844,7 +842,7 @@ fn stageManaged(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, p
         const bytes = try alloc.alloc(u8, len);
         defer alloc.free(bytes);
         try archive.readAll(bytes, true);
-        slot.* = try std.json.parseFromSliceLeaky(catalog_mod.Record, owned, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        slot.* = try record_reader.parseFromSliceLeaky(catalog_mod.Record, owned, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         const desc = slot.protection orelse return error.InvalidBackupRequest;
         try desc.requireStable();
         if (desc.retired_generations != null) return error.InvalidBackupRequest;
@@ -939,7 +937,7 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
 /// Only context declarations outlive decoding a single catalog.
 fn appendDeclarations(a: std.mem.Allocator, scratch: std.mem.Allocator, declared: *std.ArrayListUnmanaged(ctx.DeclaredEnrichment), id: ?u64, raw: []const u8) !void {
     const Entry = struct { name: []const u8, context_sources_json: []const u8 = "" };
-    const parsed = std.json.parseFromSlice([]const Entry, scratch, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice([]const Entry, scratch, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidBackupRequest,
     };
@@ -1189,7 +1187,8 @@ test "streamed embedded archive requires the selected file and keyring through p
     var raw: std.Io.Reader = .fixed(inner.written());
     var wire: std.Io.Writer.Allocating = .init(a);
     defer wire.deinit();
-    try archive_codec.seal(a, io, ring.provider(), "", &raw, &wire.writer);
+    var issued = try archive_codec.seal(a, io, ring.provider(), "", &raw, &wire.writer);
+    defer issued.deinit();
     try tmp.dir.writeFile(io, .{ .sub_path = "source.afe", .data = wire.written() });
     const encrypted_path = try tmp.dir.realPathFileAlloc(io, "source.afe", a);
     defer a.free(encrypted_path);
@@ -1245,7 +1244,8 @@ test "streamed embedded archive verifies both footers and key ordering across re
         var plain: std.Io.Reader = .fixed(inner.written());
         var wire: std.Io.Writer.Allocating = .init(a);
         defer wire.deinit();
-        try codec.seal(a, io, ring.provider(), "", &plain, &wire.writer);
+        var issued = try codec.seal(a, io, ring.provider(), "", &plain, &wire.writer);
+        defer issued.deinit();
         if (case == .bad_outer) wire.written()[wire.written().len - 1] ^= 1;
         const size = wire.written().len;
         if (case == .trailing) try wire.writer.writeByte(0);

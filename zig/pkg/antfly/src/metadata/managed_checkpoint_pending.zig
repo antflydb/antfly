@@ -104,7 +104,7 @@ fn load(a: A, owner: A, reader: anytype, bounds: Bounds, data: u64, initial_wrap
     var installed: usize = 0;
     for (start.next.replicas, voters, keys, candidates, 1..) |*member, *voter, *key, *candidate, slot| {
         const id = member.identity;
-        const retained = (try hybrid.retainedRootVerifier(a, reader, group, id, true)) orelse return error.InvalidCheckpointVerifier;
+        const retained = try hybrid.retainedRootVerifier(a, reader, group, id);
         key.* = retained.*;
         const addr: change.Address = .{ .data = data, .slot = slot, .part = .file };
         candidate.* = try change.readCandidate(owner, reader, group, addr);

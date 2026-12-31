@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const metadata_api = @import("../metadata/api.zig");
@@ -1307,7 +1309,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
     defer parsed.deinit();
     // Keep typed expression operands exact without changing the numeric value
     // representation expected by storage settings and artifact index parsers.
-    var exact_schema = try std.json.parseFromSlice(struct { schema: ?std.json.Value = null, sql_persistence: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+    var exact_schema = try record_reader.parseFromSlice(struct { schema: ?std.json.Value = null, sql_persistence: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
     defer exact_schema.deinit();
 
     const root = switch (parsed.value) {
@@ -1322,7 +1324,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
     if (root.get("sql_persistence") != null) {
         if (!allow_private_index_fields) return error.InvalidCreateTableRequest;
         if (exact_schema.value.sql_persistence) |value| {
-            req.sql_persistence = std.json.parseFromValueLeaky(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCreateTableRequest;
+            req.sql_persistence = record_reader.parseFromValueLeaky(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCreateTableRequest;
             req.sql_persistence.?.validate() catch return error.InvalidCreateTableRequest;
         } else return error.InvalidCreateTableRequest;
     }
@@ -1559,12 +1561,12 @@ fn regenerateAlgebraicIndexValueAlloc(
         try derived.object.put(alloc, "materializations", try cloneJsonValueAlloc(alloc, recipes));
     }
 
-    var source_config = try std.json.parseFromValue(algebraic_mod.index.Config, alloc, source, .{
+    var source_config = try record_reader.parseFromValue(algebraic_mod.index.Config, alloc, source, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
     defer source_config.deinit();
-    var derived_config = try std.json.parseFromValue(algebraic_mod.index.Config, alloc, derived, .{
+    var derived_config = try record_reader.parseFromValue(algebraic_mod.index.Config, alloc, derived, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -3002,7 +3004,7 @@ fn generatedFieldCapabilitiesPublicSliceAlloc(a: std.mem.Allocator, capabilities
         group.representations.appendAssumeCapacity(takePublicFieldRepresentation(a, capability));
     }
     _ = try publicFieldGroup(a, &groups, &index, .computed, "_score", null);
-    for (groups.items) |*group| std.mem.sort(metadata_openapi.FieldRepresentation, group.representations.items, {}, struct {
+    for (groups.items) |*group| stable_sort.sort(metadata_openapi.FieldRepresentation, group.representations.items, {}, struct {
         fn less(_: void, left: metadata_openapi.FieldRepresentation, right: metadata_openapi.FieldRepresentation) bool {
             inline for (.{ "field", "document_schema", "name", "analyzer", "path_pattern", "field_pattern", "match_mapping_type" }) |member| {
                 const order = std.mem.order(u8, @field(left, member) orelse "", @field(right, member) orelse "");
@@ -3013,7 +3015,7 @@ fn generatedFieldCapabilitiesPublicSliceAlloc(a: std.mem.Allocator, capabilities
             return std.mem.order(u8, left.provenance, right.provenance) == .lt;
         }
     }.less);
-    std.mem.sort(PublicFieldGroup, groups.items, {}, struct {
+    stable_sort.sort(PublicFieldGroup, groups.items, {}, struct {
         fn less(_: void, left: PublicFieldGroup, right: PublicFieldGroup) bool {
             const order = std.mem.order(u8, @tagName(left.kind), @tagName(right.kind));
             if (order != .eq) return order == .lt;
@@ -3302,7 +3304,7 @@ fn parseTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !schema_o
         try schema_impl.normalizeStoredTtl(temporary, &value);
         break :blk try std.json.Stringify.valueAlloc(temporary, value, .{});
     } else schema_json;
-    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, canonical, .{
+    var schema = try record_reader.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, canonical, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
         .parse_numbers = false,
@@ -3319,7 +3321,7 @@ fn parseTableIndexes(
     // Stored optional metadata may not satisfy the current CreatedIndex schema.
     const canonical_json = try indexes_api.encodeIndexConfigMap(alloc, indexes_json);
     defer alloc.free(canonical_json);
-    return try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.CreatedIndex), alloc, canonical_json, .{
+    return try record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.CreatedIndex), alloc, canonical_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -3335,7 +3337,7 @@ fn parseReplicationSources(
         try encodeTableReplicationSourcesAlloc(alloc, snapshot, table)
     else
         table.replication_sources_json;
-    return try std.json.parseFromSliceLeaky([]metadata_openapi.ReplicationSource, alloc, raw, .{
+    return try record_reader.parseFromSliceLeaky([]metadata_openapi.ReplicationSource, alloc, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -3572,7 +3574,7 @@ fn publicArtifactEnrichmentsAlloc(alloc: std.mem.Allocator, indexes_json: []cons
     for (summaries.items, out) |item, *value| {
         var redacted = item;
         _ = redacted.object.swapRemove("producer_json");
-        value.* = try std.json.parseFromValueLeaky(indexes_openapi.EnrichmentConfig, alloc, redacted, .{ .ignore_unknown_fields = true });
+        value.* = try record_reader.parseFromValueLeaky(indexes_openapi.EnrichmentConfig, alloc, redacted, .{ .ignore_unknown_fields = true });
     }
     return out;
 }
@@ -4472,7 +4474,7 @@ pub fn schemaVersionAlloc(alloc: std.mem.Allocator, schema_json: []const u8) !u3
     if (schema_json.len == 0) return 0;
     // Skip schema bodies and index definitions when only the version is needed.
     const Header = struct { version: std.json.Value = .{ .integer = 0 } };
-    var parsed = std.json.parseFromSlice(Header, alloc, schema_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Header, alloc, schema_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.UnexpectedToken => return error.InvalidSchemaUpdateRequest,
         else => return err,
     };
@@ -4637,11 +4639,7 @@ fn appendCanonicalSchemaJson(
             var key_index: usize = 0;
             var it = object.iterator();
             while (it.next()) |entry| : (key_index += 1) keys[key_index] = entry.key_ptr.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.lessThan);
+            @import("sort_strings.zig").sort(keys);
 
             try out.append(alloc, '{');
             for (keys, 0..) |key, index| {
@@ -4667,7 +4665,7 @@ fn appendCanonicalSchemaJson(
                     items[initialized] = try canonicalSchemaJsonAlloc(alloc, item, null, kind);
                     initialized += 1;
                 }
-                std.mem.sort([]u8, items, {}, struct {
+                stable_sort.sort([]u8, items, {}, struct {
                     fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
                         return std.mem.order(u8, lhs, rhs) == .lt;
                     }
@@ -4703,7 +4701,7 @@ pub const removeBindingHistory = schema_mod.binding_history.removeBindingHistory
 const stampSchemaLifetimes = schema_mod.binding_history.stampSchemaLifetimes;
 
 pub fn indexBirthVersion(alloc: std.mem.Allocator, schema: []const u8, name: []const u8) !u32 {
-    var projection = std.json.parseFromSlice(IndexLifetimesProjection, alloc, schema, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var projection = record_reader.parseFromSlice(IndexLifetimesProjection, alloc, schema, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return schemaVersion(schema),
     };

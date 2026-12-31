@@ -25,6 +25,7 @@
 //! CRC covers data_len + data bytes.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Crc32 = @import("antfly_hash").Crc32;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -2348,7 +2349,7 @@ fn runWalReplayFixtures(allocator: Allocator) !void {
         try fixture_names.append(allocator, try allocator.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
@@ -2381,7 +2382,7 @@ fn runModeledWalReplayFixtures(allocator: Allocator) !void {
         try fixture_names.append(allocator, try std.fmt.allocPrint(allocator, "replay/{s}", .{entry.path}));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
@@ -2414,7 +2415,7 @@ fn runModeledWalCrashFixtures(allocator: Allocator) !void {
         try fixture_names.append(allocator, try std.fmt.allocPrint(allocator, "crash/{s}", .{entry.path}));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }

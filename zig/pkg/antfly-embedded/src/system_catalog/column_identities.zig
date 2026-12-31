@@ -18,6 +18,8 @@
 //! counter prevents reuse while keeping storage bounded by the live schema.
 //! Callers publish this state in the same transaction as the source schema.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_columns = 1024;
 pub const max_name_bytes = 256;
@@ -130,7 +132,7 @@ pub const State = struct {
 
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(State) {
         if (bytes.len > max_encoded_bytes) return error.ColumnIdentityLimitExceeded;
-        var result = try std.json.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always });
+        var result = try record_reader.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always });
         errdefer result.deinit();
         try result.value.validate(a);
         return result;
@@ -192,7 +194,7 @@ pub fn prepare(backing: A, table_id: u64, previous: ?State, epoch: Epoch, declar
         };
         out.* = .{ .id = id, .name = try a.dupe(u8, declaration.name), .signature = declaration.signature, .description = if (retained) |found| if (found.description) |description| try a.dupe(u8, description) else null else null };
     }
-    std.mem.sort(Column, columns, {}, struct {
+    stable_sort.sort(Column, columns, {}, struct {
         fn less(_: void, left: Column, right: Column) bool {
             return left.id < right.id;
         }

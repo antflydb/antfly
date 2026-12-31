@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const platform_time = @import("antfly_platform").time;
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -504,7 +506,7 @@ const PendingRemoteRef = struct {
     const max_bytes = 4096;
 
     fn recover(alloc: std.mem.Allocator, store: *RemoteBackupStore, body: []const u8, now: u64) !void {
-        var parsed = try std.json.parseFromSlice(PendingRemoteRef, alloc, body, .{});
+        var parsed = try record_reader.parseFromSlice(PendingRemoteRef, alloc, body, .{});
         defer parsed.deinit();
         const intent = parsed.value;
         if (intent.version != 1 or !clusterBackupLeaseReclaimable(intent.expires_at_unix_ns, now))
@@ -513,7 +515,18 @@ const PendingRemoteRef = struct {
     }
 };
 
+// A coordinator transaction is bounded by its own lease as well as the
+// caller's budget. After a durable intent or lease mutation, finish the
+// exact authorized transition independently of the caller's lifetime.
+fn repositoryControl(cancellation: CancellationToken) BackupOperationControl {
+    return .{
+        .deadline_ns = platform_time.monotonicNs() +| repository_coordinator_duration_ns,
+        .cancellation = cancellation,
+    };
+}
+
 const RemoteRepositoryCoordinator = struct {
+    control: BackupOperationControl,
     alloc: std.mem.Allocator,
     store: *RemoteBackupStore,
     owner: [32]u8,
@@ -535,6 +548,7 @@ const RemoteRepositoryCoordinator = struct {
         defer self.alloc.free(encoded);
         if (encoded.len > PendingRemoteRef.max_bytes) return error.InvalidBackupRef;
         try self.replace(encoded);
+        self.control = repositoryControl(.none);
     }
 
     fn refresh(self: *@This()) !void {
@@ -549,10 +563,12 @@ const RemoteRepositoryCoordinator = struct {
     }
 
     fn replace(self: *@This(), encoded: []const u8) !void {
+        try self.control.ensureActive();
         const key = try self.store.keyAlloc(self.alloc, repository_coordinator_path);
         defer self.alloc.free(key);
         var result = self.store.client.compareAndPut(self.store.bucket, key, encoded, self.revision, .{
             .content_type = "text/plain",
+            .cancellation = objectCancellationToken(self.control.token()),
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => return error.BackupPublicationFenced,
             else => return err,
@@ -566,10 +582,12 @@ const RemoteRepositoryCoordinator = struct {
 
     fn release(self: *@This()) !void {
         if (self.released) return;
-        if (!try self.store.deleteSuffixIfOwned(
+        const cleanup = repositoryControl(.none);
+        if (!try self.store.deleteSuffixIfOwnedWithCancellation(
             self.alloc,
             repository_coordinator_path,
             &self.owner,
+            cleanup.token(),
         )) return error.BackupPublicationFenced;
         self.released = true;
     }
@@ -578,16 +596,20 @@ const RemoteRepositoryCoordinator = struct {
 fn acquireRemoteRepositoryCoordinator(
     alloc: std.mem.Allocator,
     store: *RemoteBackupStore,
+    cancellation: CancellationToken,
 ) !RemoteRepositoryCoordinator {
-    return acquireRemoteRepositoryCoordinatorAt(alloc, store, @intCast(platform_time.realtimeNs()));
+    return acquireRemoteRepositoryCoordinatorAt(alloc, store, @intCast(platform_time.realtimeNs()), cancellation);
 }
 
 fn acquireRemoteRepositoryCoordinatorAt(
     alloc: std.mem.Allocator,
     store: *RemoteBackupStore,
     now_unix_ns: u64,
+    cancellation: CancellationToken,
 ) !RemoteRepositoryCoordinator {
-    try store.ensureBucket();
+    const control = repositoryControl(cancellation);
+    try control.ensureActive();
+    try store.ensureBucketWithCancellation(control.token());
     var entropy: [16]u8 = undefined;
     try store.io.randomSecure(&entropy);
     const owner = std.fmt.bytesToHex(entropy, .lower);
@@ -599,14 +621,17 @@ fn acquireRemoteRepositoryCoordinatorAt(
     defer alloc.free(encoded);
     const key = try store.keyAlloc(alloc, repository_coordinator_path);
     defer alloc.free(key);
+    try control.ensureActive();
     var result = store.client.compareAndPut(store.bucket, key, encoded, null, .{
         .content_type = "text/plain",
+        .cancellation = objectCancellationToken(control.token()),
     }) catch |err| switch (err) {
         error.PreconditionFailed => blk: {
             var current = try store.client.getObject(store.bucket, key, .{
                 .range = .{ .offset = 0, .length = PendingRemoteRef.max_bytes },
                 .skip_metadata_probe = true,
                 .max_response_bytes = PendingRemoteRef.max_bytes,
+                .cancellation = objectCancellationToken(control.token()),
             });
             defer current.deinit(store.client.allocator);
             if (std.mem.startsWith(u8, current.body, "{")) {
@@ -618,8 +643,10 @@ fn acquireRemoteRepositoryCoordinatorAt(
                     return error.BackupRepositoryBusy;
             }
             const revision = current.metadata.writeRevision() orelse return error.BackupReservationIdentityUnavailable;
+            try control.ensureActive();
             break :blk store.client.compareAndPut(store.bucket, key, encoded, revision, .{
                 .content_type = "text/plain",
+                .cancellation = objectCancellationToken(control.token()),
             }) catch |replace_err| switch (replace_err) {
                 error.FileNotFound, error.PreconditionFailed => return error.BackupRepositoryBusy,
                 else => return replace_err,
@@ -629,7 +656,7 @@ fn acquireRemoteRepositoryCoordinatorAt(
     };
     defer result.deinit(store.client.allocator);
     const revision = result.writeRevision() orelse return error.BackupReservationIdentityUnavailable;
-    return .{ .alloc = alloc, .store = store, .owner = owner, .revision = try revision.clone(alloc) };
+    return .{ .alloc = alloc, .store = store, .owner = owner, .revision = try revision.clone(alloc), .control = control };
 }
 
 /// The offline recovery CLI only needs access to the local manifest namespace.
@@ -651,16 +678,17 @@ pub const LocalManifestRepository = struct {
 
     fn put(context: *anyopaque, path: []const u8, bytes: []const u8) !void {
         const self: *LocalManifestRepository = @ptrCast(@alignCast(context));
-        return putLocalRepositoryImmutable(self.alloc, self.io, self.root, path, bytes);
+        return putLocalRepositoryImmutable(self.alloc, self.io, self.root, path, bytes, .none);
     }
 };
 
-fn putLocalRepositoryImmutable(alloc: std.mem.Allocator, io: std.Io, backup_root: []const u8, path: []const u8, bytes: []const u8) !void {
+fn putLocalRepositoryImmutable(alloc: std.mem.Allocator, io: std.Io, backup_root: []const u8, path: []const u8, bytes: []const u8, cancellation: CancellationToken) !void {
     try validateArtifactRelativePath(path);
     var root = try openOrCreateBackupRootNoFollow(io, backup_root);
     defer root.close(io);
     try ensureBackupRelativeParentNoFollow(io, root, path);
-    if (try writeFileToBackupRootIfAbsentLocked(alloc, io, root, path, bytes)) return;
+    if (try writeFileToBackupRootIfAbsentLockedWithCancellation(alloc, io, root, path, bytes, cancellation)) return;
+    try cancellation.check();
     const existing = try readFileFromBackupRootAlloc(alloc, io, root, path, bytes.len +| 1);
     defer alloc.free(existing);
     if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
@@ -678,7 +706,11 @@ fn publishRemoteRef(
     defer alloc.free(encoded);
     const key = try store.keyAlloc(alloc, path);
     defer alloc.free(key);
+    const recovery = repositoryControl(.none);
+    const control = if (coordinator) |owner| &owner.control else &recovery;
+    try control.ensureActive();
     var current_result = store.client.getObject(store.bucket, key, .{
+        .cancellation = objectCancellationToken(control.token()),
         .range = .{ .offset = 0, .length = 64 * 1024 + 1 },
         .skip_metadata_probe = true,
         .max_response_bytes = 64 * 1024 + 1,
@@ -700,9 +732,12 @@ fn publishRemoteRef(
         value.metadata.writeRevision() orelse return error.BackupReservationIdentityUnavailable
     else
         null;
+    // Authorization persists the intent and switches control to independent
+    // settlement. A successor can finish that exact intent after a crash.
     if (coordinator) |owner| try owner.authorize(publication);
     var result = store.client.compareAndPut(store.bucket, key, encoded, revision, .{
         .content_type = "application/json",
+        .cancellation = objectCancellationToken(control.token()),
     }) catch |err| switch (err) {
         error.FileNotFound, error.PreconditionFailed => return error.BackupRefConflict,
         else => return err,
@@ -714,6 +749,9 @@ pub const RepositoryLocationBackend = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     location: *BackupLocation,
+    // Borrowed for synchronous metadata, lease and blob I/O. Lease release
+    // and settlement after a durable commit have their own cleanup budget.
+    cancellation: CancellationToken = .none,
 
     pub fn backend(self: *@This()) backup_repository.Backend {
         return .{
@@ -741,13 +779,14 @@ pub const RepositoryLocationBackend = struct {
 
     fn putImmutable(context: *anyopaque, path: []const u8, bytes: []const u8) !void {
         const self = fromContext(context);
+        try self.cancellation.check();
         try validateArtifactRelativePath(path);
         switch (self.location.*) {
-            .file => |backup_root| return putLocalRepositoryImmutable(self.alloc, self.io, backup_root, path, bytes),
+            .file => |backup_root| return putLocalRepositoryImmutable(self.alloc, self.io, backup_root, path, bytes, self.cancellation),
             .remote => |*store| {
-                store.writeBytesIfAbsent(self.alloc, path, bytes, "application/json") catch |err| switch (err) {
+                store.writeBytesIfAbsentWithCancellation(self.alloc, path, bytes, "application/json", self.cancellation) catch |err| switch (err) {
                     error.BackupAlreadyExists => {
-                        const existing = try store.readBytesAllocLimited(self.alloc, path, bytes.len +| 1);
+                        const existing = try store.readBytesAllocLimitedWithCancellation(self.alloc, path, bytes.len +| 1, self.cancellation);
                         defer self.alloc.free(existing);
                         if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
                     },
@@ -759,11 +798,28 @@ pub const RepositoryLocationBackend = struct {
 
     fn readAlloc(context: *anyopaque, alloc: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
         const self = fromContext(context);
-        return readFileFromLocationUsingIoLimited(alloc, self.io, self.location, path, limit);
+        try self.cancellation.check();
+        try validateArtifactRelativePath(path);
+        if (limit == std.math.maxInt(usize)) return error.InvalidBackupManifestLimit;
+        const encoded = switch (self.location.*) {
+            .file => |backup_root| blk: {
+                var root = try openBackupRootNoFollow(self.io, backup_root);
+                defer root.close(self.io);
+                break :blk readFileFromBackupRootAlloc(alloc, self.io, root, path, limit) catch |err| switch (err) {
+                    error.StreamTooLong => return error.BackupManifestTooLarge,
+                    else => return err,
+                };
+            },
+            .remote => |*store| try store.readBytesAllocLimitedWithCancellation(alloc, path, limit, self.cancellation),
+        };
+        errdefer alloc.free(encoded);
+        try self.cancellation.check();
+        return encoded;
     }
 
     fn contains(context: *anyopaque, path: []const u8) !bool {
         const self = fromContext(context);
+        try self.cancellation.check();
         try validateArtifactRelativePath(path);
         return switch (self.location.*) {
             .file => |backup_root| blk: {
@@ -777,7 +833,7 @@ pub const RepositoryLocationBackend = struct {
             .remote => |*store| blk: {
                 const key = try store.keyAlloc(self.alloc, path);
                 defer self.alloc.free(key);
-                var metadata = store.client.statObject(store.bucket, key) catch |err| switch (err) {
+                var metadata = store.client.statObjectWithOptions(store.bucket, key, .{ .cancellation = objectCancellationToken(self.cancellation) }) catch |err| switch (err) {
                     error.FileNotFound => break :blk false,
                     else => return err,
                 };
@@ -795,6 +851,7 @@ pub const RepositoryLocationBackend = struct {
         expected_generation: ?u64,
     ) !void {
         const self = fromContext(context);
+        try self.cancellation.check();
         try validateArtifactRelativePath(path);
         var next = try backup_repository.parseRefCanonical(self.alloc, encoded);
         defer next.deinit();
@@ -807,7 +864,7 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, lock_path);
                 var lock = try openOrCreateBackupLockFile(self.io, root, lock_path);
                 defer lock.close(self.io);
-                try lock.lock(self.io, .exclusive);
+                try lockFileExclusiveWithCancellation(self.io, lock, self.cancellation);
                 defer lock.unlock(self.io);
                 const current_encoded = readFileFromBackupRootAlloc(
                     self.alloc,
@@ -835,7 +892,7 @@ pub const RepositoryLocationBackend = struct {
                     .expected_generation = expected_generation,
                 }, if (current) |value| value.value else null);
                 try ensureBackupRelativeParentNoFollow(self.io, root, path);
-                try replaceFileInBackupRootUnderHeldLock(self.alloc, self.io, root, path, encoded);
+                try replaceFileInBackupRootUnderHeldLockWithHookAndCancellation(self.alloc, self.io, root, path, encoded, null, self.cancellation);
             },
             .remote => return error.BackupPublicationFenced,
         }
@@ -866,8 +923,9 @@ pub const RepositoryLocationBackend = struct {
         store: *RemoteBackupStore,
         path: []const u8,
         encoded: []const u8,
+        cancellation: CancellationToken,
     ) !bool {
-        const current = store.readBytesAllocLimited(self.alloc, path, 64 * 1024) catch |err| switch (err) {
+        const current = store.readBytesAllocLimitedWithCancellation(self.alloc, path, 64 * 1024, cancellation) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -877,6 +935,7 @@ pub const RepositoryLocationBackend = struct {
 
     fn readStableRepositoryEpoch(context: *anyopaque) !u64 {
         const self = fromContext(context);
+        try self.cancellation.check();
         return switch (self.location.*) {
             .file => |backup_root| blk: {
                 var root = try openOrCreateBackupRootNoFollow(self.io, backup_root);
@@ -884,12 +943,12 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, repository_coordinator_path);
                 var lock = try openOrCreateBackupLockFile(self.io, root, repository_coordinator_path);
                 defer lock.close(self.io);
-                try lock.lock(self.io, .exclusive);
+                try lockFileExclusiveWithCancellation(self.io, lock, self.cancellation);
                 defer lock.unlock(self.io);
                 break :blk try self.stabilizeLocalRepositoryEpochUnderLock(root);
             },
             .remote => |*store| blk: {
-                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store);
+                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store, self.cancellation);
                 defer coordinator.deinit();
                 defer coordinator.release() catch {};
                 break :blk try self.stabilizeRemoteRepositoryEpochUnderLock(store, &coordinator);
@@ -931,6 +990,7 @@ pub const RepositoryLocationBackend = struct {
             .range = .{ .offset = 0, .length = repository_epoch_max_bytes },
             .skip_metadata_probe = true,
             .max_response_bytes = repository_epoch_max_bytes,
+            .cancellation = objectCancellationToken(coordinator.control.token()),
         }) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
@@ -944,8 +1004,10 @@ pub const RepositoryLocationBackend = struct {
             value.metadata.writeRevision() orelse return error.BackupReservationIdentityUnavailable
         else
             null;
+        try coordinator.control.ensureActive();
         var result = store.client.compareAndPut(store.bucket, key, encodeRepositoryEpoch(&encoded, epoch), revision, .{
             .content_type = "text/plain",
+            .cancellation = objectCancellationToken(coordinator.control.token()),
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => return error.BackupRepositoryEpochChanged,
             else => return err,
@@ -971,11 +1033,13 @@ pub const RepositoryLocationBackend = struct {
     fn readRemoteRepositoryEpochAssumeStore(
         self: *@This(),
         store: *RemoteBackupStore,
+        cancellation: CancellationToken,
     ) !u64 {
-        const encoded = store.readBytesAllocLimited(
+        const encoded = store.readBytesAllocLimitedWithCancellation(
             self.alloc,
             repository_epoch_path,
             repository_epoch_max_bytes,
+            cancellation,
         ) catch |err| switch (err) {
             error.FileNotFound => return 0,
             else => return err,
@@ -1012,7 +1076,7 @@ pub const RepositoryLocationBackend = struct {
         coordinator: *RemoteRepositoryCoordinator,
     ) !u64 {
         try coordinator.refresh();
-        const observed = try readRemoteRepositoryEpochAssumeStore(self, store);
+        const observed = try readRemoteRepositoryEpochAssumeStore(self, store, coordinator.control.token());
         if (observed % 2 == 0) return observed;
         const stable = try nextRepositoryEpoch(observed);
         try self.writeRemoteRepositoryEpochUnderLock(store, coordinator, stable);
@@ -1039,7 +1103,9 @@ pub const RepositoryLocationBackend = struct {
     ) !void {
         const key = try store.keyAlloc(self.alloc, lease_path);
         defer self.alloc.free(key);
+        const cleanup = repositoryControl(.none);
         var current = try store.client.getObject(store.bucket, key, .{
+            .cancellation = objectCancellationToken(cleanup.token()),
             .range = .{ .offset = 0, .length = 64 * 1024 },
             .skip_metadata_probe = true,
             .max_response_bytes = 64 * 1024,
@@ -1049,7 +1115,7 @@ pub const RepositoryLocationBackend = struct {
         defer lease.deinit();
         if (lease.value.fencing_token != fencing_token) return error.BackupPublicationFenced;
         const revision = current.metadata.writeRevision() orelse return error.BackupReservationIdentityUnavailable;
-        store.client.compareAndDelete(store.bucket, key, revision, .{}) catch |err| switch (err) {
+        store.client.compareAndDelete(store.bucket, key, revision, .{ .cancellation = objectCancellationToken(cleanup.token()) }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => return error.BackupPublicationFenced,
             else => return err,
         };
@@ -1062,6 +1128,7 @@ pub const RepositoryLocationBackend = struct {
         fencing_token: u64,
     ) !u64 {
         const self = fromContext(context);
+        try self.cancellation.check();
         try validateArtifactRelativePath(path);
         return switch (self.location.*) {
             .file => |backup_root| blk: {
@@ -1070,7 +1137,7 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, repository_coordinator_path);
                 var lock = try openOrCreateBackupLockFile(self.io, root, repository_coordinator_path);
                 defer lock.close(self.io);
-                try lock.lock(self.io, .exclusive);
+                try lockFileExclusiveWithCancellation(self.io, lock, self.cancellation);
                 defer lock.unlock(self.io);
                 const existing = readFileFromBackupRootAlloc(
                     self.alloc,
@@ -1092,17 +1159,17 @@ pub const RepositoryLocationBackend = struct {
                 } else {
                     const stable = try self.beginLocalRepositoryRootMutationUnderLock(root);
                     try ensureBackupRelativeParentNoFollow(self.io, root, path);
-                    try replaceFileInBackupRootUnderHeldLock(self.alloc, self.io, root, path, encoded);
+                    try replaceFileInBackupRootUnderHeldLockWithHookAndCancellation(self.alloc, self.io, root, path, encoded, null, self.cancellation);
                     try self.writeLocalRepositoryEpochUnderLock(root, stable);
                     break :blk stable;
                 }
             },
             .remote => |*store| blk: {
-                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store);
+                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store, self.cancellation);
                 defer coordinator.deinit();
                 defer coordinator.release() catch {};
                 try coordinator.refresh();
-                const existing = store.readBytesAllocLimited(self.alloc, path, 64 * 1024) catch |err| switch (err) {
+                const existing = store.readBytesAllocLimitedWithCancellation(self.alloc, path, 64 * 1024, coordinator.control.token()) catch |err| switch (err) {
                     error.FileNotFound => null,
                     else => return err,
                 };
@@ -1116,7 +1183,8 @@ pub const RepositoryLocationBackend = struct {
                 } else {
                     const stable = try self.beginRemoteRepositoryRootMutationUnderLock(store, &coordinator);
                     try coordinator.refresh();
-                    try store.writeBytesIfAbsent(self.alloc, path, encoded, "application/json");
+                    try store.writeBytesIfAbsentWithCancellation(self.alloc, path, encoded, "application/json", coordinator.control.token());
+                    coordinator.control = repositoryControl(.none);
                     try self.writeRemoteRepositoryEpochUnderLock(store, &coordinator, stable);
                     break :blk stable;
                 }
@@ -1136,6 +1204,7 @@ pub const RepositoryLocationBackend = struct {
         expected_generation: ?u64,
     ) !u64 {
         const self = fromContext(context);
+        try self.cancellation.check();
         var next_ref = try backup_repository.parseRefCanonical(self.alloc, encoded_ref);
         defer next_ref.deinit();
         const canonical_path = try backup_repository.refPathAlloc(self.alloc, next_ref.value.backup_id);
@@ -1150,7 +1219,7 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, repository_coordinator_path);
                 var lock = try openOrCreateBackupLockFile(self.io, root, repository_coordinator_path);
                 defer lock.close(self.io);
-                try lock.lock(self.io, .exclusive);
+                try lockFileExclusiveWithCancellation(self.io, lock, self.cancellation);
                 defer lock.unlock(self.io);
                 if (try self.localRefMatchesEncoded(root, ref_path, encoded_ref))
                     break :blk try self.stabilizeLocalRepositoryEpochUnderLock(root);
@@ -1183,15 +1252,15 @@ pub const RepositoryLocationBackend = struct {
                 break :blk stable;
             },
             .remote => |*store| blk: {
-                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store);
+                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store, self.cancellation);
                 defer coordinator.deinit();
                 defer coordinator.release() catch {};
                 try coordinator.refresh();
-                if (try self.remoteRefMatchesEncoded(store, ref_path, encoded_ref))
+                if (try self.remoteRefMatchesEncoded(store, ref_path, encoded_ref, coordinator.control.token()))
                     break :blk try self.stabilizeRemoteRepositoryEpochUnderLock(store, &coordinator);
-                const lease_bytes = store.readBytesAllocLimited(self.alloc, lease_path, 64 * 1024) catch |err| switch (err) {
+                const lease_bytes = store.readBytesAllocLimitedWithCancellation(self.alloc, lease_path, 64 * 1024, coordinator.control.token()) catch |err| switch (err) {
                     error.FileNotFound => {
-                        if (!try self.remoteRefMatchesEncoded(store, ref_path, encoded_ref))
+                        if (!try self.remoteRefMatchesEncoded(store, ref_path, encoded_ref, coordinator.control.token()))
                             return error.BackupPublicationFenced;
                         break :blk try self.stabilizeRemoteRepositoryEpochUnderLock(store, &coordinator);
                     },
@@ -1228,6 +1297,7 @@ pub const RepositoryLocationBackend = struct {
         expires_at_unix_ns: i128,
     ) !u64 {
         const self = fromContext(context);
+        try self.cancellation.check();
         if (expires_at_unix_ns <= now_unix_ns) return error.InvalidBackupLease;
         return switch (self.location.*) {
             .file => |backup_root| blk: {
@@ -1236,7 +1306,7 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, repository_coordinator_path);
                 var lock = try openOrCreateBackupLockFile(self.io, root, repository_coordinator_path);
                 defer lock.close(self.io);
-                try lock.lock(self.io, .exclusive);
+                try lockFileExclusiveWithCancellation(self.io, lock, self.cancellation);
                 defer lock.unlock(self.io);
                 const encoded = try readFileFromBackupRootAlloc(self.alloc, self.io, root, lease_path, 64 * 1024);
                 defer self.alloc.free(encoded);
@@ -1259,12 +1329,12 @@ pub const RepositoryLocationBackend = struct {
                 const renewed_encoded = try backup_repository.encodeLeaseCanonicalAlloc(self.alloc, renewed, now_unix_ns);
                 defer self.alloc.free(renewed_encoded);
                 const stable = try self.beginLocalRepositoryRootMutationUnderLock(root);
-                try replaceFileInBackupRootUnderHeldLock(self.alloc, self.io, root, lease_path, renewed_encoded);
+                try replaceFileInBackupRootUnderHeldLockWithHookAndCancellation(self.alloc, self.io, root, lease_path, renewed_encoded, null, self.cancellation);
                 try self.writeLocalRepositoryEpochUnderLock(root, stable);
                 break :blk stable;
             },
             .remote => |*store| blk: {
-                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store);
+                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store, self.cancellation);
                 defer coordinator.deinit();
                 defer coordinator.release() catch {};
                 try coordinator.refresh();
@@ -1274,6 +1344,7 @@ pub const RepositoryLocationBackend = struct {
                     .range = .{ .offset = 0, .length = 64 * 1024 },
                     .skip_metadata_probe = true,
                     .max_response_bytes = 64 * 1024,
+                    .cancellation = objectCancellationToken(coordinator.control.token()),
                 });
                 defer current.deinit(store.client.allocator);
                 var parsed = try backup_repository.parseLeaseCanonical(self.alloc, current.body, now_unix_ns);
@@ -1299,11 +1370,13 @@ pub const RepositoryLocationBackend = struct {
                 try coordinator.refresh();
                 var result = store.client.compareAndPut(store.bucket, key, renewed_encoded, revision, .{
                     .content_type = "application/json",
+                    .cancellation = objectCancellationToken(coordinator.control.token()),
                 }) catch |err| switch (err) {
                     error.FileNotFound, error.PreconditionFailed => return error.BackupPublicationFenced,
                     else => return err,
                 };
                 result.deinit(store.client.allocator);
+                coordinator.control = repositoryControl(.none);
                 try self.writeRemoteRepositoryEpochUnderLock(store, &coordinator, stable);
                 break :blk stable;
             },
@@ -1323,7 +1396,9 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, repository_coordinator_path);
                 var lock = try openOrCreateBackupLockFile(self.io, root, repository_coordinator_path);
                 defer lock.close(self.io);
-                try lock.lock(self.io, .exclusive);
+                // Abort can be entered because admission timed out waiting
+                // for this very lock. Leave a busy fenced lease for retry.
+                if (!try lock.tryLock(self.io, .exclusive)) return error.BackupRepositoryBusy;
                 defer lock.unlock(self.io);
                 const lease_bytes = readFileFromBackupRootAlloc(
                     self.alloc,
@@ -1345,7 +1420,7 @@ pub const RepositoryLocationBackend = struct {
                 break :blk stable;
             },
             .remote => |*store| blk: {
-                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store);
+                var coordinator = try acquireRemoteRepositoryCoordinator(self.alloc, store, .none);
                 defer coordinator.deinit();
                 defer coordinator.release() catch {};
                 try coordinator.refresh();
@@ -1367,6 +1442,7 @@ pub const RepositoryLocationBackend = struct {
         expected_epoch: u64,
     ) !bool {
         const self = fromContext(context);
+        try self.cancellation.check();
         try validateArtifactRelativePath(path);
         return switch (self.location.*) {
             .file => |backup_root| blk: {
@@ -1378,7 +1454,7 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, repository_coordinator_path);
                 var coordinator = try openOrCreateBackupLockFile(self.io, root, repository_coordinator_path);
                 defer coordinator.close(self.io);
-                try coordinator.lock(self.io, .exclusive);
+                try lockFileExclusiveWithCancellation(self.io, coordinator, self.cancellation);
                 defer coordinator.unlock(self.io);
                 if (expected_epoch % 2 != 0 or
                     try readLocalRepositoryEpochAssumeRoot(self, root) != expected_epoch)
@@ -1388,7 +1464,7 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, lock_path);
                 var lock = try openOrCreateBackupLockFile(self.io, root, lock_path);
                 defer lock.close(self.io);
-                try lock.lock(self.io, .exclusive);
+                try lockFileExclusiveWithCancellation(self.io, lock, self.cancellation);
                 defer lock.unlock(self.io);
                 var parent = openBackupRelativeParentNoFollow(self.io, root, path) catch |err| switch (err) {
                     error.FileNotFound => break :blk false,
@@ -1400,6 +1476,7 @@ pub const RepositoryLocationBackend = struct {
                     else => return err,
                 };
                 if (stat.mtime.toNanoseconds() >= cutoff_unix_ns) break :blk false;
+                try self.cancellation.check();
                 try deleteFileDurablyFromBackupRoot(self.io, root, path);
                 break :blk true;
             },
@@ -1426,61 +1503,63 @@ pub const RepositoryLocationBackend = struct {
         const self = fromContext(context);
         try validateArtifactRelativePath(path);
         if (publication_fence == 0) return error.InvalidBackupLease;
+        try self.cancellation.check();
+        if (!isLowerSha256Hex(sha256)) return error.BackupIntegrityMissing;
         var source = if (std.fs.path.isAbsolute(source_path))
             try std.Io.Dir.openFileAbsolute(io, source_path, .{})
         else
             try std.Io.Dir.cwd().openFile(io, source_path, .{});
         defer source.close(io);
-        const initial_source_stat = try source.stat(io);
-        try validateFileIntegrity(self.alloc, io, source_path, logical_size_bytes, sha256);
-        if (!localArtifactStatsEqual(initial_source_stat, try source.stat(io)))
-            return error.SourceFileChanged;
+        // Hash and transfer the same open generation. Never reopen the
+        // source pathname as a provider's upload input after verification.
+        var pinned = try object_storage.FileUploadSource.init(io, source);
+        const initial_source_stat = pinned.initial;
+        if (initial_source_stat.size != logical_size_bytes) return error.BackupArtifactIntegrityMismatch;
         var storage_identity: u64 = 0;
         switch (self.location.*) {
             .file => |backup_root| {
                 var root = try openOrCreateBackupRootNoFollow(io, backup_root);
                 defer root.close(io);
                 try ensureBackupRelativeParentNoFollow(io, root, path);
-                const created = try copyFileToBackupRootIfAbsentLocked(
+                _ = try copyFileToBackupRootIfAbsentLocked(
                     self.alloc,
                     io,
                     root,
                     path,
-                    source_path,
+                    source,
+                    initial_source_stat,
+                    sha256,
+                    self.cancellation,
                 );
-                _ = created;
-                // Verify both newly copied and pre-existing objects. The
-                // source pathname can be replaced after the pre-hash, and a
-                // content-addressed key must never be accepted on source-stat
-                // evidence alone.
-                try validateBackupRootFileIntegrity(
+                // Verify the stored generation independently, including a
+                // matching object left behind by an interrupted publication.
+                storage_identity = try verifiedBackupRootFileIdentity(
                     io,
                     root,
                     path,
                     logical_size_bytes,
                     sha256,
+                    self.cancellation,
                 );
-                var parent = try openBackupRelativeParentNoFollow(io, root, path);
-                defer parent.deinit(io);
-                const stored_stat = try parent.dir.statFile(io, parent.basename, .{});
-                storage_identity = localArtifactStatIdentity(stored_stat);
             },
             .remote => |*store| {
-                try store.ensureBucket();
+                try verifyOpenFileContents(io, source, initial_source_stat, null, sha256, self.cancellation);
+                try store.ensureBucketWithCancellation(self.cancellation);
                 const key = try store.keyAlloc(self.alloc, path);
                 defer self.alloc.free(key);
-                var maybe_result: ?object_storage.PutResult = store.client.putFileWithIo(io, store.bucket, key, source_path, .{
+                var maybe_result: ?object_storage.PutResult = store.client.putSource(store.bucket, key, pinned.source(), .{
                     .content_type = "application/octet-stream",
                     .if_none_match = true,
+                    .cancellation = objectCancellationToken(self.cancellation),
                 }) catch |err| switch (err) {
                     error.PreconditionFailed => blk: {
                         storage_identity = try verifyRemoteBlob(
-                            self.alloc,
                             store,
                             key,
                             logical_size_bytes,
                             sha256,
                             null,
+                            self.cancellation,
                         );
                         break :blk null;
                     },
@@ -1492,15 +1571,22 @@ pub const RepositoryLocationBackend = struct {
                     // must target the exact write revision from the upload.
                     const uploaded_etag = result.etag orelse return error.BackupReservationIdentityUnavailable;
                     storage_identity = verifyRemoteBlob(
-                        self.alloc,
                         store,
                         key,
                         logical_size_bytes,
                         sha256,
                         uploaded_etag,
+                        self.cancellation,
                     ) catch |verify_err| {
+                        // A failed read or expiry cannot establish corruption.
+                        // Retry validation against this exact immutable upload.
+                        try self.cancellation.check();
+                        if (verify_err != error.BackupArtifactIntegrityMismatch) return verify_err;
                         const revision = result.writeRevision() orelse return error.BackupReservationIdentityUnavailable;
-                        store.client.compareAndDelete(store.bucket, key, revision, .{}) catch |delete_err| switch (delete_err) {
+                        const cleanup = repositoryControl(.none);
+                        store.client.compareAndDelete(store.bucket, key, revision, .{
+                            .cancellation = objectCancellationToken(cleanup.token()),
+                        }) catch |delete_err| switch (delete_err) {
                             error.FileNotFound, error.PreconditionFailed => {},
                             else => return delete_err,
                         };
@@ -1518,6 +1604,7 @@ pub const RepositoryLocationBackend = struct {
         defer current_source.close(io);
         if (!localArtifactStatsEqual(initial_source_stat, try current_source.stat(io)))
             return error.SourceFileChanged;
+        try self.cancellation.check();
         return .{
             .content_sha256 = sha256,
             .storage_sha256 = sha256,
@@ -1544,7 +1631,7 @@ pub const RepositoryLocationBackend = struct {
             destination_path,
             logical_size_bytes,
             sha256,
-            .none,
+            self.cancellation,
         );
     }
 };
@@ -1583,6 +1670,47 @@ test "canonical repository file adapter streams blobs and compare-and-swaps refs
     defer integrity.deinit(alloc);
     const blob_path = try backup_repository.blobPathAlloc(alloc, integrity.sha256);
     defer alloc.free(blob_path);
+    const Deadline = struct {
+        remaining: usize = 4,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.remaining == 0) return error.DeadlineExceeded;
+            self.remaining -= 1;
+        }
+    };
+    {
+        // A fallible owner checkpoint has no transport cancellation flag.
+        // An interrupted upload must not commit the staged destination.
+        var deadline: Deadline = .{};
+        adapter.cancellation = .{ .ptr = &deadline, .check_fn = Deadline.check };
+        defer adapter.cancellation = .none;
+        try std.testing.expectError(error.DeadlineExceeded, backend.put_blob_from_file(
+            backend.context,
+            io_impl.io(),
+            blob_path,
+            source_path,
+            integrity.size_bytes,
+            integrity.sha256,
+            1,
+        ));
+        try std.testing.expectError(error.DeadlineExceeded, backend.contains(backend.context, blob_path));
+        try std.testing.expectError(error.DeadlineExceeded, backend.read_alloc(backend.context, alloc, "manifests/control", 32));
+        try std.testing.expectError(error.DeadlineExceeded, backend.put_immutable(backend.context, "manifests/expired", "expired"));
+    }
+    try std.testing.expect(!try backend.contains(backend.context, blob_path));
+    try std.testing.expect(!try backend.contains(backend.context, "manifests/expired"));
+    const wrong: [64]u8 = @splat('0');
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, backend.put_blob_from_file(
+        backend.context,
+        io_impl.io(),
+        blob_path,
+        source_path,
+        integrity.size_bytes,
+        &wrong,
+        1,
+    ));
+    try std.testing.expect(!try backend.contains(backend.context, blob_path));
     const receipt = try backend.put_blob_from_file(
         backend.context,
         io_impl.io(),
@@ -1595,6 +1723,22 @@ test "canonical repository file adapter streams blobs and compare-and-swaps refs
     try std.testing.expectEqual(@as(u64, 1), receipt.publication_fence);
     try std.testing.expect(receipt.storage_identity != 0);
     try std.testing.expect(try backend.contains(backend.context, blob_path));
+    {
+        try writeFileAbsolute(restored_path, "previous");
+        var deadline: Deadline = .{};
+        adapter.cancellation = .{ .ptr = &deadline, .check_fn = Deadline.check };
+        defer adapter.cancellation = .none;
+        try std.testing.expectError(error.DeadlineExceeded, backend.materialize_blob_to_file(
+            backend.context,
+            io_impl.io(),
+            blob_path,
+            restored_path,
+            integrity.size_bytes,
+            integrity.sha256,
+        ));
+        var previous: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("previous", try tmp.dir.readFile(std.testing.io, "restored.bin", &previous));
+    }
     try backend.materialize_blob_to_file(
         backend.context,
         io_impl.io(),
@@ -1620,6 +1764,15 @@ test "canonical repository file adapter streams blobs and compare-and-swaps refs
     };
     const first_encoded = try backup_repository.encodeRefCanonicalAlloc(alloc, first);
     defer alloc.free(first_encoded);
+    {
+        // Expire after acquiring the ref lock, while staging a reference.
+        // An interrupted CAS never exposes a partial or expired ref.
+        var deadline: Deadline = .{};
+        adapter.cancellation = .{ .ptr = &deadline, .check_fn = Deadline.check };
+        defer adapter.cancellation = .none;
+        try std.testing.expectError(error.DeadlineExceeded, RepositoryLocationBackend.publishRef(&adapter, ref_path, first_encoded, null, null));
+    }
+    try std.testing.expect(!try backend.contains(backend.context, ref_path));
     try RepositoryLocationBackend.publishRef(&adapter, ref_path, first_encoded, null, null);
     try RepositoryLocationBackend.publishRef(&adapter, ref_path, first_encoded, null, null);
     const second: backup_repository.Ref = .{
@@ -1714,6 +1867,30 @@ test "canonical repository file adapter streams blobs and compare-and-swaps refs
     var snapshot = try backup_repository.resolveSnapshot(alloc, backend, "session");
     defer snapshot.deinit();
     try std.testing.expectEqualStrings(session.manifest_sha256, snapshot.ref.value.manifest_sha256);
+
+    const lease_path = "leases/native-restore";
+    const lease = try backup_repository.encodeLeaseCanonicalAlloc(alloc, .{
+        .lease_id = "native-restore",
+        .manifest_sha256 = session.manifest_sha256,
+        .fencing_token = 8,
+        .expires_at_unix_ns = 100,
+    }, 0);
+    defer alloc.free(lease);
+    _ = try backend.activate_lease(backend.context, lease_path, lease, 8);
+    {
+        var deadline: Deadline = .{ .remaining = 1 };
+        adapter.cancellation = .{ .ptr = &deadline, .check_fn = Deadline.check };
+        defer adapter.cancellation = .none;
+        try std.testing.expectError(error.DeadlineExceeded, backend.read_stable_epoch(backend.context));
+        try std.testing.expectError(error.DeadlineExceeded, backend.activate_lease(backend.context, lease_path, lease, 8));
+        try std.testing.expectError(error.DeadlineExceeded, backend.renew_lease(backend.context, lease_path, 8, session.manifest_sha256, 1, 200));
+        try std.testing.expectError(error.DeadlineExceeded, backend.finalize_publication(backend.context, lease_path, 8, manifest_a, 1, ref_path, first_encoded, null, null));
+        try std.testing.expectError(error.DeadlineExceeded, backend.garbage_collector.?.delete_unreachable(backend.context, blob_path, 1, committed_epoch));
+        // Cleanup is independent of the expired parent, still token-fenced.
+        try std.testing.expectError(error.BackupPublicationFenced, backend.release_lease(backend.context, lease_path, 7));
+        _ = try backend.release_lease(backend.context, lease_path, 8);
+    }
+    try std.testing.expect(!try backend.contains(backend.context, lease_path));
 }
 
 test "remote repository coordinator fences a resumed stale owner" {
@@ -1730,7 +1907,7 @@ test "remote repository coordinator fences a resumed stale owner" {
     defer location.deinit(alloc);
     const store = &location.remote;
 
-    var stale = try acquireRemoteRepositoryCoordinator(alloc, store);
+    var stale = try acquireRemoteRepositoryCoordinator(alloc, store, .none);
     defer stale.deinit();
     var adapter: RepositoryLocationBackend = .{
         .alloc = alloc,
@@ -1841,7 +2018,7 @@ test "remote repository coordinator fences a resumed stale owner by GCS generati
     const store = &location.remote;
     store.create_bucket_if_missing = false;
     var adapter = RepositoryLocationBackend{ .alloc = alloc, .io = store.io, .location = &location };
-    var owner = try acquireRemoteRepositoryCoordinatorAt(alloc, store, std.time.ns_per_day);
+    var owner = try acquireRemoteRepositoryCoordinatorAt(alloc, store, std.time.ns_per_day, .none);
     defer owner.deinit();
     try adapter.writeRemoteRepositoryEpochUnderLock(store, &owner, 2);
     try std.testing.expectError(error.BackupPublicationFenced, owner.refresh());
@@ -1901,10 +2078,10 @@ test "remote repository coordinator preserves publication across takeover and lo
 
     // Pause after the last ordinary refresh. Revoke the lease while the
     // destination ref is still absent, so a create-only PUT would succeed.
-    var stale = try acquireRemoteRepositoryCoordinator(alloc, store);
+    var stale = try acquireRemoteRepositoryCoordinator(alloc, store, .none);
     defer stale.deinit();
     try stale.refresh();
-    var successor = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later);
+    var successor = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later, .none);
     defer successor.deinit();
     try adapter.deleteRemoteRepositoryLease(store, lease_path, 1);
     try successor.release();
@@ -1921,22 +2098,38 @@ test "remote repository coordinator preserves publication across takeover and lo
 
     // Writer dies after authorization but before the first PUT. Cleanup must
     // leave the decision intact, and acquisition must finish it before return.
-    var writer = try acquireRemoteRepositoryCoordinator(alloc, store);
+    const Gate = struct {
+        expired: bool = false,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.expired) return error.DeadlineExceeded;
+        }
+    };
+    var gate: Gate = .{};
+    var writer = try acquireRemoteRepositoryCoordinator(alloc, store, .{ .ptr = &gate, .check_fn = Gate.check });
     defer writer.deinit();
+    gate.expired = true;
+    try std.testing.expectError(error.DeadlineExceeded, writer.authorize(first));
+    try std.testing.expectError(error.FileNotFound, store.readBytesAllocLimited(alloc, path, 4096));
+    gate.expired = false;
     try writer.authorize(first);
+    gate.expired = true;
+    // A durable intent is now owned by recovery, even after parent expiry.
+    try writer.control.ensureActive();
     try std.testing.expectError(error.BackupPublicationFenced, writer.release());
-    try std.testing.expectError(error.BackupRepositoryBusy, acquireRemoteRepositoryCoordinator(alloc, store));
-    var helper = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later);
+    try std.testing.expectError(error.BackupRepositoryBusy, acquireRemoteRepositoryCoordinator(alloc, store, .none));
+    var helper = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later, .none);
     defer helper.deinit();
-    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, one));
+    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, one, .none));
     try std.testing.expectError(error.BackupPublicationFenced, writer.refresh());
 
     // Lose the reply after generation two reached the destination. Recovery
     // must recognize exact replay without advancing the generation again.
     try publishRemoteRef(alloc, store, second, &helper);
-    var recovered = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later);
+    var recovered = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later, .none);
     defer recovered.deinit();
-    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, two));
+    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, two, .none));
     try std.testing.expectError(error.BackupRefConflict, publishRemoteRef(alloc, store, first, &writer));
     try recovered.release();
     try std.testing.expectError(error.BackupRefConflict, RepositoryLocationBackend.finalizeRepositoryPublication(
@@ -1950,7 +2143,7 @@ test "remote repository coordinator preserves publication across takeover and lo
         null,
         null,
     ));
-    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, two));
+    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, two, .none));
 
     // Exercise the actual finalization path and retry after lease cleanup.
     var third = first.next;
@@ -1961,7 +2154,7 @@ test "remote repository coordinator preserves publication across takeover and lo
     const backend = adapter.backend();
     for (0..2) |_| {
         _ = try backend.finalize_publication(backend.context, lease_path, 2, third.manifest_sha256, 1, path, three, second.next.manifest_sha256, 2);
-        try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, three));
+        try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, three, .none));
         try std.testing.expectError(error.FileNotFound, store.readBytesAllocLimited(alloc, lease_path, 4096));
     }
 }
@@ -1995,6 +2188,59 @@ test "repository remote verification accepts only full-object SHA-256 proofs" {
     try std.testing.expect(remoteFullSha256ProofMatches(metadata, expected).?);
     metadata.checksum_scope = .response_body;
     try std.testing.expect(remoteFullSha256ProofMatches(metadata, expected) == null);
+
+    // A transfer may finish before its verification deadline. Retry the
+    // same immutable object with fresh authority, including provider reads.
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const body = "native archive bytes";
+    try tmp.dir.writeFile(io, .{ .sub_path = "archive", .data = body });
+    const source = try tmp.dir.realPathFileAlloc(io, "archive", a);
+    defer a.free(source);
+    var integrity = try portableBytesIntegrityAlloc(a, body);
+    defer integrity.deinit(a);
+    const path = try backup_repository.blobPathAlloc(a, integrity.sha256);
+    defer a.free(path);
+    var memory = object_storage.MemoryObjectStorage.init(a);
+    defer memory.deinit();
+    var location: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(a, memory.client(), "bucket", "backups") };
+    defer location.deinit(a);
+    try location.remote.ensureBucket();
+    var adapter: RepositoryLocationBackend = .{ .alloc = a, .io = io, .location = &location };
+    const backend = adapter.backend();
+    const AfterUpload = struct {
+        backend: backup_repository.Backend,
+        path: []const u8,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (try self.backend.contains(self.backend.context, self.path)) return error.DeadlineExceeded;
+        }
+    };
+    var observer = adapter;
+    const expiry: AfterUpload = .{ .backend = observer.backend(), .path = path };
+    adapter.cancellation = .{ .ptr = &expiry, .check_fn = AfterUpload.check };
+    try std.testing.expectError(error.DeadlineExceeded, backend.put_blob_from_file(
+        backend.context,
+        io,
+        path,
+        source,
+        integrity.size_bytes,
+        integrity.sha256,
+        1,
+    ));
+    try std.testing.expectError(error.DeadlineExceeded, backend.contains(backend.context, path));
+    try std.testing.expectError(error.DeadlineExceeded, backend.read_alloc(backend.context, a, path, 1024));
+    try std.testing.expectError(error.DeadlineExceeded, backend.put_immutable(backend.context, "manifests/expired", "expired"));
+    try std.testing.expectError(error.DeadlineExceeded, backend.read_stable_epoch(backend.context));
+    adapter.cancellation = .none;
+    try std.testing.expect(!try backend.contains(backend.context, "manifests/expired"));
+    try std.testing.expect(try backend.contains(backend.context, path));
+    const retry = try backend.put_blob_from_file(backend.context, io, path, source, integrity.size_bytes, integrity.sha256, 2);
+    try std.testing.expectEqual(@as(u64, 2), retry.publication_fence);
+    try std.testing.expect(retry.storage_identity != 0);
 }
 
 pub const OpenOptions = @import("antfly_local_sources").api_local_backups.OpenOptions;
@@ -2310,11 +2556,11 @@ pub fn backupLocationErrorMessage(err: anyerror) ?[]const u8 {
 }
 
 pub fn parseBackupRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(BackupRequest) {
-    return std.json.parseFromSlice(BackupRequest, alloc, body, .{});
+    return ant_json.openApi.parseFromSlice(BackupRequest, alloc, body, .{});
 }
 
 pub fn parseRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(RestoreRequest) {
-    var parsed = try std.json.parseFromSlice(RestoreRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(RestoreRequest, alloc, body, .{});
     errdefer parsed.deinit();
     if (parsed.value.table_manifest_sha256) |pin| {
         if (parsed.value.destination_primary_key_policy_id != null or pin.len != 64 or
@@ -2352,7 +2598,7 @@ test "backup API requests reject unknown operational fields" {
 }
 
 pub fn parseClusterBackupRequest(alloc: std.mem.Allocator, body: []const u8) !ClusterBackupRequest {
-    var parsed = try std.json.parseFromSlice(metadata_openapi.ClusterBackupRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(metadata_openapi.ClusterBackupRequest, alloc, body, .{});
     defer parsed.deinit();
     try validateBackupId(parsed.value.backup_id);
     const format = try parseBackupFormat(parsed.value.format);
@@ -2405,7 +2651,7 @@ test "cluster backup and restore reject duplicate table selectors" {
 }
 
 pub fn parseClusterRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !ClusterRestoreRequest {
-    var parsed = try std.json.parseFromSlice(metadata_openapi.ClusterRestoreRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(metadata_openapi.ClusterRestoreRequest, alloc, body, .{});
     defer parsed.deinit();
     try validateBackupId(parsed.value.backup_id);
     const backup_id = try alloc.dupe(u8, parsed.value.backup_id);
@@ -2828,7 +3074,7 @@ fn readTableBackupAttemptReservationWithCancellation(
     try cancellation.check();
     defer alloc.free(body);
     if (std.mem.eql(u8, body, "reserved\n")) return null;
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         TableBackupAttemptReservation,
         alloc,
         body,
@@ -2971,7 +3217,7 @@ fn deleteTableBackupReservationIfArtifactOwnedAtLocationWithCancellation(
             };
             defer alloc.free(body);
             if (std.mem.eql(u8, body, "reserved\n")) break :blk false;
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 TableBackupAttemptReservation,
                 alloc,
                 body,
@@ -2998,7 +3244,7 @@ fn deleteTableBackupReservationIfArtifactOwnedAtLocationWithCancellation(
                 else => return err,
             };
             defer current.deinit(store.client.allocator);
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 TableBackupAttemptReservation,
                 alloc,
                 current.body,
@@ -4068,7 +4314,7 @@ fn parseClusterAttemptCleanupProgress(
     body: []const u8,
     marker: *const ClusterBackupAttemptMarker,
 ) ClusterAttemptCleanupProgress {
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         ClusterWriterLeaseScanCursor,
         alloc,
         body,
@@ -5283,7 +5529,7 @@ pub fn writeClusterBackupAttemptHeadWithCancellation(
             };
             defer if (previous) |body| alloc.free(body);
             var previous_parsed: ?std.json.Parsed(ClusterBackupAttemptHead) = if (previous) |body|
-                try std.json.parseFromSlice(
+                try record_reader.parseFromSlice(
                     ClusterBackupAttemptHead,
                     alloc,
                     body,
@@ -5338,7 +5584,7 @@ pub fn writeClusterBackupAttemptHeadWithCancellation(
                     if (current) |value| blk: {
                         if (value.body.len > max_backup_attempt_marker_bytes)
                             return error.BackupManifestTooLarge;
-                        break :blk try std.json.parseFromSlice(
+                        break :blk try record_reader.parseFromSlice(
                             ClusterBackupAttemptHead,
                             alloc,
                             value.body,
@@ -5426,7 +5672,7 @@ pub fn readClusterBackupAttemptHeadWithCancellation(
     };
     defer alloc.free(body);
     try cancellation.check();
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         ClusterBackupAttemptHead,
         alloc,
         body,
@@ -5499,7 +5745,7 @@ fn transitionClusterBackupAttemptHeadIfOwnedWithRoot(
                 else => return err,
             };
             defer alloc.free(body);
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 ClusterBackupAttemptHead,
                 alloc,
                 body,
@@ -5552,7 +5798,7 @@ fn transitionClusterBackupAttemptHeadIfOwnedWithRoot(
             defer result.deinit(store.client.allocator);
             if (result.body.len > max_backup_attempt_marker_bytes)
                 return error.BackupManifestTooLarge;
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 ClusterBackupAttemptHead,
                 alloc,
                 result.body,
@@ -5957,7 +6203,7 @@ fn readClusterBackupAttemptMarkerWithRoot(
     };
     defer alloc.free(body);
     try cancellation.check();
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         ClusterBackupAttemptMarker,
         alloc,
         body,
@@ -6053,7 +6299,7 @@ fn readCurrentGoClusterBackupAttemptHead(
     };
     defer alloc.free(body);
     try cancellation.check();
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         CurrentGoClusterBackupAttemptHead,
         alloc,
         body,
@@ -6311,7 +6557,7 @@ fn parseCurrentGoClusterBackupAttempt(
     expected_attempt_id: []const u8,
     cancellation: CancellationToken,
 ) !ParsedCurrentGoClusterBackupAttempt {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         CurrentGoClusterBackupAttemptMarker,
         alloc,
         body,
@@ -7013,70 +7259,50 @@ fn writeFileToBackupRootIfAbsentLockedWithCancellation(
     );
 }
 
+const verifyOpenFileContents = @import("antfly_local_sources").api_local_backups.verifyOpenFileContents;
+
 fn copyFileToBackupRootIfAbsentLocked(
     alloc: std.mem.Allocator,
     io: std.Io,
     backup_root: std.Io.Dir,
     relative_path: []const u8,
-    source_path: []const u8,
+    source: std.Io.File,
+    source_stat: std.Io.File.Stat,
+    sha256: []const u8,
+    cancellation: CancellationToken,
 ) !bool {
+    try cancellation.check();
     const lock_path = try std.fmt.allocPrint(alloc, "{s}.publish.lock", .{relative_path});
     defer alloc.free(lock_path);
     try ensureBackupRelativeParentNoFollow(io, backup_root, lock_path);
     var lock_file = try openOrCreateBackupLockFile(io, backup_root, lock_path);
     defer lock_file.close(io);
-    try lock_file.lock(io, .exclusive);
+    try lockFileExclusiveWithCancellation(io, lock_file, cancellation);
     defer lock_file.unlock(io);
-    if (try fileExistsFromBackupRoot(io, backup_root, relative_path)) return false;
+    if (try fileExistsFromBackupRoot(io, backup_root, relative_path)) {
+        try verifyOpenFileContents(io, source, source_stat, null, sha256, cancellation);
+        return false;
+    }
 
     var parent = try openBackupRelativeParentNoFollow(io, backup_root, relative_path);
     defer parent.deinit(io);
-    var source = if (std.fs.path.isAbsolute(source_path))
-        try std.Io.Dir.openFileAbsolute(io, source_path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, source_path, .{});
-    defer source.close(io);
-    const source_stat = try source.stat(io);
     var atomic_file = try Publication.stage(io, parent.dir, parent.basename);
     defer atomic_file.deinit(io);
-    var writer_buffer: [64 * 1024]u8 = undefined;
-    var writer = atomic_file.file.writer(io, &writer_buffer);
-    var source_reader: std.Io.File.Reader = .initSize(source, io, &.{}, source_stat.size);
-    _ = writer.interface.sendFileAll(&source_reader, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return source_reader.err.?,
-        error.WriteFailed => return writer.err.?,
-    };
-    try writer.end();
-    const final_source_stat = try source.stat(io);
-    if (final_source_stat.size != source_stat.size or
-        !std.meta.eql(final_source_stat.mtime, source_stat.mtime))
-        return error.SourceFileChanged;
+    try verifyOpenFileContents(io, source, source_stat, atomic_file.file, sha256, cancellation);
     try atomic_file.file.sync(io);
+    try cancellation.check();
     return Publication.commit(io, &atomic_file);
 }
 
-fn validateFileIntegrity(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    expected_size: u64,
-    expected_sha256: []const u8,
-) !void {
-    if (!isLowerSha256Hex(expected_sha256)) return error.BackupIntegrityMissing;
-    var integrity = try artifactIntegrityAlloc(alloc, io, .portable, path);
-    defer integrity.deinit(alloc);
-    if (integrity.size_bytes != expected_size or
-        !std.mem.eql(u8, integrity.sha256, expected_sha256))
-        return error.BackupArtifactIntegrityMismatch;
-}
-
-fn validateBackupRootFileIntegrity(
+fn verifiedBackupRootFileIdentity(
     io: std.Io,
     backup_root: std.Io.Dir,
     relative_path: []const u8,
     expected_size: u64,
     expected_sha256: []const u8,
-) !void {
+    cancellation: CancellationToken,
+) !u64 {
+    try cancellation.check();
     if (!isLowerSha256Hex(expected_sha256)) return error.BackupIntegrityMissing;
     var parent = try openBackupRelativeParentNoFollow(io, backup_root, relative_path);
     defer parent.deinit(io);
@@ -7087,26 +7313,26 @@ fn validateBackupRootFileIntegrity(
     });
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.size != expected_size) return error.BackupArtifactIntegrityMismatch;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    try hashFileContents(io, file, stat, &hasher);
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    hasher.final(&digest);
-    const actual = std.fmt.bytesToHex(digest, .lower);
-    if (!std.mem.eql(u8, &actual, expected_sha256))
-        return error.BackupArtifactIntegrityMismatch;
+    if (stat.kind != .file or stat.size != expected_size) return error.BackupArtifactIntegrityMismatch;
+    try verifyOpenFileContents(io, file, stat, null, expected_sha256, cancellation);
+    const current = try parent.dir.statFile(io, parent.basename, .{ .follow_symlinks = false });
+    if (!localArtifactStatsEqual(stat, current)) return error.SourceFileChanged;
+    return localArtifactStatIdentity(stat);
 }
 
 fn verifyRemoteBlob(
-    alloc: std.mem.Allocator,
     store: *RemoteBackupStore,
     key: []const u8,
     expected_size: u64,
     expected_sha256: []const u8,
     expected_etag: ?[]const u8,
+    cancellation: CancellationToken,
 ) !u64 {
+    try cancellation.check();
     if (!isLowerSha256Hex(expected_sha256)) return error.BackupIntegrityMissing;
-    var metadata = try store.client.statObject(store.bucket, key);
+    var metadata = try store.client.statObjectWithOptions(store.bucket, key, .{
+        .cancellation = objectCancellationToken(cancellation),
+    });
     defer metadata.deinit(store.client.allocator);
     if (metadata.content_length != expected_size)
         return error.BackupArtifactIntegrityMismatch;
@@ -7120,7 +7346,7 @@ fn verifyRemoteBlob(
         // Providers without a full-object SHA-256 still receive the same
         // guarantee by hashing one GET pinned to the exact post-upload ETag.
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        try store.hashObjectVersion(alloc, key, expected_size, etag, &hasher);
+        try store.hashObjectVersionCancellable(key, expected_size, etag, &hasher, cancellation);
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
         const actual = std.fmt.bytesToHex(digest, .lower);
@@ -8658,7 +8884,7 @@ fn clusterBackupAttemptQuarantineMatches(
     marker: *const ClusterBackupAttemptMarker,
     expected_marker_sha256: []const u8,
 ) bool {
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         ClusterBackupAttemptQuarantine,
         alloc,
         body,
@@ -9578,7 +9804,7 @@ fn backupAttemptQuarantineBodiesEquivalent(
     destination_body: []const u8,
     expected_attempt_id: []const u8,
 ) bool {
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         ClusterBackupAttemptQuarantine,
         alloc,
         legacy_body,
@@ -10259,14 +10485,14 @@ fn parseClusterManifestBytesDecoded(
     body: []const u8,
     backup_id: []const u8,
 ) !DecodedClusterManifest {
-    var value = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var value = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer value.deinit();
     const root = switch (value.value) {
         .object => |object| object,
         else => return error.InvalidBackupRequest,
     };
     var decoded: DecodedClusterManifest = if (root.get("format_version") != null) blk: {
-        var parsed = try std.json.parseFromSlice(ClusterBackupManifest, alloc, body, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(ClusterBackupManifest, alloc, body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         if (parsed.value.persisted_sha256 != null) return error.InvalidBackupRequest;
         try validateClusterManifest(alloc, &parsed.value, backup_id);
@@ -10662,7 +10888,7 @@ fn hashLocalNativeArtifactIdentity(
     }
     try cancellation.check();
     if (files.items.len == 0) return error.BackupArtifactMissing;
-    std.mem.sort(
+    stable_sort.sort(
         LocalNativeIdentityFile,
         files.items,
         {},
@@ -11729,7 +11955,7 @@ fn listFilesystemClusterBackups(
         if (!couldRetainSmallestBackupId(&backup_ids, window_size, entry.name)) continue;
         try retainSmallestBackupId(alloc, &backup_ids, window_size, entry.name);
     }
-    std.mem.sort([]u8, backup_ids.items, {}, backupIdLessThan);
+    stable_sort.sort([]u8, backup_ids.items, {}, backupIdLessThan);
     for (backup_ids.items) |manifest_name| {
         const backup_id = backupIdFromClusterMetadataKey(manifest_name);
         var manifest = read_manifest(alloc, backup_root, backup_id) catch |err| {
@@ -12858,8 +13084,6 @@ pub const copyDirectoryRecursiveUsingIoWithCancellation = @import("antfly_local_
 /// exact bytes written. This avoids a second corpus-sized read after local
 /// materialization and binds the advertised integrity to the destination.
 pub const copyNativeDirectoryWithIntegrityUsingIo = @import("antfly_local_sources").api_local_backups.copyNativeDirectoryWithIntegrityUsingIo;
-
-const copyFileAndHashCancellable = @import("antfly_local_sources").api_local_backups.copyFileAndHashCancellable;
 
 const CopyDurability = @import("antfly_local_sources").api_local_backups.CopyDurability;
 

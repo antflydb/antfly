@@ -18,6 +18,7 @@
 //! No new external BatchRequest fields or fallback to an unstamped batch.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
 const Descriptor = @import("../storage/kernel_owner_descriptor.zig").Descriptor;
@@ -258,6 +259,42 @@ pub fn sealAction(data: []const u8) ?visibility.SealAction {
     return null;
 }
 
+const sql_locks = local.storage_pessimistic_lock_control;
+
+/// Both replication modes bind the participant to the same catalog cut.
+/// The unadmitted request can precede the live check. Durable entries must
+/// additionally contain the checked participant or its terminal authority.
+pub fn validateSqlLockRoute(command: sql_locks.Command, table: []const u8, fence: Fence) !void {
+    const expected = fence.route.identity_namespace;
+    const binding = command.admission.binding;
+    if (binding.namespace.group != fence.route.group_id or command.admission.source.group != fence.metadata_group_id or
+        !std.meta.eql(fence.metadata_incarnation, @as(@TypeOf(fence.metadata_incarnation), std.fmt.bytesToHex(binding.namespace.incarnation, .lower))) or
+        !binding.identity.eql(.{ .table_id = expected.table_id, .shard_id = expected.shard_id, .range_id = expected.range_id }))
+        return error.IdentityNamespaceMismatch;
+    const spec = if (command.retirement_control) |control| control.participant.spec else if (command.checked) |checked| checked.participant.spec else return;
+    if (!std.mem.eql(u8, table, spec.table_name)) return error.IdentityNamespaceMismatch;
+    const captured = if (command.retirement_control) |control| control.route else spec.route;
+    try fence.validateStatementRoute(captured);
+    if (captured.metadata_group_id != fence.metadata_group_id or !std.meta.eql(captured.metadata_incarnation, fence.metadata_incarnation) or
+        captured.table_id != fence.table_id or captured.topology_epoch != fence.topology_epoch or !std.meta.eql(captured.route, fence.route))
+        return error.TopologyChanged;
+}
+
+fn validateStatementLock(rows: Request, table: []const u8, fence: *const Fence) !void {
+    try sql_locks.validateBatch(rows);
+    const command = rows.sql_lock.?;
+    if (rows.sync_level != .write or rows.timestamp_ns != 0 or command.native_control != null or
+        fence.statement_timeline == null or fence.route.execution != .replicated or
+        fence.protocol == Fence.decision_protocol) return error.InvalidTimelineOwner;
+    try validateSqlLockRoute(command, table, fence.*);
+    if (command.checked) |checked| {
+        try checked.validate(command.admission);
+        if (command.operation != .close) try checked.requireExecuting(command.admission);
+    } else if (command.retirement_control == null and command.operation != .prepare and command.operation != .resolve) {
+        return error.InvalidTimelineVote;
+    }
+}
+
 // Participant commands never contain a projected row batch. BEGIN and
 // PREPARE are private to the replicated owner until a durable decision.
 // The metadata registry owns the roster. The primary range still owns
@@ -283,8 +320,12 @@ const RegistryCommand = struct {
         return true;
     }
 
-    fn validate(rows: Request, fence: *const Fence) !bool {
+    fn validate(rows: Request, table: []const u8, fence: *const Fence) !bool {
         try checkOwner(fence, rows);
+        if (rows.sql_lock != null) {
+            try validateStatementLock(rows, table, fence);
+            return false;
+        }
         const operation = rows.transaction orelse return error.InvalidTimelineRecord;
         const owner = operation.externalOwner() orelse return error.InvalidTimelineOwner;
         try owner.validate();
@@ -315,7 +356,7 @@ const RegistryCommand = struct {
     }
 
     fn encode(a: std.mem.Allocator, target: Target, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request) ![]u8 {
-        const needs_vote = try validate(rows, target.fence);
+        const needs_vote = try validate(rows, target.table, target.fence);
         const inner = try batch.encodeBatchRequest(a, rows);
         defer a.free(inner);
         var command = RegistryCommand{ .batch_json = inner };
@@ -330,12 +371,12 @@ const RegistryCommand = struct {
 
     const Parsed = struct { rows: Request, vote: ?visibility.Assignment };
 
-    fn parse(arena: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !Parsed {
+    fn parse(arena: std.mem.Allocator, table: []const u8, fence: *const Fence, digest: [32]u8, body: []const u8) !Parsed {
         if (body.len > max_bytes or !std.meta.eql(digest, Participant.digest(body))) return error.InvalidTimelineRecord;
-        const wire = try std.json.parseFromSliceLeaky(RegistryCommand, arena, body, .{ .duplicate_field_behavior = .@"error" });
+        const wire = try record_reader.parseFromSliceLeaky(RegistryCommand, arena, body, .{ .duplicate_field_behavior = .@"error" });
         // The arena owns the batch until dispatch has returned.
         const owned = try batch.parseInternalBatchRequest(arena, wire.batch_json);
-        if ((try validate(owned.req, fence)) != (wire.vote != null)) return error.InvalidTimelineVote;
+        if ((try validate(owned.req, table, fence)) != (wire.vote != null)) return error.InvalidTimelineVote;
         const vote: ?visibility.Assignment = if (wire.vote) |v| .{
             .physical = v.physical,
             .dependency = @fromBackingInt(std.mem.readInt(u128, &v.dependency, .big)),
@@ -346,16 +387,34 @@ const RegistryCommand = struct {
 };
 
 pub fn applyRegistry(a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, position: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, worker: bool) !void {
+    // The owner ABI transports typed failures as status codes. Reserve the
+    // lock statuses on this operation for persisted outcomes. In particular
+    // a malformed command must never look like a completed lock refusal.
+    var recorded: ?sql_locks.Rejection = null;
+    applyRegistryChecked(a, db, table, fence, position, stamp, body, worker, &recorded) catch |err| {
+        if (visibility.Rejection.lockDecision(err) != null) return error.InvalidTimelineRecord;
+        return err;
+    };
+    if (recorded) |denied| return denied;
+}
+
+fn applyRegistryChecked(a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, position: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, worker: bool, recorded: *?sql_locks.Rejection) !void {
     const payload = try Stamp.decode(stamp, fence);
     if (payload != .registry) return error.InvalidTimelineRecord;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const command = try RegistryCommand.parse(arena.allocator(), fence, payload.registry, body);
+    const command = try RegistryCommand.parse(arena.allocator(), table, fence, payload.registry, body);
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
     const current = try visibility.TimelineProbe.require(db, lineage);
     const ns = fence.route.identity_namespace;
     if (!current.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
         return error.InvalidTimelineOwner;
+    if (command.rows.sql_lock != null) {
+        if (comptime !@hasDecl(@TypeOf(db.*), "applyOrderedStatementLock")) return error.UnsupportedTimelineEffect;
+        if (try db.applyOrderedStatementLock(command.rows, position, lineage, worker)) |reason|
+            recorded.* = reason.lockFailure() orelse return error.InvalidTimelineRecord;
+        return;
+    }
     if (try db.timelineRejection(position, lineage)) |reason| {
         if (reason == .intent_conflict) return error.IntentConflict;
         return reason.dagFailure();
@@ -532,7 +591,7 @@ pub const Participant = struct {
         const bytes = prepared.prepared_enrichments_json orelse return;
         if (bytes.len > max_bytes) return error.InvalidTimelineVote;
         const Packet = local.storage_db_execution_resources.PreparedEnrichments;
-        const parsed = try std.json.parseFromSlice(Packet, a, bytes, .{ .duplicate_field_behavior = .@"error" });
+        const parsed = try record_reader.parseFromSlice(Packet, a, bytes, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         const packet = parsed.value;
         if (!packet.supportedVersion() or (packet.mode == .direct) != (prepared.commit_requires == .direct_enrichments) or
@@ -588,7 +647,7 @@ pub const Participant = struct {
 
     fn parse(a: std.mem.Allocator, fence: *const Fence, hash: [32]u8, body: []const u8) !std.json.Parsed(Participant) {
         if (body.len > max_bytes or !std.meta.eql(hash, digest(body))) return error.InvalidTimelineRecord;
-        const parsed = try std.json.parseFromSlice(Participant, a, body, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        const parsed = try record_reader.parseFromSlice(Participant, a, body, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         errdefer parsed.deinit();
         try parsed.value.validateAt(a, fence);
         const canonical = try parsed.value.encodeBodyAlloc(a);
@@ -986,7 +1045,7 @@ pub const SealCommand = struct {
 
     fn parse(a: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !SealCommand {
         if (body.len > 4096 or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
-        const command = try std.json.parseFromSlice(SealCommand, a, body, .{});
+        const command = try record_reader.parseFromSlice(SealCommand, a, body, .{});
         defer command.deinit();
         try command.value.validate(fence.route.group_id);
         return command.value;
@@ -1085,7 +1144,7 @@ const TopologyControl = struct {
 
     fn parse(a: std.mem.Allocator, route: *const Fence, expected: [32]u8, body: []const u8) !Request {
         if (body.len > 4096 or !std.meta.eql(Participant.digest(body), expected)) return error.InvalidTimelineRecord;
-        const control = try std.json.parseFromSlice(@This(), a, body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        const control = try record_reader.parseFromSlice(@This(), a, body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
         defer control.deinit();
         return control.value.request(route);
     }
@@ -1372,7 +1431,7 @@ pub const MergeCopy = struct {
 
     fn parse(arena: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !struct { prefix: Prefix, request: *const Request } {
         if (body.len == 0 or body.len > max_body or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
-        const cmd = try std.json.parseFromSliceLeaky(MergeCopy, arena, body, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false });
+        const cmd = try record_reader.parseFromSliceLeaky(MergeCopy, arena, body, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false });
         const req = try cmd.request(arena, fence);
         const canonical = try std.json.Stringify.valueAlloc(arena, cmd, .{});
         if (!std.mem.eql(u8, canonical, body)) return error.InvalidTimelineRecord;
@@ -1434,7 +1493,7 @@ pub const Owned = struct {
     seal_body: ?[]u8 = null,
     // A validated control can lose its admission epoch while queued in Raft.
     // Only deterministic fence decisions may advance the no-effect checkpoint.
-    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection) = null,
+    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection || sql_locks.Rejection) = null,
     topology_body: ?[]u8 = null,
     owner_control_body: ?[]u8 = null,
     merge_copy: ?MergeCopy.Prefix = null,
@@ -1443,6 +1502,7 @@ pub const Owned = struct {
     // Keep decisions distinct from metadata for projection invalidation.
     participant_effect: enum { none, metadata_only, frozen_prepare, decision } = .none,
     registry: bool = false,
+    registry_lock: bool = false,
     operation_tag: []const u8 = "statement",
     // The validated decision is also the lower bound to request from
     // other ranges. Never reconstruct it from the local receipt or clock.
@@ -1483,7 +1543,7 @@ pub const Owned = struct {
             .publish, .retire => true,
             else => false,
         };
-        return req.dag_source_fence == null and req.artifact_catalog == null and
+        return !req.activate_range_tracking and req.dag_source_fence == null and req.artifact_catalog == null and
             req.context_dependency == null and req.leann_record == null and req.row_policy_publication == null;
     }
 
@@ -2129,6 +2189,11 @@ fn proposeAdmittedMutation(a: std.mem.Allocator, target: Target, before: Proof, 
             } else null,
         }).encode(a, target);
     }
+    if (rows.sql_lock != null) {
+        if (readback != null or plan != null or origin != .ordinary) return error.InvalidTimelineDecision;
+        try admitMutation(target, before, probe, now, last_index, clock);
+        return RegistryCommand.encode(a, target, probe, clock, rows);
+    }
     const transaction = rows.transaction orelse {
         // Like a participant, a frozen packet depends on the observed
         // primary prefix. A split start can keep the same route and epoch.
@@ -2293,7 +2358,7 @@ const GraphClaim = struct {
         try target.validate();
         // Parse only the native wire. A second identity, work claim, or
         // source wrapper cannot dispatch another command from this field.
-        const parsed = std.json.parseFromSlice(GraphClaim, a, plain, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(GraphClaim, a, plain, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidReplicatedBatch,
         };
@@ -2590,11 +2655,11 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
     const sealed = sealAction(bytes) == .release;
     const step = sourceStep(bytes);
     const envelope = if (step)
-        (try std.json.parseFromSliceLeaky(SourceControl.Forward, arena.allocator(), bytes, .{})).statement_source_step
+        (try record_reader.parseFromSliceLeaky(SourceControl.Forward, arena.allocator(), bytes, .{})).statement_source_step
     else if (sealed)
-        (try std.json.parseFromSliceLeaky(SourceControl.Sealed, arena.allocator(), bytes, .{})).statement_rollback_release
+        (try record_reader.parseFromSliceLeaky(SourceControl.Sealed, arena.allocator(), bytes, .{})).statement_rollback_release
     else
-        (try std.json.parseFromSliceLeaky(SourceControl.Open, arena.allocator(), bytes, .{})).statement_rollback_close;
+        (try record_reader.parseFromSliceLeaky(SourceControl.Open, arena.allocator(), bytes, .{})).statement_rollback_close;
     if (step != (envelope.identity.kind != .rollback)) return error.InvalidTimelineRecord;
     return envelope.identity.unpack(a, target, envelope.command, sealed);
 }
@@ -2608,11 +2673,11 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
     const options = std.json.ParseOptions{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" };
     const merge = isMergeCopy(bytes);
     const wire = if (merge)
-        (try std.json.parseFromSliceLeaky(MergeCopy.Envelope, arena.allocator(), bytes, options)).statement_merge_copy
+        (try record_reader.parseFromSliceLeaky(MergeCopy.Envelope, arena.allocator(), bytes, options)).statement_merge_copy
     else if (action) |kind| switch (kind) {
-        .freeze => (try std.json.parseFromSliceLeaky(FreezeWire, arena.allocator(), bytes, options)).statement_freeze,
-        .release => (try std.json.parseFromSliceLeaky(ReleaseWire, arena.allocator(), bytes, options)).statement_release,
-    } else try std.json.parseFromSliceLeaky(Wire, arena.allocator(), bytes, options);
+        .freeze => (try record_reader.parseFromSliceLeaky(FreezeWire, arena.allocator(), bytes, options)).statement_freeze,
+        .release => (try record_reader.parseFromSliceLeaky(ReleaseWire, arena.allocator(), bytes, options)).statement_release,
+    } else try record_reader.parseFromSliceLeaky(Wire, arena.allocator(), bytes, options);
     return decodeWire(a, target, wire, action, if (merge) .merge_copy else .ordinary);
 }
 
@@ -2674,7 +2739,16 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const command = try RegistryCommand.parse(arena.allocator(), target.fence, payload.registry, body);
+        const command = try RegistryCommand.parse(arena.allocator(), target.table, target.fence, payload.registry, body);
+        if (command.rows.sql_lock != null) return .{
+            .stamp = wire.statement_v1,
+            .rows = null,
+            .participant_body = try a.dupe(u8, body),
+            .participant_effect = .metadata_only,
+            .registry = true,
+            .registry_lock = true,
+            .operation_tag = "sql_lock",
+        };
         const tx = command.rows.transaction.?;
         return .{
             .stamp = wire.statement_v1,
@@ -3033,6 +3107,42 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
     try std.testing.expectEqual(1, port.frozen);
 }
 
+fn checkOrderedSqlLock(a: std.mem.Allocator, target: Target, proof: Proof, probe: visibility.TimelineProbe, ready: admission.Admission, clock: visibility.RowClock) !void {
+    var lock = sql_locks.testStatementLock(target.table, target.fence.*, null);
+    var rows: Request = .{ .sql_lock = lock, .sync_level = .write };
+    rows.sql_lock.?.checked = null;
+    try std.testing.expectError(error.InvalidTimelineVote, RegistryCommand.encode(a, target, probe, clock, rows));
+    try lock.admitOrdered(clock.physical);
+    rows.sql_lock = lock;
+    const bytes = try proposeMutation(a, target, proof, probe, ready, 7, clock, rows, null, null);
+    defer a.free(bytes);
+    var decoded = try decode(a, target, bytes);
+    defer decoded.deinit(a);
+    try std.testing.expect(decoded.registry_lock and decoded.registry and decoded.rows == null and decoded.participant_commit == null);
+    try std.testing.expect(!decoded.needsGraphReplayIndexes());
+    try std.testing.expectEqualStrings("sql_lock", decoded.operation_tag);
+    const stamp = try Stamp.decode(&decoded.stamp, target.fence);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const copy = try RegistryCommand.parse(arena.allocator(), target.table, target.fence, stamp.registry, decoded.participant_body.?);
+    try std.testing.expect(copy.vote == null and copy.rows.transaction == null);
+    try std.testing.expectEqual(3000, copy.rows.sql_lock.?.checked.?.admitted_at_ms);
+    try std.testing.expectError(error.ReadUnavailable, proposeMutation(a, target, proof, probe, ready, 8, clock, rows, null, null));
+    try std.testing.expectError(error.LockOwnerBusy, lock.admitOrdered(5 * std.time.ns_per_s));
+    try std.testing.expectError(error.IdentityNamespaceMismatch, RegistryCommand.parse(arena.allocator(), "different", target.fence, stamp.registry, decoded.participant_body.?));
+    rows.sql_lock.?.checked.?.participant.spec.table_name = "different";
+    try std.testing.expectError(error.IdentityNamespaceMismatch, RegistryCommand.encode(a, target, probe, clock, rows));
+    rows.sql_lock = copy.rows.sql_lock;
+    rows.sql_lock.?.checked.?.participant.spec.route.statement_timeline = null;
+    try std.testing.expectError(error.TopologyChanged, RegistryCommand.encode(a, target, probe, clock, rows));
+    rows.sql_lock = copy.rows.sql_lock;
+    rows.sql_lock.?.checked.?.participant.spec.route.topology_epoch += 1;
+    try std.testing.expectError(error.TopologyChanged, RegistryCommand.encode(a, target, probe, clock, rows));
+    rows.sql_lock = copy.rows.sql_lock;
+    rows.deletes = &.{"unrelated"};
+    try std.testing.expectError(error.InvalidBatchRequest, RegistryCommand.encode(a, target, probe, clock, rows));
+}
+
 fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const timeline = target.fence.statement_timeline.?;
     const binding = visibility.Binding{ .root = 1, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } };
@@ -3045,6 +3155,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const proof = Proof{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
     const ready = admission.Admission.atRaftBarrier(2, timeline, proof, 7, true);
     const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 3 * std.time.ns_per_s + 127 };
+    try checkOrderedSqlLock(a, target, proof, probe, ready, clock);
     try checkGraphReplayAdmission(a, target, probe, clock);
     try checkMutationExecutor(a, target, proof, probe, ready, clock);
     {
@@ -3756,7 +3867,7 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
     try std.testing.expectError(error.InvalidBatchRequest, MergeCopy.encodeDocuments(temp, target, prior, bounds, forged, &documents));
     try std.testing.expectError(error.InvalidBatchRequest, checkOwner(target.fence, forged));
     try std.testing.expectError(error.InvalidBatchRequest, literalEnvelope(forged));
-    const unwrapped = try std.json.parseFromSliceLeaky(MergeCopy.Envelope, temp, page, .{});
+    const unwrapped = try record_reader.parseFromSliceLeaky(MergeCopy.Envelope, temp, page, .{});
     const bare = try std.json.Stringify.valueAlloc(temp, unwrapped.statement_merge_copy, .{ .emit_null_optional_fields = true });
     try std.testing.expectError(error.InvalidTimelineRecord, decode(a, target, bare));
     try std.testing.expectError(error.UnsupportedTimelineEffect, decodeRows(a, .{ .merge_copy = hash }, body));
@@ -3857,7 +3968,7 @@ fn checkGraphReservation(a: std.mem.Allocator, target: Target, ordinary: []const
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, noncanonical));
 
     // Even a valid tag cannot authorize a document payload or a second claim.
-    const inner = try std.json.parseFromSlice(Wire, a, ordinary, .{});
+    const inner = try record_reader.parseFromSlice(Wire, a, ordinary, .{});
     defer inner.deinit();
     var substituted_claim = GraphClaim{ .statement_graph_reservation = fingerprint, .close = inner.value };
     const rows = try substituted_claim.tagged(a, 55);
@@ -3996,6 +4107,27 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, public_req));
     try std.testing.expect(looksLikeEntry(encoded));
     const identities = @import("../replication/request_identity.zig");
+    {
+        // SQL may need to enroll range tracking before capturing its first
+        // statement on a restored document table. It is a stamped control,
+        // without an ordinary producer, row time or client identity.
+        var marker: Request = .{ .activate_range_tracking = true };
+        const command = try encode(a, target, payload, marker);
+        defer a.free(command);
+        var decoded = try decode(a, target, command);
+        defer decoded.deinit(a);
+        try std.testing.expect(decoded.rows.?.req.activate_range_tracking);
+        try std.testing.expect(!decoded.needsGraphReplayIndexes());
+        try std.testing.expect(decoded.independentStorageApply());
+        marker.timestamp_ns = 1;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, marker));
+        marker.timestamp_ns = 0;
+        marker.schema_version = 1;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, marker));
+        marker.schema_version = null;
+        marker.deletes = &.{"x"};
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, marker));
+    }
     {
         var install: Request = .{
             .row_policy_publication = .{

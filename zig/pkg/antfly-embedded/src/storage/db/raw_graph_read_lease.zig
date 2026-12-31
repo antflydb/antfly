@@ -36,9 +36,10 @@ fn check(handle: contract.Handle) Outcome(void) {
 fn close(handle: contract.Handle) Outcome(void) {
     const owner = handle.resolve(Owner) catch |err| return .{ .failure = .init(@errorName(err)) };
     const allocator = owner.allocator;
+    var retention = owner.retention;
     owner.policy.release();
-    owner.retention.deinit();
     allocator.destroy(owner);
+    retention.deinit();
     return .{ .value = {} };
 }
 const operations: contract.Operations = .{ .check = check, .close = close };

@@ -453,6 +453,27 @@ uncertain dispatch, resolve the original identity before attempting a new
 write. Resolution installs commit observers before writing visibility,
 receipt or outbox data so all evidence and the postimage commit together.
 
+### SQL locks on replicated document tables
+
+Once a range has a statement timeline, an SQL lock operation occupies
+a metadata position in that timeline. It carries no document timestamp.
+The accepting owner checks the authority for the current table, range,
+catalog incarnation, topology and timeline. Raft binds admission to its
+current leadership. QuePaxa binds it to the observed prefix and checks
+authority again if that prefix changes before dispatch.
+
+A successful apply persists the lock ledger, any document revision
+reservation, the ordered receipt and the statement head atomically.
+A deterministic lock refusal advances the position with its exact
+recorded outcome. Neither outcome changes the row clock or the closed
+read frontier. Replay uses the committed admission time and returns the
+recorded refusal even if the owner has since changed. Storage failures
+leave the command pending.
+
+A failed QuePaxa quorum read before proposal is an availability error.
+After dispatch, loss of a response can leave an unknown outcome. Clients
+must reconcile that command before trying to issue another one.
+
 ### Decisions owned by the prepared transaction registry
 
 A transaction can include a document owner, a graph authority and a
@@ -1869,18 +1890,30 @@ than the committed vector needs. Commit removes the unused slots. Restore
 checks the exact number and identity of committed pages and honors
 cancellation between pages and between signature checks.
 
-The quick test signs a 65-range activation and checks all four compact
-wire layouts at 4,096 ranges. The release test signs 4,096 distinct
-acknowledgments across three independently enrolled store roots. Each
-64-range page starts with a different root. It installs a checkpoint
-of the first 63 pages in a fresh store, then retries with missing,
-stale and damaged evidence before completing activation. It also
-rejects a valid classical verifier paired with another root’s ML-DSA
-fingerprint at the checkpoint boundary. The fixture’s compact command
-is 1,278,064 bytes. The checkpoint is 32,014,455 bytes across its
-records and travels through the snapshot path, outside the command
-size limit. These measurements cover the fixture, while the per-page
-limit and the 4 MiB command bound apply to all inputs. Run it from
+The quick tests sign 65-range activations for Raft and QuePaxa and
+check all four compact wire layouts at 4,096 ranges. The release
+tests sign 4,096 distinct acknowledgments per backend across three
+independently enrolled store roots. Each 64-range page starts with a
+different root. Each test installs a checkpoint of the first 63 pages
+in a fresh store, then retries with missing, stale and damaged evidence
+before completing activation. It also rejects a valid classical verifier
+paired with another root’s ML-DSA fingerprint at the checkpoint boundary.
+
+The QuePaxa fixture independently seeds the three original voters for
+every group and verifies the applied prefix and enrollment on either
+side of the checkpoint. A changed prefix at the same index invalidates
+the acknowledgment. The two fixtures produced the following byte counts
+for complete commands and for the checkpoint taken after page 63.
+
+| Backend | PREPARE | Largest framed page | ACTIVATE | Partial checkpoint |
+| --- | ---: | ---: | ---: | ---: |
+| Raft | 1,041,867 | 462,083 | 1,278,074 | 32,014,455 |
+| QuePaxa | 1,792,801 | 462,083 | 1,278,074 | 37,908,503 |
+
+The compact activation payload is 1,278,064 bytes before framing.
+Each command must fit within 4 MiB. A checkpoint spans multiple records
+and travels through the snapshot path with its own storage budget.
+Run both cases from
 `zig/` with `zig build antfly-statement-proof-scale-test -Dstrip=true -Dlocal-inference=false -j1`.
 
 ### Recovering the activation plan

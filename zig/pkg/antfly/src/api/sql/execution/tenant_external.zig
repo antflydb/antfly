@@ -16,6 +16,7 @@
 //! Consult an operator-owned authorization service on the same host.
 //! Each answer is bound to one fresh request and one upstream revision.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const platform = @import("antfly_platform");
 const Server = @import("../../http_server.zig").ApiHttpServer;
@@ -167,7 +168,7 @@ pub const Check = struct {
             mac.final(&expected);
             if (!std.crypto.timing_safe.eql([32]u8, actual, expected)) return error.Forbidden;
             const plaintext = if (key) |k| try open(tmp, k, response.body) else response.body;
-            const decision = std.json.parseFromSliceLeaky(struct { revision: u64, allow: []const bool }, tmp, plaintext, .{}) catch return error.Forbidden;
+            const decision = record_reader.parseFromSliceLeaky(struct { revision: u64, allow: []const bool }, tmp, plaintext, .{}) catch return error.Forbidden;
             if (decision.revision == 0 or decision.allow.len != end - pos) return error.Forbidden;
             if (self.revision == 0 and !release) self.revision = decision.revision;
             if (decision.revision != self.revision) return error.Forbidden;

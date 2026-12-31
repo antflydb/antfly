@@ -16,6 +16,7 @@
 //! Leased owner graph reads. Remote owners use the private JSON protocol;
 //! coordinators may also expose a typed in-process operation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const rpc = @import("cypher").rpc;
 const callbacks = @import("../runtime_callback_abi.zig");
 pub const Input = struct {
@@ -83,7 +84,7 @@ pub const Read = struct {
         const response = try self.invoke(a, body);
         defer a.free(response);
         if (response.len > 32 << 20) return error.CypherResponseTooLarge;
-        return std.json.parseFromSliceLeaky(rpc.Reply, a, response, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(rpc.Reply, a, response, .{ .allocate = .alloc_always });
     }
     pub fn openSql(self: Read, a: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, opts: @import("db/types.zig").ScanOptions) !@import("relational_read_view.zig").View {
         const callback = self.vtable.open_sql orelse return error.SqlStatementSnapshotRequired;

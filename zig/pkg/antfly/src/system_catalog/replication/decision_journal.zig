@@ -16,6 +16,8 @@
 //! The metadata decision writer assigns addresses. A terminal handoff changes
 //! availability at that address, so delayed owners cannot reorder commits.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const publisher = @import("antfly_local_sources").system_catalog_logical_replication_publisher;
 const A = std.mem.Allocator;
 const subscription = @import("../../metadata/replication_subscription_work.zig");
@@ -99,7 +101,7 @@ fn readRow(a: A, txn: anytype, realm: publisher.Realm, begin: u64) !?Row {
 
 fn decodeRow(a: A, realm: publisher.Realm, begin: u64, raw: []const u8) !Row {
     if (raw.len > max_journal_row_bytes) return error.InvalidCatalogRecord;
-    const row = std.json.parseFromSliceLeaky(Row, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const row = record_reader.parseFromSliceLeaky(Row, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCatalogRecord,
     };
@@ -139,7 +141,7 @@ pub fn reserve(a: A, txn: anytype, realm: publisher.Realm, record: anytype, comm
     if (try get(txn, address) != null) return error.InvalidCatalogRecord;
 
     const captures = try a.dupe(publisher.CaptureRef, record.publication_captures);
-    std.mem.sort(publisher.CaptureRef, captures, {}, struct {
+    stable_sort.sort(publisher.CaptureRef, captures, {}, struct {
         fn less(_: void, left: publisher.CaptureRef, right: publisher.CaptureRef) bool {
             return left.participant < right.participant;
         }
@@ -385,7 +387,7 @@ fn parseCollectionTail(incarnation: [32]u8, tail: []const u8) !CollectionCursor 
 
 fn decodeCollection(a: A, group: u64, incarnation: [32]u8, cursor: CollectionCursor, raw: []const u8) !publisher.GcPermission {
     if (raw.len > 32 * 1024) return error.InvalidCatalogRecord;
-    const value = try std.json.parseFromSliceLeaky(CollectionRecord, a, raw, .{ .allocate = .alloc_always });
+    const value = try record_reader.parseFromSliceLeaky(CollectionRecord, a, raw, .{ .allocate = .alloc_always });
     var permission: publisher.GcPermission = .{
         .realm = .{ .group_id = group, .incarnation = incarnation, .database_id = cursor.database },
         .debt = value.debt,
@@ -476,7 +478,7 @@ fn slotKey(a: A, realm: publisher.Realm, name: []const u8) ![]const u8 {
 fn slotByName(a: A, txn: anytype, realm: publisher.Realm, name: []const u8) !?publisher.Slot {
     const raw = (try get(txn, try slotKey(a, realm, name))) orelse return null;
     if (raw.len > 16 * 1024) return error.InvalidCatalogRecord;
-    const slot = try std.json.parseFromSliceLeaky(publisher.Slot, a, raw, .{ .allocate = .alloc_always });
+    const slot = try record_reader.parseFromSliceLeaky(publisher.Slot, a, raw, .{ .allocate = .alloc_always });
     try slot.validate();
     if (slot.reference.database_id != realm.database_id or !std.mem.eql(u8, slot.reference.name, name)) return error.InvalidCatalogRecord;
     return slot;
@@ -773,7 +775,7 @@ fn controlRingKey(a: A, realm: publisher.Realm, ordinal: u64) ![]const u8 {
 
 fn decodeControlReceipt(a: A, raw: []const u8) !ControlReceipt {
     if (raw.len > max_control_receipt_bytes) return error.InvalidCatalogRecord;
-    const receipt = try std.json.parseFromSliceLeaky(ControlReceipt, a, raw, .{ .allocate = .alloc_always });
+    const receipt = try record_reader.parseFromSliceLeaky(ControlReceipt, a, raw, .{ .allocate = .alloc_always });
     if (receipt.ordinal == 0 or std.mem.allEqual(u8, &receipt.nonce, 0) or std.mem.allEqual(u8, &receipt.digest, 0))
         return error.InvalidCatalogRecord;
     switch (receipt.result) {

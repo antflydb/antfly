@@ -19,6 +19,7 @@
 //! evidence in the same writer that stages both returned records. Native
 //! install/release decisions are irreversible; cancellation is pre-install only.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const contract = local.storage_db_relational_schema_owner_contract;
 const evidence = @import("attestation.zig");
@@ -514,7 +515,7 @@ pub fn Record(comptime T: type, comptime magic: *const [4]u8, comptime max_body:
                 !eq(contract.hash(bytes[0 .. bytes.len - 32]), bytes[bytes.len - 32 ..][0..32].*)) return error.InvalidGenerationPublication;
             var scratch: [max_body * 8]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-            const value = std.json.parseFromSliceLeaky(T, fixed.allocator(), bytes[12 .. bytes.len - 32], .{ .ignore_unknown_fields = false }) catch return error.InvalidGenerationPublication;
+            const value = record_reader.parseFromSliceLeaky(T, fixed.allocator(), bytes[12 .. bytes.len - 32], .{ .ignore_unknown_fields = false }) catch return error.InvalidGenerationPublication;
             const canonical = try init(value);
             if (!std.mem.eql(u8, canonical.slice(), bytes)) return error.InvalidGenerationPublication;
             return value;

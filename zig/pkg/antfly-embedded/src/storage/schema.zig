@@ -22,6 +22,7 @@
 //!   - TableSchema: version, TTL config, default type, dynamic templates
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const named_types = @import("../system_catalog/named_types.zig");
 const max_named_type_bytes = 16 * 1024 * 1024;
@@ -1515,7 +1516,7 @@ fn deserializeSchemaOwned(alloc: Allocator, data: []const u8) !TableSchema {
     const external = if (fmt_version >= 15 and data[pos] == 1) blk: {
         pos += 1;
         const bytes = readStr(data, &pos);
-        var parsed = try std.json.parseFromSlice(@import("../serverless/external_source/catalog_binding.zig").Binding, alloc, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(@import("../serverless/external_source/catalog_binding.zig").Binding, alloc, bytes, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         if (storage_mode != .relational) return error.InvalidSchema;
         try parsed.value.validateSupported();

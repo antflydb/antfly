@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const platform_time = @import("antfly_platform").time;
 const db_mod = struct {
@@ -2621,7 +2623,7 @@ pub const TableRuntimeSnapshotCache = struct {
         var ordered_len: usize = 0;
         var it = state.groups.valueIterator();
         while (it.next()) |status| : (ordered_len += 1) ordered[ordered_len] = status;
-        std.mem.sort(*const LocalTableRuntimeStatus, ordered, {}, lessThanGroupIdPtr);
+        stable_sort.sort(*const LocalTableRuntimeStatus, ordered, {}, lessThanGroupIdPtr);
 
         const items = try alloc.alloc(LocalTableRuntimeStatus, state.groups.count());
         var initialized: usize = 0;
@@ -5547,7 +5549,7 @@ fn testSnapshotStatsCompleteness(alloc: std.mem.Allocator) !void {
     var cloned = cloned: {
         const json = try std.json.Stringify.valueAlloc(alloc, expected, .{});
         defer alloc.free(json);
-        var parsed = try std.json.parseFromSlice(db_mod.types.DBStats, alloc, json, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(db_mod.types.DBStats, alloc, json, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const copy = try cloneDBStats(alloc, parsed.value);
         parsed.value.text_merge.last_merge_error = .init("overwritten");

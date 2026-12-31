@@ -311,6 +311,7 @@ def operation(request, tmp_path, monkeypatch):
         assert node.proc is None
         calls.append(command[2])
         code = 0
+        diagnostic = b""
         if command[1] == "standby":
             source = Path(command[3])
             assert source.is_relative_to(scratch)
@@ -320,6 +321,7 @@ def operation(request, tmp_path, monkeypatch):
             )
             content.write_bytes(b"opened private copy")
         elif command[2] == "rewrap-directory-primary":
+            assert stdout == stderr == subprocess.DEVNULL
             store, owner, old, new = command[3:]
             assert Path(store) == node.store and owner == standby.OWNER
             assert Path(old) == rings["current"] and Path(new) == rings["successor"]
@@ -338,7 +340,8 @@ def operation(request, tmp_path, monkeypatch):
             row = envelope(Path(path))
             if Path(ring).name != row["wrapping_key_id"]:
                 code = 1
-                stderr.write(b"antfly storage: key (error.Unavailable)\n")
+                assert stderr == subprocess.PIPE
+                diagnostic = b"antfly storage: key (error.Unavailable)\n"
                 row = None
         else:
             assert command[2] == "verify-directory-manifest"
@@ -357,12 +360,20 @@ def operation(request, tmp_path, monkeypatch):
                 aes256_gcm_frames=0,
             )
         if row is not None:
-            stdout.write(json.dumps(row).encode())
-            stdout.flush()
-        if code:
-            stderr.flush()
-        return subprocess.CompletedProcess(command, code)
+            assert stdout == subprocess.PIPE
+        return subprocess.CompletedProcess(
+            command,
+            code,
+            json.dumps(row).encode() if row is not None else b"",
+            diagnostic,
+        )
 
+    def bounded(command, **options):
+        assert options["memory_bytes"] == plan["limits"]["memory_bytes"]
+        assert callable(options["read_check"])
+        return subprocess.run(command, **options)
+
+    monkeypatch.setattr("recovery.native._bounded_report", bounded)
     monkeypatch.setattr(standby.subprocess, "run", native)
 
     def observe(challenge):
@@ -623,6 +634,32 @@ def test_cancel_reconciles_only_the_already_written_envelope(operation, turns):
     assert all(path.exists() for path in op.rings.values())
 
 
+@pytest.mark.parametrize("action", ["advance", "cancel"])
+def test_lost_admission_cannot_adopt_another_standby_writer(
+    operation, monkeypatch, action
+):
+    op = operation
+    execute(op)
+    save = operations.Cursor.save
+
+    def interrupted(cursor, **fields):
+        if operations._DISPATCH in fields.get("data", {}):
+            raise SystemExit
+        return save(cursor, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", interrupted)
+        with pytest.raises(SystemExit):
+            op.run()
+    assert op.run("status")["claimed"] and not op.written
+    key = op.node.key
+    key.write_text(key.read_text().replace("/old", "/" + op.node.node_id))
+    with pytest.raises(operations.OperationFailed) as failed:
+        op.run(action)
+    assert "unexpected standby rewrap progress" in str(failed.value.__cause__)
+    assert not op.written and not failed.value.report["evidence"]
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_lost_rename_reply_is_recovered_under_a_new_observation(
     operation, monkeypatch, cancel
@@ -647,7 +684,22 @@ def test_lost_rename_reply_is_recovered_under_a_new_observation(
         op.run()
     op.peer.fence["held"] = False
     if cancel:
-        result = op.run("cancel")
+        save = operations.Cursor.save
+
+        def lose_cancel(cursor, **fields):
+            result = save(cursor, **fields)
+            if fields.get("phase") == "cancel":
+                raise SystemExit
+            return result
+
+        with monkeypatch.context() as changed:
+            changed.setattr(operations.Cursor, "save", lose_cancel)
+            with pytest.raises(SystemExit):
+                op.run("cancel")
+        cancelling = op.run("status")
+        assert cancelling["phase"] == "cancel" and cancelling["claimed"]
+        assert not cancelling["evidence"]
+        result = op.run("cancel", expected=cancelling["checkpoint_sha256"])
         assert (
             result["phase"] == "cancelled"
             and result["evidence"]["cancel"]["files"] == 1
@@ -665,10 +717,10 @@ def test_promotion_during_scratch_setup_blocks_stopped_writer(operation, monkeyp
     op = operation
     execute(op)
     dispatch = standby._native_action
-    temporary = standby.TemporaryFile
+    identity = standby.scratch_identity
 
-    def changed(**options):
-        output = temporary(**options)
+    def changed(*args, **options):
+        output = identity(*args, **options)
         op.peer.fence["held"] = True
         return output
 
@@ -676,7 +728,7 @@ def test_promotion_during_scratch_setup_blocks_stopped_writer(operation, monkeyp
         if deny:
             return dispatch(ctx, guard, command, deny=True)
         with monkeypatch.context() as patch:
-            patch.setattr(standby, "TemporaryFile", changed)
+            patch.setattr(standby, "scratch_identity", changed)
             return dispatch(ctx, guard, command)
 
     monkeypatch.setattr(standby, "_native_action", before_write)
@@ -847,9 +899,9 @@ def test_unrelated_failure_is_not_wrong_key_denial(operation, monkeypatch):
             and Path(command[-1]) == op.rings["counterpart"]
             and Path(command[3]) == op.node.key
         ):
-            kwargs["stderr"].write(b"antfly storage: key (error.AccessDenied)\n")
-            kwargs["stderr"].flush()
-            return subprocess.CompletedProcess(command, 1)
+            return subprocess.CompletedProcess(
+                command, 1, b"", b"antfly storage: key (error.AccessDenied)\n"
+            )
         return op.native(command, **kwargs)
 
     monkeypatch.setattr(standby.subprocess, "run", unrelated)

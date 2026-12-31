@@ -89,11 +89,7 @@ fn measure(a: A, path: []const u8, clustered: bool) !Measurement {
         physical.* = try key(a, ordinal);
         initialized += 1;
     }
-    std.mem.sort([]const u8, &selected, {}, struct {
-        fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-            return std.mem.lessThan(u8, lhs, rhs);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(&selected);
     var read = try store.beginReadTxn();
     defer read.abort();
     const before = backend.snapshotReadStats();

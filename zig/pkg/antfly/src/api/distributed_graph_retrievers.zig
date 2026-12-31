@@ -31,6 +31,7 @@
 //! shard-local fast path (`requiresCoordinatorFusion`).
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const query_authorization = @import("query_authorization.zig");
 const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
 const graph_query_mod = @import("antfly_local_sources").graph_query;
@@ -38,6 +39,7 @@ const member_identity = @import("antfly_local_sources").storage_db_query_member_
 const graph_exec = @import("antfly_local_sources").storage_db_query_graph_exec;
 const table_catalog = @import("table_catalog.zig");
 const distributed_graph = @import("distributed_graph.zig");
+const graph_work_budget = @import("antfly_local_sources").graph_work_budget;
 const raft_mod = @import("../raft/mod.zig");
 const search_exec = @import("antfly_local_sources").storage_db_query_search_exec;
 pub const control_contract = @import("antfly_local_sources").storage_db_query_control_contract;
@@ -78,7 +80,7 @@ pub const AcrossGroupsFanout = struct {
     /// Reached IDs and their stored values belong to the same source
     /// snapshot as the ranked lists. Pin each shard before the lookup and
     /// verify the returned snapshot before using any membership or body.
-    fn callSelected(
+    pub fn callSelected(
         self: AcrossGroupsFanout,
         alloc: std.mem.Allocator,
         group_ids: []const u64,
@@ -413,7 +415,7 @@ fn globalListsAlloc(
     }
     const sets = try arena.alloc(graph_exec.NamedResultSet, lists.items.len);
     for (lists.items, sets) |*list, *set| {
-        std.mem.sort(db_mod.types.SearchHit, list.hits.items, {}, hitLess);
+        stable_sort.sort(db_mod.types.SearchHit, list.hits.items, {}, hitLess);
         const total = list.hits.items.len;
         const kept = @min(total, listWindow(req, list.name));
         set.* = .{
@@ -488,24 +490,40 @@ pub fn executeCoordinatorFusion(
         .identity_read_generation = merged.identity_read_generation,
         .shard_identity_read_generations = merged.shard_identity_read_generations,
     };
+    // Each traversal has its own worker lifetime. Keep the union of target
+    // grants through dependent seed lists, document hydration and fusion.
+    // Embedded callers may have a table authorizer without an HTTP grant.
+    var budget = graph_work_budget.WorkBudget.initWithLimits(req.graph_execution_limits);
+    var retained = graph_work_budget.RetainedAllocator{ .backing = alloc, .budget = &budget };
+    var targets = query_authorization.ForeignReads.init(retained.allocator(), req.graph_table_read_authorizer);
+    defer targets.deinit();
+    var traversal = req;
+    traversal.graph_table_read_authorizer = targets.authorizer();
     try owned_graph_results.ensureTotalCapacity(alloc, req.graph_retrievers.len);
     for (req.graph_retrievers) |retriever| {
+        try checkFusionInputs(alloc, &req, &targets);
         const start = search_exec.graphRetrieverSeedSet(req, named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
-        const graph_result = try distributed_graph.executeCrossRangeGraphRetriever(
+        const graph_result = distributed_graph.executeCrossRangeGraphRetriever(
             alloc,
             catalog,
             worker,
             table_name,
-            req,
+            traversal,
             stamp,
             retriever.query,
             retriever.name,
             retriever.score_json,
             start.hits,
             consistency,
-        );
+        ) catch |err| {
+            if (query_authorization.permissionFailure(err)) return err;
+            try checkFusionInputs(alloc, &req, &targets);
+            if (err == error.OutOfMemory and retained.denied) return error.GraphWorkBudgetExceeded;
+            return err;
+        };
         owned_graph_results.appendAssumeCapacity(graph_result);
         const stored = &owned_graph_results.items[owned_graph_results.items.len - 1];
+        try checkFusionInputs(alloc, &req, &targets);
         try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stamp, stored);
         try named_sets.append(arena, .{
             .name = retriever.name,
@@ -515,6 +533,7 @@ pub fn executeCoordinatorFusion(
         });
     }
 
+    if (req.graph_retrievers.len != 0) try checkFusionInputs(alloc, &req, &targets);
     const fusion_req = graphRetrieverFusionRequest(req);
     // Storage preserves the raw scores of a single list. Observing that list
     // for an aggregation must not turn its results into reciprocal ranks.
@@ -564,13 +583,22 @@ pub fn executeCoordinatorFusion(
             hit.highlights = source.highlights;
             source.highlights = &.{};
         }
-        if (missing and wants_bodies) try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
+        if (missing and wants_bodies) {
+            try checkFusionInputs(alloc, &req, &targets);
+            try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
+        }
     }
     // Graph metric retrievers run per node and were merged across shards.
     base.graph_metric_results = merged.graph_metric_results;
     merged.graph_metric_results = &.{};
     try recordFusionRelations(req, named_sets.items, &base);
+    try checkFusionInputs(alloc, &req, &targets);
     return base;
+}
+
+fn checkFusionInputs(alloc: std.mem.Allocator, req: *const db_mod.types.SearchRequest, targets: *const query_authorization.ForeignReads) !void {
+    if (!targets.empty()) try targets.revalidate(alloc);
+    try query_authorization.checkCoordinator(req);
 }
 
 /// Captures the relations aggregations read that only fusion sees: each
@@ -724,6 +752,30 @@ test "artifact graph expansion shares authorization with ranked lists and final 
     }) |child| {
         try fixture.expectInherited(parent, child, &revoked, parent.filter_query_json);
     }
+}
+
+test "artifact graph expansion retains earlier traversal grants through chained ranked inputs" {
+    const Probe = struct {
+        revoke: bool = false,
+        fn authorize(ctx: ?*const anyopaque, _: std.mem.Allocator, table: []const u8) !db_mod.types.GraphTableReadAuthorization {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return .{ .allowed = !(self.revoke and std.mem.eql(u8, table, "earlier")) };
+        }
+    };
+    const a = std.testing.allocator;
+    var probe = Probe{};
+    const req = db_mod.types.SearchRequest{ .graph_table_read_authorizer = .{ .ctx = &probe, .authorize_table = Probe.authorize } };
+    var targets = query_authorization.ForeignReads.init(a, req.graph_table_read_authorizer);
+    defer targets.deinit();
+    for ([_][]const u8{ "earlier", "latest" }) |table| {
+        var attempt = query_authorization.ForeignReads.init(a, targets.authorizer());
+        defer attempt.deinit();
+        var target = try attempt.authorizer().?.authorize(a, table);
+        defer target.deinit(a);
+        try checkFusionInputs(a, &req, &targets);
+    }
+    probe.revoke = true;
+    try std.testing.expectError(error.Forbidden, checkFusionInputs(a, &req, &targets));
 }
 
 test "artifact graph expansion checks live access around ranked and hydration fanout" {

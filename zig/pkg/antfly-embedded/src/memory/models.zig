@@ -15,6 +15,7 @@
 
 //! Adapt admitted Antfly producers/embedders rather than owning model clients.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const service = @import("service.zig");
 const t = service.types;
 const asset = @import("../storage/db/enrichment/asset_producer.zig");
@@ -186,7 +187,7 @@ pub const Bridge = struct {
         if (boundary) |fence| try fence.complete();
         const output = try produced;
         if (output.len > config.max_input_bytes) return error.MemoryInputTooLarge;
-        return std.json.parseFromSliceLeaky(Output, a, output, .{ .ignore_unknown_fields = false });
+        return record_reader.parseFromSliceLeaky(Output, a, output, .{ .ignore_unknown_fields = false });
     }
     fn generate(ptr: *anyopaque, a: A, config: t.Config, inputs: []const t.StoredEvidence, boundary: service.InferenceBoundary) !t.Generated {
         const self: *Bridge = @ptrCast(@alignCast(ptr));

@@ -138,19 +138,85 @@ pub fn scanOrder(a: std.mem.Allocator, binding: BoundStatement, statement: ast.S
                 break :blk try table.column(statement.columns[index].field);
             },
         };
+        // Only negotiate complete public orders. A hidden key, output
+        // alias or ordinal still resolves to its physical source. A private
+        // tie-breaker keeps the entire sort in the authorized SQL operator.
+        if (table.isManagedPrivateColumn(column)) return &.{};
         out.* = .{ .column = column.path, .descending = key.descending, .nulls_first = key.nulls_first orelse key.descending };
     }
     return result;
 }
 pub const BoundStatement = struct {
-    pub fn projectsManagedPlaintext(self: *const BoundStatement) bool {
-        if (self.table) |table| if (table.managed_private_projections.len != 0) return true;
-        if (self.relation) |relation| for (relation.scans) |scan| {
-            if (scan.table.managed_private_projections.len != 0) return true;
+    const ProjectionProtection = @import("relation_binding.zig").ProjectionProtection;
+
+    pub fn projectionProtection(self: *const BoundStatement) ProjectionProtection {
+        if (self.relation) |relation| return relation.protection;
+        return if (self.private_inputs) |inputs| inputs.* else .{};
+    }
+
+    fn authorizeManagedReads(self: *BoundStatement, a: std.mem.Allocator, backend: *const catalog.Backend) !void {
+        // Only the fresh, unpublished binding is mutable. Every alias has
+        // its own table copy even when resolution shares a catalog identity.
+        if (self.relation) |relation| {
+            for (relation.scans) |*scan| {
+                if (scan.table.managed_read_pending) try backend.authorizeManagedRead(a, @constCast(&scan.table));
+            }
+            if (relation.pending_references != null) @constCast(relation).pending_references = null;
+        }
+        if (self.table) |*table| if (table.managed_read_pending) {
+            // Window lowering owns a second copy of the same physical
+            // input. Combine its demand before authorizing the owner once.
+            if (self.window) |window| {
+                const input = window.input.table orelse return error.InvalidSqlBackendResponse;
+                if (!input.managed_read_pending or input.id != table.id or !std.meta.eql(input.managed_relational, table.managed_relational))
+                    return error.InvalidSqlBackendResponse;
+                table.managed_read_selection = (table.managed_read_selection orelse return error.Forbidden) |
+                    (input.managed_read_selection orelse return error.Forbidden);
+            }
+            try backend.authorizeManagedRead(a, table);
+            if (self.window) |window| @constCast(window.input).table = table.*;
         };
+        try self.requireManagedAdmission();
+    }
+
+    pub fn requireManagedAdmission(self: *const BoundStatement) !void {
+        if (self.table) |table| try table.requireManagedAdmission();
+        if (self.relation) |relation| {
+            if (relation.pending_references != null) return error.Forbidden;
+            for (relation.scans) |*scan| try scan.table.requireManagedAdmission();
+        }
+    }
+
+    pub fn projectsManagedPlaintext(self: *const BoundStatement) bool {
+        if (self.projectionProtection().sources() != 0) return true;
+        if (self.table) |table| if (table.managed_private_projections.len != 0) return true;
+        if (self.relation) |relation| {
+            // A materialized producer or a residual expression may open
+            // protected inputs even if neither final rows nor outputs use them.
+            for (relation.scans) |scan| {
+                if (scan.table.managed_private_projections.len != 0) return true;
+            }
+        }
+        // A consumer may forward public output only, while an internal
+        // producer still needs erasing memory and local execution. Child
+        // bindings form an owned statement tree, separate from CTE replays.
+        if (self.effect_graph) |graph| {
+            for (graph.steps) |*step| if (step.binding.projectsManagedPlaintext()) return true;
+            if (graph.root.binding.projectsManagedPlaintext()) return true;
+        }
+        if (self.insert_source) |source| if (source.projectsManagedPlaintext()) return true;
+        if (self.returning) |output| if (output.projectsManagedPlaintext()) return true;
+        if (self.joined_mutation) |mutation| {
+            if (mutation.input.projectsManagedPlaintext()) return true;
+            if (mutation.returning_binding) |output| if (output.projectsManagedPlaintext()) return true;
+        }
+        if (self.merge_mutation) |mutation| if (mutation.input.projectsManagedPlaintext()) return true;
         return false;
     }
 
+    /// Direct scans and nested virtual frames carry the same protection
+    /// contract as a flattened relation. Native statements need no allocation.
+    private_inputs: ?*const ProjectionProtection = null,
     locking: ?*const @import("locking.zig").Plan = null,
     effect_graph: ?*const @import("statement_effects.zig").Bound = null,
     copy_filter: ?bound_scalars.Bound = null,
@@ -494,7 +560,10 @@ pub fn copyRead(allocator: std.mem.Allocator, backend: catalog.Backend, compiled
         const adapter = try allocator.create(@import("relation_binding.zig").ResolveAdapter);
         adapter.* = .{ .backend = backend, .table = try backend.vtable.resolve(backend.ptr, allocator, query.table.?, .read) };
         var projections: std.ArrayList(ast.Projection) = .empty;
-        for (adapter.table.columns) |column| if (!column.generated) try projections.append(allocator, .{ .field = column.name });
+        for (adapter.table.columns) |column| {
+            if (column.generated or adapter.table.isManagedPrivateColumn(column)) continue;
+            try projections.append(allocator, .{ .field = column.name });
+        }
         if (projections.items.len == 0) return error.UnsupportedSqlShape;
         query.columns = try projections.toOwnedSlice(allocator);
         binding_backend = adapter.iface();
@@ -506,6 +575,16 @@ pub fn copyRead(allocator: std.mem.Allocator, backend: catalog.Backend, compiled
 /// Internal plans retain full typed descriptors. Wire validation belongs only
 /// at the public statement boundary, never at a derived relation boundary.
 pub fn bindInternal(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {
+    var result = try bindWithQueryShape(allocator, backend, compiled, explicit_parameter_types, .adaptive);
+    try result.authorizeManagedReads(allocator, &backend);
+    return result;
+}
+
+/// DISTINCT and window lowering inspect a SELECT before its complete
+/// demand is known. The returned input remains pending and is rejected
+/// by execution until its owning SELECT completes authorization.
+pub fn bindProjectionInput(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {
+    if (compiled.statement != .select) return error.InvalidSqlProgram;
     return bindWithQueryShape(allocator, backend, compiled, explicit_parameter_types, .adaptive);
 }
 
@@ -547,6 +626,9 @@ fn bindWithQueryShape(allocator: std.mem.Allocator, backend: catalog.Backend, co
         try invocation.mergeCoarse(explicit_parameter_types);
     }
     var result = try bindImpl(allocator, statement_backend, compiled, explicit_parameter_types, shape);
+    if (compiled.statement == .select and result.relation == null and result.private_inputs == null) {
+        if (result.table) |*table| result.private_inputs = try BoundStatement.ProjectionProtection.direct(allocator, table, compiled.statement.select);
+    }
     result.parameter_invocation = statement_backend.parameter_invocation;
     if (statement_backend.parameter_invocation) |invocation| {
         try invocation.mergeCoarse(result.parameter_types);
@@ -775,6 +857,16 @@ fn bindTableStatement(allocator: std.mem.Allocator, backend: catalog.Backend, co
     };
     try backend.vtable.checkpoint(backend.ptr);
     var table = try backend.vtable.resolve(backend.ptr, allocator, target.name, target.action);
+    // The parser encodes an unqualified, standalone star as zero columns.
+    // Discovery has the entire private schema, so let the normal relation
+    // expander select public outputs while retaining hidden predicate and
+    // order inputs. Reuse the same authorized resolution for the scan.
+    if (table.managed_read_pending and compiled.statement == .select and
+        compiled.statement.select.columns.len == 0 and !compiled.statement.select.count_all)
+    {
+        var adapter: @import("relation_binding.zig").ResolveAdapter = .{ .backend = backend, .table = table };
+        return bindRelationSelect(allocator, adapter.iface(), compiled, explicit_parameter_types);
+    }
     if (compiled.statement == .insert and compiled.statement.insert.implicit_columns) {
         if (table.storage_mode != .relational) return error.UnsupportedSqlShape;
         const insertion = &compiled.statement.insert;
@@ -960,6 +1052,7 @@ fn bindTableStatement(allocator: std.mem.Allocator, backend: catalog.Backend, co
         const lowered: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = source_query }, .parameter_count = compiled.parameter_count };
         const bound = try allocator.create(BoundStatement);
         bound.* = try bindWithQueryShape(allocator, backend, &lowered, parameters, .cursor);
+        try bound.authorizeManagedReads(allocator, &backend);
         if (bound.columns.len != expected.len) return error.InvalidSqlParameters;
         for (bound.columns[0..insertion.columns.len], insertion.columns) |source_column, name| {
             const destination = try table.column(name);
@@ -1056,6 +1149,7 @@ pub fn bindPreparedReturning(allocator: std.mem.Allocator, backend: catalog.Back
     const lowered: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = relation.statement }, .parameter_count = std.math.cast(u32, parameters.len) orelse return error.TooManyParameters };
     var result = try bindInternal(allocator, adapter.iface(), &lowered, parameters);
     result.relation = relation;
+    try result.authorizeManagedReads(allocator, &backend);
     const columns = try allocator.dupe(Column, result.columns);
     for (columns, 0..) |*column, index| column.untyped_null = column.untyped_null or relations.outputUntypedNull(relation.*, index);
     result.columns = columns;

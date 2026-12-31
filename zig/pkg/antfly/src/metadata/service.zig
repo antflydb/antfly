@@ -17,6 +17,8 @@ const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const convergence = @import("catalog_convergence.zig");
 const CatalogSession = @import("catalog_session.zig");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
@@ -656,7 +658,7 @@ pub fn commentObjectWithContextReceipt(service: anytype, context: api_operation.
     try requireRelationMutationOwnerWithContext(service, table, request.guard, context);
     const bytes = try store.getSqlObjectAnnotation(service.alloc, service.metadata_group_id, request);
     defer service.alloc.free(bytes);
-    var snapshot = try std.json.parseFromSlice(annotation_store.Snapshot, service.alloc, bytes, .{});
+    var snapshot = try record_reader.parseFromSlice(annotation_store.Snapshot, service.alloc, bytes, .{});
     defer snapshot.deinit();
     const command: metadata_storage.ObjectDescriptionCommand = .{
         .request = request,
@@ -675,7 +677,7 @@ pub fn commentObjectWithContextReceipt(service: anytype, context: api_operation.
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     const applied_bytes = store.getSqlObjectAnnotation(service.alloc, service.metadata_group_id, request) catch return error.MetadataMutationOutcomeUnknown;
     defer service.alloc.free(applied_bytes);
-    var applied = std.json.parseFromSlice(annotation_store.Snapshot, service.alloc, applied_bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    var applied = record_reader.parseFromSlice(annotation_store.Snapshot, service.alloc, applied_bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
     defer applied.deinit();
     if (!std.meta.eql(applied.value.epoch, command.expected.epoch) or applied.value.object.id != command.expected.object_id) return error.MetadataMutationOutcomeUnknown;
     const note = applied.value.annotation orelse return error.MetadataMutationOutcomeUnknown;
@@ -1388,7 +1390,7 @@ fn orderedStatementGroups(scratch: std.mem.Allocator, alloc: std.mem.Allocator, 
             return std.mem.lessThan(u8, left.start_key, right.start_key);
         }
     };
-    std.mem.sort(metadata_table_manager.RangeRecord, selected, {}, Order.less);
+    stable_sort.sort(metadata_table_manager.RangeRecord, selected, {}, Order.less);
     const ids = try alloc.alloc(u64, selected.len);
     for (ids, selected) |*id, range| id.* = range.group_id;
     return ids;
@@ -3275,7 +3277,7 @@ fn collectReallocationBarrierNodeIds(
     var index: usize = 0;
     var it = required.keyIterator();
     while (it.next()) |node_id| : (index += 1) node_ids[index] = node_id.*;
-    std.mem.sort(u64, node_ids, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, node_ids, {}, std.sort.asc(u64));
     return node_ids;
 }
 
@@ -4030,7 +4032,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 topology: ?CatalogTopologyFeatures = null,
                 sql_security_label: ?struct { selinux_approval: ?struct {} = null } = null,
             };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4061,7 +4063,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 track_native_lifetime: bool = false,
                 child: ?struct { sql_persistence: ?struct {} = null } = null,
             } = null, child_receipt: ?struct { root_attestation: ?struct { mldsa87: ?[]const u8 = null } = null, native_attestation: ?struct { binding: ?struct { kind: []const u8 = "" } = null } = null } = null };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4104,7 +4106,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             if (command == .apply_fk_generation_publication and wire.requiresSqlCommandFence(bytes))
                 required = @max(required, metadata_topology_protocol.fenced_fk_generation_version);
             const Header = struct { plan: ?@import("restore_staging.zig").PlanGuard = null };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4122,7 +4124,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         },
         .apply_sql_policies, .apply_sql_policy_publication => |bytes| {
             const Header = struct { version: u16 = 1, expected_incarnation: ?[16]u8 = null, expected_schema_version: ?u32 = null };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4717,7 +4719,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     }
     if (command == .apply_system_catalog) {
         const Header = struct { mutation: ?struct { kind: ?@import("antfly_local_sources").system_catalog_domain.Kind = null } = null };
-        var parsed = std.json.parseFromSlice(Header, a, command.apply_system_catalog, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Header, a, command.apply_system_catalog, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return metadata_topology_protocol.current_version,
         };
@@ -5864,7 +5866,7 @@ const CoordinatedDecoderAdmission = struct {
 
 fn topologyActivationAdmission(service: anytype, bytes: []const u8, readiness: TableTopologyProtocolReadiness) !CoordinatedDecoderAdmission {
     if (bytes.len > metadata_topology_protocol.max_activation_bytes) return error.InvalidMetadataTransitionEncoding;
-    var parsed = try std.json.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, bytes, .{});
     defer parsed.deinit();
     const activation = parsed.value;
     if (activation.statement_decoder_v1) return error.TableTopologyProtocolUpgradeRequired;
@@ -6148,7 +6150,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
     for (commands) |command| if (command == .activate_topology_protocol) {
         const raw = command.activate_topology_protocol;
         if (raw.len > metadata_topology_protocol.max_activation_bytes) return error.InvalidMetadataTransitionEncoding;
-        var activation = try std.json.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, raw, .{});
+        var activation = try record_reader.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, raw, .{});
         defer activation.deinit();
         if (activation.value.statement_decoder_v1) return error.TableTopologyProtocolUpgradeRequired;
     };
@@ -7731,7 +7733,7 @@ const CoreProjectionChanges = struct {
             var it = ids.keyIterator();
             var i: usize = 0;
             while (it.next()) |id| : (i += 1) out[i] = id.*;
-            std.mem.sort(u64, out, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, out, {}, std.sort.asc(u64));
             return out;
         }
     };
@@ -11852,7 +11854,7 @@ pub const MetadataHttpService = struct {
         const conf = raft_status.conf_state;
         if (conf.voters.len != 3 or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave) return null;
         var members = conf.voters[0..3].*;
-        std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+        stable_sort.sort(u64, &members, {}, comptime std.sort.asc(u64));
         return members;
     }
 
@@ -11939,6 +11941,7 @@ pub const MetadataHttpService = struct {
     }
 
     const TimelineActivation = @import("storage/statement_activation.zig");
+    const statement_rpc = @import("../api/distributed_txn.zig");
 
     /// Borrowed discovery material is valid only for this work-holder
     /// generation and only while its originating round is running.
@@ -12288,7 +12291,7 @@ pub const MetadataHttpService = struct {
                     parents.?.deliver(parents.?.ptr, a, route.group, name, table, id, attempt, retire)
                 else
                     rpc.fetchStatementParent(&client, candidate.api_url, route.group, name, table, id, attempt, retire)) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                     if (!retire and route.quepaxa == null and candidate.node_id == route.placement.node and
                         err != error.TopologyChanged) return err;
                     failure = err;
@@ -12434,13 +12437,13 @@ pub const MetadataHttpService = struct {
                 var attempt = request;
                 attempt.deadline_ns = @min(request.deadline_ns.?, statementBudget(request).nowNs() +| delivery.limit);
                 const local = if (installer) |host| host.deliver(host.ptr, candidate.node_id, term, current.name, table, range.group, id, attempt) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                     failure = err;
                     continue;
                 } else null;
                 if (local == null and candidate.api_url.len == 0) continue;
                 const receipt = local orelse @import("../api/distributed_txn.zig").fetchStatementSuccessor(&client, candidate.api_url, range.group, current.name, table, id, statementBudget(attempt)) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                     failure = err;
                     continue;
                 };
@@ -12672,6 +12675,27 @@ pub const MetadataHttpService = struct {
                 fn run(slot: *@This(), driver: *const Driver, plan: TimelineActivation.Intent, digest: [32]u8, route: TimelineActivation.Range) void {
                     slot.result = driver.installer.deliver(driver.installer.ptr, plan, digest, route, driver.request);
                 }
+
+                // A denial or malformed proof must win over a placement miss
+                // even if the failed voter completed first. Rebinding needs
+                // positive evidence of a move, never just an invalid reply.
+                fn retryFailure(slots: []const Delivery) !?anyerror {
+                    var retry: ?anyerror = null;
+                    var terminal: ?anyerror = null;
+                    for (slots) |*slot| {
+                        _ = slot.result catch |err| {
+                            if (statement_rpc.deniedStatementAuthority(err)) return err;
+                            if (statement_rpc.terminalStatementDeliveryFailure(err)) {
+                                terminal = err;
+                            } else if (retry == null or retry.? == error.StorageBusy) {
+                                retry = err;
+                            }
+                            continue;
+                        };
+                    }
+                    if (terminal) |err| return err;
+                    return retry;
+                }
             };
 
             // Each remote range installs the same immutable intent independently.
@@ -12696,19 +12720,9 @@ pub const MetadataHttpService = struct {
                         try group.await(io);
                     }
                     try self.checkpoint();
-                    // A placement miss must not start a repair while another
-                    // member of this same batch reports cancellation or OOM.
-                    var failure: ?anyerror = null;
-                    for (slots[0..count], replies[first..][0..count], plan.ranges[first..][0..count]) |slot, *ack, route| {
-                        ack.* = slot.result catch |err| switch (err) {
-                            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
-                            else => {
-                                // Preserve placement failures even when another
-                                // member was still applying its prefix.
-                                if (failure == null or failure.? == error.StorageBusy) failure = err;
-                                continue;
-                            },
-                        };
+                    const failure = try Delivery.retryFailure(slots[0..count]);
+                    for (slots[0..count], replies[first..][0..count], plan.ranges[first..][0..count]) |*slot, *ack, route| {
+                        ack.* = slot.result catch continue;
                         try ack.validatePosition(route);
                     }
                     if (failure) |err| {
@@ -12818,7 +12832,7 @@ pub const MetadataHttpService = struct {
                             rpc.fetchStatementOwner(&client, candidate.api_url, group_id, name, table_id, challenge, attempt, drain)) catch |err| {
                             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                                 std.log.warn("statement discovery failed group={d} voter={d} drain={} err={s}", .{ group_id, candidate.node_id, drain, @errorName(err) });
-                            if (err == error.OutOfMemory) return err;
+                            if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                             // A lost freeze reply followed by a busy inspection
                             // cannot be turned into a vote for rollback. Only
                             // this probe is tied to a previously chosen signer.
@@ -20500,7 +20514,7 @@ fn syncLocalStoreStatus(
 /// retry the same command; stale bases never turn into partial overwrites.
 pub fn applyStoreReportBaseline(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_baseline.Progress {
     if (bytes.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
-    var parsed = try std.json.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
     defer parsed.deinit();
     const envelope = parsed.value;
     try envelope.validate(alloc);
@@ -20594,7 +20608,7 @@ pub fn applyStoreReportBaseline(self: anytype, alloc: std.mem.Allocator, context
 }
 
 pub fn applyStoreReportUpdate(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_update.Cursor {
-    var parsed = try std.json.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
     defer parsed.deinit();
     const update = parsed.value;
     try update.validate(alloc);
@@ -22339,7 +22353,7 @@ fn assignSharedRootStoreAffinity(
         for (stores) |store| try candidates.append(alloc, store);
     }
 
-    std.mem.sort(metadata_table_manager.StoreRecord, candidates.items, {}, struct {
+    stable_sort.sort(metadata_table_manager.StoreRecord, candidates.items, {}, struct {
         fn lessThan(_: void, a: metadata_table_manager.StoreRecord, b: metadata_table_manager.StoreRecord) bool {
             return a.store_id < b.store_id;
         }
@@ -24249,6 +24263,25 @@ test "statement recovery verifies mounted voters in the entire durable cover" {
     }
 }
 
+test "statement recovery never rebinds a rejected installation batch to another voter" {
+    const Delivery = MetadataHttpService.StatementActivationDriver.Delivery;
+    const moved = Delivery{ .result = error.InvalidTimelineOwner };
+    const busy = Delivery{ .result = error.StorageBusy };
+    try std.testing.expectEqual(@as(?anyerror, error.InvalidTimelineOwner), try Delivery.retryFailure(&.{ busy, moved }));
+    try std.testing.expectEqual(@as(?anyerror, error.InvalidTimelineOwner), try Delivery.retryFailure(&.{ moved, busy }));
+    try std.testing.expectEqual(@as(?anyerror, error.StorageBusy), try Delivery.retryFailure(&.{busy}));
+    for ([_]anyerror{
+        error.Canceled,                   error.OutOfMemory,                          error.Forbidden,             error.RowPolicyDenied,
+        error.StoreRootEnrollmentChanged, error.StatementStoreRootEnrollmentRequired, error.InvalidInstallRequest, error.InvalidTimelineBaseline,
+        error.ResponseTooLarge,
+    }) |failure| {
+        const rejected = Delivery{ .result = failure };
+        try std.testing.expectError(failure, Delivery.retryFailure(&.{ busy, moved, rejected }));
+        try std.testing.expectError(failure, Delivery.retryFailure(&.{ rejected, moved, busy }));
+    }
+    try std.testing.expectError(error.Forbidden, Delivery.retryFailure(&.{ .{ .result = error.Canceled }, .{ .result = error.Forbidden }, moved }));
+}
+
 test "statement recovery skips a departing serving replica before successor delivery" {
     var member = raft_reconciler.PlacementIntent{
         .record = .{ .group_id = 100, .replica_id = 1, .local_node_id = 1 },
@@ -25318,7 +25351,7 @@ test "metadata service projects committed table and range topology" {
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertTable(.{
         .table_id = 77,
@@ -26227,7 +26260,7 @@ test "metadata service auto-reports local store backfill status during runRound"
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertStore(.{ .store_id = 51, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertTable(.{ .table_id = 88, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
@@ -26252,7 +26285,7 @@ test "metadata service auto-reports local store backfill status during runRound"
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     svc.store_status_backfill_marker_cache.rescan_requested = true;
     try svc.runLifecycleRound();
@@ -26345,7 +26378,7 @@ test "metadata service reports automatic store status across shared multi-store 
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertStore(.{ .store_id = 61, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertStore(.{ .store_id = 62, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 880 });
@@ -26371,7 +26404,7 @@ test "metadata service reports automatic store status across shared multi-store 
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     svc.store_status_backfill_marker_cache.rescan_requested = true;
     try svc.runLifecycleRound();
@@ -26474,7 +26507,7 @@ test "metadata service reports automatic store status across explicit multi-stor
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertStore(.{ .store_id = 71, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertStore(.{ .store_id = 72, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 880 });
@@ -26513,7 +26546,7 @@ test "metadata service reports automatic store status across explicit multi-stor
 
     const left_state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{left_db_path});
     defer std.testing.allocator.free(left_state_path);
-    try rebuildStateForPath(left_state_path).update("doc:g");
+    try rebuildStateForPath(left_state_path).forPlaintext().update("doc:g");
 
     svc.store_status_backfill_marker_cache.rescan_requested = true;
     try svc.runLifecycleRound();
@@ -26609,7 +26642,7 @@ test "metadata service prefers placement-role-compatible store affinity in share
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertStore(.{ .store_id = 81, .node_id = 1, .role = "hot", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertStore(.{ .store_id = 82, .node_id = 1, .role = "cold", .live = true, .capacity_bytes = 1024, .available_bytes = 880 });
@@ -26635,7 +26668,7 @@ test "metadata service prefers placement-role-compatible store affinity in share
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     svc.store_status_backfill_marker_cache.rescan_requested = true;
     try svc.runLifecycleRound();
@@ -26675,7 +26708,7 @@ test "metadata service shared-root reports survive transient rebuild marker remo
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     const markers = try collectStoreStatusBackfillMarkers(std.testing.allocator, replica_root);
     defer freeStoreStatusBackfillMarkers(std.testing.allocator, markers);
@@ -26833,7 +26866,7 @@ test "metadata service lifecycle round uses cached backfill markers" {
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertStore(.{ .store_id = 101, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertTable(.{ .table_id = 101, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
@@ -26858,7 +26891,7 @@ test "metadata service lifecycle round uses cached backfill markers" {
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     svc.store_status_backfill_marker_cache.replace(
         std.testing.allocator,
@@ -26956,7 +26989,7 @@ test "metadata service lifecycle round discovers backfill markers immediately" {
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertStore(.{ .store_id = 102, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertTable(.{ .table_id = 102, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
@@ -26981,7 +27014,7 @@ test "metadata service lifecycle round discovers backfill markers immediately" {
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     try std.testing.expectEqual(@as(usize, 0), svc.store_status_backfill_marker_cache.markers.len);
     svc.store_status_backfill_marker_cache.rescan_requested = true;
@@ -27118,7 +27151,7 @@ test "metadata service cached backfill markers rescan immediately after disappea
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     var cache = StoreStatusBackfillMarkerCache{};
     defer cache.deinit(std.testing.allocator);
@@ -27178,7 +27211,7 @@ test "metadata service caches corrupt rebuild state and publishes quarantine sta
     var io_impl = std.Io.Threaded.init(std.testing.allocator, .{});
     defer io_impl.deinit();
     try fs_paths.createDirPathPortable(io_impl.io(), index_root);
-    const rebuild_state = backfill_state_mod.RebuildState.initOwned(index_root, null, 95);
+    const rebuild_state = backfill_state_mod.RebuildState.initOwned(index_root, null, 95).forPlaintext();
     try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
     const state_path = try rebuild_state.pathAlloc(std.testing.allocator);
     defer std.testing.allocator.free(state_path);
@@ -27351,7 +27384,7 @@ test "metadata service prefers planned store affinity in shared roots" {
 
     const state_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/indexes/search_idx/rebuild.state", .{db_path});
     defer std.testing.allocator.free(state_path);
-    try rebuildStateForPath(state_path).update("doc:m");
+    try rebuildStateForPath(state_path).forPlaintext().update("doc:m");
 
     const stores = [_]metadata_table_manager.StoreRecord{
         .{ .store_id = 91, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 880 },
@@ -29213,6 +29246,7 @@ test "metadata service local replica root reconcile permit hook defers reconcile
         .bootstrap_mode = .empty,
     });
     try svc.campaignMetadataGroup();
+    try runServiceRoundsUntilMetadataReady(&svc);
 
     try svc.upsertTable(.{ .table_id = 99, .requires_statement_timeline = true, .name = "docs" });
     try svc.upsertRange(.{ .group_id = 9901, .table_id = 99, .start_key = "", .end_key = null });

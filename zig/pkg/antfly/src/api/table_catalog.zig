@@ -15,6 +15,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const metadata_admin = @import("../metadata/admin.zig");
 const metadata_api = @import("../metadata/api.zig");
 const metadata_server = @import("../metadata/server.zig");
@@ -226,10 +228,10 @@ pub const CatalogSource = struct {
         route_fence: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!?metadata_api.CatalogRouteFence = null,
         /// Request-scoped projections can resolve directly without cloning
         /// their immutable snapshot through the ownership-oriented capture API.
-        resolve_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: RouteQuery, deadline_ns: ?u64) anyerror!RouteResult = null,
+        resolve_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: RouteQuery, budget: RoutingBudget) anyerror!RouteResult = null,
         /// Fresh route resolution used only to validate a previously selected
         /// capability after consistency barriers or structural admission.
-        validate_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: RouteQuery, deadline_ns: ?u64) anyerror!RouteResult = null,
+        validate_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: RouteQuery, budget: RoutingBudget) anyerror!RouteResult = null,
         wait_for_routing_change: *const fn (ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, probe_interval_ns: u64) anyerror!CatalogChangeWaitResult = defaultWaitForRoutingChange,
         await_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: RouteQuery, deadline_ns: u64, probe_interval_ns: u64) anyerror!AwaitRouteResult = null,
         /// Production sources must fail closed when either linearizable
@@ -1693,13 +1695,9 @@ pub const RoutingSession = struct {
         alloc: std.mem.Allocator,
         table_name: []const u8,
         query: RouteQuery,
-        deadline_ns: ?u64,
+        budget: RoutingBudget,
     ) !RouteResult {
         const self = cast(ptr);
-        if (deadline_ns) |deadline| {
-            if (self.base.budget(deadline_ns).nowNs() >= deadline) return .timed_out;
-        }
-        const budget = self.base.budget(deadline_ns);
         const resolved = self.routePlan(alloc, table_name, query, budget) catch |err| switch (err) {
             error.CatalogRoutingSnapshotTimeout => return .timed_out,
             else => return err,
@@ -1715,7 +1713,7 @@ pub const RoutingSession = struct {
         alloc: std.mem.Allocator,
         table_name: []const u8,
         query: RouteQuery,
-        deadline_ns: ?u64,
+        budget: RoutingBudget,
     ) !RouteResult {
         const self = cast(ptr);
         // Route consumption is deliberately eventually consistent. Recheck
@@ -1724,7 +1722,7 @@ pub const RoutingSession = struct {
         // linearizable metadata barrier on every query. Miss confirmation and
         // publication/structural validation retain their separate authority
         // paths through resolveCatalogRoute and publication contracts.
-        return try resolveCatalogRoute(alloc, self.base, table_name, query, deadline_ns);
+        return try resolveCatalogRoute(alloc, self.base, table_name, query, budget);
     }
 
     fn waitForRoutingChange(
@@ -1966,7 +1964,7 @@ pub fn resolveSingleRangeGroupUntil(
     table_name: []const u8,
     deadline_ns: ?u64,
 ) !?u64 {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .all_ranges, deadline_ns);
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .all_ranges, catalog.budget(deadline_ns));
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| if (plan.groups.len == 1)
@@ -1994,7 +1992,7 @@ pub fn resolveGroupForKeyUntil(
     key: []const u8,
     deadline_ns: ?u64,
 ) !?u64 {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, deadline_ns);
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, catalog.budget(deadline_ns));
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| plan.groups[0].group_id,
@@ -2047,7 +2045,7 @@ pub fn routedGroupSnapshotUntil(
     key: []const u8,
     deadline_ns: ?u64,
 ) !RoutedGroupSnapshot {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, deadline_ns);
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, catalog.budget(deadline_ns));
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| .{
@@ -2074,7 +2072,17 @@ pub fn routedGroupIdSnapshotUntil(
     group_id: u64,
     deadline_ns: ?u64,
 ) !RoutedGroupSnapshot {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, deadline_ns);
+    return routedGroupIdSnapshotWithBudget(alloc, catalog, table_name, group_id, catalog.budget(deadline_ns));
+}
+
+pub fn routedGroupIdSnapshotWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    budget: RoutingBudget,
+) !RoutedGroupSnapshot {
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, budget);
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| .{
@@ -2164,7 +2172,7 @@ pub fn routedGroupsSnapshotUntil(
         };
     }
 
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .all_ranges, deadline_ns);
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .all_ranges, catalog.budget(deadline_ns));
     defer result.deinit(alloc);
     const plan = switch (result) {
         .found => |value| value,
@@ -2551,8 +2559,18 @@ pub fn tableExistsUntil(
     table_name: []const u8,
     deadline_ns: ?u64,
 ) !bool {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .table, deadline_ns);
+    return tableExistsWithBudget(alloc, catalog, table_name, catalog.budget(deadline_ns));
+}
+
+pub fn tableExistsWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    budget: RoutingBudget,
+) !bool {
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .table, budget);
     defer result.deinit(alloc);
+    try budget.checkpoint();
     return switch (result) {
         .found => true,
         .not_found => false,
@@ -2574,8 +2592,18 @@ pub fn topologyEpochUntil(
     table_name: []const u8,
     deadline_ns: ?u64,
 ) !u64 {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .all_ranges, deadline_ns);
+    return topologyEpochWithBudget(alloc, catalog, table_name, catalog.budget(deadline_ns));
+}
+
+pub fn topologyEpochWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    budget: RoutingBudget,
+) !u64 {
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .all_ranges, budget);
     defer result.deinit(alloc);
+    try budget.checkpoint();
     return switch (result) {
         .found => |plan| plan.topology_epoch,
         .not_found => 0,
@@ -2589,7 +2617,7 @@ fn topologyEpochForValidationUntil(
     table_name: []const u8,
     deadline_ns: ?u64,
 ) !u64 {
-    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .all_ranges, deadline_ns);
+    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .all_ranges, catalog.budget(deadline_ns));
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| plan.topology_epoch,
@@ -2984,13 +3012,20 @@ pub fn groupTopologyEpochUntil(
     group_id: u64,
     deadline_ns: ?u64,
 ) !u64 {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, deadline_ns);
+    return groupTopologyEpochWithBudget(alloc, catalog, table_name, group_id, catalog.budget(deadline_ns));
+}
+
+pub fn groupTopologyEpochWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    budget: RoutingBudget,
+) !u64 {
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, budget);
     defer result.deinit(alloc);
-    return switch (result) {
-        .found => |plan| plan.topology_epoch,
-        .not_found => error.TopologyChanged,
-        .timed_out => error.CatalogRoutingSnapshotTimeout,
-    };
+    try budget.checkpoint();
+    return (try result.requireGroup(group_id)).topology_epoch;
 }
 
 pub fn validatePinnedGroupTopology(
@@ -3011,14 +3046,21 @@ pub fn validatePinnedGroupTopologyUntil(
     expected_epoch: u64,
     deadline_ns: ?u64,
 ) !void {
-    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = group_id }, deadline_ns);
+    return validatePinnedGroupTopologyWithBudget(alloc, catalog, table_name, group_id, expected_epoch, catalog.budget(deadline_ns));
+}
+
+pub fn validatePinnedGroupTopologyWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    expected_epoch: u64,
+    budget: RoutingBudget,
+) !void {
+    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = group_id }, budget);
     defer result.deinit(alloc);
-    const actual_epoch = switch (result) {
-        .found => |plan| plan.topology_epoch,
-        .not_found => return error.TopologyChanged,
-        .timed_out => return error.CatalogRoutingSnapshotTimeout,
-    };
-    if (actual_epoch != expected_epoch) return error.TopologyChanged;
+    try budget.checkpoint();
+    if ((try result.requireGroup(group_id)).topology_epoch != expected_epoch) return error.TopologyChanged;
 }
 
 /// Ordinary transitions exclude transactions throughout their lifetime. Online
@@ -3151,11 +3193,25 @@ pub fn validateResolvedDocFilterContextForGroups(
     namespace_range_id: u64,
 ) !void {
     _ = alloc;
+    return validateResolvedDocFilterContextForGroupsWithBudget(catalog, table_name, group_ids, namespace_table_id, namespace_shard_id, namespace_range_id, catalog.budget(null));
+}
+
+pub fn validateResolvedDocFilterContextForGroupsWithBudget(
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_ids: []const u64,
+    namespace_table_id: u64,
+    namespace_shard_id: u64,
+    namespace_range_id: u64,
+    budget: RoutingBudget,
+) !void {
     if (group_ids.len == 0) return;
-    var snapshot = try catalog.adminSnapshot();
+    try budget.checkpoint();
+    var snapshot = try catalog.adminSnapshotWithBudget(budget);
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    for (group_ids) |group_id| {
+    for (group_ids, 0..) |group_id, index| {
+        try budget.checkpointIndex(index);
         const range = findRangeForTableGroup(snapshot.ranges, table.table_id, group_id) orelse return error.DocIdentityNamespaceMismatch;
         const status = findMergedGroupStatus(snapshot.merged_group_statuses, group_id) orelse return error.DocIdentityNamespaceMismatch;
         if (status.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;
@@ -3223,11 +3279,23 @@ pub fn resolveGroupForKeyPinnedUntil(
     expected_epoch: u64,
     deadline_ns: ?u64,
 ) !?u64 {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, deadline_ns);
+    return resolveGroupForKeyPinnedWithBudget(alloc, catalog, table_name, key, expected_epoch, catalog.budget(deadline_ns));
+}
+
+pub fn resolveGroupForKeyPinnedWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    key: []const u8,
+    expected_epoch: u64,
+    budget: RoutingBudget,
+) !?u64 {
+    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, budget);
     defer result.deinit(alloc);
+    try budget.checkpoint();
     return switch (result) {
         .found => |plan| blk: {
-            if (expected_epoch != 0 and plan.topology_epoch != expected_epoch) return error.TopologyChanged;
+            if (plan.groups.len != 1 or (expected_epoch != 0 and plan.topology_epoch != expected_epoch)) return error.TopologyChanged;
             break :blk plan.groups[0].group_id;
         },
         .not_found => null,
@@ -3655,8 +3723,23 @@ pub fn resolveGroupsForSpanUntil(
     to_key: []const u8,
     deadline_ns: ?u64,
 ) ![]u64 {
-    const budget = catalog.budget(deadline_ns);
-    return switch (try resolveGroupsForSpanWithDeadline(alloc, try catalog.routingSource(), table_name, from_key, to_key, deadline_ns)) {
+    return resolveGroupsForSpanWithBudget(alloc, catalog, table_name, from_key, to_key, catalog.budget(deadline_ns));
+}
+
+pub fn resolveGroupsForSpanWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    from_key: []const u8,
+    to_key: []const u8,
+    budget: RoutingBudget,
+) ![]u64 {
+    try budget.checkpoint();
+    const result = try resolveRouteWithBudget(alloc, try catalog.routingSource(), table_name, .{ .span = .{
+        .from_key = from_key,
+        .to_key = to_key,
+    } }, budget);
+    return switch (result) {
         .found => |plan_value| blk: {
             var plan = plan_value;
             defer plan.deinit(alloc);
@@ -3676,12 +3759,24 @@ pub fn resolveGroupsForSpanPinnedUntil(
     expected_epoch: u64,
     deadline_ns: ?u64,
 ) ![]u64 {
-    const budget = catalog.budget(deadline_ns);
+    return resolveGroupsForSpanPinnedWithBudget(alloc, catalog, table_name, from_key, to_key, expected_epoch, catalog.budget(deadline_ns));
+}
+
+pub fn resolveGroupsForSpanPinnedWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    from_key: []const u8,
+    to_key: []const u8,
+    expected_epoch: u64,
+    budget: RoutingBudget,
+) ![]u64 {
     var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .span = .{
         .from_key = from_key,
         .to_key = to_key,
-    } }, deadline_ns);
+    } }, budget);
     defer result.deinit(alloc);
+    try budget.checkpoint();
     return switch (result) {
         .found => |plan| blk: {
             if (expected_epoch != 0 and plan.topology_epoch != expected_epoch) return error.TopologyChanged;
@@ -3801,6 +3896,19 @@ pub const RouteResult = union(enum) {
     not_found,
     timed_out,
 
+    // A table epoch can describe many groups. A point owner must also
+    // match the group that was admitted before crossing an RPC boundary.
+    fn requireGroup(self: *const @This(), group_id: u64) !*const CatalogRoutePlan {
+        switch (self.*) {
+            .found => |*plan| {
+                if (plan.groups.len != 1 or plan.groups[0].group_id != group_id) return error.TopologyChanged;
+                return plan;
+            },
+            .not_found => return error.TopologyChanged,
+            .timed_out => return error.CatalogRoutingSnapshotTimeout,
+        }
+    }
+
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         if (self.* == .found) self.found.deinit(alloc);
         self.* = undefined;
@@ -3828,16 +3936,18 @@ fn resolveCatalogRoute(
     catalog: CatalogSource,
     table_name: []const u8,
     query: RouteQuery,
-    deadline_ns: ?u64,
+    input: RoutingBudget,
 ) !RouteResult {
+    const budget = catalog.translateBudget(input);
+    try budget.checkpoint();
     if (catalog.vtable.resolve_route) |resolve|
-        return try resolve(catalog.ptr, alloc, table_name, query, deadline_ns);
-    return try resolveRoute(
+        return try resolve(catalog.ptr, alloc, table_name, query, budget);
+    return try resolveRouteWithBudget(
         alloc,
         try catalog.routingSource(),
         table_name,
         query,
-        deadline_ns,
+        budget,
     );
 }
 
@@ -3846,11 +3956,14 @@ fn resolveCatalogRouteForValidation(
     catalog: CatalogSource,
     table_name: []const u8,
     query: RouteQuery,
-    deadline_ns: ?u64,
+    input: RoutingBudget,
 ) !RouteResult {
-    if (catalog.vtable.validate_route) |resolve|
-        return try resolve(catalog.ptr, alloc, table_name, query, deadline_ns);
-    return try resolveCatalogRoute(alloc, catalog, table_name, query, deadline_ns);
+    if (catalog.vtable.validate_route) |resolve| {
+        const budget = catalog.translateBudget(input);
+        try budget.checkpoint();
+        return try resolve(catalog.ptr, alloc, table_name, query, budget);
+    }
+    return resolveCatalogRoute(alloc, catalog, table_name, query, input);
 }
 
 /// Resolve one routing predicate from a compact projection. Eventual
@@ -3863,7 +3976,24 @@ pub fn resolveRoute(
     query: RouteQuery,
     deadline_ns: ?u64,
 ) !RouteResult {
-    const observed = try resolveRouteObserved(alloc, routing, table_name, query, deadline_ns);
+    return resolveRouteWithBudget(alloc, routing, table_name, query, .{ .deadline_ns = deadline_ns, .io = routing.io });
+}
+
+pub fn resolveRouteWithBudget(
+    alloc: std.mem.Allocator,
+    routing: CatalogRoutingSource,
+    table_name: []const u8,
+    query: RouteQuery,
+    source: RoutingBudget,
+) !RouteResult {
+    // Adapter and projection clocks can differ. Preserve the request token
+    // when moving the deadline into the storage owner's clock domain.
+    const clock = RoutingBudget{ .io = routing.io };
+    const observed = try resolveRouteObserved(alloc, routing, table_name, query, .{
+        .deadline_ns = clock.deadlineFrom(source),
+        .io = routing.io,
+        .cancellation = source.cancellation,
+    });
     return switch (observed) {
         .found => |plan| .{ .found = plan },
         .not_found => .not_found,
@@ -3882,11 +4012,11 @@ fn resolveRouteObserved(
     routing: CatalogRoutingSource,
     table_name: []const u8,
     query: RouteQuery,
-    deadline_ns: ?u64,
+    budget: RoutingBudget,
 ) !ObservedRouteResult {
     if (routing.acquire_generation) |acquire| {
-        const budget = RoutingBudget{ .deadline_ns = deadline_ns, .io = routing.io };
         for ([_]bool{ false, true }) |authoritative| {
+            try budget.cancellation.check();
             const generation = acquire(routing.projection.ptr, budget, authoritative) catch |err| switch (err) {
                 error.CatalogRoutingSnapshotTimeout => return .timed_out,
                 else => return err,
@@ -3905,12 +4035,12 @@ fn resolveRouteObserved(
         }
         unreachable;
     }
-    var eventual = routing.eventualSnapshot(deadline_ns) catch |err| switch (err) {
+    try budget.cancellation.check();
+    var eventual = routing.eventualSnapshot(budget.deadline_ns) catch |err| switch (err) {
         error.CatalogRoutingSnapshotTimeout => return .timed_out,
         else => return err,
     };
     defer eventual.deinit();
-    const budget = RoutingBudget{ .deadline_ns = deadline_ns, .io = routing.io };
     const eventual_plan = routePlanFromSnapshotWithBudget(alloc, eventual.value, table_name, query, budget) catch |err| switch (err) {
         error.CatalogRoutingSnapshotTimeout => return .timed_out,
         error.StorageReadTemporarilyUnavailable => null,
@@ -3920,7 +4050,8 @@ fn resolveRouteObserved(
         return .{ .found = plan };
     }
 
-    var authoritative = routing.linearizableSnapshot(deadline_ns) catch |err| switch (err) {
+    try budget.cancellation.check();
+    var authoritative = routing.linearizableSnapshot(budget.deadline_ns) catch |err| switch (err) {
         error.CatalogRoutingSnapshotTimeout => return .timed_out,
         else => return err,
     };
@@ -3958,7 +4089,7 @@ pub fn awaitRoute(
     }
     while (true) {
         if ((RoutingBudget{ .io = routing.io }).nowNs() >= deadline_ns) return .timed_out;
-        var resolved = try resolveRouteObserved(alloc, routing, table_name, query, deadline_ns);
+        var resolved = try resolveRouteObserved(alloc, routing, table_name, query, .{ .deadline_ns = deadline_ns, .io = routing.io });
         switch (resolved) {
             .found => |plan| {
                 resolved = undefined;
@@ -4187,15 +4318,10 @@ fn observeGroupRoute(
         unreachable;
     }
 
-    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = group_id }, budget.deadline_ns);
+    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = group_id }, budget);
     defer result.deinit(alloc);
     try budget.checkpoint();
-    const plan = switch (result) {
-        .found => |value| value,
-        .not_found => return error.TopologyChanged,
-        .timed_out => return error.CatalogRoutingSnapshotTimeout,
-    };
-    if (plan.groups.len != 1) return error.TopologyChanged;
+    const plan = try result.requireGroup(group_id);
     return .{
         .metadata_group_id = plan.metadata_group_id,
         .metadata_incarnation = plan.metadata_incarnation,
@@ -4321,7 +4447,7 @@ pub fn routedSpanSnapshotUntil(
     var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .span = .{
         .from_key = from_key,
         .to_key = to_key,
-    } }, deadline_ns);
+    } }, budget);
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| try RoutedSpanSnapshot.fromPlanUntil(alloc, plan, budget),
@@ -4405,7 +4531,7 @@ pub fn readGraphPreparation(source: @import("http_server.zig").StatusSource, all
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns, .deadline_io = if (source.routing) |route| route.io else null }, .{ .sql_graph_preparation_read = request });
     defer alloc.free(bytes);
     if (bytes.len > @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes + 512) return error.SqlProgramLimitExceeded;
-    const result = try std.json.parseFromSliceLeaky(@import("../system_catalog/graph_preparation.zig").Prepared, alloc, bytes, .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(@import("../system_catalog/graph_preparation.zig").Prepared, alloc, bytes, .{ .allocate = .alloc_always });
     if (result.snapshot.metadata_group_id == 0 or result.snapshot.graph_intent_protocol < metadata_table_manager.graph_transaction_protocol_version) return error.TableTopologyProtocolUpgradeRequired;
     try request.requireSnapshot(alloc, result.snapshot);
     return result;
@@ -4426,7 +4552,7 @@ fn metadataServerGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator,
 pub fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns }, .{ .sql_relation_boot_read = query });
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, alloc, bytes, .{});
     defer parsed.deinit();
     return parsed.value;
 }
@@ -4809,7 +4935,7 @@ fn metadataServerValidateGroupRetirement(
 }
 
 fn sortRangeRefs(ranges: []const *const metadata_table_manager.RangeRecord) void {
-    std.sort.block(*const metadata_table_manager.RangeRecord, @constCast(ranges), {}, struct {
+    stable_sort.sort(*const metadata_table_manager.RangeRecord, @constCast(ranges), {}, struct {
         fn lessThan(_: void, a: *const metadata_table_manager.RangeRecord, b: *const metadata_table_manager.RangeRecord) bool {
             return std.mem.order(u8, a.start_key, b.start_key) == .lt;
         }
@@ -5496,14 +5622,14 @@ fn consumerTests() type {
                 fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
                     return @as(*metadata_api.AdminSnapshot, @ptrCast(@alignCast(ptr))).*;
                 }
-                fn validateRoute(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, query: RouteQuery, deadline: ?u64) !RouteResult {
+                fn validateRoute(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, query: RouteQuery, budget: RoutingBudget) !RouteResult {
                     const cut = try snapshot(ptr);
-                    const plan = try routePlanFromSnapshotUntil(a, .{
+                    const plan = try routePlanFromSnapshotWithBudget(a, .{
                         .metadata_group_id = cut.status.metadata_group_id,
                         .metadata_incarnation = cut.status.metadata_incarnation,
                         .tables = cut.tables,
                         .ranges = cut.ranges,
-                    }, table, query, deadline);
+                    }, table, query, budget);
                     return if (plan) |found| .{ .found = found } else .not_found;
                 }
                 fn acquire(ptr: *anyopaque, budget: RoutingBudget, _: bool) !*RoutingGeneration {
@@ -6173,7 +6299,7 @@ fn consumerTests() type {
             try std.testing.expect((try source.vtable.route_fence.?(source.ptr, 7002)) == null);
             try std.testing.expectError(
                 error.CatalogProjectionRefreshRequired,
-                resolveCatalogRoute(std.testing.allocator, source, "docs", .{ .group = 7002 }, null),
+                resolveCatalogRoute(std.testing.allocator, source, "docs", .{ .group = 7002 }, source.budget(null)),
             );
             try std.testing.expectEqual(@as(usize, 0), state.linearizable_calls);
             state.publish_current = true;

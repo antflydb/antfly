@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
 const graph_mod = @import("../../../graph/graph.zig");
@@ -3033,7 +3034,7 @@ test "prepared pattern filters evaluate scalar and nested ordinal cells" {
 /// Keys borrow the pattern request JSON and therefore must outlive the cache.
 pub const PreparedPatternFilterCache = struct {
     alloc: Allocator,
-    entries: std.StringHashMapUnmanaged(*PreparedPatternFilter) = .empty,
+    entries: @import("../../../common/string_pointer_map.zig").StringPointerMap(PreparedPatternFilter) = .empty,
     /// The request's parsed filters; a node filter found here is compiled
     /// from its parsed pattern tree instead of parsing the string.
     parsed: ?*const @import("predicate.zig").ParsedSet = null,
@@ -3047,10 +3048,10 @@ pub const PreparedPatternFilterCache = struct {
     }
 
     pub fn deinit(self: *PreparedPatternFilterCache) void {
-        var it = self.entries.valueIterator();
+        var it = self.entries.iterator();
         while (it.next()) |prepared| {
-            prepared.*.deinit();
-            self.alloc.destroy(prepared.*);
+            prepared.value.deinit();
+            self.alloc.destroy(prepared.value);
         }
         self.entries.deinit(self.alloc);
         self.* = undefined;
@@ -3901,7 +3902,7 @@ fn compilePatternFilterBounded(
 
     if (filter_query.object.get("value")) |value| {
         const values = @import("../../../search/value_query.zig");
-        const spec = try std.json.parseFromValue(values.Spec, alloc, value, .{});
+        const spec = try record_reader.parseFromValue(values.Spec, alloc, value, .{});
         const matcher = try alloc.create(values.Matcher);
         try matcher.init(alloc, spec.value);
         return .{ .logical_value = matcher };

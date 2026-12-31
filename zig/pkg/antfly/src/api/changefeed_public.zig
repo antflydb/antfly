@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const http = @import("http_server.zig");
 const control = @import("../metadata/changefeed_control.zig");
 const delivery = @import("../metadata/changefeed_delivery.zig");
@@ -451,7 +453,7 @@ fn resolveStorageName(api: *http.ApiHttpServer, a: A, logical: []const u8, conte
     const target = try catalog.Target.parse(logical);
     const bytes = try api.source.systemCatalog(a, context, .{ .resolve = target });
     defer a.free(bytes);
-    var result = try std.json.parseFromSlice(?catalog.ResolvedTable, a, bytes, .{});
+    var result = try record_reader.parseFromSlice(?catalog.ResolvedTable, a, bytes, .{});
     defer result.deinit();
     const table = result.value orelse return error.Forbidden;
     if (table.native_service != null) return error.Forbidden;
@@ -462,7 +464,7 @@ fn resolvePermissionName(api: *http.ApiHttpServer, a: A, storage_name: []const u
     if (api.source.vtable.system_catalog == null) return a.dupe(u8, storage_name);
     const bytes = try api.source.systemCatalog(a, context, .{ .resolve_many = .{ .storage_names = &.{storage_name} } });
     defer a.free(bytes);
-    var result = try std.json.parseFromSlice(catalog.ResolvedMany, a, bytes, .{});
+    var result = try record_reader.parseFromSlice(catalog.ResolvedMany, a, bytes, .{});
     defer result.deinit();
     if (result.value.logical_names.len != 1) return error.ChangefeedCapabilityUnsupported;
     return a.dupe(u8, result.value.logical_names[0] orelse return error.ChangefeedResynchronizationRequired);
@@ -799,7 +801,7 @@ fn settleSplitProgress(client: *config.Client, a: A, source: source_api.Source, 
     }
     const route = try routes.findInstalled(item);
     if (!std.mem.eql(u8, pending.payload.table, route.table_name)) return error.ChangefeedResynchronizationRequired;
-    var previous = try std.json.parseFromSlice(@TypeOf(route.fence), a, pending.payload.fence, .{});
+    var previous = try record_reader.parseFromSlice(@TypeOf(route.fence), a, pending.payload.fence, .{});
     defer previous.deinit();
     if (previous.value.metadata_group_id != route.fence.metadata_group_id or
         !std.meta.eql(previous.value.metadata_incarnation, route.fence.metadata_incarnation) or
@@ -1351,7 +1353,7 @@ fn createIceberg(a: A, policy: *Policy, meta: config.Port, key: []const u8, defi
         }
         try plans.appendSlice(scratch, try provider.captured.initialPlans(scratch));
     }
-    std.mem.sort(control.RootPlan, plans.items, {}, struct {
+    stable_sort.sort(control.RootPlan, plans.items, {}, struct {
         fn less(_: void, left: control.RootPlan, right: control.RootPlan) bool {
             return std.mem.order(u8, &left.namespace, &right.namespace) == .lt;
         }
@@ -1568,12 +1570,8 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
             selectors_used += 1;
             const fields = try scratch.dupe([]const u8, selector.fields);
             const predicates = try scratch.dupe(control.Predicate, selector.predicates);
-            std.mem.sort([]const u8, fields, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
-            std.mem.sort(control.Predicate, predicates, {}, struct {
+            @import("sort_strings.zig").sort(fields);
+            stable_sort.sort(control.Predicate, predicates, {}, struct {
                 fn less(_: void, left: control.Predicate, right: control.Predicate) bool {
                     return std.mem.lessThan(u8, left.field, right.field);
                 }
@@ -1592,7 +1590,7 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
         };
     }
     if (selectors_used != input.selectors.len) return error.InvalidChangefeed;
-    std.mem.sort(SelectionBinding, selected, {}, SelectionBinding.less);
+    stable_sort.sort(SelectionBinding, selected, {}, SelectionBinding.less);
     const tables = try scratch.alloc(control.Table, selected.len);
     const access = try scratch.alloc(TableAccess, selected.len);
     for (selected, tables, access, 0..) |entry, *table, *grant, index| {
@@ -2118,7 +2116,7 @@ pub fn retireOne(client: *config.Client, policy: anytype, a: A, state: control.S
         if (pending.stage != .prepared) {
             const observation = @import("../metadata/root_control_observation.zig");
             const grant = try observation.request(a, state, item.namespace);
-            const frozen = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, a, pending.payload.fence, .{});
+            const frozen = try record_reader.parseFromSlice(metadata_api.CatalogRouteFence, a, pending.payload.fence, .{});
             defer frozen.deinit();
             const route = try policy.resolveRootFence(state, item.namespace, frozen.value, pending.payload.table, request);
             if (try source.grants.read(a, route, pending.payload.table, grant, request) == .retired) {

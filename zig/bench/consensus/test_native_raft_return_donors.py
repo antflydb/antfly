@@ -67,6 +67,7 @@ class DonorTests(unittest.TestCase):
             capture_pin=[4] * 32,
             snapshot_sha256=[5] * 32,
             receipts_sha256=[6] * 32,
+            scoped_outcomes_sha256=None,
             prefix_hash=[7] * 32,
             identified_rows=True,
             protected_native=True,

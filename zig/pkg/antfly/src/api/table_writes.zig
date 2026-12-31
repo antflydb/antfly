@@ -28,6 +28,8 @@ const builtin = @import("builtin");
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const storage_descriptor_errors = @import("storage_descriptor_errors.zig");
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const storage_source_options = @import("storage_source_options");
 const control_only_storage_sources = @import("antfly_local_sources").api_local_table_writes.control_only_storage_sources;
 
@@ -465,7 +467,7 @@ fn parseGraphMetricGroupActionStatusAlloc(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !db_mod.types.GraphMetricStatus {
-    var parsed = try std.json.parseFromSlice(db_mod.types.GraphMetricStatus, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(db_mod.types.GraphMetricStatus, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return try query_api.cloneGraphMetricStatus(alloc, parsed.value);
 }
@@ -1272,7 +1274,7 @@ fn cloneArtifactRepairIssueAlloc(alloc: std.mem.Allocator, issue: db_mod.types.A
 }
 
 pub fn parseStorageKernelArtifactRepairListResult(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.ArtifactRepairListResult {
-    var parsed = try std.json.parseFromSlice(db_mod.types.ArtifactRepairListResult, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(db_mod.types.ArtifactRepairListResult, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var issues = try alloc.alloc(db_mod.types.ArtifactRepairIssue, parsed.value.issues.len);
@@ -1297,7 +1299,7 @@ pub fn parseStorageKernelArtifactRepairListResult(alloc: std.mem.Allocator, body
 }
 
 pub fn parseStorageKernelArtifactRepairResult(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.ArtifactRepairResult {
-    var parsed = try std.json.parseFromSlice(db_mod.types.ArtifactRepairResult, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(db_mod.types.ArtifactRepairResult, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     const terminal_error = if (parsed.value.terminal_error) |value| try alloc.dupe(u8, value) else null;
@@ -1358,7 +1360,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         shard_cursors: []const RemoteShardCursor = &.{},
     };
 
-    var parsed = try std.json.parseFromSlice(RemoteResult, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(RemoteResult, alloc, body, .{});
     defer parsed.deinit();
 
     return cloneArtifactReprocessPage(alloc, parsed.value);
@@ -1507,13 +1509,13 @@ pub fn encodeStorageKernelArtifactPlacementRequest(
 pub const encodeStorageKernelArtifactChildRangeBatchRequest = local_write_contract.encodeStorageKernelArtifactChildRangeBatchRequest;
 
 pub fn parseStorageKernelHandledResponse(alloc: std.mem.Allocator, body: []const u8) !bool {
-    var parsed = try std.json.parseFromSlice(StorageKernelHandledResponse, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(StorageKernelHandledResponse, alloc, body, .{});
     defer parsed.deinit();
     return parsed.value.handled;
 }
 
 pub fn parseStorageKernelSequenceResponse(alloc: std.mem.Allocator, body: []const u8) !u64 {
-    var parsed = try std.json.parseFromSlice(StorageKernelSequenceResponse, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(StorageKernelSequenceResponse, alloc, body, .{});
     defer parsed.deinit();
     return parsed.value.sequence;
 }
@@ -5388,7 +5390,7 @@ pub fn hostedManagedDbCacheDiagnosticsForRoot(replica_root_dir: []const u8) Host
 }
 
 fn parseJsonBodyIgnoreUnknown(comptime T: type, alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(T) {
-    return try std.json.parseFromSlice(T, alloc, body, .{ .ignore_unknown_fields = true });
+    return try record_reader.parseFromSlice(T, alloc, body, .{ .ignore_unknown_fields = true });
 }
 
 fn jsonValueContainsText(value: std.json.Value, needle: []const u8) bool {
@@ -9563,7 +9565,7 @@ pub const ProvisionedTableWriteSource = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(PersistedReplicaRetirementIntent, intents, {}, replicaRetirementIntentLessThan);
+        stable_sort.sort(PersistedReplicaRetirementIntent, intents, {}, replicaRetirementIntentLessThan);
         for (intents[1..], intents[0 .. intents.len - 1]) |intent, previous| {
             if (intent.group_id == previous.group_id)
                 return error.DuplicateReplicaRetirementTarget;
@@ -19996,7 +19998,7 @@ pub const ProvisionedTableWriteSource = struct {
         const groups = try owned_groups.toOwnedSlice(alloc);
         errdefer alloc.free(groups);
         errdefer for (groups) |*group| group.deinit(alloc);
-        std.mem.sort(StructuralReconcileGroup, groups, {}, struct {
+        stable_sort.sort(StructuralReconcileGroup, groups, {}, struct {
             fn lessThan(_: void, lhs: StructuralReconcileGroup, rhs: StructuralReconcileGroup) bool {
                 return lhs.range.group_id < rhs.range.group_id;
             }
@@ -20046,7 +20048,7 @@ pub const ProvisionedTableWriteSource = struct {
             try owned_group_ids.append(alloc, range.group_id);
         }
         const group_ids = try owned_group_ids.toOwnedSlice(alloc);
-        std.mem.sort(u64, group_ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, group_ids, {}, std.sort.asc(u64));
         return group_ids;
     }
 
@@ -27775,7 +27777,7 @@ pub const HostedProvisionedTableWriteSource = struct {
             .remote => |remote| remote: {
                 var client = self.httpClient(alloc);
                 client.relation_owner_route = fence;
-                var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").api_sql_maintenance_contract.Request, alloc, body, .{});
+                var parsed = try record_reader.parseFromSlice(@import("antfly_local_sources").api_sql_maintenance_contract.Request, alloc, body, .{});
                 defer parsed.deinit();
                 try parsed.value.validate();
                 client.relation_owner_purpose = if (parsed.value.operation == .statistics) .read else .write;
@@ -28685,7 +28687,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 var client = self.httpClient(alloc);
                 var response = try client.fetchBackupShardFenced(remote.base_uri, group_id, table_name, body, fence, control);
                 defer response.deinit(alloc);
-                var parsed = try std.json.parseFromSlice(
+                var parsed = try record_reader.parseFromSlice(
                     struct { shards: []backups_api.ShardSnapshot },
                     alloc,
                     response.body,
@@ -28917,7 +28919,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 initialized += 1;
             }
         }
-        std.mem.sort(backups_api.ShardSnapshot, shards, {}, struct {
+        stable_sort.sort(backups_api.ShardSnapshot, shards, {}, struct {
             fn lessThan(_: void, lhs: backups_api.ShardSnapshot, rhs: backups_api.ShardSnapshot) bool {
                 const order = std.mem.order(u8, lhs.start_key, rhs.start_key);
                 return order == .lt or (order == .eq and lhs.group_id < rhs.group_id);
@@ -29343,7 +29345,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                     var client = self.httpClient(alloc);
                     var response = try client.fetchGroupDocumentArtifactReprocess(remote.base_uri, group_id, table_name, doc_key, artifact_name);
                     defer response.deinit(alloc);
-                    const parsed = try std.json.parseFromSlice(struct { accepted_sequence: ?u64 = null }, alloc, response.body, .{ .ignore_unknown_fields = true });
+                    const parsed = try record_reader.parseFromSlice(struct { accepted_sequence: ?u64 = null }, alloc, response.body, .{ .ignore_unknown_fields = true });
                     defer parsed.deinit();
                     break :blk .{ .handled = true, .accepted_sequence = parsed.value.accepted_sequence };
                 },
@@ -29680,7 +29682,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                         else => return err,
                     };
                     defer response.deinit(alloc);
-                    var parsed = std.json.parseFromSlice(struct { sequence: u64 = 0 }, alloc, response.body, .{}) catch break :blk null;
+                    var parsed = record_reader.parseFromSlice(struct { sequence: u64 = 0 }, alloc, response.body, .{}) catch break :blk null;
                     defer parsed.deinit();
                     break :blk parsed.value.sequence;
                 },
@@ -30720,7 +30722,7 @@ fn parseArtifactEnrichmentConfig(
     artifact_name: []const u8,
     enrichment_json: []const u8,
 ) !std.json.Parsed(db_mod.types.EnrichmentConfig) {
-    var parsed = try std.json.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
+    var parsed = try record_reader.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -34661,7 +34663,7 @@ fn resolveFencedBackupRangesAlloc(
         index += 1;
     }
     if (index != ranges.len) return error.CatalogChanged;
-    std.mem.sort(FencedBackupRange, ranges, {}, struct {
+    stable_sort.sort(FencedBackupRange, ranges, {}, struct {
         fn lessThan(_: void, lhs: FencedBackupRange, rhs: FencedBackupRange) bool {
             const order = std.mem.order(u8, lhs.start_key, rhs.start_key);
             return order == .lt or (order == .eq and lhs.group_id < rhs.group_id);

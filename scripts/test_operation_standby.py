@@ -18,6 +18,7 @@
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +26,7 @@ import pytest
 
 import encryption_operation
 from recovery import operation_standby as standby
-from recovery import operations
+from recovery import native as runner, operations
 
 
 def _sha(value):
@@ -154,9 +155,27 @@ def scenario(tmp_path, monkeypatch):
     )
     commands = []
 
-    def native(argv, *, stdin, stdout, stderr, check, cwd, env, timeout):
+    def native(
+        argv,
+        *,
+        stdin,
+        stdout,
+        stderr,
+        check,
+        cwd,
+        env,
+        timeout,
+        memory_bytes,
+        deadline,
+        read_check,
+    ):
         executable, owner, *args = argv
         assert executable == str(binary) and check and timeout > 0
+        assert (
+            stdout == standby.subprocess.PIPE and stderr == standby.subprocess.DEVNULL
+        )
+        assert memory_bytes == plan["limits"]["memory_bytes"]
+        read_check()
         assert Path(cwd).parent == scratch
         assert "ANTFLY_STANDBY_ADMIN_URL" not in env
         commands.append(args)
@@ -214,10 +233,12 @@ def scenario(tmp_path, monkeypatch):
             else:
                 assert args[1] == "verify" and target.exists()
                 result = dict(verified=True)
-        stdout.write(json.dumps(result).encode())
-        stdout.flush()
+        return standby.subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps(result).encode()
+        )
 
-    monkeypatch.setattr(standby.subprocess, "run", native)
+    bounded = runner._bounded_report
+    monkeypatch.setattr(runner, "_bounded_report", native)
     monkeypatch.setenv("ANTFLY_STANDBY_ADMIN_URL", "unrelated")
 
     def run(action="advance", turns=1):
@@ -238,6 +259,7 @@ def scenario(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         run=run,
+        bounded=bounded,
         plan=plan,
         fields=plan["spec"],
         commands=commands,
@@ -462,7 +484,7 @@ def test_promoted_archive_cannot_authorize_preseed_restore(scenario, operation):
 
 
 def test_timeout_during_materialization_can_retry(scenario, monkeypatch):
-    original = standby.subprocess.run
+    original = runner._bounded_report
 
     def fail(command, **options):
         if command[1:4] == ["standby", "artifact", "restore"]:
@@ -473,7 +495,7 @@ def test_timeout_during_materialization_can_retry(scenario, monkeypatch):
         return original(command, **options)
 
     with monkeypatch.context() as m:
-        m.setattr(standby.subprocess, "run", fail)
+        m.setattr(runner, "_bounded_report", fail)
         with pytest.raises(operations.OperationFailed) as error:
             scenario.run(turns=6)
         assert error.value.report["claimed"]
@@ -531,10 +553,12 @@ def test_replaced_empty_scratch_after_execution_blocks_publication(scenario):
 
 
 def test_oversized_native_receipt_stops_before_decoding(scenario, monkeypatch):
-    def large(argv, *, stdout, **kwargs):
-        stdout.truncate(5 * 1024**2)
+    def large(argv, **kwargs):
+        return scenario.bounded(
+            [sys.executable, "-B", "-c", "print('x' * (5 << 20))"], **kwargs
+        )
 
-    monkeypatch.setattr(standby.subprocess, "run", large)
+    monkeypatch.setattr(runner, "_bounded_report", large)
     with pytest.raises(operations.OperationFailed) as error:
         scenario.run()
     assert error.value.report["error"] == "rejected"

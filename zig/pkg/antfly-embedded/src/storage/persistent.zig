@@ -37,6 +37,7 @@
 //!   4. WAL.truncate(LSN)
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const platform_sync = @import("antfly_platform").sync;
 const projection_seal = @import("projection_seal.zig");
 const builtin = @import("builtin");
@@ -3309,8 +3310,15 @@ pub const PersistentIndex = struct {
     /// until this owner is released after off-fence materialization.
     pub const NativeSegmentCheckpoint = struct {
         snapshot: *index_mod.IndexSnapshot,
-        source_root: []const u8,
+        source_root: []u8,
         protected: bool = false,
+
+        /// Consumes the writer reference. The segment file store and its
+        /// path can close while this checkpoint is awaiting publication.
+        fn init(pinned: *index_mod.IndexSnapshot, root: []const u8, protected: bool) !NativeSegmentCheckpoint {
+            errdefer pinned.release();
+            return .{ .snapshot = pinned, .source_root = try pinned.alloc.dupe(u8, root), .protected = protected };
+        }
 
         fn physicalSource(self: *const NativeSegmentCheckpoint, data: index_mod.SegmentData) !index_mod.SegmentSource {
             return if (self.protected) protected_text.ciphertext(data.source()) else data.source();
@@ -3340,6 +3348,7 @@ pub const PersistentIndex = struct {
         }
 
         pub fn deinit(self: *NativeSegmentCheckpoint) void {
+            self.snapshot.alloc.free(self.source_root);
             self.snapshot.release();
             self.* = undefined;
         }
@@ -3407,11 +3416,11 @@ pub const PersistentIndex = struct {
         defer wal_trace_scope.end();
         self.lockStorage();
         defer self.unlockStorage();
-        const segments = if (self.segment_files != null)
-            NativeSegmentCheckpoint{ .snapshot = self.writer.acquireSnapshot(), .source_root = self.segment_files.?.root_dir, .protected = self.segment_files.?.protection != null }
+        var segments: ?NativeSegmentCheckpoint = if (self.segment_files) |*store|
+            try NativeSegmentCheckpoint.init(self.writer.acquireSnapshot(), store.root_dir, store.protection != null)
         else
             null;
-        errdefer if (segments) |checkpoint| checkpoint.snapshot.release();
+        errdefer if (segments) |*checkpoint| checkpoint.deinit();
         var main = try self.main_store_owner.pinNativeCheckpoint();
         errdefer main.deinit();
         const wal = try self.wal.pinNativeCheckpoint();
@@ -6781,7 +6790,7 @@ pub fn stageDeadVersionsAlloc(
 ) !void {
     if (versions.len == 0) return;
     const sorted = try a.dupe(u64, versions);
-    std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, sorted, {}, std.sort.asc(u64));
     var i: usize = 0;
     while (i < sorted.len) {
         const high: u32 = @intCast(sorted[i] >> 32);
@@ -10253,7 +10262,7 @@ fn runPersistentReplayFixtures(alloc: Allocator) !void {
         try fixture_names.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
@@ -10284,7 +10293,7 @@ fn runModeledPersistentFixtures(alloc: Allocator) !void {
         try fixture_names.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
@@ -10932,7 +10941,8 @@ test "lite persistent owned publication merge recovery and retained snapshot own
     // Export also uses the pinned native roots after both owners close.
     const export_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-export", .{tmp.sub_path});
     defer a.free(export_root);
-    const checkpoint = PersistentIndex.NativeSegmentCheckpoint{ .snapshot = pinned, .source_root = "/unused-native-path" };
+    var checkpoint = try PersistentIndex.NativeSegmentCheckpoint.init(pinned.retain(), "/unused-native-path", false);
+    defer checkpoint.deinit();
     const exported_bytes = try checkpoint.materialize(a, std.testing.io, export_root, CancellationToken.none);
     try std.testing.expectEqual(@as(u64, first.len + second.len), exported_bytes);
     for (pinned.segments, 0..) |segment, i| {
@@ -12147,11 +12157,23 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     main.index_format = .primary;
     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, PersistentIndex.open(a, opts));
     main.index_format = .graph;
-    var reopened = try PersistentIndex.open(a, opts);
-    defer reopened.close();
-    const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
-    defer a.free(results.hits);
-    try std.testing.expectEqual(@as(u32, 1), results.total_count);
+    var retained = blk: {
+        var reopened = try PersistentIndex.open(a, opts);
+        defer reopened.close();
+        const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
+        defer a.free(results.hits);
+        try std.testing.expectEqual(@as(u32, 1), results.total_count);
+        break :blk try reopened.pinNativeCheckpoints();
+    };
+    defer retained.deinit();
+    // Directory ownership, path resolution and the ciphertext all remain
+    // usable after the live text writer and its LSM providers have closed.
+    const detached = try std.fmt.allocPrint(a, "{s}/detached", .{std.mem.span(path)});
+    defer a.free(detached);
+    const segment = &retained.segments.?;
+    const bytes = try protected_text.ciphertext(segment.snapshot.segments[0].data.source());
+    try std.testing.expectEqual(bytes.len(), try segment.seal(a, io, detached, .none));
+    try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(a, segment.snapshot, marker));
 }
 
 test "protected directory text reclaims only interrupted segment publications after writable recovery" {

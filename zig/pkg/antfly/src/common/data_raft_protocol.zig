@@ -362,10 +362,10 @@ fn hasCheckpoint(value: anytype) bool {
     return if (@TypeOf(value.source_checkpoint) == bool) value.source_checkpoint else value.source_checkpoint != null;
 }
 fn completionEnvelopeVersion(a: @import("std").mem.Allocator, bytes: []const u8, comptime certificate: bool) !u16 {
-    const std = @import("std");
+    const record_reader = @import("antfly-json").records;
     if (bytes.len == 0 or bytes.len > 16 * 1024 * 1024) return error.InvalidTxnRecord;
     const Header = if (certificate) struct { certificate: struct { manifest: struct { version: u16 = 1 } } } else struct { admission: struct { version: u16 = 1 } };
-    var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidTxnRecord;
+    var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidTxnRecord;
     defer parsed.deinit();
     return if (certificate) parsed.value.certificate.manifest.version else parsed.value.admission.version;
 }
@@ -514,28 +514,6 @@ test "upstream split finalization and draft artifact gates use distinct protocol
     }
 }
 
-test "statement proof decoder cannot be inferred from an activated storage marker" {
-    const t = @import("std").testing;
-    try t.expectEqual(@as(u16, 137), statement_version);
-    try t.expect(isRaftDirectoryMarker(statement_version));
-    try t.expect(isQuePaxaDirectoryMarker(statement_version));
-    try t.expect(!validBatchBarrier(statement_decoder_version));
-    try t.expect(!isManagedNativeMarker(statement_decoder_version));
-    for (quepaxa_generation_successor_decoder_version..statement_version) |draft| {
-        const version: u16 = @intCast(draft);
-        try t.expect(!isRaftDirectoryMarker(version));
-        try t.expect(!isQuePaxaDirectoryMarker(version));
-    }
-    for ([_]u16{ batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version }) |carrier| {
-        for ([_]u16{ 0, batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version, statement_decoder_version + 1 }) |old| {
-            try t.expectEqual(@as(u16, 0), mountedStatementDecoder(carrier, old));
-        }
-        try t.expectEqual(statement_decoder_version, mountedStatementDecoder(carrier, statement_decoder_version));
-    }
-    for ([_]u16{ quepaxa_portable_native_snapshot_protocol_version, raft_portable_native_snapshot_protocol_version, statement_decoder_version }) |other| {
-        try t.expectEqual(@as(u16, 0), mountedStatementDecoder(other, statement_decoder_version));
-    }
-}
 /// Version 25 carries leader-planned LEANN records (`_leann_record`), which
 /// replicas persist and apply verbatim in log order. Older peers cannot
 /// treat them as empty batches.
@@ -622,6 +600,29 @@ test "raft batch scoped source attempts require protocol 39 before every phase" 
 // root. Keep the protocol and coordinator tests with the consumer.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "statement proof decoder cannot be inferred from an activated storage marker" {
+        const t = @import("std").testing;
+        try t.expectEqual(@as(u16, 137), statement_version);
+        try t.expect(isRaftDirectoryMarker(statement_version));
+        try t.expect(isQuePaxaDirectoryMarker(statement_version));
+        try t.expect(!validBatchBarrier(statement_decoder_version));
+        try t.expect(!isManagedNativeMarker(statement_decoder_version));
+        for (quepaxa_generation_successor_decoder_version..statement_version) |draft| {
+            const version: u16 = @intCast(draft);
+            try t.expect(!isRaftDirectoryMarker(version));
+            try t.expect(!isQuePaxaDirectoryMarker(version));
+        }
+        for ([_]u16{ batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version }) |carrier| {
+            for ([_]u16{ 0, batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version, statement_decoder_version + 1 }) |old| {
+                try t.expectEqual(@as(u16, 0), mountedStatementDecoder(carrier, old));
+            }
+            try t.expectEqual(statement_decoder_version, mountedStatementDecoder(carrier, statement_decoder_version));
+        }
+        for ([_]u16{ quepaxa_portable_native_snapshot_protocol_version, raft_portable_native_snapshot_protocol_version, statement_decoder_version }) |other| {
+            try t.expectEqual(@as(u16, 0), mountedStatementDecoder(other, statement_decoder_version));
+        }
+    }
+
     test "data raft protocol requires labelled rows before history activation" {
         const expect = @import("std").testing.expect;
         for ([_]u16{ 31, 34 }) |version| {

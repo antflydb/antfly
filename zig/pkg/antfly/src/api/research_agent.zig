@@ -31,6 +31,7 @@
 //! the durable job store) can carry forward.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const agent_tools = @import("agent_tools.zig");
 const retrieval_agent = @import("retrieval_agent.zig");
 const metadata = @import("antfly_metadata_openapi");
@@ -984,7 +985,7 @@ const Run = struct {
             try self.live.progress("finding", finding);
             return;
         };
-        const parsed = std.json.parseFromSliceLeaky(metadata.RetrievalAgentResult, self.arena, encoded, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
+        const parsed = record_reader.parseFromSliceLeaky(metadata.RetrievalAgentResult, self.arena, encoded, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
         const llm_used = outcome.llm_calls;
 
         var evidence_ids = std.ArrayListUnmanaged([]const u8).empty;
@@ -1498,7 +1499,7 @@ fn reportedUsage(arena: std.mem.Allocator, body: []const u8) struct { i64, i64 }
         iteration: ?i64 = null,
         tool_calls_made: ?i64 = null,
     };
-    const parsed = std.json.parseFromSliceLeaky(Usage, arena, body, .{ .ignore_unknown_fields = true }) catch return .{ 0, 0 };
+    const parsed = record_reader.parseFromSliceLeaky(Usage, arena, body, .{ .ignore_unknown_fields = true }) catch return .{ 0, 0 };
     const llm = if (parsed.usage) |usage| usage.llm_calls orelse (parsed.iteration orelse 0) else parsed.iteration orelse 0;
     return .{ llm, parsed.tool_calls_made orelse 0 };
 }
@@ -1527,7 +1528,7 @@ fn runResearchers(
         fn run(job: *@This()) void {
             const job_arena = job.arena_impl.allocator();
             const Peek = struct { max_internal_iterations: ?i64 = null };
-            const peek = std.json.parseFromSliceLeaky(Peek, job_arena, job.body, .{ .ignore_unknown_fields = true }) catch {
+            const peek = record_reader.parseFromSliceLeaky(Peek, job_arena, job.body, .{ .ignore_unknown_fields = true }) catch {
                 job.result = error.InvalidResearchAgentRequest;
                 return;
             };
@@ -1553,19 +1554,28 @@ fn runResearchers(
             .arena_impl = std.heap.ArenaAllocator.init(if (concurrent_io != null) std.heap.smp_allocator else arena),
         };
         defer for (jobs) |*job| job.arena_impl.deinit();
+        var join_failure: ?anyerror = null;
         if (concurrent_io) |io| {
             var group: std.Io.Group = .init;
             for (jobs) |*job| group.concurrent(io, Job.run, .{job}) catch job.run();
-            group.await(io) catch {};
+            group.await(io) catch |err| {
+                join_failure = err;
+            };
         } else for (jobs) |*job| job.run();
         // Check the whole batch before accepting evidence, retrying a
         // failed tool loop or dispatching the next group of researchers.
-        try query_runner.authorization.check();
+        for (jobs) |*job| {
+            if (job.result) |_| {} else |err| {
+                if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return err;
+            }
+        }
         for (jobs) |*job| {
             if (job.result) |_| {} else |err| {
                 if (retrieval_agent.isReadPolicyError(err)) return err;
             }
         }
+        try query_runner.authorization.check();
+        if (join_failure) |err| return err;
         for (jobs, outcomes[offset..end]) |*job, *outcome| {
             const tables = try arena.alloc(?[]const u8, job.tables.items.len);
             for (job.tables.items, tables) |table, *copy| copy.* = if (table) |name| try arena.dupe(u8, name) else null;
@@ -1586,7 +1596,7 @@ pub const max_deadline_ms: u64 = 1_800_000;
 /// before full validation. Invalid or absent values use the default.
 pub fn deadlineMs(arena: std.mem.Allocator, body: []const u8) ?u64 {
     const Peek = struct { budget: ?struct { deadline_ms: ?i64 = null } = null };
-    const peek = std.json.parseFromSliceLeaky(Peek, arena, body, .{ .ignore_unknown_fields = true }) catch return null;
+    const peek = record_reader.parseFromSliceLeaky(Peek, arena, body, .{ .ignore_unknown_fields = true }) catch return null;
     const budget = peek.budget orelse return (Budget{}).deadline_ms;
     const value = budget.deadline_ms orelse return (Budget{}).deadline_ms;
     if (value < 1000 or value > max_deadline_ms) return (Budget{}).deadline_ms;
@@ -1602,7 +1612,7 @@ pub const Parsed = struct {
 /// so generated refinements never bypass the exact caller predicates.
 pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) !Parsed {
     if (body.len == 0) return error.InvalidResearchAgentRequest;
-    const request = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
+    const request = record_reader.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
     const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
     if (raw != .object) return error.InvalidResearchAgentRequest;
     if (std.mem.trim(u8, request.query, " \t\r\n").len == 0 or request.query.len > 16 * 1024) return error.InvalidResearchAgentRequest;
@@ -1710,7 +1720,7 @@ pub fn run(
     var run_state = Run{
         .arena = arena,
         .query_runner = query_runner,
-        .generator = generator,
+        .generator = try generator.forRead(query_runner),
         .request = request,
         .raw = parsed.raw,
         .budget = budget,
@@ -1731,6 +1741,9 @@ pub fn run(
     var phases: usize = 0;
     var status: AgentStatus = .completed;
     while (run_state.phase != .done) {
+        // A resumed checkpoint and a previous phase may both contain
+        // private snippets. Check before preparing the next model input.
+        try query_runner.authorization.check();
         if (options.max_phases) |limit| if (phases >= limit) {
             status = .in_progress;
             break;
@@ -1772,7 +1785,10 @@ pub fn run(
 
     try query_runner.authorization.check();
     var state = run_state.snapshot();
-    if (options.state_key) |key| state.signature = try signState(arena, key, state);
+    if (options.state_key) |key| {
+        state.signature = try signState(arena, key, state);
+        try query_runner.authorization.check();
+    }
     const now_s: i64 = @intCast(@divTrunc(platform_time.realtimeNs(), std.time.ns_per_s));
     var id_hash = std.hash.Wyhash.init(started);
     id_hash.update(request.query);
@@ -1833,7 +1849,7 @@ pub fn execute(
     } else |err| {
         // A buffered transcript can already contain private evidence. A
         // denied read must drop the transcript instead of appending an error.
-        if (retrieval_agent.isReadPolicyError(err)) return err;
+        if (retrieval_agent.abortsDerivation(err)) return err;
         if (agent_context.failure(err)) |detail| {
             try active.emitValue(arena, query_runner.authorization, "error", detail.payload(err));
         } else try active.emitValue(arena, query_runner.authorization, "error", .{ .@"error" = @errorName(err) });
@@ -1943,7 +1959,7 @@ fn runJson(fake: *TestFake, io: ?std.Io, body: []const u8, options: Options) !st
     const encoded = try execute(std.testing.allocator, r[0], r[1], body, null, options);
     defer std.testing.allocator.free(encoded.body);
     try std.testing.expectEqualStrings("application/json", encoded.content_type);
-    return std.json.parseFromSlice(Result, std.testing.allocator, encoded.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    return record_reader.parseFromSlice(Result, std.testing.allocator, encoded.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
 test "research agent plans, researches, reflects, writes a cited report and verifies it" {
@@ -2234,6 +2250,14 @@ test "research agent revocation stops report generation on first pass and model 
         denied: anyerror,
         reads: usize = 0,
 
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.reads < 2) return;
+            // A request cancellation stops the entire derivation. An
+            // isolated child deadline still preserves a resumable state.
+            if (self.denied == error.Canceled or self.denied == error.Cancelled) return self.denied;
+        }
+
         fn query(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, body: []const u8) !query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.reads += 1;
@@ -2251,13 +2275,19 @@ test "research agent revocation stops report generation on first pass and model 
         .{ .fallback = false, .denied = error.CatalogGenerationChanged },
         .{ .fallback = true, .denied = error.TableGenerationChanged },
         .{ .fallback = true, .denied = error.InferenceAttributionDenied },
+        .{ .fallback = false, .denied = error.Cancelled },
+        .{ .fallback = true, .denied = error.Canceled },
     }) |case| {
         for ([_][]const u8{ test_request, stream_request }) |request| {
             var fixture = Fixture{
                 .fake = .{ .fail_tool_calls = case.fallback },
                 .denied = case.denied,
             };
-            const query_runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query } };
+            const query_runner: QueryRunner = .{
+                .ptr = &fixture,
+                .vtable = &.{ .run_query = Fixture.query },
+                .authorization = .{ .context = &fixture, .check_fn = Fixture.check },
+            };
             const generator = fixture.fake.runners(null)[1];
             try std.testing.expectError(fixture.denied, execute(std.testing.allocator, query_runner, generator, request, null, .{}));
             try std.testing.expectEqual(@as(usize, 2), fixture.reads);

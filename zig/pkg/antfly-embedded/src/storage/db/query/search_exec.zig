@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const filter_predicate = @import("predicate.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
@@ -2276,7 +2277,7 @@ fn appendGraphRetrieverSets(
         result.hits = &.{};
         result.hits = try kept.toOwnedSlice(result.alloc);
         const kept_len = result.hits.len;
-        std.mem.sort(types.SearchHit, result.hits, {}, struct {
+        stable_sort.sort(types.SearchHit, result.hits, {}, struct {
             fn less(_: void, left: types.SearchHit, right: types.SearchHit) bool {
                 const l = left.score orelse 0;
                 const r = right.score orelse 0;
@@ -11207,7 +11208,7 @@ const IndexedPredicateEvaluator = struct {
             for (self.batches.items[start..]) |batch| try copyBatch(batch, &merged, &used, control);
             try copyBatch(incoming, &merged, &used, control);
             if (used != total) merged.pairs = try alloc.realloc(merged.pairs, used);
-            std.mem.sort(u64, merged.pairs, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, merged.pairs, {}, std.sort.asc(u64));
             try control.check();
             for (self.batches.items[start..]) |*batch| batch.deinit(alloc);
             var owned = incoming;
@@ -11271,7 +11272,7 @@ const IndexedPredicateEvaluator = struct {
             try self.control.check();
             pairs[n] = (@as(u64, entry.value_ptr.*) << 32) | entry.key_ptr.*;
         }
-        std.mem.sort(u64, pairs, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
         try self.control.check();
 
         var combined: ?roaring.RoaringBitmap = null;
@@ -14361,7 +14362,7 @@ fn unionDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32) ![
     errdefer alloc.free(out);
     @memcpy(out[0..left.len], left);
     @memcpy(out[left.len..], right);
-    std.mem.sort(u32, out, {}, u32LessThan);
+    stable_sort.sort(u32, out, {}, u32LessThan);
     const unique_len = uniqueSortedU32(out);
     return try alloc.realloc(out, unique_len);
 }
@@ -14370,12 +14371,12 @@ fn intersectDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32
     if (left.len == 0 or right.len == 0) return try alloc.alloc(u32, 0);
     var sorted_right = try alloc.dupe(u32, right);
     defer alloc.free(sorted_right);
-    std.mem.sort(u32, sorted_right, {}, u32LessThan);
+    stable_sort.sort(u32, sorted_right, {}, u32LessThan);
     const unique_right = sorted_right[0..uniqueSortedU32(sorted_right)];
 
     var sorted_left = try alloc.dupe(u32, left);
     defer alloc.free(sorted_left);
-    std.mem.sort(u32, sorted_left, {}, u32LessThan);
+    stable_sort.sort(u32, sorted_left, {}, u32LessThan);
     const unique_left = sorted_left[0..uniqueSortedU32(sorted_left)];
 
     var out = std.ArrayListUnmanaged(u32).empty;
@@ -16557,12 +16558,12 @@ fn intersectVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u
     if (left.len == 0 or right.len == 0) return try alloc.alloc(u64, 0);
     var sorted_right = try alloc.dupe(u64, right);
     defer alloc.free(sorted_right);
-    std.mem.sort(u64, sorted_right, {}, u64LessThan);
+    stable_sort.sort(u64, sorted_right, {}, u64LessThan);
     const unique_right = sorted_right[0..uniqueSortedU64(sorted_right)];
 
     var sorted_left = try alloc.dupe(u64, left);
     defer alloc.free(sorted_left);
-    std.mem.sort(u64, sorted_left, {}, u64LessThan);
+    stable_sort.sort(u64, sorted_left, {}, u64LessThan);
     const unique_left = sorted_left[0..uniqueSortedU64(sorted_left)];
 
     var out = std.ArrayListUnmanaged(u64).empty;
@@ -16578,7 +16579,7 @@ fn unionVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u64) 
     errdefer alloc.free(out);
     @memcpy(out[0..left.len], left);
     @memcpy(out[left.len..], right);
-    std.mem.sort(u64, out, {}, u64LessThan);
+    stable_sort.sort(u64, out, {}, u64LessThan);
     const unique_len = uniqueSortedU64(out);
     return try alloc.realloc(out, unique_len);
 }
@@ -17812,7 +17813,7 @@ const ProvenTextPage = struct {
         for (result.hits, docs) |hit, *doc| {
             doc.* = hit.native_text_doc_id orelse return error.InvalidData;
         }
-        std.mem.sort(u32, docs, {}, std.sort.asc(u32));
+        stable_sort.sort(u32, docs, {}, std.sort.asc(u32));
         for (docs, 0..) |doc, i| if (i != 0 and docs[i - 1] == doc) return error.InvalidData;
         return .{ .snapshot = snapshot, .score_query = score_query, .docs = docs, .result = result };
     }
@@ -17883,7 +17884,7 @@ pub fn searchFusionText(a: Allocator, req: types.SearchRequest, term: types.Text
             page.deinit();
             continue;
         }
-        std.mem.sort(types.SearchHit, page.hits, {}, struct {
+        stable_sort.sort(types.SearchHit, page.hits, {}, struct {
             fn less(_: void, lhs: types.SearchHit, rhs: types.SearchHit) bool {
                 const l = lhs.score orelse 0;
                 const r = rhs.score orelse 0;
@@ -19138,7 +19139,7 @@ fn normalizeNativeDocNumSliceAlloc(
         owned.* = true;
         break :blk copy;
     };
-    std.mem.sort(u32, mutable, {}, u32LessThan);
+    stable_sort.sort(u32, mutable, {}, u32LessThan);
     const unique_len = uniqueSortedU32(mutable);
     if (unique_len != mutable.len) {
         items.* = try alloc.realloc(mutable, unique_len);
@@ -22679,7 +22680,7 @@ fn countActiveDenseVectorIdsAlloc(
 
     var sorted = try alloc.dupe(u64, vector_ids);
     defer alloc.free(sorted);
-    std.mem.sort(u64, sorted, {}, u64LessThan);
+    stable_sort.sort(u64, sorted, {}, u64LessThan);
     const unique = sorted[0..uniqueSortedU64(sorted)];
 
     const metadata = try alloc.alloc(?[]const u8, unique.len);
@@ -26161,11 +26162,7 @@ fn collectMatchAllCandidateStateWithOptions(
     if (req.filter_doc_ids_positive and req.filter_doc_ids.len <= 256 and collector.lookup_doc_ordinal != null) {
         const ids = try alloc.dupe([]const u8, req.filter_doc_ids);
         defer alloc.free(ids);
-        std.mem.sort([]const u8, ids, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(ids);
         if (options.primary_key_reverse) std.mem.reverse([]const u8, ids);
         for (ids) |id| {
             try checkSearchRequestDeadline(req);
@@ -28566,7 +28563,7 @@ fn appendFoundHighlightFragments(alloc: Allocator, fragments: *std.ArrayListUnma
             const merged = try combined.toOwnedSlice(alloc);
             alloc.free(existing.spans);
             existing.spans = merged;
-            std.mem.sort(types.HighlightSpan, existing.spans, {}, struct {
+            stable_sort.sort(types.HighlightSpan, existing.spans, {}, struct {
                 fn lessThan(_: void, a: types.HighlightSpan, b: types.HighlightSpan) bool {
                     return if (a.start == b.start) a.end < b.end else a.start < b.start;
                 }
@@ -28589,7 +28586,7 @@ fn appendFoundHighlightFragments(alloc: Allocator, fragments: *std.ArrayListUnma
 }
 
 fn normalizeHighlightSpans(alloc: Allocator, fragment: *PendingHighlightFragment) !void {
-    std.mem.sort(types.HighlightSpan, fragment.spans, {}, struct {
+    stable_sort.sort(types.HighlightSpan, fragment.spans, {}, struct {
         fn lessThan(_: void, a: types.HighlightSpan, b: types.HighlightSpan) bool {
             return if (a.start == b.start) a.end > b.end else a.start < b.start;
         }
@@ -28619,7 +28616,7 @@ fn finalizeHighlightFragments(
 
     // Each query and each array item selected its own windows. Apply the
     // public limit once per field after all query windows have been combined.
-    std.mem.sort(PendingHighlightFragment, fragments.items, {}, struct {
+    stable_sort.sort(PendingHighlightFragment, fragments.items, {}, struct {
         fn lessThan(_: void, a: PendingHighlightFragment, b: PendingHighlightFragment) bool {
             if (a.spans.len != b.spans.len) return a.spans.len > b.spans.len;
             if (a.source_id != b.source_id) return a.source_id < b.source_id;
@@ -28656,7 +28653,7 @@ fn finalizeHighlightFragments(
     }
     for (fragments.items[keep..]) |*fragment| freePendingHighlightFragment(alloc, fragment);
     fragments.items.len = keep;
-    std.mem.sort(PendingHighlightFragment, fragments.items, {}, struct {
+    stable_sort.sort(PendingHighlightFragment, fragments.items, {}, struct {
         fn lessThan(_: void, a: PendingHighlightFragment, b: PendingHighlightFragment) bool {
             if (a.source_id != b.source_id) return a.source_id < b.source_id;
             return a.offset < b.offset;
@@ -28902,7 +28899,7 @@ pub const PreparedHighlights = struct {
                 return rank(fields, l.field) < rank(fields, r.field);
             }
         };
-        std.mem.sort(types.HighlightedField, hit.highlights, paths, Order.less);
+        stable_sort.sort(types.HighlightedField, hit.highlights, paths, Order.less);
     }
     /// Original-offset vectors are optional evidence. Require complete static
     /// routing and every analyzer fingerprint before publishing any field output.
@@ -36767,7 +36764,7 @@ fn testPublishedText(comptime use_lite: bool) !void {
         const elapsed = platform_time.monotonicNs() - start;
         if (writer) |*task| try task.await(std.testing.io);
         if (benchmark) {
-            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, samples, {}, std.sort.asc(u64));
             std.debug.print("published_read engine={s} mode={s} qps={d} p99_ns={d} peak_charge={d}\n", .{ if (use_lite) "lite" else "lsm", @tagName(mode), samples.len * std.time.ns_per_s / @max(1, elapsed), samples[(samples.len * 99 - 1) / 100], pool.peak });
         }
     }

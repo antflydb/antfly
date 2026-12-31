@@ -14,12 +14,13 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const tables = @import("table_manager.zig");
 const transitions = @import("transition_state.zig");
 
 pub fn coordinated(alloc: std.mem.Allocator, schema: []const u8) !bool {
     const Shape = struct { unique_constraints: ?[]const struct {} = null, foreign_keys: ?[]const struct {} = null };
-    var parsed = try std.json.parseFromSlice(Shape, alloc, if (schema.len == 0) "{}" else schema, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Shape, alloc, if (schema.len == 0) "{}" else schema, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return (if (parsed.value.unique_constraints) |v| v.len else 0) != 0 or (if (parsed.value.foreign_keys) |v| v.len else 0) != 0;
 }

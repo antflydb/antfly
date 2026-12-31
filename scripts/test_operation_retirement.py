@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import subprocess
 import time
 from datetime import timedelta
@@ -28,6 +29,8 @@ import pytest
 
 import encryption_operation
 import test_verify_key_retirement_evidence as fixtures
+import verify_key_retirement_evidence as verifier
+from recovery import operation_control
 from recovery import retirement as audit
 from recovery import operation_retirement as retirement_lifecycle, operations
 from recovery.evidence import canonical_json_sha256 as digest, RecoveryDeadlineExceeded
@@ -140,6 +143,12 @@ def voters(request, voter_plan, rolling_plan, tmp_path):
     )
     entry = next(row for row in scope["scopes"] if row["id"] == "local")
     entry["key_dependency_version"] = 1
+    entry["retained_roots"] = {
+        str(tmp_path / "directory.key"): {
+            "kind": "directory_key",
+            "refs": ["generation"],
+        }
+    }
     inventory = json.loads((tmp_path / entry["inventory"]).read_bytes())
     local = reports["local"]
     audits = {row["ref"]: row for row in local["copies"]}
@@ -374,6 +383,84 @@ def test_standby_cli(standby):
     cli_approval(standby)
 
 
+def _roster_size(h, *, antfly=None):
+    raw = h.file.read_bytes()
+    entries, *_, recoveries = audit.read_plan(raw, h.file.parent)
+    roster = audit.EvidenceRoster(entries, recoveries, None, antfly=antfly)
+    return len(raw) + sum(path.stat().st_size for path in roster.files)
+
+
+def test_rolling_checkpoint_and_retirement_use_the_same_byte_limit(voters, capsys):
+    h = voters
+    size = _roster_size(h)
+    output = h.file.parent / "progress.json"
+    progress = ["--rotation-progress", "--checkpoint-out", str(output)]
+
+    def verify(limit, flags, expected):
+        rc = verifier.main(["--max-bytes", str(limit), *flags, str(h.file)])
+        report = json.loads(capsys.readouterr().out)
+        assert (rc, report["status"]) == expected
+        assert operation_control.current() is None
+        if rc == 2:
+            assert "byte budget" in report["reason"]
+
+    verify(size - 1, progress, (2, audit.UNVERIFIED))
+    assert not output.exists()
+    verify(size, progress, (3, audit.PROGRESS))
+    resume = ["--resume-from", str(output)]
+    verify(size, resume, (2, audit.UNVERIFIED))
+    verify(size + output.stat().st_size, resume, (0, audit.CLEAR))
+    h.plan["limits"]["max_bytes"] = size - 1
+    with pytest.raises(operations.OperationFailed) as failed:
+        h.turn()
+    assert failed.value.report["error"] == "rejected"
+    assert failed.value.report["phase"] == "validate"
+
+
+@pytest.mark.parametrize("boundary", ["file", "directory"])
+def test_stopped_rotation_checkpoint_retries_only_a_verified_cut(
+    voters, capsys, monkeypatch, boundary
+):
+    h = voters
+    output = h.file.parent / "checkpoint.json"
+    args = ["--rotation-progress", "--checkpoint-out", str(output), str(h.file)]
+    original = signal.getsignal(signal.SIGTERM)
+    sync = os.fsync
+    calls = 0
+
+    def stop(fd):
+        nonlocal calls
+        calls += 1
+        sync(fd)
+        if calls == (1 if boundary == "file" else 2):
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler) and handler is not original
+            handler(signal.SIGTERM, None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", stop)
+        assert verifier.main(args) == 2
+    assert signal.getsignal(signal.SIGTERM) is original
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == audit.UNVERIFIED
+    assert "interrupted" in result["reason"]
+    assert output.exists() == (boundary == "directory")
+    assert not list(output.parent.glob(".rotation-*"))
+    assert verifier.main(["--retry-checkpoint", *args]) == 3
+    assert json.loads(capsys.readouterr().out) == json.loads(output.read_bytes())
+
+
+def test_direct_retirement_rejects_excess_budget_and_expired_turn(voters, capsys):
+    h = voters
+    with operation_control.admitted(time.monotonic() + 30, h.plan["limits"]):
+        assert verifier.main(["--timeout-seconds", "60", str(h.file)]) == 2
+        assert "exceeds parent" in json.loads(capsys.readouterr().out)["reason"]
+        assert verifier.main(["--timeout-seconds", "1e-50", str(h.file)]) == 2
+        assert "deadline" in json.loads(capsys.readouterr().out)["reason"]
+        assert verifier.main([str(h.file)]) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == audit.CLEAR
+
+
 @pytest.mark.parametrize("action", ["status", "advance", "plan"])
 def test_completion_is_historical_after_expiry_or_generation_change(voters, action):
     h = voters
@@ -407,6 +494,78 @@ def test_retirement_rechecks_evidence_expiry_after_receipt_sync(voters, monkeypa
     assert report["phase"] == "retire" and "retire" not in report["evidence"]
     assert report["required_approval"] == approved
     assert "expired" in str(failed.value.__cause__)
+
+
+@pytest.fixture
+def approved_archive(voters):
+    root = voters.file.parent / "archive"
+    root.mkdir()
+    local = next(entry for entry in voters.scope["scopes"] if entry["id"] == "local")
+    local["retained_roots"][str(root)] = dict(kind="archives", refs=[])
+    voters.repin()
+    return voters, root
+
+
+@pytest.mark.parametrize(
+    "phase, next_phase",
+    [("verify", "publish"), ("publish", "retire"), ("retire", "complete")],
+)
+def test_publication_keeps_independent_archive_walk_through_sync(
+    approved_archive, monkeypatch, phase, next_phase
+):
+    h, root = approved_archive
+    preview = advance_to(h.turn, phase)
+    approval = preview.get("required_approval")
+    member = root / "forgotten.afe"
+    after_receipt_sync(monkeypatch, next_phase, lambda: member.write_bytes(b"new"))
+    with pytest.raises(operations.OperationFailed) as rejected:
+        h.turn(approval=approval)
+    assert member.exists()
+    report = rejected.value.report
+    assert report["phase"] == phase and report["claimed"]
+    assert phase not in report["evidence"]
+    assert "retirement evidence changed" in str(rejected.value.__cause__)
+    with pytest.raises(operations.OperationFailed):
+        h.turn(approval=approval)
+
+
+def test_completed_receipt_rechecks_mount_after_directory_sync(
+    approved_archive, monkeypatch
+):
+    h, root = approved_archive
+    approval = advance_to(h.turn, "retire")["required_approval"]
+    persist = operations.publish_checkpoint_bytes
+
+    def save(directory, path, expected, **options):
+        generation = persist(directory, path, expected, **options)
+        if json.loads(expected)["state"]["phase"] == "complete":
+            (root / "new.afe").write_bytes(b"new")
+        return generation
+
+    monkeypatch.setattr(operations, "publish_checkpoint_bytes", save)
+    with pytest.raises(ValueError, match="retirement evidence changed"):
+        h.turn(approval=approval)
+    assert json.loads(h.slot.read_bytes())["state"]["phase"] == "complete"
+    with pytest.raises(ValueError, match="retirement blocked"):
+        h.turn("status")
+
+
+def test_retirement_checks_declared_roots_after_receipt_encoding(
+    approved_archive, monkeypatch, capsys
+):
+    h, root = approved_archive
+    encode = operation_control.encode_report
+
+    def add_member(*args, **kwargs):
+        result = encode(*args, **kwargs)
+        (root / "new.afe").write_bytes(b"new")
+        return result
+
+    monkeypatch.setattr(operation_control, "encode_report", add_member)
+    assert verifier.main([str(h.file)]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == audit.UNVERIFIED
+    assert "retirement evidence changed" in result["reason"]
 
 
 def test_expiry_after_proposal_requires_new_plan(voters):
@@ -496,7 +655,7 @@ def test_scope_and_backend_must_be_independently_pinned(voters, field):
 
 
 @pytest.mark.parametrize(
-    "fault", ["quorum", "roster", "final", "retained", "oldkey", "keyring"]
+    "fault", ["quorum", "roster", "final", "retained", "detached", "oldkey", "keyring"]
 )
 def test_real_audit_failure_prevents_publication(voters, fault):
     h = voters
@@ -511,6 +670,9 @@ def test_real_audit_failure_prevents_publication(voters, fault):
         h.report.write_text(json.dumps(local))
     elif fault == "retained":
         del rolling["retained_directories"]
+    elif fault == "detached":
+        local = next(entry for entry in h.scope["scopes"] if entry["id"] == "local")
+        del local["retained_roots"]
     elif fault == "keyring":
         rolling["rolling"]["cluster-1"]["keyrings"]["1"].append("old")
     elif fault == "quorum":
@@ -597,7 +759,7 @@ def test_standby_requires_expected_refs(standby):
         h.turn()
 
 
-def test_large_standby_body_streams_under_control_document_budget(standby):
+def test_large_standby_body_streams_under_control_document_budget(standby, capsys):
     h = standby
     h.plan["limits"].update(max_bytes=4 << 20, memory_bytes=4 << 20)
     h.archive.write_bytes(b"A" * (1 << 20))
@@ -608,6 +770,13 @@ def test_large_standby_body_streams_under_control_document_budget(standby):
     controls.write_text(json.dumps(document))
     pin["sha256"] = sha(controls)
     h.repin()
+    size = _roster_size(h, antfly=h.executable)
+    args = ["--antfly", str(h.executable), "--memory-bytes", str(4 << 20), str(h.file)]
+    assert verifier.main(["--max-bytes", str(size - 1), *args]) == 2
+    assert "byte budget" in json.loads(capsys.readouterr().out)["reason"]
+    assert verifier.main(["--max-bytes", str(size), *args]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == audit.CLEAR
+
     stage = advance_to(h.turn, "retire")
     assert stage["progress"]["bytes"] > 1 << 20
     assert h.turn(approval=stage["required_approval"])["phase"] == "complete"
@@ -621,6 +790,32 @@ def test_oversized_control_document_rejected_early(voters):
     with pytest.raises(operations.OperationFailed) as failed:
         h.turn()
     assert failed.value.report["phase"] == "validate"
+
+
+def test_retirement_pin_recheck_stops_between_batches(voters, monkeypatch):
+    h = voters
+    stopped = False
+    batches = []
+    original = retirement_lifecycle.current_generations
+
+    def observed(pins):
+        nonlocal stopped
+        batches.append(len(pins))
+        stopped = True
+        return original(pins)
+
+    def revoked():
+        if stopped:
+            raise InterruptedError("operation withdrawn")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retirement_lifecycle, "current_generations", observed)
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn(check_current=revoked)
+    assert failed.value.report["error"] == "interrupted"
+    assert failed.value.report["phase"] == "validate"
+    assert batches == [h.plan["limits"]["max_rows"]]
+    assert h.turn()["phase"] == "prepare"
 
 
 def test_retry_mid_scan_does_not_skip_interrupted_document(voters, monkeypatch):

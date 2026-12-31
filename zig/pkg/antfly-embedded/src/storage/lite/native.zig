@@ -19,6 +19,7 @@
 //! format, checkpoint publication, ownership retirement, and physical page reuse.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const write_stage_profile = @import("../write_stage_profile.zig");
 const builtin = @import("builtin");
 const Crc32 = @import("antfly_hash").Crc32;
@@ -5702,7 +5703,36 @@ pub const SnapshotKeyOptions = struct {
 pub const GenerationKey = struct {
     cipher: redo_log.FileCipher,
     envelope: []u8,
-    page_size: u32 = default_page_size,
+    page_size: u32,
+    // Owned through publication, or moved once into a materialized file.
+    registration: ?FileKeyDependency.Registration,
+
+    pub fn wrap(allocator: Allocator, io: std.Io, key: *const FileKey, provider: FileKeyProvider, page_size: u32) !GenerationKey {
+        const issued = try key.wrapTracked(allocator, io, provider);
+        errdefer allocator.free(issued.encoded);
+        const registration = try issued.dependency.register(allocator);
+        var result: GenerationKey = .{ .cipher = key.*, .envelope = issued.encoded, .registration = registration, .page_size = page_size };
+        result.cipher.wrapping = provider.wrapping;
+        return result;
+    }
+
+    fn copyAuthenticated(allocator: Allocator, key: *const FileKey, encoded: []const u8, dependency: FileKeyDependency, page_size: u32) !GenerationKey {
+        const envelope = try allocator.dupe(u8, encoded);
+        errdefer allocator.free(envelope);
+        const registration = try dependency.register(allocator);
+        return .{ .cipher = key.*, .envelope = envelope, .registration = registration, .page_size = page_size };
+    }
+
+    fn keyDependency(self: *const GenerationKey) !FileKeyDependency {
+        return (self.registration orelse return error.InvalidNativeKeyEnvelope).value;
+    }
+
+    fn takeRegistration(self: *GenerationKey) !FileKeyDependency.Registration {
+        const registration = self.registration orelse return error.InvalidNativeKeyEnvelope;
+        if (!registration.value.eql(try FileKeyDependency.fromAuthenticated(self.envelope, self.cipher.wrapping))) return error.SourceFileChanged;
+        self.registration = null;
+        return registration;
+    }
 
     fn writeHeader(self: *const GenerationKey, io: std.Io, file: std.Io.File, header: Header) !void {
         var encoded: [header_size]u8 = undefined;
@@ -5711,6 +5741,7 @@ pub const GenerationKey = struct {
     }
 
     pub fn deinit(self: *GenerationKey, allocator: Allocator) void {
+        if (self.registration) |*held| held.deinit();
         self.cipher.deinit();
         allocator.free(self.envelope);
         self.* = undefined;
@@ -7420,6 +7451,9 @@ pub const NativeFile = struct {
     page_payload_overflow: std.atomic.Value(bool) = .init(false),
     // Owned by this handle. Its address stays stable when NativeFile moves.
     page_cipher: ?*redo_log.FileCipher = null,
+    // A mounted generation owns the authenticated provider reference.
+    // Borrowed page writers never take ownership of another file's receipt.
+    key_registration: ?FileKeyDependency.Registration = null,
 
     allocator: Allocator,
     /// The default constructors own this Threaded runtime. Borrowed-I/O
@@ -8011,11 +8045,33 @@ pub const NativeFile = struct {
         return raw[ProtectedHeader.envelope_at..end];
     }
 
+    pub fn keyDependency(self: *const NativeFile) !?FileKeyDependency {
+        if (self.key_registration) |held| return held.value;
+        if (self.page_cipher != null) return error.InvalidNativeKeyEnvelope;
+        return null;
+    }
+
     pub fn captureGenerationKey(self: *NativeFile, allocator: Allocator) !?GenerationKey {
         const key = self.page_cipher orelse return null;
         var raw: [header_size]u8 = undefined;
-        const envelope = try allocator.dupe(u8, try self.readMountedEnvelope(key, &raw));
-        return .{ .cipher = key.*, .envelope = envelope, .page_size = self.header.page_size };
+        const encoded = try self.readMountedEnvelope(key, &raw);
+        const receipt = (try self.keyDependency()) orelse return error.InvalidNativeKeyEnvelope;
+        if (!receipt.eql(try FileKeyDependency.fromAuthenticated(encoded, key.wrapping))) return error.SourceFileChanged;
+        return try GenerationKey.copyAuthenticated(allocator, key, encoded, receipt, self.header.page_size);
+    }
+
+    // Private page writers borrow the cipher and never close a generation.
+    // Compare their final authenticated header with the receipt held by the
+    // publishing owner, including the inner provider ID for scoped rewraps.
+    fn verifySnapshotDependency(self: *NativeFile, expected: ?FileKeyDependency) !void {
+        const key = self.page_cipher orelse {
+            if (expected != null) return error.InvalidNativeKeyEnvelope;
+            return;
+        };
+        const receipt = expected orelse return error.InvalidNativeKeyEnvelope;
+        var raw: [header_size]u8 = undefined;
+        const encoded = try self.readMountedEnvelope(key, &raw);
+        if (!receipt.eql(try FileKeyDependency.fromAuthenticated(encoded, key.wrapping))) return error.SourceFileChanged;
     }
 
     fn writeDiskHeaderTo(self: *NativeFile, destination: std.Io.File, next: Header) !void {
@@ -8032,7 +8088,7 @@ pub const NativeFile = struct {
     pub fn requireSameFileKey(self: *const NativeFile, other: *const NativeFile) !void {
         if (self.page_cipher) |source| {
             const target = other.page_cipher orelse return error.LiteFileKeyMismatch;
-            if (!std.mem.eql(u8, &source.file_id, &target.file_id) or
+            if (source.wrapping != target.wrapping or !std.mem.eql(u8, &source.file_id, &target.file_id) or
                 !std.crypto.timing_safe.eql(@TypeOf(source.key), source.key, target.key)) return error.LiteFileKeyMismatch;
         } else if (other.page_cipher != null) return error.LiteFileKeyMismatch;
     }
@@ -8135,13 +8191,17 @@ pub const NativeFile = struct {
         try readHeaderExactAt(file, io, &header_bytes);
         const cipher = if (mounted_key != null or opts.file_key_provider != null) try allocator.create(redo_log.FileCipher) else null;
         errdefer if (cipher) |key| allocator.destroy(key);
+        var registration: ?FileKeyDependency.Registration = null;
+        errdefer if (registration) |*held| held.deinit();
         var header = if (mounted_key) |key| inherited: {
             const authenticated = try ProtectedHeader.decodeWithKey(&header_bytes, key);
+            registration = try ProtectedHeader.registerAuthenticated(allocator, &header_bytes, key);
             cipher.?.* = key.*;
             break :inherited authenticated;
         } else if (opts.file_key_provider) |provider| protected: {
             var opened = try ProtectedHeader.unlock(allocator, provider, &header_bytes);
             defer opened.cipher.deinit();
+            registration = try opened.dependency.register(allocator);
             cipher.?.* = opened.cipher;
             break :protected opened.header;
         } else try decodeHeader(&header_bytes);
@@ -8167,6 +8227,7 @@ pub const NativeFile = struct {
         var result = NativeFile{
             .allocator = allocator,
             .page_cipher = cipher,
+            .key_registration = registration,
             .io_impl = owned_io_impl,
             .borrowed_io = borrowed_io,
             .path = owned_path,
@@ -10673,7 +10734,7 @@ pub const NativeFile = struct {
                     .external_value_root_page = h.external_value_root_page,
                     .external_value_len = h.external_value_len,
                 });
-                std.mem.sort(DocumentMutation, docs.items, {}, struct {
+                stable_sort.sort(DocumentMutation, docs.items, {}, struct {
                     fn less(_: void, a: DocumentMutation, b: DocumentMutation) bool {
                         return std.mem.order(u8, a.key, b.key) == .lt;
                     }
@@ -10693,7 +10754,7 @@ pub const NativeFile = struct {
                     .external_value_root_page = h.external_value_root_page,
                     .external_value_len = h.external_value_len,
                 });
-                std.mem.sort(CatalogMutation, batch.items, {}, struct {
+                stable_sort.sort(CatalogMutation, batch.items, {}, struct {
                     fn less(_: void, a: CatalogMutation, b: CatalogMutation) bool {
                         return std.mem.order(u8, a.key, b.key) == .lt;
                     }
@@ -11721,10 +11782,17 @@ pub const NativeFile = struct {
         if (opts.generation_key) |captured| {
             try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, captured.envelope);
         } else if (opts.file_key_provider) |provider| {
-            const envelope = try cipher.?.wrap(allocator, io, provider);
-            defer allocator.free(envelope);
-            try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, envelope);
+            cipher.?.wrapping = provider.wrapping;
+            const issued = try cipher.?.wrapTracked(allocator, io, provider);
+            defer allocator.free(issued.encoded);
+            try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, issued.encoded);
         } else encodeHeader(&encoded, initialized_header);
+        // Reserve the receipt before creating or replacing the destination.
+        var registration = if (cipher) |key| try ProtectedHeader.registerAuthenticated(allocator, &encoded, key) else null;
+        errdefer if (registration) |*held| held.deinit();
+        if (opts.generation_key) |captured| {
+            if (!(try captured.keyDependency()).eql(registration.?.value)) return error.SourceFileChanged;
+        }
 
         const replace_existing = exists;
         const replacement_path = if (replace_existing)
@@ -11822,6 +11890,7 @@ pub const NativeFile = struct {
 
         var result = NativeFile{
             .page_cipher = cipher,
+            .key_registration = registration,
             .allocator = allocator,
             .io_impl = owned_io_impl,
             .borrowed_io = borrowed_io,
@@ -12047,6 +12116,7 @@ pub const NativeFile = struct {
             self.inode_lock_ref.store(null, .release);
         }
         if (self.shared_reader) |shared| shared.release(io) else self.file.close(io);
+        if (self.key_registration) |*held| held.deinit();
         if (self.page_cipher) |cipher| {
             cipher.deinit();
             self.allocator.destroy(cipher);
@@ -17494,7 +17564,7 @@ pub const NativeFile = struct {
             }
             page_id = entry.previous_page;
         }
-        std.mem.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
+        stable_sort.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
         return try refs.toOwnedSlice(allocator);
     }
 
@@ -17530,7 +17600,7 @@ pub const NativeFile = struct {
             }
             page_id = entry.previous_page;
         }
-        std.mem.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
+        stable_sort.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
         return try refs.toOwnedSlice(allocator);
     }
 
@@ -17878,11 +17948,7 @@ pub const NativeFile = struct {
         const keys = try allocator.alloc([]const u8, heads.count());
         var it = heads.keyIterator();
         for (keys) |*key| key.* = it.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys);
         return keys;
     }
 
@@ -18199,7 +18265,7 @@ pub const NativeFile = struct {
             if (bulk_build_initial_index) {
                 // Sorted input has already streamed through the builder. Unsorted
                 // input keeps the ordinal-aware sort and latest-write-wins fallback.
-                std.mem.sort(PendingDocumentIndexEntry, initial_index_entries.items, {}, PendingDocumentIndexEntry.lessThan);
+                stable_sort.sort(PendingDocumentIndexEntry, initial_index_entries.items, {}, PendingDocumentIndexEntry.lessThan);
                 var index: usize = 0;
                 while (index < initial_index_entries.items.len) {
                     var end = index + 1;
@@ -19260,7 +19326,7 @@ pub const NativeFile = struct {
         } else return null;
         const positions = try temporary.alloc(usize, references.len);
         for (positions, 0..) |*position, i| position.* = i;
-        std.mem.sort(usize, positions, references, struct {
+        stable_sort.sort(usize, positions, references, struct {
             fn less(refs: []const u64, lhs: usize, rhs: usize) bool {
                 return if (refs[lhs] == refs[rhs]) lhs < rhs else recordReferenceLessThan(refs[lhs], refs[rhs]);
             }
@@ -19504,7 +19570,7 @@ pub const NativeFile = struct {
             live += 1;
         }
         docs.items.len = live;
-        std.mem.sort(OwnedDocument, docs.items, {}, struct {
+        stable_sort.sort(OwnedDocument, docs.items, {}, struct {
             fn lessThan(_: void, a: OwnedDocument, b: OwnedDocument) bool {
                 return std.mem.lessThan(u8, a.key, b.key);
             }
@@ -20312,11 +20378,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var iter = map.keyIterator();
             for (keys) |*key| key.* = iter.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var reader = RecordPageReader{};
             defer reader.deinit(self.allocator);
             var position: usize = 0;
@@ -20720,9 +20782,16 @@ pub const NativeFile = struct {
             key.deinit();
             self.allocator.destroy(key);
         };
+        var registration = if (rotated_key) |next|
+            try next.takeRegistration()
+        else if (try self.keyDependency()) |dependency|
+            try dependency.register(self.allocator)
+        else
+            null;
+        errdefer if (registration) |*held| held.deinit();
         const inode_entry = try inode_lock.openForFile(io, tmp_path, compact_file);
         compact_file_open = false;
-        const prepared: NativeFile = .{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = tmp_path, .file = compact_file, .page_cipher = cipher, .header = compact_header, .no_sync = self.no_sync, .skip_barriers = self.skip_barriers, .page_cache_policy = .metadata_only, .page_cache = .{ .resource_manager = self.page_cache.resource_manager }, .max_file_bytes = self.vacuum_workspace_limit, .inode_lock_ref = .init(inode_entry) };
+        const prepared: NativeFile = .{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = tmp_path, .file = compact_file, .page_cipher = cipher, .key_registration = registration, .header = compact_header, .no_sync = self.no_sync, .skip_barriers = self.skip_barriers, .page_cache_policy = .metadata_only, .page_cache = .{ .resource_manager = self.page_cache.resource_manager }, .max_file_bytes = self.vacuum_workspace_limit, .inode_lock_ref = .init(inode_entry) };
         // `prepared.redo` stays `null` here, deliberately, even when
         // `reserve_redo_log` reserved the page-id span and header fields
         // for one above: `prepared` is still under construction --
@@ -20892,7 +20961,7 @@ pub const NativeFile = struct {
                 .rekey, .encrypt => try redo_log.FileCipher.createWithSuite(io, suite),
             };
             defer cipher.deinit();
-            rotated = .{ .cipher = cipher, .envelope = try cipher.wrap(self.allocator, io, rotation.provider) };
+            rotated = try GenerationKey.wrap(self.allocator, io, &cipher, rotation.provider, self.header.page_size);
             if (rotation.mode != .rewrap) {
                 const sequence = if (self.redo) |*redo| redo.syncedSequence() else checkpoint.commit_sequence;
                 return self.copyMaterializedSnapshot(dest_path, replace, sequence, source_size, limit, cancel, &rotated.?);
@@ -20988,7 +21057,9 @@ pub const NativeFile = struct {
             } else if (clone == null) {
                 try self.copySnapshotRange(out_file, buffer, copy_start, snapshot_size, cancel);
             }
-            var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .page_cipher = self.page_cipher, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
+            const target_cipher = if (rotated_key) |next| &next.cipher else self.page_cipher;
+            const dependency = if (rotated_key) |next| try next.keyDependency() else try self.keyDependency();
+            var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .page_cipher = target_cipher, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
             defer destination.page_cache.deinit(self.allocator);
             // See `copyExternalValue`'s matching comment: `destination` never
             // closes, so its manifest tracking state (populated by the
@@ -21043,6 +21114,7 @@ pub const NativeFile = struct {
             if (exported_frontier) |cut| try destination.sealSnapshotRedo(cut);
             if (clone == null) try out_file.setLength(io, snapshot_size);
             if (cancel) |token| try token.check();
+            try destination.verifySnapshotDependency(dependency);
             try out_file.sync(io);
             break :raw_copy true;
         };
@@ -21093,6 +21165,7 @@ pub const NativeFile = struct {
         };
         defer image.deinit();
         try image.prepared.bindPrivateEpochNamespace(dest_path);
+        try image.prepared.verifySnapshotDependency(try image.prepared.keyDependency());
         try image.prepared.file.sync(io);
         if (cancel) |token| try token.check();
         try publishSnapshotFile(io, image.prepared.path, dest_path, replace);
@@ -22500,11 +22573,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var it = namespace_directory.keyIterator();
             for (keys) |*key| key.* = it.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var counter = DocumentIndexBulkBuilder{ .owner = self, .file = undefined, .next_page_id = &compact_pages, .count_only = true };
             defer counter.deinit();
             var packed_used: usize = 0;
@@ -23183,7 +23252,7 @@ pub const NativeFile = struct {
             try batch.ensureTotalCapacity(self.allocator, map.count());
             var it = map.valueIterator();
             while (it.next()) |mutation| batch.appendAssumeCapacity(mutation.*);
-            std.mem.sort(CatalogMutation, batch.items, {}, struct {
+            stable_sort.sort(CatalogMutation, batch.items, {}, struct {
                 fn less(_: void, a: CatalogMutation, b: CatalogMutation) bool {
                     return std.mem.order(u8, a.key, b.key) == .lt;
                 }
@@ -25666,6 +25735,7 @@ pub const NativeFile = struct {
         prepared.releaseRegionBinding();
 
         std.mem.swap(std.Io.File, &self.file, &prepared.file);
+        std.mem.swap(?FileKeyDependency.Registration, &self.key_registration, &prepared.key_registration);
         // `self.file` now holds the fd `prepared` had open on its own
         // (staging) path, which the rename above just moved into
         // `self.path`'s place -- the inode is unchanged by a rename, so
@@ -27169,8 +27239,7 @@ pub fn replacementGenerationKey(allocator: Allocator, io: std.Io, path: []const 
     var opened = try ProtectedHeader.unlock(allocator, provider orelse return error.LiteFileKeyRequired, &raw);
     defer opened.cipher.deinit();
     const end = try ProtectedHeader.payloadStart(&raw);
-    const envelope = try allocator.dupe(u8, raw[ProtectedHeader.envelope_at..end]);
-    return .{ .cipher = opened.cipher, .envelope = envelope, .page_size = opened.header.page_size };
+    return try GenerationKey.copyAuthenticated(allocator, &opened.cipher, raw[ProtectedHeader.envelope_at..end], opened.dependency, opened.header.page_size);
 }
 
 pub fn checkFile(allocator: Allocator, path: []const u8) !CheckReport {
@@ -27314,6 +27383,12 @@ const ProtectedHeader = struct {
         @memcpy(clear[0..geometry_len], plain[0..geometry_len]);
         clear[header_checksum_offset..].* = plain[geometry_len..][0..4].*;
         return decodeHeader(&clear);
+    }
+
+    fn registerAuthenticated(a: Allocator, raw: *const [header_size]u8, key: *const FileKey) !FileKeyDependency.Registration {
+        const envelope = raw[envelope_at..try payloadStart(raw)];
+        if (try FileKey.envelopeSuite(key.file_id, envelope) != key.suite) return error.InvalidNativeKeyEnvelope;
+        return (try FileKeyDependency.fromAuthenticated(envelope, key.wrapping)).register(a);
     }
 
     fn unlock(_: Allocator, provider: FileKeyProvider, raw: *const [header_size]u8) !Opened {
@@ -27578,7 +27653,7 @@ fn encodeManifestPayloadAlloc(allocator: Allocator, entries: []const ManifestEnt
             appended.appendAssumeCapacity(entry);
         }
     }
-    std.mem.sort(ManifestEntry, appended.items, {}, manifestEntryLessThan);
+    stable_sort.sort(ManifestEntry, appended.items, {}, manifestEntryLessThan);
 
     // Greedily merge adjacent (or gap-bridged) appended ids into the fewest
     // runs: this both minimizes payload size and is the only pass needed,
@@ -47633,6 +47708,14 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
             defer source_key.deinit(a);
             var pinned = try source.openGenerationReader(a, io, .{ .read_only = true, .pin_read_checkpoint = true }, null);
             defer pinned.close();
+            const mounted = (try source.keyDependency()).?;
+            const retained = (try pinned.keyDependency()).?;
+            try std.testing.expectEqualStrings("old", mounted.key_id);
+            try std.testing.expect(retained.eql(mounted));
+            try std.testing.expect(retained.key_id.ptr != mounted.key_id.ptr);
+            const captured = try source_key.keyDependency();
+            try std.testing.expect(captured.eql(mounted));
+            try std.testing.expect(captured.key_id.ptr != mounted.key_id.ptr);
             if (redo) try source.checkpointRedoLog();
             try source.beginTransaction();
             try source.putDocument("after pin", "only in the source");
@@ -47651,6 +47734,10 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
                 var opened = try NativeFile.openWithIo(a, io, output, .{ .file_key_provider = new.provider() });
                 defer opened.close();
                 try std.testing.expectEqual(target_suite orelse source_suite, opened.page_cipher.?.suite);
+                const replacement = (try opened.keyDependency()).?;
+                try std.testing.expectEqualStrings("new", replacement.key_id);
+                try std.testing.expectEqualStrings("old", (try pinned.keyDependency()).?.key_id);
+                try std.testing.expectEqual(mode == .rewrap, retained.identity.eql(replacement.identity));
                 try std.testing.expectEqual(pinned.committedSequence(), opened.committedSequence());
                 try std.testing.expectEqual(@as(?[]u8, null), try opened.getDocumentAlloc(a, "after pin"));
                 const preserved = mode == .rewrap;
@@ -47664,6 +47751,21 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
                     try std.testing.expectEqualSlices(u8, value, bytes);
                 }
                 if (!redo and preserved) {
+                    // Rewrap preserves the data key, so header authentication
+                    // alone cannot distinguish these two wrapping authorities.
+                    // A mismatched receipt must prevent raw publication.
+                    var next = (try replacementGenerationKey(a, io, output, new.provider())).?;
+                    defer next.deinit(a);
+                    try std.testing.expect((try next.keyDependency()).eql(replacement));
+                    try std.testing.expect((try next.keyDependency()).key_id.ptr != replacement.key_id.ptr);
+                    const rejected = try testPath(a, tmp, "wrong-key.aflite");
+                    defer a.free(rejected);
+                    {
+                        std.mem.swap(?FileKeyDependency.Registration, &pinned.key_registration, &next.registration);
+                        defer std.mem.swap(?FileKeyDependency.Registration, &pinned.key_registration, &next.registration);
+                        try std.testing.expectError(error.SourceFileChanged, pinned.copyStableSnapshotToPath(rejected, false));
+                        try std.testing.expect(!pathExists(io, rejected));
+                    }
                     const offset = pinned.activeCheckpoint().catalog_root_page * @as(u64, source.header.page_size);
                     var original_page: [default_page_size]u8 = undefined;
                     var rotated_page: [default_page_size]u8 = undefined;

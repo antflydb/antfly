@@ -21,6 +21,7 @@
 //! Parquet footer discovery and object-range scanner can take over.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const external_source = @import("types.zig");
 const iceberg_avro = @import("iceberg_avro.zig");
@@ -87,7 +88,7 @@ pub fn planInventoryFromDataFilesAlloc(
         sorted_indexes[next_index] = idx;
         next_index += 1;
     }
-    std.mem.sort(usize, sorted_indexes, request.data_files, struct {
+    stable_sort.sort(usize, sorted_indexes, request.data_files, struct {
         fn lessThan(ctx: []const iceberg_avro.DataFileEntry, left_idx: usize, right_idx: usize) bool {
             const left = ctx[left_idx];
             const right = ctx[right_idx];

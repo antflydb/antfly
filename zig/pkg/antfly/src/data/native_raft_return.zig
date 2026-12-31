@@ -15,6 +15,7 @@
 
 //! Derive a Raft bootstrap image from the independently signed shard image.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const handoff = @import("../replication/handoff.zig");
 const Image = @import("../replication/return_image.zig").Image;
 const state_store = @import("storage/shard_state_store.zig");
@@ -254,7 +255,7 @@ pub const Bundle = struct {
         defer source.close(io);
         const encoded = try BundleSource.read(allocator, io, source.controls);
         defer allocator.free(encoded);
-        const metadata = try std.json.parseFromSliceLeaky(Metadata, alloc, encoded, .{ .allocate = .alloc_always });
+        const metadata = try record_reader.parseFromSliceLeaky(Metadata, alloc, encoded, .{ .allocate = .alloc_always });
         if (metadata.target_group == 0) return error.InvalidHandoffPlan;
         const protected = for (approved) |entry| {
             if (entry.plan.target_group != metadata.target_group) continue;
@@ -390,7 +391,7 @@ fn advanceWitness(
     native_offset: usize,
     digest: [32]u8,
 ) ![]const u8 {
-    const parsed = try std.json.parseFromSlice(wire.MaterializationWitness, alloc, source.manifest, .{});
+    const parsed = try record_reader.parseFromSlice(wire.MaterializationWitness, alloc, source.manifest, .{});
     defer parsed.deinit();
     var witness = parsed.value;
     try witness.requireFor(original.group_id, original.through_index, term, source.bytes.len);

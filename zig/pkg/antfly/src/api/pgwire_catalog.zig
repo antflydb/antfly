@@ -15,6 +15,7 @@
 
 //! Read-only PostgreSQL catalog projections over Antfly's type registry.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const ast = local.sql_ast;
@@ -830,7 +831,7 @@ pub const types = blk: {
         }
     }
     if (count != all.len) @compileError("pg_type registry omits a supported array type");
-    std.mem.sort(Type, &all, {}, struct {
+    stable_sort.sort(Type, &all, {}, struct {
         fn less(_: void, left: Type, right: Type) bool {
             return left.oid < right.oid;
         }

@@ -20,6 +20,7 @@
 //! records, and acknowledge receive/apply progress back to the primary slot.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const replication_api = @import("../../replication/hot_standby/replication_api.zig");
 const Allocator = std.mem.Allocator;
 const http_common = @import("antfly_local_sources").common_http_http_common;
@@ -126,7 +127,7 @@ pub const Client = struct {
         defer resp.response.deinit(self.alloc);
         try mapStatus(resp.response.status, resp.response.body);
 
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_reader.parseFromSlice(
             internal_api.StandbyIdentifySystemResponse,
             self.alloc,
             resp.response.body,
@@ -423,7 +424,7 @@ pub const Client = struct {
         }
         try mapStatus(resp.response.status, resp.response.body);
 
-        const parsed = try std.json.parseFromSlice(
+        const parsed = try record_reader.parseFromSlice(
             internal_api.StandbyStartReplicationResponse,
             self.alloc,
             resp.response.body,
@@ -484,7 +485,7 @@ pub const Client = struct {
         defer resp.response.deinit(self.alloc);
         try mapStatus(resp.response.status, resp.response.body);
 
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_reader.parseFromSlice(
             internal_api.StandbyStatusUpdateResponse,
             self.alloc,
             resp.response.body,

@@ -29,20 +29,7 @@ pub const AudioDiarizationOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.model_identity) |value| {
-            try jw.objectField("model_identity");
-            try jw.write(value);
-        }
-        if (self.max_speakers) |value| {
-            try jw.objectField("max_speakers");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -71,20 +58,7 @@ pub const AudioReadOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.language) |value| {
-            try jw.objectField("language");
-            try jw.write(value);
-        }
-        if (self.timestamps) |value| {
-            try jw.objectField("timestamps");
-            try jw.write(value);
-        }
-        if (self.diarization) |value| {
-            try jw.objectField("diarization");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -123,30 +97,7 @@ pub const DocumentSource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.quadrilateral) |value| {
-            try jw.objectField("quadrilateral");
-            try jw.write(value);
-        }
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("url");
-        try jw.write(self.url);
-        try jw.objectField("media_type");
-        try jw.write(self.media_type);
-        if (self.pages) |value| {
-            try jw.objectField("pages");
-            try jw.write(value);
-        }
-        if (self.include_notes) |value| {
-            try jw.objectField("include_notes");
-            try jw.write(value);
-        }
-        if (self.include_hidden) |value| {
-            try jw.objectField("include_hidden");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -176,26 +127,7 @@ pub const ExtractionAttributeGroup = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("labels");
-        try jw.write(self.labels);
-        if (self.multi_label) |value| {
-            try jw.objectField("multi_label");
-            try jw.write(value);
-        }
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        if (self.applies_to) |value| {
-            try jw.objectField("applies_to");
-            try jw.write(value);
-        }
-        if (self.qualify_labels) |value| {
-            try jw.objectField("qualify_labels");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -227,16 +159,7 @@ pub const ExtractionClassification = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("label");
-        try jw.write(self.label);
-        if (self.score) |value| {
-            try jw.objectField("score");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -438,66 +361,7 @@ pub const ExtractionConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("provider");
-        try jw.write(self.provider);
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.schema_version) |value| {
-            try jw.objectField("schema_version");
-            try jw.write(value);
-        }
-        if (self.url) |value| {
-            try jw.objectField("url");
-            try jw.write(value);
-        }
-        if (self.api_url) |value| {
-            try jw.objectField("api_url");
-            try jw.write(value);
-        }
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        if (self.location) |value| {
-            try jw.objectField("location");
-            try jw.write(value);
-        }
-        if (self.region) |value| {
-            try jw.objectField("region");
-            try jw.write(value);
-        }
-        if (self.credentials_path) |value| {
-            try jw.objectField("credentials_path");
-            try jw.write(value);
-        }
-        if (self.account_id) |value| {
-            try jw.objectField("account_id");
-            try jw.write(value);
-        }
-        if (self.gateway_id) |value| {
-            try jw.objectField("gateway_id");
-            try jw.write(value);
-        }
-        if (self.api_key) |value| {
-            try jw.objectField("api_key");
-            try jw.write(value);
-        }
-        if (self.bearer_token) |value| {
-            try jw.objectField("bearer_token");
-            try jw.write(value);
-        }
-        if (self.schema) |value| {
-            try jw.objectField("schema");
-            try jw.write(value);
-        }
-        if (self.options) |value| {
-            try jw.objectField("options");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -652,28 +516,7 @@ pub const ExtractionDecoderOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.algorithm) |value| {
-            try jw.objectField("algorithm");
-            try jw.write(value);
-        }
-        if (self.beam_width) |value| {
-            try jw.objectField("beam_width");
-            try jw.write(value);
-        }
-        if (self.max_search_nodes) |value| {
-            try jw.objectField("max_search_nodes");
-            try jw.write(value);
-        }
-        if (self.max_local_assignments) |value| {
-            try jw.objectField("max_local_assignments");
-            try jw.write(value);
-        }
-        if (self.best_effort) |value| {
-            try jw.objectField("best_effort");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -705,28 +548,7 @@ pub const ExtractionEntity = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("label");
-        try jw.write(self.label);
-        try jw.objectField("text");
-        try jw.write(self.text);
-        if (self.start) |value| {
-            try jw.objectField("start");
-            try jw.write(value);
-        }
-        if (self.end) |value| {
-            try jw.objectField("end");
-            try jw.write(value);
-        }
-        if (self.score) |value| {
-            try jw.objectField("score");
-            try jw.write(value);
-        }
-        if (self.attributes) |value| {
-            try jw.objectField("attributes");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -755,28 +577,7 @@ pub const ExtractionEntityDefinition = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.dtype) |value| {
-            try jw.objectField("dtype");
-            try jw.write(value);
-        }
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        if (self.validators) |value| {
-            try jw.objectField("validators");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -818,42 +619,7 @@ pub const ExtractionFieldValue = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("value");
-        try jw.write(self.value);
-        if (self.origin) |value| {
-            try jw.objectField("origin");
-            try jw.write(value);
-        }
-        if (self.estimate) |value| {
-            try jw.objectField("estimate");
-            try jw.write(value);
-        }
-        if (self.spans) |value| {
-            try jw.objectField("spans");
-            try jw.write(value);
-        }
-        if (self.evidence) |value| {
-            try jw.objectField("evidence");
-            try jw.write(value);
-        }
-        if (self.score) |value| {
-            try jw.objectField("score");
-            try jw.write(value);
-        }
-        if (self.start) |value| {
-            try jw.objectField("start");
-            try jw.write(value);
-        }
-        if (self.end) |value| {
-            try jw.objectField("end");
-            try jw.write(value);
-        }
-        if (self.source) |value| {
-            try jw.objectField("source");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -886,30 +652,7 @@ pub const ExtractionInput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("content");
-        try jw.write(self.content);
-        if (self.tokens) |value| {
-            try jw.objectField("tokens");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.schema) |value| {
-            try jw.objectField("schema");
-            try jw.write(value);
-        }
-        if (self.options) |value| {
-            try jw.objectField("options");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -919,7 +662,7 @@ pub const ExtractionInputRequest = union(enum) {
     extraction_request: *ExtractionRequest,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -928,18 +671,19 @@ pub const ExtractionInputRequest = union(enum) {
         return value;
     }
 
-    fn objectStringEquals(object: std.json.ObjectMap, comptime key: []const u8, comptime expected: []const u8) bool {
+    noinline fn objectStringEquals(object: std.json.ObjectMap, key: []const u8, expected: []const u8) bool {
         const value = object.get(key) orelse return false;
         return value == .string and std.mem.eql(u8, value.string, expected);
     }
 
-    fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {
-        inline for (keys) |key| {
+    noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {
+        for (keys) |key| {
             if (object.contains(key)) return true;
         }
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -1051,16 +795,7 @@ pub const ExtractionJointConstraintMaxRelationsPerHead = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.relation) |value| {
-            try jw.objectField("relation");
-            try jw.write(value);
-        }
-        try jw.objectField("limit");
-        try jw.write(self.limit);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1085,16 +820,7 @@ pub const ExtractionJointConstraintMaxRelationsPerTail = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.relation) |value| {
-            try jw.objectField("relation");
-            try jw.write(value);
-        }
-        try jw.objectField("limit");
-        try jw.write(self.limit);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1156,22 +882,7 @@ pub const ExtractionJointConstraintTypedEndpoints = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.relation) |value| {
-            try jw.objectField("relation");
-            try jw.write(value);
-        }
-        if (self.head_types) |value| {
-            try jw.objectField("head_types");
-            try jw.write(value);
-        }
-        if (self.tail_types) |value| {
-            try jw.objectField("tail_types");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1196,18 +907,7 @@ pub const ExtractionJointConstraintUniqueRelationPair = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.relation) |value| {
-            try jw.objectField("relation");
-            try jw.write(value);
-        }
-        if (self.directed) |value| {
-            try jw.objectField("directed");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1232,18 +932,7 @@ pub const ExtractionJointConstraintUniqueRelationSlot = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.relation) |value| {
-            try jw.objectField("relation");
-            try jw.write(value);
-        }
-        if (self.slot) |value| {
-            try jw.objectField("slot");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1272,28 +961,7 @@ pub const ExtractionJointEntity = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        if (self.candidate_threshold) |value| {
-            try jw.objectField("candidate_threshold");
-            try jw.write(value);
-        }
-        if (self.max_candidates) |value| {
-            try jw.objectField("max_candidates");
-            try jw.write(value);
-        }
-        if (self.allow_nested) |value| {
-            try jw.objectField("allow_nested");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1331,44 +999,7 @@ pub const ExtractionJointOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.candidate_threshold) |value| {
-            try jw.objectField("candidate_threshold");
-            try jw.write(value);
-        }
-        if (self.entity_threshold) |value| {
-            try jw.objectField("entity_threshold");
-            try jw.write(value);
-        }
-        if (self.relation_role_threshold) |value| {
-            try jw.objectField("relation_role_threshold");
-            try jw.write(value);
-        }
-        if (self.top_k_entities) |value| {
-            try jw.objectField("top_k_entities");
-            try jw.write(value);
-        }
-        if (self.top_k_roles) |value| {
-            try jw.objectField("top_k_roles");
-            try jw.write(value);
-        }
-        if (self.relation_pair_cap) |value| {
-            try jw.objectField("relation_pair_cap");
-            try jw.write(value);
-        }
-        if (self.max_edges_per_type) |value| {
-            try jw.objectField("max_edges_per_type");
-            try jw.write(value);
-        }
-        if (self.entity_weight) |value| {
-            try jw.objectField("entity_weight");
-            try jw.write(value);
-        }
-        if (self.relation_weight) |value| {
-            try jw.objectField("relation_weight");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1410,48 +1041,7 @@ pub const ExtractionJointRelation = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("head");
-        try jw.write(self.head);
-        try jw.objectField("tail");
-        try jw.write(self.tail);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        if (self.candidate_threshold) |value| {
-            try jw.objectField("candidate_threshold");
-            try jw.write(value);
-        }
-        if (self.directed) |value| {
-            try jw.objectField("directed");
-            try jw.write(value);
-        }
-        if (self.symmetric) |value| {
-            try jw.objectField("symmetric");
-            try jw.write(value);
-        }
-        if (self.inverse) |value| {
-            try jw.objectField("inverse");
-            try jw.write(value);
-        }
-        if (self.allow_self) |value| {
-            try jw.objectField("allow_self");
-            try jw.write(value);
-        }
-        if (self.max_per_head) |value| {
-            try jw.objectField("max_per_head");
-            try jw.write(value);
-        }
-        if (self.max_per_tail) |value| {
-            try jw.objectField("max_per_tail");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1477,18 +1067,7 @@ pub const ExtractionJointSchema = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("entities");
-        try jw.write(self.entities);
-        if (self.relations) |value| {
-            try jw.objectField("relations");
-            try jw.write(value);
-        }
-        if (self.constraints) |value| {
-            try jw.objectField("constraints");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1558,28 +1137,7 @@ pub const ExtractionLongDocumentOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.mode) |value| {
-            try jw.objectField("mode");
-            try jw.write(value);
-        }
-        if (self.window_words) |value| {
-            try jw.objectField("window_words");
-            try jw.write(value);
-        }
-        if (self.overlap_words) |value| {
-            try jw.objectField("overlap_words");
-            try jw.write(value);
-        }
-        if (self.max_windows) |value| {
-            try jw.objectField("max_windows");
-            try jw.write(value);
-        }
-        if (self.record_identity) |value| {
-            try jw.objectField("record_identity");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1613,26 +1171,7 @@ pub const ExtractionModelAttribution = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("alias");
-        try jw.write(self.alias);
-        try jw.objectField("provider");
-        try jw.write(self.provider);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.revision) |value| {
-            try jw.objectField("revision");
-            try jw.write(value);
-        }
-        if (self.revision_source) |value| {
-            try jw.objectField("revision_source");
-            try jw.write(value);
-        }
-        if (self.identity) |value| {
-            try jw.objectField("identity");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1682,60 +1221,7 @@ pub const ExtractionObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.extraction_provenance) |value| {
-            try jw.objectField("extraction_provenance");
-            try jw.write(value);
-        }
-        if (self.probability_source) |value| {
-            try jw.objectField("probability_source");
-            try jw.write(value);
-        }
-        if (self.unaligned_mentions) |value| {
-            try jw.objectField("unaligned_mentions");
-            try jw.write(value);
-        }
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.offset_unit) |value| {
-            try jw.objectField("offset_unit");
-            try jw.write(value);
-        }
-        if (self.entities) |value| {
-            try jw.objectField("entities");
-            try jw.write(value);
-        }
-        if (self.relations) |value| {
-            try jw.objectField("relations");
-            try jw.write(value);
-        }
-        if (self.classifications) |value| {
-            try jw.objectField("classifications");
-            try jw.write(value);
-        }
-        if (self.structures) |value| {
-            try jw.objectField("structures");
-            try jw.write(value);
-        }
-        if (self.structure_metadata) |value| {
-            try jw.objectField("structure_metadata");
-            try jw.write(value);
-        }
-        if (self.solvers) |value| {
-            try jw.objectField("solvers");
-            try jw.write(value);
-        }
-        if (self.long_document) |value| {
-            try jw.objectField("long_document");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1759,6 +1245,10 @@ pub const ExtractionOffsetUnit = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "utf8_bytes", .utf8_bytes },
             .{ "unicode_codepoints", .unicode_codepoints },
@@ -1809,56 +1299,7 @@ pub const ExtractionOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        if (self.flat_ner) |value| {
-            try jw.objectField("flat_ner");
-            try jw.write(value);
-        }
-        if (self.include_confidence) |value| {
-            try jw.objectField("include_confidence");
-            try jw.write(value);
-        }
-        if (self.include_spans) |value| {
-            try jw.objectField("include_spans");
-            try jw.write(value);
-        }
-        if (self.word_splitter) |value| {
-            try jw.objectField("word_splitter");
-            try jw.write(value);
-        }
-        if (self.overlap) |value| {
-            try jw.objectField("overlap");
-            try jw.write(value);
-        }
-        if (self.offset_unit) |value| {
-            try jw.objectField("offset_unit");
-            try jw.write(value);
-        }
-        if (self.long_document) |value| {
-            try jw.objectField("long_document");
-            try jw.write(value);
-        }
-        if (self.decoder) |value| {
-            try jw.objectField("decoder");
-            try jw.write(value);
-        }
-        if (self.joint_ie) |value| {
-            try jw.objectField("joint_ie");
-            try jw.write(value);
-        }
-        if (self.reader) |value| {
-            try jw.objectField("reader");
-            try jw.write(value);
-        }
-        if (self.resolver) |value| {
-            try jw.objectField("resolver");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1886,16 +1327,7 @@ pub const ExtractionProvenance = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("version");
-        try jw.write(self.version);
-        try jw.objectField("producer");
-        try jw.write(self.producer);
-        if (self.verifiers) |value| {
-            try jw.objectField("verifiers");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1930,6 +1362,10 @@ pub const ExtractionProvider = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "antfly", .antfly },
             .{ "pioneer", .pioneer },
@@ -1968,24 +1404,7 @@ pub const ExtractionReaderOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.provider) |value| {
-            try jw.objectField("provider");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.url) |value| {
-            try jw.objectField("url");
-            try jw.write(value);
-        }
-        if (self.api_url) |value| {
-            try jw.objectField("api_url");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2047,26 +1466,7 @@ pub const ExtractionRegexValidator = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        try jw.objectField("pattern");
-        try jw.write(self.pattern);
-        if (self.mode) |value| {
-            try jw.objectField("mode");
-            try jw.write(value);
-        }
-        if (self.exclude) |value| {
-            try jw.objectField("exclude");
-            try jw.write(value);
-        }
-        if (self.flags) |value| {
-            try jw.objectField("flags");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2096,26 +1496,7 @@ pub const ExtractionRelation = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.source) |value| {
-            try jw.objectField("source");
-            try jw.write(value);
-        }
-        if (self.target) |value| {
-            try jw.objectField("target");
-            try jw.write(value);
-        }
-        if (self.score) |value| {
-            try jw.objectField("score");
-            try jw.write(value);
-        }
-        if (self.derived) |value| {
-            try jw.objectField("derived");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2150,36 +1531,7 @@ pub const ExtractionRelationEndpoint = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.entity_index) |value| {
-            try jw.objectField("entity_index");
-            try jw.write(value);
-        }
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.label) |value| {
-            try jw.objectField("label");
-            try jw.write(value);
-        }
-        if (self.text) |value| {
-            try jw.objectField("text");
-            try jw.write(value);
-        }
-        if (self.start) |value| {
-            try jw.objectField("start");
-            try jw.write(value);
-        }
-        if (self.end) |value| {
-            try jw.objectField("end");
-            try jw.write(value);
-        }
-        if (self.score) |value| {
-            try jw.objectField("score");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2210,26 +1562,7 @@ pub const ExtractionRelationSchema = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.source) |value| {
-            try jw.objectField("source");
-            try jw.write(value);
-        }
-        if (self.target) |value| {
-            try jw.objectField("target");
-            try jw.write(value);
-        }
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2270,40 +1603,7 @@ pub const ExtractionRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.audio_options) |value| {
-            try jw.objectField("audio_options");
-            try jw.write(value);
-        }
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.schema_version) |value| {
-            try jw.objectField("schema_version");
-            try jw.write(value);
-        }
-        if (self.read_artifact) |value| {
-            try jw.objectField("read_artifact");
-            try jw.write(value);
-        }
-        if (self.documents) |value| {
-            try jw.objectField("documents");
-            try jw.write(value);
-        }
-        if (self.inputs) |value| {
-            try jw.objectField("inputs");
-            try jw.write(value);
-        }
-        try jw.objectField("schema");
-        try jw.write(self.schema);
-        if (self.options) |value| {
-            try jw.objectField("options");
-            try jw.write(value);
-        }
-        if (self.read_cache_dtype) |value| {
-            try jw.objectField("read_cache_dtype");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2335,32 +1635,7 @@ pub const ExtractionResolverOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.similarity_threshold) |value| {
-            try jw.objectField("similarity_threshold");
-            try jw.write(value);
-        }
-        if (self.type_must_match) |value| {
-            try jw.objectField("type_must_match");
-            try jw.write(value);
-        }
-        if (self.min_entity_confidence) |value| {
-            try jw.objectField("min_entity_confidence");
-            try jw.write(value);
-        }
-        if (self.min_relation_confidence) |value| {
-            try jw.objectField("min_relation_confidence");
-            try jw.write(value);
-        }
-        if (self.deduplicate_relations) |value| {
-            try jw.objectField("deduplicate_relations");
-            try jw.write(value);
-        }
-        if (self.track_provenance) |value| {
-            try jw.objectField("track_provenance");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2392,26 +1667,7 @@ pub const ExtractionResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.model_attribution) |value| {
-            try jw.objectField("model_attribution");
-            try jw.write(value);
-        }
-        if (self.schema_version) |value| {
-            try jw.objectField("schema_version");
-            try jw.write(value);
-        }
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2447,40 +1703,7 @@ pub const ExtractionSchema = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.entities) |value| {
-            try jw.objectField("entities");
-            try jw.write(value);
-        }
-        if (self.relations) |value| {
-            try jw.objectField("relations");
-            try jw.write(value);
-        }
-        if (self.classifications) |value| {
-            try jw.objectField("classifications");
-            try jw.write(value);
-        }
-        if (self.structures) |value| {
-            try jw.objectField("structures");
-            try jw.write(value);
-        }
-        if (self.entity_definitions) |value| {
-            try jw.objectField("entity_definitions");
-            try jw.write(value);
-        }
-        if (self.entity_attributes) |value| {
-            try jw.objectField("entity_attributes");
-            try jw.write(value);
-        }
-        if (self.classification_constraints) |value| {
-            try jw.objectField("classification_constraints");
-            try jw.write(value);
-        }
-        if (self.joint_ie) |value| {
-            try jw.objectField("joint_ie");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2508,20 +1731,7 @@ pub const ExtractionSolverDiagnostics = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.classification) |value| {
-            try jw.objectField("classification");
-            try jw.write(value);
-        }
-        if (self.joint_ie) |value| {
-            try jw.objectField("joint_ie");
-            try jw.write(value);
-        }
-        if (self.records) |value| {
-            try jw.objectField("records");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2559,22 +1769,7 @@ pub const ExtractionStructureSchema = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("fields");
-        try jw.write(self.fields);
-        if (self.mode) |value| {
-            try jw.objectField("mode");
-            try jw.write(value);
-        }
-        if (self.anchor) |value| {
-            try jw.objectField("anchor");
-            try jw.write(value);
-        }
-        if (self.occurrence_policy) |value| {
-            try jw.objectField("occurrence_policy");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2828,7 +2023,7 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
 
         pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
             if (source == .null) return .null_value;
-            return .{ .value = try std.json.parseFromValueLeaky(T, allocator, source, options) };
+            return .{ .value = try openApiReadValue(T, allocator, source, options) };
         }
 
         pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -2841,90 +2036,240 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
     };
 }
 
-/// Parse an OpenAPI object without materializing a second JSON tree while
-/// rejecting explicit null for optional properties whose schemas are non-nullable.
-fn openApiParseObject(
-    comptime T: type,
-    comptime openapi_fields: anytype,
-    allocator: std.mem.Allocator,
-    source: anytype,
-    options: std.json.ParseOptions,
-) !T {
-    @setEvalBranchQuota(100_000);
-    const struct_info = @typeInfo(T).@"struct";
-    if (struct_info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
-    if (openapi_fields.len != struct_info.field_names.len) @compileError("OpenAPI object field descriptors must match the generated struct");
-    if (.object_begin != try source.next()) return error.UnexpectedToken;
+// Share the loop across records and the field writer across identical field types.
+// The source record remains borrowed for the duration of this synchronous call.
+const OpenApiWriteField = struct {
+    name: []const u8,
+    offset: usize,
+    emit: *const fn (*std.json.Stringify, []const u8, [*]const u8) std.json.Stringify.Error!void,
 
-    var result: T = undefined;
-    var fields_seen = @as([struct_info.field_names.len]bool, @splat(false));
-    while (true) {
-        var name_token: ?std.json.Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
-        const field_name = switch (name_token.?) {
-            inline .string, .allocated_string => |slice| slice,
-            .object_end => break,
-            else => return error.UnexpectedToken,
+    fn forType(comptime T: type, comptime metadata: anytype) OpenApiWriteField {
+        const Field = @FieldType(T, metadata[1]);
+        return .{
+            .name = "\"" ++ metadata[0] ++ "\"",
+            .offset = @offsetOf(T, metadata[1]),
+            .emit = emitter(Field, metadata[2]),
         };
+    }
 
-        inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
-            if (field_attrs.@"comptime") @compileError("comptime fields are not supported: " ++ @typeName(T) ++ "." ++ field_name_zig);
-            if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
-            if (std.mem.eql(u8, openapi_field[0], field_name)) {
-                openApiFreeAllocatedToken(allocator, name_token.?);
-                name_token = null;
-                if (openapi_field[2] and try source.peekNextTokenType() == .null) return error.UnexpectedToken;
-                if (fields_seen[i]) {
-                    switch (options.duplicate_field_behavior) {
-                        .use_first => {
-                            _ = try std.json.innerParse(Field, allocator, source, options);
-                            break;
-                        },
-                        .@"error" => return error.DuplicateField,
-                        .use_last => {},
-                    }
-                }
-                @field(result, field_name_zig) = try std.json.innerParse(Field, allocator, source, options);
-                fields_seen[i] = true;
-                break;
+    fn emitter(comptime Field: type, comptime omit_null: bool) @FieldType(OpenApiWriteField, "emit") {
+        return struct {
+            fn emit(jw: *std.json.Stringify, name: []const u8, address: [*]const u8) std.json.Stringify.Error!void {
+                const field: *const Field = @ptrCast(@alignCast(address));
+                if (omit_null and field.* == null) return;
+                try jw.objectFieldRaw(name);
+                try jw.write(if (omit_null) field.*.? else field.*);
             }
-        } else {
-            openApiFreeAllocatedToken(allocator, name_token.?);
-            if (options.ignore_unknown_fields) try source.skipValue() else return error.UnknownField;
+        }.emit;
+    }
+};
+
+noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fields: []const OpenApiWriteField) std.json.Stringify.Error!void {
+    try jw.beginObject();
+    for (fields) |field| try field.emit(jw, field.name, record + field.offset);
+    try jw.endObject();
+}
+
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
+    const T = @TypeOf(record.*);
+    const metadata = T.openApiFieldMetadata;
+    if (@TypeOf(jw) == *std.json.Stringify) {
+        const fields = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            var descriptors: [metadata.len]OpenApiWriteField = undefined;
+            for (metadata, 0..) |field, i| descriptors[i] = OpenApiWriteField.forType(T, field);
+            break :blk descriptors;
+        };
+        return openApiWriteFields(jw, @ptrCast(record), &fields);
+    }
+    // Custom writers retain their own error set and formatting.
+    try jw.beginObject();
+    inline for (metadata) |field| {
+        const value = @field(record.*, field[1]);
+        if (!field[2] or value != null) {
+            try jw.objectField(field[0]);
+            try jw.write(if (field[2]) value.? else value);
         }
     }
-    try openApiFillDefaultStructValues(T, openapi_fields, &result, &fields_seen);
+    try jw.endObject();
+}
+
+// Keep one token loop per source type for both complete and streaming input.
+fn OpenApiScanner(comptime Source: type) type {
+    return struct {
+        const ScanError = std.json.ParseError(Source);
+        const Field = struct {
+            name: []const u8,
+            offset: usize,
+            reject_null: bool,
+            read: *const fn (?[*]u8, std.mem.Allocator, *Source, std.json.ParseOptions) ScanError!void,
+        };
+
+        fn reader(comptime F: type) @FieldType(Field, "read") {
+            return struct {
+                fn read(dest: ?[*]u8, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
+                    const value = try std.json.innerParse(F, allocator, source, options);
+                    if (@sizeOf(F) != 0) {
+                        if (dest) |address| {
+                            const field: *F = @ptrCast(@alignCast(address));
+                            field.* = value;
+                        }
+                    }
+                }
+            }.read;
+        }
+
+        noinline fn parse(fields: []const Field, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
+            if (.object_begin != try source.next()) return error.UnexpectedToken;
+            while (true) {
+                const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+                const name = switch (token) {
+                    inline .string, .allocated_string => |slice| slice,
+                    .object_end => break,
+                    else => {
+                        openApiFreeAllocatedToken(allocator, token);
+                        return error.UnexpectedToken;
+                    },
+                };
+                const index: ?usize = for (fields, 0..) |field, i| {
+                    if (std.mem.eql(u8, name, field.name)) break i;
+                } else null;
+                openApiFreeAllocatedToken(allocator, token);
+                const i = index orelse {
+                    if (!options.ignore_unknown_fields) return error.UnknownField;
+                    try source.skipValue();
+                    continue;
+                };
+                const field = fields[i];
+                if (field.reject_null and try source.peekNextTokenType() == .null) return error.UnexpectedToken;
+                const address = dest + field.offset;
+                // Ignored duplicates must still be parsed and validated.
+                const target: ?[*]u8 = if (!seen[i]) address else switch (options.duplicate_field_behavior) {
+                    .use_first => null,
+                    .@"error" => return error.DuplicateField,
+                    .use_last => address,
+                };
+                try field.read(target, allocator, source, options);
+                seen[i] = true;
+            }
+        }
+    };
+}
+
+fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!T {
+    const Scanner = OpenApiScanner(@TypeOf(source.*));
+    const fields = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(T).@"struct";
+        if (info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
+        var descriptors: [info.field_names.len]Scanner.Field = undefined;
+        for (info.field_names, info.field_types, info.field_attrs, openapi_fields, 0..) |name, F, attrs, meta, i| {
+            if (attrs.@"comptime" or !std.mem.eql(u8, name, meta[1])) @compileError("invalid OpenAPI field descriptor");
+            descriptors[i] = .{ .name = meta[0], .offset = @offsetOf(T, name), .reject_null = meta[2], .read = Scanner.reader(F) };
+        }
+        break :blk descriptors;
+    };
+    var result: T = undefined;
+    var seen: [fields.len]bool = @splat(false);
+    try Scanner.parse(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
     return result;
 }
 
-fn openApiParseObjectFromValue(
-    comptime T: type,
-    comptime openapi_fields: anytype,
-    allocator: std.mem.Allocator,
-    source: std.json.Value,
-    options: std.json.ParseOptions,
-) !T {
-    @setEvalBranchQuota(100_000);
-    const struct_info = @typeInfo(T).@"struct";
-    if (struct_info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
-    if (openapi_fields.len != struct_info.field_names.len) @compileError("OpenAPI object field descriptors must match the generated struct");
+// All generated value readers share the same dispatch, including union
+// alternatives. Preserve std.json's optional and tuple semantics.
+inline fn openApiReadValue(comptime T: type, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!T {
+    const optional = @typeInfo(T) == .optional;
+    if (optional and value == .null) return null;
+    const Child = if (optional) @typeInfo(T).optional.child else T;
+    const custom = switch (@typeInfo(Child)) {
+        .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
+        .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
+        else => false,
+    };
+    if (custom) return try Child.jsonParseFromValue(allocator, value, options);
+    if (comptime @typeInfo(Child) == .@"struct") {
+        const info = @typeInfo(Child).@"struct";
+        if (comptime !info.is_tuple and info.layout == .auto and !custom and @sizeOf(Child) != 0) {
+            const fields = comptime blk: {
+                var result: [info.field_names.len]struct { []const u8, []const u8, bool } = undefined;
+                for (info.field_names, 0..) |name, i| result[i] = .{ name, name, false };
+                break :blk result;
+            };
+            return try openApiParseObjectFromValue(Child, fields, allocator, value, options);
+        }
+    }
+    if (comptime @typeInfo(Child) == .pointer) {
+        const ptr = @typeInfo(Child).pointer;
+        const E = ptr.child;
+        if (comptime ptr.size == .slice and ptr.sentinel() == null and E != u8 and @sizeOf(E) != 0) {
+            if (value != .array) return error.UnexpectedToken;
+            const items = value.array.items;
+            const data = try openApiValueArray(.of(E), @sizeOf(E), OpenApiValueField.reader(E), allocator, items, options);
+            return @as([*]E, @ptrCast(data.ptr))[0..items.len];
+        }
+    }
+    return try std.json.innerParseFromValue(Child, allocator, value, options);
+}
+
+// Allocate once and share the element loop across slices with equal alignment.
+noinline fn openApiValueArray(comptime alignment: std.mem.Alignment, stride: usize, read: @FieldType(OpenApiValueField, "read"), allocator: std.mem.Allocator, items: []const std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError![]align(alignment.toByteUnits()) u8 {
+    const len = std.math.mul(usize, stride, items.len) catch return error.OutOfMemory;
+    const bytes = try allocator.alignedAlloc(u8, alignment, len);
+    errdefer allocator.free(bytes);
+    for (items, 0..) |item, i| try read(bytes.ptr + i * stride, allocator, item, options);
+    return bytes;
+}
+
+const OpenApiValueField = struct {
+    name: []const u8,
+    offset: usize,
+    reject_null: bool,
+    read: *const fn ([*]u8, std.mem.Allocator, std.json.Value, std.json.ParseOptions) std.json.ParseFromValueError!void,
+
+    fn reader(comptime Field: type) @FieldType(OpenApiValueField, "read") {
+        return struct {
+            fn read(dest: [*]u8, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
+                const parsed = try openApiReadValue(Field, allocator, value, options);
+                if (@sizeOf(Field) != 0) {
+                    const field: *Field = @ptrCast(@alignCast(dest));
+                    field.* = parsed;
+                }
+            }
+        }.read;
+    }
+};
+
+noinline fn openApiReadValueFields(fields: []const OpenApiValueField, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
     if (source != .object) return error.UnexpectedToken;
-    var result: T = undefined;
-    var fields_seen = @as([struct_info.field_names.len]bool, @splat(false));
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        const field_name = entry.key_ptr.*;
-        inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
-            if (field_attrs.@"comptime") @compileError("comptime fields are not supported: " ++ @typeName(T) ++ "." ++ field_name_zig);
-            if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
-            if (std.mem.eql(u8, openapi_field[0], field_name)) {
-                if (openapi_field[2] and entry.value_ptr.* == .null) return error.UnexpectedToken;
-                @field(result, field_name_zig) = try std.json.innerParseFromValue(Field, allocator, entry.value_ptr.*, options);
-                fields_seen[i] = true;
-                break;
-            }
+        for (fields, 0..) |field, i| {
+            if (!std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
+            if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+            try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+            seen[i] = true;
+            break;
         } else if (!options.ignore_unknown_fields) return error.UnknownField;
     }
-    try openApiFillDefaultStructValues(T, openapi_fields, &result, &fields_seen);
+}
+
+fn openApiParseObjectFromValue(comptime T: type, comptime openapi_fields: anytype, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!T {
+    const fields = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(T).@"struct";
+        if (info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
+        var descriptors: [info.field_names.len]OpenApiValueField = undefined;
+        for (info.field_names, info.field_types, info.field_attrs, openapi_fields, 0..) |name, Field, attrs, meta, i| {
+            if (attrs.@"comptime" or !std.mem.eql(u8, name, meta[1])) @compileError("invalid OpenAPI field descriptor");
+            descriptors[i] = .{ .name = meta[0], .offset = @offsetOf(T, name), .reject_null = meta[2], .read = OpenApiValueField.reader(Field) };
+        }
+        break :blk descriptors;
+    };
+    var result: T = undefined;
+    var seen: [fields.len]bool = @splat(false);
+    try openApiReadValueFields(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
     return result;
 }
 

@@ -30,7 +30,7 @@ from types import SimpleNamespace
 import pytest
 
 import encryption_operation
-from recovery import operation_detached as detached, operations
+from recovery import operation_control, operation_detached as detached, operations
 from recovery.envelope_rotation import (
     control_inventory,
     storage_controls,
@@ -118,6 +118,13 @@ def case(voter, tmp_path, monkeypatch):
         assert command.count("--directory-envelope-root") == 3
         assert "--require-key-descriptors" in command
         assert 0 < int(command[command.index("--timeout") + 1]) <= 60
+        for key in ("memory_bytes", "max_bytes", "max_rows"):
+            option = "--" + key.replace("_", "-")
+            assert int(command[command.index(option) + 1]) == limits[key]
+        assert (
+            float(command[command.index("--controller-deadline") + 1])
+            == operation_control.current().deadline
+        )
         profiles = json.loads(
             command[command.index("--keyring-profiles") + 1].read_bytes()
         )

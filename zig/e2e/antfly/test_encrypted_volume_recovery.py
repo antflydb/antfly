@@ -172,7 +172,8 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     # Reconcile the two retained formats after the writer and archive
     # credentials are gone. Only the recovery keyring is still available.
     copies = []
-    for name, fmt in (("rewrapped.aflite", "aflite"), ("rekey.afe", "afe")):
+    retained = (("rewrapped.aflite", "aflite"), ("rekey.afe", "afe"))
+    for name, fmt in retained:
         with (tmp_path / name).open("rb") as ciphertext:
             digest = hashlib.file_digest(ciphertext, "sha256").hexdigest()
         copies.append(
@@ -202,6 +203,13 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
                         {
                             "id": "cold",
                             "audit": "retained-backup-keys",
+                            "retained_roots": {
+                                str(tmp_path / name): {
+                                    "kind": fmt,
+                                    "refs": [f"fixture:{name}:1"],
+                                }
+                                for name, fmt in retained
+                            },
                             "inventory": manifest.name,
                             "inventory_sha256": hashlib.sha256(
                                 manifest.read_bytes()

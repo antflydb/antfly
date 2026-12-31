@@ -17,6 +17,7 @@
 
 //! Durable evidence from both QuePaxa groups for one ordered split publication.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const placement = @import("initial_placement.zig");
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -297,7 +298,7 @@ pub const Command = struct {
 
     pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
         if (bytes.len > max_bytes) return error.InvalidQuePaxaSplitCutover;
-        const parsed = try std.json.parseFromSlice(Command, alloc, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(Command, alloc, bytes, .{});
         errdefer parsed.deinit();
         try parsed.value.scope.validate();
         try parsed.value.source.validate();

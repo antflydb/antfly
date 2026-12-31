@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const artifacts_mod = @import("../artifacts/mod.zig");
 const catalog_types = @import("../catalog/types.zig");
@@ -212,7 +213,7 @@ pub const Compactor = struct {
 
         const document_entries = try allocBorrowedDocumentEntries(self.alloc, latest_docs);
         defer self.alloc.free(document_entries);
-        std.mem.sort(document_segment_mod.Entry, document_entries, {}, lessDocumentEntry);
+        stable_sort.sort(document_segment_mod.Entry, document_entries, {}, lessDocumentEntry);
 
         const compacted_documents = try document_segment_mod.encodeAlloc(self.alloc, document_entries);
         defer self.alloc.free(compacted_documents);

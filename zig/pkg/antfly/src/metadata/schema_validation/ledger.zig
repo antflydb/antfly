@@ -21,6 +21,7 @@
 //! Signed preparation is retained separately from progress, so restore can
 //! verify the original physical root instead of trusting the first ACK.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const plan_mod = @import("plan.zig");
 const barriers = @import("publication.zig");
@@ -202,7 +203,7 @@ pub fn parseCommand(alloc: A, bytes: []const u8) !ParsedCommand {
         if (manifest_len == 0 or manifest_len > plan_mod.max_bytes * 2 or manifest_len > bytes.len - 48 or input_count == 0 or input_count > barriers.max_owners) return error.InvalidGenerationPublication;
         body = bytes[16..][0..manifest_len];
     }
-    var parsed = std.json.parseFromSlice(Command, alloc, body, .{ .allocate = .alloc_always }) catch |err|
+    var parsed = record_reader.parseFromSlice(Command, alloc, body, .{ .allocate = .alloc_always }) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
     errdefer parsed.deinit();
     var value = parsed.value;
@@ -847,7 +848,7 @@ pub fn begin(alloc: A, txn: anytype, prepared: *const plan_mod.Prepared, prepara
     }
     if (prepared.owners[0].binding.purpose == .foreign_key_source) {
         const parts = try contract.inputParts(inputs[0]);
-        var source = try std.json.parseFromSlice(contract.ForeignKeySource, alloc, parts[3], .{ .ignore_unknown_fields = false });
+        var source = try record_reader.parseFromSlice(contract.ForeignKeySource, alloc, parts[3], .{ .ignore_unknown_fields = false });
         defer source.deinit();
         try @import("dependencies.zig").acquire(alloc, txn, prepared.head, source.value);
     }
@@ -2000,7 +2001,7 @@ const TestContext = struct {
         if (type_bytes) |bytes| try txn.put(type_key, bytes);
         if (plan.sequence_change != null) {
             try txn.delete(sequence_key);
-            var meta = try std.json.parseFromSlice(local.system_catalog_domain.Meta, std.testing.allocator, try txn.get(sequence_meta_key), .{});
+            var meta = try record_reader.parseFromSlice(local.system_catalog_domain.Meta, std.testing.allocator, try txn.get(sequence_meta_key), .{});
             defer meta.deinit();
             meta.value.revision = 3;
             const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, meta.value, .{});

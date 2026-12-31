@@ -17,6 +17,7 @@
 //! adapters dispatch their remaining Call tags here at compile time.
 //! Register a handler once. An unhandled tag fails compilation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const provisioning = @import("catalog_provisioning.zig");
 const protocol = @import("topology_protocol.zig");
 const proof = @import("hybrid_proof.zig");
@@ -117,11 +118,11 @@ pub fn hasNativeDropReservation(a: std.mem.Allocator, command: Command) error{Ou
     const plan = switch (command) {
         .create_restore_job_with_staging => |value| blk: {
             if (!wire.requiresNativeDropSettlement(value.plan_json)) return false;
-            break :blk std.json.parseFromSliceLeaky(Plan, arena.allocator(), value.plan_json, opts) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            break :blk record_reader.parseFromSliceLeaky(Plan, arena.allocator(), value.plan_json, opts) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
         },
         .apply_restore_staging => |bytes| blk: {
             if (!wire.requiresNativeDropSettlement(bytes)) return false;
-            const reservation = std.json.parseFromSliceLeaky(Reservation, arena.allocator(), bytes, opts) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            const reservation = record_reader.parseFromSliceLeaky(Reservation, arena.allocator(), bytes, opts) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
             break :blk reservation.plan;
         },
         else => return false,
@@ -164,7 +165,7 @@ pub fn decoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
         .reserve_native_primary_table => |bytes| {
             const birth = @import("native_primary_birth.zig");
             const fields = struct { restore_source: ?birth.RestoreSource = null };
-            const decoded = std.json.parseFromSlice(fields, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const decoded = record_reader.parseFromSlice(fields, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return protocol.native_primary_restore_reservation_version,
             };
@@ -175,7 +176,7 @@ pub fn decoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
                 protocol.native_primary_birth_version;
         },
         .apply_managed_table_file => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
+            const parsed = record_reader.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return protocol.managed_file_provision_ticket_version,
             };
@@ -189,7 +190,7 @@ pub fn decoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
         .apply_managed_checkpoint_policy => return protocol.managed_checkpoint_pq_version,
         .apply_managed_checkpoint_successor => return protocol.managed_checkpoint_successor_version,
         .apply_managed_replica_cohort => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
+            const parsed = record_reader.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return protocol.managed_cohort_row_bounds_version,
             };
@@ -197,7 +198,7 @@ pub fn decoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
             return parsed.value.requiredVersion();
         },
         .reserve_managed_table => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_table_birth.zig").Pending, a, bytes, .{}) catch |err| switch (err) {
+            const parsed = record_reader.parseFromSlice(@import("managed_table_birth.zig").Pending, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return protocol.managed_sql_reservation_version,
             };
@@ -241,7 +242,7 @@ pub fn enrollNext(svc: anytype, a: std.mem.Allocator, sweep: *@import("managed_t
     defer a.free(bytes);
     const Work = @import("managed_table_birth.zig").EnrollmentWork;
     if (bytes.len > Work.max_encoded_bytes) return error.InvalidCatalogRecord;
-    const parsed = try std.json.parseFromSlice(Work, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Work, a, bytes, .{});
     defer parsed.deinit();
     try @import("catalog_session.zig").validateWorkAuthority(svc, context);
     const request = (try sweep.begin(parsed.value)) orelse return;

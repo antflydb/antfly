@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from recovery import drills, native
+from recovery.evidence import RecoveryDeadlineExceeded
 
 
 def _worker(source):
@@ -123,6 +124,41 @@ def test_expired_worker_is_reaped_with_the_expected_deadline_error(closed):
         native.native_report(
             command, 30, deadline=time.monotonic() + 0.1, memory_bytes=4 << 20
         )
+
+
+def test_dispatch_cannot_reset_remaining_controller_deadline(monkeypatch):
+    clock = [10.0]
+    bounded = native._bounded_report
+
+    def delayed(command, **options):
+        assert options["timeout"] == 2
+        clock[0] = 12.0
+        return bounded(command, **options)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(native, "_bounded_report", delayed)
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *a, **kw: pytest.fail("late command dispatched")
+    )
+    with pytest.raises(TimeoutError, match="native command expired"):
+        native.native_report(["probe"], 30, deadline=12, memory_bytes=4 << 20)
+
+
+def test_overdue_decoded_report_cannot_be_used_as_evidence(monkeypatch):
+    clock = [10.0]
+    decode = json.loads
+
+    def slow(raw, **kwargs):
+        clock[0] = 12.0
+        return decode(raw, **kwargs)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        native, "run_command", lambda *a, **kw: SimpleNamespace(stdout=b"{}")
+    )
+    monkeypatch.setattr(native.json, "loads", slow)
+    with pytest.raises(RecoveryDeadlineExceeded):
+        native.native_report(["probe"], deadline=12, memory_bytes=4 << 20)
 
 
 def test_rejected_report_does_not_expose_diagnostics_or_parse_invalid_evidence():

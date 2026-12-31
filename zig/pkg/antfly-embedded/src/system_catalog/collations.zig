@@ -17,6 +17,7 @@
 //! bound expressions retain immutable identities through rename. This module
 //! does not load providers or claim that a definition is installed durably.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const owners = @import("owners.zig");
 
 pub const max_record_bytes = 16 * 1024;
@@ -99,7 +100,7 @@ pub const Create = struct {
     definition: Definition,
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Create) {
         if (bytes.len > max_record_bytes) return error.InvalidSqlCollationRecord;
-        var parsed = std.json.parseFromSlice(Create, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlCollationRecord;
+        var parsed = record_reader.parseFromSlice(Create, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlCollationRecord;
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;
@@ -176,7 +177,7 @@ pub const Record = struct {
     }
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Record) {
         if (bytes.len > max_record_bytes) return error.InvalidSqlCollationRecord;
-        var parsed = std.json.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlCollationRecord;
+        var parsed = record_reader.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlCollationRecord;
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;

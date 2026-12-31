@@ -16,6 +16,7 @@
 //! One cumulative producer-intake closure submission. An accepted receipt is
 //! not commitment; a qualified observation is state, never legacy drainage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const policy = local.storage_source_producer_policy;
 const Owner = local.storage_transaction_completion.RoutedOwner;
@@ -78,7 +79,7 @@ pub fn decodeRequest(a: A, bytes: []const u8) !Request {
     const owner = raw.value.object.get("owner").?;
     if (owner != .object) return error.InvalidSourceAdmission;
     for ([_][]const u8{ "metadata_group_id", "metadata_incarnation", "namespace", "table_binding", "root_generation", "group_id", "topology_epoch" }) |field| if (!owner.object.contains(field)) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromValue(Request, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromValue(Request, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -102,7 +103,7 @@ pub fn decodeReply(a: A, request: Request, bytes: []const u8) !Reply {
         if (observed != .object) return error.SourceAdmissionCorrupt;
         for ([_][]const u8{ "version", "owner", "cut", "closure" }) |field| if (!observed.object.contains(field)) return error.SourceAdmissionCorrupt;
     }
-    var parsed = std.json.parseFromValue(Reply, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromValue(Reply, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(request, try request.digest(a));
     return parsed.value;

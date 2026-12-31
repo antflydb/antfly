@@ -747,6 +747,7 @@ def test_sdk_strict_pq_retained_field_rotation(require_native, tmp_path, kms):
     shutil.rmtree(source)
     verifier = Path(__file__).resolve().parents[4] / "scripts/verify_retained_backup_keys.py"
     scopes = []
+    approved = {"historical": ("before", "partial"), "current": ("after",)}
     scratch = tmp_path / "audit"
     scratch.mkdir()
 
@@ -786,6 +787,9 @@ def test_sdk_strict_pq_retained_field_rotation(require_native, tmp_path, kms):
                     id=scope,
                     audit="retained-backup-keys",
                     scope=dict(repository_roots=[], directory_envelope_roots=[]),
+                    retained_roots={
+                        str(tmp_path / f"{ref}.afe"): dict(kind="managed_afe", refs=[ref]) for ref in approved[scope]
+                    },
                     inventory=inventory.name,
                     inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
                     report=report.name,
@@ -982,13 +986,16 @@ def _resume_migration(kms, monkeypatch, path, source: Path, secret: bytes, optio
     assert set(calls[before:]) == {("TrentService.Decrypt", key) for key in (BACKUP, RECOVERY)}
 
 
-@pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published"])
+_REWRAP_FAILURES = ("before-copy", "staged", "cancel-staged", "verify-staged", "published")
+
+
+@pytest.mark.parametrize("failure", _REWRAP_FAILURES)
 def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path, kms, kms_reject, failure):
     _managed_rewrap(tmp_path, kms, kms_reject, failure)
 
 
 @pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
-@pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published"])
+@pytest.mark.parametrize("failure", _REWRAP_FAILURES)
 def test_sdk_strict_pq_managed_rewrap(require_native, tmp_path, kms, kms_reject, failure, monkeypatch):
     _managed_rewrap(tmp_path, kms, kms_reject, failure, strict_env=monkeypatch)
 
@@ -1085,12 +1092,16 @@ else:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         rejected = []
+        # A new candidate is mounted, then its generation dependencies are
+        # reauthenticated before the catalog changes. Fence release checks
+        # the live provider again on the published successor.
+        fail_on_open = {"verify-staged": 2, "published": 3}.get(failure, 1)
 
         def reject_staged_open(operation, key_id):
             if operation == "TrentService.Decrypt" and key_id == RECOVERY:
                 if candidate := next(files.glob(f"{policy['table_id']}-*.aflite"), None):
                     rejected.append(candidate)
-                    return len(rejected) >= (2 if published else 1)
+                    return len(rejected) >= fail_on_open
             return False
 
         if before_copy:
@@ -1110,7 +1121,7 @@ else:
         candidate = files / f"{policy['table_id']}-{suffix}.aflite"
         inode = None
         if not before_copy:
-            assert rejected and all(entry == candidate for entry in rejected)
+            assert rejected == [candidate] * fail_on_open
             inode = candidate.stat().st_ino
         kms_reject.clear()
 

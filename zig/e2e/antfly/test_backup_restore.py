@@ -13848,7 +13848,15 @@ def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
         ]
         assert all(row["status"] == "requires_key" for row in cold["copies"])
         manifest = _check_voter_fleet(
-            inventory, [], cold, [active], 1, transfer_scope=report["transfer_scope"]
+            inventory,
+            [],
+            cold,
+            [active],
+            1,
+            transfer_scope=report["transfer_scope"],
+            retained_roots={
+                str(root): dict(kind="raft_transfers", refs=sorted(entries))
+            },
         )
         (scope,) = manifest["scopes"]
         resources = scope["resources"]
@@ -13871,19 +13879,24 @@ def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
             patch.syspath_prepend(str(scripts))
             import verify_key_retirement_evidence as fleet
 
-        def replay(receipt):
+        def replay(receipt, refs):
             scan = fleet.FleetEvidence({active})
-            fleet.match_local_inventory(
-                inventory.read_bytes(),
-                receipt,
-                inventory_dir=inventory.parent,
-                snapshot_paths=scan.snapshot_paths,
-                require_voter_controls=True,
-            )
             entry = {
                 "audit": fleet.LOCAL,
                 "scope": {"repository_roots": [], "directory_envelope_roots": []},
+                "inventory": inventory,
+                "inventory_sha256": receipt["inventory_sha256"],
+                "key_dependency_version": 1,
+                "retained_roots": {
+                    str(root): dict(kind="raft_transfers", refs=sorted(refs))
+                },
             }
+            fleet.match_inventory(
+                entry,
+                receipt,
+                inventory.read_bytes(),
+                snapshot_paths=scan.snapshot_paths,
+            )
             result = {}
             mounts = fleet.MountedGenerations()
             fleet.check_local_mounts(
@@ -13895,7 +13908,7 @@ def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
             )
             return mounts
 
-        verified = replay(cold)
+        verified = replay(cold, entries)
         extra = retained / f"{secrets.token_hex(32)}.snap"
         # An independent file leaves the original inode's link count intact.
         shutil.copyfile(current, extra)
@@ -13905,7 +13918,7 @@ def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
         with pytest.raises(ValueError, match="mounted snapshot changed"):
             verified.check()
         with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
-            replay(cold)
+            replay(cold, entries)
 
         # Releasing the active name leaves the retained dependency intact.
         extra.unlink()
@@ -13917,7 +13930,9 @@ def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
         ]
         (remaining,) = held_only["copies"]
         assert remaining["ref"] == "held" and remaining["status"] == "requires_key"
-        replay(held_only)
+        with pytest.raises(ValueError, match="retained roots differ"):
+            replay(held_only, entries)
+        replay(held_only, ["held"])
 
         link.rename(held)
         inventory.write_bytes(detached)
@@ -14215,6 +14230,7 @@ def _check_voter_fleet(
     expected,
     *,
     transfer_scope=None,
+    retained_roots=None,
     lost_scope=None,
     rotated=False,
     rotation_pins=(),
@@ -14276,6 +14292,7 @@ def _check_voter_fleet(
                             else {}
                         ),
                         "key_dependency_version": 1,
+                        "retained_roots": retained_roots or {},
                         **(
                             {"raft_snapshot_transfer_scopes": [transfer_scope]}
                             if transfer_scope
@@ -16749,6 +16766,44 @@ def test_session_probe_closes_without_another_command(monkeypatch, persistent, o
     db.close.assert_called_once_with()
 
 
+def _session_probe_errors(log):
+    # Only fixed labels and bounded engine error names may leave the volume.
+    phases = (
+        ("QuePaxa metadata work ownership deferred", "ownership"),
+        ("QuePaxa catalog checkpoint maintenance deferred", "checkpoint"),
+        ("catalog session maintenance deferred", "maintenance"),
+        ("transaction session proposal outcome unavailable", "publication"),
+        ("scoped SQL admission failure", "admission"),
+        ("SQL terminal cleanup pending", "cleanup"),
+        ("SQL failure cleanup requires connection retirement", "retirement"),
+    )
+    errors = []
+    for line in log.splitlines():
+        if match := re.search(
+            r"\b(?:err|error|class)=([A-Za-z][A-Za-z0-9_]{0,95})\b", line
+        ):
+            stage = next((name for prefix, name in phases if prefix in line), "other")
+            errors.append((stage, match[1]))
+    return errors[-8:]
+
+
+def test_session_probe_errors_omit_query_and_client_data():
+    lines = ["client=sensitive err=DeadlineExceeded"] * 9
+    lines += [
+        "warn: QuePaxa metadata work ownership deferred err=QuorumUnavailable",
+        "warn: transaction session proposal outcome unavailable err=Timeout query=sensitive",
+        "warn: SQL terminal cleanup pending outcome=aborted err=Canceled",
+        "transaction_session_error=Ignored",
+        "err=" + "A" * 97,
+    ]
+    assert _session_probe_errors("\n".join(lines)) == [
+        *(("other", "DeadlineExceeded") for _ in range(5)),
+        ("ownership", "QuorumUnavailable"),
+        ("publication", "Timeout"),
+        ("cleanup", "Canceled"),
+    ]
+
+
 def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity=False):
     from encrypted_volumes import encrypted_image
 
@@ -16801,17 +16856,14 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                         # bounded error names, without SQL or client data.
                         now = time.monotonic_ns()
                         failures = [
-                            re.findall(
-                                r"\b(?:err|error|class)=([A-Za-z][A-Za-z0-9_]{0,95})\b",
-                                _read_log_tail(log),
-                            )[-8:]
+                            _session_probe_errors(_read_log_tail(log))
                             for log in cluster.metadata_log_paths
                         ]
                         exc.add_note(
                             f"{backend} {phase} took {(now - phase_start) // 1_000_000} ms "
                             f"after {len(denials)} denials, {len(admissions)} admissions, "
                             f"{(now - started) // 1_000_000} ms elapsed, "
-                            f"voter errors {failures}"
+                            f"client voter {connections[-1][1]}, voter errors {failures}"
                         )
                         raise
 
@@ -19875,6 +19927,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     live_stores,
                     profiles,
                     restored_group,
+                    archive=exported,
                     table=table,
                     topology=restored_topology,
                     documents=documents,
@@ -20286,6 +20339,12 @@ def _check_archive_only_retirement(tmp_path, retiring, probe, issued):
                 "id": "archives",
                 "key_dependency_version": 1,
                 "audit": "retained-backup-keys",
+                "retained_roots": {
+                    str(tmp_path / "multi.afe"): {
+                        "kind": "native_primary_afe",
+                        "refs": ["multi-native"],
+                    }
+                },
                 "scope": {"repository_roots": [], "directory_envelope_roots": []},
                 "inventory": inventory.name,
                 "inventory_sha256": file_sha256(inventory).hex(),
@@ -20765,6 +20824,7 @@ def _check_voter_retirement(
     profiles,
     group,
     *,
+    archive,
     table,
     topology,
     documents,
@@ -20839,6 +20899,12 @@ def _check_voter_retirement(
         "id": "tables",
         "key_dependency_version": 1,
         "audit": "retained-backup-keys",
+        "retained_roots": {
+            str(archive.resolve()): {
+                "kind": "native_primary_afe",
+                "refs": ["retained-native:1"],
+            }
+        },
         "scope": {
             "repository_roots": [],
             "directory_envelope_roots": [str(root) for root in roots],

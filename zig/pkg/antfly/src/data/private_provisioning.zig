@@ -16,6 +16,7 @@
 //! Private placement proof validation. Results are request-arena owned and
 //! never enter the public routing snapshot cache.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const staging = @import("../metadata/restore_staging.zig");
 const tables = @import("../metadata/table_manager.zig");
 var private_cut_diagnostic_stages: std.atomic.Value(u8) = .init(0);
@@ -110,7 +111,7 @@ pub fn validate(alloc: std.mem.Allocator, public_tables: []const tables.TableRec
     defer seen_groups.deinit(alloc);
     for (projection.jobs_json) |bytes| {
         if (bytes.len > staging.max_encoded_bytes) return error.InvalidRestoreStaging;
-        var parsed = try std.json.parseFromSlice(staging.Job, alloc, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(staging.Job, alloc, bytes, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         try parsed.value.validateRetained(alloc);
         // All owners in this job share the binding map for the lifetime of

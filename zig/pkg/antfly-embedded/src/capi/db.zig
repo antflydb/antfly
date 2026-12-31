@@ -25,6 +25,7 @@ const write_stage_profile = @import("../storage/write_stage_profile.zig");
 pub const testMaintenanceCaptureAdmission = @import("lite_connection.zig").testMaintenanceCaptureAdmission;
 pub const testPathReplacementAdmission = @import("lite_connection.zig").testPathReplacementAdmission;
 pub const std = handles.std;
+const record_reader = @import("antfly-json").records;
 pub const builtin = handles.builtin;
 pub const local_write = handles.local_write;
 pub const capi = handles.capi;
@@ -1231,6 +1232,46 @@ pub const HandleGuard = struct {
         return true;
     }
 
+    /// Legacy ID searches stamp the current primary identity and cannot
+    /// select an older published cut. Catch up only the requested projection
+    /// before stamping. Never replay through a Lite reader slot or change an
+    /// explicit caller pin. A lease-backed request owns its own admission.
+    fn prepareStampedIndexRead(self: *HandleGuard, ptr: ?*anyopaque, index: ?[]const u8, pinned: ?u64) ?capi.ErrorCode {
+        const name = index orelse return null;
+        if (name.len == 0 or pinned != null or self.handle.readable_lease_hook != null or self.handle.open_mode != .writer) return null;
+        if (self.connection) |connection| if (connection.options.open_mode != .writer) return null;
+        const current = self.handle.database();
+        if (current.open_mode != .writer) return null;
+        const target = current.core.nextDerivedSequence();
+        if (target == 0) return null;
+        if (current.executor.appliedSequence(name)) |applied| {
+            if (applied >= target) return null;
+        } else if (current.executor.hasWorkers()) return null;
+
+        // Use a single admission window, including any wait to reacquire
+        // the writer lease. A spent budget must never initiate maintenance.
+        const budget: i96 = @min(self.admission_budget_ns orelse std.time.ns_per_s, std.time.ns_per_s);
+        if (budget <= 0) return capi.mapError(error.IndexRebuilding);
+        const until = std.Io.Clock.awake.now(handleLockIo()).nanoseconds + budget;
+        if (self.read_slot) {
+            self.admission_budget_ns = budget;
+            self.suspendQuery();
+            if (!self.resumeAccess(ptr, .maintain)) return capi.mapError(error.InvalidArgument);
+            if (self.entry_error) |code| return code;
+        }
+        // Reentry can refresh the foreground root. Never retain the earlier
+        // database or index across the handoff.
+        const database = self.handle.database();
+        const remaining = until - std.Io.Clock.awake.now(handleLockIo()).nanoseconds;
+        if (remaining <= 0) return capi.mapError(error.IndexRebuilding);
+        const deadline = database.backend_runtime.monotonicClock().nowRealtimeNs() +| @as(u64, @intCast(remaining));
+        _ = database.waitForCurrentIndexTargets(&.{name}, deadline) catch |err| return capi.mapError(switch (err) {
+            error.DerivedWorkerPaused, error.EnrichmentWaitTimeout => error.IndexRebuilding,
+            else => err,
+        });
+        return null;
+    }
+
     pub fn leave(self: HandleGuard) void {
         self.leaveWithRegistry(true);
     }
@@ -1279,11 +1320,7 @@ pub const HandleGuard = struct {
                     const store = connection.current.?.owned_lite_backend.?.native_docstore.?;
                     connection.owner.writer_lane.checkin(connection, store);
                 }
-                if (guard.entry_error == null) {
-                    if (connection.current) |root| {
-                        if (root.owned_lite_backend.?.native_docstore.?.file.activeCheckpoint().commit_sequence != guard.entry_sequence) connection.notifyMutation();
-                    }
-                }
+                if (guard.entry_error == null) connection.notifyLaneMutation(guard.lane_pinned_root.?, guard.entry_sequence);
                 if (!guard.writer_lane_released) connection.mutex.unlock(io);
                 // Unpin last: this call's own durability wait (if any) has
                 // already resolved by the time `leave`/`leaveWithRegistry`
@@ -2859,7 +2896,7 @@ pub fn decodeBatchWritesRequest(alloc: Allocator, request_json: []const u8) ![]d
         },
     };
 
-    var parsed = try std.json.parseFromSlice(Request, alloc, request_json, .{});
+    var parsed = try record_reader.parseFromSlice(Request, alloc, request_json, .{});
     defer parsed.deinit();
 
     const writes = try alloc.alloc(db_mod.types.BatchWrite, parsed.value.writes.len);
@@ -4735,7 +4772,7 @@ pub fn antfly_db_backup_json(handle_ptr: ?*anyopaque, options: capi.Slice, out_b
     var out = std.ArrayList(u8).empty;
     defer out.deinit(handle.alloc);
     const Request = struct { tables: ?[]const []const u8 = null };
-    const request = std.json.parseFromSlice(Request, handle.alloc, options.bytes(), .{}) catch |err| return capi.mapError(err);
+    const request = record_reader.parseFromSlice(Request, handle.alloc, options.bytes(), .{}) catch |err| return capi.mapError(err);
     defer request.deinit();
     @import("database_backup.zig").exportTables(handle, &out, request.value.tables) catch |err| return capi.mapError(err);
     const bytes = out.toOwnedSlice(handle.alloc) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -4786,7 +4823,7 @@ fn exportArchiveFile(handle_ptr: ?*anyopaque, output: []const u8, protection: Ar
     const handle = guard.handle;
     @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
     const Request = struct { tables: ?[]const []const u8 = null };
-    const request = std.json.parseFromSlice(Request, handle.alloc, if (options.len == 0) "{}" else options.bytes(), .{}) catch |err| return capi.mapError(err);
+    const request = record_reader.parseFromSlice(Request, handle.alloc, if (options.len == 0) "{}" else options.bytes(), .{}) catch |err| return capi.mapError(err);
     defer request.deinit();
     const backup = @import("database_backup.zig");
     switch (protection) {
@@ -6832,7 +6869,7 @@ pub fn antfly_db_memory_json(
     capi.clearLastError();
     const out = out_buf orelse return capi.mapErrorContext(error.InvalidArgument, "memory: output pointer must not be null");
     out.* = .{};
-    var parsed = std.json.parseFromSlice(@import("memory.zig").Request, std.heap.c_allocator, request_json.bytes(), .{ .ignore_unknown_fields = false }) catch |err| return capi.mapError(err);
+    var parsed = record_reader.parseFromSlice(@import("memory.zig").Request, std.heap.c_allocator, request_json.bytes(), .{ .ignore_unknown_fields = false }) catch |err| return capi.mapError(err);
     defer parsed.deinit();
     const access: HandleAccess = if (@import("../memory/service.zig").mutates(parsed.value.action)) .exclusive else .read;
     var guard = enterHandle(handle_ptr, access) orelse return capi.mapErrorContext(error.InvalidArgument, "memory: invalid database handle");
@@ -7346,7 +7383,7 @@ pub fn antfly_db_set_split_state_json(
         started_at: u64,
         original_range_end_b64: []const u8,
     };
-    var parsed = std.json.parseFromSlice(ParsedState, handle.alloc, state_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(ParsedState, handle.alloc, state_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const split_key = decodeBase64Alloc(handle.alloc, parsed.value.split_key_b64) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer handle.alloc.free(split_key);
@@ -7579,7 +7616,7 @@ pub fn antfly_db_scan_json(
         include_all_fields: bool = true,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     const from_key = decodeBase64Alloc(handle.alloc, parsed.value.from_key_b64) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -7652,7 +7689,7 @@ pub fn antfly_db_scan_hashes(
         include_all_fields: bool = true,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     const from_key = decodeBase64Alloc(handle.alloc, parsed.value.from_key_b64) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -7862,7 +7899,7 @@ pub fn requestLooksLikePublicQueryJson(alloc: Allocator, bytes: []const u8) !boo
     // Only the legacy search envelope requires a top-level mode. Nested
     // property names and text values have no bearing on dispatch.
     const raw = @import("antfly-json").rawAtPath(bytes, "mode", '.') catch {
-        const envelope = try std.json.parseFromSlice(struct { mode: ?[]const u8 = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
+        const envelope = try record_reader.parseFromSlice(struct { mode: ?[]const u8 = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer envelope.deinit();
         return envelope.value.mode == null;
     };
@@ -7948,6 +7985,18 @@ pub fn searchPublicQueryJson(
     request_json: capi.Slice,
     out_buf: *capi.Buffer,
 ) capi.ErrorCode {
+    return searchPublicQueryAttempt(handle, table_name, request_json, out_buf, false) orelse unreachable;
+}
+
+/// Null means that storage admitted no statement. All request allocations,
+/// including any table-local bindings, are gone before releasing the gate.
+fn searchPublicQueryAttempt(
+    handle: *Handle,
+    table_name: []const u8,
+    request_json: capi.Slice,
+    out_buf: *capi.Buffer,
+    wait_for_publication: bool,
+) ?capi.ErrorCode {
     capi.clearLastError();
     query_api.validateStoragePublicQueryRequestWithOptions(handle.alloc, request_json.bytes(), .{ .relation_aggregations = true }) catch |err| return capi.mapError(err);
     // `linked_storage` says this compiled library links the full storage
@@ -8005,14 +8054,24 @@ pub fn searchPublicQueryJson(
         // A standalone Lite read owns its primary and index identity.
         // Stamping the latest identity before admission can disqualify a
         // compatible earlier publication while replay is behind.
-        fn local(h: *Handle, request: *db_mod.types.SearchRequest) !?Result {
+        fn local(h: *Handle, request: *db_mod.types.SearchRequest, wait: bool) !?Result {
             if (h.readable_lease_hook != null or h.owned_lite_backend == null) return null;
             if (request.read_mode != null and request.read_mode != .published and request.read_mode != .at_least) return null;
             if (request.relation_aggregations_json.len != 0) return null;
             var probe = request.*;
             if (probe.read_mode == null) probe.read_mode = .published;
             try h.prepareSearchRequest(probe);
-            var captured = h.database().searchWithCapturedRequest(h.alloc, probe) catch |err| switch (err) {
+            // A pinned, explicit or provider-backed request has its own
+            // deadline and visibility contract. Never silently reinterpret it.
+            const may_wait = wait and request.read_mode == null and
+                request.minimum_revision == null and request.identity_read_generation == null and
+                request.execution_deadline_ns == null and request.cancellation == null and
+                request.dense == null and request.dense_queries.len == 0 and request.sparse == null and
+                request.sparse_queries.len == 0 and request.graph_queries.len == 0;
+            var captured = (if (may_wait)
+                h.database().searchWithLiteAdmission(h.alloc, probe)
+            else
+                h.database().searchWithCapturedRequest(h.alloc, probe)) catch |err| switch (err) {
                 error.UnsupportedQueryRequest => if (request.read_mode == null) return null else return err,
                 else => return err,
             };
@@ -8039,7 +8098,10 @@ pub fn searchPublicQueryJson(
             return .{ .search = search, .meta = .{ .aggregation_results = aggregations } };
         }
     };
-    var result = (DbSearchQuery.local(handle, &owned.req) catch |err| return capi.mapError(err)) orelse
+    var result = (DbSearchQuery.local(handle, &owned.req, wait_for_publication) catch |err| switch (err) {
+        error.LiteRankedAdmissionPending => return null,
+        else => return capi.mapError(err),
+    }) orelse
         (runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err));
     defer result.search.deinit();
     defer result.meta.deinit(handle.alloc);
@@ -8225,7 +8287,7 @@ const PreparedEmbeddedSql = struct {
     fn init(budget: *EmbeddedSqlBudget, request_json: []const u8) !PreparedEmbeddedSql {
         if (request_json.len > @import("sql.zig").runtime.resource_limits.request_bytes) return error.SqlRequestTooLarge;
         const a = budget.allocator();
-        var parsed = std.json.parseFromSlice(EmbeddedSqlRequest, a, request_json, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
+        var parsed = record_reader.parseFromSlice(EmbeddedSqlRequest, a, request_json, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
             if (err == error.OutOfMemory) {
                 // A request-local program limit is distinct from shared
                 // preparation pressure (or a backing allocator failure).
@@ -8408,16 +8470,52 @@ pub fn antfly_db_search_json(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_json), .{ .name = "antfly_db_search_json" }), .{ handle_ptr, request_json, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
-    if (guard.entry_error) |code| {
-        guard.leave();
-        return capi.ensureError(code, @src().fn_name);
+    const entry = HandleEntry.capture(handle_ptr) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    defer entry.release();
+    const io = handleLockIo();
+    const clock = std.Io.Clock.awake;
+    var deadline: ?i96 = null;
+    var backoff: i96 = std.time.ns_per_ms;
+    while (true) {
+        const budget = if (deadline) |end| end - clock.now(io).nanoseconds else null;
+        if (budget != null and budget.? <= 0) return capi.mapError(error.IndexRebuilding);
+        {
+            var guard = enterWithAdmissionBudget(entry, handle_ptr, .read, .read_only, true, budget).?;
+            defer guard.leaveAccess();
+            if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
+            const handle = guard.handle;
+            if (!(requestLooksLikePublicQueryJson(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err)))
+                return searchInternalQueryJson(handle_ptr, &guard, request_json, out_buf);
+
+            const wait = if (guard.connection) |connection|
+                connection.options.profile == .native and connection.options.open_mode == .writer
+            else
+                false;
+            if (wait and @import("antfly_platform").env.getenv("ANTFLY_BENCH_QUERY_PROFILE") != null) {
+                const connection = guard.connection.?;
+                const root = connection.current.?;
+                const file = &root.owned_lite_backend.?.native_docstore.?.file;
+                std.log.info("antfly_bench_ranked phase=admit runtime={} committed={} durable={} index_changed={} maintenance={} pending_refresh={}", .{
+                    root.lite_runtime_sequence, file.committedSequence(), file.durableSequence(), file.indexCatalogChangedAfter(root.lite_runtime_sequence), connection.owner.maintenance_turn_root != null, connection.owner.foreground_runtime_stale,
+                });
+            }
+            if (searchPublicQueryAttempt(handle, handle.selected_table_name orelse "docs", request_json, out_buf, wait)) |code| return code;
+            // Selection failed before evaluation. Drop the runtime and
+            // reader slot for publication, keeping only the registry pin.
+            // Follow the one-second ranked admission limit, shortened by
+            // the remaining connection budget. No fresh budget on reentry.
+            const allowance = @min(guard.admission_budget_ns orelse std.time.ns_per_s, std.time.ns_per_s);
+            deadline = @min(deadline orelse std.math.maxInt(i96), clock.now(io).nanoseconds + allowance);
+        }
+        const left = deadline.? - clock.now(io).nanoseconds;
+        if (left <= 0) return capi.mapError(error.IndexRebuilding);
+        io.sleep(.fromNanoseconds(@min(backoff, left)), .awake) catch |err| return capi.mapError(err);
+        backoff = @min(backoff * 2, 16 * std.time.ns_per_ms);
     }
-    defer guard.leave();
-    const handle = guard.handle;
-    if (requestLooksLikePublicQueryJson(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err)) {
-        return searchPublicQueryJson(handle, handle.selected_table_name orelse "docs", request_json, out_buf);
-    }
+}
+
+fn searchInternalQueryJson(handle_ptr: ?*anyopaque, guard: *HandleGuard, request_json: capi.Slice, out_buf: *capi.Buffer) capi.ErrorCode {
+    const allocator = guard.lock_handle.alloc;
     const Request = struct {
         mode: []const u8,
         index_name: []const u8 = "",
@@ -8442,12 +8540,12 @@ pub fn antfly_db_search_json(
         identity_read_generation: ?u64 = null,
         aggregations: []const JsonSearchAggregationRequest = &.{},
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| {
+    var parsed = record_reader.parseFromSlice(Request, allocator, request_json.bytes(), .{}) catch |err| {
         return capi.mapError(err);
     };
     defer parsed.deinit();
 
-    var query_arena = std.heap.ArenaAllocator.init(handle.alloc);
+    var query_arena = std.heap.ArenaAllocator.init(allocator);
     defer query_arena.deinit();
     const query_alloc = query_arena.allocator();
 
@@ -8503,6 +8601,8 @@ pub fn antfly_db_search_json(
         return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": search mode must be full_text, dense, or sparse");
     }
 
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, req.identity_read_generation)) |code| return code;
+    const handle = guard.handle;
     var result = runAtStampedGeneration(handle, &req, LocalSearchQuery{}) catch |err| return capi.mapError(err);
     defer result.deinit();
 
@@ -8591,14 +8691,15 @@ pub fn antfly_db_search_dense(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense), .{ .name = "antfly_db_search_dense" }), .{ handle_ptr, index_name, vector_ptr, vector_len, k, limit, offset, out_result });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
     if (vector_ptr == null or vector_len == 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": query vector must be nonempty and have a non-null pointer");
+    if (guard.prepareStampedIndexRead(handle_ptr, index_name.bytes(), null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(index_name.bytes(), vector_ptr.?[0..vector_len], k, limit, offset) catch |err| return capi.mapError(err);
     const identity_read_generation = currentIdentityReadGenerationForHandle(handle, null) catch |err| return capi.mapError(err);
 
@@ -8625,14 +8726,15 @@ pub fn antfly_db_search_dense_profile(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense_profile), .{ .name = "antfly_db_search_dense_profile" }), .{ handle_ptr, index_name, vector_ptr, vector_len, k, limit, offset, out_profile });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
     if (vector_ptr == null or vector_len == 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": query vector must be nonempty and have a non-null pointer");
+    if (guard.prepareStampedIndexRead(handle_ptr, index_name.bytes(), null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(index_name.bytes(), vector_ptr.?[0..vector_len], k, limit, offset) catch |err| return capi.mapError(err);
 
     var profiled = searchDenseOwnedProfiled(handle, index_name.bytes(), vector_ptr.?[0..vector_len], k, limit, offset) catch |err| return capi.mapError(err);
@@ -8709,16 +8811,18 @@ pub fn antfly_db_search_dense_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense_wire), .{ .name = "antfly_db_search_dense_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeDenseRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeDenseRequest(handle.alloc, &req);
+    var req = search_wire.decodeDenseRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeDenseRequest(allocator, &req);
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(req.index_name, req.vector, req.k, req.limit, req.offset) catch |err| return capi.mapError(err);
 
     const identity_read_generation = currentIdentityReadGenerationForHandle(handle, null) catch |err| return capi.mapError(err);
@@ -8744,16 +8848,18 @@ pub fn antfly_db_search_dense_wire_profile(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense_wire_profile), .{ .name = "antfly_db_search_dense_wire_profile" }), .{ handle_ptr, request_buf, out_buf, out_profile });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeDenseRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeDenseRequest(handle.alloc, &req);
+    var req = search_wire.decodeDenseRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeDenseRequest(allocator, &req);
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(req.index_name, req.vector, req.k, req.limit, req.offset) catch |err| return capi.mapError(err);
 
     const profiled = searchDenseWireOwnedProfiled(handle, request_buf.bytes()) catch |err| return capi.mapError(err);
@@ -8799,12 +8905,14 @@ pub fn antfly_db_search_text_match(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_match), .{ .name = "antfly_db_search_text_match" }), .{ handle_ptr, index_name, field, text, limit, offset, out_result });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
+    const selected = if (index_name.len == 0) tables_api.default_full_text_index_name else index_name.bytes();
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
     const handle = guard.handle;
     var owned = searchTextMatchOwned(handle, index_name.bytes(), field.bytes(), text.bytes(), "", 1.0, limit, offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8844,16 +8952,19 @@ pub fn antfly_db_search_text_match_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_match_wire), .{ .name = "antfly_db_search_text_match_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeTextMatchRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeTextMatchRequest(handle.alloc, &req);
+    var req = search_wire.decodeTextMatchRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeTextMatchRequest(allocator, &req);
+    const selected = if (req.index_name.len == 0) tables_api.default_full_text_index_name else req.index_name;
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
+    const handle = guard.handle;
 
     var owned = searchTextMatchOwned(handle, req.index_name, req.field, req.text, req.analyzer, req.boost, req.limit, req.offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8870,16 +8981,19 @@ pub fn antfly_db_search_text_term_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_term_wire), .{ .name = "antfly_db_search_text_term_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeTextTermRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeTextTermRequest(handle.alloc, &req);
+    var req = search_wire.decodeTextTermRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeTextTermRequest(allocator, &req);
+    const selected = if (req.index_name.len == 0) tables_api.default_full_text_index_name else req.index_name;
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
+    const handle = guard.handle;
 
     var owned = searchTextTermOwned(handle, req.index_name, req.field, req.text, req.boost, req.limit, req.offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8896,16 +9010,19 @@ pub fn antfly_db_search_text_match_phrase_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_match_phrase_wire), .{ .name = "antfly_db_search_text_match_phrase_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeTextMatchPhraseRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeTextMatchPhraseRequest(handle.alloc, &req);
+    var req = search_wire.decodeTextMatchPhraseRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeTextMatchPhraseRequest(allocator, &req);
+    const selected = if (req.index_name.len == 0) tables_api.default_full_text_index_name else req.index_name;
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
+    const handle = guard.handle;
 
     var owned = searchTextMatchPhraseOwned(handle, req.index_name, req.field, req.text, req.analyzer, req.fuzziness, req.auto, req.boost, req.limit, req.offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8922,13 +9039,13 @@ pub fn antfly_db_search_hits_json(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_hits_json), .{ .name = "antfly_db_search_hits_json" }), .{ handle_ptr, request_json, out_result });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
     const Request = struct {
         mode: []const u8,
         index_name: []const u8 = "",
@@ -8948,13 +9065,13 @@ pub fn antfly_db_search_hits_json(
         identity_read_generation: ?u64 = null,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, allocator, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     if (parsed.value.include_stored) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": ID-only search does not support include_stored");
     if (!std.mem.eql(u8, parsed.value.return_mode, "parent")) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": ID-only search requires return_mode parent");
 
-    var query_arena = std.heap.ArenaAllocator.init(handle.alloc);
+    var query_arena = std.heap.ArenaAllocator.init(allocator);
     defer query_arena.deinit();
     const query_alloc = query_arena.allocator();
 
@@ -8991,6 +9108,8 @@ pub fn antfly_db_search_hits_json(
         return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": hit-only search mode must be full_text or sparse");
     }
 
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, req.identity_read_generation)) |code| return code;
+    const handle = guard.handle;
     var result = runAtStampedGeneration(handle, &req, LocalSearchQuery{}) catch |err| return capi.mapError(err);
     defer result.deinit();
     if (result.graph_results.len > 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": ID-only search cannot return graph result documents");
@@ -9528,7 +9647,7 @@ pub fn antfly_db_execute_graph_queries_json(
         identity_read_generation: ?u64 = null,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     if (parsed.value.identity_read_generation == null) {
@@ -9597,7 +9716,7 @@ pub fn antfly_db_aggregate_hits_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    var parsed = std.json.parseFromSlice(JsonAggregateHitsRequest, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(JsonAggregateHitsRequest, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     if (parsed.value.hit_ids_b64.len > 0 and parsed.value.identity_read_generation == null) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": hit IDs require identity_read_generation");
@@ -9868,7 +9987,7 @@ pub fn antfly_db_render_resolver_key_json(handle_ptr: ?*anyopaque, resolver_name
         if (!std.mem.eql(u8, cfg.name, resolver_name.bytes())) continue;
         if (@import("../storage/db/resolver_domain.zig").isShared(cfg.candidate_key_prefix)) return capi.mapErrorContext(error.InvalidArgument, "shared resolution requires a source record");
         const Mention = struct { text: []const u8, label: []const u8, local_id: []const u8 = "query" };
-        var parsed = std.json.parseFromSlice(Mention, handle.alloc, mention_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver mention JSON");
+        var parsed = record_reader.parseFromSlice(Mention, handle.alloc, mention_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver mention JSON");
         defer parsed.deinit();
         const resolver_lib = @import("antfly_resolver");
         const routing = @import("../storage/db/resolution_runtime.zig");
@@ -10077,7 +10196,7 @@ fn curateResolverWithProposals(handle: *Handle, name: []const u8, request_json: 
     if (manifest.pending_id != null) return error.ResolverCurationConflict;
     const pure = @import("antfly_resolver").curation;
     const owner = @import("../storage/db/resolver_curation.zig");
-    const intent = try std.json.parseFromSliceLeaky(pure.Request, a, request_json, .{});
+    const intent = try record_reader.parseFromSliceLeaky(pure.Request, a, request_json, .{});
     if (intent.expected_revision) |expected| if (expected != cfg.curation_revision) return error.ResolverCurationConflict;
     const origin = owner.manualOrigin(intent, try std.math.add(u64, cfg.curation_revision, 1));
     const state = pure.bindReceiptScope(try pure.parseState(a, cfg.curation_json), manifest.queue.receipt_scope);
@@ -10549,7 +10668,7 @@ pub fn antfly_db_curate_entity_json(handle_ptr: ?*anyopaque, entity_table: capi.
     const authority = @import("resolver_authority.zig");
     var request_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer request_arena.deinit();
-    const input = std.json.parseFromSliceLeaky(authority.Input, request_arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapError(err);
+    const input = record_reader.parseFromSliceLeaky(authority.Input, request_arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapError(err);
     const guard = enterHandle(handle_ptr, if (input.action == .redirects) .read else .exclusive) orelse return capi.mapError(error.InvalidArgument);
     var admitted = true;
     defer if (admitted) guard.leave();
@@ -10832,7 +10951,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
         const response = authority.proposals(handle, a, operation, table.bytes(), id.bytes(), request.bytes(), if (migration) |old| old.queue else .{}) catch |err| return capi.mapError(err);
         out.* = copyJsonBuffer(response) catch |err| return capi.mapError(err);
         if (operation_name != .decide) return .ok;
-        const decision = std.json.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
+        const decision = record_reader.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
         const wait_timeout = if (decision.wait) |wait| wait.timeout_ms else 0;
         const wait_targets = captureCurationWait(guard.handle, a, wait_timeout, out) catch &.{};
         admitted = false;
@@ -10849,7 +10968,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
     if (operation_name == .list) {
         // JSON options are converted to the same keyset query used by HTTP.
         const Query = struct { state: enum { open, accepted, rejected, superseded, all } = .open, action: ?pure.EntityAction = null, cursor: []const u8 = "", limit: u16 = 64 };
-        const query = std.json.parseFromSliceLeaky(Query, a, if (request.len == 0) "{}" else request.bytes(), .{}) catch |err| return capi.mapError(err);
+        const query = record_reader.parseFromSliceLeaky(Query, a, if (request.len == 0) "{}" else request.bytes(), .{}) catch |err| return capi.mapError(err);
         const bytes = std.fmt.allocPrint(a, "state={s}&cursor={s}&limit={d}{s}", .{ @tagName(query.state), query.cursor, query.limit, if (query.action) |action| std.fmt.allocPrint(a, "&action={s}", .{@tagName(action)}) catch |err| return capi.mapError(err) else "" }) catch |err| return capi.mapError(err);
         policy_lease.checkAt(@intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) catch |err| return capi.mapError(err);
         out.* = stringifyJson(pure.proposalPage(a, manifest.queue, bytes) catch |err| return capi.mapError(err)) catch |err| return capi.mapError(err);
@@ -10858,7 +10977,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
     var proposal_id = id.bytes();
     var creation: ?pure.ProposalRequest = null;
     if (operation_name == .create) {
-        const input = std.json.parseFromSliceLeaky(pure.ProposalRequest, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
+        const input = record_reader.parseFromSliceLeaky(pure.ProposalRequest, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
         proposal_id = pure.proposalId(a, input) catch |err| return capi.mapError(err);
         creation = input;
     }
@@ -10874,7 +10993,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
         return .ok;
     }
     if (manifest.pending_id) |pending| if (!std.mem.eql(u8, pending, proposal_id)) return capi.mapError(error.ResolverCurationConflict);
-    const input_decision = if (operation_name == .decide) std.json.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err) else pure.ProposalDecision{ .accept = false };
+    const input_decision = if (operation_name == .decide) record_reader.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err) else pure.ProposalDecision{ .accept = false };
     const proposal = if (selected) |i| manifest.queue.proposals[i] else if (creation) |input| blk: {
         if (manifest.queue.proposals.len == 0 and manifest.queue.receipt_scope == null) {
             var entropy: [16]u8 = undefined;
@@ -11069,7 +11188,7 @@ pub fn antfly_db_resolver_reviews_json(handle_ptr: ?*anyopaque, request_json: ca
     capi.clearLastError();
     const out = resetOutBuffer(out_buf) orelse return capi.mapError(error.InvalidArgument);
     if (request_json.len > 4 * 1024 * 1024) return capi.mapError(error.ResolverCurationLimitExceeded);
-    const input = std.json.parseFromSlice(@import("../storage/db/resolver_curation.zig").ReviewRequest, std.heap.c_allocator, request_json.bytes(), .{}) catch |err| return capi.mapError(err);
+    const input = record_reader.parseFromSlice(@import("../storage/db/resolver_curation.zig").ReviewRequest, std.heap.c_allocator, request_json.bytes(), .{}) catch |err| return capi.mapError(err);
     defer input.deinit();
     const guard = enterHandle(handle_ptr, if (input.value.operation == .review) .exclusive else .read) orelse return capi.mapError(error.InvalidArgument);
     var admitted = true;
@@ -11140,7 +11259,7 @@ pub fn antfly_db_set_resolver_namespace_json(handle_ptr: ?*anyopaque, resolver_n
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena.deinit();
     const curation = @import("../storage/db/resolver_curation.zig");
-    const request = std.json.parseFromSliceLeaky(curation.NamespaceRequest, arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver namespace request");
+    const request = record_reader.parseFromSliceLeaky(curation.NamespaceRequest, arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver namespace request");
     if (request.key_map != null and request.aliases != null) return capi.mapErrorContext(error.InvalidArgument, "explicit aliases require reset_merges:true");
     if (request.reset_merges == (request.key_map != null)) return capi.mapErrorContext(error.InvalidArgument, "choose reset_merges:true or an explicit key_map, exclusively");
     const configs = handle.database().core.index_manager.listResolverIdentities(handle.alloc) catch |err| return capi.mapError(err);
@@ -11600,7 +11719,7 @@ pub fn antfly_db_traverse_edges_json(
         deduplicate_nodes: bool = true,
         include_paths: bool = false,
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const edge_filter = parseEmbeddedRelationshipFilter(handle.alloc, parsed.value.edge_filter) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer edge_filter.deinit(handle.alloc);
@@ -11705,7 +11824,7 @@ pub fn antfly_db_find_shortest_path_json(
         min_weight: f64 = 0.0,
         max_weight: f64 = 0.0,
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const edge_filter = parseEmbeddedRelationshipFilter(handle.alloc, parsed.value.edge_filter) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer edge_filter.deinit(handle.alloc);
@@ -11770,7 +11889,7 @@ pub fn antfly_db_find_k_shortest_paths_json(
         max_weight: f64 = 0.0,
         k: u32 = 1,
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const edge_filter = parseEmbeddedRelationshipFilter(handle.alloc, parsed.value.edge_filter) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer edge_filter.deinit(handle.alloc);
@@ -11854,7 +11973,7 @@ pub fn antfly_db_match_pattern_json(
         return_aliases: []const []const u8 = &.{},
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     var start_nodes = handle.alloc.alloc([]const u8, parsed.value.start_nodes_b64.len) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -12082,6 +12201,70 @@ comptime {
 }
 
 pub const antfly_sources = @import("../source_owner_storage.zig");
+
+test "capi search json returns stamped identity generation after bounded selected replay" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("capi-stamped-replay");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, tmp.path());
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/replay.aflite", .{tmp.path()}, 0);
+    defer a.free(path);
+    // A hosted owner never starts resident workers. Any progress here must
+    // come from the selected barrier under the foreground writer lease.
+    const wrapper = try openLiteHandleAlloc(path, .{ .profile = .hosted, .no_sync = true }, true);
+    const id = try publishHandle(wrapper);
+    defer antfly_db_close(id);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_index_json(id, .fromSlice(
+        \\{"name":"dv_v1","kind":"dense_vector","config_json":"{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}"}
+    )));
+    var batch: capi.Buffer = .{};
+    defer antfly_buffer_free(&batch);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch_json(id, .fromSlice(
+        \\{"sync_level":"write","inserts":{"doc:a":{"title":"alpha","_embeddings":{"dv_v1":[1,0]}}}}
+    ), &batch));
+
+    const query =
+        \\{"mode":"dense","index_name":"dv_v1","vector":[1,0],"k":1,"include_stored":false
+    ;
+    var out: capi.Buffer = .{};
+    defer antfly_buffer_free(&out);
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_search_json(id, .fromSlice(query ++ ",\"identity_read_generation\":0}"), &out));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(antfly_last_error_detail()), "IdentityReadGenerationChanged") != null);
+    try std.testing.expect(out.ptr == null);
+    {
+        const readonly = try openLiteHandleAlloc(path, .{ .profile = .hosted, .no_sync = true, .open_mode = .query_readonly }, false);
+        const reader = try publishHandle(readonly);
+        defer antfly_db_close(reader);
+        try std.testing.expectEqual(capi.ErrorCode.busy, antfly_db_search_json(reader, .fromSlice(query ++ "}"), &out));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(antfly_last_error_detail()), "IndexRebuilding") != null);
+        try std.testing.expect(out.ptr == null);
+    }
+    {
+        var guard = enterHandle(id, .read) orelse return error.InvalidHandle;
+        defer guard.leave();
+        try std.testing.expect(guard.entry_error == null);
+        guard.admission_budget_ns = 0;
+        try std.testing.expectEqual(@as(?capi.ErrorCode, .busy), guard.prepareStampedIndexRead(id, "dv_v1", null));
+        const db = guard.handle.database();
+        try std.testing.expectEqual(@as(?u64, 0), db.executor.appliedSequence("dv_v1"));
+        try std.testing.expectEqual(@as(?u64, 0), db.executor.appliedSequence(tables_api.default_full_text_index_name));
+    }
+
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_search_json(id, .fromSlice(query ++ "}"), &out));
+    const response = try std.json.parseFromSlice(std.json.Value, a, out.ptr.?[0..out.len], .{});
+    defer response.deinit();
+    const hits = response.value.object.get("hits").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), hits.len);
+    const guard = enterHandle(id, .read) orelse return error.InvalidHandle;
+    defer guard.leave();
+    try std.testing.expect(guard.entry_error == null);
+    const db = guard.handle.database();
+    const target = db.core.nextDerivedSequence();
+    try std.testing.expect(target != 0);
+    try std.testing.expectEqual(@as(i64, @intCast(target)), response.value.object.get("identity_read_generation").?.integer);
+    try std.testing.expectEqual(@as(?u64, target), db.executor.appliedSequence("dv_v1"));
+    try std.testing.expectEqual(@as(?u64, 0), db.executor.appliedSequence(tables_api.default_full_text_index_name));
+}
 
 test "capi search json returns stamped identity generation and complete aggregates on Lite" {
     const a = std.testing.allocator;
@@ -12771,9 +12954,11 @@ fn testWriterLaneDurabilityWait(indexed: bool) !void {
     if (indexed) {
         // A table's first row also writes its catalog's empty-to-populated
         // transition, which keeps that one write off queued index
-        // publication (it installs the catalog under the apply lock). Seed
-        // a row so the probed write is an ordinary one.
-        const seed = "{\"inserts\":{\"seed\":{\"v\":\"seed\"}},\"sync_level\":\"write\"}";
+        // publication (it installs the catalog under the apply lock).
+        // Drain both indexes before parking on the probed write. An earlier
+        // replay gap deliberately routes that write away from the queued
+        // participant whose lock handoff this test exercises.
+        const seed = "{\"inserts\":{\"seed\":{\"v\":\"seed\",\"_embeddings\":{\"vec\":{\"indices\":[2],\"values\":[1.0]}}}},\"sync_level\":\"full_index\"}";
         var seed_output: capi.Buffer = .{};
         defer antfly_buffer_free(&seed_output);
         try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch_json(handle, .{ .ptr = seed.ptr, .len = seed.len }, &seed_output));
@@ -14118,7 +14303,7 @@ test "capi native memory refreshed proposal attempts retain immutable explanatio
         try std.testing.expect(std.mem.indexOf(u8, current, "\"state\":\"rejected\"") != null);
         for ([_]memory.types.OperationStatus{ first, second }, [_][]const u8{ "old-judge", "new-judge" }) |operation, actor| {
             const context = try std.json.parseFromSliceLeaky(std.json.Value, temporary, current, .{});
-            const resource = try std.json.parseFromValueLeaky(memory.types.provenance.Resource, temporary, context.object.get("inputs").?.object.get("operation").?, .{});
+            const resource = try record_reader.parseFromValueLeaky(memory.types.provenance.Resource, temporary, context.object.get("inputs").?.object.get("operation").?, .{});
             var reference = resource;
             reference.id = operation.id;
             reference.revision = operation.revision;

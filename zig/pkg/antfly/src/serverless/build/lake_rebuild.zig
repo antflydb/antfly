@@ -19,6 +19,7 @@
 //! no desired binding references them anymore.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const algebraic_segment = @import("antfly_local_sources").serverless_algebraic_segment_mod;
@@ -373,7 +374,7 @@ pub fn planAlloc(
         decisions.appendAssumeCapacity(try makeDropDecision(alloc, got));
     }
 
-    std.mem.sort(Decision, decisions.items, {}, compareDecision);
+    stable_sort.sort(Decision, decisions.items, {}, compareDecision);
     return .{ .decisions = try decisions.toOwnedSlice(alloc) };
 }
 
@@ -506,7 +507,7 @@ pub fn desiredArtifactsFromTableDefinitionAlloc(
 
     try appendAlgebraicDesiredArtifactsAlloc(alloc, &artifacts, source, index_root);
 
-    std.mem.sort(DesiredArtifact, artifacts.items, {}, compareDesiredArtifact);
+    stable_sort.sort(DesiredArtifact, artifacts.items, {}, compareDesiredArtifact);
     return .{ .artifacts = try artifacts.toOwnedSlice(alloc) };
 }
 
@@ -1360,7 +1361,7 @@ fn lakeTextIndexSpecsAlloc(alloc: Allocator, index_root: std.json.ObjectMap, all
             .config_json = try alloc.dupe(u8, "{\"type\":\"full_text\"}"),
         });
     }
-    std.mem.sort(LakeTextIndexSpec, specs.items, {}, compareLakeTextIndexSpec);
+    stable_sort.sort(LakeTextIndexSpec, specs.items, {}, compareLakeTextIndexSpec);
     return try specs.toOwnedSlice(alloc);
 }
 
@@ -1416,7 +1417,7 @@ fn listEmbeddingIndexesAlloc(alloc: Allocator, index_root: std.json.ObjectMap) !
             .sparse = sparse,
         });
     }
-    std.mem.sort(EmbeddingIndexSpec, specs.items, {}, compareEmbeddingIndexSpec);
+    stable_sort.sort(EmbeddingIndexSpec, specs.items, {}, compareEmbeddingIndexSpec);
     return try specs.toOwnedSlice(alloc);
 }
 
@@ -1571,7 +1572,7 @@ fn listGraphIndexNamesAlloc(alloc: Allocator, index_root: std.json.ObjectMap) ![
         try names.ensureUnusedCapacity(alloc, 1);
         names.appendAssumeCapacity(try alloc.dupe(u8, entry.key_ptr.*));
     }
-    std.mem.sort([]u8, names.items, {}, lessString);
+    stable_sort.sort([]u8, names.items, {}, lessString);
     return try names.toOwnedSlice(alloc);
 }
 

@@ -510,11 +510,7 @@ fn compareAll(allocator: Allocator, seed: u64, step: usize, op: Op, redo: *Side,
     // Batch get (getManySorted requires a sorted, deduplicated key slice).
     const sorted = try allocator.dupe([]const u8, probes.items);
     defer allocator.free(sorted);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    @import("../sort_strings.zig").sort(sorted);
     var unique: std.ArrayListUnmanaged([]const u8) = .empty;
     defer unique.deinit(allocator);
     for (sorted) |k| {

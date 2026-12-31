@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const binary_search = @import("binary_search.zig");
 const k_way_merge = @import("k_way_merge.zig");
 const table_layout = @import("table_layout.zig");
@@ -284,7 +285,7 @@ pub fn RunMemoryType(comptime Table: type) type {
 
         fn sortSuffixFromOffset(self: *Self, offset: u32) SortedRun {
             const suffix = self.values[offset..self.count()];
-            std.mem.sort(Value, suffix, {}, struct {
+            stable_sort.sort(Value, suffix, {}, struct {
                 fn lessThan(_: void, a: Value, b: Value) bool {
                     return key_from_value(&a) < key_from_value(&b);
                 }

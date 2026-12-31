@@ -17,6 +17,7 @@
 //! bounded binary endpoints. Authenticate and bind authority before calling
 //! the owner. Once the call can submit, keep the outcome conservative.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
 const httpx = @import("httpx");
 const metadata_authority = @import("authority.zig");
@@ -48,12 +49,12 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     defer if (population) |*value| value.deinit();
     const input: Call = if (raw_population) blk: {
         if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("population admission requires raw transport");
-        population = std.json.parseFromSlice(@import("query_population_job.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid population job control");
+        population = record_reader.parseFromSlice(@import("query_population_job.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid population job control");
         if (!population.?.value.isMutation()) return ctx.status(415).text("population observations require catalog read transport");
         break :blk .{ .query_population_job = population.?.value };
     } else if (raw_scope) blk: {
         if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("lifecycle submission requires raw transport");
-        scope = std.json.parseFromSlice(@import("retirement/scope/wire.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid scope retirement");
+        scope = record_reader.parseFromSlice(@import("retirement/scope/wire.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid scope retirement");
         break :blk .{ .scope_retirement_submit = scope.?.value };
     } else if (raw_retirement) blk: {
         if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("lifecycle submission requires raw transport");
@@ -63,7 +64,7 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
             return ctx.status(415).text("schema validation requires binary transport");
         break :blk .{ .schema_validation_submit = body };
     } else blk: {
-        parsed = std.json.parseFromSlice(Call, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid catalog request");
+        parsed = record_reader.parseFromSlice(Call, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid catalog request");
         switch (parsed.?.value.wire()) {
             .catalog, .store_bound => {},
             else => return ctx.status(415).text("catalog operation requires its dedicated transport"),
@@ -115,8 +116,14 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
         self.source.vtable.catalog_identity orelse return ctx.status(426).text("catalog identity upgrade required")
     else
         null;
+    var timing: operation.CatalogTiming = .{};
+    if (input == .resolve_many and std.mem.eql(u8, ctx.header(operation.CatalogTiming.header) orelse "", "1"))
+        context.catalog_timing = &timing;
+    const owner_span = operation.CatalogTiming.begin(context.catalog_timing, "owner_ns");
+    const first_identity = operation.CatalogTiming.begin(context.catalog_timing, "identity_ns");
     const read_identity = if (identity_reader) |read| read(self.source.ptr) catch |err|
         return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err)) else null;
+    first_identity.stop();
     // Reject unsigned enrollment while the response still proves that
     // no catalog owner was invoked. Older commands remain replayable.
     if (input == .store_root_enroll and input.store_root_enroll.mldsa87 == null)
@@ -174,10 +181,18 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     };
     defer ctx.allocator.free(response);
     if (read_identity) |before| {
+        const second_identity = operation.CatalogTiming.begin(context.catalog_timing, "identity_ns");
         const after = identity_reader.?(self.source.ptr) catch |err|
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
+        second_identity.stop();
         if (!std.meta.eql(before, after))
             return ctx.status(503).text("metadata identity changed during catalog read");
+        if (context.catalog_timing) |profile| {
+            owner_span.stop();
+            var buffer: operation.CatalogTiming.Buffer = undefined;
+            // Diagnostics cannot invalidate an otherwise complete read.
+            ctx.setHeader(operation.CatalogTiming.header, profile.encode(&buffer)) catch {};
+        }
         const incarnation = after.metadata_incarnation;
         // Header insertion owns its copy; avoid leaking temporary values
         // when the HTTP context uses a general-purpose allocator.

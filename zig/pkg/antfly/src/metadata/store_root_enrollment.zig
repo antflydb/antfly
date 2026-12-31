@@ -16,6 +16,7 @@
 //! Administrator-approved identity for a physical store root. Ordinary store
 //! registration advertises a key; it cannot grant that key retirement authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const Ed25519 = std.crypto.sign.Ed25519;
 const key_policy = @import("antfly_local_sources").common_config.primary_key_policy;
@@ -136,7 +137,7 @@ pub const Identity = struct {
     /// the next read can invalidate the transaction's borrowed bytes.
     pub fn decodeRecord(a: std.mem.Allocator, bytes: []const u8) !Identity {
         if (bytes.len == 0 or bytes.len > max_record_bytes) return error.StoreRootEnrollmentChanged;
-        const confirmed = std.json.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = max_record_bytes }) catch |err|
+        const confirmed = record_reader.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = max_record_bytes }) catch |err|
             return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
         defer confirmed.deinit();
         confirmed.value.validate() catch return error.StoreRootEnrollmentChanged;
@@ -245,7 +246,7 @@ pub const Request = struct {
     pub fn decoderVersion(alloc: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!u16 {
         const protocol = @import("topology_protocol.zig");
         if (bytes.len > max_command_bytes) return protocol.current_version;
-        const parsed = std.json.parseFromSlice(Request, alloc, bytes, .{}) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(Request, alloc, bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return protocol.current_version,
         };

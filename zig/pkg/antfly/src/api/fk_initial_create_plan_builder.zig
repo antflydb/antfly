@@ -16,6 +16,8 @@
 //! Build an initial FK table publication from one metadata-assigned hidden
 //! identity. Begin rechecks the catalog revision and every owner descriptor.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const server_mod = @import("http_server.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const domain = @import("antfly_local_sources").system_catalog_domain;
@@ -89,7 +91,7 @@ fn namespaceId(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, cont
         .database = target.database,
         .name = target.namespace,
     } });
-    const state = try std.json.parseFromSliceLeaky(domain.State, alloc, bytes, .{ .allocate = .alloc_always });
+    const state = try record_reader.parseFromSliceLeaky(domain.State, alloc, bytes, .{ .allocate = .alloc_always });
     for (state.resources) |resource| {
         if (resource.kind == .namespace and std.mem.eql(u8, resource.name, target.namespace)) return resource.id;
     }
@@ -302,7 +304,7 @@ pub fn buildWithPartitionAndScratch(
         .partition_of = partition_of,
         .column_sequences = column_sequences,
     });
-    const prepared = try std.json.parseFromSliceLeaky(publication.InitialCreatePrepare, alloc, prepare_bytes, .{ .allocate = .alloc_always });
+    const prepared = try record_reader.parseFromSliceLeaky(publication.InitialCreatePrepare, alloc, prepare_bytes, .{ .allocate = .alloc_always });
     try context.checkMetadataIncarnation(prepared.metadata_incarnation);
     var child = prepared.child;
     if (prepared.partition_birth == null) child.schema_json = try @import("../metadata/relation_create.zig").bindReservedSelf(alloc, child.schema_json, target.table, child.name);
@@ -360,11 +362,7 @@ pub fn buildWithPartitionAndScratch(
             .support_after = support_after,
         });
     }
-    std.mem.sort(publication.Parent, parents.items, {}, struct {
-        fn less(_: void, lhs: publication.Parent, rhs: publication.Parent) bool {
-            return lhs.table.table_id < rhs.table.table_id;
-        }
-    }.less);
+    stable_sort.sort(publication.Parent, parents.items, {}, publication.Parent.lessByTableId);
     const plan: publication.InitialCreatePlan = .{
         .command_fence = if (context.sql_command_fence) |fence| fence.* else null,
         .partition_parent = partition_by != null,
@@ -409,7 +407,7 @@ pub fn sealSupport(
     child_table_id: u64,
 ) !publication.InitialCreatePlan {
     const status_bytes = try server.source.systemCatalog(alloc, context, .{ .fk_initial_create_status = child_table_id });
-    const status = try std.json.parseFromSliceLeaky(publication.InitialPublication, alloc, status_bytes, .{ .allocate = .alloc_always });
+    const status = try record_reader.parseFromSliceLeaky(publication.InitialPublication, alloc, status_bytes, .{ .allocate = .alloc_always });
     if (status.phase != .preparing_support or !status.plan.support_pending) return error.GenerationPublicationChanged;
     var snapshot = (try server.source.linearizableSnapshot(context)) orelse return error.MetadataCapabilityUnavailable;
     defer server.source.freeAdminSnapshot(&snapshot);

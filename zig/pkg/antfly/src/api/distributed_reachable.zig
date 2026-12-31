@@ -20,6 +20,7 @@
 //! are pinned and the acquisition fences have been released.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const query_authorization = @import("query_authorization.zig");
 const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
 const graph_query_mod = @import("antfly_local_sources").graph_query;
@@ -104,7 +105,7 @@ fn parse(arena: std.mem.Allocator, req: types.SearchRequest) !Parsed {
     const specs = try arena.alloc(Spec, leaves.items.len);
     for (leaves.items, specs) |leaf, *spec| {
         const body = leaf.object.get("reachable").?;
-        spec.* = std.json.parseFromValueLeaky(Spec, arena, body, .{}) catch |err| {
+        spec.* = record_reader.parseFromValueLeaky(Spec, arena, body, .{}) catch |err| {
             return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
         };
         if (spec.index.len == 0 or spec.start.keys.len == 0) return error.InvalidQueryRequest;
@@ -264,7 +265,7 @@ const Keys = std.StringArrayHashMapUnmanaged(void);
 /// Incoming adjacency needs an independent continuation on every owner.
 pub fn resolvePinned(alloc: std.mem.Allocator, graph_reader: anytype, table_name: []const u8, req: *types.SearchRequest) !Rewrite {
     if (!requestHasLeaf(req.*)) return .{};
-    try checkDeadline(req.*);
+    try query_authorization.checkCoordinator(req);
     try validatePinnedScope(alloc, req.*);
     const limits = req.graph_execution_limits;
     try limits.validate();
@@ -286,7 +287,8 @@ pub fn resolvePinned(alloc: std.mem.Allocator, graph_reader: anytype, table_name
         return err;
     };
     if (documents.len == 0) return .{};
-    try checkDeadline(req.*);
+    // Never install a partially authorized leaf into the caller's predicate.
+    try query_authorization.checkCoordinator(req);
     return publish(alloc, req, documents);
 }
 
@@ -376,14 +378,15 @@ const Traversal = struct {
         const keys = self.visible.keys();
         var start = begin;
         while (start < keys.len) {
-            try checkDeadline(self.req.*);
+            try query_authorization.checkCoordinator(self.req);
             var end = start;
             var bytes: usize = 0;
             while (end < keys.len and end - start < 256 and bytes + keys[end].len <= 256 * 1024) : (end += 1)
                 bytes += keys[end].len;
-            const decisions = try reader.authorizeGraphKeys(self.alloc, keys[start..end]);
+            const decisions = reader.authorizeGraphKeys(self.alloc, keys[start..end], self.req) catch |err|
+                return query_authorization.coordinatorFailure(self.req, err);
             defer self.alloc.free(decisions);
-            try checkDeadline(self.req.*);
+            try query_authorization.checkCoordinator(self.req);
             if (decisions.len != end - start) return error.InvalidRemoteResponse;
             @memcpy(self.visible.values()[start..end], decisions);
             start = end;
@@ -414,13 +417,15 @@ const Traversal = struct {
                 .max_scanned_rows = @max(1, @min(4096, self.work.remaining_physical_edges)),
                 .max_owned_bytes = @max(1, @min(4 << 20, self.work.edgeByteLimit())),
             };
+            try query_authorization.checkCoordinator(self.req);
             try request.check();
-            var result = if (incoming_group) |group|
-                try reader.pageAt(self.alloc, group, request)
+            const pending = if (incoming_group) |group|
+                reader.pageAt(self.alloc, group, request)
             else
-                try reader.page(self.alloc, request);
+                reader.page(self.alloc, request);
+            var result = pending catch |err| return query_authorization.coordinatorFailure(self.req, err);
             defer result.deinit(self.alloc);
-            try checkDeadline(self.req.*);
+            try query_authorization.checkCoordinator(self.req);
             try result.proof.validate();
             if (proof) |prior| if (!std.meta.eql(prior, result.proof)) return error.CatalogGenerationChanged;
             proof = result.proof;
@@ -518,10 +523,22 @@ pub const ConsumerTests = struct {
     test "distributed reachable pins owner pages across cycles, exclusions and incoming edges" {
         const Reader = struct {
             calls: usize = 0,
+            key_reads: usize = 0,
             drift: bool = false,
             denied: []const u8 = "",
             malformed: bool = false,
-            pub fn authorizeGraphKeys(self: *@This(), a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+            revoke: enum { never, keys, outgoing, incoming, failed_page } = .never,
+            revoked: bool = false,
+
+            fn check(ptr: *anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (self.revoked) return error.Forbidden;
+            }
+
+            pub fn authorizeGraphKeys(self: *@This(), a: std.mem.Allocator, keys: []const []const u8, coordinator: *const types.SearchRequest) ![]bool {
+                self.key_reads += 1;
+                if (self.revoke != .never) try std.testing.expect(coordinator.derived_release != null);
+                if (self.revoke == .keys) self.revoked = true;
                 if (self.malformed) return a.alloc(bool, 0);
                 const decisions = try a.alloc(bool, keys.len);
                 errdefer a.free(decisions);
@@ -548,6 +565,8 @@ pub const ConsumerTests = struct {
             }
             pub fn page(self: *@This(), a: std.mem.Allocator, request: retained.Request) !retained.Page {
                 self.calls += 1;
+                if (self.revoke == .outgoing or self.revoke == .failed_page) self.revoked = true;
+                if (self.revoke == .failed_page) return error.CatalogGenerationChanged;
                 try std.testing.expect(request.direction == .out);
                 if (std.mem.eql(u8, request.key, "z")) return one(a, "z", "y", "");
                 if (std.mem.eql(u8, request.key, "b")) return one(a, "b", "a", "");
@@ -568,6 +587,7 @@ pub const ConsumerTests = struct {
             }
             pub fn pageAt(self: *@This(), a: std.mem.Allocator, group: usize, request: retained.Request) !retained.Page {
                 self.calls += 1;
+                if (self.revoke == .incoming) self.revoked = true;
                 try std.testing.expect(request.direction == .in and request.cursor == null);
                 try std.testing.expectEqualStrings("z", request.key);
                 return if (group == 0) one(a, "hidden", "z", "{\"source_table\":\"other\"}") else one(a, "x", "z", "");
@@ -601,6 +621,28 @@ pub const ConsumerTests = struct {
             \\{"bool":{"must":[{"doc_id":["b","c","d"]}]}}
         , req.filter_query_json);
         try std.testing.expectEqualStrings("{\"doc_id\":[\"z\",\"x\"]}", req.exclusion_query_json);
+
+        // Row decisions at the pinned cut cannot revive a withdrawn source
+        // grant. Do not follow a cursor, query the next owner, retry a stale
+        // route or install even the negative leaf after revocation.
+        for ([_]Reader{
+            .{ .revoked = true },
+            .{ .revoke = .keys },
+            .{ .revoke = .outgoing },
+            .{ .revoke = .incoming },
+            .{ .revoke = .failed_page },
+        }) |fixture| {
+            var gated = fixture;
+            var pending_read = original;
+            if (gated.revoke != .incoming) pending_read.exclusion_query_json = "";
+            const before = pending_read;
+            pending_read.derived_release = types.SearchRequest.DerivedRelease.init(&gated, Reader.check);
+            try std.testing.expectError(error.Forbidden, resolvePinned(a, &gated, "docs", &pending_read));
+            try std.testing.expectEqual(@as(usize, if (fixture.revoked) 0 else 1), gated.key_reads);
+            try std.testing.expectEqual(@as(usize, if (fixture.revoked or gated.revoke == .keys) 0 else 1), gated.calls);
+            try std.testing.expectEqualStrings(before.exclusion_query_json, pending_read.exclusion_query_json);
+            try std.testing.expectEqualStrings(before.filter_query_json, pending_read.filter_query_json);
+        }
 
         // Foreign targets are outside this traversal even when an
         // authenticated coordinator has a cross-table authorization hook.

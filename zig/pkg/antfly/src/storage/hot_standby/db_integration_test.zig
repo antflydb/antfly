@@ -3681,24 +3681,35 @@ test "db graph ttl HA retirement preserves different replay progress" {
         if (case.owner_expiration) {
             try std.testing.expectEqual(@as(u32, 1), try executeDeleteBatchContext(&ttl.batch, &.{"doc:a"}, .full_index, null));
         } else {
-            // The public workerless path drives pending source replay and
-            // rechecks the candidate before returning. Probe the first pass
-            // separately to prove it cannot retire ahead of that replay.
+            // A workerless owner drains the earlier source and revalidates
+            // the candidate in the same call. Only a superseded revision
+            // must wait for a fresh candidate before it can emit a record.
+            try std.testing.expect(try primary.core.loadAppliedSequence(alloc, "g") < source_sequence);
             const before_lsn = last_lsn.load(.acquire);
+            // Probe one admission separately to assert it cannot retire before source replay.
             var pending: u64 = 0;
             try std.testing.expectEqual(false, try engine.test_support.attemptGraphTtlExpiry(&ttl, candidate, &pending));
             try std.testing.expectEqual(source_sequence, pending);
             try std.testing.expectEqual(before_lsn, last_lsn.load(.acquire));
             try std.testing.expectEqual(!case.changed_revision, try expireGraphTtlCandidateContext(&ttl, candidate));
             try std.testing.expect(try primary.core.loadAppliedSequence(alloc, "g") >= source_sequence);
+            const after_lsn = last_lsn.load(.acquire);
             if (case.changed_revision) {
-                try std.testing.expectEqual(before_lsn, last_lsn.load(.acquire));
+                try std.testing.expectEqual(before_lsn, after_lsn);
+            } else {
+                try std.testing.expect(after_lsn > before_lsn);
+            }
+            try primary.runUntilIdle();
+            try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
+            try std.testing.expectEqual(after_lsn, last_lsn.load(.acquire));
+            if (case.changed_revision) {
                 const refreshed = try primary.core.store.scanPrefix(alloc, &internal_keys.graph_edge_expiration_index_prefix);
                 defer docstore_mod.DocStore.freeResults(alloc, refreshed);
                 try std.testing.expectEqual(@as(usize, 1), refreshed.len);
                 const current = (try graph_edge_ttl_expiration.decodeDue(refreshed[0].value)).source;
                 try std.testing.expectEqual(candidate.deadline_ns, current.deadline_ns);
-                try std.testing.expectEqual(true, try expireGraphTtlCandidateContext(&ttl, current));
+                try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, current));
+                try std.testing.expect(last_lsn.load(.acquire) > after_lsn);
             }
             try std.testing.expect(last_lsn.load(.acquire) > before_lsn);
         }

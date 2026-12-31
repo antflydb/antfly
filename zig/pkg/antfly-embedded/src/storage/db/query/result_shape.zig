@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const filter_predicate = @import("predicate.zig");
 const member_identity = @import("member_identity.zig");
 const Allocator = std.mem.Allocator;
@@ -893,7 +894,7 @@ pub fn chunkBelongsToUnit(alloc: Allocator, unit: []const u8, payload: []const u
     var stack: std.heap.BufferFirstAllocator = .init(&buf, alloc);
     var arena = std.heap.ArenaAllocator.init(stack.allocator());
     defer arena.deinit();
-    const marker = std.json.parseFromSliceLeaky(struct { _parent_unit_key: UnitKey }, arena.allocator(), payload, .{
+    const marker = record_reader.parseFromSliceLeaky(struct { _parent_unit_key: UnitKey }, arena.allocator(), payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_if_needed,
     }) catch |err| switch (err) {

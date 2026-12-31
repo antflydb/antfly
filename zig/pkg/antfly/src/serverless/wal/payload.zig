@@ -16,6 +16,7 @@
 //! Large opaque transactions use the same authenticated page namespace and
 //! upload epoch as their WAL record. No second log or untracked blob lifetime.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const tree = @import("../graph_segment/page_tree.zig");
 const codec = @import("record_codec.zig");
 const A = std.mem.Allocator;
@@ -26,7 +27,7 @@ const magic = "AFWPCH01";
 pub const Reference = struct { version: u8 = 1, bytes: u32, sha256: [32]u8, root: tree.Ref };
 
 pub fn reference(a: A, encoded: []const u8) !Reference {
-    const parsed = try std.json.parseFromSlice(Reference, a, encoded, .{});
+    const parsed = try record_reader.parseFromSlice(Reference, a, encoded, .{});
     defer parsed.deinit();
     const ref = parsed.value;
     if (ref.version != 1 or ref.bytes == 0 or ref.bytes > max_bytes or ref.root.records != (@as(usize, ref.bytes) + chunk_bytes - 1) / chunk_bytes) return error.InvalidWalPayload;

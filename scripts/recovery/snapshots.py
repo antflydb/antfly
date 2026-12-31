@@ -32,7 +32,8 @@ from recovery.standby_inventory import (
     TOPOLOGY,
     conflicting_metadata,
     credential_member,
-    verify_mounted_activations,
+    standby_generation_scope,
+    verify_mounted_standby,
 )
 from recovery.standby_seed import SEEDS
 from recovery.archives import repository_member_digest
@@ -641,7 +642,7 @@ class SnapshotPaths:
         self.payloads = {}
         self.namespaces = {}
         self.standby_seeds = {}
-        self.standby_activations = set()
+        self.standby_roots = {}
         self.voter_wals = {}
         self.raft_snapshots = {}
         self.vectors = VectorInventory()
@@ -666,7 +667,6 @@ class SnapshotPaths:
         self.secondary_scopes.extend(inventory.secondary_scopes)
         self.vectors.members.update(inventory.vectors.members)
         self.vectors.empty_active.update(inventory.vectors.empty_active)
-        self.standby_activations.update(inventory.standby_activations)
         for target, pins in (
             (self.vectors.authorities, inventory.vectors.authorities),
             (self.inherited_journals, inventory.inherited_journals),
@@ -680,6 +680,7 @@ class SnapshotPaths:
             (self.checkpoints, inventory.checkpoints),
             (self.trees, inventory.trees),
             (self.standby_seeds, inventory.standby_seeds),
+            (self.standby_roots, inventory.standby_roots),
             (self.voter_wals, inventory.voter_wals),
             (self.raft_snapshots, inventory.raft_snapshots),
             (self.namespaces, inventory.namespaces),
@@ -687,6 +688,13 @@ class SnapshotPaths:
             for path, pin in pins.items():
                 if target.setdefault(path, pin) != pin:
                     raise ValueError("conflicting mounted inventory commitments")
+
+    def register_standby(self, root, activation):
+        # Every captured and installed generation shares a namespace with its
+        # siblings. Reopen that namespace even if only one seed was listed.
+        if self.standby_roots.setdefault(root, activation) != activation:
+            raise ValueError("conflicting mounted standby roles")
+        self.paths.add(root)
 
     def register_repository(self, root, manifests, blobs):
         # Bind both namespaces even after the last manifest was destroyed.
@@ -904,16 +912,9 @@ class SnapshotPaths:
                     if self.payloads.setdefault(topology, digest) != digest:
                         raise ValueError("conflicting mounted standby topology")
                     self.paths.add(topology)
-                    # The caller only registers files from its original
-                    # inventory. A retained activation can have acquired
-                    # another generation between that audit and this walk.
-                    if (
-                        topology.parent.name == item["generation"]
-                        and topology.parent.parent.name == "generations"
-                    ):
-                        target = topology.parents[2]
-                        self.standby_activations.add(target)
-                        self.paths.add(target)
+                    self.register_standby(
+                        *standby_generation_scope(topology.parent, item["generation"])
+                    )
             if item["format"] == "lake_cache_key":
                 path = path / "encrypted-v1" / "lake-range.key"
             digest = item["sha256"]
@@ -921,8 +922,7 @@ class SnapshotPaths:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
             if target := standby_activation_root(path.parent):
-                self.standby_activations.add(target)
-                self.paths.add(target)
+                self.register_standby(target, True)
             if root_id := auth_root_id(item.get("owner")):
                 identity = path.with_name("root_identity.checkpoint")
                 digest = root_checkpoint_digest(root_id)
@@ -1321,7 +1321,7 @@ def verify_mounted_files(
         observed, {a.root for a in aggregates if isinstance(a, MountedReturnBundle)}
     )
     checkpoints.verify()
-    verify_mounted_activations(inventory, observed, envelopes, historical_metadata)
+    verify_mounted_standby(inventory, observed, envelopes, historical_metadata)
     inventory.verify_generations(observed)
     scan.idle_locks = managed_generations.check_managed_generations(
         observed, inventory.managed_receipts

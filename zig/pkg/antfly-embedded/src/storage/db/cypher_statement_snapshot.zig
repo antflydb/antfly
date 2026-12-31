@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const port = @import("../cypher_read.zig");
 const domain = @import("../../system_catalog/domain.zig");
@@ -60,11 +61,11 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             var arena = std.heap.ArenaAllocator.init(a);
             errdefer arena.deinit();
             const owned = arena.allocator();
-            var copied = try std.json.parseFromSliceLeaky(port.Input, owned, try std.json.Stringify.valueAlloc(owned, input, .{}), .{ .allocate = .alloc_always });
+            var copied = try record_reader.parseFromSliceLeaky(port.Input, owned, try std.json.Stringify.valueAlloc(owned, input, .{}), .{ .allocate = .alloc_always });
             if (copied.privacy_policy_version == null) copied.privacy_policy_version = try @import("privacy_read.zig").servingVersion(db, owned);
-            const record = try std.json.parseFromSliceLeaky(domain.Resource, owned, copied.catalog_json, .{ .allocate = .alloc_always });
+            const record = try record_reader.parseFromSliceLeaky(domain.Resource, owned, copied.catalog_json, .{ .allocate = .alloc_always });
             const graph = try domain.graphForExecution(owned, record);
-            const records = if (copied.catalogs_json.len == 0) try owned.dupe(domain.Resource, &.{record}) else try std.json.parseFromSliceLeaky([]const domain.Resource, owned, copied.catalogs_json, .{ .allocate = .alloc_always });
+            const records = if (copied.catalogs_json.len == 0) try owned.dupe(domain.Resource, &.{record}) else try record_reader.parseFromSliceLeaky([]const domain.Resource, owned, copied.catalogs_json, .{ .allocate = .alloc_always });
             if (records.len == 0 or records.len > 64) return error.CypherOwnerBudgetExceeded;
             const graphs = try owned.alloc(cypher.catalog.Graph, records.len);
             var primary = false;
@@ -328,7 +329,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             var arena = std.heap.ArenaAllocator.init(cypher.backend.reclaimingAllocator(a));
             defer arena.deinit();
             const scratch = arena.allocator();
-            const request = try std.json.parseFromSliceLeaky(cypher.rpc.Request, scratch, body, .{});
+            const request = try record_reader.parseFromSliceLeaky(cypher.rpc.Request, scratch, body, .{});
             const self = cast(ptr);
             if (request.operation == .observe or request.operation == .observe_ranges) {
                 try checkpoint(ptr);

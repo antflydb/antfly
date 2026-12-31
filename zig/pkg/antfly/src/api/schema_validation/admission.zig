@@ -17,6 +17,7 @@
 //! have crossed the proposal boundary, neither cancellation nor transport loss
 //! permits replaying it. Only immutable job observations resolve uncertainty.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const ledger = @import("../../metadata/schema_validation/ledger.zig");
 const receipts = @import("../../metadata/schema_validation/receipt.zig");
@@ -97,7 +98,7 @@ fn terminal(input: catalog.DdlReceipt, head: barriers.Head) !?catalog.DdlOutcome
 
 fn observation(a: std.mem.Allocator, bytes: []const u8, lookup: ledger.Lookup) !?barriers.Head {
     if (bytes.len == 0 or bytes.len > max_observation_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(receipts.Observation, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(receipts.Observation, a, bytes, .{});
     defer parsed.deinit();
     if (!try parsed.value.isAcknowledged(.{ .lookup = lookup, .expected = .admission })) return null;
     return parsed.value.head;

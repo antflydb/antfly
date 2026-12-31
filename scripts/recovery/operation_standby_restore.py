@@ -33,7 +33,7 @@ from copy import deepcopy
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from . import operation_replica as staged
+from . import operation_control, operation_replica as staged
 from .authority import digest_pinned, pin_executable, pin_file
 from .envelope_rotation import read_ring, verification_command
 from .evidence import canonical_json_sha256 as digest, remaining_seconds
@@ -323,7 +323,7 @@ def _role(node, deadline):
 
     def read(route):
         return node.admin_get(
-            route, request_timeout_s=min(3, remaining_seconds(deadline))
+            route, request_timeout_s=operation_control.request_timeout(3, deadline)
         )
 
     _unfenced(None, read("/fence/current"))
@@ -349,7 +349,7 @@ def _table_report(session, url, spec, limits, deadline, *, absent=False):
     with closing(
         session.get(
             path,
-            timeout=min(2, remaining_seconds(deadline)),
+            timeout=operation_control.request_timeout(2, deadline),
             allow_redirects=False,
             stream=True,
         )

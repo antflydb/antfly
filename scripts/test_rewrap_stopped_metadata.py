@@ -71,7 +71,7 @@ def voter(tmp_path, monkeypatch, request):
             path.chmod(0o600)
             command.append(str(path))
 
-    def verify(binary, path, owner, current, ids, *, deadline=None):
+    def verify(binary, path, owner, current, ids, *, deadline=None, memory_bytes=None):
         assert deadline is None
         return dict(
             store_id=owner,
@@ -89,6 +89,7 @@ def voter(tmp_path, monkeypatch, request):
         envelope_digest,
         *,
         deadline=None,
+        memory_bytes=None,
     ):
         assert deadline is None
         assert ring.name == envelope.read_text() + "-0"
@@ -658,7 +659,7 @@ def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
     raw = json.dumps(dict(version=1, copies=copies)).encode()
     entry = dict(
         audit=evidence.LOCAL,
-        scope={},
+        scope=dict(directory_envelope_roots=[str(root)], repository_roots=[]),
         inventory=root.parent / "inventory",
         inventory_sha256=hashlib.sha256(raw).hexdigest(),
         key_dependency_version=1,
@@ -946,7 +947,7 @@ def auth_voter(voter, monkeypatch, request):
     writes = []
     audits = []
 
-    def verify(binary, path, owner, ring, allowed, *, deadline=None):
+    def verify(binary, path, owner, ring, allowed, *, deadline=None, memory_bytes=None):
         assert deadline is None
         active = (path / "directory.key").read_text()
         key = active if active.endswith("-1") else active + "-0"
@@ -1002,6 +1003,7 @@ def auth_voter(voter, monkeypatch, request):
         envelope_digest,
         *,
         deadline=None,
+        memory_bytes=None,
     ):
         assert deadline is None
         active = envelope.read_text()
@@ -1011,6 +1013,11 @@ def auth_voter(voter, monkeypatch, request):
 
     monkeypatch.setattr(envelopes, "verify", verify)
     monkeypatch.setattr(envelopes, "verify_directory_control", manifest)
+    # Verification reports use the same bounded reader as the shared controller.
+    monkeypatch.setattr(
+        "recovery.native._bounded_report",
+        lambda command, **options: subprocess.run(command, **options),
+    )
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(rotate, "rewrap", write)
     plan = rotate.run(args)
@@ -1428,3 +1435,10 @@ def test_auth_inventory_finds_default_unreported_roots(auth_voter, capsys):
         == 2
     )
     assert "--auth-root" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_stopped_catalog_rejects_budget_before_the_first_writer(voter):
+    _, _, approved = voter
+    with pytest.raises(ValueError, match="rotation exceeds byte limit"):
+        rotate.run([*approved, "--advance", "--max-bytes", "1"])

@@ -24,22 +24,18 @@ cloud client or background job is started by this command.
 import argparse
 import json
 import math
-import os
-import select
-import signal
 import sys
-import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from managed_lifecycle import read_secret
-from recovery import operations
+from recovery import operation_control, operations
 from recovery.authority import pin_file, read_bytes
 from recovery.evidence import remaining_seconds, unique_fields
 from recovery.generations import current_generations
+from recovery.operation_control import interrupt_checks as _interrupt_checks
 from recovery.operations import require
 
 
@@ -130,12 +126,17 @@ def _standby_recovery(plan, _checkpoint):
 class Capability:
     scope: str
     factory: Callable
-    cold_rejoin: bool = False
+    recovery_gate: str | None = None
     cohort: bool = False
     # A scope which changes the physical ownership boundary must be
     # explicitly selected in the authenticated spec. Never infer it from
     # paths, optional fields or the outcome of opening another adapter.
     explicit: bool = False
+
+    @property
+    def cold_rejoin(self):
+        # A stopped-store inspection is an additional gate before rejoin.
+        return self.recovery_gate is not None
 
     @property
     def selector(self):
@@ -162,19 +163,31 @@ def _capabilities():
             Capability("detached_voter", _detached_recovery, explicit=True),
         )
         for operation in ("migrate", "restore"):
-            yield backend, operation, Capability("portable_table", _replica, True)
-        yield backend, "rewrap", Capability("stopped_voter", _voter, True)
-        yield backend, "rotate", Capability("managed_replica", _rotation, True)
+            yield (
+                backend,
+                operation,
+                Capability("portable_table", _replica, "cold_rejoin"),
+            )
+        yield backend, "rewrap", Capability("stopped_voter", _voter, "cold_rejoin")
+        yield (
+            backend,
+            "rotate",
+            Capability("managed_replica", _rotation, "stopped_recovery"),
+        )
     for backend in ("raft", "quepaxa", "hot_standby"):
         yield backend, "retire", Capability("retained_dependencies", _retirement)
     for operation in ("migrate", "restore"):
         yield (
             "hot_standby",
             operation,
-            Capability("pre_seed_table", _standby_restore, True),
+            Capability("pre_seed_table", _standby_restore, "cold_rejoin"),
         )
     yield "hot_standby", "recover", Capability("retained_seed", _standby_recovery)
-    yield "hot_standby", "rewrap", Capability("stopped_node", _standby_rewrap, True)
+    yield (
+        "hot_standby",
+        "rewrap",
+        Capability("stopped_node", _standby_rewrap, "cold_rejoin"),
+    )
 
 
 def _routes():
@@ -237,60 +250,20 @@ class _Parser(argparse.ArgumentParser):
         raise ValueError("invalid operation arguments")
 
 
-@contextmanager
-def _interrupt_checks():
-    """Let an in-flight publication finish before observing a stop request."""
-    interrupted = False
-
-    def stop(_signal, _frame):
-        nonlocal interrupted
-        interrupted = True
-
-    def check():
-        if interrupted:
-            raise InterruptedError("operation interrupted")
-
-    previous = {}
-    try:
-        # Embedded callers may invoke main from a worker thread. Only the
-        # main thread can temporarily replace process signal handlers.
-        if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                handler = signal.getsignal(signum)
-                if handler is not None:
-                    signal.signal(signum, stop)
-                    previous[signum] = handler
-        yield check
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-
-
 def _streamed_plan(descriptor, deadline, check_interrupted=lambda: None):
     """Read one bounded plan from a private pipe under the invocation deadline."""
-    require(not os.isatty(descriptor), "expected non-interactive plan input")
-    poll = select.poll()
-    poll.register(descriptor, select.POLLIN)
-    data = bytearray()
-    while True:
-        # Drain a final partial write before accepting EOF. A producer which
-        # still holds the pipe open must not outlive the controller deadline.
-        # Python retries poll when a signal handler returns normally. Give
-        # a blocked producer a bounded interval between cancellation checks.
-        check_interrupted()
-        timeout = math.ceil(min(remaining_seconds(deadline), 0.25) * 1000)
-        if not poll.poll(timeout):
-            continue
-        check_interrupted()
-        remaining_seconds(deadline)
-        chunk = os.read(descriptor, min(65536, _MAX_PLAN_BYTES + 1 - len(data)))
-        if not chunk:
-            return data
-        data.extend(chunk)
-        require(len(data) <= _MAX_PLAN_BYTES, "plan exceeds size limit")
+    return operation_control.read_stream(
+        descriptor,
+        deadline,
+        operation_control.metadata_limit(_MAX_PLAN_BYTES),
+        oversized="plan exceeds size limit",
+        check_current=check_interrupted,
+    )
 
 
-def run(argv=None, *, check_interrupted=lambda: None):
+def run(
+    argv=None, *, check_interrupted=operation_control.check_interrupted, encoded=False
+):
     parser = _Parser(description=__doc__)
     parser.add_argument("action", choices=(*operations.ACTIONS, "capabilities"))
     parser.add_argument("--plan", type=Path, help="plan file, or - for a private pipe")
@@ -309,7 +282,10 @@ def run(argv=None, *, check_interrupted=lambda: None):
     args = parser.parse_args(argv)
     check_interrupted()
     if args.action == "capabilities":
-        return capabilities()
+        report = capabilities()
+        return (
+            json.dumps(report, sort_keys=True, allow_nan=False) if encoded else report
+        )
     if None in (args.plan, args.state_dir, args.controller_secret_file):
         parser.error("--plan, --state-dir and --controller-secret-file are required")
     require(
@@ -322,6 +298,8 @@ def run(argv=None, *, check_interrupted=lambda: None):
         "invalid turn limit",
     )
     deadline = time.monotonic() + args.timeout_seconds
+    if budget := operation_control.current():
+        deadline = budget.limit("deadline", deadline)
     operator_pin = pin_file(args.controller_secret_file)
     # The plan is a snapshot at EOF. Every retry must still match the
     # canonical digest in the authenticated operation journal.
@@ -336,6 +314,22 @@ def run(argv=None, *, check_interrupted=lambda: None):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     del raw
     operations.validate_plan(plan)
+    with operation_control.admitted(deadline, plan["limits"]):
+        # The wire limit includes padding. The in-memory control allowance
+        # applies to the canonical document after the input buffer is gone.
+        for _ in operation_control.report_chunks(
+            plan,
+            operation_control.metadata_limit(_MAX_PLAN_BYTES),
+            separators=(",", ":"),
+        ):
+            pass
+        report = _dispatch(
+            args, plan, plan_pin, operator_pin, deadline, check_interrupted
+        )
+        return operation_control.encode_report(report) if encoded else report
+
+
+def _dispatch(args, plan, plan_pin, operator_pin, deadline, check_interrupted):
     operator = read_secret(args.controller_secret_file)
     path = args.state_dir / (plan["operation_id"] + ".json")
 
@@ -365,6 +359,7 @@ def run(argv=None, *, check_interrupted=lambda: None):
             path,
             operator_secret=operator,
             adapter_factory=load_adapter,
+            recovery_gate=capability.recovery_gate,
             action=args.action,
             deadline=deadline,
             check_current=current,
@@ -388,7 +383,7 @@ def run(argv=None, *, check_interrupted=lambda: None):
 def main(argv=None):
     with _interrupt_checks() as check:
         try:
-            report = run(argv, check_interrupted=check)
+            report = run(argv, check_interrupted=check, encoded=True)
         except operations.OperationFailed as failure:
             print(json.dumps(failure.report, sort_keys=True, allow_nan=False))
             return 1
@@ -399,7 +394,7 @@ def main(argv=None):
             error = operations._error(exc)
             print(json.dumps(dict(version=1, error=error, finished=False)))
             return 1
-        print(json.dumps(report, sort_keys=True, allow_nan=False))
+        print(report)
         return 0
 
 

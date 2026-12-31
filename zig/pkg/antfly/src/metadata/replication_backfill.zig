@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const catalog_readiness = @import("catalog_readiness.zig");
 const stored_destination_authorization = @import("antfly_local_sources").api_stored_destination_authorization;
 const table_catalog_api = @import("../api/table_catalog.zig");
@@ -3159,7 +3160,7 @@ pub fn compileNativeSnapshotRequests(
     if (!page.managed_dispatch or
         !std.meta.eql(page.payload_digest, try control.nativeSnapshotPageDigest(record, record.snapshot_offset, page.end_offset, page.final, page.checkpoint, encoded_rows)))
         return error.SourcePayloadConflict;
-    const decoded = try std.json.parseFromSlice([]std.json.Value, a, encoded_rows, .{ .duplicate_field_behavior = .@"error" });
+    const decoded = try record_reader.parseFromSlice([]std.json.Value, a, encoded_rows, .{ .duplicate_field_behavior = .@"error" });
     if (decoded.value.len != page.end_offset - record.snapshot_offset) return error.SourcePayloadConflict;
     const parsed = try parseReplicationSourceConfig(a, table.name, table.replication_sources_json, record.source_ordinal, authorizer);
     if (parsed.has_update_transforms or parsed.has_routes) {
@@ -4728,7 +4729,7 @@ fn snapshotFilterWithCursorAlloc(
         cursor_json.len > max_snapshot_keyset_json_len)
         return error.InvalidReplicationSnapshotCursor;
 
-    var parsed_cursor = std.json.parseFromSlice(
+    var parsed_cursor = record_reader.parseFromSlice(
         []std.json.Value,
         alloc,
         cursor_json,

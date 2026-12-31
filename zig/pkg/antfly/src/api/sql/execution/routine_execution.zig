@@ -16,6 +16,7 @@
 //! Statement-owned native SQL callables. Metadata and body preparation are
 //! bounded admission work; row execution retains only typed immutable programs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const native = catalog.routines;
@@ -33,7 +34,7 @@ pub fn snapshot(root: *execution.Adapter, a: A, request: routines.SnapshotReques
     context.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, context, .{ .sql_routine_snapshot = request });
     defer a.free(bytes);
-    const result = try std.json.parseFromSliceLeaky(routines.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(routines.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     try result.validate(request);
     return result;
 }
@@ -140,7 +141,7 @@ pub const Owner = struct {
             private.setting_admin = true;
             const bytes = try self.root.server.source.systemCatalog(a, private, .{ .sql_cast_snapshot = request });
             defer a.free(bytes);
-            const snapshot_ = try std.json.parseFromSliceLeaky(casts.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+            const snapshot_ = try record_reader.parseFromSliceLeaky(casts.Snapshot, a, bytes, .{ .allocate = .alloc_always });
             try snapshot_.validate(request);
             self.root.revision = snapshot_.revision;
             const manifest = try Binding.fromCast(a, self.root.database, snapshot_, pair);

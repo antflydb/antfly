@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -292,7 +294,7 @@ fn pruneWithOptions(alloc: Allocator, request: PruneRequest, options: PruneOptio
     }
     if (!found_current) return error.CurrentGenerationNotEligible;
 
-    std.mem.sort(Candidate, candidates.items, {}, newerCandidate);
+    stable_sort.sort(Candidate, candidates.items, {}, newerCandidate);
 
     var resumed_tombstones: usize = 0;
     for (tombstones.items) |tombstone| {
@@ -423,7 +425,7 @@ fn readAndValidateMarker(
     if (stat.kind != .file or stat.size > max_bytes) return error.InvalidLocalGCMarker;
     const raw = std.Io.Dir.cwd().readFileAlloc(io, marker_path, alloc, .limited(max_bytes)) catch return error.InvalidLocalGCMarker;
     defer alloc.free(raw);
-    var parsed = std.json.parseFromSlice(EligibilityMarker, alloc, raw, .{ .ignore_unknown_fields = false }) catch
+    var parsed = record_reader.parseFromSlice(EligibilityMarker, alloc, raw, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidLocalGCMarker;
     defer parsed.deinit();
     const marker = parsed.value;

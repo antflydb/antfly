@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const antfly = @import("runtime_root.zig");
 const storage_source_options = @import("storage_source_options");
 const kernel_owner_client = @import("../storage/kernel_owner_client.zig");
@@ -805,7 +807,7 @@ pub const Server = struct {
         try self.server.start();
     }
 
-    pub fn writeAgentBackup(self: *Server, dir: std.Io.Dir, name: []const u8, limit: u64, request: @import("antfly_local_sources").api_operation.RequestContext) !void {
+    pub fn writeAgentBackup(self: *Server, dir: std.Io.Dir, name: []const u8, limit: u64, request: @import("antfly_local_sources").api_operation.RequestContext) !@import("agent_backup.zig").Registration {
         const host = self.agent_host orelse return error.MissingAgentPlacement;
         const peer = &host.voter.peer;
         for (0..3) |_| {
@@ -815,10 +817,10 @@ pub const Server = struct {
                 else => return err,
             };
             defer cut.deinit();
-            try cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
+            const published = try cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
             const grant = cut.catalog.grant;
             std.log.info("paired agent backup cut index={d} metadata_group={d} metadata_incarnation={s} agent_group={d} agent_incarnation={s}", .{ cut.catalog.index, grant.metadata_group, &grant.metadata_incarnation, grant.agent_group, &grant.agent_incarnation });
-            return;
+            return published;
         }
         return error.AgentBackupCatalogChanged;
     }
@@ -1079,7 +1081,7 @@ fn allocMetadataPeerNodeIds(
     var out = try alloc.alloc(u64, cluster_peers.len);
     errdefer alloc.free(out);
     for (cluster_peers, 0..) |peer, index| out[index] = peer.node_id;
-    std.mem.sort(u64, out, {}, comptime std.sort.asc(u64));
+    stable_sort.sort(u64, out, {}, comptime std.sort.asc(u64));
     return out;
 }
 
@@ -1276,7 +1278,7 @@ pub fn runFromIterator(
     const agent_cfg: @FieldType(ServerConfig, "agent_voter") = if (cli.agent_profile_path) |path| blk: {
         const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
         defer alloc.free(raw);
-        agent_profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{ .allocate = .alloc_always });
+        agent_profile = try record_reader.parseFromSlice(agent_voter.Profile, alloc, raw, .{ .allocate = .alloc_always });
         const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
         break :blk .{ .io = setup_io.io(), .profile = agent_profile.?.value, .key = key };
     } else null;
@@ -1478,7 +1480,7 @@ pub fn runFromIterator(
     if (cli.catalog_profile_path) |path| {
         const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
         defer alloc.free(raw);
-        const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
+        const profile = try record_reader.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
         defer profile.deinit();
         if (profile.value.group != group_ids.main_metadata_group_id or
             (profile.value.five_voter_shards and
@@ -1584,6 +1586,7 @@ pub fn runFromIterator(
         // cancellation alone only reaches the next cancellable I/O call.
         activation.stopping.store(true, .release);
         activation_tasks.cancel(setup_io.io());
+        if (activation.publication) |*registration| registration.deinit();
     }
     if (server.agent_host) |v| try activation_tasks.concurrent(setup_io.io(), AgentActivation.run, .{ &activation, v });
 
@@ -1720,7 +1723,7 @@ fn runAgentRecovery(
     const cwd = std.Io.Dir.cwd();
     const raw = try cwd.readFileAlloc(io, path, alloc, .limited(16 * 1024));
     defer alloc.free(raw);
-    const parsed = try std.json.parseFromSlice(Plan, alloc, raw, .{});
+    const parsed = try record_reader.parseFromSlice(Plan, alloc, raw, .{});
     defer parsed.deinit();
     const plan = parsed.value;
     const key = try loadQuePaxaPeerKey(alloc, secret_store);
@@ -1888,6 +1891,7 @@ test "QuePaxa merge recovery starts after changing initial placement to Raft" {
 const AgentActivation = struct {
     server: *Server,
     backup_path: ?[]const u8,
+    publication: ?@import("agent_backup.zig").Registration = null,
     stopping: std.atomic.Value(bool) = .init(false),
     failure: std.atomic.Value(u16) = .init(0),
 
@@ -1949,7 +1953,7 @@ const AgentActivation = struct {
             .cancellation = .fromAtomic(&self.stopping),
         };
         while (true) {
-            self.server.writeAgentBackup(parent, std.fs.path.basename(path), limit, request) catch |err| switch (err) {
+            self.publication = self.server.writeAgentBackup(parent, std.fs.path.basename(path), limit, request) catch |err| switch (err) {
                 error.AgentBackupCatalogChanged,
                 error.MetadataLinearizableReadTimeout,
                 error.QuorumUnavailable,

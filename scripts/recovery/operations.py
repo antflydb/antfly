@@ -28,6 +28,7 @@ import math
 import os
 import re
 import stat
+import subprocess
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -35,7 +36,8 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import lifecycle
+from . import lifecycle, operation_control
+from .operation_control import MAX_VERIFIERS
 from .evidence import (
     RecoveryDeadlineExceeded,
     VerificationError,
@@ -47,12 +49,13 @@ from .evidence import (
 
 PHASES = ("plan", "validate", "prepare", "execute", "verify", "publish", "retire")
 TERMINAL = ("complete", "cancelled")
-GATES = ("resume", "retirement_approval", "stopped_recovery", "cold_rejoin")
+_RECOVERY_GATES = ("stopped_recovery", "cold_rejoin")
+_RECOVERY_FIELDS = tuple(f"requires_{gate}" for gate in _RECOVERY_GATES)
+GATES = ("resume", "retirement_approval", *_RECOVERY_GATES)
 ACTIONS = ("plan", "status", "advance", "pause", "resume", "cancel")
 KINDS = ("migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "retire")
 BACKENDS = ("local", "raft", "quepaxa", "hot_standby")
 MAX_CHECKPOINT = 256 * 1024
-MAX_VERIFIERS = 8
 _DISPATCH = "_dispatch_intent"
 _ERRORS = (
     "deadline",
@@ -117,21 +120,32 @@ class Context:
     controller_sha256: str | None = None
     concurrency: int = 1
     dispatch_member: str | None = None
-    save_dispatch: Callable[[str], None] | None = None
+    save_dispatch: Callable[[str, int | None], None] | None = None
+    dispatch_rows: int | None = None
 
     def dispatched(self, member=None):
         """A failed admission can claim a turn without reaching its writer."""
         return self.retry and self.dispatch_member == (member or self.operation_id)
 
-    def before_dispatch(self):
+    def before_dispatch(self, *, rows=None):
         """Durably bind one writer to the exact approved input after preflight."""
         self.check()
-        if not self.dispatched():
+        require(self.phase != "cancel", "cannot dispatch during cancellation")
+        if self.dispatched():
+            require(
+                (rows is None and self.dispatch_rows is None)
+                or (
+                    self.dispatch_rows is not None
+                    and _number(rows, 1, self.dispatch_rows)
+                ),
+                "retry exceeds dispatched batch",
+            )
+        else:
             require(
                 self.dispatch_member is None and self.save_dispatch is not None,
                 "operation has no matching dispatch authority",
             )
-            self.save_dispatch(self.operation_id)
+            self.save_dispatch(self.operation_id, rows)
         self.check()
 
     def check(self):
@@ -153,16 +167,7 @@ def validate_plan(plan):
         and type(plan["spec"]) is dict,
         "invalid maintenance plan",
     )
-    limits = plan["limits"]
-    require(
-        type(limits) is dict
-        and set(limits) == {"max_rows", "memory_bytes", "max_bytes", "concurrency"}
-        and _number(limits["max_rows"], 1, 256)
-        and _number(limits["memory_bytes"], 4 * 1024**2, 1 << 50)
-        and _number(limits["max_bytes"])
-        and _number(limits["concurrency"], 1, MAX_VERIFIERS),
-        "invalid maintenance limits",
-    )
+    operation_control.validate_limits(plan["limits"])
 
 
 def describe(plan, adapter):
@@ -259,28 +264,48 @@ def _progress(state):
     return {k: v for k, v in state["data"].items() if k != _DISPATCH}
 
 
-def _intent(state, member):
+def _stopped_rewrap(state):
+    return state["plan"]["operation"] == "rewrap" and state["plan"]["backend"] in (
+        "raft",
+        "quepaxa",
+        "hot_standby",
+    )
+
+
+def _intent(state, member, rows=None):
     # The plan fixes the destination name and key identities. Private
     # progress fixes the actual staged name or predecessor and the precise
     # member cut (including earlier sibling receipts). Attempt counts,
     # pauses and error reports may change while this intent is outstanding.
-    return dict(
-        member=member,
-        binding=digest(
-            [
-                state["slot"],
-                state["plan"]["plan_sha256"],
-                state["phase"],
-                member,
-                state["evidence"],
-                _progress(state),
-            ]
-        ),
-    )
+    stopped = _stopped_rewrap(state)
+    scope = [
+        state["slot"],
+        state["plan"]["plan_sha256"],
+        "execute" if stopped else state["phase"],
+        member,
+        state["evidence"],
+        _progress(state),
+    ]
+    if stopped:
+        # These writers replace envelopes during execute. Cancellation is
+        # read-only but must still reconcile a lost reply from that batch.
+        plan = state["plan"]
+        maximum = 1 if plan["backend"] == "hot_standby" else 128
+        require(
+            _number(rows, 1, min(maximum, plan["limits"]["max_rows"])),
+            "invalid envelope batch",
+        )
+        return dict(member=member, rows=rows, binding=digest([*scope, rows]))
+    require(rows is None, "unexpected envelope batch")
+    return dict(member=member, binding=digest(scope))
 
 
 def _writer_phase(state):
     plan = state["plan"]
+    if _stopped_rewrap(state):
+        return state["phase"] == "execute" or (
+            state["phase"] == "cancel" and _DISPATCH in state["data"]
+        )
     if plan["backend"] in ("raft", "quepaxa", "hot_standby") and plan["operation"] in (
         "migrate",
         "restore",
@@ -305,7 +330,48 @@ def _writer_phase(state):
     )
 
 
-def _validate(state, initial):
+def _validate_receipts(state, recovery_gate):
+    # These fields control whether a multi-turn invocation may continue.
+    # Validate both newly issued and replayed receipts before interpreting them.
+    evidence = state["evidence"]
+    gates = _RECOVERY_FIELDS
+    for receipt in evidence.values():
+        require(
+            type(receipt) is dict
+            and receipt
+            and all(_text(key) for key in receipt)
+            and all(type(receipt.get(key, False)) is bool for key in gates),
+            "invalid operation receipt",
+        )
+    if "publish" not in evidence:
+        return
+    published = evidence["publish"]
+    if recovery_gate is not None:
+        require(
+            published.get(f"requires_{recovery_gate}") is True,
+            "missing required recovery gate",
+        )
+    require(
+        all(not evidence["verify"].get(key) or published.get(key) for key in gates)
+        and not any(evidence.get("retire", {}).get(key) for key in gates),
+        "unresolved recovery requirement",
+    )
+    if state["plan"]["operation"] == "retire":
+        require(
+            not published.get("requires_cold_rejoin"),
+            "rejoin pending at retirement approval",
+        )
+    if published.get("requires_stopped_recovery"):
+        stopped = state["data"].get("stopped_verified", False)
+        require(
+            published.get("requires_cold_rejoin")
+            and type(stopped) is bool
+            and (state["phase"] != "complete" or stopped),
+            "invalid stopped recovery progress",
+        )
+
+
+def _validate(state, initial, recovery_gate=None):
     require(
         type(state) is dict
         and state.keys() == initial.keys()
@@ -347,10 +413,10 @@ def _validate(state, initial):
         "cancelled": {"cancel"},
     }.get(phase, set())
     require(
-        set(state["evidence"]) == required
-        and all(type(v) is dict and v for v in state["evidence"].values()),
+        set(state["evidence"]) == required,
         "missing recovery or publication evidence",
     )
+    _validate_receipts(state, recovery_gate)
     require(
         phase not in TERMINAL
         or not (state["claimed"] or state["paused"] or state["error"]),
@@ -376,7 +442,7 @@ def _validate(state, initial):
                     and intent["member"] in state["data"]["states"]
                 )
             )
-            and intent == _intent(state, intent["member"]),
+            and intent == _intent(state, intent["member"], intent.get("rows")),
             "invalid mutation intent",
         )
 
@@ -433,6 +499,8 @@ def _checkpoint_bytes(state, secret):
         # intent. The member ID and the binding are fixed-width hex.
         if _writer_phase(state) and _DISPATCH not in state["data"]:
             marker = {_DISPATCH: dict(member="0" * 32, binding="0" * 64)}
+            if _stopped_rewrap(state):
+                marker[_DISPATCH]["rows"] = 128
             reserve += len(_json(marker)) - 2 + int(bool(state["data"]))
     require(
         len(envelope) + reserve <= MAX_CHECKPOINT,
@@ -448,8 +516,11 @@ def _checkpoint_bytes(state, secret):
 class Cursor:
     """Atomic intent and receipt in a single authenticated slot."""
 
-    def __init__(self, directory, path, resolve_plan, secret, check_invocation):
+    def __init__(
+        self, directory, path, resolve_plan, secret, check_invocation, recovery_gate
+    ):
         self.check_invocation = check_invocation
+        self.recovery_gate = recovery_gate
         self.directory = directory
         self.path = path
         self.secret = secret
@@ -475,7 +546,7 @@ class Cursor:
             error=None,
         )
         self.state = self.initial if loaded is None else loaded
-        _validate(self.state, self.initial)
+        _validate(self.state, self.initial, self.recovery_gate)
         if loaded is not None:
             os.fsync(directory)
         else:
@@ -493,7 +564,7 @@ class Cursor:
     def save(self, *, before_replace=None, **fields):
         state = dict(self.state, **fields)
         state["revision"] += 1
-        _validate(state, self.initial)
+        _validate(state, self.initial, self.recovery_gate)
         envelope, state = _checkpoint_bytes(state, self.secret)
 
         # File sync may outlast the deadline or a mounted control generation.
@@ -559,6 +630,7 @@ class Cursor:
                     and state["plan"]["operation"] in ("restore", "migrate")
                     and type(v) is str
                     and re.fullmatch("[1-9][0-9]{0,18}", v)
+                    and _number(int(v))
                 )
             },
             finished=state["phase"] in TERMINAL,
@@ -589,7 +661,9 @@ class ObservationUnavailable(ValueError):
 def _error(exc):
     if isinstance(exc, ObservationUnavailable):
         return "observation_unavailable"
-    if isinstance(exc, (TimeoutError, RecoveryDeadlineExceeded)):
+    if isinstance(
+        exc, (TimeoutError, subprocess.TimeoutExpired, RecoveryDeadlineExceeded)
+    ):
         return "deadline"
     if isinstance(exc, InterruptedError):
         return "interrupted"
@@ -624,11 +698,11 @@ def _dispatch(cursor, adapter, deadline, check_current):
     prior_dispatch = state["data"].get(_DISPATCH)
     admission_check = None
 
-    def save_dispatch(member):
+    def save_dispatch(member, rows):
         check()
         require(_DISPATCH not in cursor.state["data"], "duplicate mutation intent")
         cursor.save(
-            data={**original, _DISPATCH: _intent(state, member)},
+            data={**original, _DISPATCH: _intent(state, member, rows)},
             before_replace=admission_check,
         )
         check()
@@ -646,6 +720,7 @@ def _dispatch(cursor, adapter, deadline, check_current):
         hashlib.sha256(cursor.secret).hexdigest(),
         concurrency=plan["limits"]["concurrency"],
         dispatch_member=prior_dispatch["member"] if prior_dispatch else None,
+        dispatch_rows=prior_dispatch.get("rows") if prior_dispatch else None,
         save_dispatch=save_dispatch,
     )
 
@@ -686,6 +761,17 @@ def _dispatch(cursor, adapter, deadline, check_current):
             evidence[phase] = step.evidence
         else:
             require(step.evidence is None, "premature operation evidence")
+        # The stopped-store inspection and the cold restart are distinct
+        # admissions. Neither publication nor a single final turn proves both.
+        if evidence.get("publish", {}).get("requires_stopped_recovery"):
+            if phase == "publish":
+                require(
+                    not step.data.get("stopped_verified"), "premature stopped recovery"
+                )
+            elif phase == "retire" and step.done:
+                require(
+                    original.get("stopped_verified") is True, "missing stopped recovery"
+                )
         ctx.check()
         cursor.save(
             before_replace=admission_check,
@@ -748,6 +834,7 @@ def run(
     operator_secret,
     adapter=None,
     adapter_factory=None,
+    recovery_gate=None,
     action="advance",
     deadline=None,
     expected=None,
@@ -757,11 +844,17 @@ def run(
     """Inspect or advance at most one turn under a bounded invocation budget."""
     require(action in ACTIONS, "invalid operation action")
     require(
+        recovery_gate is None or recovery_gate in _RECOVERY_GATES,
+        "invalid recovery gate",
+    )
+    require(
         type(operator_secret) is bytes and len(operator_secret) == 32,
         "invalid operation secret",
     )
     if deadline is None:
         deadline = time.monotonic() + 60
+        if parent := operation_control.current():
+            deadline = min(deadline, parent.deadline)
     require(
         type(deadline) in (int, float) and math.isfinite(deadline), "invalid deadline"
     )
@@ -830,9 +923,17 @@ def run(
         check_current()
         lifecycle.check_deadline(deadline)
 
-    with _locked(path, action not in ("plan", "status")) as directory:
+    with (
+        operation_control.admitted(deadline, request["limits"]),
+        _locked(path, action not in ("plan", "status")) as directory,
+    ):
         cursor = Cursor(
-            directory, path, resolve_plan, operator_secret, check_invocation
+            directory,
+            path,
+            resolve_plan,
+            operator_secret,
+            check_invocation,
+            recovery_gate,
         )
         state = cursor.state
         plan = state["plan"]
@@ -881,7 +982,13 @@ def run(
             )
             if phase != "cancel":
                 cursor.save(
-                    phase="cancel", paused=False, claimed=False, error=None, evidence={}
+                    phase="cancel",
+                    paused=False,
+                    # Preserve a stopped writer's original dispatch authority
+                    # until its read-only cancellation receipt is durable.
+                    claimed=_DISPATCH in state["data"],
+                    error=None,
+                    evidence={},
                 )
             elif state["paused"]:
                 # The same cancellation may have already committed its

@@ -21,6 +21,8 @@
 //! payloads instead of becoming the HA record header itself.
 
 const std = @import("std");
+const record_writer = @import("antfly-json").recordWriter;
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const change_journal = @import("derived/change_journal.zig");
 pub const primary_effect = @import("primary_effect.zig");
@@ -170,7 +172,7 @@ fn artifactReader(request: db_types.BatchRequest) ?u32 {
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
     const Header = struct { schema_version: u32 = 1 };
-    var parsed = try std.json.parseFromSlice(Header, alloc, payload, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Header, alloc, payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return parsed.value.schema_version;
 }
@@ -205,7 +207,7 @@ fn contextEffectsVersion(frame: replicated_mutation.ContextDependencyEffects) u3
 
 pub fn encodeContextDependencyEffectsAlloc(alloc: Allocator, frame: replicated_mutation.ContextDependencyEffects) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = contextEffectsVersion(frame), .request = .{}, .context_dependency_effects = frame }, .{});
+    return record_writer.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = contextEffectsVersion(frame), .request = .{}, .context_dependency_effects = frame }, .{});
 }
 
 const DagPublicationSealEnvelope = struct {
@@ -216,7 +218,7 @@ const DagPublicationSealEnvelope = struct {
 
 pub fn encodeDagPublicationSealAlloc(alloc: Allocator, seal: replicated_mutation.DagPublicationSeal) ![]u8 {
     try seal.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagPublicationSealEnvelope{
+    return record_writer.valueAlloc(alloc, DagPublicationSealEnvelope{
         .schema_version = dag_publication_seal_journal_version,
         .request = .{},
         .dag_publication_seal = seal,
@@ -231,7 +233,7 @@ const DagPublicationActivationEnvelope = struct {
 
 pub fn encodeDagPublicationActivationAlloc(alloc: Allocator, frame: replicated_mutation.DagPublicationActivation) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagPublicationActivationEnvelope{
+    return record_writer.valueAlloc(alloc, DagPublicationActivationEnvelope{
         .schema_version = dag_publication_activation_journal_version,
         .request = .{},
         .dag_publication_activation = frame,
@@ -246,7 +248,7 @@ const DagPublicationResolutionEnvelope = struct {
 
 pub fn encodeDagPublicationResolutionAlloc(alloc: Allocator, frame: replicated_mutation.DagPublicationResolution) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagPublicationResolutionEnvelope{
+    return record_writer.valueAlloc(alloc, DagPublicationResolutionEnvelope{
         .schema_version = dag_publication_resolution_journal_version,
         .request = .{},
         .dag_publication_resolution = frame,
@@ -261,7 +263,7 @@ const DagPublicationPresealAbortEnvelope = struct {
 
 pub fn encodeDagPublicationPresealAbortAlloc(alloc: Allocator, frame: replicated_mutation.DagPublicationPresealAbort) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagPublicationPresealAbortEnvelope{
+    return record_writer.valueAlloc(alloc, DagPublicationPresealAbortEnvelope{
         .schema_version = dag_publication_preseal_abort_journal_version,
         .request = .{},
         .dag_publication_preseal_abort = frame,
@@ -276,7 +278,7 @@ const DagAuthorityVoteEnvelope = struct {
 
 pub fn encodeDagAuthorityVoteAlloc(alloc: Allocator, frame: replicated_mutation.DagAuthorityVote) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagAuthorityVoteEnvelope{
+    return record_writer.valueAlloc(alloc, DagAuthorityVoteEnvelope{
         .schema_version = dag_authority_vote_journal_version,
         .request = .{},
         .dag_authority_vote = frame,
@@ -291,7 +293,7 @@ const DagAuthorityActivationEnvelope = struct {
 
 pub fn encodeDagAuthorityActivationAlloc(alloc: Allocator, frame: replicated_mutation.DagAuthorityActivation) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagAuthorityActivationEnvelope{
+    return record_writer.valueAlloc(alloc, DagAuthorityActivationEnvelope{
         .schema_version = dag_authority_activation_journal_version,
         .request = .{},
         .dag_authority_activation = frame,
@@ -306,7 +308,7 @@ const DagReceiptReleaseEnvelope = struct {
 
 pub fn encodeDagReceiptReleaseAlloc(alloc: Allocator, frame: replicated_mutation.DagReceiptRelease) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagReceiptReleaseEnvelope{
+    return record_writer.valueAlloc(alloc, DagReceiptReleaseEnvelope{
         .schema_version = dag_receipt_release_journal_version,
         .request = .{},
         .dag_receipt_release = frame,
@@ -321,7 +323,7 @@ const DagAuthorityTerminalEnvelope = struct {
 
 pub fn encodeDagAuthorityTerminalAlloc(alloc: Allocator, frame: replicated_mutation.DagAuthorityTerminal) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, DagAuthorityTerminalEnvelope{
+    return record_writer.valueAlloc(alloc, DagAuthorityTerminalEnvelope{
         .schema_version = dag_authority_terminal_journal_version,
         .request = .{},
         .dag_authority_terminal = frame,
@@ -345,7 +347,7 @@ pub fn encodeDagSourceFenceAlloc(
     if (entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
     const command = request.dag_source_fence orelse return error.InvalidBatchRequest;
     // A scan cursor contains a physical key and may include arbitrary bytes.
-    return std.json.Stringify.valueAlloc(alloc, DagSourceFenceEnvelope{
+    return record_writer.valueAlloc(alloc, DagSourceFenceEnvelope{
         .schema_version = dag_source_fence_journal_version,
         .request = .{ .dag_source_fence = command },
         .dag_source_fence_raft_entry = entry,
@@ -363,7 +365,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         try validateClientReceiptPayload(&payload);
         payload.apply_schema_version = input.schema_version;
         payload.schema_version = client_receipt_reader;
-        return std.json.Stringify.valueAlloc(alloc, payload, .{});
+        return record_writer.valueAlloc(alloc, payload, .{});
     }
     // Capability checks at proposal time cannot protect a new standby
     // streaming retained records. Mark the enclosing record as well. The
@@ -371,7 +373,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
     if (artifactReader(input.request)) |reader| {
         payload.apply_schema_version = input.schema_version;
         payload.schema_version = reader;
-        return std.json.Stringify.valueAlloc(alloc, payload, .{});
+        return record_writer.valueAlloc(alloc, payload, .{});
     }
     // The audience formats independently require a decoder that understands
     // the whole page. The graph wrapper accepts only legacy inner versions.
@@ -395,7 +397,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.apply_schema_version = payload.schema_version;
         payload.schema_version = graph_apply_envelope_version;
     }
-    return std.json.Stringify.valueAlloc(alloc, payload, .{});
+    return record_writer.valueAlloc(alloc, payload, .{});
 }
 
 /// Only ordinary row batches can carry client receipts. An owner control has
@@ -1899,7 +1901,7 @@ pub fn decodeBatchMutationRequest(
 ) !std.json.Parsed(BatchMutationPayload) {
     if (record.kind != .batch_mutation) return error.NotBatchMutationRecord;
     if (record.payload_codec != .json) return error.UnsupportedBatchMutationCodec;
-    var parsed = try std.json.parseFromSlice(BatchMutationPayload, alloc, record.payload, .{
+    var parsed = try record_reader.parseFromSlice(BatchMutationPayload, alloc, record.payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
@@ -1925,7 +1927,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
         return error.UnsupportedBatchMutationPayloadVersion;
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null) {
         if (parsed.value.schema_version != dag_receipt_release_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagReceiptReleaseEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagReceiptReleaseEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -1935,7 +1937,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     }
     if (parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null) {
         if (parsed.value.schema_version != dag_authority_terminal_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagAuthorityTerminalEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagAuthorityTerminalEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -1945,7 +1947,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     }
     if (parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null) {
         if (parsed.value.schema_version != dag_authority_activation_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagAuthorityActivationEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagAuthorityActivationEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -1955,7 +1957,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     }
     if (parsed.value.schema_version == dag_authority_vote_journal_version or parsed.value.dag_authority_vote != null) {
         if (parsed.value.schema_version != dag_authority_vote_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagAuthorityVoteEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagAuthorityVoteEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -1965,7 +1967,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     }
     if (parsed.value.schema_version == dag_publication_preseal_abort_journal_version or parsed.value.dag_publication_preseal_abort != null) {
         if (parsed.value.schema_version != dag_publication_preseal_abort_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagPublicationPresealAbortEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagPublicationPresealAbortEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -1975,7 +1977,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     }
     if (parsed.value.schema_version == dag_publication_resolution_journal_version or parsed.value.dag_publication_resolution != null) {
         if (parsed.value.schema_version != dag_publication_resolution_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagPublicationResolutionEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagPublicationResolutionEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -1985,7 +1987,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     }
     if (parsed.value.schema_version == dag_publication_activation_journal_version or parsed.value.dag_publication_activation != null) {
         if (parsed.value.schema_version != dag_publication_activation_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagPublicationActivationEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagPublicationActivationEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -1995,7 +1997,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     }
     if (parsed.value.schema_version == dag_publication_seal_journal_version or parsed.value.dag_publication_seal != null) {
         if (parsed.value.schema_version != dag_publication_seal_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        const strict = std.json.parseFromSlice(DagPublicationSealEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        const strict = record_reader.parseFromSlice(DagPublicationSealEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -2007,7 +2009,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
         parsed.value.dag_source_fence_raft_entry != null or parsed.value.request.dag_source_fence != null)
     {
         if (parsed.value.schema_version != dag_source_fence_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
-        var strict = std.json.parseFromSlice(DagSourceFenceEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        var strict = record_reader.parseFromSlice(DagSourceFenceEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -2028,7 +2030,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
     if (isJournaledFinalize(parsed.value.request) and !carries_outcome and !accepted) return error.UnsupportedBatchMutationPayloadVersion;
     if (parsed.value.context_dependency_effects != null or isContextEffectsVersion(parsed.value.schema_version)) {
         if (!isContextEffectsVersion(parsed.value.schema_version)) return error.UnsupportedBatchMutationPayloadVersion;
-        var strict = std.json.parseFromSlice(ContextDependencyEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+        var strict = record_reader.parseFromSlice(ContextDependencyEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidContextDependencyCommand,
         };
@@ -2047,7 +2049,7 @@ fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView,
             request: struct {},
             index_owner_control: @import("relational/indexes/owner_control.zig").Frame,
         };
-        var strict = std.json.parseFromSlice(Strict, alloc, record.payload, .{}) catch |err| switch (err) {
+        var strict = record_reader.parseFromSlice(Strict, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };
@@ -2223,7 +2225,7 @@ pub fn decodeRestoreFinishForReplay(
             merge_checkpoint: ?struct { page_source: ?struct { retention: ?struct {} = null, integrity: ?struct {} = null } = null, page_receiver_namespace: ?struct {} = null } = null,
         },
     };
-    var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.schema_version == replicated_parent_loss_reader or
         (if (parsed.value.request.relational_topology) |command| command.replicated_parent_loss else false))
@@ -2399,7 +2401,7 @@ pub fn decodeMetadataMutation(
 ) !std.json.Parsed(MetadataMutationPayload) {
     if (record.kind != .metadata_mutation) return error.NotMetadataMutationRecord;
     if (record.payload_codec != .json) return error.UnsupportedMetadataMutationCodec;
-    var parsed = try std.json.parseFromSlice(MetadataMutationPayload, alloc, record.payload, .{
+    var parsed = try record_reader.parseFromSlice(MetadataMutationPayload, alloc, record.payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });

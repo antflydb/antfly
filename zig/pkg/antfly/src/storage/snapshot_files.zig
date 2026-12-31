@@ -25,8 +25,8 @@ pub const stagingSize = files.stagingSize;
 pub const canLink = files.canLink;
 pub const retain = files.retain;
 
-/// Publish fixed-size recovery cursors only. Application payloads and
-/// managed Raft watermarks stay in their protected stores. Once replacement
+/// Publish recovery cursors and explicitly selected offline control records.
+/// Application payloads and managed watermarks stay in their protected stores. Once replacement
 /// is attempted, recovery must consult the directory even if the sync fails.
 pub fn replaceControl(
     io: std.Io,

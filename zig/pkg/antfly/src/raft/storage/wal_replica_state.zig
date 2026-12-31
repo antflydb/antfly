@@ -2009,6 +2009,7 @@ pub const WalReplicaState = struct {
 
     fn storageSnapshotMetadata(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.types.SnapshotMetadata {
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const snapshot = self.store.snapshot_state;
         // Recovery validates the entire file before publishing its receipt.
         // A later, uncommitted cut must never borrow the preceding receipt.
@@ -2026,6 +2027,10 @@ pub const WalReplicaState = struct {
 
     fn storageSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.types.Snapshot {
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        // An asynchronous Ready owns publication until its completion is
+        // observed. Defer the read before cloning either the metadata or
+        // the payload. Never substitute an older receipt for this cut.
+        if (self.append_in_progress) return error.SnapshotTemporarilyUnavailable;
         var snapshot = try self.store.storage().snapshot(alloc);
         errdefer snapshot.deinit(alloc);
         if (self.cfg.managed_row_log and snapshot.metadata.index != 0) {
@@ -3850,6 +3855,7 @@ test "wal replica snapshot retention requires checkpoint publication and survive
         state.append_in_progress = true;
         try std.testing.expectError(error.ReplicaPersistenceBusy, state.retainPublishedSnapshot(old, reference));
         try std.testing.expectError(error.ReplicaPersistenceBusy, state.storage().snapshotMetadata(alloc));
+        try std.testing.expectError(error.SnapshotTemporarilyUnavailable, state.storage().snapshot(alloc));
         state.append_in_progress = false;
         try state.persistCheckpoint();
         try std.testing.expectError(error.SnapshotNotPublished, state.retainPublishedSnapshot(old, @splat(9)));
@@ -5280,8 +5286,14 @@ test "wal replica state async incoming snapshot owns payload and gates installat
         bytes[0] = 'X';
         try std.testing.expectEqual(@as(u64, 0), try state.storage().lastIndex());
         try std.testing.expectError(error.ReplicaPersistenceBusy, state.retainPublishedSnapshot(.{ .index = 5, .term = 2 }, @splat(11)));
+        try std.testing.expectError(error.ReplicaPersistenceBusy, state.storage().snapshotMetadata(std.testing.allocator));
+        try std.testing.expectError(error.SnapshotTemporarilyUnavailable, state.storage().snapshot(std.testing.allocator));
         try awaitPersistence(operation);
         operation.deinit();
+        var published = try state.storage().snapshot(std.testing.allocator);
+        defer published.deinit(std.testing.allocator);
+        try std.testing.expectEqual(5, published.metadata.index);
+        try std.testing.expectEqualStrings("snapshot", published.data);
         var retained = try state.retainPublishedSnapshot(.{ .index = 5, .term = 2 }, @splat(11));
         defer retained.deinit(std.testing.allocator);
         try snapshot_payload_store.releaseRetained(std.testing.allocator, std.testing.io, layout.snapshot_dir, retained);

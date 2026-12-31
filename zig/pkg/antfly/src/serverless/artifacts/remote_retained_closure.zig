@@ -17,6 +17,7 @@
 //! of current names until an authenticated expiry. S3 version locks alone do
 //! not meet this contract. Unsupported/mutable backends retain complete audits.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const api = @import("store.zig");
 const Object = @import("object_store.zig").ObjectStore;
 const Token = @import("antfly_cancellation").CancellationToken;
@@ -98,7 +99,7 @@ fn load(store: *Object, a: A, id: []const u8, token: Token) !Certificate {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes[41..], &digest, .{});
     if (!std.mem.eql(u8, &digest, bytes[9..41])) return error.InvalidRetentionCertificate;
-    const certificate = try std.json.parseFromSliceLeaky(Certificate, a, bytes[41..], .{ .allocate = .alloc_always });
+    const certificate = try record_reader.parseFromSliceLeaky(Certificate, a, bytes[41..], .{ .allocate = .alloc_always });
     if (certificate.version != 1 or !std.mem.eql(u8, certificate.root, id) or certificate.witnesses.len > 4096) return error.InvalidRetentionCertificate;
     return certificate;
 }

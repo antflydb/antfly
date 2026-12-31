@@ -16,6 +16,8 @@
 //! Owned compare-only native assignments. SQL never allocates a version here.
 //! Builders borrow producer bytes; freezing copies once at an ownership boundary.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const native = @import("antfly_local_sources").storage_document_revision_reservation;
 const A = std.mem.Allocator;
 pub const Handoff = native.Handoff;
@@ -110,13 +112,13 @@ pub const Builder = struct {
                 const entry = rows.next().?;
                 ref.* = .{ .key = entry.key_ptr.*, .version = entry.value_ptr.* };
             }
-            std.mem.sort(Reference, refs, {}, struct {
+            stable_sort.sort(Reference, refs, {}, struct {
                 fn less(_: void, x: Reference, y: Reference) bool {
                     return std.mem.order(u8, x.key, y.key) == .lt;
                 }
             }.less);
         }
-        std.mem.sort(Handoff, out, {}, struct {
+        stable_sort.sort(Handoff, out, {}, struct {
             fn less(_: void, x: Handoff, y: Handoff) bool {
                 const left = x.scope.encode() catch unreachable;
                 const right = y.scope.encode() catch unreachable;
@@ -183,7 +185,7 @@ fn checkOwned(a: A) !void {
     try std.testing.expectEqual(@as(?u64, 9007199254740993), lookup(owned.value, "opaque\x00\xff"));
     const bytes = try std.json.Stringify.valueAlloc(a, owned.value, .{});
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice([]const Handoff, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice([]const Handoff, a, bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     try std.testing.expectEqualDeep(owned.value, parsed.value);
     var clone = try Owned.merge(a, &.{}, parsed.value);

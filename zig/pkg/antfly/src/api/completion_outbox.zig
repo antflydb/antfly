@@ -16,6 +16,7 @@
 //! Durable registration intents are owned by the node that issues a receipt.
 //! Sequence allocation and retirement share the session namespace write lock.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const wire = @import("../pgwire/completion.zig");
 const state_key = "\x00\x00__sql_completion_producer__";
 const prefix = "\x00\x00__sql_completion_outbox__:";
@@ -33,6 +34,9 @@ pub const RecoveryPage = struct { references: [][16]u8, after: u64 };
 // The sequence tag selects a separately persisted producer. The tag alone
 // conveys no settlement proof: load validates the producer and issued sequence.
 const observation_bit: u64 = 1 << 63;
+/// Both producers own 63-bit sequence numbers. The high bit identifies
+/// the observation namespace and is never an additional sequence bit.
+pub const max_local_sequence = observation_bit - 1;
 
 pub fn isObservation(reference: [16]u8) bool {
     return reference[8] & 0x80 != 0;
@@ -49,7 +53,7 @@ pub const Namespace = struct {
     }
 
     fn localSequence(reference: [16]u8) u64 {
-        return @import("completion_retirement.zig").sequence(reference) & (observation_bit - 1);
+        return @import("completion_retirement.zig").sequence(reference) & max_local_sequence;
     }
     fn stateKey(self: Namespace, buf: []u8) ![]const u8 {
         if (self.observation) return std.fmt.bufPrint(buf, "\x00\x00__sql_observation_producer__:{x:0>16}", .{self.issuer});
@@ -183,7 +187,7 @@ pub const Namespace = struct {
             error.NotFound => return .{ .id = seed },
             else => return err,
         };
-        var parsed = try std.json.parseFromSlice(Producer, alloc, value, .{});
+        var parsed = try record_reader.parseFromSlice(Producer, alloc, value, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -233,7 +237,7 @@ pub const Namespace = struct {
             error.NotFound => return null,
             else => return err,
         };
-        const parsed = std.json.parseFromSlice(Record, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(Record, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTransactionSessionRecord,
         };

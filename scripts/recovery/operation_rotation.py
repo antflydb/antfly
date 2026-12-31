@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import managed_generations, operation_voter as voter
+from . import managed_generations, operation_control, operation_voter as voter
 from .authority import digest_pinned, pin_executable, pin_file, read_bytes
 from .envelope_rotation import read_ring
 from .evidence import canonical_json_sha256 as digest, remaining_seconds, unique_fields
@@ -429,11 +429,11 @@ def _stopped(binary, replica, inventory, rings, target, limits, deadline):
 def _members(cluster, target, offline, roots, deadline):
     """Read the enrolled cohort's Raft status even on QuePaxa catalog hosts."""
     owner = cluster.metadata_work_owner_once(
-        request_timeout_s=min(1, remaining_seconds(deadline))
+        request_timeout_s=operation_control.request_timeout(1, deadline)
     )
     require(owner is not None, "no catalog owner")
     response = cluster.metadata_snapshot_response(
-        owner, request_timeout_s=min(3, remaining_seconds(deadline))
+        owner, request_timeout_s=operation_control.request_timeout(3, deadline)
     )
     response.raise_for_status()
     snapshot = response.json()

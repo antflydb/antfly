@@ -17,6 +17,8 @@
 //! The bytes are installed only by a trusted metadata read-index callback and
 //! committed with the table catalog through the data Raft state machine.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const policies = @import("../../system_catalog/policies.zig");
 const settings = @import("../../system_catalog/settings.zig");
 const setting_catalog = @import("../../sql/setting_catalog.zig");
@@ -284,7 +286,7 @@ pub const Installed = struct {
 
     pub fn init(alloc: std.mem.Allocator, bytes: []const u8, table_id: u64, schema: schema_mod.TableSchema) !Installed {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidRowPolicyBundle;
-        var parsed = std.json.parseFromSlice(policies.InstallSnapshot, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch return error.InvalidRowPolicyBundle;
+        var parsed = record_reader.parseFromSlice(policies.InstallSnapshot, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch return error.InvalidRowPolicyBundle;
         errdefer parsed.deinit();
         const bundle = parsed.value;
         try bundle.validateShape();
@@ -854,7 +856,7 @@ fn measureTenantPolicy(installed: *const Installed, schema: schema_mod.TableSche
                 elapsed.* = time.monotonicNs() - before;
             }
             const total = time.monotonicNs() - start;
-            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, samples, {}, std.sort.asc(u64));
             std.debug.print("tenant_policy tenants={d} hot90={} samples={d} ops_s={d} p50_ns={d} p95_ns={d} p99_ns={d}\n", .{ count, skew, samples.len, samples.len * std.time.ns_per_s / @max(total, 1), samples[4999], samples[9499], samples[9899] });
         }
     }

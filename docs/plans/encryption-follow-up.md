@@ -14,9 +14,144 @@ files from those experiments still count toward key retirement.
 
 ## Current acceptance criteria for PR #2300
 
-The [lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
+The [storage and authorization checks](#december-30-utc-storage-and-authorization-checks),
+[lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
 and [statement and recovery results](#december-30-utc-statement-proofs-and-retained-recovery)
 identify the builds tested. Earlier results stay attached to those builds.
+
+### Qualification after the JSON wire merge
+
+Merge `60f12d25ad` includes main through `7c57786b03`. The
+[release runner](../../scripts/recovery/encryption_release.py) requires
+44 engine regressions. They include separate 4,096-range proof recovery
+tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
+bounded rollback admission, storage ownership, revocation, expiry and
+managed SQL checks.
+The release runner and CI both use `sql-protected-plan-test`. The SQL
+checks cover per-alias admission, mixed joins, ordering and grouping,
+public filters before decryption, and memory costs for encrypted spill.
+A successful compile or a skipped case cannot supply a passing receipt.
+Each scale test reports its backend and complete command sizes in its
+own test log. A missing measurement or one taken from another test fails
+the release check. The [declaration check](../../scripts/ci/test_zig_scratch_policy.py)
+checks the full statement ladder for stale, partial and duplicate names
+before a release build. The focused Zig CI job runs the two activation
+profiles independently of the release drills and checks their measured
+sizes with the same parser.
+
+The [six migration cases](../../scripts/recovery/encryption_qualification.py)
+cross each backend with document and relational storage. The
+[reader fixture](../../zig/e2e/antfly/retained_statement_qualification.py)
+compares a retained read with a fresh one after the underlying rows change.
+On a voter, keep one repeatable-read transaction across the handoff.
+Allow up to three initial attempts only for an explicit temporary
+admission refusal (HTTP 503, SQLSTATE 53300), with confirmed rollback
+and close before each retry. Once the first read succeeds, a new
+connection or transaction invalidates the test. A second query on the
+released connection must match the new rows. On standby, resume the exact
+page token across replay and rewrap, then require both sides to reject the
+old token after promotion.
+
+The runner validates each migration separately and checks the selected
+set together. Each case must supply its own source and successor archive.
+The two standby seed copies and the live directory keys and WAL controls
+must all appear in the cold inventory. Both voter profiles must account
+for restored stores on all voters. These checks cover local fixture
+inventories. Hosted inventory and recovery permissions require separate
+evidence.
+
+### December 31 UTC checks after the JSON wire merge
+
+On macOS arm64 the stripped Debug build passed 783 build steps. Its 50
+test summaries reported 2,531 passes with no failures, leaks or skips.
+The package and component log have the following SHA-256 digests.
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Source manifest, 7,317 entries | `10799284f413a6a727e20e46f54534c8727a5645f35c3722d2115135eba55832` |
+| Component log | `3d8877d3116d4ee3646b4d6f7570e8adc9c3c8bbfb49240251f1b20a4dbeac68` |
+| CLI | `3b5e1aa548657497961873c8f8296cdd577743746211d46457dc1c415c23fc1b` |
+| Embedded library | `29cafb968db44b77a1cd2dcbe516ec9d5c503796c2b90a2be8bd53de3b4cd705` |
+
+This build used `-Dstrip=true -Dlocal-inference=false -Dmetal=false
+-Dcuda=false -j1`. It passed the 42 engine assertions then selected.
+The SQL lock tests reopened an encrypted store, checked the exact
+outcome of an admitted denial and verified that lock controls left row
+clocks unchanged. The Raft activation case measured a 1,041,867-byte
+PREPARE, a 462,083-byte framed page and a 1,278,074-byte ACTIVATE.
+The partial snapshot occupied 32,014,455 bytes after 63 of 64 pages.
+On this CLI both [remote document checks](../../zig/e2e/antfly/test_remote_document_revocation.py)
+passed. The packaged recovery and retirement suites passed 4,433 tests
+and 327 subtests, and 116 embedded archive, KMS, file and concurrency
+checks passed. The PostgreSQL 18 comparison passed all 16 cases after the
+test host regained its required disk headroom. The separate document
+migration run passed on QuePaxa. The Raft sender stopped during voter
+replacement with `ReplicaPersistenceBusy`, so that run cannot establish
+the complete matrix.
+
+A subsequent diagnostic build (`6dd53920e542`, library `063788371b2c`)
+passed the [two 4,096-range recovery tests](../design/statement-visibility.md#bounded-statement-proofs)
+and both cold session continuity cases. On 257 rows with 1,024-byte
+values, all 12 managed SQL checks passed. Shared and lateral public reads
+opened zero private cells. Reading the shared private expression opened
+257 cells once across both references. These are correctness counts.
+The overall build failed on test keyring cleanup, stale completion
+fixtures and the managed join fixture. Its log cannot supply a release
+receipt.
+
+The same diagnostic CLI passed the [local peer TLS suite](../../zig/e2e/antfly/test_post_quantum_ingress.py)
+in 370 seconds. Seven cases covered Raft metadata checkpoints and agents,
+the Raft data group with a separate issuer, and cold and rolling changes
+for both voter protocols. Five of these scenarios also ran under
+`encrypted-peer-recovery` with separate peer and remount evidence in 542
+seconds. Both session expiry cases passed in 344 seconds. These results
+cover loopback peers only.
+
+The [archive measurement checks](../../zig/ENCRYPTION.md#check-saved-export-and-cold-restore-measurements)
+passed 368 tests with the same embedded library. Separately, two encrypted
+APFS fixtures passed cold restore and offline report verification after
+detachment. One held 48 rows in each of two tables. The other held 193
+rows with text, dense, sparse and graph data. Both reported zero restore
+and cold-reader retries. These Debug runs checked measurements and
+inventory. Use a stripped ReleaseFast package for timings.
+
+The [saved report audit](../../zig/ENCRYPTION.md#recheck-an-existing-local-release-report)
+checks the independent report digest against the candidate, component
+log and enrollment driver. Replay preserves the original evidence window.
+It rejects a partial drill, overlapping observations, changed inputs or
+an out-of-date report.
+
+The [replicated operation capabilities](../../scripts/encryption_operation.py)
+declare the required recovery step for each route. Checkpoint creation
+and replay enforce that requirement even if a publication omits it.
+Rotation verifies the stopped store in a separate turn before admitting
+a restarted voter. The focused controller and adapter tests passed 470
+cases. The 11 schema tests also passed. These are offline checks.
+
+### Earlier regression checks
+
+The combined architecture, fixture and release checks passed 2,905
+cases at `f0ec910f57`. After adding the SQL requirements, all 73 focused
+release checks passed. The reader fixture also passed on the earlier stripped
+Debug CLI `70d0909bfa58` for Raft relational storage. The retained
+reader returned the original four rows through rewrap. Across replacement
+and rejoin it kept five rows while the new reader saw eight. Rollback
+and reuse of the connection returned the same eight as the fresh read.
+This fixture check predates the merged package.
+
+On that same CLI, both hot-standby workloads passed after detaching and
+remounting the APFS volume with both processes stopped. The run verified
+two remounts on arm64, Darwin 27.0.0, in 142.56 seconds. Each promoted
+writer reopened without its upstream, returned the original acknowledgement
+for a retry and preserved the fence. The release runner now requires a
+verified remount for each of the six migration cases. It checks the volume
+profile, kernel and architecture across migration, takeover and promotion.
+
+The offline controller tests passed 6,959 cases. Provider and inventory
+tests passed 3,631 cases and 293 subtests. These runs skipped 63 and 11
+cases respectively that require installed binaries. The operation plan
+and checkpoint schemas passed eight and eleven tests respectively.
+These counts exclude live provider checks.
 
 ### Engine correctness
 
@@ -153,6 +288,50 @@ tests but was below the minimum for the locked SQLx dependency. The same
 macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
+
+### December 30 UTC storage and authorization checks
+
+The following checkpoint includes `origin/main` at `977aae4178`. The
+macOS arm64 Debug build used one Zig job with `-Dstrip=true`,
+`-Dlocal-inference=false`, `-Dmetal=false` and `-Dcuda=false`. All
+386 steps succeeded. The 23 component summaries reported 1,347 passes
+with no skips, failures or leaks.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| Source manifest, 7,297 entries | `565dfa85139e0d062fea8443f21e0752f03bc868f8004a78001f771c1b929eb3` |
+| Component log | `ad4341b756f89a76e8afa0989f4f4282a19a9767d83ecc09a731486a41f1940c` |
+| CLI | `70d0909bfa584e81b4c5f76e247744e16556038343efd5c5f4816fc0e1d15dca` |
+| Embedded library | `47d52788d3152b3c06233fcdea02f69417bf4f87ce6f47a9fb1e7c8de027cc8c` |
+
+The [checkpoint rollout](../../zig/pkg/antfly/src/metadata/managed_checkpoint_rollout.zig)
+tests include restarting after a partial set of votes. Publication checks
+each voter's stored approval against its enrollment and the current
+membership. The 4,096-placement test used three issuers and 64 pages.
+The largest page occupied 462,073 bytes and the activation command
+1,278,064 bytes. The partial checkpoint before the last page occupied
+32,014,455 bytes. This tests paging, replay and cold recovery on this
+topology. Signature size still counts against retained storage.
+
+| Local test with these binaries | Passed | Seconds |
+| --- | ---: | ---: |
+| Retirement evidence with packaged inspectors | 2,371 | 164.02 |
+| Restore, managed operation and fleet adapters | 217 | 345.54 |
+| Recovery authority, including cold projected grants | 138 | 1.37 |
+| Embedded file, archive, concurrency and loopback KMS | 116 | 224.10 |
+
+The first five-case QuePaxa authorization run passed four cases. The
+Boolean ranked case returned HTTP 503 on the setup write, before its
+authorization assertions. It passed alone in 74.56 seconds with the same
+binary and timeouts. A second five-case run passed on QuePaxa in
+305.56 seconds. All five passed on Raft in 168.56 seconds. These
+reruns did not establish the cause of the original setup failure.
+
+This checkpoint predates the final archive output, storage lease,
+nested SQL accounting and historical verifier changes. The focused
+log does not cover every case in the
+[release gate](../../scripts/recovery/encryption_release.py). Keep its
+results separate from the full matrix and from hosted qualification.
 
 ### December 30 UTC lifecycle and query planning
 
@@ -374,6 +553,25 @@ a successful Zig build summary for each group of component test results.
 It accepted all 11 required cases from the second build above and rejected
 a log containing 504 passing tests and one failed build step. Do not
 combine partial logs from failed builds to qualify an executable.
+
+#### Hot standby retirement evidence
+
+The [hot standby adapter](../../zig/e2e/antfly/standby_qualification.py)
+ran the document and relational cases on encrypted APFS in 128.96 seconds
+using the stripped Debug executable
+`3aef7249a2c0928e16745f9708594df432f7a1984407e65e79d39ae3b73cb1c5`.
+Before rewrap, the independent register and authenticated inventory both
+identified the primary key needed for replay. The controller confirmed
+the dependency. It then rewrapped the same store, verified the successor
+and checked that the previous key alone could no longer open it.
+
+After promotion and cold recovery, both fixtures reported
+`live_key_status=verified_clear` for `metadata-primary-live`. The seed key
+remained blocked by two distinct immutable copies. Deliberately omitting
+either copy or both invalidated the audit. The collector declares the
+capture and activation roots separately from the copies. The verifier
+compares roles and counts even when no copy of a root remains in the
+list. These are scoped retirement preflights. No key was removed.
 
 #### Local ReleaseFast restore
 
@@ -821,7 +1019,7 @@ local inference disabled. Times are elapsed fixture times.
 
 | CLI SHA-256 prefix | Coverage | Result |
 |---|---|---|
-| `989defcac39a` before #2298 | Native document and relational transfers from plaintext v0.3.12 to encrypted Raft and QuePaxa | 4 passed in 219 s |
+| `989defcac39a` before #2298 | Native document and relational transfers from plaintext v0.3.12. The two Raft destinations count toward upgrade coverage. The two QuePaxa destinations were historical experiments. | 4 passed in 219 s |
 | `989defcac39a` | Interrupted portable and native restore jobs from the same released writer | 2 passed in 229 s |
 | `989defcac39a` | [Mixed index rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on Raft and QuePaxa with LEANN envelope checks | 2 passed in 144 s |
 | `b2e909d8af62` after #2305 | [Source grants](../../zig/e2e/antfly/test_context_sources_auth.py) for independent hierarchy inputs and ranked descendants using live data, generated hits, generated documents and graph rows | 9 passed in 497 s |
@@ -3045,6 +3243,8 @@ results apply to the [listed SQL functions](../reference/sql-cryptography.md).
   recovery still needs to finish before rolling restart clearance.
 - At `c5e90faa01` the released document and relational native restores
   passed on encrypted APFS with three destination voters on each backend.
+  Only the Raft recipients are in scope for released upgrades. The
+  QuePaxa recipients were part of the earlier interoperability experiment.
   The tests interrupted the data quorum after observing a physical spool
   file, checked the unpublished table, stopped all data voters, checked
   envelope ownership, scanned for plaintext markers and resumed the
@@ -4926,6 +5126,11 @@ planned and applied committed records in one process. These measurements
 exclude network traffic and consensus latency.
 
 ## December 26 packaged migration and rotation checks
+
+The v0.3.10 writer used Raft. The QuePaxa destinations below were
+archive interoperability experiments. They are excluded from upgrade
+qualification. Qualify QuePaxa plaintext migration with a QuePaxa
+source and verify its own applied prefix on recovery.
 
 Stripped Debug on macOS arm64 with the pinned v0.3.10 plaintext writer
 (SHA-256 prefix `158465942293`) exercised three-range document and

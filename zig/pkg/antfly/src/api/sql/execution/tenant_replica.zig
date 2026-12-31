@@ -18,6 +18,7 @@
 //! Each replay reads current images, so overlapping pages converge. The
 //! final transaction pins the source head and transfers write authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const docs = @import("tenant_documents.zig");
 const http = @import("../../http_server.zig");
 const Adapter = @import("execution.zig").Adapter;
@@ -52,7 +53,7 @@ pub fn admit(x: Access, stream: Stream, tx: *Control) !void {
     }
     const row = try Stream.read(x, stream.name, key);
     if (x.entry.replica_source != null) {
-        const handoff = try std.json.parseFromSliceLeaky(Handoff, x.a, (row orelse return error.Forbidden).json, .{});
+        const handoff = try record_reader.parseFromSliceLeaky(Handoff, x.a, (row orelse return error.Forbidden).json, .{});
         if (handoff.target != x.table.id) return error.Forbidden;
     } else if (row != null) return error.Forbidden;
     try tx.observe(x.a, key, row);
@@ -134,7 +135,7 @@ fn replay(x: Access, origin: Stream, pos: *Position) ![]const S {
     if (pos.sequence == origin.state.sequence) return &.{};
     const slot = try origin.state.slot(x.a, origin.prefix, pos.sequence + 1);
     const row = try Stream.read(x, origin.name, slot) orelse return error.CursorExpired;
-    const event = try std.json.parseFromSliceLeaky(Stream.Event, x.a, row.json, .{});
+    const event = try record_reader.parseFromSliceLeaky(Stream.Event, x.a, row.json, .{});
     if (event.sequence != pos.sequence + 1 or (event.invalidate and event.deleted == null)) return error.CursorExpired;
     pos.sequence += 1;
     return std.mem.concat(x.a, S, &.{ event.keys, event.deleted orelse &.{} });
@@ -206,7 +207,7 @@ fn decideGroup(x: Access, stream: Stream, owner: placement.Owner, plan: routing.
         try tx.observe(x.a, key, row);
         const fence = try std.fmt.allocPrint(x.a, "{s}handoff", .{prefix});
         const sealed = try Stream.read(x, stream.name, fence);
-        const route = if (sealed) |r| try std.json.parseFromSliceLeaky(placement.Owner, x.a, r.json, .{}) else placement.Owner{ .target = m.root, .partition = m.target, .epoch = 0, .moved_ms = 0 };
+        const route = if (sealed) |r| try record_reader.parseFromSliceLeaky(placement.Owner, x.a, r.json, .{}) else placement.Owner{ .target = m.root, .partition = m.target, .epoch = 0, .moved_ms = 0 };
         if ((sealed != null and route.epoch == 0) or decision.dedicated != try route.dedicated(m.root, m.target)) return null;
         if (route.epoch != 0 and now -| route.moved_ms < part.cooldown_ms) return null;
         try tx.observe(x.a, fence, sealed);
@@ -216,7 +217,7 @@ fn decideGroup(x: Access, stream: Stream, owner: placement.Owner, plan: routing.
         if (decision.dedicated) {
             const observation = try std.fmt.allocPrint(x.a, "c1/{d}/{s}observation", .{ m.target, x.bounds.from });
             const sample = try Stream.read(x, stream.name, observation) orelse return null;
-            const vote = try std.json.parseFromSliceLeaky(placement.Observation, x.a, sample.json, .{});
+            const vote = try record_reader.parseFromSliceLeaky(placement.Observation, x.a, sample.json, .{});
             if (!vote.moving or vote.generation != plan.generation or vote.epoch != route.epoch or
                 vote.at_ms > now or now - vote.at_ms >= @as(u64, part.window_ms) * 2) return null;
             try tx.observe(x.a, observation, sample);
@@ -248,12 +249,12 @@ fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.
         const decision = try Stream.read(x, stream.name, decision_key);
         try tx.observe(a, decision_key, decision);
         if (decision) |r| {
-            const saved = try std.json.parseFromSliceLeaky(Decision, a, r.json, .{});
+            const saved = try record_reader.parseFromSliceLeaky(Decision, a, r.json, .{});
             if (saved.applies(request.?, owner)) return true;
         }
     }
     const row = try Stream.read(x, stream.name, key);
-    const previous = if (row) |value| try std.json.parseFromSliceLeaky(placement.Observation, a, value.json, .{}) else placement.Observation{ .epoch = owner.epoch, .generation = rule.generation, .at_ms = now, .sequence = stream.state.sequence };
+    const previous = if (row) |value| try record_reader.parseFromSliceLeaky(placement.Observation, a, value.json, .{}) else placement.Observation{ .epoch = owner.epoch, .generation = rule.generation, .at_ms = now, .sequence = stream.state.sequence };
     const work = if (request) |r| try controller.workload(x, stream, r) else null;
     const next = try previous.measure(rule, owner, stream.state.sequence, now, request, work);
     const execute = request == null or request.?.mode != .observe;
@@ -269,7 +270,7 @@ fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.
             const budget = "placement/v1/start";
             const token = try Stream.read(x, stream.name, budget);
             if (token) |r| {
-                const prior = try std.json.parseFromSliceLeaky(struct { at_ms: u64 }, a, r.json, .{});
+                const prior = try record_reader.parseFromSliceLeaky(struct { at_ms: u64 }, a, r.json, .{});
                 if (now -| prior.at_ms < x.server.tenantProfile().?.placement.migration_interval_ms) {
                     try acknowledgeIdle(x, stream, attempt, cuts, adapter, tx);
                     return false;
@@ -298,7 +299,7 @@ const Intent = struct { table_id: u64, rule: placement.Partition, request: ?rout
 pub fn requireIntent(x: Access, stream: Stream, fence: S, rule: placement.Partition, request: routing.Request, tx: ?*Control) !routing.Pin {
     const key = try std.fmt.allocPrint(x.a, "{s}/intent", .{fence});
     const row = try Stream.read(x, stream.name, key) orelse return error.ReadUnavailable;
-    const saved = try std.json.parseFromSliceLeaky(Intent, x.a, row.json, .{});
+    const saved = try record_reader.parseFromSliceLeaky(Intent, x.a, row.json, .{});
     const desired = Intent{ .table_id = x.table.id, .rule = rule, .request = request };
     if (!eq(try std.json.Stringify.valueAlloc(x.a, saved, .{}), try std.json.Stringify.valueAlloc(x.a, desired, .{}))) return error.VersionConflict;
     if (tx) |t| try t.observe(x.a, key, row);
@@ -312,7 +313,7 @@ fn pinIntent(x: Access, stream: Stream, fence: S, rule: placement.Partition, req
     const key = try std.fmt.allocPrint(a, "{s}/intent", .{fence});
     var row = try Stream.read(x, stream.name, key);
     if (row) |r| {
-        const prior = try std.json.parseFromSliceLeaky(Intent, a, r.json, .{});
+        const prior = try record_reader.parseFromSliceLeaky(Intent, a, r.json, .{});
         if (prior.table_id != x.table.id or prior.rule.generation > rule.generation) return error.VersionConflict;
         if (prior.rule.generation == rule.generation) {
             if (!eq(try std.json.Stringify.valueAlloc(a, prior, .{}), try std.json.Stringify.valueAlloc(a, desired, .{}))) return error.VersionConflict;
@@ -325,7 +326,7 @@ fn pinIntent(x: Access, stream: Stream, fence: S, rule: placement.Partition, req
     try change.put(a, key, desired);
     try change.commit(x, stream);
     row = try Stream.read(x, stream.name, key);
-    const saved = try std.json.parseFromSliceLeaky(Intent, a, (row orelse return error.VersionConflict).json, .{});
+    const saved = try record_reader.parseFromSliceLeaky(Intent, a, (row orelse return error.VersionConflict).json, .{});
     if (!eq(try std.json.Stringify.valueAlloc(a, saved, .{}), try std.json.Stringify.valueAlloc(a, desired, .{}))) return error.VersionConflict;
     try tx.observe(a, key, row);
 }
@@ -358,7 +359,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const a = x.a;
     const id = x.entry.replica_source orelse return error.Forbidden;
     try requireDispatch(&x, req.attempt != null and req.attempt.?.task != null);
-    const input = std.json.parseFromSliceLeaky(struct { source: S, limit: u8 = 64 }, a, body, .{}) catch return error.InvalidQueryRequest;
+    const input = record_reader.parseFromSliceLeaky(struct { source: S, limit: u8 = 64 }, a, body, .{}) catch return error.InvalidQueryRequest;
     if (input.limit == 0 or input.limit > 128) return error.InvalidQueryRequest;
     const source = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = input.source });
     var src = try sourceAccess(&x, adapter, source, id);
@@ -378,7 +379,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     if (managed) |p| {
         if (!(cuts.cuts.get(id) orelse return error.Forbidden).portable or !(cuts.cuts.get(x.table.id) orelse return error.Forbidden).portable) return error.Forbidden;
         if (sealed) |row| {
-            route = try std.json.parseFromSliceLeaky(placement.Owner, a, row.json, .{});
+            route = try record_reader.parseFromSliceLeaky(placement.Owner, a, row.json, .{});
             if (route.epoch == 0) return error.Forbidden;
         }
         const dedicated = try route.dedicated(id, x.table.id);
@@ -426,7 +427,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             return progress(a, "cutover", origin.state.sequence, origin.state.sequence, 0);
         }
     } else if (sealed) |row| {
-        const handoff = try std.json.parseFromSliceLeaky(Handoff, a, row.json, .{});
+        const handoff = try record_reader.parseFromSliceLeaky(Handoff, a, row.json, .{});
         if (handoff.target != x.table.id) return error.Forbidden;
         if (req.attempt) |attempt| {
             try tx.observe(a, fence, row);
@@ -456,7 +457,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         .sequence = origin.state.sequence,
         .applied = dest.state.sequence,
     };
-    var pos = if (prior) |row| try std.json.parseFromSliceLeaky(Position, a, row.json, .{}) else initial;
+    var pos = if (prior) |row| try record_reader.parseFromSliceLeaky(Position, a, row.json, .{}) else initial;
     if (pos.source != src.table.id) return error.Forbidden;
     if (pos.applied != dest.state.sequence or pos.sequence > origin.state.sequence) return error.VersionConflict;
     if (!eq(pos.principal, x.grant.grant_key)) {

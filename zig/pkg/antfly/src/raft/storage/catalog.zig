@@ -14,8 +14,11 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const raft_engine = @import("raft_engine");
 const platform_sync = @import("antfly_platform").sync;
@@ -1255,7 +1258,7 @@ pub const FileReplicaCatalog = struct {
             if (record_count >= max_replica_catalog_records)
                 return error.ReplicaCatalogTooLarge;
             updateCatalogDigest(&hasher, line);
-            var parsed = std.json.parseFromSlice(ReplicaRecord, self.alloc, line, .{
+            var parsed = record_reader.parseFromSlice(ReplicaRecord, self.alloc, line, .{
                 .allocate = .alloc_always,
             }) catch return error.InvalidReplicaCatalog;
             defer parsed.deinit();
@@ -1321,7 +1324,7 @@ pub const FileReplicaCatalog = struct {
         var count: usize = 0;
         while (values.next()) |record| : (count += 1) records[count] = record;
         std.debug.assert(count == records.len);
-        std.mem.sort(*const ReplicaRecord, records, {}, struct {
+        stable_sort.sort(*const ReplicaRecord, records, {}, struct {
             fn lessThan(_: void, lhs: *const ReplicaRecord, rhs: *const ReplicaRecord) bool {
                 return lhs.group_id < rhs.group_id;
             }
@@ -1496,10 +1499,10 @@ fn writeCatalogAtomicallyDurableWithFailure(
         const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{s}-{d}", .{ path, &suffix, attempt });
         defer alloc.free(tmp_path);
 
-        var file = fs_paths.createFilePortable(io, tmp_path, .{
-            .truncate = true,
-            .exclusive = true,
-        }) catch |err| switch (err) {
+        // This routing catalog must be readable before a shard is mounted.
+        // Keep its restore locators in the same private staging boundary as
+        // the replica's checkpoint controls, including interrupted writes.
+        var file = snapshot_files.create(io, .cwd(), tmp_path, .exclusive) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return err,
         };
@@ -1964,6 +1967,10 @@ test "file replica catalog persists records across reopen" {
             .limited(max_replica_catalog_bytes),
         );
         defer std.testing.allocator.free(raw);
+        if (comptime builtin.os.tag != .windows) {
+            const stat = try std.Io.Dir.cwd().statFile(reopened.io(), path, .{});
+            try std.testing.expectEqual(0, stat.permissions.toMode() & 0o077);
+        }
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"format\"") == null);
         const records = try reopened.catalog().listReplicas(std.testing.allocator);
         defer freeReplicaRecords(std.testing.allocator, records);

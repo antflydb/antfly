@@ -79,6 +79,14 @@ pub const ReadSafetyBarrier = struct {
         applied: u64,
     };
 
+    /// Optional per-statement observation. These local intervals measure
+    /// the cost of a hint and never participate in read certification.
+    pub const ProgressTiming = struct {
+        register_ns: u64 = 0,
+        wait_ns: u64 = 0,
+        release_ns: u64 = 0,
+    };
+
     pub const VTable = struct {
         retained_placement: ?*const fn (*anyopaque, u64, FrozenProof) anyerror!?Placement = null,
         wait_read_safe: *const fn (ptr: *anyopaque, group_id: u64, request_ctx: []const u8) anyerror!void,
@@ -90,7 +98,7 @@ pub const ReadSafetyBarrier = struct {
         /// Park only while this applied position is current. A wake is a
         /// scheduling hint. It grants no authority and carries no revision.
         /// null means the caller should use its ordinary bounded delay.
-        wait_published_progress: ?*const fn (*anyopaque, u64, u64, u64) anyerror!?ProgressWake = null,
+        wait_published_progress: ?*const fn (*anyopaque, u64, u64, u64, ?*ProgressTiming) anyerror!?ProgressWake = null,
         ranked_progress: ?*const fn (*anyopaque, u64) ?Progress = null,
         /// Local Raft leaders may already have applied their entire committed
         /// prefix. This nonblocking observation has no quorum authority. It
@@ -101,6 +109,10 @@ pub const ReadSafetyBarrier = struct {
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Revalidate a retained immutable image against its original prefix.
         validate_retained: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
+        /// A certified, storage-owned statement snapshot can survive one
+        /// ordered QuePaxa voter handoff. Never use this for live capture,
+        /// publication, ranked admission or a new operation on a prior mount.
+        validate_retained_statement: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Immutable images need a quorum-completed prefix, not a freeze of
         /// today's moving commit tip. Returns the ACTUAL completed boundary.
         certify_completed_prefix: ?*const fn (*anyopaque, u64, u64, u64, Position, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!FrozenProof = null,

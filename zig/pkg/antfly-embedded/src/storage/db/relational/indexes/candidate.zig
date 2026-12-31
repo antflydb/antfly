@@ -17,6 +17,7 @@
 //! This validates an index-only schema delta, not publication authority. The
 //! controller must separately bind the complete owner cut and name/table locks.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const schema_api = @import("../../../../schema/mod.zig");
 const native_schema = @import("../../../schema.zig");
 const native_index = @import("../../../relational_index.zig");
@@ -750,7 +751,7 @@ fn testPrivateClaimInventory(a: Allocator, store: *@import("../../../docstore.zi
         // A malformed 129th item must never be parsed; otherwise this reports
         // UnexpectedToken instead of the bounded-container LengthMismatch.
         try oversized.writer.writeAll(",null]}");
-        try std.testing.expectError(error.LengthMismatch, std.json.parseFromSlice(native.ClaimCommand, a, oversized.written(), .{}));
+        try std.testing.expectError(error.LengthMismatch, record_reader.parseFromSlice(native.ClaimCommand, a, oversized.written(), .{}));
     }
     {
         var txn = try store.beginWriteTxn();
@@ -857,7 +858,7 @@ fn testPrivateClaimInventory(a: Allocator, store: *@import("../../../docstore.zi
                 defer prepared_control.deinit();
                 try prepared_control.preparePayload();
                 const bytes = try prepared_control.finalizePayload(.{ .namespace = current.fence.namespace, .sequence = 4 });
-                var wire = try std.json.parseFromSlice(struct { schema_version: u32, request: struct {}, index_owner_control: control.Frame }, alloc, bytes, .{});
+                var wire = try record_reader.parseFromSlice(struct { schema_version: u32, request: struct {}, index_owner_control: control.Frame }, alloc, bytes, .{});
                 defer wire.deinit();
                 try wire.value.index_owner_control.validate();
                 try std.testing.expectEqualSlices(u8, claim.tuple, wire.value.index_owner_control.effect.claims.claims[0].tuple);
@@ -1742,6 +1743,10 @@ fn testCancellationIntent(comptime Backend: type, comptime prior_phase: enum { a
 
                 pub fn close(self: *Cursor) void {
                     self.inner.close();
+                }
+
+                pub fn setUpperBound(self: *Cursor, upper: ?[]const u8) void {
+                    self.inner.setUpperBound(upper);
                 }
 
                 pub fn seekAtOrAfter(self: *Cursor, key: []const u8) @TypeOf(self.inner.seekAtOrAfter(key)) {

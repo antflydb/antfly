@@ -430,6 +430,37 @@ pub fn bindWithSettings(alloc: Allocator, table: ?catalog.Table, statement: ast.
     return bindWithInvocation(alloc, table, statement, parameters, settings, null);
 }
 
+/// GROUP BY positions refer to output expressions. An unqualified name
+/// prefers an input column and falls back to an unambiguous output alias.
+/// Binding and input protection must consume the same expression.
+pub fn groupingProjection(group: *const ast.Scalar, columns: []const ast.Projection, table: ?*const catalog.Table) !?usize {
+    if (group.* == .literal and group.literal == .integer) {
+        const index = std.math.cast(usize, group.literal.integer) orelse return error.SqlGroupingError;
+        if (index == 0 or index > columns.len) return error.SqlGroupingError;
+        return index - 1;
+    }
+    if (group.* != .column) return null;
+    if (table) |source| {
+        if (source.column(group.column)) |_| {
+            return null;
+        } else |err| {
+            if (err != error.UndefinedColumn) return err;
+        }
+    }
+    var match: ?usize = null;
+    for (columns, 0..) |projection, index| {
+        if (!std.mem.eql(u8, projection.alias orelse projection.field, group.column)) continue;
+        if (match) |prior| {
+            const previous = columns[prior];
+            const left = ast.Scalar{ .column = previous.field };
+            const right = ast.Scalar{ .column = projection.field };
+            if (!same(previous.expression orelse &left, projection.expression orelse &right)) return error.AmbiguousSqlColumn;
+        }
+        match = index;
+    }
+    return match;
+}
+
 pub fn bindWithInvocation(alloc: Allocator, table: ?catalog.Table, statement: ast.Select, parameters: []?ast.ColumnType, settings: ?*const @import("setting_catalog.zig").View, invocation: ?*@import("parameter_binding.zig").Invocation) !Bound {
     const bind_limits = scalar.BindLimits{ .invocation = invocation };
     if (statement.columns.len == 0) return error.SqlGroupingError;
@@ -438,25 +469,8 @@ pub fn bindWithInvocation(alloc: Allocator, table: ?catalog.Table, statement: as
     for (statement.columns, projection_nodes) |projection, *node| node.* = projection.expression orelse try builder.node(.{ .column = projection.field });
     const groups = try alloc.alloc(*const ast.Scalar, statement.group_by.len);
     for (statement.group_by, groups) |group, *out| {
-        out.* = group;
-        if (group.* == .literal and group.literal == .integer) {
-            const index = std.math.cast(usize, group.literal.integer) orelse return error.SqlGroupingError;
-            if (index == 0 or index > projection_nodes.len) return error.SqlGroupingError;
-            out.* = projection_nodes[index - 1];
-        } else if (group.* == .column) {
-            const source_exists = if (table) |definition| blk: {
-                _ = definition.column(group.column) catch break :blk false;
-                break :blk true;
-            } else false;
-            if (!source_exists) {
-                var match: ?*const ast.Scalar = null;
-                for (statement.columns, projection_nodes) |projection, node| if (std.mem.eql(u8, projection.alias orelse projection.field, group.column)) {
-                    if (match) |previous| if (!same(previous, node)) return error.AmbiguousSqlColumn;
-                    match = node;
-                };
-                if (match) |node| out.* = node;
-            }
-        }
+        const projection = try groupingProjection(group, statement.columns, if (table) |*source| source else null);
+        out.* = if (projection) |index| projection_nodes[index] else group;
         if (contains(out.*)) return error.SqlGroupingError;
         try builder.arguments.append(alloc, .{ .expression = out.* });
     }
@@ -783,9 +797,7 @@ pub fn project(alloc: Allocator, source: *const Bound, needed: []const bool) !Bo
     if (source.having) |*program| Mark.program(used, source.group_count, program);
     const outputs = try alloc.dupe(scalar.Program, source.outputs);
     for (outputs, visible) |*program, live| if (!live) {
-        const instructions = try alloc.alloc(scalar.Instruction, 1);
-        instructions[0] = .{ .type = program.output_type, .operation = .{ .literal = .null } };
-        program.* = .{ .arena = program.arena, .instructions = instructions, .root = 0, .output_type = program.output_type, .parameter_types = program.parameter_types, .parameter_descriptors = program.parameter_descriptors, .required_columns = &.{}, .settings = program.settings, .invocation = program.invocation };
+        program.* = try program.nullOutput(alloc);
     };
     result.outputs = outputs;
     const specs = try alloc.dupe(operators.AggregateSpec, source.specs);

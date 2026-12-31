@@ -48,7 +48,7 @@ from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import operation_voter as voter, replica_roster as roster
+from . import operation_control, operation_voter as voter, replica_roster as roster
 from .archives import valid_archive_size
 from .authority import digest_pinned, pin_executable, pin_file, read_bytes
 from .envelope_rotation import read_ring, verification_command
@@ -261,6 +261,7 @@ def read_report(response, limits, deadline):
     size_limit = min(16 << 20, limits["memory_bytes"] // 8)
     body = bytearray()
     for chunk in response.iter_content(chunk_size=min(size_limit, 65536)):
+        operation_control.check()
         remaining_seconds(deadline)
         require(len(body) + len(chunk) <= size_limit, "oversized restore report")
         body.extend(chunk)
@@ -302,11 +303,11 @@ def live_table_job(urls, session, plan, challenge):
             "unenrolled metadata reader",
         )
         deadline = challenge["deadline"] / 1e9
-        remaining = remaining_seconds(deadline)
+        timeout = operation_control.request_timeout(2, deadline)
         try:
             response = session.get(
                 url + path,
-                timeout=min(2, remaining),
+                timeout=timeout,
                 allow_redirects=False,
                 stream=True,
             )
@@ -375,7 +376,11 @@ def _capture(cluster, session, plan, challenge, quepaxa_samples):
     processes = voter._processes(cluster, None)
     nodes = dest["catalog"]
     if cluster.backend == "raft":
-        statuses = cluster.metadata_statuses(request_timeout_s=2)
+        statuses = cluster.metadata_statuses(
+            request_timeout_s=operation_control.request_timeout(
+                2, challenge["deadline"] / 1e9
+            )
+        )
         require(
             roster.raft_catalog_caught_up(statuses, nodes, dest["cluster"], 1),
             "unstable metadata quorum",
@@ -444,7 +449,10 @@ def _capture(cluster, session, plan, challenge, quepaxa_samples):
         # The destination must be unused before the first admission. A
         # resumed metadata job may already have installed the table name.
         snapshots = cluster.metadata_snapshots(
-            request_timeout_s=2, annotate_names=challenge["phase"] != "publish"
+            request_timeout_s=operation_control.request_timeout(
+                2, challenge["deadline"] / 1e9
+            ),
+            annotate_names=challenge["phase"] != "publish",
         )
         require(
             len(snapshots) == len(nodes) and all(snapshots), "missing metadata snapshot"
@@ -678,14 +686,16 @@ class StagedTableRestoreAdapter(ABC):
             if ctx.phase != "publish":
                 self.seen = self._sample(ctx, data)
         self.guard = _Fence(pins)
-        self.guard.check_file = lambda *_: remaining_seconds(ctx.deadline)
+        # Use the admission context here. The guarded context would recurse
+        # into the tree walk while checking its pinned generations.
+        self.guard.check_file = lambda *_: ctx.check()
         try:
             yield self.guard
         finally:
             self.seen = None
             self.guard = None
 
-    def _cli(self, ctx, *args):
+    def _cli(self, ctx, *args, read_only):
         ctx.check()
         try:
             value = native_report(
@@ -699,6 +709,8 @@ class StagedTableRestoreAdapter(ABC):
                 remaining_seconds(ctx.deadline),
                 scratch=self.repository,
                 memory_bytes=ctx.memory_bytes,
+                deadline=ctx.deadline,
+                read_check=ctx.check if read_only else None,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("replica command expired") from None
@@ -726,6 +738,7 @@ class StagedTableRestoreAdapter(ABC):
             spec["archive_size"],
             "--max-expanded-bytes",
             ctx.max_bytes,
+            read_only=True,
         )
         EnvelopeDependency.read(report, "afe", required=True)
         require(
@@ -764,6 +777,7 @@ class StagedTableRestoreAdapter(ABC):
             s["archive_size"],
             "--max-expanded-bytes",
             ctx.max_bytes,
+            read_only=True,
         )
         source = report["source"]
         # Inspection describes the authenticated plaintext payload. Its
@@ -917,6 +931,7 @@ class StagedTableRestoreAdapter(ABC):
             s["connection"],
             "--location",
             self.repository.as_uri(),
+            read_only=False,
         )
         pin = receipt["table_manifest_sha256"]
         require(
@@ -1044,6 +1059,7 @@ class StagedTableRestoreAdapter(ABC):
                 self.key,
                 "--url",
                 self.dest["owners"][owner - 1],
+                read_only=False,
             )
             job = _public_job(reply)
             row["ready"] = None

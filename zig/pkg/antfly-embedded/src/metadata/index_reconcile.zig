@@ -14,6 +14,7 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const stored_destination_authorization = @import("../api/stored_destination_authorization.zig");
 const resolver_catalog = @import("../storage/db/catalog/resolver_catalog.zig");
 pub const db_mod = @import("../storage/db/selected_root.zig").db;
@@ -425,7 +426,7 @@ fn reconcileMetricControls(alloc: std.mem.Allocator, db: *db_mod.DB, desired: db
     if (controls != .object) return error.InvalidIndexConfig;
     var it = controls.object.iterator();
     while (it.next()) |item| {
-        const control = try std.json.parseFromValueLeaky(db_mod.types.GraphMetricControl, alloc, item.value_ptr.*, .{});
+        const control = try record_reader.parseFromValueLeaky(db_mod.types.GraphMetricControl, alloc, item.value_ptr.*, .{});
         if (control.incarnation != desired.coverage_generation) continue;
         var status = try db.applyGraphMetricControl(alloc, desired.name, item.key_ptr.*, control);
         status.deinit(alloc);

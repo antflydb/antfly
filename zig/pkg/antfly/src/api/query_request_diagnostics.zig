@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const graph = @import("graph_request_diagnostics.zig");
 const query_contract = @import("antfly_local_sources").api_query_contract;
@@ -129,7 +130,7 @@ fn graphErrorBody(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
     defer arena.deinit();
     const a = arena.allocator();
     const Envelope = struct { graph_queries: ?std.json.ArrayHashMap(std.json.Value) = null };
-    const input = std.json.parseFromSliceLeaky(Envelope, a, body, .{ .ignore_unknown_fields = true }) catch |err|
+    const input = record_reader.parseFromSliceLeaky(Envelope, a, body, .{ .ignore_unknown_fields = true }) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     const queries = input.graph_queries orelse return null;
     for (queries.map.keys(), queries.map.values()) |name, value| {
@@ -206,7 +207,7 @@ fn missingGroupProjection(alloc: std.mem.Allocator, body: []const u8, mode: enum
     const Hierarchy = struct { group_by: ?Group = null };
     const Envelope = struct { hierarchy: ?Hierarchy = null, fields: ?ant_json.BorrowedValue = null };
 
-    const parsed = std.json.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true }) catch |err|
+    const parsed = record_reader.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true }) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     defer parsed.deinit();
     const hierarchy = parsed.value.hierarchy orelse return null;

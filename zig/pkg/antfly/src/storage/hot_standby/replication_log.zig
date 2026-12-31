@@ -29,6 +29,13 @@ var test_path_counter: u64 = 0;
 
 pub const OpenOptions = struct {
     wal_options: wal_mod.WalOptions = .{},
+
+    /// The progress or slot WAL protects the replay authority for this log.
+    /// Allow independent keyrings, but never a partially enrolled pair.
+    pub fn requireCompanion(self: OpenOptions, companion: wal_mod.WalOptions) !void {
+        if ((self.wal_options.directory_keyring != null) != (companion.directory_keyring != null))
+            return error.LsmDirectoryKeyRequired;
+    }
 };
 
 pub const Entry = struct {

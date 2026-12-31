@@ -18,6 +18,7 @@
 //! Primary coverage and both generation-local passes share the repair path's
 //! typed projection, but never repair a mismatch while claiming validation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const jobs = @import("jobs.zig");
 const owner = @import("owner_job.zig");
 const claims = @import("private_claims.zig");
@@ -137,7 +138,7 @@ fn decodeRecord(alloc: Allocator, bytes: []const u8) !Loaded {
     const json_len = std.mem.readInt(u32, bytes[8..12], .little);
     const cursor_len = std.mem.readInt(u32, bytes[12..16], .little);
     if (json_len > max_summary or cursor_len > max_cursor or @as(u64, json_len) + cursor_len + 48 != bytes.len) return error.InvalidRelationalIndexValidation;
-    var parsed = try std.json.parseFromSlice(Summary, alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
+    var parsed = try record_reader.parseFromSlice(Summary, alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
     defer parsed.deinit();
     const summary = parsed.value;
     try summary.validate();
@@ -309,7 +310,7 @@ pub const Seal = struct {
         const raw = (try optional(txn, Seal.key)) orelse return null;
         if (raw.len < 40 or raw.len > Seal.max_wire_bytes or !std.mem.eql(u8, raw[0..8], "AIVS\x02\x00\x00\x00") or
             !equal(raw[raw.len - 32 ..][0..32].*, hash(raw[0 .. raw.len - 32]))) return error.InvalidRelationalIndexValidation;
-        var parsed = try std.json.parseFromSlice(@This(), alloc, raw[8 .. raw.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
+        var parsed = try record_reader.parseFromSlice(@This(), alloc, raw[8 .. raw.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
         defer parsed.deinit();
         const result = parsed.value;
         _ = try result.command.receiptAt(result.position);
@@ -455,7 +456,7 @@ pub const Installed = struct {
         const bytes = (try optional(txn, Installed.key)) orelse return null;
         if (bytes.len < 40 or bytes.len > Installed.max_wire_bytes or !std.mem.eql(u8, bytes[0..8], "AIIS\x02\x00\x00\x00") or
             !equal(bytes[bytes.len - 32 ..][0..32].*, hash(bytes[0 .. bytes.len - 32]))) return error.InvalidPrivateIndexNativeReceipt;
-        var parsed = try std.json.parseFromSlice(@This(), alloc, bytes[8 .. bytes.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
+        var parsed = try record_reader.parseFromSlice(@This(), alloc, bytes[8 .. bytes.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
         defer parsed.deinit();
         const result = parsed.value;
         _ = try result.command.receiptAt(result.position);

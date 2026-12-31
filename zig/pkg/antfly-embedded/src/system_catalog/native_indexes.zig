@@ -16,6 +16,8 @@
 //! SQL namespace ownership over existing native index configurations. Native
 //! table-local indexes acquire no SQL name unless explicitly declared here.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_names = 256;
 pub const max_name_bytes = 256;
@@ -43,7 +45,7 @@ fn validName(name: []const u8) bool {
 fn load(a: A, encoded: []const u8) !Record {
     if (encoded.len == 0) return .{};
     if (encoded.len > max_bytes) return error.InvalidCatalogRecord;
-    const record = std.json.parseFromSliceLeaky(Record, a, encoded, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
+    const record = record_reader.parseFromSliceLeaky(Record, a, encoded, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
     const gin = record.gin orelse &.{};
     if (record.names.len > max_names or gin.len > record.names.len or
         record.version != (if (gin.len == 0) @as(u8, 1) else 2)) return error.InvalidCatalogRecord;
@@ -114,7 +116,7 @@ fn readMode(a: A, encoded: []const u8, configs: []const u8, prune_missing: bool)
         if (positions.get(name)) |index| {
             if (generations[index] != 0) return error.InvalidCatalogRecord;
             const Header = struct { type: []const u8, _index_incarnation: u64 };
-            const header = std.json.innerParse(Header, owned, &scanner, .{ .ignore_unknown_fields = true, .allocate = .alloc_always, .max_value_len = 16384 }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
+            const header = record_reader.innerParse(Header, owned, &scanner, .{ .ignore_unknown_fields = true, .allocate = .alloc_always, .max_value_len = 16384 }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
             if (header._index_incarnation == 0 or header._index_incarnation > std.math.maxInt(i64) or
                 !(std.mem.eql(u8, header.type, "full_text") or std.mem.eql(u8, header.type, "graph") or std.mem.eql(u8, header.type, "embeddings") or std.mem.eql(u8, header.type, "algebraic"))) return error.InvalidCatalogRecord;
             if (ginFor(record, name) != null and !std.mem.eql(u8, header.type, "algebraic")) return error.InvalidCatalogRecord;
@@ -163,7 +165,7 @@ fn addWithGin(a: A, encoded: []const u8, name: []const u8, binding: ?GinBinding)
     @memcpy(result[0..selected.len], selected);
     for (selected) |prior| if (std.mem.eql(u8, prior, name)) return error.SqlIndexAlreadyExists;
     result[selected.len] = name;
-    std.mem.sort([]const u8, result, {}, struct {
+    stable_sort.sort([]const u8, result, {}, struct {
         fn less(_: void, left: []const u8, right: []const u8) bool {
             return std.mem.order(u8, left, right) == .lt;
         }
@@ -174,7 +176,7 @@ fn addWithGin(a: A, encoded: []const u8, name: []const u8, binding: ?GinBinding)
         if (item.field.len == 0 or item.field.len > 256 or !std.unicode.utf8ValidateSlice(item.field) or std.mem.indexOfScalar(u8, item.field, 0) != null) return error.InvalidCatalogMutation;
         try gin.append(scratch.allocator(), item);
     }
-    std.mem.sort(GinBinding, gin.items, {}, struct {
+    stable_sort.sort(GinBinding, gin.items, {}, struct {
         fn less(_: void, left: GinBinding, right: GinBinding) bool {
             return std.mem.order(u8, left.name, right.name) == .lt;
         }

@@ -54,18 +54,23 @@ fn primaryCipher(alloc: std.mem.Allocator, io: std.Io, tree: []const u8, key: lo
         const bytes = native.readFileAlloc(alloc, io, path, directory.max_envelope_bytes) catch |err| {
             if (err != error.FileNotFound or !create) return err;
             var fresh = try directory.Material.create(io);
-            defer fresh.deinit();
-            const wrapped = try fresh.wrap(alloc, io, key);
-            defer alloc.free(wrapped);
-            try materialization.writeAtomic(alloc, io, path, wrapped);
+            defer std.crypto.secureZero(u8, &fresh.key);
+            errdefer fresh.deinit();
+            const wrapped = try fresh.wrapTracked(alloc, io, key);
+            defer alloc.free(wrapped.encoded);
+            fresh.registration = try wrapped.dependency.register(alloc);
+            try materialization.writeAtomic(alloc, io, path, wrapped.encoded);
             break :blk fresh;
         };
         defer alloc.free(bytes);
         break :blk try directory.open(alloc, key, bytes);
     };
     defer material.deinit();
-    var cipher: spool.Cipher = .{ .key = undefined, .file_id = material.store_id, .suite = .aes256_gcm };
-    std.crypto.auth.hmac.sha2.HmacSha256.create(&cipher.key, "antfly/restore/physical-primary/v1", &material.key);
+    var cipher: spool.Cipher = .{
+        .file = .{ .key = undefined, .file_id = material.store_id, .suite = .aes256_gcm },
+        .registration = try material.takeRegistration(),
+    };
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&cipher.file.key, "antfly/restore/physical-primary/v1", &material.key);
     return cipher;
 }
 
@@ -288,7 +293,7 @@ pub const View = struct {
         if (files.count() == 0) return error.InvalidRestoreSourceCheckpoint;
         const self = try alloc.create(View);
         self.* = .{ .alloc = alloc, .io = io, .root = root, .db_prefix = db_prefix, .manifest = loaded.*, .legacy_inventory = legacy_inventory, .files = files, .cipher = cipher };
-        std.crypto.secureZero(u8, &cipher.key);
+        cipher.file.deinit();
         loaded.* = null;
         return self;
     }

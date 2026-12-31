@@ -184,9 +184,20 @@ def test_inner_transfer_audits_each_role(
 def _plan(tmp_path, manifest, report, key):
     receipt = tmp_path / "audit.json"
     receipt.write_text(json.dumps(report))
+    roots = {}
+    for row in json.loads(manifest.read_bytes())["copies"]:
+        path = Path(row["path"])
+        if path.is_relative_to(tmp_path / "snapshots"):
+            root = str(tmp_path / "snapshots")
+            roots.setdefault(root, {"kind": "raft_transfers", "refs": []})[
+                "refs"
+            ].append(row["ref"])
+        else:
+            roots[str(path)] = {"kind": FORMAT, "refs": [row["ref"]]}
     entry = dict(
         id="retained",
         audit=fleet.LOCAL,
+        retained_roots=roots,
         scope={"repository_roots": [], "directory_envelope_roots": []},
         inventory=manifest.name,
         inventory_sha256=report["inventory_sha256"],
@@ -608,6 +619,44 @@ def test_e2e_standalone_transfer_keeps_file_scope(
     assert "raft_transfer_coverage" not in report
     _, _, reconcile = _plan(tmp_path, manifest, report, "witness")
     assert reconcile()["status"] == fleet.DEPENDENCY
+
+
+@pytest.mark.parametrize("field", ["missing", "role", "root", "member", "cohort"])
+def test_transfer_tree_requires_an_independent_root_even_with_valid_report(
+    tmp_path, tree, monkeypatch, capsys, field
+):
+    document = collector.collect(tree)
+    code, manifest, report = audit(
+        tmp_path, tree[0], monkeypatch, capsys, document=document
+    )
+    assert code == 0
+    _, entry, reconcile = _plan(tmp_path, manifest, report, "other")
+    assert reconcile()["status"] == fleet.CLEAR
+    approved = entry["retained_roots"]
+    root = str(tmp_path / "snapshots")
+    if field == "missing":
+        del entry["retained_roots"]
+    elif field == "role":
+        approved[root]["kind"] = "capture"
+    elif field == "root":
+        approved[str(tmp_path / "also/snapshots")] = approved.pop(root)
+    elif field == "member":
+        approved[root]["refs"].remove("held")
+    elif field == "cohort":
+        # Both the active copy and its cold link use the same key scope.
+        # Removing the link from both receipts must not erase its approval.
+        document["copies"] = [row for row in document["copies"] if row["ref"] != "held"]
+        Path(tree[1][1]).unlink()
+        code, manifest, report = audit(
+            tmp_path, tree[0], monkeypatch, capsys, document=document
+        )
+        assert code == 0
+        _, entry, reconcile = _plan(tmp_path, manifest, report, "other")
+        assert reconcile()["status"] == fleet.CLEAR
+        entry["retained_roots"] = approved
+    result = reconcile()
+    assert result["status"] == fleet.UNVERIFIED
+    assert "dependency_manifest" not in result
 
 
 @pytest.mark.parametrize("case", ["active", "held", "both"])

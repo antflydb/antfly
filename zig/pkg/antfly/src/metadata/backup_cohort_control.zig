@@ -15,6 +15,7 @@
 
 //! Shared durable backup cohort mutation used by local and hosted coordinators.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const metadata_service = @import("service.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const store_mod = @import("storage/apply_store.zig");
@@ -32,13 +33,13 @@ pub fn compareAndSet(svc: anytype, alloc: std.mem.Allocator, write: store_mod.Ba
     // whitespace must not commit and then report a false CAS miss
     // when the getter merges immutable plan and progress records.
     const canonical = if (write.expected_revision == 0) blk: {
-        var parsed = try std.json.parseFromSlice(cohort.Job, alloc, write.value, .{});
+        var parsed = try record_reader.parseFromSlice(cohort.Job, alloc, write.value, .{});
         defer parsed.deinit();
         if (parsed.value.id != write.job_id) return error.InvalidBackupCohort;
         try cohort.validateReplacement(alloc, null, parsed.value);
         break :blk try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
     } else blk: {
-        var parsed = try std.json.parseFromSlice(cohort.Progress, alloc, write.value, .{});
+        var parsed = try record_reader.parseFromSlice(cohort.Progress, alloc, write.value, .{});
         defer parsed.deinit();
         break :blk try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
     };

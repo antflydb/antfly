@@ -15,6 +15,7 @@
 
 //! Wire command for the atomic catalog transition from QuePaxa to Raft.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const handoff = @import("../replication/handoff.zig");
 const Genesis = @import("initial_placement.zig").Genesis;
 const Serving = @import("quepaxa_successor_plan.zig").Serving;
@@ -197,7 +198,7 @@ pub const Command = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
         if (bytes.len > max_bytes) return error.InvalidNativeReturnCutover;
-        var parsed = try std.json.parseFromSlice(Command, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Command, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;

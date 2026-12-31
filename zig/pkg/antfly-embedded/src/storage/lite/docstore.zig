@@ -16,6 +16,7 @@
 //! Runtime document-store adapter over native `.aflite` document pages.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const write_stage_profile = @import("../write_stage_profile.zig");
 const antfly_platform = @import("antfly_platform");
 const platform_sync = antfly_platform.sync;
@@ -4026,6 +4027,11 @@ pub const Store = struct {
     /// Set when the fence refused a publication: this snapshot's catalogs
     /// are stale and its owner must reopen it.
     index_fence_refused: std.atomic.Value(bool) = .init(false),
+    /// The foreground store committed a detached catalog update. The redo
+    /// origin is this writer's, so a peer-only delta cannot bring its loaded
+    /// indexes up to this cut. Only a freshly opened serving store starts
+    /// with matching catalogs again.
+    forwarded_catalog_commit: std.atomic.Value(bool) = .init(false),
     /// How long `maybeCheckpointRedoLogOnIdleTurn`'s opportunistic fold
     /// (no byte-capacity pressure, `threshold_due` false) waits for
     /// genuine quiet before running, separate from `ride_along_idle_ns`
@@ -5771,12 +5777,17 @@ pub const Store = struct {
         // Pin the committed checkpoint and redo frontier under writer admission.
         // The potentially large export runs on its own reader after admission releases.
         const cancel: maintenance.CancelToken = .{ .parent = token };
+        var phase: enum { admission, sync, pin, export_image } = .admission;
+        errdefer std.log.debug("lite retained snapshot failed phase={s}", .{@tagName(phase)});
         var reader = blk: {
             try self.lockSnapshot(&cancel);
             defer self.mutex.unlock();
             try token.check();
             if (self.secret_store_uncertain or self.file.redo_frontier_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
+            phase = .sync;
             if (!self.read_only and self.file.durable_header != null) try self.file.sync();
+            phase = .pin;
+            try cancel.check();
             break :blk try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{
                 .read_only = true,
                 .pin_read_checkpoint = true,
@@ -5786,6 +5797,7 @@ pub const Store = struct {
             }, null);
         };
         defer reader.close();
+        phase = .export_image;
         return reader.copyQuerySnapshot(dest_path, replace, limit, &cancel);
     }
 
@@ -6714,7 +6726,10 @@ pub const Store = struct {
                 // The writer committed index content its own runtime did not
                 // build: its indexes, cached in memory, must reload before
                 // they publish again (`NativeFile.adoptionEpoch`).
-                if (index_only) _ = self.store.file.adoption_epoch.fetchAdd(1, .acq_rel);
+                if (index_only) {
+                    self.store.forwarded_catalog_commit.store(true, .release);
+                    _ = self.store.file.adoption_epoch.fetchAdd(1, .acq_rel);
+                }
             }
             return sequence;
         }
@@ -8676,12 +8691,7 @@ pub const Store = struct {
     /// behavior for a store with no managed consumers.
     pub fn serviceRetirement(self: *Store, is_owner: bool, budget: replay_chunks.RetirementBudget) !replay_chunks.RetirementStats {
         if (!is_owner) return error.RetirementRequiresOwner;
-        const requested = self.retirement_queue.requested();
-        var safe_ceiling = try apply_state.minAppliedSequenceAcrossAllConsumers(self.allocator, self);
-        if (self.extra_consumer_progress_fn) |fn_| {
-            safe_ceiling = @min(safe_ceiling, try fn_(self.extra_consumer_progress_ctx.?, self.allocator));
-        }
-        const target = replay_chunks.clampRetireTarget(requested, safe_ceiling);
+        const target = try self.retirement_queue.captureTarget(self.allocator, self, .exclusive) orelse return .{ .done = false };
         return try retireReplaySlice(self, "", false, target, budget, false);
     }
 };
@@ -10061,7 +10071,7 @@ pub const Txn = struct {
         if (after) |raw| if (std.mem.startsWith(u8, key, "\x00\x00__metadata__:resolver_authority:v1:head/")) {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const head = try std.json.parseFromSliceLeaky(struct { key_template: []const u8 }, arena.allocator(), raw, .{ .ignore_unknown_fields = true });
+            const head = try record_reader.parseFromSliceLeaky(struct { key_template: []const u8 }, arena.allocator(), raw, .{ .ignore_unknown_fields = true });
             const destination = self.prefix;
             self.prefix = "";
             defer self.prefix = destination;

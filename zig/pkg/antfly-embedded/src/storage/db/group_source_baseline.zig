@@ -18,6 +18,7 @@
 //! Live primary writes keep indexing throughout both phases. Scan reads the
 //! current primary under the owner apply fence, never a stale afterimage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const index = @import("group_source_index.zig");
 const groups = @import("group_sources.zig");
 const queue = @import("group_source_queue.zig");
@@ -37,7 +38,7 @@ pub fn load(a: A, txn: anytype, definition: index.Definition, generation: u64) !
     const selected = try selectedKey(a, definition);
     const raw = txn.get(selected) catch |err| if (err == error.NotFound) return .{ .generation = generation, .incarnation = (try @import("group_source_retirement.zig").load(a, txn, 0)).incarnation } else return err;
     const payload = try queue.decode(selected, raw);
-    const value = std.json.parseFromSliceLeaky(Progress, a, payload, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.GroupedSourceCorrupt;
+    const value = record_reader.parseFromSliceLeaky(Progress, a, payload, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.GroupedSourceCorrupt;
     return if (value.generation == generation) value else .{ .generation = generation, .incarnation = value.incarnation };
 }
 /// Pin a new definition before later, unrelated DDL advances the shared

@@ -73,6 +73,7 @@ pub const HostFileStorage = struct {
 };
 
 const vtable: Storage.VTable = .{
+    .checkpoint_lifetime = .caller_bound,
     // No physical scratch directory: build staging stays in storage.
     .private_scratch_directory = noScratch,
     .create_dir_path = createDirPath,

@@ -15,6 +15,7 @@
 
 //! Immutable initial replica selection for a pending managed range.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const keys = local.common_config.primary_key_policy;
 const signing = local.storage_db_root_signing_identity;
@@ -391,7 +392,7 @@ pub fn key(buf: []u8, group: u64, data: u64) ![]const u8 {
 
 pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Cohort) {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
-    const parsed = try std.json.parseFromSlice(Cohort, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Cohort, a, bytes, .{});
     errdefer parsed.deinit();
     try parsed.value.validate(a);
     return parsed;

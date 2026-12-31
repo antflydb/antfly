@@ -20,6 +20,8 @@
 /// Each handler method extracts wire parameters from the httpx Context, calls
 /// a typed operation, and adapts its owned result to an httpx.Response.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const record_json = @import("antfly-json").internal;
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
 const ant_json = @import("antfly-json");
 const sql_execution = @import("sql/execution/execution.zig");
@@ -1541,7 +1543,7 @@ pub const AntflyApiHandler = struct {
         if (!owned.reports_existing_commit and !completion.execution_owned and !rejected and code != 204 and ctx.request.method != .GET) {
             if (response.body) |body| {
                 const Summary = struct { status: ?[]const u8 = null, transaction_id: ?[]const u8 = null, code: ?[]const u8 = null };
-                var parsed = std.json.parseFromSlice(Summary, ctx.allocator, body, .{ .ignore_unknown_fields = true }) catch null;
+                var parsed = record_json.parseFromSlice(Summary, ctx.allocator, body, .{ .ignore_unknown_fields = true }) catch null;
                 if (parsed) |*value| {
                     defer value.deinit();
                     const status = value.value.status orelse "";
@@ -3097,7 +3099,7 @@ pub const AntflyApiHandler = struct {
             }
             if (count != query_body.count()) return memoryFailure(ctx, error.InvalidMemoryRequest);
         }
-        const body = if (create) |input| try std.json.Stringify.valueAlloc(a, input.config, .{}) else if (ctx.request.method == .GET) try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = query_body }, .{}) else raw_body;
+        const body = if (create) |input| try record_json.valueAlloc(a, input.config, .{}) else if (ctx.request.method == .GET) try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = query_body }, .{}) else raw_body;
         const body_value = switch (try parseJsonBody(std.json.Value, a, body, .{ .parse_numbers = false })) {
             .value => |value| value,
             .invalid => |problem| return memoryInvalidJson(ctx, problem),
@@ -3122,14 +3124,14 @@ pub const AntflyApiHandler = struct {
             .action = selected.action,
             .delete_space = selected.delete_space,
             .id = identifier,
-            .body = if (join) |input| try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, input.claims, .{}), .{}) else body_value,
+            .body = if (join) |input| try std.json.parseFromSliceLeaky(std.json.Value, a, try record_json.valueAlloc(a, input.claims, .{}), .{}) else body_value,
             .idempotency_key = ctx.header("idempotency-key") orelse "",
         }, identity, tableMutationContext(ctx, &identity));
         defer response.deinit(self.api_server.alloc);
         if (response.status == 503 or response.status == 429) try ctx.setHeader("Retry-After", "1");
         if (response.status == 200) if (join) |input| {
             var cancellation = requestCancellation(ctx);
-            var result = try self.api_server.handlePublicTableQueryWithContentTypeCancellation(join_table.?, try std.json.Stringify.valueAlloc(a, input.query, .{}), "application/json", identity, &cancellation);
+            var result = try self.api_server.handlePublicTableQueryWithContentTypeCancellation(join_table.?, try record_json.valueAlloc(a, input.query, .{}), "application/json", identity, &cancellation);
             defer result.deinit(self.api_server.alloc);
             if (result.status != 200) return jsonResponse(ctx, result.status, result.body);
             const joined = module.joinPages(a, response.body, result.body, input.graph) catch |err| return memoryFailure(ctx, err);
@@ -3161,7 +3163,7 @@ pub const AntflyApiHandler = struct {
         var diagnostics: std.json.Diagnostics = .{};
         var scanner = std.json.Scanner.initCompleteInput(a, raw);
         scanner.enableDiagnostics(&diagnostics);
-        const value = std.json.parseFromTokenSourceLeaky(T, a, &scanner, options) catch |err| {
+        const value = record_reader.parseFromTokenSourceLeaky(T, a, &scanner, options) catch |err| {
             const problem = jsonBodyProblem(err) orelse return err;
             return .{ .invalid = .{
                 .code = @errorName(err),
@@ -3719,7 +3721,7 @@ pub const AntflyApiHandler = struct {
             .begin => source.begin_fn,
             .cancel => source.cancel_fn orelse return textResponse(ctx, 503, "replica rotation cancellation unavailable on this node"),
         };
-        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(Input, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid replica rotation request");
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid replica rotation request");
@@ -3756,7 +3758,7 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRaftQuarantineAdmin(ctx, &identity)) |response| return response;
         const group_id = raftAdminGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing quarantine recovery request");
-        var parsed = std.json.parseFromSlice(ResumeRaftQuarantineRequest, ctx.allocator, body, .{
+        var parsed = record_json.parseFromSlice(ResumeRaftQuarantineRequest, ctx.allocator, body, .{
             .ignore_unknown_fields = false,
         }) catch return textResponse(ctx, 400, "invalid quarantine recovery request");
         defer parsed.deinit();
@@ -3878,7 +3880,7 @@ pub const AntflyApiHandler = struct {
                         const encoded = try server.repair_job_store.loadJobAlloc(alloc, job_id);
                         defer if (encoded) |bytes| alloc.free(bytes);
                         const body = encoded orelse return true;
-                        var parsed = try std.json.parseFromSlice(repair_jobs.JobState, alloc, body, .{ .ignore_unknown_fields = true });
+                        var parsed = try record_json.parseFromSlice(repair_jobs.JobState, alloc, body, .{ .ignore_unknown_fields = true });
                         defer parsed.deinit();
                         return parsed.value.cancel_requested or
                             repair_jobs.isTerminalPhase(parsed.value.phase) or
@@ -3993,7 +3995,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid group id");
         const body = (try ctx.body()) orelse
             return textResponse(ctx, 400, "invalid index activation target");
-        var parsed = std.json.parseFromSlice(
+        var parsed = record_json.parseFromSlice(
             metadata_shard_db_adapter.IndexActivationTarget,
             ctx.allocator,
             body,
@@ -4024,7 +4026,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 403, "invalid return administrative grant");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid return path");
         defer params.deinit(ctx.allocator);
-        const parsed = std.json.parseFromSlice(wire.Command, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(wire.Command, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid return control request");
         defer parsed.deinit();
         const port = self.api_server.cfg.native_return_source orelse return textResponse(ctx, 503, "return source unavailable");
@@ -4055,7 +4057,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 403, "invalid successor administrative grant");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid successor path");
         defer params.deinit(ctx.allocator);
-        const parsed = std.json.parseFromSlice(wire.Command, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(wire.Command, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid successor control request");
         defer parsed.deinit();
         parsed.value.validate(params.group_id, params.table_name) catch return textResponse(ctx, 400, "successor request does not match path");
@@ -4079,7 +4081,7 @@ pub const AntflyApiHandler = struct {
         const wire = @import("replication_subscription_capture.zig").Credential;
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "credential check required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "credential check too large");
-        const parsed = std.json.parseFromSlice(wire.Check, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid credential check");
+        const parsed = record_json.parseFromSlice(wire.Check, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid credential check");
         defer parsed.deinit();
         const allowed = self.api_server.checkLocalSubscriptionCredential(parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "credential authority refused"),
@@ -4099,7 +4101,7 @@ pub const AntflyApiHandler = struct {
         if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid snapshot attestation deadline");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "snapshot attestation request required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "snapshot attestation request too large");
-        const parsed = std.json.parseFromSlice(wire.Expected, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid snapshot attestation request");
+        const parsed = record_json.parseFromSlice(wire.Expected, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid snapshot attestation request");
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid snapshot attestation request");
         const driver = self.api_server.cfg.replication_snapshot_signer orelse return textResponse(ctx, 503, "snapshot attestation unavailable");
@@ -4125,7 +4127,7 @@ pub const AntflyApiHandler = struct {
         const wire = @import("replication_source_apply_attestation.zig");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "replication receipt request required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "replication receipt request too large");
-        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid replication receipt request");
+        const parsed = record_json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid replication receipt request");
         defer parsed.deinit();
         const request = parsed.value;
         request.validate() catch return textResponse(ctx, 400, "invalid replication receipt request");
@@ -4169,7 +4171,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "publication capacity request required");
         if (body.len > (if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes)) return textResponse(ctx, 413, "publication receipt request too large");
         const Input = if (capacity) wire.Capacity.Request else wire.Capacity.Observation;
-        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{ .parse_numbers = false }) catch return textResponse(ctx, 400, "invalid publication receipt request");
+        const parsed = record_json.parseFromSlice(Input, ctx.allocator, body, .{ .parse_numbers = false }) catch return textResponse(ctx, 400, "invalid publication receipt request");
         defer parsed.deinit();
         const demand = if (capacity) parsed.value.demand else parsed.value;
         if (demand.owner_group_id != params.group_id) return textResponse(ctx, 409, "publication capture owner changed");
@@ -4206,7 +4208,7 @@ pub const AntflyApiHandler = struct {
         const wire = @import("logical_replication_capture_worker.zig");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "outbox page request required");
         if (body.len > wire.max_collection_request_bytes) return textResponse(ctx, 413, "outbox page request too large");
-        const parsed = std.json.parseFromSlice(wire.OutboxPageRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid outbox page request");
+        const parsed = record_json.parseFromSlice(wire.OutboxPageRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid outbox page request");
         defer parsed.deinit();
         if (parsed.value.access.reference.group_id != params.group_id) return textResponse(ctx, 409, "publication owner changed");
         const driver = self.api_server.cfg.publication_capture_driver orelse return textResponse(ctx, 503, "publication owner unavailable");
@@ -4238,7 +4240,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "publication capture request required");
         if (body.len > (if (collection) wire.max_collection_request_bytes else wire.max_request_bytes)) return textResponse(ctx, 413, "publication capture request too large");
         const Input = if (collection) wire.Publisher.GcPermission else wire.Capture.Request;
-        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid publication capture request");
+        const parsed = record_json.parseFromSlice(Input, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid publication capture request");
         defer parsed.deinit();
         const group = if (collection) parsed.value.debt.reference.group_id else wire.ownerGroup(parsed.value) catch return textResponse(ctx, 400, "invalid publication capture scope");
         if (group != params.group_id) return textResponse(ctx, 409, "publication capture owner changed");
@@ -4267,7 +4269,7 @@ pub const AntflyApiHandler = struct {
         const wire = @import("../replication/online_merge_write.zig");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "online merge command required");
         if (body.len > wire.max_body_bytes) return textResponse(ctx, 413, "online merge command too large");
-        const request = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+        const request = record_json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid online merge command");
         defer request.deinit();
         return switch (port.apply(port.ptr, ctx.allocator, params.group_id, params.table_name, request.value, operationContext(ctx, null))) {
@@ -4286,7 +4288,7 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "online merge request required");
         if (body.len > @import("online_merge_io.zig").contract.max_request_bytes) return textResponse(ctx, 413, "online merge request too large");
-        var parsed = std.json.parseFromSlice(@import("online_merge_io.zig").contract.Request, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return textResponse(ctx, 400, "invalid online merge request");
+        var parsed = record_json.parseFromSlice(@import("online_merge_io.zig").contract.Request, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return textResponse(ctx, 400, "invalid online merge request");
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid online merge scope or receipt");
         if (parsed.value.ownerGroup() != params.group_id) return textResponse(ctx, 409, "online merge owner changed");
@@ -4298,7 +4300,7 @@ pub const AntflyApiHandler = struct {
             defer identity.deinit(self.api_server.alloc);
             if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
             if (encoded.len > wire.work_routing.max_response_bytes) return textResponse(ctx, 400, "invalid shard work authority");
-            const work = std.json.parseFromSlice(wire.work_routing.Assignment, ctx.allocator, encoded, .{}) catch
+            const work = record_json.parseFromSlice(wire.work_routing.Assignment, ctx.allocator, encoded, .{}) catch
                 return textResponse(ctx, 400, "invalid shard work authority");
             defer work.deinit();
             const port = self.api_server.cfg.owned_online_merge_io orelse return textResponse(ctx, 503, "owned online merge unavailable");
@@ -4331,7 +4333,7 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "restore owner request required");
         @import("restore_owner_contract.zig").validateRequestSize(body.len) catch return textResponse(ctx, 413, "restore owner request too large");
-        var parsed = std.json.parseFromSlice(@import("restore_owner.zig").Request, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return textResponse(ctx, 400, "invalid restore owner request");
+        var parsed = record_json.parseFromSlice(@import("restore_owner.zig").Request, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return textResponse(ctx, 400, "invalid restore owner request");
         defer parsed.deinit();
         if (parsed.value.published_receipt_only) return textResponse(ctx, 400, "invalid restore owner request");
         const port = self.api_server.cfg.restore_owner orelse return textResponse(ctx, 503, "restore owner unavailable");
@@ -4340,7 +4342,7 @@ pub const AntflyApiHandler = struct {
                 std.log.warn("restore owner failed action={s} group_id={d} class={s}", .{ @tagName(parsed.value.action), params.group_id, @errorName(err) });
             const source_errors = @import("restore_source_errors.zig");
             if (parsed.value.scope.rewrite != null and source_errors.normalizeForTarget(err, .schema_rewrite) == error.ConstraintActivationFailed) {
-                const failure = try std.json.Stringify.valueAlloc(ctx.allocator, source_errors.OwnerFailure{ .protocol = "restore-owner-error-v1", .code = .constraint_validation_failed }, .{});
+                const failure = try record_json.valueAlloc(ctx.allocator, source_errors.OwnerFailure{ .protocol = "restore-owner-error-v1", .code = .constraint_validation_failed }, .{});
                 defer ctx.allocator.free(failure);
                 return jsonResponse(ctx, 422, failure);
             }
@@ -4362,7 +4364,7 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "parent activation request required");
         if (body.len > 4096) return textResponse(ctx, 413, "parent activation request too large");
-        var parsed = std.json.parseFromSlice(@import("restore_parent_activation.zig").Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid parent activation request");
+        var parsed = record_json.parseFromSlice(@import("restore_parent_activation.zig").Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid parent activation request");
         defer parsed.deinit();
         parsed.value.validate(params.group_id) catch return textResponse(ctx, 400, "invalid parent activation scope");
         const port = self.api_server.cfg.restore_parent_activation orelse return textResponse(ctx, 503, "parent activation unavailable");
@@ -4383,7 +4385,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "FK generation parent request required");
         if (body.len > 4096) return textResponse(ctx, 413, "FK generation parent request too large");
         const publication = @import("relational_fk_generation_publication.zig");
-        var parsed = std.json.parseFromSlice(publication.Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid FK generation parent request");
+        var parsed = record_json.parseFromSlice(publication.Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid FK generation parent request");
         defer parsed.deinit();
         parsed.value.validate(params.group_id) catch return textResponse(ctx, 400, "invalid FK generation parent scope");
         const port = self.api_server.cfg.fk_generation_parent orelse return textResponse(ctx, 503, "FK generation parent unavailable");
@@ -4411,7 +4413,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "FK generation source request required");
         if (body.len > 4096) return textResponse(ctx, 413, "FK generation source request too large");
         const publication = @import("relational_fk_generation_publication.zig");
-        var parsed = std.json.parseFromSlice(publication.SourceRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid FK generation source request");
+        var parsed = record_json.parseFromSlice(publication.SourceRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid FK generation source request");
         defer parsed.deinit();
         parsed.value.validate(params.group_id) catch return textResponse(ctx, 400, "invalid FK generation source scope");
         const port = self.api_server.cfg.fk_generation_source orelse return textResponse(ctx, 503, "FK generation source unavailable");
@@ -4433,7 +4435,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "initial FK child request required");
         if (body.len > 4096) return textResponse(ctx, 413, "initial FK child request too large");
         const publication = @import("relational_fk_generation_publication.zig");
-        var parsed = std.json.parseFromSlice(publication.InitialChildRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid initial FK child request");
+        var parsed = record_json.parseFromSlice(publication.InitialChildRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid initial FK child request");
         defer parsed.deinit();
         parsed.value.validate(params.group_id) catch return textResponse(ctx, 400, "invalid initial FK child scope");
         const port = self.api_server.cfg.fk_initial_child orelse return textResponse(ctx, 503, "initial FK child unavailable");
@@ -4472,7 +4474,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "private index operation required");
         const native = @import("antfly_local_sources").storage_db_relational_index_owner_control;
         if (body.len > (if (claims) native.max_claim_wire_bytes else execution.max_control_request_bytes)) return textResponse(ctx, 413, "private index operation too large");
-        var parsed = std.json.parseFromSlice(if (claims) execution.ClaimRequest else execution.Request, ctx.allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return switch (err) {
+        var parsed = record_json.parseFromSlice(if (claims) execution.ClaimRequest else execution.Request, ctx.allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return switch (err) {
             error.OutOfMemory => textResponse(ctx, 503, "private index operation decoder unavailable"),
             else => textResponse(ctx, 400, "invalid private index operation"),
         };
@@ -4508,7 +4510,7 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "schema preparation required");
         if (body.len == 0 or body.len > preparation.max_request_bytes) return textResponse(ctx, 413, "schema preparation too large");
-        var parsed = std.json.parseFromSlice(preparation.Request, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
+        var parsed = record_json.parseFromSlice(preparation.Request, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
             error.OutOfMemory => textResponse(ctx, 503, @errorName(err)),
             else => self.internalGroupTableRetirementPrepare(ctx, params.group_id, params.table_name, body, context),
         };
@@ -4532,7 +4534,7 @@ pub const AntflyApiHandler = struct {
         const preparation = @import("table_retirement_preparation.zig");
         if (!authenticated.schema_validation_authority) return textResponse(ctx, 403, "internal preparation authority required");
         if (body.len > preparation.max_request_bytes) return textResponse(ctx, 413, "retirement preparation too large");
-        var parsed = std.json.parseFromSlice(struct { retirement: preparation.Request }, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
+        var parsed = record_reader.parseFromSlice(struct { retirement: preparation.Request }, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
             error.OutOfMemory => textResponse(ctx, 503, @errorName(err)),
             else => textResponse(ctx, 400, "invalid schema preparation"),
         };
@@ -4562,7 +4564,7 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "row policy install request required");
         if (body.len > 4096) return textResponse(ctx, 413, "row policy install request too large");
-        var parsed = std.json.parseFromSlice(@import("row_policy_install.zig").Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid row policy install request");
+        var parsed = record_json.parseFromSlice(@import("row_policy_install.zig").Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid row policy install request");
         defer parsed.deinit();
         @import("row_policy_install.zig").validate(parsed.value, params.group_id) catch return textResponse(ctx, 400, "invalid row policy install scope");
         const port = self.api_server.cfg.row_policy_install orelse return textResponse(ctx, 503, "row policy install unavailable");
@@ -4587,7 +4589,7 @@ pub const AntflyApiHandler = struct {
         backup_request.deadline_io = null;
         if (ctx.header(@import("antfly_local_sources").api_backup_contract.backup_pin_control_header)) |version| {
             if (!std.mem.eql(u8, version, "v1") or body.len > 4096) return textResponse(ctx, 400, "invalid backup pin control");
-            var parsed = std.json.parseFromSlice(@import("antfly_local_sources").storage_db_native_backup_seal.Request, ctx.allocator, body, .{}) catch
+            var parsed = record_json.parseFromSlice(@import("antfly_local_sources").storage_db_native_backup_seal.Request, ctx.allocator, body, .{}) catch
                 return textResponse(ctx, 400, "invalid backup pin control");
             defer parsed.deinit();
             const source = self.api_server.table_writes orelse return textResponse(ctx, 503, "backup owner unavailable");
@@ -4641,7 +4643,7 @@ pub const AntflyApiHandler = struct {
         const sealed_raw = ctx.header(@import("antfly_local_sources").api_backup_contract.backup_sealed_handle_header);
         if (sealed_raw != null and (cohort != null or sealed_raw.?.len > 4096)) return textResponse(ctx, 400, "invalid sealed backup authority");
         var sealed: ?std.json.Parsed(@import("antfly_local_sources").api_backup_contract.SealedHandle) = if (sealed_raw) |value|
-            std.json.parseFromSlice(@import("antfly_local_sources").api_backup_contract.SealedHandle, ctx.allocator, value, .{}) catch return textResponse(ctx, 400, "invalid sealed backup authority")
+            record_json.parseFromSlice(@import("antfly_local_sources").api_backup_contract.SealedHandle, ctx.allocator, value, .{}) catch return textResponse(ctx, 400, "invalid sealed backup authority")
         else
             null;
         defer if (sealed) |*value| value.deinit();
@@ -4690,7 +4692,7 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing document read body");
-        var input = std.json.parseFromSlice(@import("http_routes.zig").DocumentReadRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid document read body");
+        var input = record_json.parseFromSlice(@import("http_routes.zig").DocumentReadRequest, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid document read body");
         defer input.deinit();
         input.value.requireShape() catch return textResponse(ctx, 400, "invalid document read selectors");
         const key = input.value.decodeKey(ctx.allocator) catch |err| {
@@ -4705,7 +4707,7 @@ pub const AntflyApiHandler = struct {
         if (input.value.operation != .lookup) {
             if (input.value.query.len != 0) return textResponse(ctx, 400, "manifest query controls are not allowed");
             if (manifest_context.catalog_route_fence_json.len != 0) {
-                const fence = try std.json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, manifest_context.catalog_route_fence_json, .{});
+                const fence = try record_json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, manifest_context.catalog_route_fence_json, .{});
                 if (fence.route.group_id != params.group_id) return textResponse(ctx, 400, "catalog route group mismatch");
                 const owned = try self.nativeRelationOwnerFence(ctx, fence, body, .read);
                 manifest_context.sql_relation_owner = owned.admission_sql_relation_owner;
@@ -4813,7 +4815,7 @@ pub const AntflyApiHandler = struct {
         var request_context = operationContext(ctx, null);
         if (lookup_options.opts.sql_lock_query_json.len != 0) try self.requireNativeNodeAuthority(ctx);
         if (request_context.catalog_route_fence_json.len != 0) {
-            const fence = try std.json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, request_context.catalog_route_fence_json, .{});
+            const fence = try record_json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, request_context.catalog_route_fence_json, .{});
             if (fence.route.execution == .native_local) {
                 try self.requireNativeNodeAuthority(ctx);
                 const private_lock = try @import("native_sql_lock_read.zig").isPrivateControl(ctx.allocator, logical_key, lookup_options.opts, fence);
@@ -4849,11 +4851,7 @@ pub const AntflyApiHandler = struct {
         if (lookup_options.opts.include_json_null_fields) {
             const fields = try ctx.allocator.dupe([]const u8, result.json_null_fields);
             defer ctx.allocator.free(fields);
-            std.mem.sort([]const u8, fields, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.less);
+            @import("sort_strings.zig").sort(fields);
             try http_client.TypedLookup.requireCanonical(result.json, fields);
             try ctx.setHeader("X-Antfly-Typed-Nulls", "1");
             var encoded = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .json = result.json, .json_null_fields = fields }, .{});
@@ -4893,7 +4891,7 @@ pub const AntflyApiHandler = struct {
     fn internalSqlTask(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing SQL task ticket");
         if (body.len > 1024) return textResponse(ctx, 413, "SQL task ticket too large");
-        var input = std.json.parseFromSlice(@import("../serverless/sql/plan.zig").Ticket, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid SQL task ticket");
+        var input = record_json.parseFromSlice(@import("../serverless/sql/plan.zig").Ticket, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid SQL task ticket");
         defer input.deinit();
         const service = self.internalSqlService(ctx, input.value.tenant) catch |err| return internalSqlError(ctx, err);
         var admission = self.api_server.acquireSqlExecution(false) catch return textResponse(ctx, 429, "query capacity exhausted");
@@ -4932,7 +4930,7 @@ pub const AntflyApiHandler = struct {
 
     fn internalJoinJobState(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid join job state request");
-        var input = std.json.parseFromSlice(
+        var input = record_json.parseFromSlice(
             @import("distributed_join.zig").EncodedJoinJobStateRequest,
             ctx.allocator,
             body,
@@ -5085,7 +5083,7 @@ pub const AntflyApiHandler = struct {
         defer ctx.allocator.free(table_name);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid corrupt embedding artifact request");
         const WireRequest = struct { doc_key: []const u8, index_name: []const u8, logical_table: bool = false };
-        var input = std.json.parseFromSlice(WireRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
+        var input = record_json.parseFromSlice(WireRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
             return textResponse(ctx, 400, "invalid corrupt embedding artifact request");
         defer input.deinit();
         var identity: ?AuthenticatedIdentity = null;
@@ -5146,7 +5144,7 @@ pub const AntflyApiHandler = struct {
         var params = (try internalDocumentArtifactParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid document artifact placement request");
-        var input = std.json.parseFromSlice(db_mod.types.DocumentArtifactChildRangePlacementUpdate, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
+        var input = record_json.parseFromSlice(db_mod.types.DocumentArtifactChildRangePlacementUpdate, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
             return textResponse(ctx, 400, "invalid document artifact placement request");
         defer input.deinit();
         self.internalGroupOperations().updateDocumentArtifactChildRangePlacement(
@@ -5208,7 +5206,7 @@ pub const AntflyApiHandler = struct {
         var params = (try internalDocumentArtifactParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid document artifact child range batch request");
-        var input = std.json.parseFromSlice(db_mod.DocumentArtifactChildRangeApplyBatch, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
+        var input = record_json.parseFromSlice(db_mod.DocumentArtifactChildRangeApplyBatch, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
             return textResponse(ctx, 400, "invalid document artifact child range batch request");
         defer input.deinit();
         const sequence = self.internalGroupOperations().applyDocumentArtifactChildRangeBatch(
@@ -5244,7 +5242,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid path parameter");
         defer ctx.allocator.free(artifact_name);
         const body = (try ctx.body()) orelse "{}";
-        var input = std.json.parseFromSlice(db_mod.types.DocumentArtifactTableReprocessRequest, ctx.allocator, if (body.len > 0) body else "{}", .{ .allocate = .alloc_always }) catch
+        var input = record_json.parseFromSlice(db_mod.types.DocumentArtifactTableReprocessRequest, ctx.allocator, if (body.len > 0) body else "{}", .{ .allocate = .alloc_always }) catch
             return textResponse(ctx, 400, "invalid document artifact reprocess request");
         defer input.deinit();
         var result = self.internalGroupOperations().reprocessDocumentArtifactRange(
@@ -5304,7 +5302,7 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse "{}";
-        var input = std.json.parseFromSlice(db_mod.types.ArtifactRepairListRequest, ctx.allocator, if (body.len > 0) body else "{}", .{ .allocate = .alloc_always }) catch
+        var input = record_json.parseFromSlice(db_mod.types.ArtifactRepairListRequest, ctx.allocator, if (body.len > 0) body else "{}", .{ .allocate = .alloc_always }) catch
             return textResponse(ctx, 400, "invalid artifact repair list request");
         defer input.deinit();
         var result = self.internalGroupOperations().listArtifactRepairIssues(
@@ -5322,7 +5320,7 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse "{}";
-        var input = std.json.parseFromSlice(db_mod.types.ArtifactRepairRunRequest, ctx.allocator, if (body.len > 0) body else "{}", .{ .allocate = .alloc_always }) catch
+        var input = record_json.parseFromSlice(db_mod.types.ArtifactRepairRunRequest, ctx.allocator, if (body.len > 0) body else "{}", .{ .allocate = .alloc_always }) catch
             return textResponse(ctx, 400, "invalid artifact repair request");
         defer input.deinit();
         var result = self.internalGroupOperations().repairArtifactIssues(
@@ -5408,7 +5406,7 @@ pub const AntflyApiHandler = struct {
         const data_locks = @import("sql/session/data_locks.zig");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "SQL failed root proof request required");
         if (body.len > data_locks.failed_root_max_bytes) return textResponse(ctx, 413, "SQL failed root proof request too large");
-        const parsed = std.json.parseFromSlice(data_locks.FailedRootProof, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(data_locks.FailedRootProof, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid SQL failed root proof request");
         defer parsed.deinit();
         var context = operationContext(ctx, null).platformDeadline() catch return textResponse(ctx, 408, "SQL failed root proof deadline expired");
@@ -5431,7 +5429,7 @@ pub const AntflyApiHandler = struct {
         const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "shard work discovery request required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "shard work discovery request too large");
-        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid shard work discovery request");
         defer parsed.deinit();
         const port = self.api_server.cfg.shard_work_routing orelse return textResponse(ctx, 405, "shard work discovery unavailable");
@@ -5452,7 +5450,7 @@ pub const AntflyApiHandler = struct {
         const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "split readiness request required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "split readiness request too large");
-        const parsed = std.json.parseFromSlice(wire.Readiness, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(wire.Readiness, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid split readiness request");
         defer parsed.deinit();
         const port = self.api_server.cfg.split_cutover_receipt orelse return textResponse(ctx, 405, "split receipts unavailable");
@@ -5469,7 +5467,7 @@ pub const AntflyApiHandler = struct {
         const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "split receipt request required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "split receipt request too large");
-        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid split receipt request");
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid split receipt request");
@@ -5496,7 +5494,7 @@ pub const AntflyApiHandler = struct {
         const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "split import request required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "split import too large");
-        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid split import");
         defer parsed.deinit();
         const port = self.api_server.cfg.split_import orelse return textResponse(ctx, 405, "split import unavailable");
@@ -5544,7 +5542,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse "";
         var native_route: ?metadata_api.CatalogRouteFence = null;
         if (ctx.header(metadata_api.catalog_route_fence_header)) |encoded| {
-            const decoded = try std.json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, encoded, .{});
+            const decoded = try record_json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, encoded, .{});
             if (decoded.route.execution == .native_local) {
                 native_route = try self.nativeRelationOwnerFence(ctx, decoded, body, .write);
                 native_route.?.admission_deadline_ns = operationContext(ctx, null).deadline_ns;
@@ -5819,7 +5817,7 @@ pub const AntflyApiHandler = struct {
         const reader = self.api_server.cfg.raft_placement orelse return textResponse(ctx, 503, "Raft placement unavailable");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "Raft placement request required");
         if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "Raft placement request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid Raft placement request"),
         };
@@ -5845,7 +5843,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary preparation request required");
         if (body.len > wire.max_prepare_request_bytes) return textResponse(ctx, 413, "native primary preparation request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(wire.PrepareRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(wire.PrepareRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native primary preparation request"),
         };
@@ -5870,7 +5868,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary mount request required");
         if (body.len > wire.max_mount_request_bytes) return textResponse(ctx, 413, "native primary mount request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(wire.MountRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(wire.MountRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native primary mount request"),
         };
@@ -5904,7 +5902,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary retirement challenge required");
         if (body.len > Request.max_encoded_bytes) return textResponse(ctx, 413, "native primary retirement challenge exceeds byte limit");
-        const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native primary retirement challenge"),
         };
@@ -5929,7 +5927,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary drain request required");
         if (body.len > wire.DrainRequest.max_encoded_bytes) return textResponse(ctx, 413, "native primary drain request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(wire.DrainRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(wire.DrainRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native primary drain request"),
         };
@@ -5954,7 +5952,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore drain request required");
         if (body.len > Request.max_encoded_bytes) return textResponse(ctx, 413, "native restore drain request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native restore drain request"),
         };
@@ -5979,7 +5977,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary retirement proof required");
         if (body.len > wire.max_mount_command_bytes) return textResponse(ctx, 413, "native primary retirement proof exceeds byte limit");
-        const parsed = std.json.parseFromSlice(wire.RetirementSupport, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(wire.RetirementSupport, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native primary retirement proof"),
         };
@@ -6012,7 +6010,7 @@ pub const AntflyApiHandler = struct {
         if (body.len > (if (file_offer) wire.max_offer_bytes else cohort.max_attestation_bytes))
             return textResponse(ctx, 413, "managed replica setup request exceeds byte limit");
         const Input = if (file_offer) wire.OfferRequest else cohort.Scope;
-        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(Input, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid managed replica setup request"),
         };
@@ -6035,7 +6033,7 @@ pub const AntflyApiHandler = struct {
         const port = self.api_server.cfg.native_backup orelse return textResponse(ctx, 503, "native backup unavailable");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native backup request required");
         if (body.len > transfer.max_request_bytes) return textResponse(ctx, 413, "native backup request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(transfer.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(transfer.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native backup request"),
         };
@@ -6050,7 +6048,7 @@ pub const AntflyApiHandler = struct {
         };
         defer capture.deinit();
         try transfer.validateReceipt(parsed.value, capture.receipt);
-        const receipt = try std.json.Stringify.valueAlloc(ctx.allocator, capture.receipt, .{});
+        const receipt = try record_json.valueAlloc(ctx.allocator, capture.receipt, .{});
         defer ctx.allocator.free(receipt);
         if (receipt.len > transfer.max_receipt_bytes) return error.BackupIntegrityFailure;
         try ctx.setHeader(transfer.receipt_header, receipt);
@@ -6088,7 +6086,7 @@ pub const AntflyApiHandler = struct {
         if (body.len > replay.max_request_bytes) return textResponse(ctx, 413, "native restore replay request exceeds byte limit");
         authority.verify(keys.secret, keys.issuer, .admin, body, @intCast(@divFloor(self.api_server.internalAuthRealtimeNs(), std.time.ns_per_s)), grant) catch
             return textResponse(ctx, 403, "invalid restore authority grant");
-        var parsed = std.json.parseFromSlice(replay.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+        var parsed = record_json.parseFromSlice(replay.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native restore replay request"),
         };
@@ -6136,7 +6134,7 @@ pub const AntflyApiHandler = struct {
         authority.verify(keys.secret, keys.issuer, .admin, body, @intCast(@divFloor(self.api_server.internalAuthRealtimeNs(), std.time.ns_per_s)), grant) catch
             return textResponse(ctx, 403, "invalid restore authority grant");
         const Request = if (progress_only) replay.ProgressRequest else replay.CompletionRequest;
-        var parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+        var parsed = record_json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native restore status request"),
         };
@@ -6165,7 +6163,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point read request required");
         if (body.len > point.max_request_bytes) return textResponse(ctx, 413, "native point read request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(point.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(point.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native point read request"),
         };
@@ -6206,7 +6204,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point write request required");
         if (body.len > point.max_write_request_bytes) return textResponse(ctx, 413, "native point write request exceeds byte limit");
-        const parsed = std.json.parseFromSlice(point.WriteRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const parsed = record_json.parseFromSlice(point.WriteRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native point write request"),
         };
@@ -6255,7 +6253,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "challenge required");
         if (body.len > 2048) return textResponse(ctx, 413, "challenge too large");
-        const challenge = std.json.parseFromSliceLeaky(ops.Challenge, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid challenge");
+        const challenge = record_json.parseFromSliceLeaky(ops.Challenge, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid challenge");
         const cfg = &self.api_server.cfg;
         const coordinator = cfg.managed_coordinator orelse return textResponse(ctx, 403, "unavailable");
         const manager = cfg.user_manager orelse return textResponse(ctx, 403, "unavailable");
@@ -6705,7 +6703,7 @@ pub const AntflyApiHandler = struct {
         alloc: std.mem.Allocator,
         body: []const u8,
     ) !struct { query_request_body: []u8, max_work: u32 } {
-        var parsed = std.json.parseFromSlice(InternalQueryPreflightWire, alloc, body, .{ .allocate = .alloc_always }) catch {
+        var parsed = record_json.parseFromSlice(InternalQueryPreflightWire, alloc, body, .{ .allocate = .alloc_always }) catch {
             return .{
                 .query_request_body = try alloc.dupe(u8, body),
                 .max_work = 0,
@@ -6713,7 +6711,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         return .{
-            .query_request_body = try std.json.Stringify.valueAlloc(alloc, parsed.value.query_request, .{}),
+            .query_request_body = try record_json.valueAlloc(alloc, parsed.value.query_request, .{}),
             .max_work = parsed.value.max_work,
         };
     }
@@ -6825,7 +6823,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing retained read request");
         if (body.len > rpc.max_request_bytes) return textResponse(ctx, 413, "retained read request too large");
         var request_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = 16 << 20 };
-        var parsed = std.json.parseFromSlice(rpc.Request, request_budget.allocator(), body, .{ .parse_numbers = false }) catch return textResponse(ctx, 400, "invalid retained read request");
+        var parsed = record_json.parseFromSlice(rpc.Request, request_budget.allocator(), body, .{ .parse_numbers = false }) catch return textResponse(ctx, 400, "invalid retained read request");
         defer parsed.deinit();
         var rpc_span = query_contract.operation_trace.Span.begin(.retained_rpc);
         rpc_span.shard = params.group_id;
@@ -7031,10 +7029,10 @@ pub const AntflyApiHandler = struct {
         const writes = self.api_server.table_writes orelse return textResponse(ctx, 404, "not found");
         const body = (try ctx.body()) orelse "";
         const routed: ?metadata_api.CatalogRouteFence = if (ctx.header(metadata_api.catalog_route_fence_header)) |encoded| admitted: {
-            var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").api_sql_maintenance_contract.Request, ctx.allocator, body, .{});
+            var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").api_sql_maintenance_contract.Request, ctx.allocator, body, .{});
             defer parsed.deinit();
             try parsed.value.validate();
-            var fence = try self.nativeRelationOwnerFence(ctx, try std.json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, encoded, .{}), body, if (parsed.value.operation == .statistics) .read else .write);
+            var fence = try self.nativeRelationOwnerFence(ctx, try record_json.parseFromSliceLeaky(metadata_api.CatalogRouteFence, ctx.allocator, encoded, .{}), body, if (parsed.value.operation == .statistics) .read else .write);
             if (fence.route.group_id != params.group_id or fence.table_id != parsed.value.table_id) return error.TopologyChanged;
             fence.admission_cancellation = operationContext(ctx, null).cancellation;
             fence.admission_deadline_ns = operationContext(ctx, null).deadline_ns;
@@ -7338,6 +7336,8 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, @import("relational_row_errors.zig").status(reason), @errorName(reason));
         if (@import("relational_integrity_errors.zig").classify(err)) |relational_error|
             return textResponse(ctx, 409, @errorName(relational_error));
+        if (@import("antfly_local_sources").api_query_response.permissionFailure(err))
+            return textResponse(ctx, 403, "transaction access denied");
         if (txnErrorProvesNotProposed(err, phase))
             try ctx.setHeader(distributed_txn_contract.pre_decision_outcome_header, distributed_txn_contract.pre_decision_not_proposed_v1);
         return switch (err) {
@@ -7476,10 +7476,11 @@ pub const AntflyApiHandler = struct {
         }) catch |err| {
             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                 std.log.warn("statement installation deferred group={d} deadline={?d} err={s}", .{ params.group_id, request.deadline_ns, @errorName(err) });
+            if (distributed_txn.deniedStatementAuthority(err)) return textResponse(ctx, 403, "statement installation denied");
             if (@import("http_client.zig").ApiHttpClient.statementInstallDeferral(err)) |body_text|
                 return textResponse(ctx, 503, body_text);
             switch (err) {
-                error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
+                error.InvalidInstallRequest, error.InvalidTimelineBaseline, error.InvalidTimelineRecord => return textResponse(ctx, 400, "invalid installation request"),
                 error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),
                 else => return textResponse(ctx, 503, "installation unavailable"),
             }
@@ -7487,6 +7488,11 @@ pub const AntflyApiHandler = struct {
         // The encoded page is owned by the donor until JSON serialization.
         defer if (ack == .merge_page) ctx.allocator.free(ack.merge_page);
         return ctx.json(ack);
+    }
+
+    fn statementStatusFailure(ctx: *httpx.Context, err: anyerror, message: []const u8) !httpx.Response {
+        if (distributed_txn.deniedStatementAuthority(err)) return textResponse(ctx, 403, "statement access denied");
+        return textResponse(ctx, 503, message);
     }
 
     fn internalTxnStatus(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -7513,7 +7519,7 @@ pub const AntflyApiHandler = struct {
                 const cancellation = requestCancellation(ctx);
                 const sample = distributed_txn.readStatementClock(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns, cancellation.token()) catch |err| switch (err) {
                     error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid assignment request"),
-                    else => return textResponse(ctx, 503, "assignment unavailable"),
+                    else => return statementStatusFailure(ctx, err, "assignment unavailable"),
                 };
                 return ctx.json(sample);
             }
@@ -7521,7 +7527,7 @@ pub const AntflyApiHandler = struct {
                 const port = reader.handoff orelse return textResponse(ctx, 503, "decision delivery unavailable");
                 const ack = distributed_txn.acceptDecisionHandoff(port, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
                     error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid handoff request"),
-                    else => return textResponse(ctx, 503, "decision delivery unavailable"),
+                    else => return statementStatusFailure(ctx, err, "decision delivery unavailable"),
                 };
                 return ctx.json(ack);
             }
@@ -7529,7 +7535,7 @@ pub const AntflyApiHandler = struct {
                 error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
                 error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),
                 error.RaftApplyWriterUnavailable, error.StorageBusy, error.ReadUnavailable => return textResponse(ctx, 503, @import("http_client.zig").ApiHttpClient.statement_participant_busy),
-                else => return textResponse(ctx, 503, "statement participant unavailable"),
+                else => return statementStatusFailure(ctx, err, "statement participant unavailable"),
             };
             return ctx.json(result);
         }
@@ -7578,7 +7584,7 @@ pub const AntflyApiHandler = struct {
         const key = ctx.header("Idempotency-Key") orelse return jsonErrorResponse(ctx, 400, "missing changefeed idempotency key");
         const bytes = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing changefeed definition");
         if (bytes.len > 8192) return jsonErrorResponse(ctx, 400, "invalid changefeed definition");
-        const parsed = std.json.parseFromSlice(api.Create, ctx.allocator, bytes, .{ .parse_numbers = false }) catch
+        const parsed = record_json.parseFromSlice(api.Create, ctx.allocator, bytes, .{ .parse_numbers = false }) catch
             return jsonErrorResponse(ctx, 400, "invalid changefeed definition");
         defer parsed.deinit();
         const result = api.create(self.api_server, ctx.allocator, .{
@@ -7637,7 +7643,7 @@ pub const AntflyApiHandler = struct {
         const id = feedId(ctx) orelse return jsonErrorResponse(ctx, 400, "invalid changefeed id");
         const bytes = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing changefeed lease");
         if (bytes.len > 256) return jsonErrorResponse(ctx, 400, "invalid changefeed lease");
-        const parsed = std.json.parseFromSlice(struct { expires_at: u64 }, ctx.allocator, bytes, .{}) catch
+        const parsed = record_reader.parseFromSlice(struct { expires_at: u64 }, ctx.allocator, bytes, .{}) catch
             return jsonErrorResponse(ctx, 400, "invalid changefeed lease");
         defer parsed.deinit();
         const expires_at = @import("changefeed_public.zig").renew(self.api_server, ctx.allocator, .{
@@ -7651,7 +7657,7 @@ pub const AntflyApiHandler = struct {
     fn acknowledgeChangefeed(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const bytes = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing changefeed checkpoint");
         if (bytes.len > 256) return jsonErrorResponse(ctx, 400, "invalid changefeed checkpoint");
-        const parsed = std.json.parseFromSlice(struct { cursor: []const u8 }, ctx.allocator, bytes, .{}) catch
+        const parsed = record_reader.parseFromSlice(struct { cursor: []const u8 }, ctx.allocator, bytes, .{}) catch
             return jsonErrorResponse(ctx, 400, "invalid changefeed checkpoint");
         defer parsed.deinit();
         return self.changefeedRequest(ctx, parsed.value.cursor, null);
@@ -8007,7 +8013,7 @@ pub const AntflyApiHandler = struct {
         const owner = self.personalOwner(ctx, identity) catch |err| return if (err == error.ChatGPTDisabled) chatGPTFailure(ctx, err) else jsonErrorResponse(ctx, 403, "Personal connections require a trusted local runtime.");
         defer ctx.allocator.free(owner);
         const body = (try ctx.body()) orelse "{}";
-        var parsed = std.json.parseFromSlice(struct { connection_id: ?[]const u8 = null }, ctx.allocator, body, .{}) catch return jsonErrorResponse(ctx, 400, "Invalid connection request.");
+        var parsed = record_reader.parseFromSlice(struct { connection_id: ?[]const u8 = null }, ctx.allocator, body, .{}) catch return jsonErrorResponse(ctx, 400, "Invalid connection request.");
         defer parsed.deinit();
         const result = self.api_server.cfg.chatgpt.?.begin(ctx.allocator, owner, parsed.value.connection_id) catch |err| return chatGPTFailure(ctx, err);
         defer ctx.allocator.free(result.attempt_id);
@@ -10611,7 +10617,7 @@ pub const AntflyApiHandler = struct {
                 .transaction_status = .idle,
                 .managed_write = response,
             };
-            self.prepared_response = try std.json.Stringify.valueAlloc(self.prepared_response_budget.allocator(), wire, .{});
+            self.prepared_response = try record_json.valueAlloc(self.prepared_response_budget.allocator(), wire, .{});
         }
 
         fn runChecked(self: *@This()) !void {
@@ -10981,7 +10987,7 @@ pub const AntflyApiHandler = struct {
                     }
                 else
                     try tenant_retrieval.searchActive(a, request, tenant, grant.?.audience_id, grant.?.withdrawn, self.result.?.output.rows, self.adapter.context);
-                const encoded = try std.json.Stringify.valueAlloc(a, response, .{ .emit_null_optional_fields = false });
+                const encoded = try record_json.valueAlloc(a, response, .{ .emit_null_optional_fields = false });
                 if (limits.result_bytes) |n| if (encoded.len > n) return error.SqlProgramLimitExceeded;
                 const processed = try sql_runtime.Result.singleText(std.heap.page_allocator, "SELECT", "retrieval", encoded);
                 self.result.?.deinit();
@@ -11250,7 +11256,7 @@ pub const AntflyApiHandler = struct {
         const recovery = @import("sql/recovery/catalog_recovery.zig");
         const body = (try ctx.body()) orelse return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "catalog recovery request is required" });
         if (body.len > recovery.max_token_bytes * 2) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "catalog recovery request is too large" });
-        var parsed = std.json.parseFromSlice(sql_wire.SQLCatalogRecoveryRequest, ctx.allocator, body, .{}) catch |err| {
+        var parsed = record_json.parseFromSlice(sql_wire.SQLCatalogRecoveryRequest, ctx.allocator, body, .{}) catch |err| {
             if (err == error.OutOfMemory) return err;
             return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid catalog recovery request" });
         };
@@ -11296,7 +11302,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse "{}";
         if (body.len > 4096) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL connection request too large" });
         const Input = struct { database: []const u8 = "default", namespace: []const u8 = "public" };
-        var parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL connection request" });
+        var parsed = record_json.parseFromSlice(Input, ctx.allocator, body, .{}) catch return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL connection request" });
         defer parsed.deinit();
         if (parsed.value.database.len == 0 or parsed.value.database.len > 256 or parsed.value.namespace.len == 0 or parsed.value.namespace.len > 256)
             return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL connection scope" });
@@ -11422,7 +11428,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse "{}";
         if (body.len > 4096) return error.SqlProgramLimitExceeded;
         if (try self.forwardSQLResource(ctx, &connection_id, .connection, body, null, null)) |response| return response;
-        var parsed = try std.json.parseFromSlice(sql_wire.SQLNotificationPollRequest, ctx.allocator, body, .{});
+        var parsed = try record_json.parseFromSlice(sql_wire.SQLNotificationPollRequest, ctx.allocator, body, .{});
         defer parsed.deinit();
         const limit = parsed.value.limit orelse 128;
         if (limit < 1 or limit > 128) return error.SqlInvalidParameterValue;
@@ -11457,7 +11463,7 @@ pub const AntflyApiHandler = struct {
                 for (page.events, events) |event, *out| out.* = .{ .channel = event.channel, .payload = event.payload, .sender_pid = event.sender_pid };
                 const cursor = delivery.encodeCursor(page.cursor);
                 const output: sql_wire.SQLNotificationPage = .{ .notifications = events, .cursor = if (page.subscribed) &cursor else null, .pending = page.pending };
-                job.encoded = try std.json.Stringify.valueAlloc(server.alloc, output, .{ .emit_null_optional_fields = false });
+                job.encoded = try record_json.valueAlloc(server.alloc, output, .{ .emit_null_optional_fields = false });
             }
         };
         var job: Job = .{ .owner = .{ .server = self.api_server, .user = identity, .context = operationContext(ctx, identity), .connection = connection_id }, .acknowledgement = acknowledgement, .limit = @intCast(limit), .network = ctx.io };
@@ -11624,9 +11630,9 @@ pub const AntflyApiHandler = struct {
             if (encoded.len > 128 * 1024) return ctx.status(400).text("completion witness too large");
             const completion_mod = @import("../pgwire/completion.zig");
             const owner_mod = @import("sql/session/completion.zig");
-            var parsed_owner: ?std.json.Parsed(owner_mod.OwnerRequest) = if (owner_mode) try std.json.parseFromSlice(owner_mod.OwnerRequest, ctx.allocator, encoded, .{}) else null;
+            var parsed_owner: ?std.json.Parsed(owner_mod.OwnerRequest) = if (owner_mode) try record_json.parseFromSlice(owner_mod.OwnerRequest, ctx.allocator, encoded, .{}) else null;
             defer if (parsed_owner) |*value| value.deinit();
-            var parsed_completion = try std.json.parseFromSlice(completion_mod.Receipt, ctx.allocator, if (owner_mode) "{}" else encoded, .{});
+            var parsed_completion = try record_json.parseFromSlice(completion_mod.Receipt, ctx.allocator, if (owner_mode) "{}" else encoded, .{});
             defer parsed_completion.deinit();
             // Status may wait on durable storage or a live transaction stripe.
             // Keep that ownership joined, with at most one probe per runtime;
@@ -11713,7 +11719,7 @@ pub const AntflyApiHandler = struct {
             connection_id: ?[]const u8 = null,
             managed_write: ?ManagedSQLWrite = null,
         };
-        var parsed = std.json.parseFromSlice(Input, preparation_alloc, body, .{ .parse_numbers = false }) catch |err| {
+        var parsed = record_json.parseFromSlice(Input, preparation_alloc, body, .{ .parse_numbers = false }) catch |err| {
             if (preparation_budget.exhausted) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL preparation memory budget exceeded" });
             if (err == error.OutOfMemory) return ctx.status(500).json(sql_wire.SQLDiagnostic{ .code = "XX000", .message = "SQL preparation memory unavailable" });
             return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL request" });
@@ -11808,7 +11814,7 @@ pub const AntflyApiHandler = struct {
             const params = request.parameters orelse return jsonErrorResponse(ctx, 400, "missing tenant parameters");
             if (params.len != 2) return jsonErrorResponse(ctx, 400, "invalid tenant parameters");
             const table = tenant_policy.identifier(params[1]) catch return jsonErrorResponse(ctx, 400, "invalid tenant table");
-            const data = try std.json.Stringify.valueAlloc(parsed.arena.allocator(), params[0], .{});
+            const data = try record_json.valueAlloc(parsed.arena.allocator(), params[0], .{});
             return self.serveTenantDocuments(ctx, &identity, .{ .table = table, .admission = &tenant_lease, .op = work orelse if (reindex) .reindex else if (std.mem.eql(u8, request.statement.?, docs.search_statement)) .search else .changes }, data);
         }
         var retrieval: ?tenant_retrieval.Request = null;
@@ -11821,7 +11827,7 @@ pub const AntflyApiHandler = struct {
             if (params.len != 2 or body.len > 65536 or request.limit != null) return ctx.status(400).json(invalid);
             const table = tenant_policy.identifier(params[1]) catch return ctx.status(400).json(invalid);
             const a = parsed.arena.allocator();
-            retrieval = std.json.parseFromValueLeaky(tenant_retrieval.Request, a, params[0], .{}) catch return ctx.status(400).json(invalid);
+            retrieval = record_reader.parseFromValueLeaky(tenant_retrieval.Request, a, params[0], .{}) catch return ctx.status(400).json(invalid);
             retrieval.?.validate() catch return ctx.status(400).json(invalid);
             // Only this projection can set Adapter.tenant_retrieval. The
             // audience parameter comes from ReadIndex inside the SQL worker.
@@ -12071,7 +12077,7 @@ pub const AntflyApiHandler = struct {
         if (job.prepared_response) |encoded| return jsonResponse(ctx, 200, encoded);
         const result = job.result.?;
         if (!job.adapter.reports_existing_commit and (result.output.mutation_outcome == .committed_pending or result.output.mutation_outcome == .committed_repair_required or (result.output.ddl_receipt != null and result.output.ddl_receipt.?.state != .ready))) {
-            const ddl = if (result.output.ddl_receipt) |value| try std.json.Stringify.valueAlloc(ctx.allocator, value, .{ .emit_null_optional_fields = false }) else null;
+            const ddl = if (result.output.ddl_receipt) |value| try record_json.valueAlloc(ctx.allocator, value, .{ .emit_null_optional_fields = false }) else null;
             defer if (ddl) |value| ctx.allocator.free(value);
             completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, ddl);
         }
@@ -12140,7 +12146,7 @@ pub const AntflyApiHandler = struct {
             } else null,
         };
         var encoding_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = ApiHttpServer.max_sql_response_bytes };
-        const encoded = std.json.Stringify.valueAlloc(encoding_budget.allocator(), output, .{ .emit_null_optional_fields = false }) catch |err| {
+        const encoded = record_json.valueAlloc(encoding_budget.allocator(), output, .{ .emit_null_optional_fields = false }) catch |err| {
             if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             if (encoding_budget.exhausted) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL encoded result exceeds its 16 MiB memory budget" });
             return err;
@@ -12430,7 +12436,7 @@ pub const AntflyApiHandler = struct {
         }
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
-        const response = try std.json.parseFromSliceLeaky(metadata_openapi.RetrievalAgentResult, arena_impl.allocator(), retrieval_resp.body, .{
+        const response = try record_json.parseFromSliceLeaky(metadata_openapi.RetrievalAgentResult, arena_impl.allocator(), retrieval_resp.body, .{
             .allocate = .alloc_always,
         });
         _ = try ctx.response.openApiJson(response);
@@ -12629,7 +12635,7 @@ pub const AntflyApiHandler = struct {
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
-        const start = std.json.parseFromSliceLeaky(metadata_openapi.ResearchJobStartRequest, arena, body_data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        const start = record_json.parseFromSliceLeaky(metadata_openapi.ResearchJobStartRequest, arena, body_data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return jsonErrorResponse(ctx, 400, "invalid research job request");
         const raw = ant_json.parseFromSliceLeaky(ant_json.Value, arena, body_data, .{ .allocate = .alloc_always }) catch
             return jsonErrorResponse(ctx, 400, "invalid research job request");
@@ -12709,7 +12715,7 @@ pub const AntflyApiHandler = struct {
         if (try self.forwardAgentJobRequest(ctx, admission, request_body orelse "")) |response| return response;
         var phases: usize = 1;
         if (request_body) |body| if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
-            const parsed = std.json.parseFromSliceLeaky(metadata_openapi.ResearchJobAdvanceRequest, arena, body, .{ .ignore_unknown_fields = true }) catch
+            const parsed = record_json.parseFromSliceLeaky(metadata_openapi.ResearchJobAdvanceRequest, arena, body, .{ .ignore_unknown_fields = true }) catch
                 return jsonErrorResponse(ctx, 400, "invalid research job advance request");
             if (parsed.max_phases) |value| {
                 if (value < 1 or value > 10) return jsonErrorResponse(ctx, 400, "max_phases must be between 1 and 10");
@@ -12771,7 +12777,7 @@ pub const AntflyApiHandler = struct {
         // the target policy. Neither operation transfers an unrelated grant.
         if (identity) |value| {
             if (action == .rename) {
-                const parsed = std.json.parseFromSlice(struct { name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid rename request");
+                const parsed = record_reader.parseFromSlice(struct { name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid rename request");
                 defer parsed.deinit();
                 var destination = target;
                 destination.name = parsed.value.name;
@@ -12781,7 +12787,7 @@ pub const AntflyApiHandler = struct {
                 if (!http_server_mod.permissionsAllow(value.permissions, kind, resource, .admin)) return jsonErrorResponse(ctx, 403, "forbidden");
             }
             if (action == .set_tablespace and body.len > 0) {
-                const parsed = std.json.parseFromSlice(struct { tablespace_name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid tablespace binding");
+                const parsed = record_reader.parseFromSlice(struct { tablespace_name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid tablespace binding");
                 defer parsed.deinit();
                 if (!http_server_mod.permissionsAllow(value.permissions, .tablespace, parsed.value.tablespace_name, .read)) return jsonErrorResponse(ctx, 403, "forbidden");
             }
@@ -12790,8 +12796,8 @@ pub const AntflyApiHandler = struct {
             var arena = std.heap.ArenaAllocator.init(ctx.allocator);
             defer arena.deinit();
             const definition = if (action == .set_definition) blk: {
-                const input = std.json.parseFromSliceLeaky(struct { expected_revision: []const u8, definition: @import("cypher").catalog.Definition }, arena.allocator(), body, .{}) catch return jsonErrorResponse(ctx, 400, "invalid graph revision request");
-                break :blk try std.json.Stringify.valueAlloc(arena.allocator(), input.definition, .{ .emit_null_optional_fields = false });
+                const input = record_reader.parseFromSliceLeaky(struct { expected_revision: []const u8, definition: @import("cypher").catalog.Definition }, arena.allocator(), body, .{}) catch return jsonErrorResponse(ctx, 400, "invalid graph revision request");
+                break :blk try record_json.valueAlloc(arena.allocator(), input.definition, .{ .emit_null_optional_fields = false });
             } else body;
             const graph = @import("cypher").catalog.parseDefinition(arena.allocator(), target.name orelse "", 1, 1, definition) catch return jsonErrorResponse(ctx, 400, "invalid graph definition");
             for (graph.labels) |label| {
@@ -12815,7 +12821,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing setting mutation");
         if (body.len > system_catalog.max_command_bytes) return textResponse(ctx, 413, "setting request too large");
         const settings = @import("antfly_local_sources").system_catalog_settings;
-        var parsed = std.json.parseFromSlice(settings.Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid setting mutation");
+        var parsed = record_json.parseFromSlice(settings.Request, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid setting mutation");
         defer parsed.deinit();
         if (parsed.value != .put and parsed.value != .drop) return textResponse(ctx, 400, "use ALTER ROLE or ALTER DATABASE for scoped defaults");
         var context = operationContext(ctx, identity);
@@ -12841,7 +12847,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing checkpoint policy request");
         if (body.len > 512) return textResponse(ctx, 413, "checkpoint policy request too large");
         const Wire = struct { metadata_incarnation: [32]u8, data_group: []const u8, nonce: []const u8 };
-        const parsed = std.json.parseFromSlice(Wire, ctx.allocator, body, .{}) catch
+        const parsed = record_json.parseFromSlice(Wire, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid checkpoint policy request");
         defer parsed.deinit();
         const group = parsed.value.data_group;
@@ -12861,7 +12867,7 @@ pub const AntflyApiHandler = struct {
         const bytes = self.api_server.source.systemCatalog(ctx.allocator, context, .{ .start_managed_checkpoint_policy = request }) catch |err|
             return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err));
         defer ctx.allocator.free(bytes);
-        const observed = std.json.parseFromSlice(rollout.StartResult, ctx.allocator, bytes, .{}) catch
+        const observed = record_json.parseFromSlice(rollout.StartResult, ctx.allocator, bytes, .{}) catch
             return textResponse(ctx, 503, "invalid checkpoint policy result");
         defer observed.deinit();
         var first: [20]u8 = undefined;
@@ -12951,7 +12957,7 @@ pub const AntflyApiHandler = struct {
                 try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return textResponse(ctx, code, @errorName(err));
         };
-        const encoded = try std.json.Stringify.valueAlloc(ctx.allocator, result, .{});
+        const encoded = try record_json.valueAlloc(ctx.allocator, result, .{});
         defer ctx.allocator.free(encoded);
         if (encoded.len > change.Progress.max_wire_bytes) return textResponse(ctx, 503, "invalid replacement result");
         try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
@@ -12971,7 +12977,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing store-root enrollment proof");
         const enrollment_http = @import("store_root_enrollment_http.zig");
         if (body.len > enrollment_http.max_body_bytes) return textResponse(ctx, 413, "store-root enrollment proof too large");
-        var parsed = std.json.parseFromSlice(enrollment_http.Request, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch
+        var parsed = record_json.parseFromSlice(enrollment_http.Request, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch
             return textResponse(ctx, 400, "invalid store-root enrollment proof");
         defer parsed.deinit();
         if (parsed.value.mldsa87 == null) return textResponse(ctx, 400, "missing ML-DSA-87 store-root binding");
@@ -12983,7 +12989,7 @@ pub const AntflyApiHandler = struct {
             else => textResponse(ctx, system_catalog.httpStatus(err), @errorName(err)),
         };
         defer ctx.allocator.free(result);
-        var observed = std.json.parseFromSlice(@import("../metadata/store_root_enrollment.zig").Identity, ctx.allocator, result, .{}) catch
+        var observed = record_json.parseFromSlice(@import("../metadata/store_root_enrollment.zig").Identity, ctx.allocator, result, .{}) catch
             return textResponse(ctx, 503, "invalid store-root enrollment result");
         defer observed.deinit();
         if (!std.meta.eql(request.identity, observed.value)) return textResponse(ctx, 503, "store-root enrollment identity mismatch");
@@ -13007,7 +13013,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing store-root identity");
         const enrollment_http = @import("store_root_enrollment_http.zig");
         if (body.len > enrollment_http.max_body_bytes) return textResponse(ctx, 413, "store-root identity too large");
-        var parsed = std.json.parseFromSlice(enrollment_http.Identity, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch
+        var parsed = record_json.parseFromSlice(enrollment_http.Identity, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch
             return textResponse(ctx, 400, "invalid store-root identity");
         defer parsed.deinit();
         const requested = parsed.value.toDomain() catch return textResponse(ctx, 400, "invalid store-root identity");
@@ -13016,7 +13022,7 @@ pub const AntflyApiHandler = struct {
         const result = self.api_server.source.systemCatalog(ctx.allocator, context, .{ .store_root_enrollment_status = requested }) catch |err|
             return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err));
         defer ctx.allocator.free(result);
-        var observed = std.json.parseFromSlice(@import("../metadata/store_root_enrollment.zig").Identity, ctx.allocator, result, .{}) catch
+        var observed = record_json.parseFromSlice(@import("../metadata/store_root_enrollment.zig").Identity, ctx.allocator, result, .{}) catch
             return textResponse(ctx, 503, "invalid store-root enrollment status");
         defer observed.deinit();
         if (!std.meta.eql(requested, observed.value)) return textResponse(ctx, 503, "store-root enrollment identity mismatch");
@@ -13049,7 +13055,7 @@ pub const AntflyApiHandler = struct {
                 else => return err,
             };
             defer alloc.free(bytes);
-            const parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
+            const parsed = try record_json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const current = parsed.value orelse return error.GenerationTransitionActive;
             if (current.table_id != self.table_id.? or !std.mem.eql(u8, current.name, self.physical))
@@ -13135,7 +13141,7 @@ pub const AntflyApiHandler = struct {
             return null;
         };
         defer alloc.free(bytes);
-        const parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
+        const parsed = try record_json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const table = parsed.value orelse {
             if (operation == .drop and target.isDefault() and self.nativePointRoutingEnabled())
@@ -13219,7 +13225,7 @@ pub const AntflyApiHandler = struct {
         };
         defer a.free(bytes);
         if (bytes.len > native_birth.PointRoute.max_encoded_bytes) return error.CatalogRoutingUnavailable;
-        return try std.json.parseFromSlice(?native_birth.PointRoute, a, bytes, .{ .allocate = .alloc_always });
+        return try record_json.parseFromSlice(?native_birth.PointRoute, a, bytes, .{ .allocate = .alloc_always });
     }
 
     fn resolvePublicManagedDocument(
@@ -13745,7 +13751,7 @@ pub const AntflyApiHandler = struct {
             else => return nativeCreatePending(ctx, err),
         };
         defer a.free(prepared_bytes);
-        const prepared = std.json.parseFromSlice(readiness.TableStatus, a, prepared_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        const prepared = record_json.parseFromSlice(readiness.TableStatus, a, prepared_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
         defer prepared.deinit();
         const status = prepared.value;
         if (status.table_id == 0 or status.range_count != table.min_ranges or status.transition_generation == std.math.maxInt(u64))
@@ -13755,7 +13761,7 @@ pub const AntflyApiHandler = struct {
 
         const mounted_bytes = source.systemCatalog(a, context, .{ .prepare_native_primary_mounts = status.table_id }) catch |err| return nativeCreatePending(ctx, err);
         defer a.free(mounted_bytes);
-        const mounted = std.json.parseFromSlice(readiness.TableStatus, a, mounted_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        const mounted = record_json.parseFromSlice(readiness.TableStatus, a, mounted_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
         defer mounted.deinit();
         if (mounted.value.table_id != status.table_id or mounted.value.range_count != status.range_count or
             mounted.value.transition_generation != status.transition_generation)
@@ -13768,7 +13774,7 @@ pub const AntflyApiHandler = struct {
         defer a.free(response);
         const published_bytes = source.systemCatalog(a, context, .{ .publish_native_primary_routes = status.table_id }) catch |err| return nativeCreatePending(ctx, err);
         defer a.free(published_bytes);
-        const published = std.json.parseFromSlice(native_birth.Publication, a, published_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        const published = record_json.parseFromSlice(native_birth.Publication, a, published_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
         defer published.deinit();
         published.value.validate() catch |err| return nativeCreatePending(ctx, err);
         if (published.value.table_id != status.table_id or published.value.transition_generation != status.transition_generation or
@@ -13801,7 +13807,7 @@ pub const AntflyApiHandler = struct {
             else => return metadataMutationNotAdmittedTextResponse(ctx, "encrypted table identity is unavailable; retry later"),
         };
         defer a.free(target);
-        const resolved = try std.json.parseFromSlice(?native_birth.Publication, a, target, .{});
+        const resolved = try record_json.parseFromSlice(?native_birth.Publication, a, target, .{});
         defer resolved.deinit();
         const publication = resolved.value orelse return textResponse(ctx, 404, "not found");
         try publication.validate();
@@ -13813,7 +13819,7 @@ pub const AntflyApiHandler = struct {
             else => return metadataMutationOutcomeUnknownResponse(ctx),
         };
         defer a.free(removed);
-        const result = std.json.parseFromSlice(native_birth.Publication, a, removed, .{}) catch return metadataMutationOutcomeUnknownResponse(ctx);
+        const result = record_json.parseFromSlice(native_birth.Publication, a, removed, .{}) catch return metadataMutationOutcomeUnknownResponse(ctx);
         defer result.deinit();
         if (!std.meta.eql(result.value, publication)) return metadataMutationOutcomeUnknownResponse(ctx);
         return textResponse(ctx, 204, "");
@@ -14928,7 +14934,7 @@ pub const AntflyApiHandler = struct {
             if (self.api_server.source.supports(.query_definitions)) {
                 const bytes = self.api_server.source.systemCatalog(alloc, operationContext(ctx, authenticated_identity), .{ .query_definition = decoded_table_name }) catch |err| return witnessDDLError(ctx, err);
                 defer alloc.free(bytes);
-                definition_owner = try std.json.parseFromSlice(?system_catalog.QueryDefinition, alloc, bytes, .{ .allocate = .alloc_always });
+                definition_owner = try record_json.parseFromSlice(?system_catalog.QueryDefinition, alloc, bytes, .{ .allocate = .alloc_always });
                 const definition = definition_owner.?.value orelse return jsonErrorResponse(ctx, 404, "not found");
                 if (definition.table_id != current_record.table_id) return jsonErrorResponse(ctx, 409, "table identity changed; refresh and retry");
                 current_record.schema_json = definition.schema_json;
@@ -15523,7 +15529,7 @@ pub const AntflyApiHandler = struct {
     }
     fn reconcileLakeSource(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const name = ctx.param("table_name") orelse return textResponse(ctx, 400, "invalid path parameter");
-        var parsed = std.json.parseFromSlice(struct { table_id: u64 }, ctx.allocator, (try ctx.body()) orelse "", .{}) catch return jsonErrorResponse(ctx, 400, "invalid reconciliation request");
+        var parsed = record_reader.parseFromSlice(struct { table_id: u64 }, ctx.allocator, (try ctx.body()) orelse "", .{}) catch return jsonErrorResponse(ctx, 400, "invalid reconciliation request");
         defer parsed.deinit();
         return self.lakeCatalogRequest(ctx, name, .{ .action = .reconcile, .expected_table_id = parsed.value.table_id });
     }
@@ -15857,7 +15863,7 @@ pub const AntflyApiHandler = struct {
             const document_query = @import("antfly_local_sources").storage_db_document_query;
             var projected = try document_query.projectLookupView(temp, decoded.value, options.opts);
             defer document_query.deinitProjectionView(temp, &projected);
-            const json = try std.json.Stringify.valueAlloc(temp, projected, .{});
+            const json = try record_json.valueAlloc(temp, projected, .{});
             defer temp.free(json);
             break :blk formatDocumentLookup(ctx, admission, json, version);
         };
@@ -15920,7 +15926,7 @@ pub const AntflyApiHandler = struct {
         var removed = false;
         for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field|
             removed = decoded.value.object.orderedRemove(field) or removed;
-        const filtered = if (removed) try std.json.Stringify.valueAlloc(a, decoded.value, .{}) else null;
+        const filtered = if (removed) try record_json.valueAlloc(a, decoded.value, .{}) else null;
         defer if (filtered) |bytes| a.free(bytes);
         const visible = filtered orelse result.row.json;
 
@@ -15933,7 +15939,7 @@ pub const AntflyApiHandler = struct {
         const document_query = @import("antfly_local_sources").storage_db_document_query;
         var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
         defer document_query.deinitProjectionView(a, &projected);
-        const json = try std.json.Stringify.valueAlloc(a, projected, .{});
+        const json = try record_json.valueAlloc(a, projected, .{});
         defer a.free(json);
         return formatDocumentLookup(ctx, admission, json, result.row.version);
     }
@@ -17489,7 +17495,7 @@ pub const AntflyApiHandler = struct {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
         };
         defer parsed_filter.deinit();
-        const normalized_filter = try std.json.Stringify.valueAlloc(alloc, parsed_filter.value, .{});
+        const normalized_filter = try record_json.valueAlloc(alloc, parsed_filter.value, .{});
         defer alloc.free(normalized_filter);
         http_server_mod.validateAuthRowFilterJson(alloc, normalized_filter) catch {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
@@ -17614,7 +17620,7 @@ pub const AntflyApiHandler = struct {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
         };
         defer parsed_filter.deinit();
-        const normalized_filter = try std.json.Stringify.valueAlloc(alloc, parsed_filter.value, .{});
+        const normalized_filter = try record_json.valueAlloc(alloc, parsed_filter.value, .{});
         defer alloc.free(normalized_filter);
         http_server_mod.validateAuthRowFilterJson(alloc, normalized_filter) catch {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
@@ -21729,7 +21735,7 @@ pub const RecoveryDocumentProbe = struct {
                 }
                 if (std.mem.eql(u8, own, id) and (i != 0 or east_visible)) {
                     try std.testing.expectEqual(@as(u16, 200), result.status.code);
-                    var row = try std.json.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
+                    var row = try record_reader.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
                     defer row.deinit();
                     try std.testing.expectEqualStrings(tenant, row.value.tenant);
                     if (restored or std.mem.eql(u8, id, "last")) try std.testing.expectEqualStrings(if (restored) "restored" else "ack", row.value.title orelse return error.MissingAcknowledgedContents);
@@ -23160,7 +23166,7 @@ fn documentMutationCampaign(reference_bytes: []const u8) !void {
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
     const parity = @import("sql/testing/parity_reference.zig");
-    const reference = try std.json.parseFromSlice(parity.DocumentReference, alloc, reference_bytes, .{ .ignore_unknown_fields = true });
+    const reference = try record_reader.parseFromSlice(parity.DocumentReference, alloc, reference_bytes, .{ .ignore_unknown_fields = true });
     defer reference.deinit();
     try parity.runDocuments(alloc, &handler, &db, &source, reference.value);
 }
@@ -23424,7 +23430,7 @@ test "httpx SQL PostgreSQL original aggregate reads preserve filters captures an
 
 fn postgresNativeSingleTableReads(reference_bytes: []const u8, table_name: []const u8, ids: []const []const u8, codes: ?[]const []const u8) !void {
     const alloc = std.testing.allocator;
-    const profile = try std.json.parseFromSlice(struct {
+    const profile = try record_reader.parseFromSlice(struct {
         profile: struct { schema: std.json.Value, rows: []const struct { key: []const u8, value: std.json.Value } },
         entries: []const struct { id: []const u8, sqlstate: ?[]const u8 = null },
     }, alloc, reference_bytes, .{ .ignore_unknown_fields = true });
@@ -24349,7 +24355,7 @@ fn postgresNativeMutationCampaignsWithReadPolicy(comptime selected: []const []co
             if (!matches) continue;
         }
         if (selected.len != 0 and campaign.expected_captures != null) continue;
-        const parsed = try std.json.parseFromSlice(parity.PostgresMutationReference, alloc, campaign.bytes, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(parity.PostgresMutationReference, alloc, campaign.bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const profile = parsed.value.profile;
         try std.testing.expectEqual(@as(usize, 2), profile.additional_tables.len);
@@ -33317,9 +33323,12 @@ test "SQL pgwire native linked HTTP capacity refusal precedes handler despite sp
         }
     };
     var fixture: Fixture = .{};
+    // Ordinary fenced routes reserve before invoking the handler. A
+    // commit must first distinguish a fresh request from recovery at
+    // the session owner, exercised separately below.
     try durable.reserveRegistrations(@import("completion_outbox.zig").max_window);
     for (0..2) |attempt| {
-        var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/transactions/id/commit");
+        var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/transactions");
         defer request.deinit();
         try request.headers.set("X-Antfly-SQL-Fence", "admitted-cloud-request");
         try request.headers.set("X-Antfly-SQL-Settlement", "ack-v6");
@@ -33467,22 +33476,43 @@ test "SQL pgwire native HTTP commit retry preserves an unknown earlier execution
         }
     };
     var source: Source = .{};
-    var api = ApiHttpServer.init(a, .{ .session_store = &durable, .imported_runtime_io = .{ .durable = std.testing.io, .api_network = std.testing.io } }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, .{ .ptr = &source, .vtable = &.{ .batch = Source.batch, .commit_transaction_with_id = Source.commit } });
+    var api = ApiHttpServer.init(a, .{ .session_store = &durable, .imported_runtime_io = .{ .durable = std.testing.io, .api_network = std.testing.io } }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, .{ .ptr = &source, .supports_transaction_producers = true, .vtable = &.{ .batch = Source.batch, .commit_transaction_with_id = Source.commit } });
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
     const session = try api.txn_sessions.begin(a, .{}, 0);
     var staged = try transactions_api.parseCommitRequest(a, "{\"read_set\":[],\"tables\":{\"docs\":{\"inserts\":{\"one\":{\"n\":1}}}}}");
     defer staged.deinit(a);
     _ = (try api.txn_sessions.stage(a, try api.txn_sessions.mutation(a, session.txn_id, api.localSessionNodeId()), &staged)).?;
+    const id = std.fmt.bytesToHex(session.txn_id, .lower);
+    const uri = try std.fmt.allocPrint(a, "http://localhost/db/v1/transactions/{s}/commit", .{id});
+    defer a.free(uri);
+    {
+        // A fresh fenced commit must reserve at the execution owner before
+        // sealing the request, even when a settlement header is present.
+        const capacity = @import("completion_outbox.zig").max_window;
+        try durable.reserveRegistrations(capacity);
+        defer durable.releaseRegistrations(capacity);
+        var pending = try httpx.Request.init(a, .POST, uri);
+        defer pending.deinit();
+        try pending.setBody("{}");
+        try pending.headers.set("X-Antfly-SQL-Fence", "http-replay");
+        try pending.headers.set("X-Antfly-SQL-Settlement", "ack-v6");
+        var blocked = httpx.Context.init(a, std.testing.io, &pending);
+        defer blocked.deinit();
+        var refused = try handler.commitTransactionSession(&blocked, &id);
+        defer refused.deinit();
+        try std.testing.expectEqual(@as(u16, 429), refused.status.code);
+        try std.testing.expectEqual(0, source.calls);
+        var unchanged = (try durable.load(session.txn_id)).?;
+        defer unchanged.deinit(a);
+        try std.testing.expect(!unchanged.commit_execution_started and !unchanged.terminal_abort);
+    }
     var committed = (try api.txn_sessions.cloneCommitRequest(a, session.txn_id, null)).?;
     defer committed.deinit(a);
     const tables = try committed.distributedTables(a);
     defer tables.deinit();
     var sealed = (try api.txn_sessions.sealExecutionPlan(a, try api.txn_sessions.mutation(a, session.txn_id, api.localSessionNodeId()), tables.tables)).?;
     defer sealed.deinit();
-    const id = std.fmt.bytesToHex(session.txn_id, .lower);
-    const uri = try std.fmt.allocPrint(a, "http://localhost/db/v1/transactions/{s}/commit", .{id});
-    defer a.free(uri);
     var request = try httpx.Request.init(a, .POST, uri);
     defer request.deinit();
     try request.setBody("{}");

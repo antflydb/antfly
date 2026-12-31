@@ -16,6 +16,7 @@
 //! Read one committed replacement for an authenticated member of its union.
 //! Neither discovery nor ordinary file admission is implied by this read.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const birth = @import("managed_table_birth.zig");
 const archive = @import("managed_successor_archive.zig");
@@ -215,7 +216,7 @@ pub const Inspection = struct {
 
         if (self.keys.len != count) return error.InvalidCheckpointVerifier;
         const old = &self.previous.replicas[slot];
-        const departed = (try @import("hybrid_proof.zig").retainedRootVerifier(a, reader, group, old.identity, true)) orelse return error.InvalidCheckpointVerifier;
+        const departed = try @import("hybrid_proof.zig").retainedRootVerifier(a, reader, group, old.identity);
         const keys = try a.alloc(Key, count + 1);
         @memcpy(keys[0..count], self.keys);
         keys[count] = departed.*;
@@ -248,7 +249,7 @@ pub fn open(a: A, input: policy.Query, bytes: []const u8) !std.json.Parsed(Assig
     const ref = try reference(input);
     if (input.handoff != null) return error.CheckpointActivationChanged;
     if (bytes.len == 0 or bytes.len > max_wire_bytes) return error.InvalidResponse;
-    const parsed = try std.json.parseFromSlice(Wire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(Wire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     const value = &parsed.value;
     if (value.reporter != ticket.reporter or !std.meta.eql(value.requester, try ticket.identity.digest()))

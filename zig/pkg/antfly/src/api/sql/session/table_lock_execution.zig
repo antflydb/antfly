@@ -17,6 +17,8 @@
 //! metadata enrollment and native effect-sequence discovery across a row scan;
 //! ownership and recovery remain entirely in durable metadata/data journals.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const ast = local.sql_ast;
@@ -76,7 +78,7 @@ pub const Owner = struct {
             .participant = .{ .route = .{ .spec = spec, .transaction = id } },
         } });
         defer a.free(bytes);
-        return std.json.parseFromSliceLeaky(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     }
     fn refreshRoute(self: *Owner, a: A, previous: scopes.Data.Spec) !scopes.Data.Spec {
         const routing_source = self.root.server.catalogSource();
@@ -382,7 +384,7 @@ pub fn documentRevisions(root: *Root, a: A, target: catalog.Table, input: []cons
             } else slot.value_ptr.* = predicate;
         }
     };
-    std.mem.sort(usize, selected.items, input, struct {
+    stable_sort.sort(usize, selected.items, input, struct {
         fn less(rows: []const catalog.Mutation, x: usize, y: usize) bool {
             return std.mem.order(u8, rows[x].key, rows[y].key) == .lt;
         }

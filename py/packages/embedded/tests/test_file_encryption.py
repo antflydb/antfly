@@ -720,11 +720,12 @@ def _external_vector(kind, index):
     return {"indices": [7 + index], "values": [1]}
 
 
-def _restore_partial_vectors(root, kind):
+def _restore_partial_vectors(root, kind, with_text):
     # A missing artifact counter used to park the replay worker indefinitely.
     # Keep the wait in a child so a regression has a hard deadline.
     def check(db, expected):
         indexes = {index["name"]: index for index in db.status()["stats"]["indexes"]}
+        assert ("full_text_index_v0" in indexes) == with_text
         for name, count in (("profiles", expected), ("empty", 0)):
             assert indexes[name]["doc_count"] == count, (name, indexes[name], count)
             assert not indexes[name]["repair_degraded"], indexes[name]
@@ -746,6 +747,9 @@ def _restore_partial_vectors(root, kind):
                 "inserts": {"later": {"term": "additional", "_embeddings": {"profiles": _external_vector(kind, 1)}}},
             }
         )
+        # The full-index receipt must cover the replacement catalog before
+        # an idle drain or reopen can register missing consumers.
+        check(db, 2)
         db.run_until_idle()
         deadline = time.monotonic() + 5
         while any(i["replay_catch_up_required"] for i in db.status()["stats"]["indexes"]):
@@ -758,10 +762,15 @@ def _restore_partial_vectors(root, kind):
 
 
 @pytest.mark.parametrize("kind", ["dense_vector", "sparse_vector"])
-def test_encrypted_restore_recounts_partial_and_empty_external_vectors(require_native, tmp_path, kind):
+@pytest.mark.parametrize("with_text", [True, False], ids=["default-text", "vectors-only"])
+def test_encrypted_restore_recounts_partial_and_empty_external_vectors(require_native, tmp_path, kind, with_text):
     writer, transfer, _ = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
     source = tmp_path / "source.aflite"
     with af.create(source, file_keyring=writer) as db:
+        if not with_text:
+            # The target still starts with its default worker. Activation
+            # must retire that registration when this catalog replaces it.
+            assert db.delete_index("full_text_index_v0")
         for name in ("profiles", "empty"):
             config = {"field": name, "external": True}
             if kind == "dense_vector":
@@ -780,7 +789,9 @@ def test_encrypted_restore_recounts_partial_and_empty_external_vectors(require_n
         db.backup_to_file(tmp_path / "backup.afe", keyring=transfer)
     writer.unlink()
     source.unlink()
-    child = multiprocessing.get_context("spawn").Process(target=_restore_partial_vectors, args=(tmp_path, kind))
+    child = multiprocessing.get_context("spawn").Process(
+        target=_restore_partial_vectors, args=(tmp_path, kind, with_text)
+    )
     child.start()
     try:
         child.join(60)

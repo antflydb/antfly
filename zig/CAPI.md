@@ -447,6 +447,21 @@ as with another in-flight call. Those references keep the connection and budget
 owner alive, not a foreground runtime generation; API/path locks are released
 during backoff so runtime refresh and competing publications can proceed.
 
+A public full-text search without an explicit consistency mode on a
+native Lite writer may arrive before a compatible index publication.
+`antfly_db_search_json` allows up to one second for publication. A
+positive busy timeout limits this wait to the remaining admission budget.
+Zero still disables retries for file lease contention. Between attempts,
+the call retains the handle reference and releases the reader slot, path
+gate and request allocations so the background writer can publish. Close
+can wait for this call. Retries stop when storage selects a statement
+snapshot. Evaluation and hydration always use that snapshot.
+
+An unavailable publication returns `ANTFLY_BUSY` (`IndexRebuilding`).
+An explicit `published` request skips this wait. Hosted writers advance
+maintenance with `antfly_db_run_until_idle` before retrying. Explicit
+`at_least` requests keep their own revision and deadline semantics.
+
 `antfly_db_pending_work_stats_json` exposes process-owner lifetime totals under
 `background_publications`: `allocator_proof_walks`, `allocator_proof_failures`,
 `allocator_proof_ns`, and `allocator_proof_max_ns`. These count completed detached

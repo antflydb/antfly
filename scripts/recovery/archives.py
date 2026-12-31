@@ -22,6 +22,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import operation_control
 from .authority import managed_inputs
 from .evidence import canonical_json_sha256, remaining_seconds
 from .native import native_report
@@ -560,6 +561,7 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
                 scratch,
                 operator,
                 copy["sha256"],
+                *operation_control.worker_arguments(deadline=deadline),
             ],
             remaining_seconds(deadline),
             request=payload,

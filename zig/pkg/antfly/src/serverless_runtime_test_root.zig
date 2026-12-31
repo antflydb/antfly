@@ -14,6 +14,7 @@
 // limitations under the License.
 
 test {
+    _ = @import("serverless/artifacts/retained_closure.zig");
     _ = @import("serverless/runtime/manager.zig");
     _ = @import("serverless/runtime/bootstrap.zig");
     _ = @import("serverless/build/coordinator.zig");

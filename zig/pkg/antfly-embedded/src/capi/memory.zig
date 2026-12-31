@@ -15,6 +15,7 @@
 
 const h = @import("handles.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const engine = @import("../memory/engine.zig");
 const memory = engine.service;
 
@@ -64,12 +65,12 @@ pub fn execute(guard: *@import("db.zig").HandleGuard, handle_ptr: ?*anyopaque, a
     defer arena.deinit();
     const a = arena.allocator();
     try memory.screenIdentity(a, space);
-    const request = try std.json.parseFromSliceLeaky(Request, a, request_json, .{ .ignore_unknown_fields = false, .parse_numbers = false });
+    const request = try record_reader.parseFromSliceLeaky(Request, a, request_json, .{ .ignore_unknown_fields = false, .parse_numbers = false });
     const table = try std.fmt.allocPrint(a, "memory_{s}", .{space});
     const tables = @import("tables.zig");
     if (memory.mutates(request.action) and (request.idempotency_key.len == 0 or request.idempotency_key.len > 256)) return error.MemoryIdempotencyKeyRequired;
     if (request.action == .create) {
-        const config = try std.json.parseFromSliceLeaky(memory.types.Config, a, try @import("antfly-json").stringifyValueAlloc(a, request.body), .{ .ignore_unknown_fields = false });
+        const config = try record_reader.parseFromSliceLeaky(memory.types.Config, a, try @import("antfly-json").stringifyValueAlloc(a, request.body), .{ .ignore_unknown_fields = false });
         try config.validate();
     }
     if (memory.mutates(request.action) and !h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
@@ -556,7 +557,7 @@ fn qualifyAnnScale(allocator: std.mem.Allocator, native: *engine.Native(h.db_mod
     var projections: [2]memory.types.EntityProjection = undefined;
     var index_names: [2][]const u8 = undefined;
     for (prototypes) |row| {
-        const projection = try std.json.parseFromSliceLeaky(memory.types.EntityProjection, allocator, row.json, .{});
+        const projection = try record_reader.parseFromSliceLeaky(memory.types.EntityProjection, allocator, row.json, .{});
         const kind = @backingInt(projection.kind);
         projections[kind] = projection;
         const rest = row.key["entity-semantic/".len..];
@@ -594,7 +595,7 @@ fn qualifyAnnScale(allocator: std.mem.Allocator, native: *engine.Native(h.db_mod
     changes.clearRetainingCapacity();
     for (0..count) |i| {
         const id = try std.fmt.allocPrint(allocator, "scale-{d}", .{i});
-        const view = try std.json.parseFromSliceLeaky(memory.types.EntityView, allocator, try service.execute(allocator, .entity_view, id, "{}", ""), .{});
+        const view = try record_reader.parseFromSliceLeaky(memory.types.EntityView, allocator, try service.execute(allocator, .entity_view, id, "{}", ""), .{});
         inline for (.{ memory.types.ProjectionKind.names, memory.types.ProjectionKind.view }) |kind| {
             const slot = @backingInt(kind);
             var projection = projections[slot];
@@ -633,7 +634,7 @@ fn qualifyAnnScale(allocator: std.mem.Allocator, native: *engine.Native(h.db_mod
         defer scratch.deinit();
         const a = scratch.allocator();
         const id = try std.fmt.allocPrint(a, "scale-{d}", .{i});
-        const page = try std.json.parseFromSliceLeaky(memory.types.EntityCandidatePage, a, try measured.execute(a, .entity_candidates, id, "{}", ""), .{});
+        const page = try record_reader.parseFromSliceLeaky(memory.types.EntityCandidatePage, a, try measured.execute(a, .entity_candidates, id, "{}", ""), .{});
         try std.testing.expectEqual(.indexed, page.semantic_discovery);
     }
     const elapsed = @import("antfly_platform").time.monotonicNs() - start;
@@ -691,14 +692,14 @@ fn qualifyRecallScale(a: std.mem.Allocator, native: *engine.Native(h.db_mod.DB),
     Helpers.primary_scans = 0;
     Helpers.searches = 0;
     const start = @import("antfly_platform").time.monotonicNs();
-    const result = try std.json.parseFromSliceLeaky(memory.types.RecallResult, a, try measured.execute(a, .recall, "", "{\"query\":\"pelagic\",\"token_budget\":8192}", ""), .{});
+    const result = try record_reader.parseFromSliceLeaky(memory.types.RecallResult, a, try measured.execute(a, .recall, "", "{\"query\":\"pelagic\",\"token_budget\":8192}", ""), .{});
     const elapsed = @import("antfly_platform").time.monotonicNs() - start;
     try std.testing.expectEqual(@as(usize, 1), result.items.len);
     try std.testing.expectEqual(@as(usize, 1), result.scanned);
     try std.testing.expectEqual(@as(usize, 1), Helpers.searches);
     try std.testing.expectEqual(@as(usize, 0), Helpers.primary_scans);
     std.debug.print("memory recall scale: {d} assertions, {d} indexed searches, {d} hydrated candidates, {d} primary scans, {d} us\n", .{ count + 2, Helpers.searches, result.scanned, Helpers.primary_scans, elapsed / std.time.ns_per_us });
-    const filtered = try std.json.parseFromSliceLeaky(memory.types.RecallResult, a, try measured.execute(a, .recall, "", "{\"query\":\"copper\",\"predicate\":\"sparse-filter\",\"token_budget\":8192}", ""), .{});
+    const filtered = try record_reader.parseFromSliceLeaky(memory.types.RecallResult, a, try measured.execute(a, .recall, "", "{\"query\":\"copper\",\"predicate\":\"sparse-filter\",\"token_budget\":8192}", ""), .{});
     try std.testing.expectEqual(@as(usize, 1), filtered.items.len);
     try std.testing.expectEqual(@as(usize, 1), filtered.scanned);
     try std.testing.expectEqual(@as(usize, 0), Helpers.primary_scans);

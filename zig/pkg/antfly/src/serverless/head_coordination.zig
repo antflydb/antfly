@@ -20,6 +20,7 @@
 //! validate one object and then publish through another after ownership moved.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub const format_version: u32 = 1;
 pub const metadata_content_type_prefix = "application/vnd.antfly.serverless-head.v1;base64url=";
@@ -101,7 +102,7 @@ pub fn parseContentTypeAlloc(
     const decoded = try alloc.alloc(u8, decoded_len);
     defer alloc.free(decoded);
     decoder.decode(decoded, encoded) catch return error.InvalidHeadCoordinationRecord;
-    return std.json.parseFromSlice(Record, alloc, decoded, .{
+    return record_reader.parseFromSlice(Record, alloc, decoded, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return error.InvalidHeadCoordinationRecord;
