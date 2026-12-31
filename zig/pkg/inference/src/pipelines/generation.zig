@@ -7020,7 +7020,7 @@ pub const NativeGenerationPipeline = struct {
     /// sequence's paged KV (the text route's `plannedPrefillServes`), and
     /// then planned decode steps.
     fn plannedMediaPrefillServes(self: *const NativeGenerationPipeline, prepared: *const gemma3_mm.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, capture_last_hidden: bool, config: GenerationConfig) bool {
-        if (self.cb.kind() != .metal or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
+        if (!self.cb.traits().planned_prefill or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
         if (self.draft_cb != null and !plannedRoundsRequested(config)) return false;
         if (capture_last_hidden or prepared.attn_or_mask != null or prepared.input_embeddings == null) return false;
         if (prepared.token_ids.len < seq_len or (prepared.ple_token_ids != null and prepared.ple_token_ids.?.len < seq_len)) return false;
@@ -7040,7 +7040,7 @@ pub const NativeGenerationPipeline = struct {
     /// when its rounds are planned (`planned_rounds`): they seed themselves
     /// and read the target's KV through the same views.
     fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest, planned_rounds: bool) bool {
-        if (self.cb.kind() != .metal) return false;
+        if (!self.cb.traits().planned_prefill) return false;
         if (!self.plainKvEnabled() or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
         // A recurrent model's slots would advance over a chunk's rerun.
         if (self.gpt_config.family == .qwen3_5 or decode_state.recurrent_state_cache != null) return false;
