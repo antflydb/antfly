@@ -9,7 +9,9 @@ The choice depends on who may read the data. Volume encryption protects an offli
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
 baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) and
 [PR #2289](https://github.com/antflydb/antfly/pull/2289) extended it.
-[PR #2300](https://github.com/antflydb/antfly/pull/2300) tracks the
+[PR #2300](https://github.com/antflydb/antfly/pull/2300) merged the
+encryption and recovery checkpoint.
+[PR #2341](https://github.com/antflydb/antfly/pull/2341) tracks the
 remaining checks. See the [qualification record](../docs/plans/encryption-follow-up.md)
 for the revision, build and environment behind each result. Local runs cover
 specific fixtures. Hosted recovery and deployed TLS require separate evidence.

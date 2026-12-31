@@ -115,10 +115,10 @@ test "schema validation publication retained query recipes bind exact primary te
     try std.testing.expectEqualStrings("title", decoded.value.full_text_read_index.?);
     const borrowed = .{ .schema_json = table.schema_json, .read_schema_json = "", .indexes_json = table.indexes_json };
     try std.testing.expectEqualSlices(u8, &legacy, &recipe(borrowed));
-    table.statement_timeline = try @TypeOf(table).StatementTimeline.derive(@splat(1), 7, 1);
+    table.statement_timeline = try @TypeOf(table).StatementTimeline.derive(@splat('1'), 7, 1);
     const first = recipe(table);
     try std.testing.expect(!std.mem.eql(u8, &title, &first));
-    table.statement_timeline = try @TypeOf(table).StatementTimeline.derive(@splat(1), 7, 2);
+    table.statement_timeline = try @TypeOf(table).StatementTimeline.derive(@splat('1'), 7, 2);
     try std.testing.expect(!std.mem.eql(u8, &first, &recipe(table)));
 }
 

@@ -31,6 +31,11 @@ test {
     _ = @import("metadata/detached_proof.zig");
     _ = @import("metadata/standalone_native_owner.zig");
     _ = @import("metadata/schema_validation/bootstrap.zig");
+    _ = @import("metadata/sql/relation_lifecycle/boot_wire.zig");
+    _ = @import("metadata/sql/relation_lifecycle/target_images.zig");
+    _ = @import("metadata/sql/relation_lifecycle/restore_terminal.zig");
+    _ = @import("metadata/native_restore_acceptance.zig");
+    _ = @import("metadata/storage/apply_store.zig");
     _ = @import("api/logical_replication_publisher_attestation.zig");
     _ = @import("system_catalog/replication/installation.zig");
     _ = @import("api/store_root_enrollment_http.zig");

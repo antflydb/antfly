@@ -78,6 +78,8 @@ if [[ "$stage" == release ]]; then
     targets+=(quepaxa-wal-test)
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
+        "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption"
+        "schema validation publication retained query recipes bind exact primary text selection"
         "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies"
         "artifact graph expansion rechecks historical target producers and rejects filtered sources"
         "api http point lookup retries bounded local readiness races"

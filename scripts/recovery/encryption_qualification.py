@@ -86,6 +86,8 @@ PROOF_TESTS = {
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption",
+    "schema validation publication retained query recipes bind exact primary text selection",
     "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",
     "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry",
     "data runtime managed source worker issues its configured grant and retires after replica removal",
