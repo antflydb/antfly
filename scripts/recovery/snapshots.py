@@ -30,7 +30,7 @@ from recovery import (
     quepaxa_siblings,
     raft_transfer,
 )
-from recovery.generations import DirectoryListing, current_generations
+from recovery.generations import DirectoryListing, current_generations, path_absent
 from recovery.standby_inventory import (
     PLAINTEXT_METADATA,
     SEED_NAMES,
@@ -603,6 +603,15 @@ MOUNTED_TREES = {
 }
 
 
+def _retained_copy_path(base, item):
+    path = base / item["path"]
+    # The unit of destruction is a single immutable manifest. Other
+    # backup versions and orphaned blobs may still share this repository.
+    if item["format"] == "native_repository":
+        return path / "manifests" / item["sha256"]
+    return path
+
+
 def retained_path_bindings(base, item, audit, inventory_sha256):
     """Bind each approved local location to one generation on this audit cut.
 
@@ -615,11 +624,7 @@ def retained_path_bindings(base, item, audit, inventory_sha256):
         # Disposable per-node caches can have identical absolute paths
         # across different hosts. Their marker digest still binds the key.
         return
-    path = Path(os.path.abspath(base / item["path"]))
-    if fmt == "native_repository":
-        # Destruction and recovery both apply to one immutable manifest.
-        # A root may legitimately retain multiple backup versions.
-        path = path / "manifests" / item["sha256"]
+    path = Path(os.path.abspath(_retained_copy_path(base, item)))
     if item.get("disposition") == "destroyed":
         yield ("retained_absence", path), None
         return
@@ -659,6 +664,7 @@ class SnapshotPaths:
 
     def __init__(self):
         self.paths = set()
+        self.absences = set()
         self.envelopes = {}
         self.payloads = {}
         self.namespaces = {}
@@ -691,6 +697,7 @@ class SnapshotPaths:
         self.vectors.members.update(inventory.vectors.members)
         self.vectors.empty_active.update(inventory.vectors.empty_active)
         self.raft_images.update(inventory.raft_images)
+        self.absences.update(inventory.absences)
         for target, pins in (
             (self.vectors.authorities, inventory.vectors.authorities),
             (self.inherited_journals, inventory.inherited_journals),
@@ -908,6 +915,9 @@ class SnapshotPaths:
                 raise ValueError("mounted QuePaxa selector differs from audit")
 
     def register(self, base, item, audit):
+        if item.get("disposition") == "destroyed":
+            self.absences.add(_retained_copy_path(base, item))
+            return
         path = base / item["path"]
         managed_generations.register(self.managed_receipts, path, item, audit)
         if "managed_raft_binding" in item:
@@ -1049,28 +1059,42 @@ class SnapshotPaths:
             raise ValueError("missing mounted verification for retained format")
 
 
-def check_mounts(local_scopes, restored):
+def check_mounts(local_scopes, restored, *, absences=None):
     """Check lexical path ownership offline without touching the operator's mounts."""
     owners = {}
+    absent = {}
     directory_roots = set()
+
+    def claim(index, path, scope):
+        operation_control.check()
+        if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
+            raise ValueError("ambiguous snapshot audit path")
+        owner = index.setdefault(path, scope)
+        # Non-restored scopes can overlap. One representative suffices.
+        if owner != scope and (owner in restored or scope in restored):
+            raise ValueError("reused restored audit path")
+
     for scope, policy, paths in local_scopes:
         roots = tuple(map(Path, policy["directory_envelope_roots"]))
         directory_roots.update(roots)
         for path in chain(paths, roots, map(Path, policy["repository_roots"])):
-            operation_control.check()
-            if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
-                raise ValueError("ambiguous snapshot audit path")
-            owner = owners.setdefault(path, scope)
-            # Non-restored scopes can overlap. One representative suffices.
-            if owner != scope and (owner in restored or scope in restored):
-                raise ValueError("reused restored audit path")
+            claim(owners, path, scope)
+        if absences:
+            for path in absences.get(scope, ()):
+                claim(absent, path, scope)
 
     # A scope may contain many files under one coverage root. Compare paths
     # across scopes, including individual files outside any directory root.
-    for path, scope in owners.items():
+    # A negative observation also belongs to its restore, but must never
+    # be opened as a live mount or supply a root for another payload.
+    if not owners.keys().isdisjoint(absent):
+        raise ValueError("mounted path claimed both present and destroyed")
+    for path, scope in chain(owners.items(), absent.items()):
         operation_control.check()
         for parent in path.parents:
-            owner = owners.get(parent)
+            if parent in absent and path in owners:
+                raise ValueError("mounted path inside a destroyed root")
+            owner = owners.get(parent, absent.get(parent))
             if owner is None or (scope not in restored and owner not in restored):
                 continue
             if scope != owner or (
@@ -1109,9 +1133,25 @@ class MountedGenerations:
 
     def __init__(self):
         self.roots = frozenset()
+        self.absences = frozenset()
         self.observed = {}
         self.idle_locks = set()
         self.directory_listings = []
+
+    def check_absences(self):
+        for path in self.absences:
+            operation_control.check()
+            # lstat detects even dangling leaf links. The directory may
+            # itself be gone, but no surviving ancestor can be an alias.
+            try:
+                parent = path.parent
+                if parent.resolve(strict=False) == parent and path_absent(path):
+                    continue
+            except InterruptedError:
+                raise
+            except (OSError, RuntimeError) as error:
+                raise ValueError("invalid mounted payload location") from error
+            raise ValueError("mounted payload claimed destroyed is present or aliased")
 
     def check(self):
         try:
@@ -1131,6 +1171,7 @@ class MountedGenerations:
             for path in self.idle_locks:
                 operation_control.check()
                 managed_generations.require_idle(path, self.observed[path])
+            self.check_absences()
             operation_control.check()
         except InterruptedError:
             raise
@@ -1183,6 +1224,12 @@ def verify_mounted_files(
 ):
     """Verify quiescent local copies on one host, including unlisted children."""
     workspace = _MountWorkspace()
+    inventory = inventory or SnapshotPaths()
+    if len(inventory.absences) > max_entries:
+        raise ValueError("mounted snapshot scan limit exceeded")
+    max_entries -= len(inventory.absences)
+    for path in inventory.absences:
+        workspace.reserve(path)
     pending = []
     for path, owner in owners.items():
         operation_control.check()
@@ -1201,8 +1248,10 @@ def verify_mounted_files(
         if resolved != path:
             raise ValueError("snapshot path must be physical")
     scan = MountedGenerations() if generations is None else generations
-    if scan.roots or scan.observed:
+    if scan.roots or scan.observed or scan.absences:
         raise ValueError("mounted snapshot generations already in use")
+    scan.absences = frozenset(inventory.absences)
+    scan.check_absences()
     scan.roots = frozenset(path for path, _, _ in pending)
     observed = scan.observed
     listings = _discover_table_siblings(pending, max_entries, workspace.reserve)
@@ -1214,7 +1263,6 @@ def verify_mounted_files(
     # Bound digest reuse to this scan and retain no file data or descriptors.
     linked_digests = OrderedDict()
     historical_metadata = []
-    inventory = inventory or SnapshotPaths()
     inventory.vectors.validate()
     # Recheck publication names at the final decision even on filesystems
     # where a new entry need not advance the directory timestamps.
@@ -1258,6 +1306,8 @@ def verify_mounted_files(
         path, scope, aggregate = pending.pop()
         if len(observed) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
+        if path in scan.absences:
+            raise ValueError("mounted payload claimed destroyed is present")
         info = path.lstat()
         parent = path.parent
         generation = file_generation(info)

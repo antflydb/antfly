@@ -12839,6 +12839,57 @@ def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
 
 
 @pytest.mark.parametrize(
+    "relative",
+    ["removed.aflite", "replica/removed.aflite", "restored-ebs/removed.aflite"],
+)
+def test_mounted_fleet_rechecks_detached_destruction(
+    mounted_plan, mixed_snapshots, tmp_path, capsys, relative
+):
+    plan, reconcile = mounted_plan
+    _, reports, _, _ = mixed_snapshots
+    retired = tmp_path / relative
+    entry = dict(
+        id="detached",
+        audit=evidence.LOCAL,
+        scope=dict(repository_roots=[]),
+        inventory="detached.inventory.json",
+        report="detached.json",
+        retiring_keys=["old"],
+        retiring_archive_ciphers=[],
+        retained_roots={str(retired): dict(kind="aflite", refs=["expired"])},
+    )
+    plan["scopes"].append(entry)
+    item = dict(
+        ref="expired",
+        format="aflite",
+        path=relative,
+        sha256=hashlib.sha256(b"expired").hexdigest(),
+        disposition="destroyed",
+    )
+    audit, _, _ = _audit_cleanup(entry, [item], tmp_path, capsys)
+    # The fixture's fleet clock was captured before this new audit.
+    audit["started_at"] = audit["completed_at"] = reports["local"]["completed_at"]
+    reports["detached"] = audit
+    if relative.startswith("restored-ebs/"):
+        # Another mount's missing file cannot discharge this obligation.
+        result = reconcile()
+        assert result["status"] == evidence.UNVERIFIED
+        assert "overlapping restored" in result["fleet"]["snapshot_recovery"]["reason"]
+        return
+    assert reconcile()["status"] == evidence.CLEAR
+    retired.write_bytes(b"expired")
+    result = reconcile()
+    assert (
+        result["status"]
+        == result["fleet"]["snapshot_recovery"]["status"]
+        == evidence.UNVERIFIED
+    )
+    assert "dependency_manifest" not in result
+    del plan["snapshot_recovery"]["verify_mounted_files"]
+    assert reconcile()["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize(
     "fault", [None, "changed", "retained", "extra", "marker_only", "directory"]
 )
 def test_mounted_live_envelopes_match_local_inventory(mounted_plan, tmp_path, fault):
@@ -15344,6 +15395,52 @@ def test_archive_reconciliation_keeps_independent_evidence():
         "unexpected or duplicate fixture restore",
         "missing fixture restore",
     ]
+
+
+@pytest.mark.parametrize("fault", ["present", "directory", "link", "alias"])
+def test_mounted_destruction_stays_absent_outside_a_walk(tmp_path, fault):
+    base = tmp_path.resolve()
+    root = base / "mounted"
+    root.mkdir()
+    path = base / "detached" / "expired.afe"
+    identity = dict(ref="retired", format="afe")
+    digest = hashlib.sha256(b"expired").hexdigest()
+    copy = dict(
+        **identity,
+        path=str(path.relative_to(base)),
+        sha256=digest,
+        disposition="destroyed",
+    )
+    row = dict(**identity, expected_sha256=digest, status="destruction_confirmed")
+    pins = evidence.SnapshotPaths()
+    evidence.match_local_inventory(
+        json.dumps(dict(version=1, copies=[copy])).encode(),
+        dict(copies=[row]),
+        inventory_dir=base,
+        snapshot_paths=pins,
+    )
+    merged = evidence.SnapshotPaths()
+    merged.include(pins)
+    args = {root: "mounted"}, {"mounted"}, {}
+    # The expired generation's parent can have been removed too.
+    scan = evidence.MountedGenerations()
+    evidence.verify_mounted_files(*args, inventory=merged, generations=scan)
+    scan.check()
+    if fault == "alias":
+        # The leaf is still absent, but the approved physical location changed.
+        path.parent.symlink_to(root, target_is_directory=True)
+    else:
+        path.parent.mkdir()
+        if fault == "directory":
+            path.mkdir()
+        elif fault == "link":
+            path.symlink_to(base / "missing")
+        else:
+            path.write_bytes(b"expired")
+    with pytest.raises(ValueError, match="mounted"):
+        scan.check()
+    with pytest.raises(ValueError, match="mounted"):
+        evidence.verify_mounted_files(*args, inventory=merged)
 
 
 @pytest.mark.parametrize(

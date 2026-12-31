@@ -2084,6 +2084,12 @@ def match_local_inventory(
                     inventory_dir, item, row, report.get("inventory_sha256")
                 )
             )
+        # Live native repository members are registered from the complete
+        # root audit below. A destroyed manifest still owns its absent path.
+        if snapshot_paths is not None and (
+            destroyed or item["format"] != "native_repository"
+        ):
+            snapshot_paths.register(inventory_dir, item, row)
         if destroyed:
             continue
         bindings.extend(history_bindings(item, row))
@@ -2118,10 +2124,6 @@ def match_local_inventory(
             raft_packages.register(inventory_dir, item)
         if item["format"] == "native_repository":
             bindings.append(policy_binding(match_trust(item, row)))
-        # Register repository members once from the full root audit below,
-        # including orphaned blobs and repositories with no live manifest.
-        if snapshot_paths is not None and item["format"] != "native_repository":
-            snapshot_paths.register(inventory_dir, item, row)
         if item["format"] in (
             "aflite",
             "afe",
@@ -3537,6 +3539,11 @@ def check_local_mounts(reports, restored, result, generations, verify):
             if entry["audit"] == LOCAL
         ),
         restored,
+        absences={
+            scope: scan.snapshot_paths.absences
+            for scope, (entry, _, scan) in reports.items()
+            if verify and entry["audit"] == LOCAL
+        },
     )
     if not verify:
         return
