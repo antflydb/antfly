@@ -1281,6 +1281,125 @@ def _managed_read_refusal(error):
     return "other"
 
 
+def _poll_managed_receipt(probe):
+    # One pgwire statement can take 30 seconds. Even if it loses completion,
+    # allow a fresh read of the same ticket. Do not renew the budget on error.
+    return wait_until(probe, timeout_s=35, interval_s=0.25)
+
+
+def _read_enrollment_statement(cluster, conn, query, params=None, *, prepare=None):
+    psycopg = pytest.importorskip("psycopg")
+    ticket_read = query.startswith(("MANAGED WRITE PREPARE ", "MANAGED WRITE OBSERVE "))
+    assert ticket_read or query.startswith("SELECT ")
+    refusals = Counter()
+
+    def run():
+        try:
+            return conn.execute(query, params, prepare=prepare)
+        except (
+            psycopg.errors.QueryCanceled,
+            psycopg.errors.StatementCompletionUnknown,
+            psycopg.errors.TooManyConnections,
+        ) as error:
+            if (
+                not conn.autocommit
+                or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            ):
+                raise
+            if isinstance(error, psycopg.errors.StatementCompletionUnknown):
+                if not ticket_read:
+                    raise
+                refusals["read_completion"] += 1
+            elif isinstance(error, psycopg.errors.TooManyConnections):
+                if (
+                    json.loads(error.diag.message_detail or "{}").get("retryable")
+                    is not True
+                ):
+                    raise
+                refusals[_managed_read_refusal(error)] += 1
+            else:
+                # This fixture never sends CancelRequest.
+                refusals["deadline"] += 1
+            return None
+
+    result = (
+        _poll_managed_receipt(run)
+        if ticket_read
+        else wait_until(run, timeout_s=20, interval_s=0.25)
+    )
+    assert result is not None, (dict(refusals), cluster.debug_logs())
+    return result
+
+
+def test_enrollment_observer_recovers_an_interrupted_read_after_voter_loss(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+    conn = Mock(autocommit=True)
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+    cluster = Mock()
+    cursor = Mock()
+    statement = "DELETE FROM enrolled_records WHERE _id = %s"
+    query = f"MANAGED WRITE OBSERVE 'original' {statement}"
+    params = ("present",)
+
+    class Refused(psycopg.errors.TooManyConnections):
+        diag = Mock(
+            message_primary="A consistent SQL statement read is temporarily unavailable.",
+            message_detail='{"retryable":true}',
+        )
+
+    def interrupted(*args, **kwargs):
+        if conn.execute.call_count == 1:
+            raise Refused()
+        if conn.execute.call_count == 2:
+            advance(30)
+            raise psycopg.errors.StatementCompletionUnknown()
+        return cursor
+
+    conn.execute.side_effect = interrupted
+    result = _read_enrollment_statement(cluster, conn, query, params, prepare=True)
+    assert result is cursor
+    assert conn.execute.call_args_list == [call(query, params, prepare=True)] * 3
+    cluster.debug_logs.assert_not_called()
+
+    # A statement timeout is not a new budget. Two consecutive losses
+    # exhaust this probe even if a third read could have succeeded.
+    lost = psycopg.errors.StatementCompletionUnknown
+
+    def unavailable(*args, **kwargs):
+        advance(30)
+        raise lost()
+
+    conn.execute.reset_mock()
+    conn.execute.side_effect = unavailable
+    with pytest.raises(AssertionError, match="read_completion"):
+        _read_enrollment_statement(cluster, conn, query, params, prepare=True)
+    assert conn.execute.call_count == 2
+
+    conn.execute.reset_mock()
+    with pytest.raises(AssertionError):
+        _read_enrollment_statement(
+            cluster, conn, f"MANAGED WRITE EXECUTE 'original' {statement}", params
+        )
+    conn.execute.assert_not_called()
+    for sql, status in (
+        ("SELECT visits FROM enrolled_records", psycopg.pq.TransactionStatus.IDLE),
+        (query, psycopg.pq.TransactionStatus.INTRANS),
+    ):
+        conn.execute.reset_mock()
+        conn.info.transaction_status = status
+        with pytest.raises(lost):
+            _read_enrollment_statement(cluster, conn, sql)
+        conn.execute.assert_called_once()
+
+
 def _managed_log_offsets(cluster):
     paths = (*cluster.metadata_log_paths, *cluster.data_log_paths)
     return {path: path.stat().st_size for path in paths}
@@ -5856,35 +5975,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         private_query = "SELECT notes FROM enrolled_records WHERE _id = 'visit-1'"
 
         def select(conn, query, params=None, *, prepare=None):
-            refusals = Counter()
-
-            def run():
-                try:
-                    return conn.execute(query, params, prepare=prepare)
-                except psycopg.errors.QueryCanceled:
-                    # No CancelRequest in this fixture. This helper is
-                    # exclusively for reads, which can time out on restart.
-                    refusals["deadline"] += 1
-                    return None
-                except psycopg.errors.StatementCompletionUnknown:
-                    if not query.startswith(
-                        ("MANAGED WRITE PREPARE ", "MANAGED WRITE OBSERVE ")
-                    ):
-                        raise
-                    refusals["read_completion"] += 1
-                    return None
-                except psycopg.errors.TooManyConnections as error:
-                    if (
-                        json.loads(error.diag.message_detail or "{}").get("retryable")
-                        is not True
-                    ):
-                        raise
-                    refusals[_managed_read_refusal(error)] += 1
-                    return None
-
-            result = wait_until(run, timeout_s=20, interval_s=0.25)
-            assert result is not None, (dict(refusals), cluster.debug_logs())
-            return result
+            return _read_enrollment_statement(
+                cluster, conn, query, params, prepare=prepare
+            )
 
         http_sql_url = cluster.metadata_public_urls[origin - 1] + "/sql"
 
@@ -8654,17 +8747,10 @@ def _execute_managed_write(
             writer = reconnect()
             return None
 
-    # pgwire allows each statement 30 seconds. Give the read after an
-    # interrupted statement its own budget even if EXECUTE took that long.
-    read_budget_s = 35
     max_submissions = 3
     ticket = prepared_ticket
     if ticket is None:
-        prepared = wait_until(
-            lambda: available(lambda: receipt("PREPARE")),
-            timeout_s=read_budget_s,
-            interval_s=0.25,
-        )
+        prepared = _poll_managed_receipt(lambda: available(lambda: receipt("PREPARE")))
         assert prepared and prepared["state"] == "prepared", dict(refusals)
         ticket = prepared["ticket"]
 
@@ -8697,7 +8783,7 @@ def _execute_managed_write(
             psycopg.errors.QueryCanceled,
         ):
             ambiguous += 1
-        result = wait_until(observe, timeout_s=read_budget_s, interval_s=0.25)
+        result = _poll_managed_receipt(observe)
         if result is None:
             break
         if result["state"] == "unknown":
