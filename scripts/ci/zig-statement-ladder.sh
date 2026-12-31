@@ -68,9 +68,15 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply"
         "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
-    targets+=(antfly-api-sql-preparation-authority-test)
+    targets+=(antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test)
     release_checks+=(
         "db ordered timeline SQL range activation is a durable control without row time"
+        "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart"
+        "statement lock denials preserve the exact outcome through receipt replay"
+        "SQL pgwire native producer capacity is reserved before execution and recovers after retirement"
+        "SQL pgwire native linked HTTP capacity refusal precedes handler despite spoofed management header"
+        "SQL pgwire native HTTP commit retry preserves an unknown earlier execution on routing rejection"
+        "SQL pgwire native full rollback has bounded capacity independent of query preparation and execution"
         "statement recovery never rebinds a rejected installation batch to another voter"
         "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction"
         "graph read ownership fences detached encrypted roots through final storage close"
@@ -85,6 +91,7 @@ if [[ "$stage" == release ]]; then
         "distributed reachable pins owner pages across cycles, exclusions and incoming edges"
         "metadata route authority client bounds and strictly decodes statement grants and split deliveries"
         "statement hybrid scale authenticates 4096 placements across a cold checkpoint"
+        "statement hybrid scale authenticates 4096 placements across a cold QuePaxa checkpoint"
         "db portable restore binds direct edges before field contributor snapshots"
         "restore owner verified decoder protects portable staging across reopen"
         "row-policy coupled schema replay authenticates the ordered prefix before checking current grants"
@@ -421,6 +428,8 @@ if [[ "$stage" == release ]]; then
         -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     require_tests_passed "$reports/recovery.log" \
+        "leader defers a busy snapshot read without consuming a transfer attempt" \
+        "wal replica state async incoming snapshot owns payload and gates installation proof" \
         "multi raft retryable async apply acknowledges only completed groups" \
         "multi raft completed append keeps heartbeats live while apply admission is blocked" \
         "multi raft blocked storage head isolates healthy reads writes and ticks for ten seconds"
@@ -551,6 +560,7 @@ require_tests_passed "$reports/component.log" \
     "metadata raft apply store statement frontier requires both enrolled keys and the exact witness" \
     "metadata raft apply store statement frontier verifies canonical evidence pages before publication" \
     "metadata raft apply store statement frontier resumes a paged hybrid activation after a cold checkpoint" \
+    "metadata raft apply store statement frontier resumes a QuePaxa prefix cover after a cold checkpoint" \
     "metadata raft apply store statement frontier carries owner evidence through the native projection encoder" \
     "statement recovery fences every staged hybrid page on term, request and decoder" \
     "statement recovery confirmations bind only an exact pending plan" \

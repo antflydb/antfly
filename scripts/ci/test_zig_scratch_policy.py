@@ -3071,7 +3071,7 @@ class HybridProofPolicy(unittest.TestCase):
             fixture.index("returnsignCoverUsing("),
         )
         self.assertIn(
-            "returnsignCoverUsing(a,intent,installed,&.{signer});",
+            "returnsignCoverUsing(a,intent,installed,&.{signer},null);",
             function_flow(source, "signCover"),
         )
         current = function_flow(store, "statementCurrentPinTxn")
@@ -4945,7 +4945,12 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertLess(first, probe)
         self.assertLess(probe, last)
         self.assertIn("protocol.statement_version", check[probe:last])
-        self.assertIn("!checked.admitsStatementInstall(", check[probe:last])
+        self.assertIn("trychecked.requireStatementInstall(", check[probe:last])
+        admission = function_flow(runtime, "requireStatementInstall")
+        self.assertIn("self.admitsStatementInstall(current_fingerprint)", admission)
+        self.assertIn("self.failure==.unavailable", admission)
+        self.assertIn("returnerror.ReadUnavailable", admission)
+        self.assertIn("returnerror.UnsupportedRaftBatchProtocolVersion", admission)
         self.assertIn("!before.current(&after)", check[last:])
         membership = function_flow(runtime, "admitMembership")
         self.assertLess(
@@ -6144,6 +6149,23 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             {},
         )
 
+    def test_ci_reconciles_both_bounded_statement_proof_profiles(self):
+        workflow = (ROOT.parents[1] / ".github/workflows/zig-tests.yml").read_text()
+        job = workflow.split("name: Check bounded statement activation", 1)[1].split(
+            "\n      - name:", 1
+        )[0]
+        for part in (
+            "zig build antfly-statement-proof-scale-test",
+            "-Dlocal-inference=false",
+            "-Dstrip=true",
+            "--summary all",
+            'tee "$log"',
+            'python3 -B - "$log"',
+            "from recovery.encryption_release import activation_checks",
+            "activation_checks(log)",
+        ):
+            self.assertIn(part, job)
+
     def test_encrypted_reader_checks_share_the_pq_release_ladder(self):
         ladder = (ROOT.parents[1] / "scripts/ci/zig-statement-ladder.sh").read_text()
         for name in (
@@ -6177,6 +6199,7 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "antfly-storage-hot-standby-test",
             "antfly-api-ranked-cohort-test",
             "statement hybrid scale authenticates 4096 placements across a cold checkpoint",
+            "statement hybrid scale authenticates 4096 placements across a cold QuePaxa checkpoint",
             "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient",
             "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment",
             "protected owner-local statement pins across storage.hot_standby replay and promotion",
@@ -16936,7 +16959,7 @@ class DatabaseFilePolicy(unittest.TestCase):
                 ("scavengePortableImportStages", "openFile"): 1,
                 ("writeRawProjectionCheckpointSidecarForTest", "createFilePortable"): 1,
                 ("verifyManagedDirectoryCheckpointRecovery", "writeFile"): 4,
-                ("testEncryptedSplitParent", "writeFile"): 1,  # Temporary test keyring.
+                ("testStorageKeyring", "writeFile"): 1,  # Temporary test keyring.
                 ("corruptNonEmptyFilesUnderDir", "writeFile"): 1,
                 ("testLeannNativeSnapshot", "NativeStorage"): 1,
                 ("copyFrozenPassageShard", "copyFile"): 1,
