@@ -71,10 +71,11 @@ pub const AcrossGroupsFanout = struct {
     ) !db_mod.types.SearchResult {
         // These callbacks run on the coordinator. A ranked union, membership
         // lookup or hydration pass may outlive its grant while shards reply.
-        if (req.derived_release) |release| try release.revalidate();
-        var result = try self.func(self.ctx, alloc, group_ids, req, table_name, consistency, required_identity_generations);
+        try query_authorization.checkCoordinator(&req);
+        var result = self.func(self.ctx, alloc, group_ids, req, table_name, consistency, required_identity_generations) catch |err|
+            return query_authorization.coordinatorFailure(&req, err);
         errdefer result.deinit();
-        if (req.derived_release) |release| try release.revalidate();
+        try query_authorization.checkCoordinator(&req);
         return result;
     }
 
@@ -843,6 +844,71 @@ test "artifact graph expansion checks live access around ranked and hydration fa
     }
 }
 
+test "artifact graph expansion stops canceled ranked and selected reads and preserves owner denials" {
+    const Outcome = enum { expired, cancel_admission, cancel_reply, cancel_release, revoked_retry, denied, transient };
+    const Probe = struct {
+        outcome: Outcome,
+        stop: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        checks: usize = 0,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.outcome == .cancel_admission or (self.outcome == .cancel_release and self.calls != 0))
+                self.stop.store(true, .release);
+            if (self.outcome == .revoked_retry and self.calls != 0) return error.Forbidden;
+        }
+
+        fn dispatch(ctx: ?*anyopaque, a: std.mem.Allocator, _: []const u64, _: db_mod.types.SearchRequest, _: []const u8, _: raft_mod.ReadConsistency, _: ?[]const ?u64) !db_mod.types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            switch (self.outcome) {
+                .expired, .cancel_admission => return error.UnexpectedDispatch,
+                .cancel_reply => self.stop.store(true, .release),
+                .cancel_release => {},
+                .revoked_retry, .transient => return error.TopologyChanged,
+                .denied => {
+                    self.stop.store(true, .release);
+                    return error.RowPolicyDenied;
+                },
+            }
+            const hits = try a.alloc(db_mod.types.SearchHit, 1);
+            errdefer a.free(hits);
+            hits[0] = .{ .id = try a.dupe(u8, "unreleased") };
+            return .{ .alloc = a, .hits = hits, .total_hits = 1 };
+        }
+    };
+    const a = std.testing.allocator;
+    var tokens = [_]db_mod.types.ShardIdentityReadGeneration{.{ .group_id = 11, .generation = 101 }};
+    const source = db_mod.types.SearchResult{ .alloc = a, .hits = &.{}, .total_hits = 0, .shard_identity_read_generations = &tokens };
+    for ([_]bool{ false, true }) |selected| {
+        for (std.enums.values(Outcome)) |outcome| {
+            var probe = Probe{ .outcome = outcome };
+            const req = db_mod.types.SearchRequest{
+                .execution_deadline_ns = if (outcome == .expired) 0 else null,
+                .cancellation = .fromAtomic(&probe.stop),
+                .derived_release = if (outcome == .cancel_reply) null else db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check),
+            };
+            const fanout = AcrossGroupsFanout{ .ctx = &probe, .func = Probe.dispatch };
+            const result = if (selected)
+                fanout.callSelected(a, &.{11}, baseComponentRequest(req, 1), "docs", .read_index, source)
+            else
+                fanout.call(a, &.{11}, unionRequest(req), "docs", .read_index, null);
+            const failure: anyerror = switch (outcome) {
+                .expired => error.Timeout,
+                .cancel_admission, .cancel_reply, .cancel_release => error.Cancelled,
+                .revoked_retry => error.Forbidden,
+                .denied => error.RowPolicyDenied,
+                .transient => error.TopologyChanged,
+            };
+            try std.testing.expectError(failure, result);
+            try std.testing.expectEqual(@as(usize, @intFromBool(outcome != .expired and outcome != .cancel_admission)), probe.calls);
+            if (outcome == .denied) try std.testing.expectEqual(1, probe.checks);
+        }
+    }
+}
+
 test "artifact graph expansion pins membership and stored hits to the ranked shard generations" {
     const fixture = @import("query_authorization_test.zig");
     const Token = db_mod.types.ShardIdentityReadGeneration;
@@ -896,6 +962,7 @@ test "artifact graph expansion pins membership and stored hits to the ranked sha
     const groups = [_]u64{ 11, 22 };
     var revoked = false;
     var req = fixture.request(&revoked);
+    req.execution_deadline_ns = std.math.maxInt(u64);
     req.identity_read_generation = null;
     req.include_stored = true;
     for ([_]Outcome{ .same, .advanced, .incomplete, .duplicate, .lost_reply }) |outcome| {

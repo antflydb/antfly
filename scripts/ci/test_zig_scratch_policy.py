@@ -11231,9 +11231,14 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         dispatch = function_flow(
             retrievers.split("pub const AcrossGroupsFanout", 1)[1], "call"
         )
-        before, after = dispatch.split("tryself.func(")
-        self.assertIn(check, before)
-        self.assertIn("errdeferresult.deinit();" + check + "returnresult;", after)
+        before, after = dispatch.split("self.func(")
+        handoff = "tryquery_authorization.checkCoordinator(&req);"
+        self.assertTrue(before.endswith(handoff + "varresult="))
+        self.assertIn(
+            "catch|err|returnquery_authorization.coordinatorFailure(&req,err);"
+            "errdeferresult.deinit();" + handoff + "returnresult;",
+            after,
+        )
 
     def test_ranked_graph_followups_keep_the_selected_shard_generations(self):
         api = ROOT / "antfly/src/api"
