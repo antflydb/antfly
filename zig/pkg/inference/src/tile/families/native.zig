@@ -228,7 +228,7 @@ pub const regions = r.regions(&.{
     r.cudaFamily("attention.gqa_fast", @import("native/cuda_attention_gqa_fast.zig")),
     r.cudaFamily("attention.gqa_decode", @import("native/cuda_attention_gqa_decode.zig")),
     r.cudaFamily("attention.gqa_decode_wide", @import("native/cuda_attention_decode_wide.zig")),
-    r.cudaSourceFamily("attention.decode_shared_cuda", @import("antfly_tile").decode_attention.renderEntries(.{ .name = "antfly_decode_attention_f16" }, .cuda)),
+    r.cudaSourceFamily("attention.decode_shared_cuda", @import("antfly_tile").decode_attention.renderEntries(.{ .name = "antfly_decode_attention_f16", .max_group_heads = 4, .max_group_floats = 1024 }, .cuda)),
     r.cudaFamily("attention.qkv_tiled", @import("native/cuda_attention_qkv_tiled.zig")),
     r.cudaSourceFamily("attention.warp", @import("../attention_unmasked.zig").window_rows_source),
     r.cudaSourceFamily("attention.tiles_f16", @import("../attention_unmasked.zig").tiles_source),

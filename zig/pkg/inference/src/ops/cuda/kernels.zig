@@ -2308,6 +2308,9 @@ pub const KernelModule = struct {
     gqa_attention_decode_turboquant_wide_f32: driver_mod.CUfunction = null,
     /// The decode attention every backend shares (lib/tile/src/decode_attention.zig).
     decode_attention_f16_partial: driver_mod.CUfunction = null,
+    /// Tests only: the shared decode attention's heads per block in place
+    /// of `sharedDecodeGroupHeads`.
+    shared_decode_group_heads: ?usize = null,
     decode_attention_f16_combine: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_fast_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_tiled_f32: driver_mod.CUfunction = null,
@@ -10120,6 +10123,25 @@ pub const KernelModule = struct {
     pub const shared_decode_chunk_keys: usize = 128;
     pub const shared_decode_max_chunks: usize = 1024;
     pub const shared_decode_threads: c_uint = 256;
+    /// The CUDA lowering's `max_group_heads` and `max_group_floats`
+    /// (`tile/families/native.zig`, attention.decode_shared_cuda).
+    pub const shared_decode_max_group_heads: usize = 4;
+    pub const shared_decode_max_group_floats: usize = 1024;
+
+    /// Query heads one block of the shared decode attention takes: the most
+    /// heads of one key/value head (a divisor of the GQA ratio) whose
+    /// queries fit the block's query tile, so each key and value row is
+    /// read once for all of them. A head's arithmetic, and so the result,
+    /// does not depend on it.
+    pub fn sharedDecodeGroupHeads(heads: usize, kv_heads: usize, head_dim: usize) usize {
+        if (kv_heads == 0 or heads % kv_heads != 0) return 1;
+        const ratio = heads / kv_heads;
+        var group = @min(shared_decode_max_group_heads, ratio);
+        while (group > 1) : (group -= 1) {
+            if (ratio % group == 0 and group * head_dim <= shared_decode_max_group_floats) return group;
+        }
+        return 1;
+    }
 
     /// Scratch the shared decode attention needs for `heads` over a cache
     /// whose longest length is `tokens`.
@@ -10188,7 +10210,9 @@ pub const KernelModule = struct {
             .chunks = try toU32(chunks),
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(r.head_dim))),
             .device_len = @intFromBool(device_len),
+            .group_heads = try toU32(self.shared_decode_group_heads orelse sharedDecodeGroupHeads(r.num_heads, r.num_kv_heads, r.head_dim)),
         };
+        if (params.group_heads == 0 or (r.num_heads / r.num_kv_heads) % params.group_heads != 0 or params.group_heads * r.head_dim > shared_decode_max_group_floats) return false;
         var q = r.q.ptr;
         var k = r.k.ptr;
         var v = r.v.ptr;
@@ -10198,7 +10222,7 @@ pub const KernelModule = struct {
         var steps = r.decode_scalars.ptr;
         var partial_args = [_]?*anyopaque{ @ptrCast(&q), @ptrCast(&k), @ptrCast(&v), @ptrCast(&pages), @ptrCast(&out), @ptrCast(&scratch), @ptrCast(&steps), @ptrCast(&params) };
         try ctx.makeCurrent();
-        try ctx.launchKernel(partial, try toU32(chunks), try toU32(r.num_heads), 1, shared_decode_threads, 1, 1, 0, ctx.stream, &partial_args, null);
+        try ctx.launchKernel(partial, try toU32(chunks), try toU32(r.num_heads / params.group_heads), 1, shared_decode_threads, 1, 1, 0, ctx.stream, &partial_args, null);
         ctx.noteKernelLaunch();
         if (chunks > 1) {
             var combine_args = [_]?*anyopaque{ @ptrCast(&scratch), @ptrCast(&out), @ptrCast(&steps), @ptrCast(&params) };
@@ -21899,6 +21923,130 @@ test "CUDA shared decode attention over a reserved capacity equals its live-leng
             try ctx.synchronize();
         }
         try std.testing.expectEqualSlices(u32, results[1], results[0]);
+    }
+}
+
+test "CUDA shared decode attention gives one result for every head grouping and matches F64 at 16k keys" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+    if (module.decode_attention_f16_partial == null or module.decode_attention_f16_combine == null) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 4), KernelModule.sharedDecodeGroupHeads(16, 4, 256));
+    try std.testing.expectEqual(@as(usize, 4), KernelModule.sharedDecodeGroupHeads(16, 2, 256));
+    try std.testing.expectEqual(@as(usize, 2), KernelModule.sharedDecodeGroupHeads(8, 1, 512));
+    try std.testing.expectEqual(@as(usize, 3), KernelModule.sharedDecodeGroupHeads(9, 3, 128));
+    try std.testing.expectEqual(@as(usize, 1), KernelModule.sharedDecodeGroupHeads(8, 8, 256));
+    const allocator = std.testing.allocator;
+    const capacity: usize = 20480;
+    const Case = struct { heads: usize, kv_heads: usize, dim: usize, keys: usize, window: usize = 0, f64_check: bool = false };
+    // LightOnOCR-3 4B's full-attention layers (16 query heads over 4 KV
+    // heads of 256) at one, a few and 16k keys; Gemma-like 8:1 at 512; a
+    // window; a ratio of 3.
+    const cases = [_]Case{
+        .{ .heads = 16, .kv_heads = 4, .dim = 256, .keys = 1 },
+        .{ .heads = 16, .kv_heads = 4, .dim = 256, .keys = 130 },
+        .{ .heads = 16, .kv_heads = 4, .dim = 256, .keys = 16400, .f64_check = true },
+        .{ .heads = 8, .kv_heads = 2, .dim = 256, .keys = 20480 },
+        .{ .heads = 8, .kv_heads = 1, .dim = 512, .keys = 700 },
+        .{ .heads = 16, .kv_heads = 2, .dim = 256, .keys = 3000, .window = 512 },
+        .{ .heads = 9, .kv_heads = 3, .dim = 128, .keys = 999 },
+    };
+    var prng = std.Random.DefaultPrng.init(0x6a0d);
+    const random = prng.random();
+    for (cases) |case| {
+        const count = case.heads * case.dim;
+        const row = case.kv_heads * case.dim;
+        const host_q = try allocator.alloc(f32, count);
+        defer allocator.free(host_q);
+        const host_k = try allocator.alloc(f16, capacity * row);
+        defer allocator.free(host_k);
+        const host_v = try allocator.alloc(f16, capacity * row);
+        defer allocator.free(host_v);
+        for (host_q) |*x| x.* = random.floatNorm(f32) * 0.25;
+        for (host_k) |*x| x.* = @floatCast(random.floatNorm(f32) * 0.5);
+        for (host_v) |*x| x.* = @floatCast(random.floatNorm(f32));
+        var q = try buffer_mod.DeviceBuffer.alloc(&ctx, count * 4);
+        defer q.free(&ctx);
+        var k = try buffer_mod.DeviceBuffer.alloc(&ctx, capacity * row * 2);
+        defer k.free(&ctx);
+        var v = try buffer_mod.DeviceBuffer.alloc(&ctx, capacity * row * 2);
+        defer v.free(&ctx);
+        var out = try buffer_mod.DeviceBuffer.alloc(&ctx, count * 4);
+        defer out.free(&ctx);
+        var steps = try buffer_mod.DeviceBuffer.alloc(&ctx, 5 * 4);
+        defer steps.free(&ctx);
+        var scratch = try buffer_mod.DeviceBuffer.alloc(&ctx, KernelModule.sharedDecodeScratchBytes(case.heads, case.dim, capacity));
+        defer scratch.free(&ctx);
+        try q.copyFromHost(&ctx, std.mem.sliceAsBytes(host_q));
+        try k.copyFromHost(&ctx, std.mem.sliceAsBytes(host_k));
+        try v.copyFromHost(&ctx, std.mem.sliceAsBytes(host_v));
+        const keys: u32 = @intCast(case.keys);
+        const words = [_]u32{ 0, keys - 1, keys, keys, 0 };
+        try steps.copyFromHost(&ctx, std.mem.sliceAsBytes(&words));
+        const grouped = KernelModule.sharedDecodeGroupHeads(case.heads, case.kv_heads, case.dim);
+        var results: [2][]f32 = undefined;
+        for (&results) |*r| r.* = try allocator.alloc(f32, count);
+        defer for (results) |r| allocator.free(r);
+        for ([_]usize{ 1, grouped }, 0..) |group, pass| {
+            module.shared_decode_group_heads = group;
+            defer module.shared_decode_group_heads = null;
+            try module.launchFillF32(&ctx, out, count, -777);
+            try std.testing.expect(try module.launchSharedDecode(&ctx, &.{
+                .dst = out,
+                .q = q,
+                .k = k,
+                .v = v,
+                .batch = 1,
+                .q_seq_len = 1,
+                .kv_seq_len = 1,
+                .query_position_offset = 0,
+                .num_heads = case.heads,
+                .num_kv_heads = case.kv_heads,
+                .head_dim = case.dim,
+                .sliding_window = case.window,
+                .decode_scalars = steps,
+                .key_row_bytes = row * 2,
+                .base_key_row_bytes = row * 2,
+                .value_row_bytes = row * 2,
+                .format = 2,
+                .value_format = 2,
+                .physical_token_capacity = capacity,
+                .shared_scratch = scratch,
+            }));
+            try out.copyToHost(&ctx, std.mem.sliceAsBytes(results[pass]));
+            try ctx.synchronize();
+        }
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(results[0]), std.mem.sliceAsBytes(results[1]));
+        if (!case.f64_check) continue;
+        const ratio = case.heads / case.kv_heads;
+        const scores = try allocator.alloc(f64, case.keys);
+        defer allocator.free(scores);
+        for (0..case.heads) |h| {
+            const g = h / ratio;
+            var max: f64 = -std.math.inf(f64);
+            for (scores, 0..) |*score, j| {
+                var dot: f64 = 0;
+                for (0..case.dim) |e| dot += @as(f64, host_q[h * case.dim + e]) * @as(f64, host_k[j * row + g * case.dim + e]);
+                score.* = dot / @sqrt(@as(f64, @floatFromInt(case.dim)));
+                max = @max(max, score.*);
+            }
+            var sum: f64 = 0;
+            for (scores) |*score| {
+                score.* = @exp(score.* - max);
+                sum += score.*;
+            }
+            for (0..case.dim) |e| {
+                var acc: f64 = 0;
+                for (scores, 0..) |score, j| acc += score * @as(f64, host_v[j * row + g * case.dim + e]);
+                const want = acc / sum;
+                try std.testing.expectApproxEqAbs(want, @as(f64, results[1][h * case.dim + e]), 2e-5 + 1e-4 * @abs(want));
+            }
+        }
     }
 }
 
