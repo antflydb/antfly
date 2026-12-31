@@ -1337,6 +1337,43 @@ fn unreadable(why: []const u8, kind: c_uint) ?u64 {
     return null;
 }
 
+/// `ANTFLY_INFERENCE_PLAN_FINGERPRINT_TRACE=1`: each kernel node's function
+/// and argument bytes of the last fingerprinted graph, to name the first
+/// nodes where the next one differs (a recording that never agrees with the
+/// one before it). Diagnostic only.
+const TraceNode = struct { func: usize = 0, len: u16 = 0, bytes: [256]u8 = undefined };
+var trace_nodes: [4096]TraceNode = undefined;
+var trace_count: usize = 0;
+var trace_logged: u16 = 0;
+
+fn traceEnabled() bool {
+    return platform.env.getenvBool("ANTFLY_INFERENCE_PLAN_FINGERPRINT_TRACE");
+}
+
+fn traceKernel(at: usize, count: usize, func: usize, bytes: []const u8, grid: [3]c_uint) void {
+    if (at >= trace_nodes.len) return;
+    const node = &trace_nodes[at];
+    const len: u16 = @intCast(@min(bytes.len, node.bytes.len));
+    if (at < trace_count and trace_logged < 24) {
+        if (node.func != func) {
+            trace_logged += 1;
+            std.log.info("cuda plan fingerprint: node {d} of {d}: another kernel ({x} was {x}), grid {any}", .{ at, count, func, node.func, grid });
+        } else if (!std.mem.eql(u8, node.bytes[0..node.len], bytes[0..len])) {
+            trace_logged += 1;
+            var word: usize = 0;
+            while (word * 8 + 8 <= @min(len, node.len)) : (word += 1) {
+                if (!std.mem.eql(u8, node.bytes[word * 8 ..][0..8], bytes[word * 8 ..][0..8])) break;
+            }
+            const was = if (word * 8 + 8 <= node.len) std.mem.readInt(u64, node.bytes[word * 8 ..][0..8], .little) else 0;
+            const now = if (word * 8 + 8 <= len) std.mem.readInt(u64, bytes[word * 8 ..][0..8], .little) else 0;
+            std.log.info("cuda plan fingerprint: node {d} of {d}: kernel {x} grid {any} argument word {d} was {x} now {x}", .{ at, count, func, grid, word, was, now });
+        }
+    }
+    node.func = func;
+    node.len = len;
+    @memcpy(node.bytes[0..len], bytes[0..len]);
+}
+
 fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
     const fns = &self.ctx.driver.fns;
     const get_nodes = fns.cuGraphGetNodes orelse return null;
@@ -1352,7 +1389,12 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
     var listed = count;
     if (get_nodes(graph, nodes.ptr, &listed) != driver_mod.CUDA_SUCCESS or listed != count) return null;
     var hasher = std.hash.Wyhash.init(count);
-    for (nodes) |node| {
+    const tracing = traceEnabled();
+    var trace_bytes: [256]u8 = undefined;
+    defer if (tracing) {
+        trace_count = count;
+    };
+    for (nodes, 0..) |node, node_index| {
         var kind: c_uint = 0;
         if (get_type(node, &kind) != driver_mod.CUDA_SUCCESS) return null;
         hasher.update(std.mem.asBytes(&kind));
@@ -1387,6 +1429,7 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                     continue;
                 }
                 var index: usize = 0;
+                var traced: usize = 0;
                 while (index < 256) : (index += 1) {
                     var offset: usize = 0;
                     var size: usize = 0;
@@ -1395,8 +1438,19 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                     const args = params.kernelParams orelse return unreadable("kernel without arguments", kind);
                     const arg: [*]const u8 = @ptrCast(args[index] orelse return unreadable("kernel argument missing", kind));
                     hasher.update(arg[0..size]);
+                    if (tracing) {
+                        // Each argument padded to 8 bytes, so a word index
+                        // is an argument index for pointer-sized arguments.
+                        var padded: [8]u8 = @splat(0);
+                        @memcpy(padded[0..@min(size, 8)], arg[0..@min(size, 8)]);
+                        if (traced + 8 <= trace_bytes.len) {
+                            @memcpy(trace_bytes[traced..][0..8], &padded);
+                            traced += 8;
+                        }
+                    }
                 }
                 hasher.update(std.mem.asBytes(&index));
+                if (tracing) traceKernel(node_index, count, @intFromPtr(params.func), trace_bytes[0..traced], .{ params.gridDimX, params.gridDimY, params.gridDimZ });
             },
             driver_mod.CU_GRAPH_NODE_TYPE_MEMCPY => {
                 var params: driver_mod.CUDA_MEMCPY3D = .{};
