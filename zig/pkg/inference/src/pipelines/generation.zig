@@ -2297,9 +2297,12 @@ fn traceTopLogits(step: usize, logits: []const f32) void {
     std.debug.print("\n", .{});
 }
 
-/// Gemma 4 E2B, E4B and 26B-A4B on CUDA always take planned steps where a
-/// step serves; no process switch selects their gated decode.
-fn cudaGemmaStepsFixed(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
+/// Models that always take planned steps where a step serves; no process
+/// switch selects an eager decode for them. Every model on native, whose
+/// planned steps replace its eager decoder (plan-execution.md, "Native CPU
+/// kernels, round 7"), and Gemma 4 E2B, E4B and 26B-A4B on CUDA.
+fn plannedStepsFixed(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
+    if (backend == .native) return true;
     return backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*));
 }
 
@@ -2313,13 +2316,11 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // tokens: 25.0 against 25.4 ms a token at 130,902; plan-execution.md,
     // "Gemma 4 26B-A4B planned decode on CUDA").
     // `ANTFLY_GPT_PLAIN_KV=0` no longer turns them off there: the gated
-    // decode is not an arm for these models on CUDA (`cudaGemmaStepsFixed`).
-    if (cudaGemmaStepsFixed(backend, config)) return true;
+    // decode is not an arm for these models on CUDA (`plannedStepsFixed`).
     // On native E2B decodes 34.9 tok/s planned against 30.5 through the
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
-    if (backend == .native and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null) and
-        !std.mem.eql(u8, choice, "0")) return true;
+    if (plannedStepsFixed(backend, config)) return true;
     return config.family != .gemma or
         std.mem.eql(u8, choice, "1") or
         (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
@@ -6124,10 +6125,15 @@ pub const NativeGenerationPipeline = struct {
                 // A cooperative CUDA request uses the same canonical logits
                 // path while alone and shared. Admission/retirement of a peer
                 // must not switch its numerical policy mid-generation.
-                if (route_decode_through_scheduler and self.cb.kind() == .metal and
+                // Native requests sharing the model with peers batch their
+                // greedy steps into the scheduler's planned forward
+                // (`plannedBatch`), as on Metal; alone they take planned
+                // steps in their own turn.
+                if (route_decode_through_scheduler and (self.cb.kind() == .metal or self.cb.kind() == .native) and
                     isPureGreedyConfig(config) and token_table == null and json_grammar.* == null and gbnf_grammar == null and
                     !has_cached_prefill_logits)
                 {
+                    if (self.cb.kind() == .native) if (self.plain_kv) |plain| plain.drain(&self.cb);
                     const scheduled = try self.runScheduledDecodeBatch(self.scheduler.?, self.scheduler_lease.?, self.io.?, decode_state, token_ids[seq_len.* - 1], seq_len.*, true);
                     break :blk .{ .token = scheduled.token orelse return error.InvalidBatchDecodeState, .grammar_complete = false };
                 }
@@ -9358,12 +9364,19 @@ pub const NativeGenerationPipeline = struct {
     /// A request that shares the model takes the planned step only where it
     /// can claim the scheduler's decode turn for each step: on Metal, whose
     /// server requests otherwise decode eagerly (about 13 against 357 tok/s
-    /// on Qwen3-0.6B). CUDA's shared requests keep one numeric path while
-    /// peers come and go (cooperative decode).
+    /// on Qwen3-0.6B), and on native, whose isolated server requests share
+    /// the model's execution lock. CUDA's shared requests keep one numeric
+    /// path while peers come and go (cooperative decode).
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
-        const turn_taking = self.execution_lock == null or
-            (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
-        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking, cudaGemmaStepsFixed(self.cb.kind(), &self.gpt_config));
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.takesStepTurns(), plannedStepsFixed(self.cb.kind(), &self.gpt_config));
+    }
+
+    /// Whether this request has the backend to itself for each planned step:
+    /// it owns it outright, or it shares the model and claims the
+    /// scheduler's decode turn before each step (Metal and native).
+    fn takesStepTurns(self: *const NativeGenerationPipeline) bool {
+        return self.execution_lock == null or
+            ((self.cb.kind() == .metal or self.cb.kind() == .native) and self.scheduler != null and self.scheduler_lease != null and self.io != null);
     }
 
     /// Whether Qwen 3.5's prompt chunks run planned (`plannedPrefillChunk`)
@@ -9379,8 +9392,7 @@ pub const NativeGenerationPipeline = struct {
         const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
         if (std.mem.eql(u8, choice, "0")) return false;
         if (!self.cb.traits().planned_recurrent_prefill and !std.mem.eql(u8, choice, "1")) return false;
-        return self.execution_lock == null or
-            (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
+        return self.takesStepTurns();
     }
 
     /// Whether a greedy planned step takes the backend's fused head and
@@ -9742,7 +9754,7 @@ pub const NativeGenerationPipeline = struct {
     /// this does not ask for it alone.
     fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
         if (self.planned_batch) |batch| return batch;
-        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true, cudaGemmaStepsFixed(self.cb.kind(), &self.gpt_config))) return null;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true, plannedStepsFixed(self.cb.kind(), &self.gpt_config))) return null;
         self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
         return self.planned_batch;
     }
@@ -16864,6 +16876,66 @@ test "Native full generation prefix reuse matches uncached cold warm and evicted
     try std.testing.expectEqual(@as(usize, 0), budget.backendTotalBytes());
     try std.testing.expectEqual(@as(usize, 3), expected.?.token_ids.?.len);
     try std.testing.expectEqualStrings("length", expected.?.finish_reason);
+}
+
+test "native shared requests take planned steps in the scheduler's turn with the unshared request's tokens" {
+    const a = std.testing.allocator;
+    const decoder_fixture = @import("../execution/testing/decoder.zig");
+    const tokenizer_json =
+        \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"hello":1}},"pre_tokenizer":{"type":"Whitespace"},"decoder":{"type":"WordPiece","prefix":"##","cleanup":false},"added_tokens":[{"id":0,"content":"[UNK]","special":true}]}
+    ;
+    var tokenizer = try hf_tokenizer.HfTokenizer.loadFromBytes(a, tokenizer_json);
+    defer tokenizer.deinitSelf();
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    try decoder_fixture.populate(&model.store);
+    var model_config = decoder_fixture.config();
+    model_config.eos_token_id = -1;
+    try std.testing.expect(gpt_arch.plainKvServes(&model_config));
+    const storage_config = decoder_storage.poolPlan(.native, .f32, &model_config, .{});
+    var scheduler = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a);
+    defer scheduler.deinit();
+    var mutex: std.atomic.Mutex = .unlocked;
+    var expected: ?GenerationResult = null;
+    defer if (expected) |*result| result.deinit();
+    // Arm 0 owns the backend; arm 1 shares the model as a native server's
+    // isolated request does (execution lock, scheduler and lease).
+    for (0..2) |arm| {
+        var manager = runtime.kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const pool_id = try manager.addPool(decoder_storage.requestMetadataPool(storage_config));
+        var metadata = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, storage_config);
+        defer metadata.deinit();
+        var state = NativeDecodeState.initPaged(a, &manager, pool_id, null);
+        defer state.deinit();
+        state.kv_storage = &metadata;
+        var lease = try scheduler.acquire(.{ .requested_units = 1, .prompt_bytes = 64, .prompt_tokens = 4, .max_tokens = 6 });
+        defer scheduler.release(lease);
+        var pipeline = model.pipeline(a, model_config);
+        pipeline.kv_dtype = .f32;
+        pipeline.io = std.testing.io;
+        pipeline.tokenizer = tokenizer.tokenizer();
+        pipeline.prompt_override = "hello hello hello hello";
+        pipeline.return_raw_token_ids = true;
+        pipeline.decode_state = &state;
+        if (arm == 1) {
+            pipeline.execution_lock = &mutex;
+            pipeline.scheduler = &scheduler;
+            pipeline.scheduler_lease = &lease;
+        }
+        try std.testing.expect(pipeline.plainKvEnabled());
+        var result = try pipeline.generate(&.{.{ .role = "user", .content = "hello" }}, .{ .max_tokens = 6, .temperature = 0 });
+        var result_owned = true;
+        defer if (result_owned) result.deinit();
+        try std.testing.expectEqual(@as(usize, 6), result.token_ids.?.len);
+        if (expected) |reference| {
+            try std.testing.expectEqualSlices(i32, reference.token_ids.?, result.token_ids.?);
+        } else {
+            expected = result;
+            result_owned = false;
+        }
+    }
 }
 
 test "generation audio PCM follows content part order and validates alignment" {

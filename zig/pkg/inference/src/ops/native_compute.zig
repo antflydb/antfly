@@ -4725,16 +4725,6 @@ pub const NativeCompute = struct {
         return @import("ml").graph.Shape.init(.f32, shape);
     }
 
-    /// SDK-free immutable-source metadata, before the original tracer asks for
-    /// a lookup header. Packed/lazy sources retain their original route.
-    pub fn authoredResidentF32Shape(backend: *const ops.ComputeBackend, name: []const u8) !@import("ml").graph.Shape {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const data = self.data;
-        if (data.prefetch_initialized) data.prefetch.lock();
-        defer if (data.prefetch_initialized) data.prefetch.unlock();
-        return authoredResidentF32ShapeLocked(data, name);
-    }
     fn authoredSourceLoadedLocked(data: *WeightStore, name: []const u8) !*LoadedWeight {
         return data.resident_weights.getPtr(name) orelse {
             if (data.lazy_weights.contains(name)) return error.UnsupportedAuthoredWeight;
@@ -4789,34 +4779,6 @@ pub const NativeCompute = struct {
         return .{ .name = name, .shape = try authoredResidentF32ShapeFromLoaded(loaded) };
     }
 
-    /// Actual whole-program cold ownership preflight. Generic route selection
-    /// still returns null for unsupported worker ownership as it always did;
-    /// only the authored constructor consumes this typed decline result.
-    pub fn validateResidentQuantizedTaskOwnership(backend: *const ops.ComputeBackend, weight: CT, descriptor: ops.kernel_descriptor.Descriptor) !void {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        if (descriptor.operation != .linear) return;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const linear = descriptor.operation.linear;
-        if (linear.rows != 1 or linear.bias or self.quantized_activation_policy != .automatic or !nativeResidentDenseLinearRouteSupported(self, &descriptor)) return;
-        const q8 = metadata: {
-            ResidentWeightPreparation.lock(self.data);
-            defer ResidentWeightPreparation.unlock(self.data);
-            const storage = toBuf(weight).quantized_storage orelse break :metadata false;
-            if (!storage.tensor_type.eql(.{ .known = .Q8_0 })) break :metadata false;
-            if (namedResidentQuantizedStorageLocked(self, weight) == null) return error.UnsupportedAuthoredWeight;
-            if (shouldUseLayaDequantSgemm(toBuf(weight).name) or shouldUseQuantizedDequantSgemm(toBuf(weight).name, linear.rows, linear.out_dim, storage)) break :metadata false;
-            break :metadata true;
-        };
-        if (q8 and originalQ8NeedsTasks(self.io, linear.rows, linear.in_dim, linear.out_dim)) return error.OwnedNativeIoTaskUnavailable;
-    }
-
-    pub fn authoredQuantizedIdentity(backend: *const ops.ComputeBackend, name: []const u8, witness: CT) !AuthoredQuantizedIdentity {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        ResidentWeightPreparation.lock(self.data);
-        defer ResidentWeightPreparation.unlock(self.data);
-        return authoredQuantizedIdentityLocked(self, name, witness);
-    }
     fn authoredQuantizedIdentityLocked(self: *NativeCompute, name: []const u8, witness: CT) !AuthoredQuantizedIdentity {
         return authoredQuantizedIdentityFromLoadedLocked(self, name, witness, null);
     }
@@ -4830,46 +4792,6 @@ pub const NativeCompute = struct {
             lengths[i] = value.bytes.len;
         };
         return .{ .raw_pointer = @intFromPtr(storage.raw_bytes.ptr), .raw_bytes = storage.raw_bytes.len, .prepared_pointers = pointers, .prepared_lengths = lengths, .panel_epoch = storage.panel16_epoch.load(.acquire) };
-    }
-
-    /// One metadata exclusion window certifies the complete original query
-    /// transcript, including absent optional weights. This does not pin model
-    /// payload against concurrent mutation; actual Model/caller exclusion is
-    /// still required exactly as for the original Native forward.
-    pub fn validateAuthoredSourceQueries(backend: *const ops.ComputeBackend, queries: anytype) !void {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const data = self.data;
-        ResidentWeightPreparation.lock(data);
-        defer ResidentWeightPreparation.unlock(data);
-        for (queries) |entry| {
-            const query: AuthoredSourceQuery = if (@TypeOf(entry) == AuthoredSourceQuery) entry else entry.fact;
-            // One actual lookup for this name under the SAME metadata
-            // window. The slot is consumed here only, never saved in Program
-            // or Template; every positive and MissingWeight answer is checked.
-            const loaded: ?*const LoadedWeight = authoredSourceLoadedLocked(data, query.name) catch |err| switch (err) {
-                error.WeightNotFound => null,
-                error.UnsupportedAuthoredWeight => return error.AuthoredResidentTopologyChanged,
-            };
-            const actual: ?AuthoredSourceQuery = if (loaded) |source| authoredResidentSourceQueryFromLoaded(query.name, source) catch |err| switch (err) {
-                error.UnsupportedAuthoredWeight => return error.AuthoredResidentTopologyChanged,
-                else => return err,
-            } else null;
-            if (query.shape) |expected| {
-                if (actual == null or !expected.eq(actual.?.shape.?) or !std.meta.eql(query.quantized, actual.?.quantized)) return error.AuthoredResidentTopologyChanged;
-            } else if (actual != null or query.quantized != null) return error.AuthoredResidentTopologyChanged;
-            if (@TypeOf(entry) != AuthoredSourceQuery) {
-                if ((query.shape != null) != (entry.witness != null)) return error.AuthoredResidentTopologyChanged;
-                if (entry.witness) |witness| {
-                    if (query.quantized != null) {
-                        const physical = try authoredQuantizedIdentityFromLoadedLocked(self, query.name, witness, loaded.?);
-                        if (@hasField(@TypeOf(entry), "physical")) {
-                            if (entry.physical == null or !std.meta.eql(physical, entry.physical.?)) return error.AuthoredResidentWeightChanged;
-                        } else return error.AuthoredResidentWeightChanged;
-                    } else _ = try authoredResidentF32PlaneFromLoaded(query.name, witness, actual.?.shape.?, loaded.?);
-                }
-            }
-        }
     }
 
     /// Immutable named-model input. The receiving program keeps the actual
@@ -4902,17 +4824,6 @@ pub const NativeCompute = struct {
     fn authoredResidentF32PlaneFromLoaded(name: []const u8, value: CT, shape: @import("ml").graph.Shape, source: *const LoadedWeight) !@import("../execution/storage_ownership.zig").Plane {
         try validateAuthoredResidentF32FromLoaded(name, value, source);
         return residentF32PlaneFromValidated(shape, source);
-    }
-
-    pub fn authoredLinearPairSupported(backend: *const ops.ComputeBackend, a: CT, b: CT, descriptor: *const ops.kernel_descriptor.Descriptor) !bool {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const first = (try quantizedSingleRecipe(self, a, descriptor)) orelse return false;
-        const second = (try quantizedSingleRecipe(self, b, descriptor)) orelse return false;
-        // Q6 joint producers have different original pack/panel/task ownership.
-        // This slice admits genuine singles/rows only, never split pairs.
-        if (first.kind == .Q6_K or second.kind == .Q6_K) return false;
-        return first.kind == second.kind and first.q8_activation == second.q8_activation and !originalPairNeedsTasks(self, descriptor, first, second);
     }
 
     /// Borrow only one exact retained immutable F32 weight primary. This is
@@ -5090,11 +5001,6 @@ pub const NativeCompute = struct {
             return runAssignedKernelImpl(true, backend.ptr, invocation, &self.binding);
         }
     };
-
-    pub fn validateAuthoredAttention(backend: *const ops.ComputeBackend, geometry: ops.kernel_descriptor.PagedAttention, attention: *const AttentionContext) !void {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        _ = try validateAssignedPagedAttention(geometry, attention);
-    }
 
     pub fn init(allocator: std.mem.Allocator, data: *WeightStore, run_budget: ?*run_memory.RunBudget) NativeCompute {
         initPrefetchQueue(data, allocator);
