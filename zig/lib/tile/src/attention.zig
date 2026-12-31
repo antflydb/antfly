@@ -138,9 +138,11 @@ pub const Dot = struct {
     lanes: DotLanes = .registers,
 };
 
-/// `precise` is `expf` / `precise::exp`; `fast` is `__expf` / `fast::exp`.
-/// The CPU lowering evaluates both with the same exponential.
-pub const Exp = enum { precise, fast };
+/// `precise` is `expf` / `precise::exp`; `fast` is `__expf` / `fast::exp`;
+/// `exp2` folds log2(e) into the query scale and exponentiates with `exp2f`
+/// (`warp_rows` with `row_tiles` or `prefetch` and the scale on the query
+/// only). The CPU lowering evaluates all three with the same exponential.
+pub const Exp = enum { precise, fast, exp2 };
 
 /// Row-block maximum and denominator reductions over the staged scores:
 /// thread 0 in key order (`serial`), lane-strided partials folded by warp
@@ -291,6 +293,10 @@ pub const MatrixTile = struct {
     /// multiplied, then written to the other buffer: one barrier per tile.
     /// The staged values are unchanged.
     prefetch: bool = false,
+    /// `warp_rows` with `row_tiles` or `prefetch`: a warp skips rescaling its
+    /// output when no row's maximum moved (every correction is exactly 1), so
+    /// the output is unchanged.
+    skip_rescale: bool = false,
 };
 
 /// One workgroup per `queries` query rows of one head, `queries * keys`
@@ -468,6 +474,7 @@ pub fn validate(att: Attention) ValidationError!void {
         if (m.vector != 4 or !(m.accumulate == .warp_rows or m.accumulate == .simd_rows) or att.head_dim % 4 != 0) return error.MatrixVector;
         if (m.ldmatrix and m.accumulate != .warp_rows) return error.MatrixVector;
     }
+    if (att.softmax.exp == .exp2 and att.schedule != .matrix_tile) return error.WarpRowsShape;
     if (att.dot.lanes == .strided) {
         const row_warp = att.schedule == .row_block and att.schedule.row_block.dot == .warp_per_key;
         if (!row_warp or att.scale.apply == .query or att.dot.accumulate == .separate_rn) return error.StridedLanes;
@@ -517,6 +524,8 @@ pub fn validate(att: Attention) ValidationError!void {
             if ((m.row_tiles != 1 or m.prefetch) and (m.accumulate != .warp_rows or m.vector != 4 or !m.ldmatrix or att.scale.apply != .query or
                 att.bias != .none or att.mask.causal != .none or att.mask.window or att.mask.segments or att.mask.query_padding or att.mask.ragged or
                 (m.key_cols * matrixHeadDim(att) / 4) % (32 * m.warps) != 0))
+                return error.WarpRowsShape;
+            if ((m.skip_rescale or att.softmax.exp == .exp2) and (m.accumulate != .warp_rows or (m.row_tiles == 1 and !m.prefetch)))
                 return error.WarpRowsShape;
             if (m.accumulate == .simd_rows and (att.storage.operand != .f16 or m.query_rows == 0 or m.query_rows % 8 != 0 or (8 * m.warps) % m.query_rows != 0 or
                 !std.math.isPowerOfTwo(8 * m.warps / m.query_rows) or 8 * m.warps / m.query_rows > 8 or m.key_cols % 32 != 0 or m.key_cols % (8 * (8 * m.warps / m.query_rows)) != 0 or

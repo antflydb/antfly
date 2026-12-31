@@ -89,6 +89,7 @@ const Dialect = struct {
         return switch (e) {
             .precise => d.pick("precise::exp(", "expf("),
             .fast => d.pick("fast::exp(", "__expf("),
+            .exp2 => d.pick("exp2(", "exp2f("),
         } ++ x ++ ")";
     }
     fn add(comptime d: Dialect, comptime rn: bool, comptime a: []const u8, comptime b: []const u8) []const u8 {
@@ -1039,7 +1040,9 @@ fn renderMatrixWarpRowsStaged(comptime att: Attention, comptime d: Dialect) []co
     const KP = L.pitch;
     const QS = DP / 16;
     const NS = KT / 8;
-    const NO = DP / 8;
+    // Output column tiles: the head width's, not the padded width's (a
+    // padded tile's columns are never stored).
+    const NO = (att.head_dim + 7) / 8;
     const PS = KT / 16;
     const PER = KT * DP / 4 / T;
     const pair_bytes = if (m.prefetch) L.total / 2 else L.total;
@@ -1063,7 +1066,8 @@ fn renderMatrixWarpRowsStaged(comptime att: Attention, comptime d: Dialect) []co
         "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
     s = s ++ "    const unsigned int c = (lane % 4u) * 2u;\n";
     s = s ++ fmt("    unsigned int qa[{d}][{d}][4];\n    {{\n        __half2 pair;\n", .{ R, QS });
-    const scale_q = " * " ++ X.scale();
+    // `exp2`: the query carries log2(e) with the scale.
+    const scale_q = if (att.softmax.exp == .exp2) " * (" ++ X.scale() ++ " * 1.44269504088896341f)" else " * " ++ X.scale();
     for (0..R) |w| {
         s = s ++ fmt("        {{\n        const unsigned int r0 = start + (sg * {d}u + {d}u) * 16u + lane / 4u, r1 = r0 + 8u;\n", .{ R, w });
         for (0..QS) |step| {
@@ -1153,13 +1157,25 @@ fn renderMatrixWarpRowsStaged(comptime att: Attention, comptime d: Dialect) []co
     s = s ++ "                __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);\n";
     s = s ++ "                pa[w][n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);\n                pa[w][n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);\n            }\n";
     s = s ++ "            l[w][0] = l0 * a0 + sum0;\n            l[w][1] = l1 * a1 + sum1;\n";
-    s = s ++ fmt("            #pragma unroll\n            for (unsigned int i = 0u; i < {d}u; ++i) {{\n                o[w][i][0] *= a0; o[w][i][1] *= a0;\n                o[w][i][2] *= a1; o[w][i][3] *= a1;\n            }}\n        }}\n", .{NO});
-    s = s ++ fmt("        #pragma unroll\n        for (unsigned int step = 0u; step < {d}u; ++step) {{\n            #pragma unroll\n            for (unsigned int n = 0u; n < {d}u; n += 2u) {{\n                unsigned int b0, b1, b2, b3;\n", .{ PS, NO });
+    // `skip_rescale`: corrections of exactly 1 leave the output unchanged.
+    if (m.skip_rescale) s = s ++ "            if (__any_sync(0xffffffffu, a0 != 1.0f || a1 != 1.0f)) {\n";
+    s = s ++ fmt("            #pragma unroll\n            for (unsigned int i = 0u; i < {d}u; ++i) {{\n                o[w][i][0] *= a0; o[w][i][1] *= a0;\n                o[w][i][2] *= a1; o[w][i][3] *= a1;\n            }}\n", .{NO});
+    if (m.skip_rescale) s = s ++ "            }\n";
+    s = s ++ "        }\n";
+    s = s ++ fmt("        #pragma unroll\n        for (unsigned int step = 0u; step < {d}u; ++step) {{\n            #pragma unroll\n            for (unsigned int n = 0u; {s}{d}u; n += 2u) {{\n                unsigned int b0, b1, b2, b3;\n", .{ PS, if (NO % 2 == 1) "n + 1u < " else "n < ", NO });
     s = s ++ fmt("                const half *vp = vt + (step * 16u + (lane & 7u) + ((lane >> 3u) & 1u) * 8u) * {d}u + n * 8u + (lane >> 4u) * 8u;\n", .{KP});
     s = s ++ "                asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"((unsigned int)__cvta_generic_to_shared(vp)));\n";
     s = s ++ fmt("                #pragma unroll\n                for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{R});
     s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "o[w][n][" }, .{ "A[", "pa[w][step][" }, .{ "B0", "b0" }, .{ "B1", "b1" } }) ++ "\n";
-    s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "o[w][n + 1u][" }, .{ "A[", "pa[w][step][" }, .{ "B0", "b2" }, .{ "B1", "b3" } }) ++ "\n                }\n            }\n        }\n";
+    s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "o[w][n + 1u][" }, .{ "A[", "pa[w][step][" }, .{ "B0", "b2" }, .{ "B1", "b3" } }) ++ "\n                }\n            }\n";
+    if (NO % 2 == 1) {
+        // The last column tile alone: ldmatrix.x2.trans of keys step * 16 .. + 15.
+        s = s ++ fmt("            {{\n                unsigned int b0, b1;\n                const half *vp = vt + (step * 16u + (lane & 7u) + ((lane >> 3u) & 1u) * 8u) * {d}u + {d}u;\n", .{ KP, (NO - 1) * 8 });
+        s = s ++ "                asm volatile(\"ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\\n\" : \"=r\"(b0), \"=r\"(b1) : \"r\"((unsigned int)__cvta_generic_to_shared(vp)));\n";
+        s = s ++ fmt("                #pragma unroll\n                for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{R});
+        s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", fmt("o[w][{d}u][", .{NO - 1}) }, .{ "A[", "pa[w][step][" }, .{ "B0", "b0" }, .{ "B1", "b1" } }) ++ "\n                }\n            }\n";
+    }
+    s = s ++ "        }\n";
     if (m.prefetch) {
         s = s ++ "        if (more) {\n" ++ put(fmt("(buf ^ 1u) * {d}u", .{pair_bytes})) ++ "            buf ^= 1u;\n            __syncthreads();\n        }\n";
     }
