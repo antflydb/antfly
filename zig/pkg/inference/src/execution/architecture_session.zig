@@ -9501,22 +9501,118 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
             f.allocator.free(result);
         }
     };
+    if (qwen3RerankerPlanned(self)) {
+        if (try runReranker(self, cb, allocator, inputs, cache)) |result| return result;
+        self.plans_unsupported.store(true, .monotonic);
+        return null;
+    }
     const forward = Forward{ .session = self, .allocator = allocator, .inputs = inputs, .control = control, .debug = debug_cuda_session };
     // Both pooled and tapped Qwen forwards run under a per-request
     // physical allocation fence. No CUDA recording may pin that scratch.
     if (self.memorilla_profile != null)
         return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
-    // A reranker forward is one long prefill: its command frames carry
-    // across the borrowed attention calls (Metal) and its per-layer
-    // evalTensor hints are absorbed, so the forward streams as one frame
-    // instead of one submission and wait per layer.
-    const planned = if (qwen3RerankerPlanned(self))
-        try plan_mod.runOnceStreamed(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)
-    else
-        try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward);
-    if (planned) |result| return result;
+    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
+}
+
+/// A Qwen3 or Qwen3-VL generative reranker request
+/// (`gpt.qwen3RerankerHeadLogits`), through a plan from `cache` or, without
+/// one, on `cb` directly. Everything the forward reads per request goes up
+/// first (token ids, final rows, head rows, Qwen3-VL text positions), so on
+/// CUDA the planned forward records its frames once per shape and later
+/// requests replay them without running its calls. The forward is one long
+/// prefill: its per-layer evalTensor hints are absorbed, and on Metal one
+/// command frame carries across it. Null when the plan cannot run it or the
+/// backend takes no integer uploads.
+fn runReranker(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, cache: ?*plan_mod.Cache) !?[]Tensor {
+    if (comptime !model_definition.hasPayload(.gpt)) return null;
+    const cfg = self.arch_config.gpt;
+    if (inputs.len < 2 or !std.mem.eql(u8, inputs[1].name, "attention_mask")) return error.MissingInputs;
+    const ids_tensor = inputs[0];
+    if (ids_tensor.shape.len != 2) return error.InvalidInputShape;
+    const batch: usize = @intCast(ids_tensor.shape[0]);
+    const seq_len: usize = @intCast(ids_tensor.shape[1]);
+    const total = try std.math.mul(usize, batch, seq_len);
+    const input_ids = ids_tensor.asInt64();
+    const attention_mask = inputs[1].asInt64();
+    if (batch == 0 or seq_len == 0 or input_ids.len != total or attention_mask.len != total) return error.InvalidRerankerInputShape;
+
+    const narrow = try allocator.alloc(i32, total);
+    defer allocator.free(narrow);
+    for (narrow, input_ids) |*out, id| out.* = std.math.cast(i32, id) orelse return error.InvalidRerankerInputShape;
+    const ids = (try cb.fromInt32Shape(narrow, &.{@intCast(total)})) orelse return null;
+    defer cb.free(ids);
+    const final_rows = try gpt_arch.activeFinalRowIndices(i64, allocator, attention_mask, batch, seq_len);
+    defer allocator.free(final_rows);
+    const final_narrow = try allocator.alloc(i32, batch);
+    defer allocator.free(final_narrow);
+    for (final_narrow, final_rows) |*out, row| out.* = std.math.cast(i32, row) orelse return error.InvalidRerankerInputShape;
+    const finals = (try cb.fromInt32Shape(final_narrow, &.{@intCast(batch)})) orelse return null;
+    defer cb.free(finals);
+    const head_ids = try gpt_arch.qwen3RerankerHeadRows(cb);
+    const head_rows = (try cb.fromInt32Shape(&head_ids, &.{2})) orelse return null;
+    defer cb.free(head_rows);
+
+    // Qwen3-VL text prompts: three equal position axes per real row.
+    var positions_host: ?[]u32 = null;
+    defer if (positions_host) |values| allocator.free(values);
+    var positions: ?ops.CT = null;
+    defer if (positions) |tensor| cb.free(tensor);
+    if (cfg.family == .qwen3_vl) {
+        const values = try gpt_arch.qwen3VlTextMropePositions(allocator, attention_mask, batch, seq_len);
+        positions_host = values;
+        positions = (try cb.fromInt32Shape(@as([]const i32, @ptrCast(values)), &.{@intCast(values.len)})) orelse return null;
+    }
+    const decode_context: ?gpt_arch.DecodeContext = if (positions_host) |values| .{
+        .attention_mode = .full_recompute,
+        .total_sequence_len = seq_len,
+        .query_sequence_len = seq_len,
+        .kv_sequence_len = seq_len,
+        .mrope_positions = values,
+        .mrope_positions_device = positions,
+    } else null;
+
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        cfg: gpt_arch.Config,
+        inputs: gpt_arch.RerankerDeviceInputs,
+        batch: usize,
+        seq_len: usize,
+        decode_context: ?*const gpt_arch.DecodeContext,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
+            return gpt_arch.qwen3RerankerHeadLogits(backend, f.allocator, f.cfg, f.inputs, f.batch, f.seq_len, f.decode_context);
+        }
+    };
+    const forward = Forward{
+        .allocator = allocator,
+        .cfg = cfg,
+        .inputs = .{ .ids = ids, .final_rows = finals, .head_rows = head_rows, .host_ids = input_ids, .host_final_rows = final_rows, .host_head_rows = head_ids },
+        .batch = batch,
+        .seq_len = seq_len,
+        .decode_context = if (decode_context) |*context| context else null,
+    };
+    var replay_inputs: [4]ops.CT = .{ ids, finals, head_rows, undefined };
+    var replay_count: usize = 3;
+    if (positions) |tensor| {
+        replay_inputs[3] = tensor;
+        replay_count = 4;
+    }
+    const logits = if (cache) |plans| planned: {
+        var hasher = std.hash.Wyhash.init(0x71337270);
+        hasher.update(std.mem.asBytes(&planKey(self, inputs)));
+        break :planned (try plan_mod.runDetachedReplayable(cb.*, plans, hasher.final(), plan_mod.streamedReplayOptions(cb), Forward, forward, .{ .inputs = replay_inputs[0..replay_count], .host = 0 })) orelse return null;
+    } else try forward.run(cb);
+    defer cb.free(logits);
+    const scores = try gpt_arch.qwen3RerankerScores(cb, allocator, logits, batch);
+    defer allocator.free(scores);
+    const shape = [_]i64{ @intCast(batch), 1 };
+    var output_tensor = try Tensor.initFloat32(allocator, "logits", &shape, scores);
+    errdefer output_tensor.deinit();
+    const result = try allocator.alloc(Tensor, 1);
+    result[0] = output_tensor;
+    return result;
 }
 
 /// The architecture's forward on `cb`, which may be a plan's backend.
@@ -9851,28 +9947,8 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             const seq_len: usize = @intCast(input_ids_tensor.shape[1]);
             const input_ids = input_ids_tensor.asInt64();
 
-            if (self.task == .classifier and isQwen3GenerativeRerankerFamily(cfg.family)) {
-                if (inputs.len < 2 or !std.mem.eql(u8, inputs[1].name, "attention_mask")) {
-                    return error.MissingInputs;
-                }
-                const attention_mask = inputs[1].asInt64();
-                const logits = try gpt_arch.qwen3RerankerLogits(
-                    cb,
-                    allocator,
-                    cfg,
-                    input_ids,
-                    attention_mask,
-                    batch,
-                    seq_len,
-                );
-                defer allocator.free(logits);
-                const shape = [_]i64{ @intCast(batch), 1 };
-                var output_tensor = try Tensor.initFloat32(allocator, "logits", &shape, logits);
-                errdefer output_tensor.deinit();
-                const result = try allocator.alloc(Tensor, 1);
-                result[0] = output_tensor;
-                return result;
-            }
+            if (self.task == .classifier and isQwen3GenerativeRerankerFamily(cfg.family))
+                return (try runReranker(self, cb, allocator, inputs, null)) orelse error.UnsupportedOperation;
 
             const H = cfg.hidden_size;
             const shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(H) };

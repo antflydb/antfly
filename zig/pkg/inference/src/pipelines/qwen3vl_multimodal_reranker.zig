@@ -329,38 +329,109 @@ pub const Pipeline = struct {
         };
         defer if (batch != 1) cb.free(embeddings);
 
+        const planned = (self.config.planned orelse (cb.kind() == .metal)) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal);
+        return (try self.scoreBatchDevice(embeddings, batch, seq_len, visual_total, layer_count, positions, mask, deepstack, final_rows, planned)) orelse error.UnsupportedOperation;
+    }
+
+    /// `scoreBatch`'s forward over device inputs
+    /// (`gpt.qwen3RerankerHeadLogits`), through a plan when `planned`: the
+    /// rows, the M-RoPE positions, each DeepStack tap's visual rows with the
+    /// gathers that put them in place, and the final and head rows go up
+    /// first, so on CUDA the planned forward records its frames once per
+    /// shape and later batches of that shape replay them without running its
+    /// calls. Null when the backend takes no integer uploads.
+    fn scoreBatchDevice(self: *Pipeline, embeddings: CT, batch: usize, seq_len: usize, visual_total: usize, layer_count: usize, positions: []const u32, mask: []const bool, deepstack: []const f32, final_rows: []const i64, planned: bool) !?[]f32 {
+        const cb = self.cb;
+        const allocator = self.allocator;
+        const hidden: usize = @intCast(self.gpt_config.hidden_size);
+        const total_rows = batch * seq_len;
+        const positions_ct = (try cb.fromInt32Shape(@as([]const i32, @ptrCast(positions)), &.{@intCast(positions.len)})) orelse return null;
+        defer cb.free(positions_ct);
+        // Each tap's visual rows, then the tap's zero row.
+        const tap_rows = visual_total + 1;
+        const table_rows = try std.math.mul(usize, layer_count, tap_rows);
+        const table_host = try allocator.alloc(f32, try std.math.mul(usize, table_rows, hidden));
+        defer allocator.free(table_host);
+        for (0..layer_count) |tap| {
+            const block = table_host[tap * tap_rows * hidden ..][0 .. tap_rows * hidden];
+            @memcpy(block[0 .. visual_total * hidden], deepstack[tap * visual_total * hidden ..][0 .. visual_total * hidden]);
+            @memset(block[visual_total * hidden ..], 0);
+        }
+        const table = try cb.fromFloat32Shape(table_host, &.{ @intCast(table_rows), @intCast(hidden) });
+        defer cb.free(table);
+        const indices = try allocator.alloc(CT, layer_count);
+        defer allocator.free(indices);
+        var made: usize = 0;
+        defer for (indices[0..made]) |tensor| cb.free(tensor);
+        const index_host = try allocator.alloc(i32, total_rows);
+        defer allocator.free(index_host);
+        for (0..layer_count) |tap| {
+            const base: i32 = @intCast(tap * tap_rows);
+            var visual: i32 = 0;
+            for (mask, index_host) |is_visual, *out| {
+                if (is_visual) {
+                    out.* = base + visual;
+                    visual += 1;
+                } else out.* = base + @as(i32, @intCast(visual_total));
+            }
+            indices[tap] = (try cb.fromInt32Shape(index_host, &.{@intCast(total_rows)})) orelse return null;
+            made += 1;
+        }
+        const final_narrow = try allocator.alloc(i32, batch);
+        defer allocator.free(final_narrow);
+        for (final_narrow, final_rows) |*out, row| out.* = @intCast(row);
+        const finals = (try cb.fromInt32Shape(final_narrow, &.{@intCast(batch)})) orelse return null;
+        defer cb.free(finals);
+        const head_ids = try gpt_arch.qwen3RerankerHeadRows(cb);
+        const head_rows = (try cb.fromInt32Shape(&head_ids, &.{2})) orelse return null;
+        defer cb.free(head_rows);
+        const rows: gpt_arch.Qwen3VlDeepstackRows = .{ .table = table, .table_rows = table_rows, .indices = indices };
+        const decode_context = gpt_arch.DecodeContext{
+            .attention_mode = .full_recompute,
+            .total_sequence_len = seq_len,
+            .query_sequence_len = seq_len,
+            .kv_sequence_len = seq_len,
+            .mrope_positions = positions,
+            .mrope_positions_device = positions_ct,
+            .qwen3vl_visual_mask = mask,
+            .qwen3vl_deepstack_embeddings = deepstack,
+            .qwen3vl_deepstack_layer_count = layer_count,
+            .qwen3vl_deepstack_rows = &rows,
+        };
         const Forward = struct {
-            pipeline: *Pipeline,
-            embeddings: CT,
+            allocator: std.mem.Allocator,
+            cfg: gpt_arch.Config,
+            inputs: gpt_arch.RerankerDeviceInputs,
             batch: usize,
             seq_len: usize,
-            positions: []const u32,
-            mask: []const bool,
-            deepstack: []const f32,
-            layer_count: usize,
-            final_rows: []const i64,
+            decode_context: *const gpt_arch.DecodeContext,
 
-            pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
-                const rows = f.batch * f.seq_len;
-                const width: usize = @intCast(f.pipeline.gpt_config.hidden_size);
-                // The forward consumes its input rows; the caller keeps
-                // its own (a rerun reads them again).
-                const input = try backend.sliceRows2D(f.pipeline.allocator, f.embeddings, 0, rows, width);
-                return gpt_arch.qwen3VlRerankerLogitsFromMultimodalBatch(backend, f.pipeline.allocator, f.pipeline.gpt_config, input, f.batch, f.seq_len, f.positions, f.mask, f.deepstack, f.layer_count, f.final_rows);
-            }
-
-            pub fn discard(f: @This(), result: []f32) void {
-                f.pipeline.allocator.free(result);
+            pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
+                return gpt_arch.qwen3RerankerHeadLogits(backend, f.allocator, f.cfg, f.inputs, f.batch, f.seq_len, f.decode_context);
             }
         };
-        const forward = Forward{ .pipeline = self, .embeddings = embeddings, .batch = batch, .seq_len = seq_len, .positions = positions, .mask = mask, .deepstack = deepstack, .layer_count = layer_count, .final_rows = final_rows };
-        if ((self.config.planned orelse (cb.kind() == .metal)) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal)) {
-            var hasher = std.hash.Wyhash.init(0x71336d72);
-            hasher.update(std.mem.asBytes(&[_]usize{ batch, seq_len, hidden, self.gpt_config.num_hidden_layers, layer_count, @backingInt(cb.kind()) }));
-            if (try plan_mod.runOnceStreamedAdopting(self.allocator, cb.*, multimodalPlans(), hasher.final(), .hidden, Forward, forward)) |logits| return logits;
-        }
+        const forward = Forward{
+            .allocator = allocator,
+            .cfg = self.gpt_config,
+            .inputs = .{ .embeddings = embeddings, .final_rows = finals, .head_rows = head_rows, .host_final_rows = final_rows, .host_head_rows = head_ids },
+            .batch = batch,
+            .seq_len = seq_len,
+            .decode_context = &decode_context,
+        };
+        var replay_inputs: std.ArrayList(CT) = .empty;
+        defer replay_inputs.deinit(allocator);
+        try replay_inputs.appendSlice(allocator, &.{ embeddings, positions_ct, table });
+        try replay_inputs.appendSlice(allocator, indices);
+        try replay_inputs.appendSlice(allocator, &.{ finals, head_rows });
+        var hasher = std.hash.Wyhash.init(0x71336d72);
+        hasher.update(std.mem.asBytes(&[_]usize{ batch, seq_len, hidden, self.gpt_config.num_hidden_layers, layer_count, visual_total, @backingInt(cb.kind()) }));
         var direct = cb.*;
-        return forward.run(&direct);
+        const logits = if (planned)
+            (try plan_mod.runDetachedReplayable(cb.*, multimodalPlans(), hasher.final(), plan_mod.streamedReplayOptions(cb), Forward, forward, .{ .inputs = replay_inputs.items, .host = 0 })) orelse try forward.run(&direct)
+        else
+            try forward.run(&direct);
+        defer cb.free(logits);
+        return try gpt_arch.qwen3RerankerScores(cb, allocator, logits, batch);
     }
 
     fn prepareDocument(

@@ -33805,6 +33805,25 @@ fn mrope(
     return try mropeWithDevicePositions(self, input, token_count, head_dim, theta, freq_scale, positions_device, sections);
 }
 
+/// `mrope` over device positions (`[3 * token_count]` I32 or U32 words):
+/// no host copy, so a CUDA graph records it.
+fn mropeTensor(
+    ctx: *anyopaque,
+    input: CT,
+    token_count: usize,
+    head_dim: usize,
+    theta: f32,
+    freq_scale: f32,
+    positions: CT,
+    sections: [3]u32,
+) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const table = tensorFromCt(positions);
+    if (table.quant_type != null or table.dtype != .i32) return null;
+    if (table.elem_count != try checkedMul(3, token_count)) return error.InvalidShape;
+    return try mropeWithDevicePositions(self, input, token_count, head_dim, theta, freq_scale, table.buffer, sections);
+}
+
 fn mropeWithDevicePositions(
     self: *CudaCompute,
     input: CT,
@@ -35657,6 +35676,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .conv2d = &conv2d,
     .rope = &rope,
     .mrope = &mrope,
+    .mropeTensor = &mropeTensor,
     .visionNormRope = &gemma4VisionNormRope,
     .visionRope = &visionRope,
     .ropeScaled = &ropeScaled,
