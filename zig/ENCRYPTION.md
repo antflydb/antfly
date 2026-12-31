@@ -131,13 +131,18 @@ The auditor checks the original input digests, reparses the component
 log, and verifies all six drills in order. They cover migration,
 controller takeover, rolling QuePaxa enrollment, remote reads,
 standby promotion and rotation of a compacted QuePaxa catalog.
-The last drill requires distinct journals and snapshot envelopes
-on three voters. Each post-rotation snapshot receipt must match
-the one from its cold reopen. The oldest start time determines
-freshness. A `consistent` result preserves the original observation
-window. It
-cannot extend that window or qualify a changed binary, a different
-enrollment driver, partial results or a hosted deployment.
+The last drill runs two cases. Rolling rotation requires distinct
+journals and snapshot envelopes on three voters, with one matching
+cold receipt per voter. [Voter replacement](e2e/antfly/test_catalog_rebuild_recovery.py)
+replays an interrupted selector publication and changes the replacement
+voter’s keys. It must remount the encrypted volume and recover a committed
+prefix with each survivor in turn. The combined receipt must show two
+verified cases and one physical remount.
+
+The oldest start time determines freshness. A `consistent` result
+preserves the original observation window. It cannot extend that window
+or qualify a changed binary, a different enrollment driver, partial
+results or a hosted deployment.
 
 ### Who can read maintenance jobs
 

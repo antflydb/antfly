@@ -62,9 +62,50 @@ build for recovery exercises.
 The stripped Debug CLI `fcf2b598145e` built from `fb617bd79f` passed
 the compacted QuePaxa catalog test in 57.28 seconds. The drill rotated
 three independent voter envelopes at positions 290, 406 and 504, retried
-each rewrap and matched each receipt after a cold reopen. It included
-an encrypted APFS remount. The later change to catch up a lagging
+each rewrap and matched each receipt after a cold reopen on the mounted
+encrypted APFS volume. The later change to catch up a lagging
 survivor has separate coverage in the interrupted rebuild test.
+
+### Catalog, retirement and authorization checks
+
+All four v0.3.12 Raft verifier cases passed again with `fcf2b598145e`
+in 276.11 seconds. The CLI from `c7b9760dcc` (`8881eb6c477a`) exercised
+the strict local GCS and S3 routes against fake-gcs-server and MinIO.
+The two cases took 51.43 and 57.07 seconds respectively. Each observed
+53 requests to proxy `444fa098d770` over TLS 1.3 with
+`SecP384r1MLKEM1024` and an ML-DSA-87 fixture leaf. Provider connections
+and hosted identities remain unverified.
+
+A targeted stripped Debug run at `e9d0f32644` passed 134 tests across
+four invocations with zero skips and zero leaks. All twelve mandatory
+catalog and SQL recovery declarations were present. The cold SQL loss
+fixtures now supply the enrolled verifier and detached proof. Both
+missing and altered proofs are rejected. The release parser recognizes
+the adjacent module and declaration markers in `test.zig` test names.
+
+The CLI and embedded library at `590fc3c017` (`6dcabff527c1` and
+`c031eb84204b`) passed all 128 focused build steps including 47 native
+checks. On Darwin 27.0.0 arm64, the two catalog checks took 76.08 seconds
+together. The three rolling stops recovered through positions 268, 389
+and 487. In the separate [rebuild case](../../zig/e2e/antfly/test_catalog_rebuild_recovery.py),
+voter 2 had missed updates beyond position 202. All three rebuilt
+selectors covered position 253. The first cold quorum of voters 2 and
+3 read position 244. After another write, voters 1 and 3 read position
+333. The replacement image matched its rewrap digest after a physical
+APFS remount. The fixture reconstructs the interrupted state between
+selector publication and peer-generation enrollment on a stopped voter.
+A further 49.51-second run checked the specific denials for incorrect
+credentials and a foreign enrollment intent.
+
+Both live standby promotion tests for retained statement grants passed
+in 71.23 seconds. Both same-backend standby migrations passed in
+159.83 seconds with two encrypted APFS remounts. They checked a fresh
+read alongside the old token after replay, rewrap and promotion.
+The broad offline run passed 9,057 tests in 401.14
+seconds with deprecation warnings treated as errors. The later split
+between mount and remount evidence passed 685 focused checks. Separate
+encrypted QuePaxa runs uncovered HTTP 422 on allowed artifact vector
+and generated graph requests. Those paths need another live check.
 
 ### Earlier checkpoint
 
@@ -90,7 +131,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-172 engine regressions. They include separate 4,096-range proof recovery
+175 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -100,8 +141,10 @@ transfers, graph filters with row grants and active table replacement
 fences. The gates also cover voter journal and checkpoint publication,
 rewrap cleanup, graph denials at cutover, canceled point reads and
 native restore evidence across cold reopen. The sixth packaged drill
-covers encrypted catalog checkpoint rewrap on a fixed QuePaxa roster.
-It requires one verified post-rotation and cold-reopen receipt per voter.
+requires both rolling catalog rotation and encrypted voter replacement.
+Check the three cold receipts, the replacement disk remount, and quorum
+reads with each survivor separately. A mounted-only result cannot stand
+in for the replacement disk remount.
 The scale fixture bounds preparation validation to 256 KiB of
 scratch at 4,096 ranges. This limit applies to checking for duplicate
 groups and storage domains. The encoded commands, proof pages and retained
