@@ -729,6 +729,14 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(second["port_retries"], 1)
         self.assertEqual(second["attempted"], {"writer_0": 1, "writer_1": 1})
         self.assertEqual(second["observed"], {"writer_0": 1, "writer_1": 0})
+        for observation in (first, second):
+            self.assertEqual(
+                observation["write_failures"],
+                {
+                    "writer_0": {"status": 409, "body": "write outcome unknown"},
+                    "writer_1": {"error": "ConnectionResetError"},
+                },
+            )
 
     def test_independent_unknown_increments_read_each_key_without_replay(self):
         both = Barrier(2, timeout=5)
@@ -768,6 +776,10 @@ class ComparisonTests(unittest.TestCase):
         )
         for d in diagnostics:
             self.assertEqual(d["attempted"], {"count": 1})
+            self.assertEqual(
+                d["write_failures"],
+                {"count": {"status": 409, "body": "write outcome unknown"}},
+            )
 
     def test_failed_read_before_cut_keeps_original_error(self):
         process = Mock()

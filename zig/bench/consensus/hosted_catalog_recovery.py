@@ -1608,10 +1608,22 @@ def write_failure_evidence(path):
     return evidence
 
 
+class UnconfirmedWriteResponse(AssertionError):
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body[:256].decode(errors="replace")
+        super().__init__(status, self.body)
+
+
 class UnconfirmedIncrement(AssertionError):
     def __init__(self, client, count, reason):
         self.client = client
         self.count = count
+        self.failure = (
+            {"status": reason.status, "body": reason.body}
+            if isinstance(reason, UnconfirmedWriteResponse)
+            else {"error": type(reason).__name__}
+        )
         super().__init__(f"writer_{client} increment {count} unconfirmed: {reason}")
 
 
@@ -1673,12 +1685,17 @@ def read_cold_receipt(uri, deadline, *, reader):
     )
 
 
-def report_unconfirmed_increments(readers, key, expected, deadline):
+def report_unconfirmed_increments(readers, key, expected, failures, deadline):
     # Each writer has at most one outstanding increment. Observing its new
     # count proves visibility. An older count cannot rule out a later commit.
     for reader in readers:
         uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
-        evidence = {"reader": reader, "key": key, "attempted": expected}
+        evidence = {
+            "reader": reader,
+            "key": key,
+            "attempted": expected,
+            "write_failures": failures,
+        }
         try:
             # The same local port exhaustion can affect the diagnostic GET.
             for attempt in range(31):
@@ -1797,7 +1814,8 @@ def measure_public_mixed_rows(
                 retries[reason] += 1
                 time.sleep(min(delay, max(0, deadline - time.monotonic())))
                 continue
-            assert status == 201, (status, body)
+            if status != 201:
+                raise UnconfirmedWriteResponse(status, body)
             result = json.loads(body)
             assert result["status"] == "committed", result
             return result, retries
@@ -1990,16 +2008,20 @@ def measure_public_mixed_rows(
         except Exception:
             wait(futures)
             attempts = {}
+            failures = {}
             for future in futures:
                 if isinstance(err := future.exception(), UnconfirmedIncrement):
                     key, _ = assignments[err.client]
                     field = f"writer_{err.client}" if contended else "count"
                     attempts.setdefault(key, {})[field] = err.count
+                    failures.setdefault(key, {})[field] = err.failure
             # Bound diagnostics across all independent keys as well as all
             # readers. They cannot turn the original failure into a success.
             deadline = time.monotonic() + 60
             for key, expected in attempts.items():
-                report_unconfirmed_increments(readers, key, expected, deadline)
+                report_unconfirmed_increments(
+                    readers, key, expected, failures[key], deadline
+                )
             raise
         data_finished = time.monotonic_ns()
         catalog_results = [future.result() for future in catalog_futures]
