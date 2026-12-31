@@ -183,6 +183,7 @@ from recovery.standby_seed import SEEDS
 from recovery.snapshots import (
     EBS,
     GCP_DISK,
+    HISTORY_MANIFEST,
     VAULTS,
     MountedGenerations,
     SnapshotPaths,
@@ -1113,9 +1114,10 @@ def inventory_walk_conflicts(bindings, conflicts):
         for key in bindings
         if isinstance(key, tuple) and key[0] == "retained_absence"
     }
-    archives = any(
-        isinstance(key, tuple) and key[0] == "archive_walk" for key in bindings
-    )
+    families = {key[0] for key in bindings if isinstance(key, tuple)}
+    archives = "archive_walk" in families
+    transfers = "raft_transfer_tree" in families
+    journals = "directory_walk" in families or "quepaxa_walk" in families
     for key, digest in bindings.items():
         if not isinstance(key, tuple):
             continue
@@ -1137,10 +1139,25 @@ def inventory_walk_conflicts(bindings, conflicts):
                 if walk in bindings and path not in bindings[walk]:
                     yield walk
                     yield key
-        elif key[0] in ("retained_path", "retained_envelope") and (absent or archives):
+        elif key[0] in ("retained_path", "retained_envelope"):
             # An absent root cannot contain a live generation. A separate
             # absence binding keeps this check independent of report order.
             path = key[1]
+            # Complete walks own their reserved names regardless of how
+            # another scope classified a detached or archived copy.
+            if journals:
+                for member in quepaxa_siblings.controls(path):
+                    walk = ("quepaxa_walk", quepaxa_siblings.control_group(member))
+                    if walk in bindings and path not in bindings[walk]:
+                        yield walk
+                        yield key
+                    for parent in member.parents:
+                        walk = ("directory_walk", parent)
+                        if walk in bindings and path not in bindings[walk]:
+                            yield walk
+                            yield key
+            if not (absent or archives or transfers):
+                continue
             for parent in (path, *path.parents):
                 if parent in absent:
                     yield ("retained_absence", parent)
@@ -1149,6 +1166,11 @@ def inventory_walk_conflicts(bindings, conflicts):
                 if archives and walk in bindings and path not in bindings[walk]:
                     yield walk
                     yield key
+                if transfers:
+                    walk = ("raft_transfer_tree", parent)
+                    if walk in bindings and (path, digest) not in bindings[walk]:
+                        yield walk
+                        yield key
         elif key[0] == "retained_absence":
             # Native wrappers can be known only through their repository.
             path = key[1]
@@ -1930,6 +1952,7 @@ def match_local_inventory(
             )
         )
     controls, members = [], []
+    journal_files = {}
     for item in expected:
         row = copies[item["ref"]]
         destroyed = item.get("disposition") == "destroyed"
@@ -1960,6 +1983,7 @@ def match_local_inventory(
             )
         if destroyed:
             continue
+        bindings.extend(history_bindings(item, row))
         if item["format"] == "directory_key":
             path = Path(os.path.abspath((inventory_dir or Path()) / item["path"]))
             # Replay the authenticated mount policy against the independent
@@ -1976,6 +2000,15 @@ def match_local_inventory(
                 bindings.append(
                     (("directory_mount", path), retained_copy_identity(row))
                 )
+                # A WAL's selector, snapshot and archive manifest also
+                # occupy physical paths independently of the WAL key.
+                for member, digest in quepaxa_siblings.control_files(path, row):
+                    journal_files.setdefault(path, set()).add(member)
+                    bindings.append((("retained_path", member), digest))
+                if "quepaxa_history" in row:
+                    manifest = path.parent.parent / HISTORY_MANIFEST
+                    digest = row["quepaxa_history"]["manifest_sha256"]
+                    bindings.append((("retained_path", manifest), digest))
             if retained_only_refs is not None and retained_only(item, path):
                 retained_only_refs.add(item["ref"])
         if raft_packages is not None:
@@ -2052,7 +2085,6 @@ def match_local_inventory(
         # Collapse repeated segment references without dropping distinct
         # claims about the same envelope or the history of its voter.
         directory_claims.update(directory_bindings(item, row))
-        bindings.extend(history_bindings(item, row))
 
     bindings.extend(directory_claims)
     if inventory_dir is not None:
@@ -2067,12 +2099,19 @@ def match_local_inventory(
         packages_by_wal = {} if raft_packages is not None else None
         scopes = directory_scope_members(roots, inventory_dir, expected)
         claims = quepaxa_siblings.walks(inventory_dir, expected, roots)
+        groups = set()
         for root, coverage in zip(roots, coverage_rows, strict=True):
             if root in claims:
                 digest, paths = claims[root]
                 if coverage.get(quepaxa_siblings.FIELD) != digest:
                     raise ValueError("QuePaxa sibling coverage differs from inventory")
-                bindings.append((("quepaxa_walk", root.parent), paths))
+                # A group walk also observes incoming epochs before they
+                # have a WAL. Only the audited images and selectors can
+                # occupy reserved names, including on a detached disk.
+                if root.parent not in groups:
+                    groups.add(root.parent)
+                    files = quepaxa_siblings.covered_files(paths, journal_files)
+                    bindings.append((("quepaxa_walk", root.parent), files))
             elif quepaxa_siblings.FIELD in coverage:
                 raise ValueError("unexpected QuePaxa sibling coverage")
             members_in_root = scopes[root]
@@ -2102,7 +2141,8 @@ def match_local_inventory(
                     )
                 # The same root must have the same membership. Nested walks
                 # may cover a subset, but must agree on every shared file.
-                bindings.append((("directory_walk", root), frozenset(envelopes)))
+                files = quepaxa_siblings.covered_files(envelopes, journal_files)
+                bindings.append((("directory_walk", root), files))
             if require_voter_controls:
                 for family in VOTER_CONTROL_FAMILIES:
                     refs = check_voter_controls(

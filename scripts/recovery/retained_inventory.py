@@ -1572,22 +1572,28 @@ class RaftSnapshotIndex:
         self.active_refs = set()
 
     def register(self, base, item):
-        # Inner-only transfers cannot substitute for an encrypted WAL's
-        # checkpoint, even if a separate audit names the same voter path.
-        if item["format"] not in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
+        # Only a WAL-bound snapshot can occupy its tree. A detached archive
+        # or envelope at the same physical location must not bypass the
+        # one-audit-per-WAL rule by reporting a different format. Disposable
+        # caches use host-local path namespaces, as in retained_path_bindings.
+        if item["format"] == "lake_cache_key":
             return
-        path = Path(os.path.abspath(base / item["path"]))
-        directory = (
-            path.parent.parent if path.parent.name == "retained" else path.parent
-        )
-        if directory.name == "snapshots":
-            self.locations.setdefault(directory, set()).add(item["ref"])
-            if directory == path.parent and item["format"] == "raft_snapshot":
+        for field in ("path", "envelope"):
+            name = item.get(field)
+            if not isinstance(name, str):
+                continue
+            path = Path(os.path.abspath(base / name))
+            if "snapshots" not in path.parts:
+                continue
+            for directory in (path, *path.parents):
+                if directory.name == "snapshots":
+                    self.locations.setdefault(directory, set()).add(item["ref"])
+            if item["format"] == "raft_snapshot" and path.parent.name == "snapshots":
                 self.active_refs.add(item["ref"])
 
     def validate(self, scope, paths, base, locations):
         for ref, path in paths.items():
-            envelope = base / path
+            envelope = Path(os.path.abspath(base / path))
             if envelope.parts[-3:] != ("raft-log", "state-wal", "directory.key"):
                 continue
             directory = envelope.parents[2] / "snapshots"
