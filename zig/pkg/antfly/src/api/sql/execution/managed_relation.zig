@@ -1658,6 +1658,24 @@ fn takeShardKeys(remaining: *[]const []const u8, start: []const u8, end: ?[]cons
     return keys[0..count];
 }
 
+fn checkRangeConditionBytes(conditions: []const range_wire.Request.Condition) !void {
+    var bytes: usize = 0;
+    for (conditions) |condition| {
+        bytes +|= condition.column.len;
+        if (condition.value == .string) bytes +|= condition.value.string.len;
+        if (bytes > range_wire.max_request_bytes) return error.SqlProgramLimitExceeded;
+    }
+    // Large plain strings may fit despite the conservative escaping bound.
+    // Reject oversized conditions before allocating a serialized request.
+    // Client.exchange checks the full envelope, including each shard's grant.
+    if (bytes > public_request_hint_bytes) {
+        var scratch: [1024]u8 = undefined;
+        var count = std.Io.Writer.Discarding.init(&scratch);
+        try std.json.Stringify.value(conditions, .{}, &count.writer);
+        if (count.fullCount() > range_wire.max_request_bytes) return error.SqlProgramLimitExceeded;
+    }
+}
+
 fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, entry: catalog.StatementScan, expected_revision: ?u64) !*Range {
     if (entry.request.include_primary_digest or root.managed_point_write != null) return error.UnsupportedSqlExecution;
     const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
@@ -1697,6 +1715,7 @@ fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_serve
     if (expected_revision) |revision| {
         if (range.admitted.plan().catalog_revision != revision) return error.CatalogGenerationChanged;
     }
+    if (entry.request.conditions.len > 256) return error.SqlProgramLimitExceeded;
     const conditions = try alloc.alloc(range_wire.Request.Condition, entry.request.conditions.len);
     defer alloc.free(conditions);
     for (entry.request.conditions, conditions) |condition, *slot| {
@@ -1717,6 +1736,7 @@ fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_serve
             },
         };
     }
+    try checkRangeConditionBytes(conditions);
     const shards = range.admitted.plan().shards;
     const lower = range.admitted.input.lower;
     const upper = range.admitted.input.upper;
@@ -1863,13 +1883,16 @@ fn physicalScan(a: A, entry: catalog.StatementScan) !catalog.StatementScan {
     return scan;
 }
 
-// A retained equality range can evaluate the public conjunction on the
-// owner's snapshot before opening any protected cells. Keep plain points
-// and predicates outside the range wire limits on the point protocol.
-fn filterBeforeDecryption(entry: catalog.StatementScan) bool {
-    const conditions = entry.request.conditions;
-    return entry.table.managed_private_projections.len != 0 and conditions.len != 0 and fitsPublicRequest(conditions, &.{});
+// A point opens protected cells before the coordinator can apply conditions.
+// Keep the public conjunction on the snapshot owner even when the request
+// is too large to encode. Such a read must fail before opening any cells.
+fn requiresRange(entry: catalog.StatementScan, mutation_preimage: bool) bool {
+    return entry.request.primary_key == null or
+        (!mutation_preimage and entry.table.managed_private_projections.len != 0 and entry.request.conditions.len != 0);
 }
+
+// Reserve space for JSON escaping, route, grant and typed condition metadata.
+const public_request_hint_bytes = range_wire.max_request_bytes / 12;
 
 fn fitsPublicRequest(conditions: []const catalog.Condition, keys: []const []const u8) bool {
     if (conditions.len > 256) return false;
@@ -1884,8 +1907,7 @@ fn fitsPublicRequest(conditions: []const catalog.Condition, keys: []const []cons
             else => return false,
         };
     }
-    // Reserve space for JSON escaping, route, grant and typed condition metadata.
-    return bytes <= range_wire.max_request_bytes / 12;
+    return bytes <= public_request_hint_bytes;
 }
 
 /// Capture every participating shard before confirming any of them. The
@@ -2003,7 +2025,7 @@ fn open(root: *Adapter, a: A, logical: catalog.StatementScan) !catalog.Statement
     const mutation_preimage = try validateScan(root, logical);
     const request = logical.request;
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;
-    if (request.primary_key == null or (!mutation_preimage and filterBeforeDecryption(logical))) {
+    if (requiresRange(logical, mutation_preimage)) {
         const range = try retainRange(root, a, identity, logical, null);
         errdefer Range.close(range);
         try confirmRange(range);
@@ -2781,6 +2803,81 @@ test "managed page delivery checks the current Execute even at EOF and releases 
     request.active = null;
     try std.testing.expectError(error.SqlStatementSnapshotRequired, Range.next(&range, std.testing.allocator, 1));
     try std.testing.expectEqual(2, check.calls);
+}
+
+test "managed point keeps oversized public filters on the owner before decryption" {
+    const t = std.testing;
+    const a = t.allocator;
+    const operand = try a.alloc(u8, public_request_hint_bytes * 3);
+    defer a.free(operand);
+    @memset(operand, 'x');
+    var scan: catalog.StatementScan = .{
+        .table = .{
+            .id = 7,
+            .physical_name = "table:7",
+            .schema_version = 1,
+            .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+            .managed_private_columns = &.{"notes"},
+            .managed_private_projections = &.{"notes"},
+            .columns = &.{
+                .{ .name = "notes", .path = "notes", .type = .bytea },
+                .{ .name = "status", .path = "status", .type = .string },
+            },
+        },
+        .request = .{ .fields = &.{"notes"}, .limit = 1, .primary_key = "a" },
+    };
+    try t.expect(!requiresRange(scan, false));
+    scan.request.conditions = &.{.{ .column = "status", .op = .eq, .value = .{ .string = "active" } }};
+    try t.expect(requiresRange(scan, false));
+    var public = scan;
+    public.table.managed_private_projections = &.{};
+    public.request.fields = &.{"status"};
+    try t.expect(!requiresRange(public, false));
+    public.request.primary_key = null;
+    try t.expect(requiresRange(public, false));
+
+    scan.request.conditions = &.{.{ .column = "status", .op = .eq, .value = .{ .string = operand } }};
+    try t.expect(!fitsPublicRequest(scan.request.conditions, &.{}));
+    try t.expect(requiresRange(scan, false));
+    const ranged = try physicalScan(a, try asRange(scan));
+    const bounds = ranged.request.managed_primary_bounds;
+    try t.expect(bounds.lower.?.inclusive and bounds.upper.?.inclusive);
+    try t.expectEqualStrings("a", bounds.lower.?.key);
+    try t.expectEqualStrings("a", bounds.upper.?.key);
+    const filter = ranged.request.conditions[0];
+    const wire = [_]range_wire.Request.Condition{.{ .column = filter.column, .op = .eq, .value = filter.datum().value }};
+    try checkRangeConditionBytes(&wire);
+
+    // A control character takes six bytes on the wire. These operands have
+    // identical input lengths but only the first fits the retained open.
+    @memset(operand, 1);
+    try t.expect(requiresRange(scan, false));
+    try t.expectError(error.SqlProgramLimitExceeded, checkRangeConditionBytes(&wire));
+}
+
+test "managed point mutation preimages retain the dedicated point protocol" {
+    var adapter: Adapter = undefined;
+    adapter.active_transaction = null;
+    adapter.staged = null;
+    adapter.read_requirements = .{};
+    var scan: catalog.StatementScan = .{
+        .table = .{
+            .id = 7,
+            .physical_name = "table:7",
+            .schema_version = 1,
+            .storage_mode = .relational,
+            .columns = &.{.{ .name = "status", .path = "status", .type = .string }},
+        },
+        .request = .{ .fields = &.{"status"}, .limit = 1, .primary_key = "a", .include_primary_digest = true },
+    };
+    for ([_]PointWrite{ .update, .delete }) |operation| {
+        adapter.managed_point_write = operation;
+        scan.request.conditions = &.{};
+        const preimage = try validateScan(&adapter, scan);
+        try std.testing.expect(preimage and !requiresRange(scan, preimage));
+        scan.request.conditions = &.{.{ .column = "status", .op = .eq, .value = .{ .string = "active" } }};
+        try std.testing.expectError(error.UnsupportedSqlExecution, validateScan(&adapter, scan));
+    }
 }
 
 test "managed point admits work at capture and charges hits and misses" {
