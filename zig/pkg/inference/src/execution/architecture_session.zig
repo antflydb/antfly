@@ -2999,6 +2999,10 @@ const ArchSession = struct {
     /// A planned forward needed an entry plans cannot represent: this
     /// model's requests run eagerly from then on.
     plans_unsupported: std.atomic.Value(bool) = .init(false),
+    /// The dev CLI's `whisper transcribe --encoder eager|planned` arms: the
+    /// Whisper encoder on the backend directly, or through its plan on any
+    /// backend (CUDA's default stays eager until it is no slower).
+    whisper_encoder_route: WhisperEncoderRoute = .default,
     model_lifetime: Session.ModelLifetime = .{ .owner = undefined, .destroy_fn = archClose, .destroy_with_boundary_fn = archCloseWithBoundary, .quiesce_fn = archQuiesce },
     // Independent of the model execution lane: preparation can overlap model
     // work. Session close follows worker shutdown, like the borrowed device.
@@ -5382,6 +5386,15 @@ pub fn getWhisperConfig(session: Session) ?whisper_mod.Config {
         .whisper => |cfg| cfg,
         else => null,
     };
+}
+
+/// The qualification arms of the dev CLI (`whisper transcribe --encoder
+/// eager|planned`). False when the session is not an architecture session.
+pub fn setWhisperEncoderRoute(session: Session, route: WhisperEncoderRoute) bool {
+    if (session.vtable != &arch_vtable) return false;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    self.whisper_encoder_route = route;
+    return true;
 }
 
 pub fn getFlorenceConfig(session: Session) ?florence_mod.Config {
@@ -8602,8 +8615,14 @@ fn runDeciderReadout(
 /// ms on large-v3-turbo with the same transcripts (docs/design/inference/
 /// plan-execution.md, "Whisper encoder on native plans").
 fn whisperEncoderPlanned(self: *const ArchSession) bool {
-    return (self.backend_type == .native or self.backend_type == .metal) and plan_mod.requested();
+    return switch (self.whisper_encoder_route) {
+        .eager => false,
+        .planned => plan_mod.requested(),
+        .default => (self.backend_type == .native or self.backend_type == .metal) and plan_mod.requested(),
+    };
 }
+
+pub const WhisperEncoderRoute = enum { default, eager, planned };
 
 /// Whisper's encoder through a plan kept between requests (one per input
 /// shape), its output detached back to `cb`: the forward is ComputeBackend
