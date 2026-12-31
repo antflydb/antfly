@@ -24,6 +24,17 @@ const writes_mod = @import("../api/table_write_source.zig");
 const db_types = @import("../storage/db/types.zig");
 const A = std.mem.Allocator;
 
+// A missing control row is an observed absence. Version zero checks it at
+// prepare and turns a concurrent creator into a revision conflict. A SQL
+// unique-key reservation requires a different producer and policy binding.
+fn controlPredicate(expected: ?service.Row) db_types.TransactionVersionPredicate {
+    return .{
+        .key = "control",
+        .expected_version = if (expected) |row| row.version else 0,
+        .expected_content_digest = if (expected) |row| row.digest else null,
+    };
+}
+
 // Memory policy rows may be objects, scalars, or arrays. Storage adapters own
 // one versioned object envelope so routed NDJSON never flattens policy values.
 fn encodeRow(a: A, json: []const u8) ![]const u8 {
@@ -310,16 +321,15 @@ pub const Routed = struct {
         for (changes) |change| {
             if (change.json) |json| try writes.append(a, .{ .key = change.key, .value = try encodeChange(a, change.key, json) }) else try deletes.append(a, change.key);
         }
+        // This adapter constructs the control CAS and every row itself.
+        // Carry that provenance through both interactive and owned commits.
+        // A participant must never infer it from the physical table name.
         const tables = [_]transaction.TableCommitRequest{.{
+            .source_producer = .ordinary,
             .table_name = self.table,
             .writes = writes.items,
             .deletes = deletes.items,
-            .predicates = &.{.{
-                .key = "control",
-                .expected_version = if (expected) |row| row.version else 0,
-                .expected_content_digest = if (expected) |row| row.digest else null,
-                .unique_absence = expected == null,
-            }},
+            .predicates = &.{controlPredicate(expected)},
         }};
         const sync_level = ProjectionCommit.classify(changes).level();
         const result = (if (self.transaction_committer) |committer|
@@ -451,7 +461,13 @@ pub fn Native(comptime DB: type) type {
                 if (change.json) |json| try writes.append(a, .{ .key = change.key, .value = try encodeChange(a, change.key, json) }) else try deletes.append(a, change.key);
             }
             const publication = ProjectionCommit.classify(changes);
-            self.db.batch(.{ .writes = writes.items, .deletes = deletes.items, .sync_level = publication.level(), .predicates = &.{.{ .key = "control", .expected_version = if (expected) |row| row.version else 0, .expected_content_digest = if (expected) |row| row.digest else null, .unique_absence = expected == null }} }) catch |err| switch (err) {
+            self.db.batch(.{
+                .source_producer = .ordinary,
+                .writes = writes.items,
+                .deletes = deletes.items,
+                .sync_level = publication.level(),
+                .predicates = &.{controlPredicate(expected)},
+            }) catch |err| switch (err) {
                 error.VersionConflict, error.IntentConflict => return error.MemoryRevisionConflict,
                 else => return err,
             };
@@ -485,6 +501,18 @@ const ProjectionCommit = enum {
         return if (self == .none) .write else .full_index;
     }
 };
+
+test "capi native memory control CAS guards observed absence and exact revisions" {
+    const initial = controlPredicate(null);
+    try std.testing.expectEqualStrings("control", initial.key);
+    try std.testing.expectEqual(@as(u64, 0), initial.expected_version);
+    try std.testing.expect(initial.expected_content_digest == null and !initial.unique_absence);
+    const digest: [32]u8 = @splat(9);
+    const next = controlPredicate(.{ .key = "control", .json = "{}", .version = 8, .digest = digest });
+    try std.testing.expectEqual(@as(u64, 8), next.expected_version);
+    try std.testing.expectEqual(digest, next.expected_content_digest.?);
+    try std.testing.expect(!next.unique_absence);
+}
 
 test "capi native memory readiness markers follow the branch projection barrier" {
     const marker: service.Change = .{ .key = "entity-semantic-branch/branch/entity-semantic-index", .json = "{}" };
