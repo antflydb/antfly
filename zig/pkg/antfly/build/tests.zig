@@ -4075,6 +4075,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HTTP connection record",
         "HTTP connection DISCARD",
         "HTTP connection directory",
+        "HTTP connection pgwire notification identity",
+        "pgwire notification bind resolves lost replies",
         "HTTP connection recovers",
         "remote transaction sessions share commits",
         "remote transaction compare retries only a proven refusal",

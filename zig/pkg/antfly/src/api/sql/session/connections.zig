@@ -413,33 +413,60 @@ pub fn createControlled(store: *transactions.DurableSessionStore, registry: *tra
 
 /// A fresh socket may lose the response to the initial enrollment compare.
 /// Recover only its exact idle record, owner and directory entry from a
-/// single authoritative read. No new proposal, fallback or extension of the
-/// socket deadline is allowed. Later commands have separate receipts.
+/// single authoritative cut. A failed read can be reopened under the
+/// original deadline. Later commands have separate receipts.
 pub fn createWire(store: *transactions.DurableSessionStore, value: record.Record, now_ms: u64, context: RoutingContext) !void {
     if (value.wire_epoch == null or value.durable_http or value.notification_pid != null or value.notification_listen_seen) return error.InvalidSqlConnection;
     try context.ensureActive();
     _ = mutateControlled(store, .{ .create = value }, value.principal, value.owner_node_id, now_ms, context) catch |err| {
         if (err != error.SessionWriteOutcomeUnknown) return err;
-        const backend = switch (store.backend) {
-            .docstore => return err,
-            .runtime => |runtime| runtime,
-        };
-        var txn = beginWireConfirmation(store, backend, value.id, context) catch return err;
-        defer txn.abort();
-        if (!(confirmWireCreation(&txn, store.alloc, value) catch false)) return err;
-        context.ensureActive() catch return err;
-        if (@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms >= value.expires_at_ms) return err;
+        if (!confirmedWireMutation(store, value, context, .create)) return err;
         return;
     };
 }
 
-// A lost response is recoverable only from the exact command, record,
-// owner and directory at one cut. No second proposal is made here.
-fn beginWireConfirmation(store: *transactions.DurableSessionStore, backend: *erased.Store, id: [32]u8, context: RoutingContext) !erased.ReadTxn {
+const WireMutation = union(enum) { create, bind: i32 };
+
+// A leadership change can interrupt both a compare reply and the first
+// receipt read. Retry only an unavailable observation. A missing, divergent
+// or expired record leaves the original outcome unknown.
+fn confirmedWireMutation(store: *transactions.DurableSessionStore, prior: record.Record, context: RoutingContext, mutation: WireMutation) bool {
+    const backend = switch (store.backend) {
+        .docstore => return false,
+        .runtime => |runtime| runtime,
+    };
+    return observeWireReceipt(context, wireMutationAtCut, .{ store, backend, prior, context, mutation });
+}
+
+/// A probe must be read-only. Reopen the entire proof after a transient
+/// read error. A completed observation, including absence, is definitive
+/// for this attempt and never grants permission to replay the mutation.
+pub fn observeWireReceipt(context: RoutingContext, comptime probe: anytype, args: anytype) bool {
+    const attempts = 8;
+    for (0..attempts) |attempt| {
+        context.ensureActive() catch return false;
+        const exact = @call(.auto, probe, args) catch |err| {
+            if (attempt + 1 == attempts or !@import("command_producer.zig").retryHandoffRead(err)) return false;
+            continue;
+        };
+        context.ensureActive() catch return false;
+        return exact;
+    }
+    return false;
+}
+
+fn wireMutationAtCut(store: *transactions.DurableSessionStore, backend: *erased.Store, prior: record.Record, context: RoutingContext, mutation: WireMutation) !bool {
+    const id = prior.id;
     const ownership = try @import("../execution/resource_routing.zig").ownershipKey(.connection, &id);
-    return store.beginRoutingReadForKeys(backend, context, &.{
+    var txn = try store.beginRoutingReadForKeys(backend, context, &.{
         &@import("command_producer.zig").sourceKey(id), &(try record.key(&id)), &ownership, directory_key,
     });
+    defer txn.abort();
+    const exact = try switch (mutation) {
+        .create => confirmWireCreation(&txn, store.alloc, prior),
+        .bind => |pid| confirmWireNotification(&txn, store.alloc, prior, pid, context.sql_command_fence orelse return false),
+    };
+    return exact and @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms < prior.expires_at_ms;
 }
 
 fn confirmWireCreation(txn: anytype, a: std.mem.Allocator, expected: record.Record) !bool {
@@ -457,14 +484,7 @@ pub fn bindWireNotification(store: *transactions.DurableSessionStore, prior: rec
     const action: Action = .{ .notification_identity = .{ .id = prior.id, .generation = prior.generation, .sender_pid = sender_pid } };
     _ = mutateMode(store, action, prior.principal, prior.owner_node_id, now_ms, .{ .fence = fence, .context = context }) catch |err| {
         if (err != error.SessionWriteOutcomeUnknown) return err;
-        const backend = switch (store.backend) {
-            .docstore => return err,
-            .runtime => |runtime| runtime,
-        };
-        var txn = beginWireConfirmation(store, backend, prior.id, context) catch return err;
-        defer txn.abort();
-        if (!(confirmWireNotification(&txn, store.alloc, prior, sender_pid, fence) catch false)) return err;
-        context.ensureActive() catch return err;
+        if (!confirmedWireMutation(store, prior, context, .{ .bind = sender_pid })) return err;
         return true;
     };
     return false;
@@ -1564,6 +1584,7 @@ const ConnectionCompareHost = struct {
     proposals: usize = 0,
     lose_reply: bool = false,
     lose_before_apply: bool = false,
+    confirmation_fault: ?struct { err: anyerror, remaining: usize, armed: bool = false } = null,
     reads: usize = 0,
     read_deadline: ?u64 = null,
     proposal_deadline: ?u64 = null,
@@ -1571,6 +1592,12 @@ const ConnectionCompareHost = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         self.reads += 1;
         self.read_deadline = context.deadline_ns;
+        if (self.confirmation_fault) |*fault| {
+            if (fault.armed and fault.remaining != 0) {
+                fault.remaining -= 1;
+                return fault.err;
+            }
+        }
         return self.physical.beginRead();
     }
     fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
@@ -1610,7 +1637,10 @@ const ConnectionCompareHost = struct {
             break :blk ok;
         };
         if (!applied) self.rejected += 1;
-        if (self.lose_reply) return error.TestLostReply;
+        if (self.lose_reply) {
+            if (self.confirmation_fault) |*fault| fault.armed = true;
+            return error.TestLostReply;
+        }
         return applied;
     }
 };
@@ -1735,7 +1765,9 @@ test "HTTP connection pgwire notification identity recovers only the exact PID a
     // same ticket. Its lost reply must be reconciled without a third edit.
     host.reject_next = 1;
     host.lose_reply = true;
+    host.confirmation_fault = .{ .err = error.ReadIndexTimeout, .remaining = 2 };
     try std.testing.expect(try bindWireNotification(&store, value, 42, now, context));
+    try std.testing.expectEqual(0, host.confirmation_fault.?.remaining);
     try std.testing.expectEqual(before + 3, host.proposals);
     try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
     var txn = try logical.beginRead();
@@ -1786,7 +1818,9 @@ test "HTTP connection recovers only an exact committed pgwire startup after a lo
         .namespace = "public",
     };
     const context: RoutingContext = .{ .deadline_ns = std.math.maxInt(u64) };
+    host.confirmation_fault = .{ .err = error.QuorumUnavailable, .remaining = 2 };
     try createWire(&store, value, now, context);
+    try std.testing.expectEqual(0, host.confirmation_fault.?.remaining);
     try std.testing.expectEqual(@as(usize, 1), host.proposals);
     try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
     {
@@ -1831,6 +1865,19 @@ test "HTTP connection recovers only an exact committed pgwire startup after a lo
             try std.testing.expectError(error.SessionWriteOutcomeUnknown, createWire(&store, raced, now, context));
         }
         try std.testing.expectEqual(before + 2, host.proposals);
+        try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+    }
+    // An exhausted or non-transient probe preserves uncertainty. Neither
+    // situation permits another compare, even when the write took effect.
+    for ([_]anyerror{ error.NotLeader, error.Canceled, error.CorruptRecord }, 0..) |err, i| {
+        var pending = value;
+        pending.id = routing.encode(7, @splat(@intCast(7 + i)));
+        host.confirmation_fault = .{ .err = err, .remaining = 12 };
+        defer host.confirmation_fault = null;
+        const before = host.proposals;
+        try std.testing.expectError(error.SessionWriteOutcomeUnknown, createWire(&store, pending, now, context));
+        try std.testing.expectEqual(before + 1, host.proposals);
+        try std.testing.expectEqual(@as(usize, if (err == error.NotLeader) 4 else 11), host.confirmation_fault.?.remaining);
         try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
     }
     {

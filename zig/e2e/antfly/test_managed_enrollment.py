@@ -5760,7 +5760,14 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         )
 
     def connect(node_id, user="admin", password=AUTH_BOOTSTRAP_PASSWORD):
-        return _connect_after_publication(open_session, node_id, user, password)
+        offsets = _managed_log_offsets(cluster)
+        try:
+            return _connect_after_publication(open_session, node_id, user, password)
+        except psycopg.OperationalError as exc:
+            # The encrypted volume is detached at teardown. Keep the phase
+            # and error class without copying credentials or signed tickets.
+            exc.add_note(_managed_checkpoint_diagnostics(cluster, offsets))
+            raise
 
     origin = cluster.current_metadata_worker_id()
 
