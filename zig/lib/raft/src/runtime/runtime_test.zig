@@ -4034,6 +4034,99 @@ test "multi raft learner retries do not rematerialize an immutable checkpoint ab
     try t.expectEqual(0, host.metricsSnapshot().snapshot_compaction_failures);
 }
 
+test "multi raft replacement retains the voter suffix through a newer checkpoint and restart" {
+    const t = std.testing;
+    const id = 26;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = t.allocator, .async_begin = true, .release_compaction = false };
+    defer storage.deinit();
+    try storage.registerStore(id, &store);
+    var apply = ApplyRecorder{ .alloc = t.allocator };
+    const cfg = runtime.RuntimeConfig{ .applied_log_retained_entries = 1, .applied_log_compaction_min_interval_entries = 32 };
+    const hooks = runtime.RuntimeHooks{ .group_storage = storage.iface(), .state_machine = apply.iface() };
+    var changes = [_]core.types.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 2 }};
+    const cut = 2;
+    var term: u64 = undefined;
+    {
+        var host = runtime.MultiRaft.init(t.allocator, cfg, hooks);
+        defer host.deinit();
+        try addSingleNodeGroup(&host, id, &store, true);
+        try host.campaignGroup(id);
+        _ = try drainGroup(&host, id);
+        const grp = host.group(id).?;
+        try host.propose(id, "last reporter cut");
+        _ = try drainGroup(&host, id);
+        try t.expectEqual(cut, grp.status().applied_index);
+        term = grp.status().hard.current_term;
+        try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, grp.status().conf_state, cut));
+        try host.propose(id, "missed write");
+        _ = try drainGroup(&host, id);
+        try host.proposeConfChangeV2(id, .{ .changes = &changes });
+        _ = try drainGroup(&host, id);
+        try host.propose(id, "later write");
+        _ = try drainGroup(&host, id);
+        const conf = grp.status().conf_state;
+        try t.expectEqual(5, grp.status().applied_index);
+        try grp.admitLearnerSnapshotTransfer(term, conf, cut);
+        try grp.admitLearnerSnapshotTransfer(term, conf, cut);
+        try t.expectError(error.SnapshotRetentionConflict, grp.admitLearnerSnapshotTransfer(term, conf, cut + 1));
+        try t.expectError(error.SnapshotRetentionConflict, grp.admitSnapshotTransfer(term, conf));
+        try host.step(id, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = term, .log_index = 5 });
+        _ = try drainGroup(&host, id);
+        try t.expect(grp.learnerReadyForPromotion(2, 5));
+        try host.requestLearnerCheckpoint(id);
+        const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+        while (storage.retained_compact_index == null and clock.monotonicNs() < deadline) {
+            _ = try host.drainReady(0);
+            sleepOneMillisecond();
+        }
+        try t.expectEqual(@as(?u64, cut), storage.retained_compact_index);
+        // An in-flight storage operation cannot be undone by a tighter grant.
+        try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, conf, cut - 1));
+        storage.release_compaction = true;
+        _ = try drainGroup(&host, id);
+        try t.expectEqual(5, apply.last_snapshot_index);
+        try t.expectEqual(cut, apply.last_compact_index);
+    }
+
+    // The leader grant is volatile. The suffix and the checkpoint survive
+    // independently, so the new leader can revalidate the original cut.
+    var host = runtime.MultiRaft.init(t.allocator, cfg, hooks);
+    defer host.deinit();
+    try addSingleNodeGroup(&host, id, &store, true);
+    const grp = host.group(id).?;
+    try t.expectEqual(cut + 1, grp.raw_node.raft.log.firstIndex());
+    const entries = grp.raw_node.raft.log.entries.items;
+    try t.expectEqual(3, entries.len);
+    try t.expectEqualStrings("missed write", entries[0].data);
+    try t.expectEqual(core.types.EntryType.conf_change_v2, entries[1].entry_type);
+    try t.expectEqualStrings("later write", entries[2].data);
+    try host.campaignGroup(id);
+    _ = try drainGroup(&host, id);
+    const current = grp.status();
+    try t.expect(current.hard.current_term > term);
+    try t.expect(!grp.snapshotTransferAdmitted());
+    try t.expectError(error.NotLeader, grp.admitLearnerSnapshotTransfer(term, current.conf_state, cut));
+    term = current.hard.current_term;
+    try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, current.conf_state, cut - 1));
+    try t.expectError(error.InvalidSnapshotRetention, grp.admitLearnerSnapshotTransfer(term, current.conf_state, current.applied_index + 1));
+    try grp.admitLearnerSnapshotTransfer(term, current.conf_state, cut);
+    try host.proposeConfChange(id, .{ .change_type = .remove_node, .node_id = 2 });
+    _ = try drainGroup(&host, id);
+    try host.proposeConfChangeV2(id, .{ .changes = &changes });
+    _ = try drainGroup(&host, id);
+    try t.expectEqualSlices(u64, &.{2}, grp.status().conf_state.learners);
+    try t.expect(!grp.snapshotTransferAdmitted());
+    try grp.admitLearnerSnapshotTransfer(term, grp.status().conf_state, cut);
+    try host.proposeConfChange(id, .{ .change_type = .add_node, .node_id = 2 });
+    _ = try drainGroup(&host, id);
+    try t.expectEqual(0, grp.status().conf_state.learners.len);
+    try t.expect(!grp.snapshotTransferAdmitted());
+    try grp.admitSnapshotTransfer(term, grp.status().conf_state);
+    try t.expect(grp.learnerCompactionLimit() == null);
+}
+
 test "multi raft asynchronous snapshot publication retries startup, fences compaction and keeps durable reads live" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
