@@ -3335,11 +3335,26 @@ the routed banks are bandwidth-bound (220 rows hit nearly every expert:
 about 29 GB a prefill, 117 ms at 250 GB/s). Tower plans were forgotten
 after every image; `TowerPlans` now keeps the two shapes used last.
 
-Not done yet: the decode gap to the resident decoder (BF16 about 31 ms a
-token against its 21.3 ms with Q8 attention, and vLLM's 27 ms); the
-35,000-token prefill failure; served image TTFT on the current build; the
-default flip and the deletion of the resident sessions (after the
-attention-match port above); Metal timings (the laptop held swap all day).
+Since then (2026-12-31): the second-request failure at 35,000 tokens was
+escape storage sized by an earlier layout (`plan_arena`, now size-checked);
+attention projections load losslessly packed (`bf16_packed`; 2 to 8 rows
+take one packed launch with the one-row bits); appends declare their page
+fields as step values and a diverged call is recorded unguided, so appends
+follow one recording; the controller's 64-wide projections take two warps;
+and a sequence's zeroed tensors are views of one device-filled allocation.
+Served decode is 25.9 / 28.3 / 32.6 ms a token at 136 / 3,859 / 35,224
+tokens (vLLM 25.6 / 26.9 / 31.1). Served image TTFT at 640×480, the
+invoice and two images trails vLLM by 60 to 70 ms; 2048×1536 and
+4096×4096 beat it.
+
+Not done yet: the small-image append GPU time (the packed weights' restore
+on wide appends is about 25 to 30 ms of it; a packed-tile GEMM written to
+avoid it lost to restore plus cuBLASLt and was reverted); router and route
+selection in one launch; the KV append inside attention; the default flip
+and the deletion of the resident sessions (after the attention-match port
+above); Metal timings. On Metal, a sequence still zero-fills each tensor
+on its own (an upload each): the one Metal-side follow-up of the shared
+zeroed allocation, left until views can be checked as Metal KV planes.
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
