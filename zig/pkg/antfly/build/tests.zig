@@ -4243,6 +4243,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed directory key enrollment reopens after crash",
             "managed directory key binds the owner and preserves store identity",
             "db republish managed primary enrolls a one-pass plaintext checkpoint",
+            "directory native checkpoint credentials",
+            "directory native checkpoint inventory",
             "index generation manifest",
             "index repair state",
             "secret record storage key envelope",

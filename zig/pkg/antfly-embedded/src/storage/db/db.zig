@@ -33816,9 +33816,11 @@ pub const DB = struct {
             if (opts.primary_backend != .lsm) return error.UnsupportedBackupFormat;
             const version = native_manifest.?.primary.artifact_version;
             const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
-            if (checkpoint.isManagedVersion(version)) {
-                if (opts.primary_backend.lsm.directory_key == null) return error.LsmDirectoryKeyRequired;
-            } else if (version >= 2 and opts.primary_backend.lsm.wal_protection == null) return error.LsmWalKeyRequired;
+            switch (try checkpoint.credentialForVersion(version)) {
+                .plaintext => {},
+                .directory_key => if (opts.primary_backend.lsm.directory_key == null) return error.LsmDirectoryKeyRequired,
+                .wal_protection => if (opts.primary_backend.lsm.wal_protection == null) return error.LsmWalKeyRequired,
+            }
             const manifest_path = try std.fs.path.join(alloc, &.{ path, "manifest.bin" });
             defer alloc.free(manifest_path);
             const io = shared_io orelse return error.BackendRuntimeIoUnavailable;
