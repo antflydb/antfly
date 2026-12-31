@@ -10420,6 +10420,170 @@ Milliseconds.
 - Qwen3-Reranker 4B and 8B: downloaded to glowworm, not measured.
 - BF16 safetensors Qwen3-Reranker-0.6B on CUDA fails with WeightNotFound.
 
+### Qwen3 reranker forward replay, 2026-12-31
+
+Branch `plan-2106-rerank3`, on plan-2106 3f1746c86f.
+
+**The gap.** On CUDA the planned reranker forwards ran the streamed plan
+(`runOnceStreamed`, `runOnceStreamedAdopting`) with recorded frames off,
+so every request ran its op calls on the host and the GPU took them one
+launch at a time. A Qwen3-VL image forward was 547 nodes in 2 segments,
+73.7 ms of host forward, 3-5% behind the direct forward. The forwards could
+not replay either:
+- they read host data per request: token ids, final rows, the yes/no
+  head ids, M-RoPE positions, and four dense `[rows, hidden]` DeepStack
+  uploads (6.5 ms);
+- they read their scores back inside the forward;
+- the batched uniform rope (`ropePerItem`) copied its lengths and offsets
+  from the host inside the capture;
+- the decoder's weights (resident Q8_0 packed-only projections, F32 norms)
+  were not pinnable (311 of 314 frame inputs unbound).
+
+**What changed.**
+- **One reranker forward** (`gpt.qwen3RerankerHeadLogits`) for text and
+  image documents, over device inputs:
+  - token ids or the assembled rows;
+  - final rows and the head's two rows, gathered on the device;
+  - M-RoPE positions through a new `mropeTensor` op;
+  - each DeepStack tap's visual rows (one upload of the visual rows only),
+    placed by a device gather.
+
+  It returns the `[batch, 2]` yes/no logits; scores are read after the
+  forward. The planned arm runs it through `plan.runDetachedReplayable`
+  with recorded frames (`plan.streamedReplayOptions`), and `--eager` runs
+  the same forward directly. The old difference-head forwards
+  (`qwen3RerankerLogits`, `qwen3VlRerankerLogitsFromMultimodalBatch`) are
+  deleted.
+- **Uniform rope parameters.** CUDA `ropePerItem` keeps a right-padded
+  batch's lengths and offsets in a device buffer per (batch, length,
+  offset). Before, 8 x 1k declined its frame with
+  `CudaGraphCaptureUnsafeHostCopy at ropePerItem`.
+- **Quantized resident weights pin** (on the Whisper branch's
+  resident-weight pins):
+  - A token records every device address a weight kernel reads: storage,
+    packed tensor-core copy, BF16 and Q8_1 mirrors. It also records the
+    quant type and packed layout, and checks them after the generation.
+  - Packed-only Q8_0 projections pin through their packed copy.
+  - A lazily built BF16 mirror bumps the weight generation.
+- **CUDA images plan by default**, as Metal already did.
+- **Image rerank admission** charges a batch of the longest prompt and the
+  prepared window (up to 32 documents' rows and DeepStack features), not
+  one document.
+
+**Replay** (stats run, shared lane): both models keep replay programs and
+replay every warm request ("1 replays, 0 misses"). Scores equal the direct
+forward's at the printed precision; the planned and direct arms both give
+images 0.0249 and 8 x 1k text 0.0613 max |Δ| against the BF16 oracle.
+
+**Timing** (glowworm GB10, ReleaseFast pruned dev CLI `gpt rerank
+--compare`, one process per model, exclusive priority lane, quiet GPU and
+idle gate, warm median of six after one, ms). Planned = the plan with
+replay; direct = the same forward without a plan (`--eager`, non-plan).
+vLLM and the r11 column are from the sections above (not re-run).
+
+Qwen3-VL-Reranker-2B (Q8_0 GGUF):
+
+| Set | planned | direct | before (planned / eager) | vLLM |
+|---|---|---|---|---|
+| 1 image (633) | 148.1 | 148.1 | 157 / 149 | 40.3 |
+| 8 images (4,142) | 1,210 (min 1,163) | 1,173 (min 1,168) | 1,289 / 1,246 | 226 |
+| 1 x 128 text | 30.8 | 30.6 | 33.3 / 29.5 | 22.8 |
+| 8 x 128 text | 182 (min 172) | 176 (min 173) | 186 / 174 | 80.3 |
+| 8 x 1k text | 1,023 | 1,554 | 1,070 / 1,576 | 368 |
+| 8 x 4k text | 3,852 | 10,948 | 3,951 / 10,236 | 1,601 |
+
+Qwen3-Reranker-0.6B (Q8_0):
+
+| Set | planned | direct | r11 planned | vLLM |
+|---|---|---|---|---|
+| 1 x 128 | 15.5 (min 13.6) | 15.1 (min 15.0) | 16.9 | 11.2 |
+| 8 x 128 | 90.0 | 89.3 | 94.8 | 39.4 |
+| 32 x 256 | 637 | 633 | 667 | 217 |
+| 8 x 1k | 496 | 583 | 554 | 184 |
+| 8 x 4k | 1,938 | 7,373 | 2,569 | 870 |
+| 8 x 8k | 3,962 | 14,355 | 4,082 | 2,472 |
+| 1 x 8k | 474 | 466 | 493 | 314 |
+
+Peak memory: 1.0 GB RSS and 9.4 GB GPU for the VL process (all six sets,
+both arms); 0.58 GB RSS and 7.1 GB GPU for the 0.6B one.
+
+The planned forward is level with the direct one at short sets (within a
+few percent, median either side) and up to 3.7x faster at depth, where the
+plan's converted rewrites take the dense causal tiles. Against vLLM, ours
+is still 1.4-3.7x behind on text and 3.7-5.4x behind on images. That gap
+is GPU time in the kernels: a replayed image forward has no host op calls
+left.
+
+**Image accuracy (0.025 against vLLM's 0.011): what was ruled out.** Same
+8 images and planned forward, max |Δ| against the BF16 transformers oracle:
+
+| Arm | max |Δ| |
+|---|---|
+| shipped (Q8_0 mmproj, tower matrices BF16) | 0.025 |
+| tower matrices exact F32 (Q8_0 dequantized, F32 GEMM) | 0.029 |
+| F16 mmproj converted from the BF16 checkpoint, F32 tower GEMM | 0.021 |
+| decoder `--q8-tc` (F16 activations), 1 image | 0.0009 |
+| decoder `--q8-tc`, 8 images | 0.034 |
+
+So the tower's weight precision is not the cause: exact and
+original-precision tower weights leave the error at 0.021-0.029. The error
+moves with the decoder: the one-image document drops to 0.0009 with F16
+activations, but another document of the eight gets worse. The decoder's
+Q8_0 weights (vLLM runs the BF16 checkpoint) and the int8 activation tiles
+are what remain. The next step is a BF16-decoder arm, which needs an image
+path for the safetensors bundle, and per-layer decoder dumps against HF.
+
+**Verification.** Glowworm, Debug CUDA test binary, shared lane, filters
+"CUDA forward replay" (including the new packed-only Q8_0 pin test and the
+resident-pin test's BF16-mirror case), "CUDA plan arena escape bounds",
+"CUDA plan frames relaunch", "CUDA packed-only Q8_0 projections", "Qwen3
+reranker head scores", "Qwen3-VL reranker selects only", "Qwen3-VL image
+rerank admission", "Qwen3-VL multimodal reranker reserves": 13 selected,
+13 passed (the packed-only test after its forward gained elementwise ops
+around the projection: a one-node segment is not offered a frame). `zig
+build check -Dstrip=true` with and without `-Dcuda=true` pass on stinkbug,
+and `scripts/check_pruned_builds.sh` there: 68 built, 0 failed.
+
+**Metal** (wolfspider, M4 Max; ReleaseFast pruned dev CLI; base plan-2106
+3f1746c86f against this branch; default arm, which plans on Metal in both;
+arms interleaved over two rounds through `mac-build-slot.sh --timing`;
+warm median of four, ms, round 1 / round 2). Scores match base to 1e-5 at
+every set.
+
+| Set | base | head |
+|---|---|---|
+| VL 1 image | 474.1 / 467.6 | 466.2 / 467.7 |
+| VL 8 images | 3,260 / 3,161 | 3,153 / 3,160 |
+| VL 1 x 128 | 95.2 / 91.3 | 90.4 / 91.1 |
+| VL 8 x 128 | 516.3 / 506.1 | 507.5 / 505.7 |
+| VL 8 x 1k | 2,547 / 2,533 | 2,548 / 2,534 |
+| VL 8 x 4k | 10,214 / 10,192 | 10,197 / 10,199 |
+| 0.6B 1 x 128 | 39.2 / 39.9 | 39.7 / 39.7 |
+| 0.6B 8 x 128 | 196.5 / 187.3 | 188.7 / 188.7 |
+| 0.6B 32 x 256 | 1,283 / 1,223 | 1,231 / 1,230 |
+| 0.6B 8 x 1k | 1,006 / 989 | 997 / 996 |
+| 0.6B 8 x 4k | 4,587 / 4,586 | 4,588 / 4,588 |
+
+Peak footprint is 2.6 GB on both trees for the 0.6B process. For the VL
+process it is 5.6 GB on base and 5.8 GB on head; the extra 0.2 GB is the
+DeepStack table and index uploads, held during the batch. The filtered
+reranker tests on Metal (Debug, pruned gpt): 21 selected, 16 passed, 5
+CUDA-only skipped.
+
+**Not done.**
+- The kernel gap to vLLM (text 1.4-3.7x, images 3.7-5.4x): shared
+  activation quantization across q/k/v and gate/up, and fewer kernels.
+- Metal padding: pack pairs by length with per-token positions and
+  per-pair causal attention.
+- Image score error 0.025 (above).
+- The Qwen3-VL tower's own plan diverges every request (its rows are
+  adopted but not named by order: "diverged at trace[0]: op=layerNorm"),
+  so it runs unguided (3 ms). It belongs to the shared vision block.
+- Image score error under `--q8-tc`: documents 1-7 of the eight shift
+  by +0.020 to +0.034 together while document 0 is exact (0.0009), so
+  something depends on a document's place in the batch. The shipped
+  int8-tile errors are mixed in sign (-0.025 to +0.015).
+
 ## Not done
 
 - Inkling 2 decode: CUDA is level with llama.cpp at 136 and 3,859 tokens
