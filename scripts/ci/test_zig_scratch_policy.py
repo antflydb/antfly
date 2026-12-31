@@ -1469,7 +1469,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("countersignBoot", "boot", 2, 1),
             ],
             lifecycle + "recovery_store.zig": [
-                ("testRetainedNativeLossCustody", "SignedBinding", 2, 1),
+                ("testRetainedLossProof", "SignedBinding", 2, 1),
             ],
             lifecycle + "restore_terminal.zig": [
                 ("testTerminalReopen", "SignedBinding", 2, 1),
@@ -1778,7 +1778,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/schema_validation/ledger.zig", "root"),
                 (
                     "metadata/sql/relation_lifecycle/recovery_store.zig",
-                    "testRetainedNativeLossCustody",
+                    "testRetainedLossProof",
                 ),
                 *[
                     (
@@ -4418,6 +4418,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/apply_store.zig", "exerciseManagedCheckpointArchive"),
                 ("storage/apply_store.zig", "testIndexClaimActivation"),
                 ("storage/apply_store.zig", "expectReturnTargetPreflight"),
+                ("sql/relation_lifecycle/recovery_store.zig", "testRetainedLossProof"),
                 ("schema_validation/ledger.zig", "enrollRoot"),
                 ("schema_validation/ledger.zig", "testBootstrapRootRecovery"),
             ],
@@ -4427,12 +4428,21 @@ class HybridProofPolicy(unittest.TestCase):
         for path, helper in (
             ("metadata/storage/apply_store.zig", "exerciseNativeSettlement"),
             ("api/kernel_owner_source.zig", "exerciseNativeRetirement"),
+            (
+                "metadata/sql/relation_lifecycle/recovery_store.zig",
+                "testRetainedLossProof",
+            ),
         ):
             with self.subTest(helper=helper):
                 source = (ROOT / "antfly/src" / path).read_text()
                 body = function_flow(source, helper)
                 guard = body.index('if(!@import("builtin").is_test)@compileError(')
                 self.assertLess(guard, body.index(".sign("))
+                if helper == "testRetainedLossProof":
+                    self.assertLess(
+                        body.index("before.signHybrid(root,&pq)"),
+                        body.index("before.proofKey("),
+                    )
 
     def test_public_verifier_recovery_shares_the_read_only_merge(self):
         source = (ROOT / "antfly/src/metadata/verifier_archive.zig").read_text()
