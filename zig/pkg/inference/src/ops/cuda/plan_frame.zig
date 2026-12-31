@@ -486,6 +486,7 @@ fn stageInputs(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentF
         const was_staged = if (known) |copies| index < copies.buffers.len and copies.buffers[index].len != 0 else false;
         const elsewhere = if (last) |log| log.inputs.len == frame.inputs.len and log.inputs[index] != tensor.buffer.ptr else false;
         stage.* = staged and tensor.buffer.len != 0 and (was_staged or elsewhere);
+        if (!staged and elsewhere) noteUnstageable(frame, index, tensor);
         if (stage.*) total +|= tensor.buffer.len;
     }
     if (total > stagingBound(self)) {
@@ -503,9 +504,10 @@ fn stageInputs(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentF
     }
     try state.swapped.ensureTotalCapacity(self.allocator, frame.inputs.len);
     errdefer restoreInputs(self);
-    for (frame.inputs, moved, staging.buffers) |ct, stage, *copy| {
+    for (frame.inputs, moved, staging.buffers, 0..) |ct, stage, *copy, index| {
         if (!stage) continue;
         const tensor = cuda_compute.tensorFromCt(ct);
+        noteStaged(frame, index, tensor, copy.len != tensor.buffer.len);
         if (copy.len != tensor.buffer.len) {
             if (copy.ptr != 0) copy.free(&self.ctx);
             copy.* = .{};
@@ -532,6 +534,27 @@ fn noteUnstaged(moved: []const bool, frame: *const ops.ComputeBackend.PlanSegmen
         largest = @max(largest, cuda_compute.tensorFromCt(ct).buffer.len);
     };
     std.log.info("cuda plan frame {x}: {d} of {d} inputs moved, {d} bytes (largest {d}), over the staging bound: read in place", .{ frame.key, count, frame.inputs.len, total, largest });
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first staged inputs: which,
+/// their size, and whether their copy had to be made again.
+var staged_logged: u8 = 0;
+fn noteStaged(frame: *const ops.ComputeBackend.PlanSegmentFrame, index: usize, tensor: *const CudaTensor, remade: bool) void {
+    if (staged_logged >= 48) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    staged_logged += 1;
+    std.log.info("cuda plan frame {x}: stages input {d} ({d} values, {d} bytes, {s}){s}", .{ frame.key, index, tensor.elem_count, tensor.buffer.len, @tagName(tensor.dtype), if (remade) ", copy made again" else "" });
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first inputs that moved since
+/// the last recording but may not be staged (the plan reads them in place).
+fn noteUnstageable(frame: *const ops.ComputeBackend.PlanSegmentFrame, index: usize, tensor: *const CudaTensor) void {
+    if (staged_logged >= 48) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    staged_logged += 1;
+    std.log.info("cuda plan frame {x}: input {d} ({d} values, {d} bytes) moved but is read in place", .{ frame.key, index, tensor.elem_count, tensor.buffer.len });
 }
 
 /// Put the open frame's staged inputs back at their own storage.
