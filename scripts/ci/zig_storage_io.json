@@ -736,7 +736,7 @@
     ["corrupt", "writeFileAbsolute"],
     ["measureLiveSharing", "openFile"],
     ["measureSharingCheckpoint", "NativeStorage"],
-    ["sealQuerySnapshot", "hardLink", "hardLink", "copyFileDurableCancellableWithSink", "writeFileDurable"]
+    ["trySealQuerySnapshotLocked", "hardLink", "hardLink", "copyFileDurableCancellableWithSink", "writeFileDurable"]
   ],
   "antfly-embedded/src/storage/write.zig": [
     ["createNativeSnapshotAttemptMarker", "createFile", "writer"],

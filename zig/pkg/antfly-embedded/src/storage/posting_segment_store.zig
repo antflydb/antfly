@@ -3481,7 +3481,7 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     {
         var capture = try Store.openScopedForBackup(a, storage, cut_root, scope, true);
         defer capture.deinit();
-        const observed = try cut.readFileAlloc(io, current_name, a, .limited(max_control_bytes + frames.manifest_overhead));
+        const observed = try cut.readFileAlloc(io, current_name, a, .limited(max_control_bytes + frames.manifest_overhead + 1));
         defer a.free(observed);
         try std.testing.expectEqualSlices(u8, current, observed);
         try std.testing.expectError(error.ReadOnly, capture.sealWalForCheckpoint());
