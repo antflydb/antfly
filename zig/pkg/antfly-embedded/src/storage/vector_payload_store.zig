@@ -1720,17 +1720,26 @@ pub const Store = struct {
     /// and ANN checkpoints. Immutable blocks/extents are linked; only the
     /// active committed WAL is copied, within the caller's remaining budget.
     pub fn sealQuerySnapshot(self: *Store, io: std.Io, target: []const u8, remaining_wal: *u64, cancellation: @import("antfly_cancellation").CancellationToken) !u64 {
-        while (!self.mutex.tryLock()) {
+        while (true) {
             try cancellation.check();
+            if (self.mutex.tryLock()) {
+                defer self.mutex.unlock();
+                if (try self.trySealQuerySnapshotLocked(io, target, remaining_wal, cancellation)) |bytes| return bytes;
+            }
             try io.sleep(.fromMilliseconds(1), .awake);
         }
-        defer self.mutex.unlock();
+    }
+
+    fn trySealQuerySnapshotLocked(self: *Store, io: std.Io, target: []const u8, remaining_wal: *u64, cancellation: @import("antfly_cancellation").CancellationToken) !?u64 {
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         try cancellation.check();
         const store = &self.opened.store;
         var manifest = store.manifest orelse return error.MissingVectorPayloadStore;
         var active_bytes = store.wal_committed_bytes - try manifest.sealed_wals.bytes();
         if (active_bytes > remaining_wal.*) {
+            // Rotation changes the append target. Like writers, wait only
+            // while the publisher binds its final suffix, never for staging.
+            if (self.checkpoint_publishing) return null;
             // Retain a large active WAL as an immutable extent instead of
             // copying it under the query-cut fence or rewriting all vectors.
             // Existing reader views remain valid across this authority update.
@@ -1990,17 +1999,18 @@ pub const Store = struct {
     }
 
     fn walAtCheckpointTarget(self: *const Store) bool {
-        return self.opened.store.wal_has_mutations and self.opened.store.wal_committed_bytes >= self.wal_admission_bytes;
+        // Repeated seals with a small remaining budget can exhaust the
+        // extent directory well before the normal byte watermark.
+        return self.opened.store.walExtentPressure() or
+            (self.opened.store.wal_has_mutations and self.opened.store.wal_committed_bytes >= self.wal_admission_bytes);
     }
 
     fn walNeedsAdmissionCheckpoint(self: *const Store) bool {
         // Background scheduling changes who performs the checkpoint, not its
         // target run size. Give the maintenance owner the existing bounded
         // overlap window before a writer must perform the work itself.
-        const limit = if (self.background_checkpoint)
-            self.wal_admission_bytes + @max(16 * 1024, self.wal_admission_bytes / 4)
-        else
-            self.wal_admission_bytes;
+        if (!self.background_checkpoint) return self.walAtCheckpointTarget();
+        const limit = self.wal_admission_bytes + @max(16 * 1024, self.wal_admission_bytes / 4);
         return self.opened.store.wal_has_mutations and self.opened.store.wal_committed_bytes >= limit;
     }
 
@@ -3193,11 +3203,7 @@ pub const Store = struct {
             .ann_digest = ann_digest,
             .live = live,
             .tail = .init(self.alloc),
-            .boundary = .{
-                .generation = self.opened.store.wal_generation,
-                .committed_bytes = self.opened.store.wal_committed_bytes,
-                .covered_source_sequence = self.opened.store.covered_source_sequence,
-            },
+            .boundary = self.opened.store.walPrefixBoundary(),
         };
         self.marking = marking;
         transferred = true;
@@ -4974,6 +4980,9 @@ test "source vector payloads GC checkpoints before selecting the primary cut" {
     store.payload_store = source.interface();
     const key = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "model");
     defer alloc.free(key);
+    // Simulate a delayed maintenance worker. A workerless writer would
+    // flatten the extents itself before the directory fills.
+    source.background_checkpoint = true;
     // Exhaust the sealed-extent slots so mark setup must fall back to the
     // checkpoint path that releases SourceLock during file construction.
     const max_extents = @import("antfly_vectorindex").vector_block_manifest.wal_extents.max_extents;
@@ -7428,6 +7437,13 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         const after_append = try Store.resolve(&source, alloc, "model-b", ref2);
         defer alloc.free(after_append);
         try std.testing.expectEqualSlices(u8, second, after_append);
+        if (pause_phase == .validating) {
+            // A concurrent zero-budget backup seals the appended suffix
+            // before the checkpoint can take its final publication cut.
+            source.lock();
+            defer source.mutex.unlock();
+            try std.testing.expect(try source.opened.store.sealWal());
+        }
     }
     Interleave.resume_work.store(true, .release);
     thread.join();
@@ -7616,6 +7632,29 @@ test "background collection admission preserves debt and bounds audit deferral" 
     store.last_mark_completed_ns = time.monotonicNs();
     try std.testing.expect(store.backgroundCollectionAdmission() == .idle);
     try std.testing.expect(store.background_admission_deferred_ns == null);
+}
+
+test "source vector payloads workerless checkpoint keeps a WAL extent available for seals" {
+    const a = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.openWithPolicy(a, memory.storage(), "/extent-pressure", false, .float32, .{});
+    defer store.deinit();
+    const slots = @import("antfly_vectorindex").vector_block_manifest.wal_extents.max_extents;
+    for (0..slots) |i| {
+        const artifact = try codec.encodeDenseEmbeddingAlloc(a, i + 1, &.{ 1, 2, 3 });
+        defer a.free(artifact);
+        const ref = try payload.Reference.forArtifact("model", artifact);
+        try Store.prepare(&store, &.{.{ .reference = ref, .artifact = artifact }});
+        try std.testing.expect(try store.opened.store.sealWal());
+        if (i + 2 == slots) {
+            try std.testing.expect(store.opened.store.wal_committed_bytes < store.wal_admission_bytes);
+            try std.testing.expect(store.opened.store.shouldCheckpointWal());
+            try std.testing.expect(store.walNeedsAdmissionCheckpoint());
+        }
+    }
+    try std.testing.expectEqual(1, store.opened.store.manifest.?.sealed_wals.count);
+    try std.testing.expectEqual(slots - 1, store.opened.store.checkpointedThrough());
 }
 
 test "source vector payloads background checkpoint starts below hard admission without published reads" {
