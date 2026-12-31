@@ -128,16 +128,21 @@ pub const Addition = struct {
             if (conf.learners.len != 1 or conf.learners[0] != self.incoming) return false;
         } else if (conf.learners.len != 0) return false;
 
-        // Match the reconciler's one canonical entry, including the transition
-        // mode and empty context. No forwarded, batched or combined addition.
+        return canonicalEntry(context.proposed_entries[0], self.incoming, self.promotion);
+    }
+
+    /// Both the prospective append and the retained learner entry must use
+    /// the reconciler's single change, default transition and empty context.
+    pub fn canonicalEntry(entry: raft.Entry, incoming: u64, promotion: bool) bool {
+        if (entry.entry_type != .conf_change_v2 or incoming == 0) return false;
         var changes = [_]raft.ConfChangeSingle{.{
-            .node_id = self.incoming,
-            .change_type = if (self.promotion) .add_node else .add_learner_node,
+            .node_id = incoming,
+            .change_type = if (promotion) .add_node else .add_learner_node,
         }};
         var storage: [64]u8 = undefined;
         var temp = std.heap.FixedBufferAllocator.init(&storage);
         const expected = (raft.ConfChangeV2{ .changes = &changes }).encode(temp.allocator()) catch return false;
-        return std.mem.eql(u8, expected, context.proposed_entries[0].data);
+        return std.mem.eql(u8, expected, entry.data);
     }
 };
 

@@ -283,6 +283,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "raft proposal preserves isolated catalog admission through document revision negotiation",
         "raft proposal preserves guarded graph cleanup through document revision negotiation",
         "raft model protocol preflight checks the artifact reader independently of the batch floor",
+        "raft model encrypted statement replacement",
         "data raft directory protocol preflight budgets cold TLS and requires actual decoder evidence",
         "standby journal readers follow the publishing primary",
         "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers",

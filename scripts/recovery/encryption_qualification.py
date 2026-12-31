@@ -129,6 +129,8 @@ STORAGE_TESTS = (
     "storage.hot_standby adopted primary rejects a substituted slot store and restarts after rewrap",
     "storage.hot_standby adopted primary rejects an unbound or nonterminal transfer",
     "storage.hot_standby lost switch receipt fences adoption until progress recovers",
+    "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion",
+    "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain",
     "storage.hot_standby unmarked writer suffix survives ambiguous recovery without progress repair",
     "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt",
     "relational index publication hybrid proof policy follows the accepted delivery through completion",

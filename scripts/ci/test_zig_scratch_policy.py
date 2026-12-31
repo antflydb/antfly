@@ -5282,8 +5282,7 @@ class HybridProofPolicy(unittest.TestCase):
         runtime = (data / "runtime.zig").read_text()
         preflight = function_flow(runtime, "preflightBackupControl")
         for check in (
-            "protocol.supportsStatementDecoder(",
-            "caps.artifact_effect_protocol<protocol.statement_audience_protocol",
+            "!plan.supportsStatementPeer(caps)",
             "affirmative<scope.voters/2",
             "store.installedStatementRoute(",
             "store.committedNormalEntry(",
@@ -5363,7 +5362,7 @@ class HybridProofPolicy(unittest.TestCase):
             prepare.index(
                 "live.learnerReadyForPromotion(incoming,observed.applied_index)"
             ),
-            prepare.index("self.dataRaftBatchProtocolPreflight("),
+            prepare.index("self.probeStatementReplacement("),
         )
         addition = runtime.split("const StatementAddition = struct", 1)[1]
         self.assertIn(
@@ -5385,7 +5384,7 @@ class HybridProofPolicy(unittest.TestCase):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
         check = function_flow(runtime, "prepareStatementAddition")
-        probe = check.index("self.dataRaftBatchProtocolPreflight(")
+        probe = check.index("self.probeStatementReplacement(")
         first = check.index("self.directorySnapshotPins(")
         last = check.rindex("self.directorySnapshotPins(")
         self.assertLess(
@@ -5393,8 +5392,33 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertLess(first, probe)
         self.assertLess(probe, last)
-        self.assertIn("protocol.statement_version", check[probe:last])
-        self.assertIn("trychecked.requireStatementInstall(", check[probe:last])
+        self.assertIn("!protocol.isMountedStatementFloor(", check[:first])
+        self.assertIn("trysource.requireInstalled(", check[probe:last])
+        self.assertIn("!after.confirms(retained)", check[last:])
+        decoder = function_flow(runtime, "supportsStatementPeer")
+        for binding in (
+            "caps.data_raft_batch_protocol_version==self.statement_carrier",
+            "protocol.supportsStatementDecoder(caps.statement_v1)",
+            "caps.artifact_effect_protocol>=protocol.statement_audience_protocol",
+        ):
+            self.assertIn(binding, decoder)
+        ordinary = function_flow(
+            runtime, "dataRaftBatchProtocolPreflightWithRegistration"
+        )
+        self.assertIn("!plan.supportsStatementPeer(capabilities)", ordinary)
+        replacement = function_flow(runtime, "probeStatementReplacement")
+        for binding in (
+            "plan.conf_state_fingerprint!=dataRaftConfStateFingerprint(conf)",
+            "!handoff.change.matches(conf.voters,conf.learners)",
+            "self.readDataRaftCapabilities(",
+            "if(peer.node_id==handoff.change.outgoing).onceelse.retry_timeout",
+            "err!=error.ConnectionRefusedorpeer.node_id!=handoff.change.outgoing",
+            "handoff.drainingorelsereturnerror.ReadUnavailable",
+            "!plan.supportsStatementPeer(caps)",
+            "!self.dataRaftProtocolProbeActive(deadline,cancellation)",
+        ):
+            self.assertIn(binding, replacement)
+        self.assertNotIn("self.probeDataRaftCapabilities(", replacement)
         admission = function_flow(runtime, "requireStatementInstall")
         self.assertIn("self.admitsStatementInstall(current_fingerprint)", admission)
         self.assertIn("self.failure==.unavailable", admission)
@@ -5433,12 +5457,66 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("context.origin!=.local", exact)
         self.assertIn("!self.conf.eql(conf)", exact)
         self.assertIn(
-            "std.mem.eql(u8,expected,context.proposed_entries[0].data)", exact
+            "canonicalEntry(context.proposed_entries[0],self.incoming,self.promotion)",
+            exact,
         )
+        canonical = function_flow(policy, "canonicalEntry")
+        for binding in (
+            "entry.entry_type!=.conf_change_v2",
+            ".node_id=incoming",
+            ".add_nodeelse.add_learner_node",
+            "raft.ConfChangeV2{.changes=&changes}",
+            "std.mem.eql(u8,expected,entry.data)",
+        ):
+            self.assertIn(binding, canonical)
         peer = (root / "raft/transport/managed_snapshot_peer.zig").read_text()
         self.assertIn(
             "directoryReplacementAt(intents,group,.replay)",
             function_flow(peer, "directoryReplacement"),
+        )
+
+    def test_drain_receipt_is_bound_to_the_mounted_learner_and_stable_suffix(self):
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        receipt = runtime.split("const DrainingVoter = struct", 1)[1]
+        capture = function_flow(receipt, "capture")
+        for binding in (
+            "store.store_id!=change.outgoing_store",
+            "!store.drain_requested",
+            "store.reporter_incarnation==0",
+            "store.replica_root_incarnation==0",
+            "!std.meta.eql(report.voter_set_fingerprint,expected)",
+            "report.raft_membership_index!=report.raft_applied_index",
+        ):
+            self.assertIn(binding, capture)
+        installed = function_flow(receipt, "requireInstalled")
+        self.assertIn("!self.covers(observed)", installed)
+        self.assertIn("!protocol.isMountedStatementFloor(", installed)
+        self.assertIn("route.target().admissionDigest(a)", installed)
+        stable = function_flow(receipt, "current")
+        self.assertIn("status.hard.commit_index!=applied", stable)
+        self.assertIn("core.log.stable_index<applied", stable)
+        suffix = function_flow(receipt, "matches")
+        self.assertIn("self.receipt.applied<base", suffix)
+        self.assertIn("head.term!=self.head_term", suffix)
+        self.assertIn("self.head_index==baseandself.head_term!=base_term", suffix)
+        self.assertIn("entry.entry_type==.normalandentry.data.len==0", suffix)
+        self.assertIn("Addition.canonicalEntry(", suffix)
+        addition = runtime.split("const StatementAddition = struct", 1)[1]
+        self.assertIn("!source.current(", function_flow(addition, "current"))
+        checkpoint = function_flow(runtime, "mountedLearnerCheckpoint")
+        probe = checkpoint.index("self.probeStatementReplacement(")
+        self.assertLess(checkpoint.index("self.directorySnapshotPins("), probe)
+        self.assertLess(probe, checkpoint.rindex("self.directorySnapshotPins("))
+        self.assertIn("trysource.requireInstalled(", checkpoint)
+        self.assertIn("!after.confirms(retained)", checkpoint)
+        compact = function_flow(runtime, "admitDirectoryCompaction")
+        self.assertIn(
+            "conf.learners.len==1andprotocol.isMountedStatementFloor(marker)", compact
+        )
+        self.assertIn("self.dataRaftBatchProtocolPreflight(", compact)
+        self.assertLess(
+            compact.index("!source.current(group,applied,conf.learners[0])"),
+            compact.index("group.admitSnapshotTransfer("),
         )
 
     def test_selinux_approval_families_share_mandatory_ml_dsa(self):
