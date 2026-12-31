@@ -14780,6 +14780,10 @@ const TowerPool = struct {
     indices: []CT,
     bias: ?CT = null,
     scale: ?CT = null,
+    /// `[vision_hidden]` ones, the weight of the unit RMS norm before the
+    /// input projection (`rmsNormNoScaleCt` makes it under a key only
+    /// EmbeddingGemma 2's backends keep).
+    ones: ?CT = null,
 
     fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config, geometry: Geometry, batch: usize) !TowerPool {
         const cb = store.cb;
@@ -14811,6 +14815,12 @@ const TowerPool = struct {
         };
         var pool: TowerPool = .{ .indices = indices };
         errdefer pool.deinit(cb, allocator);
+        {
+            const ones = try allocator.alloc(f32, cfg.vision_hidden);
+            defer allocator.free(ones);
+            @memset(ones, 1.0);
+            pool.ones = try standardizationConstant(store, "v.unit_norm_ones", ones);
+        }
         if (store.gguf) |gguf| {
             var bias = try loadOptionalTensorF32(gguf, "v.std_bias");
             defer if (bias) |*value| value.deinit();
@@ -14837,6 +14847,7 @@ const TowerPool = struct {
         try list.appendSlice(allocator, self.indices);
         if (self.bias) |tensor| try list.append(allocator, tensor);
         if (self.scale) |tensor| try list.append(allocator, tensor);
+        if (self.ones) |tensor| try list.append(allocator, tensor);
     }
 
     fn deinit(self: *TowerPool, cb: *const ComputeBackend, allocator: std.mem.Allocator) void {
@@ -14844,6 +14855,7 @@ const TowerPool = struct {
         allocator.free(self.indices);
         if (self.bias) |tensor| cb.free(tensor);
         if (self.scale) |tensor| cb.free(tensor);
+        if (self.ones) |tensor| cb.free(tensor);
         self.* = undefined;
     }
 };
@@ -14930,7 +14942,10 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
     };
     defer cb.free(standardized);
     const tokens = batch * geometry.tokenCount();
-    const normed = try rmsNormNoScaleCt(cb, allocator, standardized, tokens, cfg.vision_hidden, cfg.layer_norm_eps);
+    const normed = if (input.pool) |pool|
+        try cb.rmsNorm(standardized, pool.ones.?, cfg.vision_hidden, cfg.layer_norm_eps)
+    else
+        try rmsNormNoScaleCt(cb, allocator, standardized, tokens, cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normed);
     const projection = if (weights.layers.len != 0) weights.projection else try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
     return cb.linearNoBias(normed, projection, tokens, cfg.vision_hidden, cfg.text_hidden);
