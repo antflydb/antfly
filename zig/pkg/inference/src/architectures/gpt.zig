@@ -742,8 +742,11 @@ pub const PlainKvCache = struct {
     read_rows: ?usize = null,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, capacity: usize, kv_width: usize) !PlainKvCache {
-        const zeros = try allocator.alloc(f32, capacity * kv_width);
-        defer allocator.free(zeros);
+        // Host zeros only where the backend has no device fill: each upload
+        // synchronizes the stream, twice a layer for every request's cache.
+        var no_host: [0]f32 = .{};
+        const zeros: []f32 = if (cb.vtable.zeroTensor != null) &no_host else try allocator.alloc(f32, capacity * kv_width);
+        defer if (zeros.len != 0) allocator.free(zeros);
         @memset(zeros, 0);
         const k = try allocator.alloc(CT, layers);
         errdefer allocator.free(k);
@@ -757,10 +760,17 @@ pub const PlainKvCache = struct {
         const shape = [_]i32{ @intCast(capacity), @intCast(kv_width) };
         // Device resident from the start: a cache write is a device row
         // copy, which a backend declines for a host destination.
+        const Zeros = struct {
+            fn make(c: *const ComputeBackend, host: []const f32, rows: usize, cols: usize, dims: *const [2]i32) !CT {
+                if (host.len == 0) if (try c.zeroTensor(rows, cols)) |t| return c.ensureDeviceResidentOwned(t);
+                if (host.len == 0) return error.UnsupportedOperation;
+                return c.ensureDeviceResidentOwned(try c.fromFloat32Shape(host, dims));
+            }
+        };
         while (made < layers) : (made += 1) {
-            k[made] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &shape));
+            k[made] = try Zeros.make(cb, zeros, capacity, kv_width, &shape);
             errdefer cb.free(k[made]);
-            v[made] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &shape));
+            v[made] = try Zeros.make(cb, zeros, capacity, kv_width, &shape);
         }
         return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
     }
