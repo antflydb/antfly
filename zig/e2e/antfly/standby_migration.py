@@ -43,8 +43,8 @@ from test_encrypted_volume_recovery import keyring, recovery_cli
 
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
-    from recovery import envelope_rotation
-    from recovery.evidence import data_root_id, remaining_seconds
+    from recovery import envelope_rotation, operation_control
+    from recovery.evidence import data_root_id
     from recovery.operation_replica import _key
     from recovery.operation_standby_restore import (
         serve_standby_restore_observer,
@@ -105,14 +105,15 @@ def _table_url(node, workload):
 
 def _assert_rows(node, workload, *, deadline=None):
     def lookup(key):
-        if deadline is None:
+        if deadline is None and operation_control.current() is None:
             return node.lookup_key(workload.table, key)
         url = node.url + ha.DB_API_ROOT + harness.lookup_key_path(workload.table, key)
         return node._check(
-            requests.get(url, timeout=min(5, remaining_seconds(deadline)))
+            requests.get(url, timeout=operation_control.request_timeout(5, deadline))
         )
 
     actual = {key: lookup(key) for key in workload.rows}
+    operation_control.request_timeout(5, deadline)
     workload.assert_rows(actual)
     return actual
 
@@ -123,7 +124,7 @@ def _assert_index(
     """Require actual index lookups, including after a cold open without the archive."""
 
     def timeout():
-        return min(5, remaining_seconds(deadline)) if deadline is not None else 5
+        return operation_control.request_timeout(5, deadline)
 
     url = _table_url(node, workload)
     relational = workload.mode == "relational"
@@ -146,13 +147,15 @@ def _assert_index(
                         }
                     ],
                 },
-                timeout=5,
+                timeout=timeout(),
             )
             assert rejected.status_code == 503
             assert rejected.json()["code"] == "ha_mutation_not_replicated"
             path = harness.lookup_key_path(workload.table, probe)
             assert (
-                requests.get(node.url + ha.DB_API_ROOT + path, timeout=5).status_code
+                requests.get(
+                    node.url + ha.DB_API_ROOT + path, timeout=timeout()
+                ).status_code
                 == 404
             )
 

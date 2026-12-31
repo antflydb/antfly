@@ -27,7 +27,8 @@ import pytest
 from blake3 import blake3
 
 import encryption_qualification as migration
-from recovery.evidence import canonical_json_sha256
+from recovery import operation_control
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
 @pytest.mark.parametrize("mode", ["observe", "submit", "abort"])
@@ -153,14 +154,10 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
         assert requests == ["current", "missed", "old"]
 
 
-def test_migration_index_probes_share_one_deadline(monkeypatch):
+@pytest.mark.parametrize("parent", [False, True])
+def test_migration_index_probes_share_one_deadline(monkeypatch, parent):
     requested = []
-
-    def remaining(deadline):
-        assert deadline == 1234
-        if len(requested) == 2:
-            raise TimeoutError("late index result")
-        return 2 - len(requested)
+    monkeypatch.setattr(migration.time, "monotonic", lambda: 1232 + len(requested))
 
     def post(url, **options):
         assert url == "receiver/table/rows/query"
@@ -172,17 +169,65 @@ def test_migration_index_probes_share_one_deadline(monkeypatch):
             text=json.dumps({"_id": body, "row": {"body": body}}),
         )
 
-    monkeypatch.setattr(migration, "remaining_seconds", remaining)
-    with pytest.raises(TimeoutError, match="late index result"):
+    limits = dict(max_rows=2, max_bytes=2048, memory_bytes=4 << 20, concurrency=1)
+    turn = operation_control.admitted(1234, limits) if parent else nullcontext()
+    with pytest.raises(RecoveryDeadlineExceeded), turn:
         migration.assert_index_rows(
             post,
             "receiver/table",
             {key: {"body": key} for key in ("first", "second")},
             schema_version=1,
             text_index=None,
-            deadline=1234,
+            deadline=1240 if parent else 1234,
         )
+        pytest.fail("accepted late index result")
     assert requested == [("first", 2), ("second", 1)]
+
+
+@pytest.mark.parametrize("boundary", ["point", "schema", "index", "retry"])
+def test_preseed_probe_withdrawal_stops_before_next_request(monkeypatch, boundary):
+    import standby_migration as seed
+
+    calls = []
+    rows = {k: {"body": k} for k in ("first", "second")}
+    workload = migration.Workload("relational", rows=rows)
+    node = SimpleNamespace(url="primary", _check=lambda reply: reply)
+    monkeypatch.setattr(migration.time, "monotonic", lambda: 100 + len(calls))
+    monkeypatch.setattr(
+        migration.time, "sleep", lambda _: pytest.fail("retry after withdrawal")
+    )
+
+    def get(url, *, timeout):
+        assert timeout == 2
+        calls.append(url)
+        if boundary == "point":
+            return rows["first"]
+        return {"schema": {"version": 1}}
+
+    def post(url, *, timeout, **options):
+        assert timeout == 1
+        calls.append(url)
+        if boundary == "retry":
+            raise migration.requests.Timeout()
+        return SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            text=json.dumps({"_id": "first", "row": rows["first"]}),
+        )
+
+    monkeypatch.setattr(seed, "requests", SimpleNamespace(get=get, post=post))
+    stop = 1 if boundary in ("point", "schema") else 2
+    limits = dict(max_rows=2, max_bytes=2048, memory_bytes=4 << 20, concurrency=1)
+    with (
+        pytest.raises(InterruptedError, match="withdrawn"),
+        operation_control.admitted(102, limits, cancelled=lambda: len(calls) == stop),
+    ):
+        if boundary == "point":
+            seed._assert_rows(node, workload, deadline=110)
+        else:
+            seed._assert_index(node, workload, deadline=110)
+        pytest.fail("accepted withdrawn probe")
+    assert len(calls) == stop
 
 
 @pytest.mark.parametrize("fault", [None, "missing", "stale", "unresolved", "redirect"])

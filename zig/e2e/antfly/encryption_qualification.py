@@ -28,7 +28,7 @@ from helpers import wait_until
 
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
-    from recovery.evidence import remaining_seconds
+    from recovery import operation_control
     from recovery.encryption_qualification import (
         ARCHIVE_OPERATION as ARCHIVE_OPERATION,
         CAPABILITIES,
@@ -103,10 +103,13 @@ def assert_index_rows(
                 response = post(
                     f"{url}/{route}",
                     json=payload,
-                    timeout=min(5, remaining_seconds(deadline)),
+                    timeout=operation_control.request_timeout(5, deadline),
                 )
             except (requests.ConnectionError, requests.Timeout):
                 return None
+            finally:
+                # Withdrawal also stops a failed request before the next poll.
+                operation_control.request_timeout(deadline=deadline)
             last.update(status=response.status_code, matched=len(results))
             if response.status_code in (404, 409, 503):
                 if response.text.isidentifier() and len(response.text) < 80:
@@ -138,10 +141,14 @@ def assert_index_rows(
                 last.update(count=len(found), retired=key is None)
                 return None
             results.extend(found)
-        remaining_seconds(deadline)
         return sorted(results)
 
-    matched = wait_until(check, timeout_s=remaining_seconds(deadline), interval_s=0.25)
+    matched = wait_until(
+        check,
+        timeout_s=operation_control.request_timeout(deadline=deadline),
+        interval_s=0.25,
+    )
+    operation_control.request_timeout(deadline=deadline)
     assert matched == sorted(rows), last
     return matched
 

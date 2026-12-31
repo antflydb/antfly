@@ -274,6 +274,7 @@ def _enrollment(
 
 def _workload(observed, max_rows):
     """Commit actual row results and the keys independently read from the index."""
+    operation_control.check()
     require(
         type(observed) is dict
         and observed.keys() == {"index", "rows", "matched"}
@@ -284,7 +285,9 @@ def _workload(observed, max_rows):
         and observed["matched"] == sorted(observed["rows"]),
         "missing or inconsistent point and index recovery reads",
     )
-    return digest(observed)
+    commitment = digest(observed)
+    operation_control.check()
+    return commitment
 
 
 def standby_restore_destination(cluster, mount, rings, archive_keyring, expected):
@@ -338,9 +341,11 @@ def _role(node, deadline):
     """Require a scoped, unfenced primary with no slot or prior replication."""
 
     def read(route):
-        return node.admin_get(
+        reply = node.admin_get(
             route, request_timeout_s=operation_control.request_timeout(3, deadline)
         )
+        operation_control.check()
+        return reply
 
     _unfenced(None, read("/fence/current"))
     status = read("/primary/status")
@@ -370,6 +375,7 @@ def _table_report(session, url, spec, limits, deadline, *, absent=False):
             stream=True,
         )
     ) as response:
+        operation_control.check()
         if absent:
             require(response.status_code == 404, "target table not absent")
             return None
@@ -393,7 +399,7 @@ def _placement(cluster, table, response, deadline):
     path = node.node_root / "replicas" / f"group-{group}" / "table-db"
     directory = _scope(path)
     require(directory[0] == _scope(node.node_root)[0], "table outside enrolled volume")
-    remaining_seconds(deadline)
+    operation_control.request_timeout(deadline=deadline)
     return dict(
         table_id=table_id,
         shard_id=group,
@@ -462,6 +468,7 @@ def _capture(cluster, session, mount, rings, probe, plan, challenge):
         placement = _placement(cluster, spec["table"], report, deadline)
         # The approved operator performs actual point reads and index probes
         # here. Only their expected digest travels in the control protocol.
+        operation_control.request_timeout(deadline=deadline)
         workload = probe(node, deadline)
         require(
             _workload(workload, plan["limits"]["max_rows"]) == dest["workload_sha256"]
