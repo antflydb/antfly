@@ -667,6 +667,8 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi inline resolver ownership",
         "capi retired resolver identities",
         "capi query retry errors",
+        "managed SQL parameter and capability errors",
+        "embedded SQL work and result limits",
         "capi Cypher authority",
         "capi resolver",
         "resolver import cross",
