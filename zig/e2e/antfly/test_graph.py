@@ -37,7 +37,7 @@ from conftest import (
 from helpers import (
     assert_created_index,
     json_doc,
-    precommit_batch_retry_delay,
+    post_dag_batch,
     query_hits_total_value,
     upsert,
     wait_until,
@@ -77,36 +77,6 @@ def _create_index(api, table_name: str, index_name: str, payload: dict) -> dict:
     if hasattr(api, "create_index"):
         return api.create_index(table_name, index_name, payload)
     return api.post(f"/tables/{table_name}/indexes/{index_name}", payload)
-
-
-def _post_dag_batch(session, url, batch, *, timeout_s=30, request_s=30):
-    """Wait through recovery only on explicit, safe precommit responses."""
-    deadline = time.monotonic() + timeout_s
-    remaining = timeout_s
-    while True:
-        response = session.post(url, json=batch, timeout=min(request_s, remaining))
-        delay = precommit_batch_retry_delay(response)
-        if delay is None:
-            if response.status_code != 503:
-                return response
-            try:
-                outcome = response.json()
-            except ValueError:
-                return response
-            if (
-                not isinstance(outcome, dict)
-                or len(outcome) != 2
-                or outcome.get("code") != "graph_constraint_not_ready"
-                or outcome.get("retryable") is not True
-            ):
-                return response
-            delay = 1.0
-        if time.monotonic() + delay >= deadline:
-            return response
-        time.sleep(delay)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return response
 
 
 def _graph_result(result: dict, name: str) -> dict | None:
@@ -953,7 +923,7 @@ def test_hosted_cross_shard_dag_survives_authority_loss(
         url = f"{cluster.data_api_urls[new - 4]}{path}/batch"
 
         def write(documents):
-            return _post_dag_batch(
+            return post_dag_batch(
                 session, url, {"inserts": documents}, timeout_s=60, request_s=15
             )
 
@@ -1073,7 +1043,7 @@ def test_hosted_dag_transactions_across_replica_sets(
         assert members[narrow] < members[wide], members
 
         def submit(endpoint, batch):
-            return _post_dag_batch(
+            return post_dag_batch(
                 session,
                 f"{endpoint}/batch",
                 {"tables": batch, "sync_level": "write"},
@@ -1952,7 +1922,7 @@ def _exercise_dag_split(cluster, touch_both_ranges, *, active):
         assert routed_groups[parent] == group != routed_groups[child], routed_groups
 
         def update_parents(gateway, source, parents):
-            return _post_dag_batch(
+            return post_dag_batch(
                 session,
                 f"{gateway}/tables/{table}/batch",
                 {"inserts": {source: {"parents": parents}}, "sync_level": "full_index"},
@@ -2018,12 +1988,55 @@ def _exercise_dag_split(cluster, touch_both_ranges, *, active):
             base, other = gateways
             reject_cycle(base, parent, child)
 
+            from test_hourly_statement import statement_read_time
+
+            # A 202 is a commit. Never repeat it to wait for visibility.
+            # Even a successful point read can precede DAG publication.
+            # Require both gateways to see the new edge in the same
+            # statement as the earlier changes on the other range.
+            expected = {parent: [], child: [parent]}
+
+            def published(gateway):
+                result = session.post(
+                    f"{gateway}/tables/{table}/query",
+                    json={
+                        "query": {"match_all": {}},
+                        "fields": ["parents"],
+                        "limit": 100,
+                        "profile": True,
+                    },
+                    timeout=10,
+                )
+                if result.status_code in (503, 504):
+                    return False
+                assert result.status_code == 200, (result.text, cluster.debug_logs())
+                (page,) = result.json()["responses"]
+                assert page["status"] == 200, page
+                statement_read_time(page, 2, "published")
+                assert {s["group_id"] for s in page["shard_reads"]} == set(
+                    routed_groups.values()
+                )
+                rows = {
+                    hit["_id"]: (hit.get("_source") or {}).get("parents", [])
+                    for hit in page["hits"]["hits"]
+                    if hit["_id"] in expected
+                }
+                return rows == expected
+
             def set_parents(gateway, source, parents):
                 response = update_parents(gateway, source, parents)
-                assert response.status_code == 201, (
+                assert response.status_code in (201, 202), (
                     response.text,
                     cluster.debug_logs(),
                 )
+                receipt = response.json()
+                assert receipt["inserted"] == 1, receipt
+                if response.status_code == 202:
+                    assert receipt["status"] == "committed_pending", receipt
+                expected[source] = parents
+                assert wait_until(
+                    lambda: published(base) and published(other), timeout_s=30
+                ), cluster.debug_logs()
 
             set_parents(base, "z:grandchild", [child])
             reject_cycle(other, parent, "z:grandchild")
@@ -2338,13 +2351,15 @@ def _assign_dag_work_owners(cluster, session, table, snapshot, shards, links):
 def test_dag_batch_retries_only_explicit_precommit_failures(monkeypatch):
     from unittest.mock import Mock, call
 
+    import helpers
+
     clock = Mock(monotonic=Mock(return_value=0))
 
     def sleep(delay):
         clock.monotonic.return_value += delay
 
     clock.sleep.side_effect = sleep
-    monkeypatch.setitem(globals(), "time", clock)
+    monkeypatch.setattr(helpers, "time", clock)
 
     def refusal(**body):
         return Mock(status_code=503, json=Mock(return_value=body))
@@ -2359,28 +2374,44 @@ def test_dag_batch_retries_only_explicit_precommit_failures(monkeypatch):
     cycle = Mock(status_code=409, json=Mock(return_value={"code": "graph_cycle"}))
     session = Mock()
     batch = {"inserts": {"a": {"parents": "b"}}}
-    session.post.side_effect = [aborted, refusal(**pending), cycle]
-    assert _post_dag_batch(session, "/batch", batch, timeout_s=3) is cycle
-    assert clock.sleep.call_args_list == [call(1.5), call(1.0)]
+    graph_abort = dict(
+        pending,
+        status="aborted",
+        error=pending["code"],
+        message="Graph validation is temporarily unavailable.",
+    )
+    session.post.side_effect = [
+        aborted,
+        refusal(**pending),
+        refusal(**graph_abort),
+        cycle,
+    ]
+    assert post_dag_batch(session, "/batch", batch, timeout_s=4) is cycle
+    assert clock.sleep.call_args_list == [call(1.5), call(1.0), call(1.0)]
     assert session.post.call_args_list == [
-        call("/batch", json=batch, timeout=limit) for limit in (3, 1.5, 0.5)
+        call("/batch", json=batch, timeout=limit) for limit in (4, 2.5, 1.5, 0.5)
     ]
 
     for response in (
         aborted,  # Its backoff would consume the entire remaining deadline.
+        Mock(status_code=202, json=Mock(return_value={"status": "committed_pending"})),
         refusal(**pending, mutation_outcome="unknown"),
         refusal(**pending, transaction_id="uncertain"),
+        refusal(**graph_abort, transaction_id="uncertain"),
+        refusal(**graph_abort, mutation_outcome="unknown"),
+        refusal(**dict(graph_abort, status="committed")),
+        refusal(**dict(graph_abort, error="other")),
         refusal(code="graph_constraint_not_ready", retryable=1),
         refusal(
             code="transaction_precommit_aborted", retryable=True, status="committed"
         ),
     ):
         session.post.side_effect = [response]
-        assert _post_dag_batch(session, "/batch", batch, timeout_s=1.5) is response
+        assert post_dag_batch(session, "/batch", batch, timeout_s=1.5) is response
     session.post.side_effect = [requests.Timeout("lost reply")]
     with pytest.raises(requests.Timeout):
-        _post_dag_batch(session, "/batch", batch)
-    assert clock.sleep.call_count == 2
+        post_dag_batch(session, "/batch", batch)
+    assert clock.sleep.call_count == 3
 
 
 def test_dag_assignment_rechecks_shards_displaced_by_a_later_handoff():

@@ -36,7 +36,12 @@ import pytest
 import requests
 import test_backup_restore as backups
 import test_cdc as cdc
-from helpers import PhaseTimings, precommit_batch_retry_delay, wait_until
+from helpers import (
+    PhaseTimings,
+    post_dag_batch,
+    precommit_batch_retry_delay,
+    wait_until,
+)
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 pg_cdc_source = cdc.pg_cdc_source
@@ -5059,10 +5064,10 @@ def _exercise_active_graph_merge(
     )
 
     def require_cycle(session, voter, key, field, neighbor):
-        response = session.post(
+        response = post_dag_batch(
+            session,
             f"{cluster.data_api_urls[voter]}/tables/{table}/batch",
-            json={"inserts": {key: {field: [neighbor]}}},
-            timeout=30,
+            {"inserts": {key: {field: [neighbor]}}},
         )
         assert response.status_code == 409, (
             key,

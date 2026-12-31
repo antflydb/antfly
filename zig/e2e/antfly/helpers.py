@@ -447,6 +447,46 @@ def precommit_batch_retry_delay(response) -> float | None:
     return max(0.1, delay_ms / 1000)
 
 
+def post_dag_batch(session, url, batch, *, timeout_s=30, request_s=30):
+    """Wait through recovery only on explicit, safe precommit responses."""
+    deadline = time.monotonic() + timeout_s
+    remaining = timeout_s
+    while True:
+        response = session.post(url, json=batch, timeout=min(request_s, remaining))
+        delay = precommit_batch_retry_delay(response)
+        if delay is None:
+            if response.status_code != 503:
+                return response
+            try:
+                outcome = response.json()
+            except ValueError:
+                return response
+            code = "graph_constraint_not_ready"
+            if (
+                not isinstance(outcome, dict)
+                or outcome.get("code") != code
+                or outcome.get("retryable") is not True
+            ):
+                return response
+            # The table endpoint returns a compact refusal. The multi-table
+            # endpoint can certify an abort before issuing a transaction ID.
+            # An identified transaction must reconcile its original outcome.
+            if len(outcome) != 2 and not (
+                outcome.keys() == {"status", "error", "code", "message", "retryable"}
+                and outcome["status"] == "aborted"
+                and outcome["error"] == code
+                and isinstance(outcome["message"], str)
+            ):
+                return response
+            delay = 1.0
+        if time.monotonic() + delay >= deadline:
+            return response
+        time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return response
+
+
 def _idle_without_sql_result(diagnostic):
     return (
         diagnostic.get("retryable") is True
