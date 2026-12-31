@@ -930,6 +930,39 @@ test "SQL JOIN USING merges shared keys and preserves qualified inputs" {
     }
 }
 
+test "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages" {
+    const a = std.testing.allocator;
+    var backend: SetTestBackend = .{};
+    const Case = struct { sql: []const u8, expected: []const i64 };
+    for ([_]Case{
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT k FROM (VALUES (1),(2),(1)) s(k)) d", .expected = &.{2} },
+        .{ .sql = "SELECT n FROM (SELECT DISTINCT k FROM (VALUES (1),(2),(1)) s(k)) AS d(n) ORDER BY n", .expected = &.{ 1, 2 } },
+        .{ .sql = "WITH source(k) AS (VALUES (1),(2),(1)), d AS MATERIALIZED (SELECT DISTINCT k FROM source) SELECT count(*) FROM d", .expected = &.{2} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT a,b FROM (VALUES (1,1),(1,2),(1,1),(2,NULL),(2,NULL)) s(a,b)) d", .expected = &.{3} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT * FROM (VALUES (1,1),(1,2),(1,1)) s(a,b)) d", .expected = &.{2} },
+        .{ .sql = "SELECT k FROM (SELECT DISTINCT v+1 AS k FROM (VALUES (1),(2),(1),(3)) t(v) ORDER BY k DESC LIMIT 2 OFFSET 1) d ORDER BY k", .expected = &.{ 2, 3 } },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT v FROM (VALUES (1),(2),(1)) s(v) UNION ALL SELECT 3) d", .expected = &.{3} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT v FROM (VALUES (1),(2),(1)) s(v) INTERSECT ALL SELECT 1) d", .expected = &.{1} },
+        .{ .sql = "SELECT b FROM (SELECT DISTINCT ON (a) b FROM (VALUES (1,3),(2,5),(1,4)) s(a,b) ORDER BY a,b DESC) d ORDER BY b", .expected = &.{ 4, 5 } },
+        .{ .sql = "SELECT n FROM (SELECT DISTINCT count(*) AS n FROM (VALUES (1),(2),(1),(3)) s(k) GROUP BY k) d ORDER BY n", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT a.k FROM (VALUES (1),(1),(2)) a(k) JOIN (VALUES (1),(2)) b(k) ON a.k=b.k) d", .expected = &.{2} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT k FROM (VALUES (1),(1),(2)) s(k) WHERE k < 1) d", .expected = &.{0} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT k FROM (VALUES (1),(1),(2)) s(k) WHERE k > 1) d", .expected = &.{1} },
+    }) |case| {
+        errdefer std.debug.print("nested DISTINCT failed for {s}\n", .{case.sql});
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, backend.backend(), &compiled, &.{}, .{ .page_rows = 1 });
+        defer result.deinit();
+        try std.testing.expectEqual(case.expected.len, result.output.rows.len);
+        for (result.output.rows, case.expected) |row, expected| {
+            try std.testing.expectEqual(1, row.len);
+            try std.testing.expect(row[0] == .string);
+            try std.testing.expectEqual(expected, try std.fmt.parseInt(i64, row[0].string, 10));
+        }
+    }
+}
+
 test "SQL set operations preserve multiplicities precedence and output ordering" {
     const runtime = @import("runtime.zig");
     const compiler = @import("compiler.zig");

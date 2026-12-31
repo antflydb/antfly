@@ -588,7 +588,7 @@ const Builder = struct {
     const RecursiveFrame = struct { id: usize, query: *const ast.Select, columns: []const Column, parent: ?*const RecursiveFrame };
     const Constraint = struct { expression: *const ast.Scalar, expected: ?ast.ColumnType = null, expected_type: ?scalar.Type = null, type_mismatch: ?anyerror = null };
 
-    const Prepared = struct { source: *const Node, lowered: ast.Select, expressions: []const *const ast.Scalar, types: []scalar.Type };
+    const Prepared = struct { source: *const Node, lowered: ast.Select, distinct_query: ?*const ast.Select = null, expressions: []const *const ast.Scalar, types: []scalar.Type };
 
     fn inferenceExpression(self: *Builder, expression_: *const ast.Scalar, columns: []const Column) anyerror!*const ast.Scalar {
         if (expression_.* == .column) for (columns) |column| {
@@ -904,7 +904,12 @@ const Builder = struct {
         }
         const types = try self.alloc.alloc(scalar.Type, expressions.len);
         @memset(types, .{});
-        try self.prepared.put(self.alloc, query, .{ .source = source, .lowered = lowered, .expressions = expressions, .types = types });
+        const distinct_query = if (normalized.distinct != null) blk: {
+            const saved = try self.alloc.create(ast.Select);
+            saved.* = normalized;
+            break :blk saved;
+        } else null;
+        try self.prepared.put(self.alloc, query, .{ .source = source, .lowered = lowered, .distinct_query = distinct_query, .expressions = expressions, .types = types });
         try leaves.append(self.alloc, query);
     }
 
@@ -1761,7 +1766,7 @@ const Builder = struct {
             rewritten.* = try self.lowerSubqueries(query.*, scope, depth);
             return self.derivedContext(rewritten, alias, names, scope, depth + 1, resolve_unknown);
         }
-        var child = if (prepared) |entry| entry.source else try self.querySource(query.*, scope, depth + 1);
+        const child = if (prepared) |entry| entry.source else try self.querySource(query.*, scope, depth + 1);
         var lowered = if (prepared) |entry| entry.lowered else try self.lower(child, query.*);
         if (self.shape_only) {
             const expressions = try self.constrainSelect(child, lowered);
@@ -1798,6 +1803,43 @@ const Builder = struct {
             };
             lowered.columns = projections;
         };
+        if (lowered.distinct != null) {
+            const lexical = if (prepared) |entry| entry.distinct_query orelse query else query;
+            return self.derivedDistinct(child, lexical, lowered, alias, names, resolve_unknown);
+        }
+        return self.bindDerived(child, lowered, alias, names, resolve_unknown, query.required_output_columns);
+    }
+
+    // A derived iterator consumes the physical child directly. Asking the
+    // flat row binder to lower DISTINCT would create a second relation whose
+    // slots do not belong to that child. Keep both phases in this builder.
+    fn derivedDistinct(self: *Builder, source: *const Node, lexical: *const ast.Select, lowered: ast.Select, alias: []const u8, names: []const []const u8, resolve_unknown: bool) anyerror!*const Node {
+        const distinct = @import("distinct_lowering.zig");
+        const normalized = try @import("order_aliases.zig").normalize(self.alloc, lexical.*);
+        var projection = distinct.projectionInput(lowered);
+        var adapter: ResolveAdapter = .{ .backend = self.backend, .table = try self.virtualTable(source.columns) };
+        const compiled: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = projection }, .parameter_count = @intCast(self.parameters.len) };
+        const shape = try describe.bindProjectionInput(self.alloc, adapter.iface(), &compiled, self.parameters);
+        const outer = try distinct.lowerResolved(self.alloc, normalized, shape.columns, source.columns, null);
+        const stage = outer.source.?.derived;
+        if (stage.phase_scope != null) {
+            // DISTINCT ON filters on a generated row number. Rebind the
+            // forwarded values and rank against the same input slots. Text
+            // search and residual predicates were already lowered once.
+            var rank = stage.query.*;
+            rank.predicate = null;
+            projection = try self.lower(source, rank);
+            projection.predicate = lowered.predicate;
+        }
+        const inner = try self.bindDerived(source, projection, stage.alias, stage.columns, true, null);
+        try self.applyDerivedScope(inner, stage, &.{}, 0);
+        const result = try self.lower(inner, outer);
+        return self.bindDerived(inner, result, alias, names, resolve_unknown, lexical.required_output_columns);
+    }
+
+    fn bindDerived(self: *Builder, source: *const Node, statement: ast.Select, alias: []const u8, names: []const []const u8, resolve_unknown: bool, required_width: ?usize) anyerror!*const Node {
+        var child = source;
+        var lowered = statement;
         if (child.operation == .join and child.operation.join.correlation and lowered.predicate != null) {
             const join = child.operation.join;
             const expression_ = lowered.predicate.?.scalar;
@@ -1812,7 +1854,7 @@ const Builder = struct {
         for (bound.parameter_types, self.parameters) |hint, *parameter| if (hint != null) {
             parameter.* = hint;
         };
-        if (query.required_output_columns) |width| if (bound.columns.len != width) return error.InvalidSqlSyntax;
+        if (required_width) |width| if (bound.columns.len != width) return error.InvalidSqlSyntax;
         if (names.len != 0 and names.len != bound.columns.len) return error.InvalidSqlParameters;
         const columns = try self.alloc.alloc(Column, bound.columns.len);
         for (bound.columns, columns, 0..) |column, *out, index| {
@@ -1914,6 +1956,29 @@ const Builder = struct {
         const result = try self.nodeWithRows(columns, if (self.shape_only) .singleton else .{ .recursive = .{ .id = id, .seed = seed, .step = step, .all = set.all } }, seed.private_rows | step.private_rows | if (set.all) 0 else loop);
         try self.recursive_nodes.put(self.alloc, cte.query, result);
         return self.recursiveAlias(result, alias);
+    }
+
+    fn applyDerivedScope(self: *Builder, result: *const Node, query: @FieldType(ast.Relation, "derived"), scope: []const ast.Cte, depth: usize) anyerror!void {
+        if (query.phase_scope) |phase| {
+            if (phase.columns.len != result.columns.len) return error.InvalidSqlBackendResponse;
+            const original = if (self.shape_only) try self.querySource(query.query.*, scope, depth + 1) else if (result.operation == .query) result.operation.query.source else return error.InvalidSqlBackendResponse;
+            const grouped_scope = if (phase.grouped) try self.alloc.create([]const Column) else null;
+            if (grouped_scope) |domain| domain.* = original.columns;
+            for (@constCast(result.columns), phase.columns) |*column, reference| {
+                if (reference) |name| {
+                    const source_column = try field(original.columns, name);
+                    column.name = source_column.name;
+                    column.qualifier = source_column.qualifier;
+                    column.scope = source_column.scope;
+                    column.visible = source_column.visible;
+                    column.unqualified_visible = source_column.unqualified_visible;
+                } else column.visible = false;
+            }
+            if (result.columns.len != 0) @constCast(result.columns)[0].grouped_scope = grouped_scope;
+        }
+        if (query.hidden) for (@constCast(result.columns)) |*column| {
+            column.visible = false;
+        };
     }
 
     fn relation(self: *Builder, input: *const ast.Relation, scope: []const ast.Cte, depth: usize) anyerror!*const Node {
@@ -2286,26 +2351,7 @@ const Builder = struct {
             },
             .derived => |query| blk: {
                 const result = if (query.preserve_scope) try self.selectionStage(query.query.*, scope, depth + 1) else try self.derived(query.query, query.alias, query.columns, scope, depth + 1);
-                if (query.phase_scope) |phase| {
-                    if (phase.columns.len != result.columns.len) return error.InvalidSqlBackendResponse;
-                    const original = if (self.shape_only) try self.querySource(query.query.*, scope, depth + 1) else if (result.operation == .query) result.operation.query.source else return error.InvalidSqlBackendResponse;
-                    const grouped_scope = if (phase.grouped) try self.alloc.create([]const Column) else null;
-                    if (grouped_scope) |domain| domain.* = original.columns;
-                    for (@constCast(result.columns), phase.columns) |*column, reference| {
-                        if (reference) |name| {
-                            const source_column = try field(original.columns, name);
-                            column.name = source_column.name;
-                            column.qualifier = source_column.qualifier;
-                            column.scope = source_column.scope;
-                            column.visible = source_column.visible;
-                            column.unqualified_visible = source_column.unqualified_visible;
-                        } else column.visible = false;
-                    }
-                    if (result.columns.len != 0) @constCast(result.columns)[0].grouped_scope = grouped_scope;
-                }
-                if (query.hidden) for (@constCast(result.columns)) |*column| {
-                    column.visible = false;
-                };
+                try self.applyDerivedScope(result, query, scope, depth);
                 break :blk result;
             },
             .join => |join| blk: {

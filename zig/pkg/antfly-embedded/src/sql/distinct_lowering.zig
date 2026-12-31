@@ -265,26 +265,35 @@ fn lowerOn(a: A, original: ast.Select, columns: []const describe.Column, domain:
     return result;
 }
 
-pub fn lower(a: A, backend: catalog.Backend, compiled: *const compiler.Compiled, parameters: []const ?ast.ColumnType) anyerror!ast.Select {
-    const original = try @import("order_aliases.zig").normalize(a, compiled.statement.select);
-    const keys = original.distinct orelse return error.InvalidSqlProgram;
+pub fn projectionInput(original: ast.Select) ast.Select {
     var inner = original;
     inner.distinct = null;
     inner.order_by = &.{};
     inner.limit = null;
     inner.offset = null;
     inner.scalar_cardinality_limit = false;
+    return inner;
+}
+
+pub fn lower(a: A, backend: catalog.Backend, compiled: *const compiler.Compiled, parameters: []const ?ast.ColumnType) anyerror!ast.Select {
+    const original = try @import("order_aliases.zig").normalize(a, compiled.statement.select);
     var inspected = compiled.*;
-    inspected.statement = .{ .select = inner };
+    inspected.statement = .{ .select = projectionInput(original) };
     const shape = try describe.bindProjectionInput(a, backend, &inspected, parameters);
-    const width = shape.columns.len;
+    return lowerResolved(a, original, shape.columns, try boundDomain(a, original, shape), shape.relation);
+}
+
+/// A nested source already owns its aliases, scan slots, correlation and
+/// grants. Use the same projection and order rules in that bound domain.
+pub fn lowerResolved(a: A, original: ast.Select, columns: []const describe.Column, domain: []const relations.Column, relation: ?*const relations.Bound) anyerror!ast.Select {
+    const keys = original.distinct orelse return error.InvalidSqlProgram;
+    const width = columns.len;
     if (width == 0 or width > 1024) return error.SqlProgramLimitExceeded;
-    const domain = try boundDomain(a, original, shape);
     const expanded = try expandedOutputs(a, original, domain);
-    if (keys.len != 0) return lowerOn(a, expanded, shape.columns, domain, shape.relation);
+    if (keys.len != 0) return lowerOn(a, expanded, columns, domain, relation);
     const outputs = try a.alloc(ast.Projection, width);
     const groups = try a.alloc(*const ast.Scalar, if (keys.len == 0) width else 0);
-    for (shape.columns, outputs, 0..) |column, *projection, index| {
+    for (columns, outputs, 0..) |column, *projection, index| {
         const name = try slot(a, index);
         projection.* = .{ .field = name, .alias = column.name };
         if (keys.len == 0) groups[index] = try field(a, name);
@@ -295,14 +304,14 @@ pub fn lower(a: A, backend: catalog.Backend, compiled: *const compiler.Compiled,
         input.* = order;
         input.position = null;
         input.field = "";
-        input.expression = try orderExpression(a, expanded, order, shape.columns);
+        input.expression = try orderExpression(a, expanded, order, columns);
     }
     for (input_orders, orders) |input, *output| {
-        const index = try selectedSlot(a, expanded, input.expression.?, shape.columns, domain) orelse return error.SqlDistinctOrderMismatch;
+        const index = try selectedSlot(a, expanded, input.expression.?, columns, domain) orelse return error.SqlDistinctOrderMismatch;
         output.* = .{ .field = try slot(a, index), .descending = input.descending, .nulls_first = input.nulls_first };
     }
     const query = try a.create(ast.Select);
-    query.* = inner;
+    query.* = projectionInput(original);
     const aliases = try a.alloc([]const u8, width);
     for (aliases, 0..) |*alias, index| alias.* = try std.fmt.allocPrint(a, "$distinct_{d}", .{index});
     const source = try a.create(ast.Relation);
