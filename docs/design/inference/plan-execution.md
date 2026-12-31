@@ -23570,3 +23570,115 @@ Peak RSS unchanged (Metal 1.27 / 1.92 GB, Native 1.21 / 5.08 GB).
   backend-specific branches.
 - `Config.half_precision_checkpoint` is parsed but no longer read.
 - O(1) pin membership (pinning scans the weight map at record time).
+
+## Whisper encoder callers on the plan, 2026-12-31
+
+Branch `plan-2106-whisper-tail` (plan-2106 8f1e006357). Follows "Whisper
+encoder on plans only" above, whose "Not done" listed the two raw-backend
+encoder callers and the unread config field.
+
+### What changed
+
+- **One encoder route for every caller.** The planned encoder moved from
+  the session (`plannedWhisperEncoder`) to `whisper_arch.plannedEncoder(cb,
+  cache, ...)`, so callers without an `ArchSession` take it too. Three
+  callers now run it: the resident encoder output (transcription, as
+  before), the session's raw forward with host output
+  (`archRunWhisperEncoderHost`, called from `archRunImplWithContext` before
+  any dispatch; `archDispatch`'s encoder branch is gone and its Whisper arm
+  handles decoder inputs only) and the browser runtime (`whisper_encode`
+  and `whisper_request_create` in `web/whisper_api.zig`, with a per-model
+  plan cache freed on unload). The host forward `encoderForward` is deleted;
+  `encoderForwardTensor` stays as the plan's forward and the tests'
+  reference.
+- **`Config.half_precision_checkpoint` deleted.** Nothing read it; the
+  config parser ignores `torch_dtype`/`dtype` like any other unknown key
+  (the large-v3 config test still parses `"torch_dtype": "float16"`).
+- **`MetalCompute.beginDenseLinearScope` deleted.** Only the exact F16
+  linear scope test used it, as an enclosing scope; that test keeps its
+  restore check without it.
+- **Plan slot memo keys take u64 dimensions** (`PlanCompute.slotKey`), so
+  wasm32 (32-bit `usize`) compiles the model slot generation into them.
+  64-bit keys hash the same bytes as before.
+
+### Results
+
+Each binary is a ReleaseFast pruned dev CLI (`-Ddev-architectures=whisper`)
+with a measurement-only patch (not committed) that, after `whisper
+transcribe`, runs the raw session forward (`session.run`, host output) on
+synthetic 1,000- and 3,000-frame mel input 10 times. It also compares the
+last output with the resident encoder output of the same process. Base is
+8f1e006357, where the host forward ran `encoderForward` directly on the
+backend (non-plan). Head runs the plan. Two rounds, arms interleaved, orders
+rotated. Medians of passes 2 onward, ms. Transcribe numbers are the
+resident path (plan in both arms).
+
+Metal (stinkbug M4 Max, GPU lock and timing slot):
+
+| Case | base | head |
+|---|---|---|
+| small 10 s transcribe | 252.5, 252.4 | 252.3, 252.1 |
+| small 60 s transcribe | 359.4, 359.7 | 358.9, 359.6 |
+| turbo 10 s transcribe | 341.9, 342.4 | 342.3, 341.6 |
+| turbo 60 s transcribe | 464.1, 464.8 | 464.9, 465.3 |
+| small host encoder, 1,000 frames | 116.9, 116.8 (non-plan) | 20.7, 20.8 (plan) |
+| small host encoder, 3,000 frames | 229.1, 228.8 (non-plan) | 53.2, 53.0 (plan) |
+| turbo host encoder, 1,000 frames | 283.6, 282.9 (non-plan) | 89.8, 89.8 (plan) |
+| turbo host encoder, 3,000 frames | 502.2, 501.8 (non-plan) | 248.5, 248.6 (plan) |
+
+On Metal the old host output was not the resident output: max abs
+difference 9.3e-3 / 4.9e-2 (small, 1,000 / 3,000 frames) and 4.2e-3 /
+6.8e-2 (turbo). Head's host output equals the resident output bit for bit
+at both depths. Peak RSS 1.27 to 1.28 GB (small) and 1.92 to 1.94 GB
+(turbo) in both arms.
+
+CUDA (glowworm GB10, priority exclusive lane, quiet GPU and idle gate before
+every arm):
+
+Three rounds; the third ran at host load 1.0 to 1.4 (the first two at 4.4
+to 5.8, other users' work, and round 2's last turbo 60 s arms overlapped
+this branch's test-binary build):
+
+| Case | base | head |
+|---|---|---|
+| small 10 s transcribe | 108.0, 107.6, 107.7 | 108.5, 108.9, 106.7 |
+| small 60 s transcribe | 216.9, 209.1, 207.8 | 210.3, 208.8, 207.8 |
+| turbo 10 s transcribe | 159.7, 152.7, 151.1 | 153.8, 152.7, 150.0 |
+| turbo 60 s transcribe | 357.8, 339.5, 338.1 | 348.8, 341.4, 337.2 |
+| small host encoder, 1,000 frames | 4.1, 4.1, 4.1 (non-plan) | 3.7, 3.8, 3.5 (plan) |
+| small host encoder, 3,000 frames | 12.0, 12.0, 11.9 (non-plan) | 11.9, 11.4, 11.5 (plan) |
+| turbo host encoder, 1,000 frames | 19.0, 19.2, 19.0 (non-plan) | 17.8, 17.7, 17.3 (plan) |
+| turbo host encoder, 3,000 frames | 71.3, 70.6, 68.7 (non-plan) | 69.1, 69.1, 69.2 (plan) |
+
+On CUDA the old eager host output already equalled the resident output bit
+for bit, and so does head's. Peak RSS 0.64 to 0.67 GB in both arms.
+Transcripts are identical across arms and rounds for every case on both
+backends.
+
+Browser runtime: the wasm32 build fails at base and head on errors outside
+Whisper. Parakeet features spawn threads in a single-threaded build,
+Qwen3.5's gated delta rule asks for the CPU count, T5's `embeddingLookup`
+uses `std.heap.c_allocator` and PNG decoding joins a worker. Base also had
+the `slotKey` error that head fixes. No error is in `web/whisper_api.zig`,
+`web/runtime_state.zig` or the plan, but `web/test-whisper-wasm.mjs` cannot
+run until those four are fixed.
+
+Tests: "Whisper host encoder output runs the resident encoder's plan and
+matches it bit for bit" (new; native fixture: the raw forward checks out
+the resident request's plan and returns its bits). "CUDA planned Whisper
+encoder stages each layer's Q/K/V input once ..." now calls
+`plannedEncoder`. Filtered Debug runs (`Whisper`, `whisper`, `incremental`,
+`exact F16 linear scope`) pass on Metal (stinkbug: 108 passed, 12
+skipped) and CUDA (glowworm: 101 passed, 18 skipped). The one CUDA
+failure in that run was "Whisper CUDA checkpoint transcribes English",
+because it was pointed at an audio file without the words it checks for.
+Rerun with `whisper_quality.wav`, it passes on small and large-v3-turbo. `scripts/check_pruned_builds.sh`: 68 builds, 0
+failed.
+
+### Not done
+
+- The browser runtime's Whisper path is compiled but not run (wasm32 build
+  failures above).
+- `whisper_decode` and the browser runtime's decode steps still call the
+  decoder forward directly.
+- O(1) pin membership (pinning scans the weight map at record time).
