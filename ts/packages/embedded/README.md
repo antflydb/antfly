@@ -374,12 +374,33 @@ The original file has an empty suffix. Supply the raw 32-byte envelope digest
 from the cutover record for a retired generation. Reconcile retained backups
 separately before retiring keys.
 
+For a timed predecessor operation, pass `{ timeout_ms: 30000 }` as the
+last argument to `retiredKeyDependencies`, `verifyRetiredFile` or
+`reclaimRetiredFile`. Use `""` for the original suffix and supply the
+digest before the timeout options when reclaiming. Use `undefined` in the
+digest position only for a cancelled rewrap. A timed or staged `rewrapKey`
+request puts `timeout_ms` directly in the request. If the library lacks
+lifecycle support, the SDK raises `UnsupportedError` before sending the
+timed operation or staged rewrap.
+
 For staged rotation, set `stage_only: true`, `after_rows: 0n` and a fixed
 `max_rows` on the rekey request. Advance `after_rows` to the last acknowledged
 `rows_copied`. When `staged_file_id` appears the original file is still active.
 Replace the cursor with `verified_successor: { file_id: staged_file_id, rows_copied }`
 and keep `stage_only: true` to check the successor. Omit `stage_only` to
 publish that same successor. Replay the identical request after a lost reply.
+
+Both `rekeyField` requests and `stagePlaintextPage` windows accept optional
+`copy_limits`. Set `timeout_ms` from 1 to 4,294,967,295 and
+`max_batch_bytes` from 1 to 2,097,152. The byte budget covers pending keys
+and encoded records. One record must fit. These limits apply to one call
+and can change when retrying the same window.
+
+To cancel field rotation, send `cancel: true` with the original operation ID,
+expected file ID and wrapping key IDs. Omit the stage, cursor and verification
+fields. Cancellation accepts only `timeout_ms` in `copy_limits`. If
+`cleanup` is `"deferred"`, keep both wrapping keys available and retry the
+same cancellation to finish verifying and removing the candidate.
 
 To migrate a plaintext store, call `stagePlaintext(secret, schema, path, sha256)`
 with a trusted hexadecimal source digest. Use `db.pendingProtectedMigrations(secret)`
@@ -395,6 +416,23 @@ size fixed. Advance `after_rows` to the last acknowledged `rows` and retry
 the same window after a lost reply. Keep large row counts as `bigint`.
 Call `migratePlaintext` with the original arguments only after `verified`
 is true. A library without the page API raises `UnsupportedError`.
+
+To finish without the source, save the exact verified entry from
+`db.pendingProtectedMigrations(secret)` and check it against the approved
+import. Keep that reservation across retries. The SDK requires a matching
+table and all recorded identities, including an explicit null `operation_id`
+for an unbounded import.
+
+```ts
+const check = { publish: false, timeout_ms: 30000 };
+await table.finishPlaintext(secret, schema, reservation, check);
+// Recheck and publish that same candidate after approval.
+await table.finishPlaintext(secret, schema, reservation, { ...check, publish: true });
+```
+
+If publication returns an uncertain result, check the active file ID and
+pending reservations before retrying. A library without this operation
+raises `UnsupportedError` and the SDK leaves the source untouched.
 
 ## JSON conventions
 
