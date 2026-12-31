@@ -74,6 +74,7 @@ MANAGED_SQL_GRANTS = {
         for role in ("shared-role", "separate-roles")
     },
     "test_managed_enrollment.py::test_clustered_managed_relational_range_reads": [
+        "bounded-filtered-point",
         "wide-sparse-256",
         "leader-failover",
         "mixed-mapping-grants",

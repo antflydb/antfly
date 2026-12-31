@@ -57,6 +57,7 @@ MANAGED_SQL_CHECKS = {
         for role in MANAGED_COLUMN_ROLES
     },
     MANAGED_RANGE_CASE: [
+        "bounded-filtered-point",
         f"wide-sparse-{MANAGED_SQL_ROWS}",
         "leader-failover",
         "mixed-mapping-grants",
