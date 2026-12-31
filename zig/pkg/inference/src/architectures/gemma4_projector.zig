@@ -5784,6 +5784,12 @@ const AudioLayerInputs = struct {
                     const compute: *ProjectorAudioParameters.Cuda = @ptrCast(@alignCast(cb.ptr));
                     if (compute.projector_audio_prepared) break :identity weights.owner.?.cache_identity;
                 }
+                // A store whose projector weights are CUDA model constants
+                // keeps these tables beside them, so a request does not
+                // compute and upload them again (a planned forward replays
+                // over them as it does over its weights).
+                if (weights.gguf != null and weights.owner != null and cb.isDirect(.cuda) and (cudaProjectorResidency(cb) or cudaNativePlanSelected(cb)))
+                    break :identity weights.owner.?.cache_identity;
             }
             break :identity @as(u64, 0);
         } else @as(u64, 0);
