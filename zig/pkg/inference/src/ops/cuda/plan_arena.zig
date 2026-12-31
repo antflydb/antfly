@@ -170,6 +170,16 @@ fn provideEscapes(self: *CudaCompute, key: u64) void {
         state.escape_count += 1;
         state.escape_bytes += 2 * slot.bytes;
     }
+    noteEscapes(state, arena_bytes);
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the escape storage after a
+/// recording provided it: slots, bytes held for the backend's life and the
+/// caps for this arena, so a model near the total shows it.
+fn noteEscapes(state: *const State, arena_bytes: usize) void {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    std.log.info("cuda plan arena: escapes {d} slots, {d} bytes (caps {d} per slot, {d} total, arena {d} bytes)", .{ state.escape_count, state.escape_bytes, maxEscapeBytes(arena_bytes), maxEscapeTotal(arena_bytes), arena_bytes });
 }
 
 /// The replay's next allocation from its escaped slot's own storage, the
