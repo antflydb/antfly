@@ -102175,6 +102175,7 @@ fn implementationTests() type {
 
             const Metadata = struct {
                 cutover: ?antfly.metadata_api.CatalogRoutingSnapshot = null,
+                validated_projection: bool = false,
 
                 fn execute(
                     ptr: *anyopaque,
@@ -102185,13 +102186,30 @@ fn implementationTests() type {
                     // publication may maintenance resolve the receiver's route.
                     const state: *@This() = @ptrCast(@alignCast(ptr));
                     const point = state.cutover orelse return .{ .status = 503 };
-                    if (std.mem.endsWith(u8, req.uri, "/routing-token")) {
+                    const routes = antfly.metadata_http_routes.Routes;
+                    // A point lookup captures the receiver fence. Append
+                    // admission independently negotiates a full projection.
+                    if (std.mem.endsWith(u8, req.uri, routes.capabilities)) {
+                        try std.testing.expectEqual(antfly.common.http.Method.GET, req.method);
+                        const capabilities: antfly.metadata_api.MetadataCapabilities = .{
+                            .catalog_routing_protocol_min = antfly.metadata_api.catalog_routing_protocol_current,
+                            .catalog_routing_protocol_max = antfly.metadata_api.catalog_routing_protocol_current,
+                        };
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(allocator, capabilities, .{}) };
+                    }
+                    if (std.mem.endsWith(u8, req.uri, routes.internal_routing_token)) {
                         const token = antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(point);
                         return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(allocator, token, .{}) };
                     }
-                    if (std.mem.endsWith(u8, req.uri, "routing-snapshot"))
+                    const full = std.mem.endsWith(u8, req.uri, routes.routing_snapshot) or
+                        std.mem.endsWith(u8, req.uri, routes.internal_linearizable_routing_snapshot);
+                    if (full or std.mem.endsWith(u8, req.uri, routes.internal_table_routing_snapshot) or
+                        std.mem.endsWith(u8, req.uri, routes.internal_linearizable_table_routing_snapshot))
+                    {
+                        if (full) state.validated_projection = true;
                         return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(allocator, point, .{}) };
-                    return .{ .status = 503 };
+                    }
+                    return error.UnexpectedMergeCatalogRequest;
                 }
             };
             var metadata: Metadata = .{};
@@ -102467,6 +102485,7 @@ fn implementationTests() type {
                     self.observation = ops.observeMerge(retry_record) catch |err| return self.fail(err);
                     self.checkTerminalAccept(&ops, retry_record) catch |err| return self.fail(err);
                     self.endpoint.cutover = self.published;
+                    self.stage = 9;
                     self.drainReceiverGraphCleanup(retry_record) catch |err| return self.fail(err);
                     self.server.quiesceBackgroundWork();
                     self.done = true;
@@ -102602,6 +102621,11 @@ fn implementationTests() type {
                     .metadata_group_id = snapshot.status.metadata_group_id,
                     .metadata_incarnation = incarnation,
                     .catalog_revision = 2,
+                    .change_token = .{
+                        .metadata_group_id = snapshot.status.metadata_group_id,
+                        .metadata_incarnation = incarnation,
+                        .revision = 2,
+                    },
                     .tables = @constCast(tables[0..]),
                     .ranges = (&published_range)[0..1],
                 },
@@ -102669,6 +102693,7 @@ fn implementationTests() type {
                 std.log.err("DataServer VOPR action failed stage={} err={s}", .{ shared.stage, @errorName(err) });
                 return err;
             }
+            try std.testing.expect(metadata.validated_projection);
             const rollback_observation = shared.rollback_observation orelse
                 return error.MissingMergeRollbackObservation;
             try std.testing.expectEqual(.rolled_back, rollback_observation.donor.phase);
