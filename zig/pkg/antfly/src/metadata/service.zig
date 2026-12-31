@@ -12834,7 +12834,8 @@ pub const MetadataHttpService = struct {
                             ack.* = slot.result catch continue;
                             try ack.validatePosition(route);
                         }
-                        if (failure != error.StorageBusy or turn >= delays.len or plan.ranges.len == 1) return failure;
+                        const cause = failure orelse return null;
+                        if (cause != error.StorageBusy or turn >= delays.len or plan.ranges.len == 1) return failure;
                         const budget = statementBudget(driver.request);
                         const until = budget.deadline_ns orelse return failure;
                         try driver.checkpoint();
