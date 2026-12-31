@@ -1144,7 +1144,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 
     const kv_pool_config = route.poolPlan(backend_kind, kv_dtype, &gpt_config);
     const pool_id = try kv_manager.addPool(kv_pool_config);
-    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
+    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, @import("execution/decoder_storage.zig").requestStoragePool(kv_pool_config));
     defer kv_storage.deinit();
     if (opts.stage_device_kv != .automatic and kv_dtype != .f16) return error.InvalidArguments;
     if (opts.stage_device_kv != .automatic or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("ANTFLY_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {

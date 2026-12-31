@@ -53,6 +53,19 @@ pub fn poolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const C
     return plan;
 }
 
+/// The `KvStorageRuntime` a request keeps beside its KvManager pool. Native
+/// attention and KV writes use the manager's pages, so on native the
+/// storage pool's host blocks are mapped on demand and stay untouched: a
+/// cleared copy was a second full KV cache (229 KB a token on Qwen3 0.6B).
+pub fn requestStoragePool(config: pool.KvPoolConfig) pool.KvPoolConfig {
+    var result = config;
+    if (result.backend == .native) {
+        result.demand_paged_host_blocks = true;
+        result.demand_paged_min_key_bytes = 0;
+    }
+    return result;
+}
+
 /// Smallest key block of a CUDA pool that is mapped instead of cleared: every
 /// Gemma 4 page (245 KB of keys on E2B) and anything over a few host pages.
 const cuda_demand_paged_min_key_bytes: usize = 64 * 1024;

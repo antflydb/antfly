@@ -1019,7 +1019,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var kv_manager = runtime.kv.manager.KvManager.init(allocator);
     defer kv_manager.deinit();
     const pool_id = try kv_manager.addPool(pool_config);
-    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, pool_config);
+    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, @import("execution/decoder_storage.zig").requestStoragePool(pool_config));
     defer kv_storage.deinit();
     try cb.provisionKvDeviceWriteHook(&kv_storage);
 
