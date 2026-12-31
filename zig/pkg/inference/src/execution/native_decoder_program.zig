@@ -2371,6 +2371,8 @@ test "Native actual Call bank cold preparation warm reuse and copied ledger surv
 }
 
 test "native authored Q6_K single and head original kernels cross pages and reset bitwise" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |tied| {
         const cfg = try TestModel.parsedQ8Config(a, .llama, tied, 2);
@@ -2379,6 +2381,8 @@ test "native authored Q6_K single and head original kernels cross pages and rese
 }
 
 test "native authored Q6_K packed row tied head and mixed original Q4 Q5 pairs preserve full output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |tied| {
         const cfg = try TestModel.parsedQ8Config(a, .qwen3, tied, 2);
@@ -2388,6 +2392,8 @@ test "native authored Q6_K packed row tied head and mixed original Q4 Q5 pairs p
 }
 
 test "native authored Q6_K cancellation poisons once and actual reset restores original output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedQ8Config(std.testing.allocator, .llama, true, 2);
     try nativeAuthoredCancellationFormatCase(cfg, true, false, true, .q6_rows);
 }
@@ -2414,11 +2420,15 @@ test "native authored actual Q6_K pair stays unsupported before normalization or
 }
 
 test "native authored Q6_K row source route and actual Frame unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     try quantizedFormatProgramOomCase(std.testing.allocator, false, true, .q6_rows);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, quantizedFormatProgramOomCase, .{ false, true, TestModel.MatrixFixture.q6_rows });
 }
 
 test "native authored natural Q6_K activation Frame workspace includes actual wide head and reuses original kernels" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedQ6ActivationConfig(std.testing.allocator);
     try nativeAuthoredDecodeFormatSteps(cfg, 10, 6, true, false, true, .q6_rows);
 }

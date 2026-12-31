@@ -21846,6 +21846,8 @@ test "generic CUDA Gemma owned text geometry requires actual Model before canoni
 }
 
 test "actual Native Source Q6_K singles row and tied head keep exact original floor cap and current B" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     try built.skipUnlessPayload(.gpt);
     const T = @import("native_decoder_program.zig").Testing;
     for ([_]bool{ false, true }) |tied| {
@@ -21856,6 +21858,8 @@ test "actual Native Source Q6_K singles row and tied head keep exact original fl
 }
 
 test "actual Native Source Q6_K active packed-input and head banks preserve exact cap floor and current B" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     try built.skipUnlessPayload(.gpt);
     const T = @import("native_decoder_program.zig").Testing;
     const cfg = try T.parsedQ6ActivationConfig(std.testing.allocator);

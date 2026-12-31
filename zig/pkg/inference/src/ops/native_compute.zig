@@ -47587,6 +47587,8 @@ test "q4_q5_k small-row activation quant route is wired" {
 }
 
 test "q6_q8_k small-row activation quant route is wired" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 1;
     const in_dim: usize = 768;
@@ -47664,6 +47666,8 @@ test "q6_q8_k small-row activation quant route is wired" {
 }
 
 test "q6_k prepared q8_k grouped pair and triple panel16 paths match singles" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 5;
     const in_dim: usize = 768;
@@ -49250,6 +49254,8 @@ test "linear q6_k kernel computes direct matmul" {
 }
 
 test "prepared q6_k headers preserve quantized linear output" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 3;
     const in_dim = 256;
@@ -49364,6 +49370,8 @@ test "prepared q6_k q8_k activation dot matches q8 dequantized input dot" {
 }
 
 test "prepared q6_k q8_k activation linear output stays close to f32-input path" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 4;
     const in_dim = 256;
@@ -50540,6 +50548,8 @@ test "q8_k q8_k mr4 dot matches narrower tiles" {
 }
 
 test "q6_k prepared q8_k panel8 mr4 dot matches row helpers" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     @setEvalBranchQuota(50_000);
     const allocator = std.testing.allocator;
     setQ6KPanel8FusedSdotOverrideForBench(false);
