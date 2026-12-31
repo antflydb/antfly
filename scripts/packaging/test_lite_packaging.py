@@ -521,6 +521,27 @@ class LitePackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest differs"):
                 snapshot.verify(sealed, "1.2.3", commit)
 
+    def test_release_extraction_preserves_executable_intent_and_limits_write_access(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = root / "release.tar.gz"
+            modes = {"antfly": 0o777, "include/antfly.h": 0o666}
+            with tarfile.open(path, "w:gz") as archive:
+                for name, mode in modes.items():
+                    member = tarfile.TarInfo(name)
+                    member.mode = mode
+                    archive.addfile(member)
+            dest = root / "unpacked"
+            with tarfile.open(path, "r:gz") as archive:
+                package.safe_extract(archive, dest)
+            for name, mode in modes.items():
+                with self.subTest(member=name):
+                    actual = (dest / name).stat().st_mode
+                    self.assertEqual(actual & 0o022, 0)
+                    self.assertEqual(actual & 0o700, mode & 0o700)
+
     def test_missing_header_is_rejected(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
