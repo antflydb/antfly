@@ -2302,7 +2302,11 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // Gemma 4 E2B and E4B on CUDA decode at least as fast planned as through
     // the gated decoder (GB10, 4k and 18k: E2B 7.94 vs 8.07 and 9.10 vs 9.25
     // ms a token, E4B 14.51 vs 14.55 and 16.55 vs 16.57, same tokens).
-    if (backend == .cuda and config.family == .gemma and !config.usesMoe() and !std.mem.eql(u8, choice, "0")) return true;
+    // Gemma 4 26B-A4B on CUDA decodes planned at its resident decode's
+    // speed (plan-execution.md, "Gemma 4 26B-A4B planned prefill and decode
+    // on CUDA").
+    if (backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*)) and
+        !std.mem.eql(u8, choice, "0")) return true;
     // On native E2B decodes 34.9 tok/s planned against 30.5 through the
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
@@ -2316,16 +2320,17 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
 /// run as planned forwards over its paged KV views: where the backend
-/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B
-/// and E4B text takes them, the models whose planned chunks were measured
-/// at least as fast as the gated prefill with the same tokens (GB10,
-/// served, 4k and 18k); other models and media prompts keep their prefill
-/// there until they are measured.
+/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 text
+/// takes them (E2B, E4B and 26B-A4B), the models whose planned chunks were
+/// measured at least as fast as their gated or resident prefill with the
+/// same tokens (GB10, served); other models and media prompts keep their
+/// prefill there until they are measured.
 pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
     if (!traits.planned_prefill) return false;
     if (backend != .cuda) return true;
-    return !media and config.family == .gemma and !config.usesMoe() and
-        (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null);
+    if (media or config.family != .gemma) return false;
+    if (config.usesMoe()) return gemma4_runtime.hasQualifiedA4bDecoder(config.*);
+    return config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null;
 }
 
 test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4 E2B and E4B text" {
