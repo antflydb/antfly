@@ -300,9 +300,14 @@ fn lifecycle(node: *Node, transport: *Loopback, directory: []const u8, comptime 
         try std.testing.expectEqual(before, metal.memoryStatsSnapshot());
         const waiting = domain.admission.snapshot();
         try std.testing.expect(waiting.host_scratch_bytes > retained.host_scratch_bytes);
-        // Boundary waiters cannot admit their workspace until the snapshot
-        // lock is available. Decide may admit the front batch's workspace.
-        if (role != .decide) try std.testing.expectEqual(retained.backend_scratch_bytes, waiting.backend_scratch_bytes);
+        // Only the front waiter of the model's GLiNER lane admits its device
+        // ceiling (encoder and head); the other waits unadmitted, so the two
+        // queued requests hold at most one ceiling. Decide may admit the
+        // front batch's workspace.
+        if (role != .decide) {
+            const limits = @import("../architectures/gliner/boundary_request_device.zig").Limits{};
+            try std.testing.expect(waiting.backend_scratch_bytes - retained.backend_scratch_bytes <= limits.max_encoder_device_bytes + limits.head.max_device_bytes);
+        }
         std.debug.print("production_metal_batch_queue role={s} admitted_requests=2 tokenized=true no_gpu_work=true\n", .{@tagName(role)});
         barrier.unlock();
         for (&futures, 0..) |*slot, i| {
