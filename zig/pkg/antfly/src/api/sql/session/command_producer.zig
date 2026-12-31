@@ -853,13 +853,28 @@ fn checkPublication(store: *transactions.DurableSessionStore, expected: Record, 
     }
     context.ensureActive() catch return .unknown;
     const a = store.alloc;
-    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return .unknown) orelse return .unknown;
+    const id = expected.registration.connection;
+    // A failover may interrupt both a FINISH reply and its first probe.
+    // Reopen the coherent record and work-index read once. Missing or
+    // conflicting evidence must never authorize a second submission.
+    var observed = (loadModeControlled(store, a, id, true, context) catch |err| retry: {
+        if (expected.phase != .finishing or !retryHandoffRead(err)) return .unknown;
+        break :retry loadModeControlled(store, a, id, true, context) catch return .unknown;
+    }) orelse return .unknown;
     defer observed.deinit();
     const wanted = digest(a, expected) catch return .unknown;
     const actual = digest(a, observed.value) catch return .unknown;
     if (std.mem.eql(u8, &wanted, &actual)) return .confirmed;
     if (prior_digest) |prior| if (std.mem.eql(u8, &prior, &actual)) return .unchanged;
     return .unknown;
+}
+
+/// Only for an interrupted journal observation. Submitted control writes
+/// preserve their typed unknown outcome until the exact receipt is found.
+pub fn retryHandoffRead(err: anyerror) bool {
+    if (err != error.QuorumUnavailable and !@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return false;
+    @import("antfly_platform").time.yieldBriefly();
+    return true;
 }
 
 fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {

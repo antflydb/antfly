@@ -4195,6 +4195,9 @@ const Job = struct {
     compile_diagnostic: compiler.Diagnostic = .{},
     compile_diagnostic_valid: bool = false,
     managed_write_applied: bool = false,
+    // Keep the journal failure class for the rate-limited server log.
+    // The client still receives 40003 after a possible submission.
+    managed_finish_error: ?anyerror = null,
     managed_stage: enum { preparation, connection, admission, binding, receipt, execution, completion } = .preparation,
     done: std.Io.Event = .unset,
 
@@ -4415,7 +4418,7 @@ const Job = struct {
                     mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged or
                     mapped == error.SqlConnectionBusy or mapped == error.ActiveSqlTransaction) and
                     gate.admit(@import("antfly_platform").time.monotonicNs()))
-                    std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
+                    std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(self.managed_finish_error orelse err) });
             }
             return mapped;
         };
@@ -4841,6 +4844,7 @@ const Job = struct {
                 self.managed_stage = .completion;
                 command_scope.finish() catch |err| {
                     if (request.action != .execute) return err;
+                    self.managed_finish_error = err;
                     // Admission recovered an existing commit. A failed session
                     // finish cannot turn it into a retryable pre-write error.
                     if (self.request.diagnostics) |diagnostic|
@@ -4931,7 +4935,11 @@ const Job = struct {
         const native_owner = if (result.output.native_rows != null) try result.state.arena.allocator().create(NativeResultCells) else null;
         if (native_owner) |owner| owner.* = .{ .output = result.output };
         native_adapter.releaseExecutionOwners();
-        command_scope.finish() catch return error.SqlMutationOutcomeUnknown;
+        command_scope.finish() catch |err| {
+            self.managed_stage = .completion;
+            self.managed_finish_error = err;
+            return error.SqlMutationOutcomeUnknown;
+        };
         command_finished = true;
         if (grant) |before| {
             if (cluster_slot) |slot| {

@@ -2190,6 +2190,10 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     // A missing FINISH can be resubmitted against this exact EXECUTING
     // predecessor. Its command and TAKE must never run again.
     const before_finish = host.proposals;
+    host.reads_blocked = true;
+    try std.testing.expectError(error.ReadUnavailable, successor.finish(a));
+    host.reads_blocked = false;
+    try std.testing.expectEqual(before_finish, host.proposals);
     host.fault = .before_apply;
     try successor.finish(a);
     try std.testing.expectEqual(before_finish + 2, host.proposals);
@@ -2226,7 +2230,16 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     }
     var later = try owner.take(a, @splat(51));
     try std.testing.expectEqual(@as(u64, 7), later.ticket.command.sequence);
+    // Lose the initial journal read, then the authority read opening the
+    // guarded FINISH. Neither failure consumes the SQL permit again.
+    const before_handoff = host.proposals;
+    host.lose_probe = true;
+    host.lose_cleanup_authority = true;
     try later.finish(a);
+    try std.testing.expect(!host.lose_probe and !host.lose_cleanup_authority);
+    try std.testing.expect(host.cleanup_deadline != null);
+    host.cleanup_deadline = null;
+    try std.testing.expectEqual(before_handoff + 1, host.proposals);
     try native.until(&source, .idle, 2);
 
     // A definite refusal can be retried once by rereading the outbox. A
@@ -2236,7 +2249,14 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     var admitted = try owner.take(a, @splat(52));
     try std.testing.expectEqual(attempts + 2, native.calls);
     try std.testing.expectEqual(native.previous, native.last);
+    // A committed FINISH can lose both the reply and the first read of
+    // its receipt. Recover only by observing the exact indexed record.
+    const before_receipt = host.proposals;
+    host.fault = .lost_probe;
     try admitted.finish(a);
+    try std.testing.expect(!host.lose_probe);
+    try std.testing.expectEqual(before_receipt + 1, host.proposals);
+    try std.testing.expectEqual(.finishing, try phase(&source));
     try native.until(&source, .idle, 2);
     native.rejected_controls = 2;
     const before_refusal = native.calls;

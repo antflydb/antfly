@@ -276,8 +276,7 @@ pub const Controller = struct {
             // immediately after the lost reply.
             try cleanup.ensureActive();
             var owned = self.loadWithContext(a, cleanup) catch |err| {
-                if (!@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return err;
-                @import("antfly_platform").time.yieldBriefly();
+                if (!source.retryHandoffRead(err)) return err;
                 continue;
             };
             defer owned.deinit();
@@ -299,8 +298,7 @@ pub const Controller = struct {
             saved catch |err| switch (err) {
                 error.SqlConnectionChanged, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => continue,
                 else => {
-                    if (!@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return err;
-                    @import("antfly_platform").time.yieldBriefly();
+                    if (!source.retryHandoffRead(err)) return err;
                     continue;
                 },
             };
@@ -466,9 +464,16 @@ pub const Loan = struct {
         // A dispatched statement may outlive its request. Bound the entire
         // handoff independently of the client's cancellation and SQL result.
         const cleanup = @import("session.zig").cleanupContext(.{});
-        for (0..8) |_| {
+        const max_attempts = 8;
+        for (0..max_attempts) |attempt| {
             try cleanup.ensureActive();
-            var owned = try self.controller.loadWithContext(a, cleanup);
+            // The initial read and the guarded writer's opening snapshot
+            // can both lose authority during handoff. Reopen the journal
+            // under the same deadline and validate this exact loan again.
+            var owned = self.controller.loadWithContext(a, cleanup) catch |err| {
+                if (attempt + 1 == max_attempts or !source.retryHandoffRead(err)) return err;
+                continue;
+            };
             defer owned.deinit();
             const prior = owned.value;
             if (!prior.registration.lease.backend.eql(self.fence.backend)) return error.SqlConnectionChanged;
@@ -489,7 +494,12 @@ pub const Loan = struct {
                 // Heartbeats and savepoint cleanup share this source CAS.
                 // Retry local publication using the same reserved nonce.
                 error.SqlConnectionChanged => continue,
-                else => return err,
+                // A submitted compare with no reply is reconciled by the
+                // producer. Never replay it here based on a failed read.
+                else => {
+                    if (attempt + 1 == max_attempts or !source.retryHandoffRead(err)) return err;
+                    continue;
+                },
             };
             self.finished.store(true, .release);
             return;
