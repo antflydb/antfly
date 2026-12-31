@@ -656,7 +656,7 @@ const ReadDelivery = struct {
     }
 };
 
-test "read delivery observes cancellation and timeout even without a standby gate" {
+test "provisioned routed searches check cancellation and lookup timeout even without a standby gate" {
     const Cancelled = struct {
         fn cancelled(_: *const anyopaque) bool {
             return true;
