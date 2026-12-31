@@ -128,7 +128,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // through the synchronous owner call as the caller's read barrier.
 // Version 178 carries the donor and receiver identities to surviving
 // statement producers during ordered merge installation.
-pub const abi_version: u32 = 178;
+// Version 179 binds those roles to physical replication groups even
+// when the two ranges inherited one document identity namespace.
+pub const abi_version: u32 = 179;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1941,6 +1943,8 @@ pub const StatementSuccessorRequest = extern struct {
     pub const Producer = extern struct {
         transition: u64 = 0,
         table: u64 = 0,
+        donor_group: u64 = 0,
+        receiver_group: u64 = 0,
         donor_shard: u64 = 0,
         donor_range: u64 = 0,
         receiver_shard: u64 = 0,

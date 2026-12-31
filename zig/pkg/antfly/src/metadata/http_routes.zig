@@ -37,6 +37,8 @@ pub const StatementBarrierGrant = struct {
     round: [32]u8,
     receiver: u64,
     activation: [32]u8,
+    /// Derived from the checked transition, never from the caller.
+    merge: bool,
 };
 
 pub const StatementSourceGrant = struct {

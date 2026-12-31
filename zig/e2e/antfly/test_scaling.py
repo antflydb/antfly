@@ -1248,7 +1248,7 @@ class MultiNodeScalingCluster:
         )
 
     def enroll_topology_voters(self, nodes) -> None:
-        from test_backup_restore import _enroll_internal_store_root, _store_root_proof
+        from store_root_fixture import enroll_internal_store_root, volume_store_proof
 
         # Both statement engines require an enrolled verifier for every owner.
         # Raft assigns the catalog incarnation during bootstrap. Pin that
@@ -1285,10 +1285,10 @@ class MultiNodeScalingCluster:
 
         cli = self.cli_binary
         for node in nodes:
-            proof = _store_root_proof(
+            proof = volume_store_proof(
                 cli, self.root, int(node["id"]), self.catalog_incarnation
             )
-            _enroll_internal_store_root(proof, authorities, self.debug_logs)
+            enroll_internal_store_root(proof, authorities, self.debug_logs)
 
     def add_data_node(self) -> dict[str, int]:
         node = self._new_data_node(

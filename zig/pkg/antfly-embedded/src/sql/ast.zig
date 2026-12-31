@@ -226,6 +226,9 @@ pub const Cte = struct {
     query: *const Select,
     recursive: bool = false,
     materialization: Materialization = .automatic,
+    /// A table function constructs its whole declared row before the
+    /// caller projects it. Ordinary CTEs can still prune unused fields.
+    construct_all_fields: bool = false,
     /// A statement-effect definition binds only earlier sibling slots.
     statement_cte_visibility: ?usize = null,
 };

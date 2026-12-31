@@ -90,7 +90,7 @@ pub const MemoryPeerResolver = struct {
     alloc: std.mem.Allocator,
     mutex: std.atomic.Mutex = .unlocked,
     routes: std.AutoHashMapUnmanaged(u128, Route) = .empty,
-    next_generation: u64 = 1,
+    next_generation: std.atomic.Value(u64) = .init(1),
 
     pub fn init(alloc: std.mem.Allocator) MemoryPeerResolver {
         return .{ .alloc = alloc };
@@ -124,13 +124,7 @@ pub const MemoryPeerResolver = struct {
         defer self.mutex.unlock();
         const route_key = key(group_id, node_id);
         if (self.routes.getPtr(route_key)) |route| {
-            if (endpointsEqual(route.endpoints, endpoints)) return;
-            const cloned = try self.cloneEndpoints(endpoints);
-            freeEndpoints(self.alloc, route.endpoints);
-            route.* = .{
-                .endpoints = cloned,
-                .generation = self.takeGeneration(),
-            };
+            _ = try self.replace(route, endpoints);
             return;
         }
         const cloned = try self.cloneEndpoints(endpoints);
@@ -139,6 +133,33 @@ pub const MemoryPeerResolver = struct {
             .endpoints = cloned,
             .generation = self.takeGeneration(),
         });
+    }
+
+    fn replace(self: *MemoryPeerResolver, route: *Route, endpoints: []const PeerEndpoint) !bool {
+        if (endpointsEqual(route.endpoints, endpoints)) return false;
+        const cloned = try self.cloneEndpoints(endpoints);
+        freeEndpoints(self.alloc, route.endpoints);
+        route.* = .{ .endpoints = cloned, .generation = self.takeGeneration() };
+        return true;
+    }
+
+    /// Record the first generation that could be installed during a probe.
+    /// This is an address hint only. A read still needs a fresh quorum.
+    pub const Observation = struct { next: u64 };
+
+    pub fn observe(self: *const MemoryPeerResolver) Observation {
+        return .{ .next = self.next_generation.load(.acquire) };
+    }
+
+    /// Refresh an existing route after discovery. A concurrent update already
+    /// warrants a fresh probe and takes precedence over this discovery result.
+    /// Never recreate a route removed by reconciliation.
+    pub fn refreshExisting(self: *MemoryPeerResolver, observed: Observation, group_id: u64, node_id: u64, endpoints: []const PeerEndpoint) !bool {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        const route = self.routes.getPtr(key(group_id, node_id)) orelse return false;
+        if (route.generation -% observed.next < (@as(u64, 1) << 63)) return true;
+        return self.replace(route, endpoints);
     }
 
     pub fn remove(self: *MemoryPeerResolver, group_id: u64, node_id: u64) bool {
@@ -188,9 +209,8 @@ pub const MemoryPeerResolver = struct {
     }
 
     fn takeGeneration(self: *MemoryPeerResolver) u64 {
-        const generation = self.next_generation;
-        self.next_generation +%= 1;
-        if (self.next_generation == 0) self.next_generation = 1;
+        const generation = self.next_generation.load(.monotonic);
+        self.next_generation.store(if (generation == std.math.maxInt(u64)) 1 else generation + 1, .release);
         return generation;
     }
 

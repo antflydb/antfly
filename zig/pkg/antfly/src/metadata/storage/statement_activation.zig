@@ -788,6 +788,8 @@ pub const Split = struct {
             const receiver = pair[self.receiver_slot];
             return .{
                 .transition = self.transition,
+                .donor_group = donor.group,
+                .receiver_group = receiver.group,
                 .donor = .{ .table_id = self.prior.table, .shard_id = donor.shard, .range_id = donor.range },
                 .receiver = .{ .table_id = self.prior.table, .shard_id = receiver.shard, .range_id = receiver.range },
             };

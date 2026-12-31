@@ -128,6 +128,39 @@ test "retained graph statement cut expands a physical frontier on an activated o
     try std.testing.expectEqual(0, expanded.expansions[1].graph_result.nodes.len);
 }
 
+test "retained graph statement cut excludes replay before the first timeline baseline" {
+    const a = std.testing.allocator;
+    var directory = try directory_mod.TestDirectory.init("graph-before-baseline");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer database.close();
+    try database.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try seed(&database, "before", "old", .full_index);
+
+    var request = try @import("../../api/graph.zig").GraphEdgesRequest.init(a, "g", "root", .out);
+    defer request.deinit(a);
+    var scanned: ?usize = null;
+    request.physical_scan_observation = &scanned;
+    const entry = database.core.index_manager.graphIndex("g").?;
+    {
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        defer entry.apply_mutex.unlock();
+        try std.testing.expectError(error.ReadUnavailable, database.getEdges(a, "g", "root", "cites", .out));
+        try std.testing.expectError(error.ReadUnavailable, database.graphEdgesForInternalRead(a, request));
+        try std.testing.expectEqual(@as(?usize, 0), scanned);
+    }
+    const direct = try database.getEdges(a, "g", "root", "cites", .out);
+    defer @import("../../graph/graph.zig").GraphIndex.freeEdges(a, direct);
+    try std.testing.expectEqual(1, direct.len);
+    try std.testing.expectEqualStrings("old", direct[0].target);
+    var routed = try database.graphEdgesForInternalRead(a, request);
+    defer routed.deinit(a);
+    try std.testing.expectEqual(1, routed.edges.len);
+    try std.testing.expectEqualStrings("old", routed.edges[0].target);
+    try std.testing.expect(entry.apply_mutex.tryLock());
+    entry.apply_mutex.unlock();
+}
+
 test "retained graph statement cut rejects replay lag and busy projection before publishing any rows" {
     const a = std.testing.allocator;
     var directory = try directory_mod.TestDirectory.init("graph-statement-lag");

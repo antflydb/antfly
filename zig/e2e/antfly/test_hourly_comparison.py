@@ -3677,9 +3677,11 @@ ADMISSION_TARGET_NS = 20_000_000
 # These clocks may overlap. Count each against its own request's admission
 # time, without adding clocks or assuming an absent observation was zero.
 CAPTURE_WAITS = ("registry", "primary", "replay", "pin")
+JOIN_ROUTE_PHASES = ("route_join_catalog", "route_join_local", "route_join_remote")
 PAIRED_ADMISSION_PHASES = (
     "route_lookup",
     "route_descriptors",
+    *JOIN_ROUTE_PHASES,
     "descriptor_policy",
     "descriptor_other",
     "visibility",
@@ -3820,20 +3822,26 @@ class NativePhases:
             self.coverage["responses"] += 1
             if coverage["pending_shards"]:
                 self.coverage["incremental_responses"] += 1
-        # Lookup and descriptor fetch are disjoint sub-intervals on the
-        # admitting thread, including failed attempts. Validate in ns on
+        # Route lookups, descriptors, and join admission are disjoint on
+        # the admitting thread, including failed attempts. Validate in ns on
         # each request, never by adding rounded values or percentiles.
         route = row.get("admission_route_ns")
         lookup = row.get("admission_route_lookup_ns")
         descriptors = row.get("admission_route_descriptors_ns")
         route_valid = route is None or route <= row.get("admission_elapsed_ns", 0)
-        if lookup is not None or descriptors is not None:
+        joined = [row.get(f"admission_{part}_ns") for part in JOIN_ROUTE_PHASES]
+        # Older profiles omit all join clocks. A partial set cannot certify
+        # the measured share of the route, even when the known values fit.
+        if all(ns is None for ns in joined):
+            joined = []
+        if lookup is not None or descriptors is not None or joined:
             route_valid = (
                 route_valid
                 and route is not None
                 and lookup is not None
                 and descriptors is not None
-                and lookup + descriptors <= route
+                and None not in joined
+                and lookup + descriptors + sum(joined) <= route
             )
         # The admitting source checks live policy inside descriptor acquisition.
         # Pair the two clocks before bucketing. Older servers only report the
@@ -3953,6 +3961,7 @@ class NativePhases:
             "admission_route_ns",
             "admission_route_lookup_ns",
             "admission_route_descriptors_ns",
+            *(f"admission_{part}_ns" for part in JOIN_ROUTE_PHASES),
             "admission_descriptor_policy_ns",
             "admission_descriptor_other_ns",
             "admission_admit_ns",
@@ -4325,6 +4334,33 @@ def test_native_phases_keep_route_subsets_separate_across_profile_versions():
         assert report["slow_admission"][part + "_measured"] == 1
     assert report["slow_admission"]["route_lookup_at_least_half"] == 1
     assert report["slow_admission"]["route_descriptors_at_least_half"] == 0
+
+
+def test_native_phases_validate_join_admission_within_the_route_budget():
+    ms = 1_000_000
+    admission = {
+        "elapsed_ns": 20 * ms,
+        "route_ns": 17 * ms,
+        "route_lookup_ns": 2 * ms,
+        "route_descriptors_ns": 1 * ms,
+        "route_join_catalog_ns": 3 * ms,
+        "route_join_local_ns": 11 * ms,
+        "route_join_remote_ns": 0,
+    }
+    row = {"shards": 2, "worker_calls": 2, "execution_ns": 1, "admission": admission}
+    result = {"profile": {"execution_stats": row}}
+    phases = NativePhases()
+    assert phases.observe(result, 25 * ms, 2) == 20 * ms
+    admission["route_join_remote_ns"] = 1
+    assert phases.observe(result, 25 * ms, 2) is None
+    del admission["route_join_remote_ns"]
+    assert phases.observe(result, 25 * ms, 2) is None
+    report = phases.report()
+    assert report["samples"] == 3 and report["complete"] == 1
+    for name, duration in zip(JOIN_ROUTE_PHASES, (3, 11, 0), strict=True):
+        entry = report["milliseconds"]["admission_" + name]
+        assert entry["samples"] == 1 and entry["p99_ms"] == duration
+    assert report["slow_admission"]["route_join_local_at_least_half"] == 1
 
 
 def test_client_misses_pair_each_request_with_its_own_complete_clocks():

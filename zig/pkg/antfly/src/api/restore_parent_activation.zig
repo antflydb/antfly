@@ -32,17 +32,33 @@ pub const Request = struct {
     /// Delivery hint only. The receiver rejoins the current native image and
     /// the exact external parent reservation before accepting the decision.
     native_owner: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
+    /// A private generation operation carries only the requested step.
+    /// The receiver rebuilds the command from its own fresh catalog read.
+    generation_control: ?@import("../metadata/restore_staging.zig").NativeGenerationControl = null,
     /// Only routes to the assigned shard worker. The receiver independently
     /// checks the durable metadata decision before issuing a mutation.
     owner: ?@import("../replication/shard_work_routing.zig").Assignment = null,
 
     pub fn jsonStringify(self: Request, writer: anytype) @TypeOf(writer.*).Error!void {
         // Keep the existing request shape for Raft and native receivers.
-        try @import("../metadata/initial_placement.zig").writePlacementJson(self, writer, &.{"owner"});
+        try @import("../metadata/initial_placement.zig").writePlacementJson(self, writer, &.{ "owner", "generation_control" });
     }
 
     pub fn validate(self: Request, group_id: u64) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.fence.owner_group_id != group_id) return error.InvalidRestoreStaging;
+        if (self.generation_control) |action| {
+            const native = self.native_owner orelse return error.InvalidRestoreStaging;
+            try native.validate();
+            if (self.preparation != null or self.acknowledge or self.owner != null or
+                self.fence.peer_group_id == group_id or self.fence.peer_group_id == 0 or
+                self.fence.transition_id != std.mem.readInt(u64, self.plan_id[0..8], .little) or
+                self.fence.attempt != std.mem.readInt(u64, self.plan_id[8..16], .little)) return error.InvalidRestoreStaging;
+            if (action.donor() != null) {
+                if (self.fence.role != .rewrite_source) return error.InvalidRestoreStaging;
+            } else if (self.fence.role != .rewrite_destination) return error.InvalidRestoreStaging;
+            _ = try self.fence.encode();
+            return;
+        }
         // A native schema-only overwrite uses the same private transport,
         // with no caller-supplied command, receipt, or activation capability.
         // An older receiver rejects this role before touching the owner.
@@ -63,7 +79,7 @@ pub const Request = struct {
 };
 
 pub const Response = struct {
-    /// Digest of the replicated owner activation and release receipt.
+    /// Binds the exact decision, donor command or installed owner receipt.
     receipt: [32]u8,
 };
 

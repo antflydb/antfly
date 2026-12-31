@@ -12124,6 +12124,7 @@ pub fn backupListErrorClass(err: anyerror) []const u8 {
         error.TlsError,
         error.RecvFailed,
         error.SendFailed,
+        error.InvalidListResponse,
         error.ProtocolError,
         error.StreamError,
         error.FlowControlError,
@@ -13998,6 +13999,8 @@ test "remote backup key joins canonicalize only the prefix boundary" {
     try std.testing.expectEqualStrings("timeout", backupListErrorClass(error.Timeout));
     try std.testing.expectEqualStrings("timeout", backupListErrorClass(error.ConnectionTimeout));
     try std.testing.expectEqualStrings("transport", backupListErrorClass(error.RemoteUnavailable));
+    try std.testing.expectEqualStrings("transport", backupListErrorClass(error.InvalidListResponse));
+    try std.testing.expect(!isSkippableBackupListManifestError(error.InvalidListResponse));
     try std.testing.expectEqualStrings("transport", backupListErrorClass(error.ConnectionFailed));
     try std.testing.expectEqualStrings("transport", backupListErrorClass(error.ConnectionReset));
     try std.testing.expectEqualStrings("transport", backupListErrorClass(error.DnsResolutionFailed));
@@ -14521,6 +14524,7 @@ test "cluster backup list canonicalizes trailing prefix through s3 protocol" {
         ;
         manifests: *const [backup_ids.len][]u8,
         list_requests: usize = 0,
+        break_continuation: bool = false,
         manifest_head_requests: usize = 0,
         manifest_get_requests: usize = 0,
 
@@ -14565,6 +14569,8 @@ test "cluster backup list canonicalizes trailing prefix through s3 protocol" {
                 try std.testing.expect(std.mem.indexOf(u8, query, "prefix=backups/prod/") != null);
                 try std.testing.expect(std.mem.indexOf(u8, query, "backups/prod//") == null);
                 self.list_requests += 1;
+                if (self.break_continuation and std.mem.indexOf(u8, query, "continuation-token=page-2") != null)
+                    return .{ .status = 200, .body = try request_alloc.dupe(u8, "\x1f\x8b\x08\x00") };
 
                 const page = if (std.mem.indexOf(u8, query, ".antfly-incomplete/") != null)
                     "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
@@ -14735,6 +14741,17 @@ test "cluster backup list canonicalizes trailing prefix through s3 protocol" {
     // Aggregate reads reuse LIST sizes and go straight to bounded GETs.
     try std.testing.expectEqual(@as(usize, 0), fake.manifest_head_requests);
     try std.testing.expectEqual(@as(usize, 8), fake.manifest_get_requests);
+
+    // A 200 with an unreadable second page must not turn the first
+    // page into a complete inventory, even when it fills the limit.
+    fake.break_continuation = true;
+    try std.testing.expectError(error.InvalidListResponse, listClusterBackupsFromOpenedLocation(
+        alloc,
+        &canonical,
+        "s3://bucket/backups/prod",
+        .{ .limit = 2 },
+    ));
+    try std.testing.expectEqual(@as(usize, 8), fake.list_requests);
 }
 
 test "cluster backup list canonicalizes trailing remote prefix slash" {

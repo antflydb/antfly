@@ -5746,10 +5746,46 @@ SNAPSHOT_VOLUME_BYTES = 2 * 1024**3
 LINUX_SCRATCH_RESERVE_BYTES = 512 * 1024
 
 
+def data_wal_fault(group, voter):
+    return f"QuePaxa WAL full group_id={group} voter={voter} ".encode()
+
+
+def expect_unavailable_write(status, body):
+    assert status in (409, 503, 504), (status, body)
+    if status == 409:
+        assert unknown_batch_conflict(status, body, identified=True), body
+
+
+def drive_wal_fault(uri, batch, headers, log_path, offset, group, voter):
+    """Require a failed WAL append before testing loss of the read quorum."""
+    assert headers.get("Idempotency-Key"), "WAL pressure requires an identified write"
+    marker = data_wal_fault(group, voter)
+    deadline = time.monotonic() + 35
+    statuses = []
+    # Registration and strong reads can succeed while write admission
+    # still needs a fresh projection. An unknown reply does not tell us
+    # whether the voter reached its WAL. Keep the same request throughout.
+    with log_path.open("rb") as log:
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, ("WAL fault not observed", marker, statuses)
+            status, body = json_request(
+                uri, "POST", batch, headers=headers, timeout=remaining
+            )
+            expect_unavailable_write(status, body)
+            statuses.append(status)
+            log.seek(offset)
+            if marker in log.read():
+                return statuses
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, ("WAL fault not observed", marker, statuses)
+            time.sleep(min(0.5, remaining))
+
+
 def assert_data_capacity_failure(log, group, voter, *, projection_only):
     # A WAL can fail before issuing a file append. Its capacity observer
     # records the failing group and voter at the point of poisoning.
-    wal = f"QuePaxa WAL full group_id={group} voter={voter} ".encode()
+    wal = data_wal_fault(group, voter)
     if not projection_only:
         assert wal in log, (wal, log[-2048:])
         return
@@ -6764,7 +6800,9 @@ def assert_initial_placement(
                     # activated epoch. Require every new ingress to complete
                     # a read barrier before replaying an identified write.
                     readers = (
-                        survivors if verify_encrypted_replacement else survivors[:1]
+                        survivors
+                        if verify_encrypted_replacement or disk_full_scope
+                        else survivors[:1]
                     )
                     for reader in readers:
                         status, body = json_request(
@@ -7146,9 +7184,8 @@ def assert_initial_placement(
 
         # A routed read alone can succeed even if the remounted replica
         # has yet to open its local index and apply the seed.
-        if projection_only:
-            seed = await_document(full_endpoint, local_read_path, time.monotonic() + 60)
-            assert seed["count"] == 1, seed
+        seed = await_document(full_endpoint, local_read_path, time.monotonic() + 60)
+        assert seed["count"] == 1, seed
         for voter in ids:
             assert_mixed_document(stores[voter]["api_url"], "first", 1, False)
         processes[stopped].kill()
@@ -7177,20 +7214,15 @@ def assert_initial_placement(
         # and cold reopen. Retrying an anonymous increment could double it.
         headers = {"Idempotency-Key": f"{group}:full-disk"}
 
-        def expect_unavailable_write(status, body):
-            assert status in (409, 503, 504), (status, body)
-            if status == 409:
-                assert b"outcome unknown" in body or b"outcome_unknown" in body, body
-
-        status, body = json_request(
-            endpoint + batch_path, "POST", increment, headers=headers, timeout=35
-        )
-        write_status = status
         read_statuses = []
         projection_read_ms = None
         routed_read_status = None
         failed_direct_write = None
         if projection_only:
+            status, body = json_request(
+                endpoint + batch_path, "POST", increment, headers=headers, timeout=35
+            )
+            write_statuses = [status]
             assert status == 201 and json.loads(body)["status"] == "committed", (
                 status,
                 body,
@@ -7207,7 +7239,15 @@ def assert_initial_placement(
             document = json.loads(body)
             assert document["count"] == 2 and document["payload"] == payload
         else:
-            expect_unavailable_write(status, body)
+            write_statuses = drive_wal_fault(
+                endpoint + batch_path,
+                increment,
+                headers,
+                logs[full],
+                full_log_offset,
+                group,
+                full,
+            )
             for gateway in (endpoint, full_endpoint):
                 status, body = json_request(gateway + read_path, "GET", timeout=12)
                 assert status in (503, 504), (gateway, status, body)
@@ -7387,9 +7427,10 @@ def assert_initial_placement(
                     "pressure_scope": disk_full_scope,
                     "isolated_volume_bytes_written": reserved_bytes,
                     "available_bytes_under_pressure": available_bytes_under_pressure,
-                    "write_status_during_pressure": write_status,
+                    "fault_write_statuses": write_statuses,
+                    "write_status_during_pressure": write_statuses[-1],
                     "unavailable_write_status": (
-                        None if projection_only else write_status
+                        None if projection_only else write_statuses[-1]
                     ),
                     "unavailable_read_statuses": read_statuses,
                     "full_projection_read_ms": projection_read_ms,

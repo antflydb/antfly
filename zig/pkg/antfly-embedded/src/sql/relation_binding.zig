@@ -583,7 +583,7 @@ const Builder = struct {
     outer_next: usize = 0,
     outer_used: [32]bool = @splat(false),
     assignment_expected: []const scalar.Type = &.{},
-    const MaterializedDemand = struct { before_apply: ?usize, reachable: bool = false };
+    const MaterializedDemand = struct { before_apply: ?usize, construct_all_fields: bool, reachable: bool = false };
     const OuterScope = struct { id: usize, columns: []const Column, parent: ?*const OuterScope, cte_boundary: usize, before_apply: ?usize = null };
     const RecursiveFrame = struct { id: usize, query: *const ast.Select, columns: []const Column, parent: ?*const RecursiveFrame };
     const Constraint = struct { expression: *const ast.Scalar, expected: ?ast.ColumnType = null, expected_type: ?scalar.Type = null, type_mismatch: ?anyerror = null };
@@ -1331,9 +1331,17 @@ const Builder = struct {
         // Set and VALUES envelopes forward the explicit arm results. This
         // implicit projection is not an author-written star on a new scope.
         const expanded = if (statement.columns.len == 0 and (statement.set_operation != null or statement.values_arms.len != 0)) forward: {
-            const all = try self.alloc.alloc(ast.Projection, source.columns.len);
-            for (all, source.columns, 0..) |*item, column, index| item.* = .{ .bound_column = index, .alias = column.name };
-            break :forward all;
+            // Correlated execution adds lexical inputs to the source.
+            // Keep their ordinals available for binding, but only local
+            // arm columns belong to the row returned by the envelope.
+            const fields = try self.alloc.alloc(ast.Projection, source.columns.len);
+            var count: usize = 0;
+            for (source.columns, 0..) |column, index| {
+                if (column.outer_level != 0) continue;
+                fields[count] = .{ .bound_column = index, .alias = column.name };
+                count += 1;
+            }
+            break :forward fields[0..count];
         } else try expandWildcards(self.alloc, source.columns, requested, null);
         var result = statement;
         result.source = null;
@@ -2029,6 +2037,7 @@ const Builder = struct {
                                     const source = try self.derived(cte.query, cte.name, cte.columns, scope[0..i], depth + 1);
                                     try self.materialized_nodes.put(self.alloc, materialized_identity, source);
                                     try self.materialized_demand.putNoClobber(self.alloc, source, .{
+                                        .construct_all_fields = cte.construct_all_fields,
                                         .before_apply = if (self.outer_scope) |frame| frame.before_apply else null,
                                     });
                                     break :source source;
@@ -3193,7 +3202,7 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             if (source.columns.len != node.columns.len) return error.InvalidSqlBackendResponse;
             const demand = builder.materialized_demand.getPtr(source) orelse return error.InvalidSqlBackendResponse;
             demand.reachable = true;
-            const full = node.restrictsPushdown() or source.restrictsPushdown();
+            const full = demand.construct_all_fields or node.restrictsPushdown() or source.restrictsPushdown();
             for (node.columns, source.columns) |ref, field| {
                 if (full or needed.contains(ref.internal) or field.type == .void or field.read_type_guard or field.domain_view != null)
                     try needed.put(builder.alloc, field.internal, {});

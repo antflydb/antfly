@@ -1067,11 +1067,28 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
         abort: SessionAbort,
         context: local.api_operation.RequestContext,
         observation: session_completion.SealedObservation = .{},
+        reported_timeout: bool = false,
 
         pub fn check(self: *@This()) !void {
             try self.context.ensureActive();
         }
+        const Phase = enum { observe, recover };
+
         pub fn step(self: *@This()) !bool {
+            var phase: Phase = .observe;
+            return self.deliver(&phase) catch |err| {
+                if (comptime @import("builtin").mode == .debug) {
+                    if (err == error.DeadlineExceeded and !self.reported_timeout) {
+                        self.reported_timeout = true;
+                        std.log.debug("SQL sealed delivery timed out phase={s} outcome={s} remaining_ms={?d}", .{
+                            @tagName(phase), @tagName(self.observation.outcome), self.context.remainingTimeoutMs() catch 0,
+                        });
+                    }
+                }
+                return err;
+            };
+        }
+        fn deliver(self: *@This(), phase: *Phase) !bool {
             const store = self.server.txn_sessions.durable orelse return error.SqlPreparedDurabilityUnavailable;
             var state = (try store.loadIntoControlled(self.server.alloc, self.txn_id, self.context)) orelse return error.SqlTransactionNotActive;
             defer state.deinit(self.server.alloc);
@@ -1080,8 +1097,11 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
             if (state.external_preparation_prepared) return error.SqlTransactionOutcomeUnknown;
             self.observation = .fromSession(state, self.expected_seal);
             if (self.observation.acknowledged) return true;
-            try recoverSealedSession(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.abort, self.context);
-            return false;
+            phase.* = .recover;
+            const delivered = try recoverSealedSession(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.abort, self.context);
+            if (!delivered.acknowledged) return false;
+            self.observation = delivered;
+            return true;
         }
         pub fn pause(self: *@This()) !void {
             try self.server.embedding_provider_runtime.io.sleep(.fromMilliseconds(1), .awake);
@@ -1097,7 +1117,7 @@ pub const sessionRequiresPhysicalRecovery = session_completion.sessionRequiresPh
 pub const sessionPhysicalRecoveryFailure = session_completion.sessionPhysicalRecoveryFailure;
 
 fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, context: local.api_operation.RequestContext) !void {
-    return recoverSealedSession(server, txn_id, bytes, prepared, aborted, committed, .{}, context);
+    _ = try recoverSealedSession(server, txn_id, bytes, prepared, aborted, committed, .{}, context);
 }
 
 /// Both COMMIT and ROLLBACK seal a session_commit, even with no participants.
@@ -1169,7 +1189,7 @@ test "SQL prepared native retirement resumes a lost rollback only for the sealed
     try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, replaced, admitted, owner, 999));
 }
 
-fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, abort: SessionAbort, context: local.api_operation.RequestContext) !void {
+fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, abort: SessionAbort, context: local.api_operation.RequestContext) !session_completion.SealedObservation {
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1209,7 +1229,7 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
             if (try source.cancelUnadmitted(a, seal)) {
                 if (!try source.releaseUnadmittedScope(a, seal)) return error.MetadataMutationOutcomeUnknown;
                 _ = (try server.txn_sessions.recordExternalAdmissionRejection(server.alloc, txn_id, owner)) orelse return error.SqlTransactionNotActive;
-                return;
+                return .{};
             }
             return error.MetadataMutationOutcomeUnknown;
         }
@@ -1287,7 +1307,7 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
         }
         try source.acknowledgeObservedReceipt(a, seal.identity, observed);
     }
-    _ = (try server.txn_sessions.markExternalPreparationReceiptAcknowledged(server.alloc, txn_id)) orelse return error.SqlTransactionNotActive;
+    return (try server.txn_sessions.markExternalPreparationReceiptAcknowledged(server.alloc, txn_id, bytes, context)) orelse return error.SqlTransactionNotActive;
 }
 
 fn bindMaintenance(server: *http.ApiHttpServer, context: *local.api_operation.RequestContext) !bool {

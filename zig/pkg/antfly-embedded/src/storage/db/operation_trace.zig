@@ -195,6 +195,10 @@ pub const Admission = struct {
     // includes peer selection. Descriptors cover the local batch load.
     route_lookup_ns: u64 = 0,
     route_descriptors_ns: u64 = 0,
+    // The joined side is prepared before the ranked admission wave.
+    route_join_catalog_ns: u64 = 0,
+    route_join_local_ns: u64 = 0,
+    route_join_remote_ns: u64 = 0,
     // The policy interval is nested in route_descriptors_ns.
     descriptor_policy_ns: u64 = 0,
     descriptor_policy_checks: usize = 0,

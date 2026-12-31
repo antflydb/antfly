@@ -8125,14 +8125,16 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
             if (!empty_bounds or !std.meta.eql(input.copy, kernel_owner_abi.StatementSuccessorRequest.Copy{})) return .invalid_argument;
             const producer = input.producer;
             if (producer.transition != 0) {
-                if (input.count != 1 or producer.table != binding.namespace.table_id or
-                    producer.donor_shard == binding.namespace.shard_id or producer.receiver_shard == binding.namespace.shard_id)
-                    return .invalid_argument;
-                break :blk .{ .merge_producer = .{
+                if (input.count != 1) return .invalid_argument;
+                const scope: @FieldType(vis.Receiver, "merge_producer") = .{
                     .transition = producer.transition,
+                    .donor_group = producer.donor_group,
+                    .receiver_group = producer.receiver_group,
                     .donor = .{ .table_id = producer.table, .shard_id = producer.donor_shard, .range_id = producer.donor_range },
                     .receiver = .{ .table_id = producer.table, .shard_id = producer.receiver_shard, .range_id = producer.receiver_range },
-                } };
+                };
+                scope.requireProducer(request.group_id, binding.namespace) catch return .invalid_argument;
+                break :blk .{ .merge_producer = scope };
             }
             if (!std.meta.eql(producer, kernel_owner_abi.StatementSuccessorRequest.Producer{})) return .invalid_argument;
             break :blk .{ .retained = input.retained - 1 };

@@ -1436,6 +1436,69 @@ fn exerciseColdRead(limit: ?std.Io.Limit) !void {
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
 
+test "QuePaxa HTTP read quorum includes a voter blocked in projection without publishing its application" {
+    const io = std.testing.io;
+    const Sink = struct {
+        cursor: u64 = 0,
+        pause: bool = false,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        pub fn appliedIndex(self: *@This(), group: u64) !u64 {
+            try std.testing.expectEqual(group_id, group);
+            return self.cursor;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: Log.Entry) !void {
+            try std.testing.expectEqual(self.cursor + 1, entry.slot.index);
+            if (self.pause) {
+                self.entered.set(io);
+                try self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+                return error.ApplyStorageFull;
+            }
+            self.cursor = entry.slot.index;
+        }
+
+        fn apply(peer: *Group, sink: *@This()) !bool {
+            return peer.applyOne(sink);
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    cluster.stop(2);
+    const reader = &cluster.peers[0];
+    const voter = &cluster.peers[1];
+    var rng = std.Random.DefaultPrng.init(528);
+    try std.testing.expectEqual(1, try reader.submit(1, "first", rng.random(), 64));
+    try reader.announce(1, 1);
+    try std.testing.expectEqual(2, try reader.submit(2, "second", rng.random(), 64));
+
+    // The second vote is durable. The first entry is still inside the
+    // storage callback. With one voter down both recorders must answer.
+    var local: Sink = .{};
+    var stalled: Sink = .{ .pause = true };
+    var pending = try io.concurrent(Sink.apply, .{ voter, &stalled });
+    defer _ = pending.cancel(io) catch {};
+    defer stalled.release.set(io);
+    try stalled.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try std.testing.expectEqual(2, try reader.readBarrier(&local, rng.random(), 2, 64));
+    try std.testing.expectEqual(2, local.cursor);
+    try std.testing.expectEqual(2, try reader.probeVoter(members[1]));
+    if (voter.mutex.tryLock()) {
+        voter.mutex.unlock(io);
+        return error.ProjectionLockReleased;
+    }
+
+    stalled.release.set(io);
+    try std.testing.expectError(error.ApplyStorageFull, pending.await(io));
+    try std.testing.expectEqual(0, stalled.cursor);
+    // Even a failed projection must retire the observation before the
+    // next mutation. A fresh request must see the third durable vote.
+    try std.testing.expectEqual(3, try reader.submit(3, "third", rng.random(), 64));
+    try std.testing.expectEqual(3, try reader.probeVoter(members[1]));
+}
+
 test "QuePaxa HTTP work discovery keeps one quorum and one apply budget while the writer opens" {
     const Sink = struct {
         index: u64 = 0,

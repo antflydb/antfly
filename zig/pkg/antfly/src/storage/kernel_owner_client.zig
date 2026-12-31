@@ -976,9 +976,12 @@ pub const Owner = struct {
             switch (receiver) {
                 .retained => |slot| input.retained = @intCast(slot + 1),
                 .merge_producer => |scope| {
+                    try scope.requireProducer(self.group, self.binding.namespace);
                     input.retained = 1;
                     input.producer = .{
                         .transition = scope.transition,
+                        .donor_group = scope.donor_group,
+                        .receiver_group = scope.receiver_group,
                         .table = scope.donor.table_id,
                         .donor_shard = scope.donor.shard_id,
                         .donor_range = scope.donor.range_id,

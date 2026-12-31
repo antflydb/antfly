@@ -1380,6 +1380,7 @@ pub const MergeCopy = struct {
         donor_index: u64,
         donor_copy: [32]u8,
         version_floor: u64,
+        sibling_domain: ?[16]u8 = null,
     };
     const Effect = union(enum) {
         checkpoint: Control,
@@ -1440,6 +1441,9 @@ pub const MergeCopy = struct {
         if (rows.len != 0) try bindDocuments(arena, req, rows);
         try req.requireTimelineMerge();
         const effect: Effect = if (req.merge_checkpoint) |cp| blk: {
+            if (cp.timeline_sibling_domain) |domain| {
+                if (std.meta.eql(domain, prior.owner.incarnation)) return error.InvalidTimelineOwner;
+            }
             const control = Control{
                 .kind = cp.kind,
                 .base_start = cp.receiver_base_start,
@@ -1450,6 +1454,7 @@ pub const MergeCopy = struct {
                 .donor_index = cp.page_source.?.applied_index,
                 .donor_copy = cp.page_source.?.pin_digest,
                 .version_floor = cp.timeline_version_floor,
+                .sibling_domain = cp.timeline_sibling_domain,
             };
             if (cp.timeline_dag_page) |page| break :blk .{ .ledger = .{ .checkpoint = control, .page = page } };
             break :blk .{ .checkpoint = control };
@@ -1508,6 +1513,7 @@ pub const MergeCopy = struct {
                     .merged_end = cp.merged_end,
                     .bootstrap_applied_index = if (cp.kind == .bootstrap_complete) cp.donor_index else 0,
                     .timeline_version_floor = cp.version_floor,
+                    .timeline_sibling_domain = cp.sibling_domain,
                     .timeline_dag_page = if (self.effect == .ledger) self.effect.ledger.page else null,
                     .page_source = .{ .namespace = cp.donor, .applied_index = cp.donor_index, .pin_digest = cp.donor_copy },
                     .page_receiver_namespace = self.context.identity_namespace,
@@ -1744,6 +1750,7 @@ fn checkOwner(fence: *const Fence, rows: ?Request) !void {
     }
     if (req.group_source) |command| return checkGroupedOwner(fence, command);
     const ns = visibility.ArtifactEffect.namespace(req) orelse return;
+    try local.storage_db_dag_activation_contract.authority.SourceIdentity.requireGroup(req, fence.route.group_id);
     // Pruning covers the whole physical range. Its canonical payload
     // requires the reserved zero namespace, and the stamp binds the range.
     if (req.artifact_publication_transport) |upload| if (upload.action == .prune) return;
@@ -4218,6 +4225,10 @@ fn checkMergeCheckpoints(temp: std.mem.Allocator, target: Target, prior: visibil
             .page_source = .{ .namespace = context.identity_namespace, .applied_index = 55, .pin_digest = @splat(8) },
             .page_receiver_namespace = context.identity_namespace,
         };
+        try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, bounds, request));
+        request.merge_checkpoint.?.timeline_sibling_domain = prior.owner.incarnation;
+        try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, bounds, request));
+        request.merge_checkpoint.?.timeline_sibling_domain = @splat(0xbb);
         const control = try MergeCopy.encode(temp, target, prior, bounds, request);
         try std.testing.expect(isMergeCopy(control) and looksLikeEntry(control));
         var checked = try decode(temp, target, control);

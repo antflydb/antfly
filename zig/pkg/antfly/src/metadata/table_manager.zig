@@ -753,6 +753,19 @@ pub const ResolvedVoterSetEvidence = struct {
     membership_index: u64 = 0,
 };
 
+/// A replica without a persisted creation time reports its first observation.
+/// Every current member can establish that the group already existed by
+/// then. The most complete size report need not carry any age evidence.
+pub const GroupCreationEvidence = struct {
+    first_seen_millis: u64 = 0,
+
+    pub fn observe(self: *GroupCreationEvidence, report: GroupStatusReport) void {
+        const created = report.created_at_millis;
+        if (created != 0 and (self.first_seen_millis == 0 or created < self.first_seen_millis))
+            self.first_seen_millis = created;
+    }
+};
+
 pub const GroupLeaderCandidate = struct {
     store_id: u64,
     report: GroupStatusReport,

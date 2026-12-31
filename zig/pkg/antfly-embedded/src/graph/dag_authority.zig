@@ -27,6 +27,43 @@ pub const validation_kernel = @import("dag_validation.zig");
 pub const Digest = [32]u8;
 pub const TransactionId = [16]u8;
 
+/// Document ordinals survive a split. A DAG producer and the owner of a
+/// cycle ledger must also identify which physical group holds that state.
+/// Keep the table and range fields, replacing only the inherited shard
+/// when the route differs. Existing independent roots retain their keys.
+pub const SourceIdentity = struct {
+    pub fn override(namespace: [24]u8, group: u64) ?u64 {
+        return if (group == std.mem.readInt(u64, namespace[8..16], .big)) null else group;
+    }
+
+    pub fn validate(namespace: [24]u8, group: ?u64) !void {
+        if (group) |id| {
+            if (id == 0 or override(namespace, id) == null) return error.InvalidDagDomain;
+        }
+    }
+
+    /// Check a durable producer binding against the actual destination,
+    /// including when two siblings have identical document namespaces.
+    pub fn requireGroup(req: anytype, group: u64) !void {
+        if (req.dag_source_fence) |command| {
+            if (command.bindings) |bindings| {
+                if (bindings.source_group != override(command.namespace, group)) return error.IdentityNamespaceMismatch;
+            }
+        }
+        if (req.artifact_catalog) |catalog| {
+            for (catalog.dag_activations orelse &.{}) |activation| {
+                if (activation.source_group != override(catalog.namespace, group)) return error.IdentityNamespaceMismatch;
+            }
+        }
+    }
+
+    pub fn key(namespace: [24]u8, group: ?u64) [24]u8 {
+        var result = namespace;
+        if (group) |id| std.mem.writeInt(u64, result[8..16], id, .big);
+        return result;
+    }
+};
+
 /// A fence applies to one physical table root. The activation coordinator
 /// must acquire it on every source root before taking a shared snapshot.
 pub const SourceFence = struct {
@@ -368,6 +405,20 @@ pub const SourceFenceCommand = struct {
     pub const RemoteBindings = struct {
         authority_namespace: [24]u8,
         producers: []const Producer,
+        source_group: ?u64 = null,
+
+        pub fn jsonStringify(self: RemoteBindings, stream: anytype) @TypeOf(stream.*).Error!void {
+            try stream.beginObject();
+            try stream.objectField("authority_namespace");
+            try stream.write(self.authority_namespace);
+            try stream.objectField("producers");
+            try stream.write(self.producers);
+            if (self.source_group) |id| {
+                try stream.objectField("source_group");
+                try stream.write(id);
+            }
+            try stream.endObject();
+        }
     };
 
     pub const Field = struct {
@@ -385,6 +436,23 @@ pub const SourceFenceCommand = struct {
         generation: u64,
         table_identity: [16]u8,
         edge_types: []const []const u8,
+
+        pub fn requireDomains(edges: []const []const u8, assignments: ?[]const Field) !void {
+            if (edges.len == 0 or edges.len > 64) return error.InvalidDagAuthority;
+            if (assignments) |fields| {
+                if (fields.len == 0 or fields.len > edges.len) return error.InvalidDagAuthority;
+                for (fields, 0..) |field, i| {
+                    if (i != 0 and !Field.before({}, fields[i - 1], field)) return error.InvalidDagAuthority;
+                    for (edges) |name| {
+                        if (std.mem.eql(u8, name, field.edge_type)) break;
+                    } else return error.InvalidDagAuthority;
+                }
+            }
+            for (edges, 0..) |edge_type, i| {
+                if (edge_type.len == 0) return error.InvalidDagAuthority;
+                if (i != 0 and std.mem.order(u8, edges[i - 1], edge_type) != .lt) return error.InvalidDagAuthority;
+            }
+        }
     };
 
     pub const Scan = struct {
@@ -485,8 +553,10 @@ pub const SourceFenceCommand = struct {
             (command.action == .handoff_import) != (command.handoff_import != null)) return error.InvalidBatchRequest;
         if (command.handoff_import) |import| try import.validate(command.namespace, command.fence);
         if (command.bindings) |bindings| {
+            SourceIdentity.validate(command.namespace, bindings.source_group) catch return error.InvalidBatchRequest;
             if (command.action != .release or bindings.producers.len == 0 or bindings.producers.len > 64 or
-                std.mem.eql(u8, &command.namespace, &bindings.authority_namespace))
+                std.meta.eql(SourceIdentity.key(command.namespace, bindings.source_group), bindings.authority_namespace) or
+                !std.mem.eql(u8, command.namespace[0..8], bindings.authority_namespace[0..8]))
                 return error.InvalidBatchRequest;
         }
         if (command.authority_handoff) |publication| {

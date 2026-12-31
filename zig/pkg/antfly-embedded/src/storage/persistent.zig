@@ -4763,6 +4763,28 @@ pub const PersistentIndex = struct {
         deleted_docs: ?[]const ?roaring.RoaringBitmap,
         source_map: ?*segment_mod.MergeSourceMap,
     ) ![]PreparedMergeSegment {
+        return self.prepareMergedSegmentToFileWithOptions(work_alloc, staging_alloc, snap, segment_indices, .{
+            .deleted_docs = deleted_docs,
+            .source_map = source_map,
+        });
+    }
+
+    pub const FileMergeOptions = struct {
+        deleted_docs: ?[]const ?roaring.RoaringBitmap = null,
+        source_map: ?*segment_mod.MergeSourceMap = null,
+        cancellation: CancellationToken = .none,
+    };
+
+    pub fn prepareMergedSegmentToFileWithOptions(
+        self: *PersistentIndex,
+        work_alloc: Allocator,
+        staging_alloc: Allocator,
+        snap: *const index_mod.IndexSnapshot,
+        segment_indices: []const usize,
+        options: FileMergeOptions,
+    ) ![]PreparedMergeSegment {
+        const deleted_docs = options.deleted_docs;
+        const source_map = options.source_map;
         if (segment_indices.len == 0) return error.NoSegments;
         if (deleted_docs) |frozen| {
             if (frozen.len != segment_indices.len) return error.InvalidDeletionSnapshot;
@@ -4819,6 +4841,7 @@ pub const PersistentIndex = struct {
         try segment_mod.writeMergedSegmentToSinkWithOptions(work_alloc, &sink, inputs, .{
             .index_sort = index_sort,
             .source_map = source_map,
+            .cancellation = options.cancellation,
             .scratch = self.mergeScratch(),
         });
         if (source_map) |map| try map.finishOutput(blk: {
@@ -12221,6 +12244,89 @@ test "protected directory text reclaims only interrupted segment publications af
     for (preserved) |name| try dir.access(io, name, .{});
     try dir.access(io, "7.seg.tmp-1", .{});
     try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(a, writer.snapshot(), marker));
+}
+
+test "text merge cancellation interrupts a dictionary of one-hit terms before finalization" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        seen: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn begin(raw: *anyopaque, _: []const u8, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen += 1;
+            self.stop.store(true, .release);
+        }
+
+        fn finish(_: *anyopaque, _: u32, _: ?inverted_mod.BlockMaxInfo, _: ?u32) !void {}
+    };
+    var keys: [512][16]u8 = undefined;
+    var docs: [keys.len]TestDoc = undefined;
+    for (&docs, &keys, 0..) |*doc, *key, i| {
+        const value = try std.fmt.bufPrint(key, "id-{d:0>4}", .{i});
+        doc.* = .{ .doc_id = value, .term = value, .version = try DocVersion.of(nextTestWriteSequence(), 0) };
+    }
+    const bytes = try buildVersionedSegment(a, &docs);
+    defer a.free(bytes);
+    const other = try buildSimpleSegment(a, "other", "other");
+    defer a.free(other);
+    var first = try segment_mod.SegmentReader.init(a, bytes);
+    defer first.deinit();
+    var second = try segment_mod.SegmentReader.init(a, other);
+    defer second.deinit();
+    var out = segment_mod.MemorySegmentSink.init(a);
+    defer out.deinit();
+    var sink = out.sink();
+    var probe: Probe = .{};
+    sink.term_observer = .{ .ptr = &probe, .begin = Probe.begin, .finish = Probe.finish };
+    const inputs = [_]segment_mod.MergeInput{ .{ .reader = &first }, .{ .reader = &second } };
+    try std.testing.expectError(error.Canceled, segment_mod.writeMergedSegmentToSinkWithOptions(a, &sink, &inputs, .{
+        .cancellation = CancellationToken.fromAtomic(&probe.stop),
+    }));
+    try std.testing.expect(probe.seen > 0 and probe.seen <= 256);
+}
+
+test "text merge cancellation aborts an unpublished segment and preserves the source on reopen" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    const opts = PersistentIndexOptions{ .path = path, .io = std.testing.io };
+    const Stop = struct {
+        polls: usize = 0,
+
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.polls += 1;
+            return self.polls == 2;
+        }
+    };
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        for ([_][]const u8{ "a", "b" }) |id| {
+            const bytes = try buildSimpleSegment(a, id, "retained");
+            defer a.free(bytes);
+            try index.indexSegment(bytes);
+        }
+        const snapshot = index.acquireSnapshot();
+        defer snapshot.release();
+        var stop: Stop = .{};
+        try std.testing.expectError(error.Canceled, index.prepareMergedSegmentToFileWithOptions(a, a, snapshot, &.{ 0, 1 }, .{
+            .cancellation = .{ .ptr = &stop, .is_cancelled_fn = Stop.canceled },
+        }));
+        try std.testing.expectEqual(@as(usize, 2), stop.polls);
+        try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, snapshot, "retained"));
+    }
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    const original = reopened.acquireSnapshot();
+    defer original.release();
+    try std.testing.expectEqual(@as(usize, 2), original.segments.len);
+    const prepared = try reopened.prepareMergedSegmentToFileWithAllocatorsAndDeletes(a, a, original, &.{ 0, 1 }, null);
+    try std.testing.expect(try reopened.replaceSegmentsIfActiveManyPrepared(&.{ original.segments[0].id, original.segments[1].id }, prepared));
+    try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, reopened.snapshot(), "retained"));
 }
 
 test "protected directory text sorted compaction retains encrypted remaps across publication" {
