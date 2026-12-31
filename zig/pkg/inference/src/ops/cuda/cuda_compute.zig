@@ -29035,7 +29035,18 @@ fn elementViewOp(ctx: *anyopaque, request: *const ops.ElementViewRequest) anyerr
     if (offset > source.buffer.len or bytes > source.buffer.len - offset) return error.InvalidShape;
     const shape = try allocShape2(self.allocator, request.rows, request.cols);
     errdefer self.allocator.free(shape);
-    return try makeRetainedTensorView(self, source, .{ .ptr = source.buffer.ptr + @as(u64, @intCast(offset)), .len = bytes }, shape, count);
+    // A view of a view is made over the root allocation at the same
+    // address: a planned frame relaunches results that view one parent but
+    // not a view of a view (`plan_frame.frameResultDifference`), and an
+    // Inkling 2 step's rows are views of its sequence's blocks, themselves
+    // views of one zeroed allocation (every decode frame stopped
+    // relaunching).
+    var root = source;
+    while (root.resident_parent) |parent| {
+        if (parent.dtype != source.dtype) break;
+        root = parent;
+    }
+    return try makeRetainedTensorView(self, root, .{ .ptr = source.buffer.ptr + @as(u64, @intCast(offset)), .len = bytes }, shape, count);
 }
 
 fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anyerror!bool {
@@ -63187,4 +63198,22 @@ test "CUDA zerosBf16 fills a fresh tensor with zeros on the device" {
     try std.testing.expectEqual(@as(usize, 24), tensorFromCt(zeros).elem_count);
     // An odd byte count has no 32-bit fill: the caller uploads instead.
     try std.testing.expect((try zerosBf16Op(&compute, 3, 5)) == null);
+}
+
+test "CUDA elementView of a view is a view of the root allocation" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    var compute = try CudaCompute.init(std.testing.allocator);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const root = (try cb.zerosBf16(8, 64)) orelse return error.SkipZigTest;
+    defer cb.free(root);
+    const block = (try cb.elementView(&.{ .tensor = root, .first = 64, .rows = 4, .cols = 64 })) orelse return error.SkipZigTest;
+    defer cb.free(block);
+    const row = (try cb.elementView(&.{ .tensor = block, .first = 128, .rows = 1, .cols = 64 })) orelse return error.SkipZigTest;
+    defer cb.free(row);
+    const root_tensor = tensorFromCt(root);
+    try std.testing.expect(tensorFromCt(block).resident_parent == root_tensor);
+    // The row is the root's elements 192 .. 255; its parent is the root.
+    try std.testing.expect(tensorFromCt(row).resident_parent == root_tensor);
+    try std.testing.expectEqual(root_tensor.buffer.ptr + 192 * 2, tensorFromCt(row).buffer.ptr);
 }
