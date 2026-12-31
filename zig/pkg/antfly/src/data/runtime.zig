@@ -75950,6 +75950,15 @@ fn consumerTests() type {
                     return value.*;
                 }
                 fn release(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+                // The document fixture starts a kernel owner but never boots
+                // native SQL. Shutdown still needs the catalog's observation.
+                const boots = @import("../metadata/sql/relation_lifecycle/boots.zig");
+                fn boot(raw: *anyopaque, _: std.mem.Allocator, query: boots.Query, _: ?u64) !boots.Observation {
+                    try query.requireOnly(&.{.node});
+                    const current = try snapshotFor(raw);
+                    if (query.node == null or current.stores.len != 1 or query.node.? != current.stores[0].node_id) return error.SqlRelationOwnerChanged;
+                    return .{ .record = null, .registration_current = false };
+                }
                 const Routing = antfly.public_api.table_catalog.TestAdminRoutingAdapter(snapshotFor, release);
             };
             return .{ .ptr = snapshot, .vtable = &.{
@@ -75958,6 +75967,7 @@ fn consumerTests() type {
                 .routing_snapshot = Catalog.Routing.routingSnapshot,
                 .linearizable_routing_snapshot = Catalog.Routing.routingSnapshot,
                 .free_routing_snapshot = Catalog.Routing.freeRoutingSnapshot,
+                .sql_relation_boot = Catalog.boot,
             } };
         }
 
@@ -76084,6 +76094,11 @@ fn consumerTests() type {
             const foreign = try data_raft_batch.encode(a, "other", .{});
             defer a.free(foreign);
             try std.testing.expectError(error.InvalidReplicatedBatch, writer.write(.accepted, .{ .request_id = 7, .bytes = foreign }));
+
+            phase = "shutdown";
+            driver.stop();
+            try server.quiesceExternalProviderUsersWithDeadline(antfly.common.runtime_lifecycle.ShutdownDeadline.afterMilliseconds(30_000));
+            try std.testing.expectEqual(@as(u32, 0), server.native_relation_last_error.load(.acquire));
         }
 
         test "local raft admission leaves global metadata refresh to control" {
