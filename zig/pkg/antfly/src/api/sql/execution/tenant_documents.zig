@@ -108,6 +108,17 @@ pub const Access = struct {
     filter: ?S,
     owner_pin: ?@import("tenant_routing.zig").Pin = null,
 
+    /// Signing can replace the proof captured earlier in the SQL session.
+    /// Keep its database and admission time together through prepare and replay.
+    pub fn bindWriteProof(self: *const Access, a: A, target: *local.api_distributed_txn_contract.TableCommitRequest, purpose: @import("../../../usermgr/mod.zig").row_policy_authority.Purpose) !void {
+        const database = "default";
+        if (!std.mem.eql(u8, target.table_name, self.table.physical_name)) return error.Forbidden;
+        const proof = try self.server.rowPolicyWriteProofForPurpose(a, self.context, self.table.id, self.table.physical_name, database, self.table.schema_version, purpose) orelse return error.Forbidden;
+        target.row_policy_principal_proof = proof;
+        target.row_policy_database = database;
+        target.row_policy_admitted_at_seconds = @intCast(@divFloor(self.server.internalAuthRealtimeNs(), std.time.ns_per_s));
+    }
+
     /// Temporary pages must be reclaimable between reads while sharing
     /// admission with the request's retained rows and commit buffers.
     pub fn scratchAllocator(self: *const Access) A {
@@ -636,8 +647,16 @@ pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Rou
         head.search = try adaptive.prepare(x, stream, tx, data, seq, try wholeTenant(x, cuts));
     } else if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
     try tx.writes.append(x.a, .{ .key = stream.head, .value = try std.json.Stringify.valueAlloc(x.a, head, .{ .emit_null_optional_fields = false }) });
-    const proof = try x.server.rowPolicyWriteProofForPurpose(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, if (req.program != null or req.op == .transaction) .sql_write else .ordinary) orelse return error.Forbidden;
-    return .{ .source_producer = .ordinary, .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) };
+    var target: local.api_distributed_txn_contract.TableCommitRequest = .{
+        .source_producer = .ordinary,
+        .table_name = x.table.physical_name,
+        .schema_version = x.table.schema_version,
+        .writes = if (req.op == .reindex) &.{} else writes,
+        .deletes = data.deletes,
+        .predicates = guards,
+    };
+    try x.bindWriteProof(x.a, &target, if (req.program != null or req.op == .transaction) .sql_write else .ordinary);
+    return target;
 }
 
 const Poll = struct {

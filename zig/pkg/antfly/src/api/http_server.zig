@@ -47825,6 +47825,63 @@ test "distributed txn public commit preparation signs physical participants and 
     var verified = try usermgr.row_policy_authority.verify(a, secret, issuer, .{ .access = .write, .table_id = 7, .table = "docs", .database = system_catalog.default_database_name, .policy_generation = 2, .catalog_epoch = 3 }, @intCast(signed.row_policy_admitted_at_seconds), signed.row_policy_principal_proof);
     defer verified.deinit();
     try std.testing.expectEqualStrings("writer", verified.value.principal);
+    {
+        // Tenant COMMIT replaces the original admission after the clock ticks.
+        const authority = usermgr.row_policy_authority;
+        const Clock = struct {
+            fn now(ptr: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                const seconds: *const i64 = @ptrCast(@alignCast(ptr.?));
+                return .{ .nanoseconds = @intCast(@as(i128, seconds.*) * std.time.ns_per_s) };
+            }
+        };
+        const admitted = signed.row_policy_admitted_at_seconds + 1;
+        var clock = admitted;
+        var vtable = std.Io.failing.vtable.*;
+        vtable.now = Clock.now;
+        const previous = server.cfg.imported_runtime_io;
+        defer server.cfg.imported_runtime_io = previous;
+        server.cfg.imported_runtime_io = .{ .durable = .{ .userdata = &clock, .vtable = &vtable } };
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const access: @import("sql/execution/tenant_documents.zig").Access = .{
+            .a = arena.allocator(),
+            .server = &server,
+            .caller = &identity.?,
+            .context = context,
+            .tenant = "north",
+            .bounds = try authority.tenant_scope.Range.init(arena.allocator(), "north", null),
+            .table = .{ .id = 7, .physical_name = "docs", .schema_version = 1, .storage_mode = .document, .columns = &.{} },
+            .entry = .{ .table_id = 7, .policy_generation = 2, .catalog_epoch = 3 },
+            .proof = "",
+            .grant = .{ .version = 1, .revision = 1, .audience_id = issuer },
+            .filter = null,
+        };
+        var target = signed;
+        target.table_name = "other";
+        try std.testing.expectError(error.Forbidden, access.bindWriteProof(arena.allocator(), &target, .tenant_sql_v1));
+        try std.testing.expectEqualStrings(signed.row_policy_principal_proof, target.row_policy_principal_proof);
+        target.table_name = signed.table_name;
+        target.row_policy_database = "stale";
+        try access.bindWriteProof(arena.allocator(), &target, .tenant_sql_v1);
+        const queued = try transactions_api.encodeExecutionPlan(a, &.{target});
+        defer a.free(queued);
+
+        // The sealed plan must remain verifiable after the live proof expires.
+        clock += authority.ttl_seconds + 1;
+        const plan = try transactions_api.parseExecutionPlan(a, queued);
+        defer plan.deinit();
+        const replay = plan.value[0];
+        try std.testing.expectEqualStrings(target.row_policy_principal_proof, replay.row_policy_principal_proof);
+        try std.testing.expectEqualStrings("default", replay.row_policy_database);
+        try std.testing.expectEqual(admitted, replay.row_policy_admitted_at_seconds);
+        const scope: authority.Scope = .{ .access = .write, .purpose = .tenant_sql_v1, .table_id = 7, .table = "docs", .database = replay.row_policy_database, .policy_generation = 2, .catalog_epoch = 3 };
+        try std.testing.expectError(error.Forbidden, authority.verify(a, secret, issuer, scope, signed.row_policy_admitted_at_seconds, replay.row_policy_principal_proof));
+        try std.testing.expectError(error.Forbidden, authority.verify(a, secret, issuer, scope, clock, replay.row_policy_principal_proof));
+        var accepted = try authority.verify(a, secret, issuer, scope, replay.row_policy_admitted_at_seconds, replay.row_policy_principal_proof);
+        defer accepted.deinit();
+        try std.testing.expectEqualStrings("writer", accepted.value.principal);
+    }
     identity.?.user_instance_id.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, server.preparePublicCommitWithIntegrity(a, &tables, context));
     identity.?.user_instance_id = user.instance_id;

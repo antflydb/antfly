@@ -259,7 +259,7 @@ pub const Commit = struct {
                 if (!std.mem.eql(u8, part.table_name, x.table.physical_name)) continue;
                 const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
                 if (cut.writer_version == 1) {
-                    part.row_policy_principal_proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, .tenant_sql_v1) orelse return error.Forbidden;
+                    try x.bindWriteProof(a, part, .tenant_sql_v1);
                 }
                 break;
             }
