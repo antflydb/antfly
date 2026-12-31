@@ -17605,7 +17605,7 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
 test "prompt lookup preserves causal attention across rejected drafts and page reuse" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const Fixture = @import("../execution/native_decoder_program.zig").Testing;
+    const Fixture = @import("../execution/decoder_test_fixture.zig").Model;
     var model = try Fixture.init(a);
     defer model.data.deinitOwned();
     var compute = PreparedEmbeddingsTestModel.native_compute.NativeCompute.init(a, &model.data, null);
