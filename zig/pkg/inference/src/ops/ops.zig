@@ -261,7 +261,9 @@ pub const BackendTraits = struct {
     /// Qwen 3.5 prompt chunks also run planned (`plannedPrefillChunk` with
     /// the recurrent slot pair). Needs `planned_prefill`. On where measured
     /// no slower than eager chunks: Metal (LightOnOCR-3 0.8B and 4B pages
-    /// and 3k-token text, same text, 0 to 3% faster). Native stays eager
+    /// and 3k-token text, same text, 0 to 3% faster) and CUDA (LightOnOCR-3
+    /// 0.8B and 4B pages up to 16,398 rows, same text; the 4B full-size page
+    /// 107.4 against 112.5 s to its first token, GB10). Native stays eager
     /// (a page prefilled 934-955 ms planned against 902-956 eager).
     /// `ANTFLY_GPT_PLAIN_KV=1` turns them on for a measurement arm.
     planned_recurrent_prefill: bool = false,
@@ -289,7 +291,7 @@ pub const BackendTraits = struct {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true, .planned_prefill = true },
             .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
-            .cuda => .{ .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_step_reserve_tokens = 256 },
+            .cuda => .{ .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
             else => .{},

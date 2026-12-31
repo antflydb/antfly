@@ -9360,7 +9360,7 @@ pub const NativeGenerationPipeline = struct {
     /// and write `PlainRecurrentState`'s slot pair. They do so whether or
     /// not the sequence's steps are planned; eager steps read the state the
     /// last chunk wrote back. A backend opts in through
-    /// `BackendTraits.planned_recurrent_prefill` (off until measured);
+    /// `BackendTraits.planned_recurrent_prefill` (Metal and CUDA);
     /// `ANTFLY_GPT_PLAIN_KV=1` turns them on and `=0` off.
     fn plannedRecurrentPrefillEnabled(self: *const NativeGenerationPipeline) bool {
         if (!self.cb.traits().planned_prefill or !gpt_arch.qwen35PlainStepServes(&self.gpt_config)) return false;
