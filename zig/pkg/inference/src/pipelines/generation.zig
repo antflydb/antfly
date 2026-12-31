@@ -2297,6 +2297,12 @@ fn traceTopLogits(step: usize, logits: []const f32) void {
     std.debug.print("\n", .{});
 }
 
+/// Gemma 4 E2B, E4B and 26B-A4B on CUDA always take planned steps where a
+/// step serves; no process switch selects their gated decode.
+fn cudaGemmaStepsFixed(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
+    return backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*));
+}
+
 pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
     const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
     // Gemma 4 E2B and E4B on CUDA decode at least as fast planned as through
@@ -2306,8 +2312,9 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // resident decode, with the same text (GB10, served, 400 to 130,902
     // tokens: 25.0 against 25.4 ms a token at 130,902; plan-execution.md,
     // "Gemma 4 26B-A4B planned decode on CUDA").
-    if (backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*)) and
-        !std.mem.eql(u8, choice, "0")) return true;
+    // `ANTFLY_GPT_PLAIN_KV=0` no longer turns them off there: the gated
+    // decode is not an arm for these models on CUDA (`cudaGemmaStepsFixed`).
+    if (cudaGemmaStepsFixed(backend, config)) return true;
     // On native E2B decodes 34.9 tok/s planned against 30.5 through the
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
@@ -2826,10 +2833,10 @@ const PlainKvDecode = struct {
     /// them where they beat the backend's own decode on release timing
     /// (`BackendTraits.planned_decode`). `ANTFLY_GPT_PLAIN_KV=0` turns them
     /// off, and `1` turns them on for a backend whose trait is off.
-    fn enabled(cb: *const ComputeBackend, serves: bool, alone: bool) bool {
+    fn enabled(cb: *const ComputeBackend, serves: bool, alone: bool, fixed: bool) bool {
         if (!serves) return false;
         const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
-        if (value.len == 0) return alone and cb.traits().planned_decode;
+        if (value.len == 0 or fixed) return alone and cb.traits().planned_decode;
         return std.mem.eql(u8, value, "1");
     }
 
@@ -9351,7 +9358,7 @@ pub const NativeGenerationPipeline = struct {
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
         const turn_taking = self.execution_lock == null or
             (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
-        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking);
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking, cudaGemmaStepsFixed(self.cb.kind(), &self.gpt_config));
     }
 
     /// Whether Qwen 3.5's prompt chunks run planned (`plannedPrefillChunk`)
@@ -9730,7 +9737,7 @@ pub const NativeGenerationPipeline = struct {
     /// this does not ask for it alone.
     fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
         if (self.planned_batch) |batch| return batch;
-        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true)) return null;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true, cudaGemmaStepsFixed(self.cb.kind(), &self.gpt_config))) return null;
         self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
         return self.planned_batch;
     }
