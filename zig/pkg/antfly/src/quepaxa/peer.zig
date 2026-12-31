@@ -1285,6 +1285,43 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
         }
 
+        /// The caller owns a fresh, private request ID. Identified retries
+        /// must use submitAfter so a prior attempt is never ruled out here.
+        /// Keep the binding check and the start of a new proposal under one
+        /// lock. If an earlier writer has bound this slot, only help that
+        /// writer. No bytes for the new request reach the WAL or the wire.
+        pub fn submitFreshAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: *bool) !u64 {
+            try self.validateProposalSize(bytes.len);
+            const value = Log.digest(request_id, bytes);
+            const prior = submitted.*;
+            var helping = false;
+            const started: Start = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (self.log.committed != prefix) return error.PrefixChanged;
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                const index = try std.math.add(u64, prefix, 1);
+                if (try self.log.resumePreferred(index)) |bound| {
+                    if (bound.proposal.value != value) {
+                        helping = true;
+                        break :blk .{ .proposal = bound };
+                    }
+                }
+                submitted.* = true;
+                break :blk try self.startLocked(prefix, request_id, bytes, false, value);
+            };
+            const index = self.finishAfter(started, value, random, max_rounds) catch |err| {
+                if (err == error.PrefixChanged) submitted.* = prior;
+                if (helping) switch (err) {
+                    error.ProposalBudgetExhausted, error.QuorumUnavailable, error.PayloadUnavailable => return error.ProposalNotStarted,
+                    else => {},
+                };
+                return err;
+            };
+            submitted.* = true;
+            return index;
+        }
+
         /// Submit within the authenticated key's original shard and
         /// incarnation. The log checks expiry at the slot that can execute.
         pub fn submitWindowedAfter(self: *Self, prefix: u64, key: WindowedKey, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {

@@ -86,6 +86,10 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             return (try self.get(slot)).recorder;
         }
 
+        pub fn initialValue(self: *Self, slot: SlotId) !?Value {
+            return (try self.get(slot)).initial;
+        }
+
         pub fn bind(self: *Self, slot: SlotId, value: Value) !Value {
             const image = try self.get(slot);
             if (image.initial) |bound| return bound;

@@ -124,6 +124,12 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
         return result;
     }
 
+    pub fn transitionAt(group: anytype, request: operation.RequestContext, cut: Catalog.ReadCut, command: storage.TransitionCommand) !Catalog.CommittedReceipt {
+        var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
+        mutation.cut = cut;
+        return mutation.proposeTransitionCommandWithReceiptObserved(command, request.sql_completion_submission);
+    }
+
     pub fn journaledAt(group: anytype, request: operation.RequestContext, cut: Catalog.ReadCut, command: storage.TransitionCommand) !Catalog.CommittedReceipt {
         var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
         mutation.cut = cut;
@@ -1161,11 +1167,13 @@ fn AdapterFor(comptime Group: type) type {
                 defer if (dispatched) {
                     if (submitted) |observed| observed.* = true;
                 };
-                const propose = if (compared) Group.proposeComparedAtApply else Group.proposeAfterObserved;
+                const propose = if (compared) Group.proposeComparedAtApply else Group.proposeFreshAfterObserved;
                 return runRequest(Catalog.CommittedReceipt, self.group, self.request, propose, .{ self.group, self.catalog_worker, cut, id, input, &dispatched }) catch |err| {
                     // A proposal allowed to follow other commands cannot
                     // infer non-admission from a competing slot after send.
                     if (compared and dispatched) return error.MetadataMutationOutcomeUnknown;
+                    if (!compared and !dispatched and err == error.ProposalNotStarted)
+                        return error.MetadataMutationNotApplied;
                     // An unreachable voter can prevent the all-member decoder
                     // check during encoding. Only a pre-dispatch failure proves
                     // this activation was not proposed. A later quorum loss

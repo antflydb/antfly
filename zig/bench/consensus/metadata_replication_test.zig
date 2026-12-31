@@ -682,6 +682,71 @@ test "QuePaxa HTTP session compare marks only the matching proposal and preserve
     try std.testing.expect(!submitted);
 }
 
+test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred slot" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const Driver = antfly.metadata.quepaxa_catalog_http.TestDriver;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/preferred", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const cut = try first.readCut();
+    const earlier: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "earlier", .schema_json = relational_row_schema } };
+    const next: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 8, .name = "next", .schema_json = relational_row_schema } };
+
+    // Stop after binding, before any recorder receives a vote. A later
+    // caller may help this slot, but can never replace the first choice.
+    const bytes = try antfly.metadata.encodeTransitionCommand(tmp, earlier);
+    const pending = try first.peer.start(91, bytes);
+    try std.testing.expectEqual(cut.index + 1, pending.proposal.slot.index);
+    const count = first.peer.log.payloads.count();
+    const rounds = first.max_rounds;
+    first.max_rounds = 0;
+    var submitted = false;
+    const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+    for ([_]bool{ false, true }) |prior| {
+        submitted = prior;
+        try std.testing.expectError(error.MetadataMutationNotApplied, Driver.transitionAt(&first, context, cut, next));
+        try std.testing.expectEqual(prior, submitted);
+        try std.testing.expectEqual(count, first.peer.log.payloads.count());
+        try std.testing.expectEqual(cut.index, first.peer.log.committed);
+    }
+    // Resume the original command, then admit the new one only on a
+    // recaptured cut. Helping the other request grants no new authority.
+    submitted = false;
+    first.max_rounds = rounds;
+    try std.testing.expectError(error.MetadataMutationNotApplied, Driver.transitionAt(&first, context, cut, next));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(count, first.peer.log.payloads.count());
+    const current = try first.readCut();
+    try std.testing.expectEqual(cut.index + 1, current.index);
+    try std.testing.expect((try store.getTable(tmp, group, 7)) != null);
+    try std.testing.expect((try store.getTable(tmp, group, 8)) == null);
+
+    // Once this request can actually enter its own slot, interruption
+    // remains ambiguous until its original decision is known.
+    first.max_rounds = 0;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Driver.transitionAt(&first, context, current, next));
+    try std.testing.expect(submitted);
+    first.max_rounds = rounds;
+    const third: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 9, .name = "third", .schema_json = relational_row_schema } };
+    try std.testing.expectError(error.MetadataMutationNotApplied, Driver.transitionAt(&first, context, current, third));
+    try std.testing.expect(submitted);
+    const recovered = try first.readCut();
+    try std.testing.expectEqual(current.index + 1, recovered.index);
+    try std.testing.expect((try store.getTable(tmp, group, 8)) != null);
+    try std.testing.expect((try store.getTable(tmp, group, 9)) == null);
+}
+
 test "QuePaxa HTTP named-type retry uses its catalog journal after voter recovery" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

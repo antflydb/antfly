@@ -1442,6 +1442,16 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (index - 1 > committed) return error.MissingCommittedPrefix;
         }
 
+        /// Resume the preferred proposer's durable first choice. A binding
+        /// alone is neither a vote nor a decision. Only this voter must
+        /// reuse it, even if the original caller has disappeared.
+        pub fn resumePreferred(self: *Self, index: u64) !?Proposal {
+            try self.checkVoting();
+            if (self.local != Core.preferred_voter) return null;
+            const value = try self.store.initialValue(try self.slot(index)) orelse return null;
+            return try self.propose(index, value);
+        }
+
         pub fn propose(self: *Self, index: u64, value: u256) !Proposal {
             try self.checkVoting();
             const id = try self.slot(index);

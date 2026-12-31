@@ -1658,6 +1658,23 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn proposeAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
+            try self.admitAfter(owner, cut, command);
+            return self.proposeObserved(cut.index, request_id, command, submitted, .{});
+        }
+
+        /// The HTTP session minted the ID for this attempt. No other
+        /// proposer can have submitted it while we help an earlier writer.
+        pub fn proposeFreshAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: *bool) !CommittedReceipt {
+            try self.admitAfter(owner, cut, command);
+            if (request_id == activation_request) return error.ReservedCatalogActivation;
+            const encoded = try self.encodeProposalAt(cut.index, command);
+            defer self.peer.alloc.free(encoded);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const index = try self.peer.submitFreshAfter(cut.index, request_id, encoded, entropy.interface(), self.max_rounds, submitted);
+            return self.captureReceipt(index, request_id, Log.digest(request_id, encoded));
+        }
+
+        fn admitAfter(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, command: storage.TransitionCommand) !void {
             if (owner) |token| {
                 try self.requireWorkAfter(token, cut);
             } else try self.requireReadCut(cut, .historical);
@@ -1673,9 +1690,10 @@ pub fn Group(comptime Peer: type) type {
                     break :check try sessions.matches(&txn, self.peer.alloc, cut.group, change);
                 };
                 if (!matches) return error.PrefixChanged;
-                return self.proposeObserved(cut.index, request_id, command, submitted, .{});
+                return;
             }
-            return self.proposeUserAt(cut.index, request_id, command, owner != null, submitted);
+            try self.admitUserProposal(cut.index, command, owner != null);
+            if (command == .apply_transaction_sessions) return error.NotLeader;
         }
 
         /// A state-machine compare is allowed to follow unrelated decisions.
