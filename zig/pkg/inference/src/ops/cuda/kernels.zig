@@ -1966,7 +1966,9 @@ pub const RuntimeJitStats = struct {
 /// Only the isolated exact E4B cache may use this numerical repeat candidate.
 pub fn attentionMatchRepeatEligible(r: GqaFlashPrefillRequest) bool {
     const b = r.base;
-    if (r.compute_major != 8 or r.compute_minor != 9 or b.batch != 1 or
+    // The repeat kernels are portable warp-shuffle CUDA: eligibility is the
+    // cache and query contract, not the device generation.
+    if (b.batch != 1 or
         b.num_heads != 8 or b.num_kv_heads != 2 or b.q_seq_len < 2 or b.q_seq_len > 512 or
         b.kv_seq_len == 0 or b.kv_seq_len > 65536 or
         !((b.head_dim == 256 and r.sliding_window == 512) or (b.head_dim == 512 and r.sliding_window == 0))) return false;
@@ -23192,8 +23194,10 @@ test "attention match repeat rejects unsupported cache and query contracts" {
     try std.testing.expect(!attentionMatchRepeatEligible(bad));
     bad.base.block_count = 528;
     try std.testing.expect(attentionMatchRepeatEligible(bad));
-    bad.compute_minor = 0;
-    try std.testing.expect(!attentionMatchRepeatEligible(bad));
+    // Another device generation takes the same contract (GB10, sm_121).
+    bad.compute_major = 12;
+    bad.compute_minor = 1;
+    try std.testing.expect(attentionMatchRepeatEligible(bad));
     var local = good;
     local.base.head_dim = 256;
     local.base.key_row_bytes = 1024;
