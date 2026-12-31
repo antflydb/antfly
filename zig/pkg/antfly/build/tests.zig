@@ -1424,7 +1424,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_command_producer_tests = b.addTest(.{
         .name = "sql-command-producer-tests",
         .root_module = api_http_runtime_test_mod,
-        .filters = &.{ "pgwire notification", "SQL pgwire enrollment", "SQL pgwire DISCARD", "SQL command producer native", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
+        .filters = &.{ "pgwire notification", "SQL pgwire enrollment", "SQL pgwire DISCARD", "SQL command producer native", "SQL prepared native retirement resumes a lost rollback only for the sealed command", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 28 else 7) * 1024 * 1024 * 1024,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -1456,6 +1456,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native orphaned connections retire through native fences without evaluating SQL",
         "SQL command producer native closure survives a delayed renewal after its outbox was superseded",
         "SQL command producer native retired sources preserve independent connection begin and terminal reconciliation",
+        "SQL prepared native retirement resumes a lost rollback only for the sealed command",
         "SQL command producer native scoped COMMIT survives every metadata delivery boundary and cold adoption",
         "SQL command producer native scoped rollback retains its durable abort and releases only transaction locks",
         "SQL command producer native scoped rollback checks the routed connection before releasing the command",

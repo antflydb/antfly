@@ -795,6 +795,14 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
                     const result = try @import("../session/session.zig").Coordinator.commit(&owner, .{ .principal = "alice", .database = "default", .namespace = "public" }, try fixtureMutation(&server.txn_sessions, txn_id));
                     try std.testing.expectEqualDeep(txn_id, result.reconciliation_id);
                     try std.testing.expect(result.outcome == .committed or result.outcome == .aborted or result.outcome == .unknown or (native.block_ack and result.outcome == .committed_pending));
+                    if (fault == .prepare or fault == .commit) {
+                        // Recovery must finish the original empty cohort while
+                        // this command still owns the live connection. A cold
+                        // retry is too late for the read's autocommit reply.
+                        try std.testing.expect(native.failure == null);
+                        try std.testing.expectEqual(@as(usize, 1), native.original_admissions);
+                        try std.testing.expectEqual(.committed, result.outcome);
+                    }
                     if (fault == null) {
                         try std.testing.expectEqual(.committed, result.outcome);
                         try std.testing.expect(native.legacy_scope_reads > 0);
