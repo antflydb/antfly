@@ -10403,12 +10403,20 @@ def test_clustered_managed_relational_range_reads(
             ).fetchall()
 
         def filtered_link(reference):
-            return reads.execute(
-                "SELECT notes FROM range_links WHERE _id = %s AND public_ref = %s",
-                (identity_link[0], reference),
-                binary=True,
-                prepare=True,
-            ).fetchall()
+            offsets = _managed_log_offsets(cluster)
+            try:
+                return reads.execute(
+                    "SELECT notes FROM range_links WHERE _id = %s AND public_ref = %s",
+                    (identity_link[0], reference),
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            except psycopg.Error as exc:
+                exc.add_note(
+                    f"filtered link request failed with SQLSTATE {exc.sqlstate}, "
+                    f"diagnostics={_managed_error_classes(offsets)}"
+                )
+                raise
 
         def composite_link(key, marker):
             # m.public_ref can narrow m._id only because both equal r._id.
