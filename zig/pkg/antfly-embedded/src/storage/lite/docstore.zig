@@ -11411,6 +11411,67 @@ test "lite query snapshot seals deferred reclamation before opening its regionle
     try std.testing.expectEqualStrings("published", data);
 }
 
+test "lite redo log checkpoint publishes a maintenance slot when the deferred record cannot fit" {
+    for ([_]bool{ false, true }) |mapped| {
+        try checkForcedMaintenanceSlot(.reclaim, mapped);
+        try checkForcedMaintenanceSlot(.fold, mapped);
+    }
+}
+
+fn checkForcedMaintenanceSlot(operation: enum { reclaim, fold }, mapped: bool) !void {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "forced-maintenance.aflite");
+    defer a.free(path);
+    const dest = try testPath(a, tmp, "retained.aflite");
+    defer a.free(dest);
+    var store = try Store.createWithOptions(a, path, .{ .exclusive = true, .use_redo_log = true });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    const file = &store.file;
+    file.test_region_unusable = !mapped;
+    for (0..8) |i| {
+        try file.beginTransaction();
+        try file.putDocument("alpha", if (i == 7) "published" else "old");
+        try file.commitTransaction();
+    }
+    if (operation == .reclaim) try file.checkpointRedoLog();
+    const before = file.durableSequence();
+
+    // Leave no room for even a checkpoint-only record. The deferred
+    // request must take the physical path while this writer is live.
+    const capacity = file.redo.?.writer.capacity;
+    file.redo.?.writer.capacity = file.redo.?.writer.tail + 1;
+    switch (operation) {
+        .reclaim => _ = try file.reclaimPagesForMaintenanceWithCancel(4096, null, false),
+        .fold => try file.checkpointRedoLogWithDurability(false),
+    }
+    file.redo.?.writer.capacity = capacity;
+    const tip = file.activeCheckpoint().commit_sequence;
+    try std.testing.expect(tip > before);
+    try std.testing.expectEqual(tip, file.activeCheckpoint().redo_folded_through);
+    try std.testing.expectEqual(tip, file.durableSequence());
+    try std.testing.expectEqual(tip, file.redo.?.checkpoint_sequence);
+    try std.testing.expect(file.durable_header == null);
+
+    if (mapped) {
+        const region = (try file.regionForInode()).?;
+        const published = region.readLogStateChecked().?;
+        try std.testing.expectEqual(tip, published.checkpoint_sequence);
+        try std.testing.expectEqual(tip, published.durable_sequence);
+    }
+
+    // No sync, follow-up commit or writer close can repair the proof first.
+    const copy = try store.copyStableSnapshotBounded(dest, false, std.math.maxInt(u64), .none);
+    try std.testing.expectEqual(tip, copy.checkpoint_sequence);
+    var snapshot = try native.NativeFile.openWithIo(a, std.testing.io, dest, .{ .read_only = true });
+    defer snapshot.close();
+    const data = (try snapshot.getDocumentAlloc(a, "alpha")) orelse return error.TestUnexpectedResult;
+    defer a.free(data);
+    try std.testing.expectEqualStrings("published", data);
+}
+
 test "lite query snapshot releases the writer during a cancellable export" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
