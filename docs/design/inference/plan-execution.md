@@ -23165,3 +23165,122 @@ re-run here). Peak RSS unchanged (E2B 2.7 GB, E4B 3.2 GB).
 - Flash as Whisper's default encoder attention (equal speed, identical
   transcripts; held with the flip).
 - O(1) pin membership (pinning scans the weight map at record time).
+## LightOnOCR-3 on CUDA: planned prompt chunks, grouped decode attention and where the 16 Mpx page's time goes, 2026-12-31
+
+### Qwen 3.5 planned prompt chunks on CUDA
+
+CUDA now prefills Qwen 3.5 prompts (LightOnOCR-3 pages) through planned
+chunks over the recurrent slot pair, as Metal does. Before this change CUDA
+kept eager prefill and planned only the decode steps. What changed:
+
+- A multi-row `gatedDeltaStep` (`gated_delta_core.gatedDeltaStepOp`) runs
+  the eager prefill core's program: cached gates, a separate core plane and
+  the same prefix schedule (`prefixSchedule`, shared with
+  `gatedDeltaLinearCore`). One row keeps the step's serial program. A zeroed
+  slot reads the same as the eager core's uninitialized history and matrix,
+  since both substitute +0.
+- `PlainRecurrentState.writeBack` gives a sequence its CUDA device state
+  when the planned chunks ran first (`CudaCompute.ensureRecurrentState` →
+  `ensureLightOnRecurrentState`). The state is admitted as device-only, as
+  the eager core admits it. Side weights stay lazy.
+- `plannedPrefillRequested` admits Qwen 3.5 vision models on CUDA
+  (`vision_hidden_size != 0`). `BackendTraits.planned_recurrent_prefill` is
+  now on for CUDA.
+
+Identity: a new CUDA test checks two chunks of 9 and 6 rows against the
+eager core. Output, conv history and recurrent matrix are bit-identical for
+16/16 heads (0.8B) and 16/32 heads (4B), on the serial, parallel and
+shared-Q/K prefix schedules.
+
+Served A/B: glowworm (GB10), ReleaseFast 13acf1cc07, exclusive lane, both
+arms in one binary. The eager arm is the default route; the planned arm sets
+`ANTFLY_GPT_PLAIN_KV=1`. Decode is the planned step in both arms. Times are
+seconds: the first token (`max_tokens` 1, median of 2), then full reads.
+
+| Model | Page | Eager, first token | Planned, first token | Full read, eager / planned | Text |
+|---|---|---|---|---|---|
+| 0.8B | 1,024 | 0.27 | 0.27 | 5.0 / 4.9 | identical |
+| 0.8B | dense 4,096 | 2.72 | 2.77 | 68.5 / 68.3 | identical |
+| 0.8B | 8,160 | 9.93 | 9.97 | | |
+| 0.8B | 16,384 | 40.09 | 39.28 | 81.5 / 80.6 | identical |
+| 4B | 1,024 | 0.72 | 0.73 | 21.7 / 21.6 | identical |
+| 4B | dense 4,096 | 7.50 | 7.53 | | |
+| 4B | 16,384 | 112.49 | 107.38 | 287.3 / 280.8 | identical |
+
+Device peak (MiB, eager / planned): 0.8B 5,151 / 4,773; 4B 14,523 / 12,723.
+The 16,398-row prompt runs as 16 planned chunks. Some chunks diverge at
+`gatedDeltaStep`, because each slot parity is its own recording. Others
+decline at `gatedFfnNoBias` (`CudaGraphCaptureUnsafeTempAlloc`) and rerun
+unrecorded.
+
+### Grouped shared decode attention on CUDA
+
+The CUDA shared decode attention (`attention.decode_shared_cuda`) rendered
+with one query head per block. With LightOnOCR-3 4B's 16:4 GQA, that read
+each key and value chunk four times. The lowering already supported groups.
+A second CUDA entry, `attention.decode_shared_grouped_cuda`
+(`antfly_decode_attention_f16_grouped_partial`), takes up to four heads of
+one KV head per block (`max_group_heads` 4, `max_group_floats` 1024).
+`launchSharedDecode` uses it for heads of width 256 and wider
+(`sharedDecodeGroupHeads`: 4 at width 256, 2 at 512). Narrower heads keep
+the one-head kernel, whose program is unchanged. A head's arithmetic is the
+same either way.
+
+The first version compiled the one kernel with four-head arrays and grouped
+every width. Qwen3-0.6B (width 128) then decoded 5 to 6.5% slower at about
+6k keys: 73.0 to 68.5 tok/s grouped, and 69.2 even at one head a block in
+the four-head build. The larger kernel cost occupancy as well as grid.
+Hence the separate entry. Gemma 4 E2B (widths 256 and 512) stayed level:
+125.2 / 124.9 tok/s base, 125.2 / 124.4 grouped. Every arm gave the same
+token ids (256 tokens, `gpt generate --ignore-eos`, about 6k prompt tokens,
+two interleaved rounds). A new CUDA test checks grouped against
+ungrouped for bit identity: 16:4 at width 256 from 1 to 16,400 keys over a
+20,480 capacity, 8:2, 8:1 at width 512, a window and a ratio of 3. The same
+test checks F64 agreement at 16k keys.
+
+The images were regenerated: CUDA 13.5.79 native code, 13.0.88 PTX,
+`--write --all` then `--check --all`. The Q4_0 down q8_1 evidence is
+re-bound; its program is strict-identical on all eight targets.
+
+4B, 16,384-row page (3,898 tokens decoded at 16 to 20k keys), same session,
+default route:
+
+| Build | First token (s) | Full read (s) | Decode (s) | Decode tok/s | Text |
+|---|---|---|---|---|---|
+| ungrouped (r1, 13acf1cc07) | 111.53 | 285.8 | 174.3 | 22.4 | |
+| grouped (r2, 3ede2c9f85) | 112.82 | 283.2 | 170.4 | 22.9 | identical to r1 |
+| vLLM 0.35, FlashInfer, bf16, prefix caching off | 8.1 / 8.7 | 210.5 | about 202 | 19.3 | |
+
+Final tree (r4, 9a875176e9: separate grouped entry, planned prompt chunks
+on by default): first token 107.29 s, full read 279.4 s, decode 172.1 s
+(22.6 tok/s). The text is identical to r1's and the device peak is
+12,856 MiB. After the entry split, Qwen3-0.6B and E2B decode match the base
+(Qwen3 71.6 / 71.7 tok/s base against 71.7 / 71.6; E2B 124.6 / 124.6
+against 124.9 / 124.3), with the same token ids.
+
+Grouping saves 2.2% of the decode at depth, less than the attention traffic
+model predicted, so attention was not most of the step. Our decode at depth
+is already 16% faster than vLLM's. The 1,024 page reads in the same time
+(21.5 / 21.6 s; vLLM 26.7 s).
+
+### Where the 16 Mpx page's time goes
+
+vLLM reaches the first token in 8 s; we take 107 to 112 s. The vision tower
+alone, `gpt vision` on the 4B page (65,536 patches, 24 blocks of 16 heads
+of width 64), takes 101.7 s per pass (three passes). The language prefill
+and first token are the remaining 6 to 11 s. The tower's attention is
+full-image: about 17.6 TFLOP per block at 65,536 rows, or 420 TFLOP over the
+tower. `antfly_qwen3vl_vision_attention_tc_bf16_m32n16` runs it at about
+4 TFLOP/s. vLLM's tower uses PyTorch SDPA (flash attention) and is done in
+under 8 s.
+
+### Not done
+
+- The tower's attention needs a flash kernel at width 64. The existing
+  `unmasked_gqa_flash` serves only widths 256 and 512. This is the whole 4B
+  gap: 280.8 s against vLLM's 210.5 s for the full read. The 0.8B tower
+  (12 blocks of 12 heads at width 768 hidden) is the same kernel.
+- 4B device peak against vLLM's fair figure was not re-measured this round.
+- The Metal multi-page reader still runs the non-plan continuous reader
+  (task 3), and concurrent planned batching of several pages (task 4) is
+  not started.

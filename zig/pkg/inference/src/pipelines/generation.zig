@@ -2321,14 +2321,17 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
 /// run as planned forwards over its paged KV views: where the backend
-/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B,
-/// E4B and 26B-A4B (text and media) take them, the models whose
-/// planned chunks were measured at least as fast as their gated or resident
-/// prefill with the same tokens (GB10, served); other models keep their
-/// prefill there until they are measured.
+/// offers them (`BackendTraits.planned_prefill`). On CUDA Gemma 4 E2B, E4B
+/// and 26B-A4B (text and media) take them, the models whose planned chunks
+/// were measured at least as fast as their gated or resident prefill with
+/// the same tokens (GB10, served), and Qwen 3.5 vision models (LightOnOCR-3),
+/// whose recurrent chunks are admitted by `planned_recurrent_prefill`
+/// (`plannedRecurrentPrefillEnabled`); other models keep their prefill there
+/// until they are measured.
 pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
     if (!traits.planned_prefill) return false;
     if (backend != .cuda) return true;
+    if (config.family == .qwen3_5) return config.vision_hidden_size != 0;
     if (config.family != .gemma) return false;
     // 26B-A4B: planned chunks are level with the resident prefill, same text
     // (GB10, served, 400 to 130,902 tokens: 8,610 against 8,596 ms at
@@ -2343,7 +2346,7 @@ pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKi
     return config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null;
 }
 
-test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4" {
+test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4 and Qwen 3.5 vision models" {
     const llama: gpt_mod.Config = .{ .family = .llama, .hidden_size = 64, .num_hidden_layers = 1, .num_attention_heads = 1, .intermediate_size = 128, .vocab_size = 2 };
     const metal = ops.BackendTraits.forKind(.metal);
     const cuda = ops.BackendTraits.forKind(.cuda);
@@ -2352,6 +2355,13 @@ test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4" 
     try std.testing.expect(!plannedPrefillRequested(.{}, .metal, &llama, false));
     try std.testing.expect(cuda.planned_prefill);
     try std.testing.expect(!plannedPrefillRequested(cuda, .cuda, &llama, false));
+    // Qwen 3.5: the vision models (LightOnOCR-3) only, text or media rows.
+    var qwen35 = llama;
+    qwen35.family = .qwen3_5;
+    try std.testing.expect(!plannedPrefillRequested(cuda, .cuda, &qwen35, false));
+    qwen35.vision_hidden_size = 1024;
+    try std.testing.expect(plannedPrefillRequested(cuda, .cuda, &qwen35, false));
+    try std.testing.expect(plannedPrefillRequested(cuda, .cuda, &qwen35, true));
 }
 
 /// Whether a request's draft belongs to the planned route: a Gemma 4
@@ -9350,7 +9360,7 @@ pub const NativeGenerationPipeline = struct {
     /// and write `PlainRecurrentState`'s slot pair. They do so whether or
     /// not the sequence's steps are planned; eager steps read the state the
     /// last chunk wrote back. A backend opts in through
-    /// `BackendTraits.planned_recurrent_prefill` (off until measured);
+    /// `BackendTraits.planned_recurrent_prefill` (Metal and CUDA);
     /// `ANTFLY_GPT_PLAIN_KV=1` turns them on and `=0` off.
     fn plannedRecurrentPrefillEnabled(self: *const NativeGenerationPipeline) bool {
         if (!self.cb.traits().planned_prefill or !gpt_arch.qwen35PlainStepServes(&self.gpt_config)) return false;

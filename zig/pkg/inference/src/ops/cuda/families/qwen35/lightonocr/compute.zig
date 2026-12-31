@@ -747,7 +747,10 @@ pub fn preparePackedLightOnRecurrentState(self: *CudaCompute, state: *@import(".
     return true;
 }
 
-pub fn prepareLightOnRecurrentStateWithBudget(self: *CudaCompute, state: *@import("../../../gated_delta.zig").State, weights: [4]CT, weight_counts: [4]usize, kh: usize, vh: usize, pre_admitted: bool, budget: ?*@import("../../../../../execution/recurrent_state_admission.zig").Budget) !void {
+/// Install a page state's owner callbacks and, on first use, its context,
+/// geometry and admission: the part of `prepareLightOnRecurrentStateWithBudget`
+/// that does not depend on the side weights.
+fn bindLightOnRecurrentState(self: *CudaCompute, state: *@import("../../../gated_delta.zig").State, kh: usize, vh: usize, pre_admitted: bool, budget: ?*@import("../../../../../execution/recurrent_state_admission.zig").Budget) !void {
     // Exact owner callback is installed even when optional pooling is off.
     state.release_context = self;
     state.release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup;
@@ -755,7 +758,6 @@ pub fn prepareLightOnRecurrentStateWithBudget(self: *CudaCompute, state: *@impor
         state.release_context = self;
         state.release_buffer = &recycleLightOnStateBuffer;
     }
-    const channels = (2 * kh + vh) * 128;
     if (state.ctx == null) {
         // Pooled readers pre-admit the exact persistent envelope. Generic
         // generation acquires a separate lease for this additional GPU
@@ -777,6 +779,27 @@ pub fn prepareLightOnRecurrentStateWithBudget(self: *CudaCompute, state: *@impor
         state.key_heads = kh;
         state.value_heads = vh;
     }
+}
+
+/// Make a page's conv histories and recurrent matrix before any eager core
+/// ran: a sequence whose prompt chunks were planned gets its state from
+/// their write-back (`gpt.PlainRecurrentState.writeBack`). Side weights
+/// stay lazy; the eager core stages them on first use.
+pub fn ensureLightOnRecurrentState(self: *CudaCompute, state: *@import("../../../gated_delta.zig").State, kh: usize, vh: usize, pre_admitted: bool) !void {
+    if (state.failed) return error.CudaRecurrentStateInvalid;
+    if (state.ctx) |ctx| if (ctx != &self.ctx or state.key_heads != kh or state.value_heads != vh) return error.InvalidTensorShape;
+    try bindLightOnRecurrentState(self, state, kh, vh, pre_admitted, null);
+    const channels = (2 * kh + vh) * 128;
+    for (&state.history) |*history| if (history.ptr == 0) {
+        history.* = try allocLightOnStateBuffer(self, channels * 4 * 4);
+    };
+    if (state.recurrent.ptr == 0) state.recurrent = try allocLightOnStateBuffer(self, vh * 128 * 128 * 4);
+    state.initialized = true;
+}
+
+pub fn prepareLightOnRecurrentStateWithBudget(self: *CudaCompute, state: *@import("../../../gated_delta.zig").State, weights: [4]CT, weight_counts: [4]usize, kh: usize, vh: usize, pre_admitted: bool, budget: ?*@import("../../../../../execution/recurrent_state_admission.zig").Budget) !void {
+    try bindLightOnRecurrentState(self, state, kh, vh, pre_admitted, budget);
+    const channels = (2 * kh + vh) * 128;
     if (try self.preparePackedLightOnRecurrentState(state, weights, weight_counts, channels, vh)) return;
     // Persistent state bypasses scratch arenas and oversized temporary reuse.
     // DeviceBuffer admission charges every physical allocation to this session.

@@ -1090,6 +1090,10 @@ pub const PlainRecurrentState = struct {
                 if (cb.kind() == .metal and !state.device.initialized)
                     try metal_compute_mod.MetalCompute.ensureRecurrentState(cb, &state.device, self.geometry.key_heads, self.geometry.value_heads, self.geometry.head_dim, self.geometry.kernel);
             }
+            if (comptime build_options.enable_cuda) {
+                if (cb.kind() == .cuda and !state.cuda_device.initialized)
+                    try @import("../ops/cuda/cuda_compute.zig").CudaCompute.ensureRecurrentState(cb, &state.cuda_device, self.geometry.key_heads, self.geometry.value_heads, self.geometry.head_dim, self.geometry.kernel, state.device_only);
+            }
             const pair = (try views(cb, state)) orelse return error.UnsupportedOperation;
             defer for (pair) |view| cb.free(view);
             try copy(cb, pair[0], conv[slot_index].?, self.conv_elements);
