@@ -28,6 +28,7 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const whisper_config = @import("../models/whisper.zig");
+const plan_mod = @import("../plan/root.zig");
 
 pub const Config = whisper_config.Config;
 
@@ -105,20 +106,10 @@ test "tensor microbatch Whisper encoder and decoder rows retain independent posi
     try std.testing.expectError(error.ResourceLimitExceeded, rowPositionIds(std.testing.failing_allocator, std.math.maxInt(usize), 1500, 1500));
 }
 
-/// Run the Whisper encoder forward pass on mel spectrogram features.
-/// mel_features: [batch * num_mel_bins * time_steps] as CT (channels-first).
-/// Returns encoder hidden states as f32: [batch * enc_seq * d_model].
-pub fn encoderForward(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    mel_features: CT,
-    batch: usize,
-    time_steps: usize,
-) ![]f32 {
-    return encoderForwardOutput(false, cb, allocator, config, mel_features, batch, time_steps, null);
-}
-
+/// The Whisper encoder forward on mel spectrogram features
+/// (`[batch * num_mel_bins * time_steps]`, channels first): hidden states
+/// `[batch * ceil(time_steps / 2), d_model]` on `cb`. Callers run it through
+/// a plan (`plannedEncoder`); tests run it directly as the reference.
 pub fn encoderForwardTensor(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -127,7 +118,7 @@ pub fn encoderForwardTensor(
     batch: usize,
     time_steps: usize,
 ) !CT {
-    return encoderForwardOutput(true, cb, allocator, config, mel_features, batch, time_steps, null);
+    return encoderForwardOutput(cb, allocator, config, mel_features, batch, time_steps, null);
 }
 
 /// `encoderForwardTensor` reading its position embeddings at `position_ids`,
@@ -143,7 +134,7 @@ pub fn encoderForwardTensorPositioned(
     time_steps: usize,
     position_ids: CT,
 ) !CT {
-    return encoderForwardOutput(true, cb, allocator, config, mel_features, batch, time_steps, position_ids);
+    return encoderForwardOutput(cb, allocator, config, mel_features, batch, time_steps, position_ids);
 }
 
 /// The encoder's position ids for `batch` rows of `time_steps` mel frames,
@@ -161,12 +152,52 @@ pub fn encoderPositionIds(cb: *const ComputeBackend, allocator: std.mem.Allocato
     return cb.fromInt32Shape(narrow, &.{std.math.cast(i32, narrow.len) orelse return error.ResourceLimitExceeded});
 }
 
+/// Whisper's encoder through a plan from `cache` (one per input shape), its
+/// output detached back to `cb` for the caller to free. The forward is
+/// ComputeBackend ops end to end, so any backend can take the plan. The
+/// features (`shape` is `[batch, num_mel_bins, time_steps]`) are uploaded
+/// before the forward and are its one per-request input, so a backend that
+/// relaunches recorded frames (CUDA) replays the whole encoder over a new
+/// clip without running its calls. It is the only encoder route: the
+/// server's sessions, the raw session forward and the browser runtime all
+/// take it. Null when the forward needs an entry plans cannot represent.
+pub fn plannedEncoder(cb: *ComputeBackend, cache: *plan_mod.Cache, allocator: std.mem.Allocator, config: Config, mel: []const f32, shape: [3]i32) !?CT {
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        config: Config,
+        features: CT,
+        positions: ?CT,
+        shape: [3]i32,
+
+        pub fn run(f: @This(), backend: *ComputeBackend) !CT {
+            if (f.positions) |ids| return encoderForwardTensorPositioned(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]), ids);
+            return encoderForwardTensor(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]));
+        }
+    };
+    const features = try cb.fromFloat32Shape(mel, &shape);
+    defer cb.free(features);
+    // The position ids go up here too, so the forward holds no upload.
+    const positions = try encoderPositionIds(cb, allocator, config, @intCast(shape[0]), @intCast(shape[2]));
+    defer if (positions) |ids| cb.free(ids);
+    const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
+    const forward = Forward{ .allocator = allocator, .config = config, .features = features, .positions = positions, .shape = shape };
+    const replay_inputs = [2]CT{ features, positions orelse features };
+    // The options `runDetached(.hidden)` gives a converted architecture:
+    // regions hidden, so the backend's rewrites fuse the forward (Metal's
+    // planned encoder is 52 against 189 ms on small without them), and the
+    // eager forward's row kernels.
+    var options = plan_mod.convertedOptionsFor(cb);
+    // The features are a new tensor each request: named by first use.
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = replay_inputs[0..if (positions != null) 2 else 1], .host = 0 });
+}
+
 fn ForwardOutput(comptime resident: bool) type {
     return if (resident) CT else []f32;
 }
 
 fn encoderForwardOutput(
-    comptime resident: bool,
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     config: Config,
@@ -174,7 +205,7 @@ fn encoderForwardOutput(
     batch: usize,
     time_steps: usize,
     position_ids: ?CT,
-) !ForwardOutput(resident) {
+) !CT {
     const d_model = config.d_model;
     const num_heads = config.encoder_attention_heads;
     const head_dim = config.encoderHeadDim();
@@ -305,10 +336,7 @@ fn encoderForwardOutput(
         .w = try fetcher.fetch("model.encoder.layer_norm.weight"),
         .b = try fetcher.fetch("model.encoder.layer_norm.bias"),
     };
-    const normed = try stream.normalize(cb, final_ln, d_model, null);
-    if (comptime resident) return normed;
-    defer cb.free(normed);
-    return cb.toFloat32(normed, allocator);
+    return stream.normalize(cb, final_ln, d_model, null);
 }
 
 /// A 1-D convolution as im2col plus one dense linear over the backend's
@@ -2018,7 +2046,11 @@ fn checkIncrementalResidentEncoder(cb: ComputeBackend, reference: ComputeBackend
     defer cb.free(mel);
     const mel_reference = try reference.fromFloat32Shape(&features, &.{ 1, 2, 4 });
     defer reference.free(mel_reference);
-    const host = try encoderForward(&reference, a, config, mel_reference, 1, 4);
+    const host = host: {
+        const reference_encoded = try encoderForwardTensor(&reference, a, config, mel_reference, 1, 4);
+        defer reference.free(reference_encoded);
+        break :host try reference.toFloat32(reference_encoded, a);
+    };
     defer a.free(host);
     const held = @import("../ops/media_residency_test.zig").Transfers.snapshot(cb);
     const encoded = try encoderForwardTensor(&cb, a, config, mel, 1, 4);
@@ -2095,7 +2127,6 @@ test "whisper decode steps through a plan on Metal match eager steps" {
 fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
     _ = reference;
     const a = std.testing.allocator;
-    const plan_mod = @import("../plan/root.zig");
     const fixture = @import("../execution/testing/incremental_encoder_decoder.zig");
     const config = fixture.config;
     const encoder = [_]f32{ 0.2, 0.5, -0.1, 0.4, 0.3, -0.2, 0.7, 0.1 };
@@ -2224,7 +2255,6 @@ fn checkCudaPlannedWhisperSteps(schedule: @import("../ops/cuda/runtime_policy.zi
     var it = weights.resident_weights.iterator();
     while (it.next()) |entry| try compute.insertWeightFromTensor(try a.dupe(u8, entry.key_ptr.*), &entry.value_ptr.tensor);
     const cb = compute.computeBackend();
-    const plan_mod = @import("../plan/root.zig");
     const config = hd64_config;
     // More encoder rows than decoder positions: the cross attention's key
     // count never equals a step's length, as in Whisper (1,500 against 448).
@@ -2290,7 +2320,6 @@ test "CUDA planned Whisper encoder stages each layer's Q/K/V input once and matc
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const Tensor = @import("../backends/tensor.zig").Tensor;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
-    const plan_mod = @import("../plan/root.zig");
     const a = std.testing.allocator;
     var compute = cuda.CudaCompute.init(a) catch |err| switch (err) {
         error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
@@ -2388,30 +2417,12 @@ test "CUDA planned Whisper encoder stages each layer's Q/K/V input once and matc
     const want = try cb.toFloat32(eager, a);
     defer a.free(want);
 
-    // As the session's planned encoder runs it (`plannedWhisperEncoder`).
+    // Through the encoder's one route (`plannedEncoder`).
     var cache = plan_mod.Cache.init(a, .{});
     defer cache.deinit();
-    const Forward = struct {
-        config: Config,
-        features: ops.CT,
-        positions: ?ops.CT,
-        pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
-            if (f.positions) |ids| return encoderForwardTensorPositioned(backend, std.testing.allocator, f.config, f.features, 1, time_steps, ids);
-            return encoderForwardTensor(backend, std.testing.allocator, f.config, f.features, 1, time_steps);
-        }
-    };
-    var options = plan_mod.convertedOptionsFor(&cb);
-    options.adopt_foreign = true;
-    options.foreign_by_order = true;
-    const key = plan_mod.key("whisper-encoder-test", &[_]usize{ 1, 4, time_steps });
     for (0..3) |round| {
-        const features = try cb.fromFloat32Shape(&mel, &shape);
-        defer cb.free(features);
-        const positions = try encoderPositionIds(&cb, a, config, 1, time_steps);
-        defer if (positions) |ids| cb.free(ids);
         const staged = compute.stats.f16_cublaslt_activation_staging_calls;
-        const inputs = [2]ops.CT{ features, positions orelse features };
-        const got = (try plan_mod.runDetachedReplayable(cb, &cache, key, options, Forward, Forward{ .config = config, .features = features, .positions = positions }, .{ .inputs = inputs[0..if (positions != null) 2 else 1], .host = 0 })) orelse return error.TestUnexpectedResult;
+        const got = (try plannedEncoder(&cb, &cache, a, config, &mel, shape)) orelse return error.TestUnexpectedResult;
         defer cb.free(got);
         // The recording runs every call: as many stagings as the eager
         // forward, one per layer for Q, K and V together.

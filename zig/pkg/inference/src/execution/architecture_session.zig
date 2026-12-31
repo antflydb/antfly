@@ -4305,11 +4305,11 @@ fn eagerResidentRunForPublication(ptr: *anyopaque, inputs: []const Tensor, alloc
     return archRunIncrementalEncoderResident(self, inputs, allocator, control, epoch);
 }
 
-fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, publication_epoch: ?*const @import("retirement_sink.zig").Epoch) !?ResidentOutputs {
-    if (std.meta.activeTag(self.arch_config) != .whisper or inputs.len != 1) return null;
-    const first = inputs[0];
-    if (first.dtype != .f32 or !std.mem.eql(u8, first.name, "input_features")) return null;
-    const config = self.arch_config.whisper;
+/// Whisper encoder features (`input_features`, F32 `[batch, mels, frames]`)
+/// checked against the model: the encoder's mel shape and the rows per clip
+/// it produces.
+const WhisperEncoderInput = struct { mel_shape: [3]i32, rows: usize };
+fn whisperEncoderInput(config: whisper_arch.Config, first: Tensor) !WhisperEncoderInput {
     if (first.shape.len != 3 or first.shape[0] <= 0 or first.shape[1] != config.num_mel_bins or first.shape[2] <= 0 or !first.isAlignedFor(f32)) return error.InvalidInputShape;
     const batch = std.math.cast(usize, first.shape[0]) orelse return error.ResourceLimitExceeded;
     const frames = std.math.cast(usize, first.shape[2]) orelse return error.ResourceLimitExceeded;
@@ -4318,7 +4318,38 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
     const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
     if (first.data.len != bytes) return error.InvalidInputShape;
     const mel_shape = [_]i32{ std.math.cast(i32, batch) orelse return error.ResourceLimitExceeded, std.math.cast(i32, config.num_mel_bins) orelse return error.ResourceLimitExceeded, std.math.cast(i32, frames) orelse return error.ResourceLimitExceeded };
-    const rows = (std.math.add(usize, frames, 1) catch return error.ResourceLimitExceeded) / 2;
+    return .{ .mel_shape = mel_shape, .rows = (std.math.add(usize, frames, 1) catch return error.ResourceLimitExceeded) / 2 };
+}
+
+fn isWhisperEncoderInput(first: Tensor) bool {
+    return first.dtype == .f32 and std.mem.eql(u8, first.name, "input_features");
+}
+
+/// The raw session forward of Whisper's encoder (host `last_hidden_state`)
+/// through the same plan as the resident encoder output, on the request's
+/// backend.
+fn archRunWhisperEncoderHost(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, first: Tensor) ![]Tensor {
+    const config = self.arch_config.whisper;
+    const input = try whisperEncoderInput(config, first);
+    const encoded = (try whisper_arch.plannedEncoder(cb, try planCache(self), allocator, config, first.asFloat32(), input.mel_shape)) orelse return error.PlanUnsupportedOp;
+    defer cb.free(encoded);
+    const shape = [_]i64{ first.shape[0], std.math.cast(i64, input.rows) orelse return error.ResourceLimitExceeded, config.d_model };
+    const result = try allocator.alloc(Tensor, 1);
+    errdefer allocator.free(result);
+    const hidden = try cb.toFloat32(encoded, allocator);
+    errdefer allocator.free(hidden);
+    result[0] = try Tensor.initFloat32Owned(allocator, "last_hidden_state", &shape, hidden);
+    return result;
+}
+
+fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, publication_epoch: ?*const @import("retirement_sink.zig").Epoch) !?ResidentOutputs {
+    if (std.meta.activeTag(self.arch_config) != .whisper or inputs.len != 1) return null;
+    const first = inputs[0];
+    if (!isWhisperEncoderInput(first)) return null;
+    const config = self.arch_config.whisper;
+    const input = try whisperEncoderInput(config, first);
+    const mel_shape = input.mel_shape;
+    const rows = input.rows;
     var cleanup = if (self.backend_type == .metal and publication_epoch == null)
         try @import("cleanup_owner.zig").Owner.beginResidentModel(.metal, &self.model_lifetime)
     else
@@ -4333,7 +4364,7 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
         if (!try cb.bindCleanupEpoch(epoch)) return error.BackendOperationCleanupUnavailable;
     }
     if (control) |active| try active.check();
-    const encoded = (try plannedWhisperEncoder(self, cb, allocator, config, first.asFloat32(), mel_shape)) orelse return error.PlanUnsupportedOp;
+    const encoded = (try whisper_arch.plannedEncoder(cb, try planCache(self), allocator, config, first.asFloat32(), mel_shape)) orelse return error.PlanUnsupportedOp;
     defer cb.free(encoded);
     const hidden = try cb.primReshape(encoded, &.{ first.shape[0], std.math.cast(i64, rows) orelse return error.ResourceLimitExceeded, config.d_model });
     errdefer cb.free(hidden);
@@ -8595,47 +8626,6 @@ fn runDeciderReadout(
     return result;
 }
 
-/// Whisper's encoder through a plan kept between requests (one per input
-/// shape), its output detached back to `cb`: the forward is ComputeBackend
-/// ops end to end, so any backend can take the plan. The features are
-/// uploaded before the forward and are its one per-request input, so a
-/// backend that relaunches recorded frames (CUDA) replays the whole encoder
-/// over a new clip without running its calls. It is the only encoder route
-/// on every backend (Native, Metal, CUDA). Null when the forward needs an
-/// entry plans cannot represent.
-fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, config: whisper_arch.Config, mel: []const f32, shape: [3]i32) !?ops.CT {
-    const cache = try planCache(self);
-    const Forward = struct {
-        allocator: std.mem.Allocator,
-        config: whisper_arch.Config,
-        features: ops.CT,
-        positions: ?ops.CT,
-        shape: [3]i32,
-
-        pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
-            if (f.positions) |ids| return whisper_arch.encoderForwardTensorPositioned(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]), ids);
-            return whisper_arch.encoderForwardTensor(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]));
-        }
-    };
-    const features = try cb.fromFloat32Shape(mel, &shape);
-    defer cb.free(features);
-    // The position ids go up here too, so the forward holds no upload.
-    const positions = try whisper_arch.encoderPositionIds(cb, allocator, config, @intCast(shape[0]), @intCast(shape[2]));
-    defer if (positions) |ids| cb.free(ids);
-    const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
-    const forward = Forward{ .allocator = allocator, .config = config, .features = features, .positions = positions, .shape = shape };
-    const replay_inputs = [2]ops.CT{ features, positions orelse features };
-    // The options `runDetached(.hidden)` gives a converted architecture:
-    // regions hidden, so the backend's rewrites fuse the forward (Metal's
-    // planned encoder is 52 against 189 ms on small without them), and the
-    // eager forward's row kernels.
-    var options = plan_mod.convertedOptionsFor(cb);
-    // The features are a new tensor each request: named by first use.
-    options.adopt_foreign = true;
-    options.foreign_by_order = true;
-    return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = replay_inputs[0..if (positions != null) 2 else 1], .host = 0 });
-}
-
 /// A Decider decoder forward through a plan kept between requests
 /// (one per input shape): every call is a backend op, the plan defers them
 /// into segments and replays a shape's device allocations from its arena
@@ -9329,6 +9319,8 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         return result;
     }
 
+    if (self.arch_config == .whisper and inputs.len != 0 and isWhisperEncoderInput(inputs[0]))
+        return archRunWhisperEncoderHost(self, &cb, allocator, inputs[0]);
     if (self.memorilla_profile) |profile| {
         if (memorilla_qualification.role(profile) == .encoder)
             return try runPlannedDispatch(self, &cb, allocator, inputs, control, false) orelse error.PlanUnsupportedOp;
@@ -9960,33 +9952,9 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             if (inputs.len < 1) return error.MissingInputs;
             const first = inputs[0];
 
-            if (first.dtype == .f32 and std.mem.eql(u8, first.name, "input_features")) {
-                if (first.shape.len != 3) return error.InvalidInputShape;
-                const batch: usize = @intCast(first.shape[0]);
-                const n_mels: usize = @intCast(first.shape[1]);
-                const time_steps: usize = @intCast(first.shape[2]);
-                if (n_mels != cfg.num_mel_bins) return error.InvalidInputShape;
-
-                const mel_shape = [_]i32{
-                    @intCast(batch),
-                    @intCast(n_mels),
-                    @intCast(time_steps),
-                };
-                const mel_ct = try cb.fromFloat32Shape(first.asFloat32(), &mel_shape);
-                defer cb.free(mel_ct);
-
-                const hidden = try whisper_arch.encoderForward(cb, allocator, cfg, mel_ct, batch, time_steps);
-                defer allocator.free(hidden);
-
-                const enc_seq = (time_steps + 2 * 1 - 3) / 2 + 1;
-                const shape = [_]i64{ @intCast(batch), @intCast(enc_seq), @intCast(cfg.d_model) };
-                var output_tensor = try Tensor.initFloat32(allocator, "last_hidden_state", &shape, hidden);
-                errdefer output_tensor.deinit();
-
-                const result = try allocator.alloc(Tensor, 1);
-                result[0] = output_tensor;
-                return result;
-            }
+            // `archRunImplWithContext` runs the encoder through its plan
+            // (`archRunWhisperEncoderHost`) before any dispatch.
+            if (isWhisperEncoderInput(first)) return error.PlanUnsupportedOp;
 
             if (inputs.len < 2) return error.MissingInputs;
             const input_ids_tensor = first;
@@ -12693,6 +12661,34 @@ test "native incremental same-session receiver owns private compute and keeps ze
     const logits = try decoder.step(&.{0});
     defer a.free(logits);
     try std.testing.expectEqual(@as(usize, 4), logits.len);
+}
+
+test "Whisper host encoder output runs the resident encoder's plan and matches it bit for bit" {
+    try built.skipUnlessPayload(.whisper);
+    const a = std.testing.allocator;
+    const session = try IncrementalFixture.session(a);
+    defer session.close();
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    var features = [_]Tensor{try IncrementalFixture.features(a)};
+    defer features[0].deinit();
+    var outputs = (try session.runResident(&features, a)).?;
+    defer outputs.deinit();
+    const want = try outputs.backend.toFloat32(outputs.outputs[0], a);
+    defer a.free(want);
+    const cache = self.plan_cache orelse return error.TestUnexpectedResult;
+    for (0..2) |_| {
+        const hits = cache.stats.hits;
+        const host = try session.run(&features, a);
+        defer a.free(host);
+        defer for (host) |*tensor| tensor.deinit();
+        // The resident request's plan, checked out again: no other route.
+        try std.testing.expectEqual(hits + 1, cache.stats.hits);
+        try std.testing.expectEqual(@as(usize, 1), host.len);
+        try std.testing.expectEqualStrings("last_hidden_state", host[0].name);
+        try std.testing.expectEqualSlices(i64, &.{ 1, 2, whisper_fixture.config.d_model }, host[0].shape);
+        try std.testing.expectEqual(want.len, host[0].asFloat32().len);
+        for (want, host[0].asFloat32()) |x, y| try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
 }
 
 test "native incremental host receiver retains model through actual KV steps after Session close" {

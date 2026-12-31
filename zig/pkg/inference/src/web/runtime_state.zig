@@ -25,6 +25,7 @@ const t5_config = @import("../models/t5.zig");
 const projector_store_mod = @import("projector_store.zig");
 const whisper_config = @import("../models/whisper.zig");
 const whisper_arch = @import("../architectures/whisper.zig");
+const plan_mod = @import("../plan/root.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 const hf_tokenizer_mod = @import("inference_hf_tokenizer");
 
@@ -52,6 +53,18 @@ pub const Model = struct {
     compute: wasm_compute.WasmCompute,
     config: ModelConfig,
     whisper_request: ?WhisperRequest = null,
+    /// Whisper's encoder plans (`whisper_arch.plannedEncoder`), one per
+    /// input shape, made on the first encode.
+    whisper_plans: ?*plan_mod.Cache = null,
+
+    /// The model's plan cache, made on first use.
+    pub fn whisperPlans(self: *Model) !*plan_mod.Cache {
+        if (self.whisper_plans) |cache| return cache;
+        const cache = try self.compute.allocator.create(plan_mod.Cache);
+        cache.* = .init(self.compute.allocator, .{});
+        self.whisper_plans = cache;
+        return cache;
+    }
 };
 
 pub const Projector = struct {
@@ -86,6 +99,11 @@ pub const Runtime = struct {
         if (self.models[handle - 1]) |*model| {
             var cb = model.compute.computeBackend();
             if (model.whisper_request) |*request| request.cache.deinit(&cb);
+            // Idle plans hold the backend's tensors until they go.
+            if (model.whisper_plans) |cache| {
+                cache.deinit();
+                model.compute.allocator.destroy(cache);
+            }
             cb.deinit();
             self.models[handle - 1] = null;
         }

@@ -24883,31 +24883,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return scope;
     }
 
-    pub const DenseLinearScope = struct {
-        receiver: *MetalCompute,
-        previous_mps: bool,
-        previous_lossless: bool,
-
-        pub fn deinit(self: DenseLinearScope) void {
-            self.receiver.prefer_lossless_f16_linears = self.previous_lossless;
-            _ = metal_runtime.antfly_metal_swap_dense_mps_linear_preference(self.receiver.provider_impl.raw_decode_runtime, self.previous_mps);
-        }
-    };
-
-    /// The caller owns its active frame and the numerical provider operation.
-    pub fn beginDenseLinearScope(cb: *const ops.ComputeBackend, prefer_lossless_f16: bool) ?DenseLinearScope {
-        if (!acceptsEmbeddingStage(cb)) return null;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        const previous = self.prefer_lossless_f16_linears;
-        self.prefer_lossless_f16_linears = prefer_lossless_f16;
-        return .{
-            .receiver = self,
-            .previous_mps = metal_runtime.antfly_metal_swap_dense_mps_linear_preference(runtime, true),
-            .previous_lossless = previous,
-        };
-    }
-
     pub fn pendingAudioScratch(cb: *const ops.ComputeBackend, key: u64, inputs: []const CT) !?audio_tape.Plan.ArenaRequest {
         if (!acceptsEmbeddingStage(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -57603,7 +57578,7 @@ test "Metal short-query cross attention uses tuned kernels with masked keys" {
     }
 }
 
-test "Metal exact F16 linear scope lifts the size limit and restores the enclosing preference" {
+test "Metal exact F16 linear scope lifts the size limit and restores the previous preference" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -57614,17 +57589,13 @@ test "Metal exact F16 linear scope lifts the size limit and restores the enclosi
     try std.testing.expect(!compute.prefer_lossless_f16_linears);
     const limit = compute.lossless_f16_linear_limit;
     {
-        const outer = MetalCompute.beginDenseLinearScope(&cb, false) orelse return error.SkipZigTest;
-        defer outer.deinit();
-        {
-            const exact = MetalCompute.beginExactF16LinearScope(&cb) orelse return error.SkipZigTest;
-            defer exact.deinit();
-            try std.testing.expect(compute.prefer_lossless_f16_linears);
-            try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), compute.lossless_f16_linear_limit);
-        }
-        try std.testing.expect(!compute.prefer_lossless_f16_linears);
-        try std.testing.expectEqual(limit, compute.lossless_f16_linear_limit);
+        const exact = MetalCompute.beginExactF16LinearScope(&cb) orelse return error.SkipZigTest;
+        defer exact.deinit();
+        try std.testing.expect(compute.prefer_lossless_f16_linears);
+        try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), compute.lossless_f16_linear_limit);
     }
+    try std.testing.expect(!compute.prefer_lossless_f16_linears);
+    try std.testing.expectEqual(limit, compute.lossless_f16_linear_limit);
     // A value F16 cannot hold keeps the whole weight F32.
     const exact_values = [_]f32{ 0.5, -1.25, 65504, 0 };
     const compact = MetalCompute.compactExactF16(a, &exact_values) orelse return error.TestUnexpectedResult;

@@ -1083,7 +1083,7 @@ pub const PlanCompute = struct {
     /// The memo key of a slot over `weight` and `bias`, when both are
     /// model weights (`getWeight` handles, named the same in every request),
     /// and the backend reports slot generations to check a memo against.
-    fn slotKey(self: *const PlanCompute, kind: u32, weight_tensor: CT, bias: ?CT, dims: [5]usize) ?u64 {
+    fn slotKey(self: *const PlanCompute, kind: u32, weight_tensor: CT, bias: ?CT, dims: [5]u64) ?u64 {
         if (self.inner.vtable.regions.decoder.preparedSlotGeneration == null) return null;
         const weight_id = self.weightId(weight_tensor) orelse return null;
         const bias_id = if (bias) |tensor| self.weightId(tensor) orelse return null else 0;
