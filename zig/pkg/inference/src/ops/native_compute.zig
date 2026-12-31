@@ -16551,11 +16551,10 @@ fn dispatchAndCheckQuantWorkers(
 // No proxy/context/record storage on the disabled path. The original pool and
 // context-error tail remain shared, preserving cancellation/error precedence.
 fn dispatchAndCheckQuantWorkersBody(io: ?std.Io, jobs: []const linalg.pool.Job, contexts: anytype) !void {
-    if (io) |runtime_io| {
-        try linalg.pool.dispatchJobsIo(runtime_io, jobs);
-    } else {
-        linalg.pool.dispatchJobs(jobs);
-    }
+    // Quantized projection workers are short leaf jobs: the spinning pool
+    // hands them over in microseconds, where an Io group's parked workers
+    // wake after the one-row projection would have finished on one core.
+    try linalg.pool.dispatchKernelJobs(io, jobs);
     for (contexts) |ctx| {
         if (ctx.err) |err| return err;
     }
@@ -16584,7 +16583,7 @@ noinline fn observeQuantWorkerBatch(io: ?std.Io, jobs: []const linalg.pool.Job, 
         slots[index] = .{ .original = job };
         forwarded[index] = .{ .fn_ptr = QuantWorkerObservationSlot.run, .ctx = @ptrCast(&slots[index]) };
     }
-    // Body returns only after dispatchJobsIo's existing cancellation drain.
+    // Body returns only after the dispatch drained every job.
     // Read private worker/context values then publish on the submitting thread;
     // no observer TLS/callback/clock/allocator runs in the original workers.
     defer for (slots[0..jobs.len], contexts) |slot, ctx| {
