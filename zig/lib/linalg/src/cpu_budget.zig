@@ -104,7 +104,8 @@ pub fn effective(affinity: usize) usize {
     if (builtin.link_libc) {
         if (std.c.getenv("ANTFLY_INFERENCE_CPU_THREADS")) |raw| {
             const n = std.fmt.parseUnsigned(usize, std.mem.span(raw), 10) catch @panic("invalid ANTFLY_INFERENCE_CPU_THREADS");
-            if (n == 0 or n > 8) @panic("ANTFLY_INFERENCE_CPU_THREADS must be 1..8");
+            // The kernel pool runs at most `pool.max_workers` jobs at once.
+            if (n == 0 or n > @import("pool.zig").max_workers) @panic(if (builtin.os.tag.isDarwin()) "ANTFLY_INFERENCE_CPU_THREADS must be 1..16" else "ANTFLY_INFERENCE_CPU_THREADS must be 1..8");
             result = @min(result, n);
         }
     }

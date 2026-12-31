@@ -16781,7 +16781,10 @@ fn chooseQuantLinearParallelPlan(
     if (!requested) return .disabled();
     if (rows <= 1 or out_dim == 0 or row_blocks == 0 or max_workers <= 1) return .disabled();
 
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    // The kernel pool's budget (performance cores on Apple hosts, cgroup
+    // and ANTFLY_INFERENCE_CPU_THREADS limits): a plan wider than the pool
+    // ran its batch off the spinning workers.
+    const cpu_count = linalg.pool.cachedCpuCount();
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
     if (capped_cpu_count <= 1) return .disabled();
 
@@ -16859,7 +16862,7 @@ fn chooseQuantLinearColumnParallelPlanWithMaxRows(
     else
         quantParallelMinWorkUnitsPerWorker();
     if (quantWorkProvablyBelow(rows, out_dim, row_blocks, min_work_units_per_worker)) return .disabled();
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const cpu_count = linalg.pool.cachedCpuCount();
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
     if (capped_cpu_count <= 1) return .disabled();
 
@@ -16880,13 +16883,16 @@ fn chooseActivationQuantParallelPlan(
     if (!requested) return .disabled();
     if (rows <= 1 or in_dim == 0 or max_workers <= 1) return .disabled();
 
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const cpu_count = linalg.pool.cachedCpuCount();
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
     if (capped_cpu_count <= 1) return .disabled();
 
+    // Each worker quantizes at least the minimum work: at 24 rows of 1024 a
+    // split over every core cost more in hand-offs than it saved.
     const work_units = rows * in_dim;
-    if (work_units < quantParallelMinWorkUnitsPerWorker()) return .disabled();
-    return .{ .worker_count = @min(capped_cpu_count, rows) };
+    const min_work = @max(quantParallelMinWorkUnitsPerWorker(), 1);
+    if (work_units < min_work) return .disabled();
+    return .{ .worker_count = @max(1, @min(@min(capped_cpu_count, rows), work_units / min_work)) };
 }
 
 fn kPreparedWorker(comptime kind: gguf_tensor_types.KnownTensorType, ctx: *KPreparedWorkerCtx) void {
