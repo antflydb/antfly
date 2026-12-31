@@ -35,11 +35,50 @@ six public cases passed with the same fixture. Run these cases in
 - `test_tenant_managed_sql_after_writer_barrier`
 - `test_tenant_pgwire_transactions_after_writer_barrier`
 
-These were stripped, single-job builds with local inference disabled for
-the server. Repeat the tests on the release tree. The separate integration
-does not establish mixed-table support on #2300 by itself. Also verify
-coordinator receipt custody across the full retention period, response
-loss before the session receipt becomes durable and ownership handoff.
+A terminal reply carries the coordinator lineage recorded at admission.
+For a retained cross-table decision, even a single acknowledgment uses the
+explicit member ID and the grouped route. A missing route leaves the receipt
+pending. The retry must use the same ID. Do not fall back to a table-derived
+participant ID or adopt the new session owner's guard.
+
+On d38700a194 all three managed SQL cases passed. All three pgwire
+cases stopped at the initial relational INSERT with `IncompatibleTimeline`.
+That INSERT also checks a document control record. It needs the mixed
+catalog decision implemented in [#2303](https://github.com/antflydb/antfly/pull/2303).
+Keep the ordinary coordinator's timeline check. The merge at 7815da3409
+uses the mixed decision for these operations and preserves the session
+guard through the terminal record and acknowledgment.
+
+The combined build exposed four stale validation calls in the retained
+registry test. At 170c7317f6 they supply the routed table, as the production
+validator requires. On this revision the hosted acknowledgment steps
+passed one and two tests, and the filtered public API steps passed eight
+and three. Neither target leaked. The comparison and latency suites passed
+42 and 13 tests. The hourly comparison module passed 176 local checks. Six
+live decision cases and the measured run require a distributed fixture.
+These checks supply no timing results.
+
+The server built in 87 steps on 170c7317f6. All 36 session maintenance
+checks passed. One ranked admission test still expected a partitioned
+voter to wait for a local owner. Before dispatch this refusal must allow
+the caller to try a reachable owner immediately. A cold local owner can
+wait within the original admission budget. After dispatch, loss of an
+acknowledgment never authorizes blind resubmission.
+
+The test-only change at 5538132f15 checks the two refusal paths and keeps
+the uncertain-delivery assertion. The three ranked cohort steps passed
+1, 22 and 167 tests with no skips or leaks. These counts are per step and
+can overlap. Use the following commands from `zig/` to run these checks.
+
+```sh
+zig build antfly-api-session-maintenance-test -Dlocal-inference=false -Dstrip=true -j1
+zig build antfly-api-ranked-cohort-test -Dlocal-inference=false -Dstrip=true -j1
+```
+
+Use stripped, single-job builds with local inference disabled for these
+server tests. Verify coordinator receipt custody across the full retention
+period, response loss before the session receipt becomes durable and
+ownership handoff independently of the SQL cases.
 
 ## Post-merge checks for 2316
 
