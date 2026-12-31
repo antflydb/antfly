@@ -1219,6 +1219,7 @@ def test_mixed_restore_requires_reserved_owner_and_every_catalog(monkeypatch, ca
     snapshots = [
         _replicated_cluster_snapshot(table_id=8, groups=(81, 82, 83)) for _ in range(3)
     ]
+    snapshots[0]["status"] = {"metadata_raft_commit_index": 519}
     if case == "source_group":
         reserved = (8, {71, 82, 83})
     elif case == "other_groups":
@@ -1248,12 +1249,13 @@ def test_mixed_restore_requires_reserved_owner_and_every_catalog(monkeypatch, ca
     def metadata_snapshots(*, request_timeout_s, annotate_names):
         assert request_timeout_s == 3 and not annotate_names
         probes.append(cluster.table_ids["docs"])
-        cluster.last_metadata_snapshots = snapshots
+        if case not in ("stale", "pending"):
+            cluster.last_metadata_snapshots = snapshots
         return snapshots
 
     cluster = _topology_cluster(
         data_api_urls=["http://one", "http://two"],
-        last_metadata_snapshots=[],
+        last_metadata_snapshots=[{"status": {"metadata_raft_commit_index": 367}}],
         table_ids={"docs": 7},
         metadata_snapshots=metadata_snapshots,
     )
@@ -1265,6 +1267,12 @@ def test_mixed_restore_requires_reserved_owner_and_every_catalog(monkeypatch, ca
         return probe() or probe()
 
     monkeypatch.setattr(backups, "wait_until", wait)
+    publications = []
+    monkeypatch.setattr(
+        backups,
+        "_restore_publication_observations",
+        lambda owner, target: publications.append(target),
+    )
 
     def observe():
         return backups._mixed_restore_topology(
@@ -1285,9 +1293,139 @@ def test_mixed_restore_requires_reserved_owner_and_every_catalog(monkeypatch, ca
             observe()
         assert probes == ([8] if case == "other_groups" else [])
     else:
-        with pytest.raises(pytest.fail.Exception, match="not ready"):
+        with pytest.raises(pytest.fail.Exception, match="not ready") as failure:
             observe()
-        assert probes == ([] if case in ("stale", "pending") else [8, 8])
+        if case in ("stale", "pending"):
+            assert probes == ([7] if case == "stale" else [8])
+            message = str(failure.value)
+            assert "'commit': 519" in message and "'commit': 367" not in message
+            assert "'present': True" in message and "'group': 81" in message
+        else:
+            assert probes == [8, 8]
+    assert publications == (
+        [8] if case in ("missing_catalog", "missing_placement", "unhealthy") else []
+    )
+
+
+def test_restore_publication_diagnostics_compare_local_views_without_retries(
+    monkeypatch,
+):
+    from contextlib import nullcontext
+
+    urls = [f"http://catalog-{n}" for n in range(4)]
+    cluster = SimpleNamespace(
+        metadata_admin_urls=urls,
+        data_node_ids=(4, 5, 6),
+        catalog_incarnation="original",
+        _metadata_probe_executor=SimpleNamespace(map=map),
+    )
+    secret = "retained://private/location"
+    calls = []
+
+    def request(method, url, **options):
+        assert options["allow_redirects"] is False and options["stream"] is True
+        assert options["timeout"] == (0.5, 1.5)
+        assert options["headers"]["X-Antfly-Routing-Remaining-Ms"] == "1200"
+        assert options["headers"]["X-Antfly-Trusted-Principal"]
+        base, path = url.split("/", 3)[2:]
+        calls.append((base, path))
+        value = {"metadata_incarnation": "original", "secret": secret}
+        if path == "metadata/v1/catalog/routing-snapshot":
+            assert method == "GET" and options["json"] is None
+            value.update(catalog_revision=101, tables=[], ranges=[])
+            if base == "catalog-2":
+                raise requests.ReadTimeout(secret)
+        elif path == "internal/v1/catalog/routing-token":
+            assert method == "POST" and options["json"] == {}
+            value.update(revision=105 if base == "catalog-0" else 101)
+            if base == "catalog-2":
+                value.update(metadata_incarnation=secret)
+        else:
+            assert path == "internal/v1/catalog/provisioning"
+            assert method == "POST" and options["json"] == {"node_id": 4}
+            value.update(
+                node_id=4,
+                catalog=dict(
+                    jobs_json=[secret],
+                    tables=[{"table_id": 8}, {"table_id": 9}],
+                    ranges=[{"table_id": 8}] * 3,
+                ),
+            )
+
+        def chunks(size):
+            assert size == 64 * 1024
+            if base == "catalog-2" and path.endswith("provisioning"):
+                for _ in range(33):
+                    yield bytes(size)
+                pytest.fail("continued to read an oversized diagnostic body")
+            yield json.dumps(value).encode()
+
+        return nullcontext(SimpleNamespace(status_code=200, iter_content=chunks))
+
+    monkeypatch.setattr(backups.requests, "request", request)
+    result = backups._restore_publication_observations(cluster, 8)
+    assert len(calls) == len(set(calls)) == 9
+    assert result[0]["routing"] == {"revision": 101, "tables": 0, "ranges": 0}
+    assert result[0]["cursor"] == {"revision": 105}
+    assert result[1]["cursor"] == {"revision": 101}
+    assert result[1]["private"] == {"jobs": 1, "tables": 1, "ranges": 3}
+    assert result[2] == dict(
+        routing="unavailable", cursor="wrong_incarnation", private="unavailable"
+    )
+    assert secret not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "roster", "unregistered", "root", "duplicate", "signature"]
+)
+def test_released_restore_enrolls_only_the_complete_original_roster(monkeypatch, fault):
+    nodes = (4, 5, 6)
+    released = {
+        node: {"node_id": node, "root_incarnation": str(100 + node)} for node in nodes
+    }
+    calls = []
+
+    def registered():
+        calls.append("registered")
+        return fault != "unregistered"
+
+    def proof(node, incarnation):
+        assert incarnation == "original"
+        calls.append(("proof", node))
+        identity = dict(released[node], pq_key_id=str(node))
+        signature = "signed"
+        if node == 6:
+            if fault == "root":
+                identity["root_incarnation"] = "changed"
+            elif fault == "duplicate":
+                identity["pq_key_id"] = "5"
+            elif fault == "signature":
+                signature = ""
+        return {"identity": identity, "mldsa87": {"signature": signature}}
+
+    def enroll(proof):
+        calls.append(("enroll", proof["identity"]["node_id"]))
+
+    monkeypatch.setattr(backups, "wait_until", lambda check, **_: check())
+    cluster = SimpleNamespace(
+        data_node_ids=(4, 5, 7) if fault == "roster" else nodes,
+        catalog_incarnation="original",
+        all_data_nodes_registered=registered,
+        _store_root_proof=proof,
+        _enroll_root_internally=enroll,
+    )
+    if fault:
+        with pytest.raises(AssertionError):
+            backups._enroll_released_restore_roots(cluster, released)
+        assert not any(call[0] == "enroll" for call in calls)
+        return
+    result = backups._enroll_released_restore_roots(cluster, released)
+    assert result == {n: dict(released[n], pq_key_id=str(n)) for n in nodes}
+    assert calls == [
+        "registered",
+        *(("proof", n) for n in nodes),
+        *(("enroll", n) for n in nodes),
+    ]
 
 
 def test_restore_topology_diagnostics_are_bounded_and_redacted():
@@ -1607,11 +1745,11 @@ def test_resolution_gateway_timeout_retry_requires_read_only_poll(status):
 def test_root_enrollment_observes_exact_identity_without_replaying(
     monkeypatch, outcome, superseded
 ):
-    import test_backup_restore as backup
+    import store_root_fixture
 
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(
-        backup,
+        store_root_fixture,
         "time",
         SimpleNamespace(
             monotonic=lambda: clock.now,
@@ -1657,7 +1795,7 @@ def test_root_enrollment_observes_exact_identity_without_replaying(
         assert kwargs["json"] == identity
         return response(404, {}) if len(reads) == 1 else response(200, identity)
 
-    backup._enroll_store_root_once(
+    store_root_fixture.enroll_store_root_once(
         SimpleNamespace(post=post, get=get), "http://metadata/db/v1", proof, timeout_s=3
     )
     assert len(writes) == (2 if superseded else 1)
@@ -1674,7 +1812,7 @@ def test_root_enrollment_observes_exact_identity_without_replaying(
     ],
 )
 def test_root_enrollment_requires_a_retryable_outcome_marker(status, body):
-    import test_backup_restore as backup
+    import store_root_fixture
 
     response = requests.Response()
     response.status_code = status
@@ -1691,7 +1829,7 @@ def test_root_enrollment_requires_a_retryable_outcome_marker(status, body):
         pytest.fail("permanent enrollment rejection must not be polled")
 
     with pytest.raises((requests.HTTPError, AssertionError)):
-        backup._enroll_store_root_once(
+        store_root_fixture.enroll_store_root_once(
             SimpleNamespace(post=post, get=get),
             "http://metadata/db/v1",
             {"identity": {}},
@@ -1700,11 +1838,11 @@ def test_root_enrollment_requires_a_retryable_outcome_marker(status, body):
 
 
 def test_root_enrollment_reports_both_phases_without_disclosing_the_proof(monkeypatch):
-    import test_backup_restore as backup
+    import store_root_fixture
 
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(
-        backup,
+        store_root_fixture,
         "time",
         SimpleNamespace(
             monotonic=lambda: clock.now,
@@ -1725,7 +1863,7 @@ def test_root_enrollment_reports_both_phases_without_disclosing_the_proof(monkey
         raise requests.ReadTimeout("sensitive details")
 
     with pytest.raises(AssertionError) as exc:
-        backup._enroll_store_root_once(
+        store_root_fixture.enroll_store_root_once(
             SimpleNamespace(post=post),
             "http://user:sensitive@metadata:1122/db/v1",
             {"identity": {"node_id": 7}, "signature": "sensitive"},
@@ -1883,11 +2021,11 @@ def test_launch_failure_reaches_diagnostic_hook_before_log_is_deleted(
 
 def test_root_enrollment_observation_follows_leader_without_replaying(monkeypatch):
     import json
-    import test_backup_restore as backup
+    import store_root_fixture
 
     now = [0.0]
     monkeypatch.setattr(
-        backup,
+        store_root_fixture,
         "time",
         SimpleNamespace(
             monotonic=lambda: now[0],
@@ -1921,7 +2059,7 @@ def test_root_enrollment_observation_follows_leader_without_replaying(monkeypatc
             )
         return result
 
-    backup._enroll_store_root_once(
+    store_root_fixture.enroll_store_root_once(
         SimpleNamespace(post=post),
         "http://unused/db/v1",
         {"identity": identity},
@@ -1937,11 +2075,11 @@ def test_root_enrollment_observation_follows_leader_without_replaying(monkeypatc
 
 
 def test_root_enrollment_discovery_consumes_the_shared_deadline(monkeypatch):
-    import test_backup_restore as backup
+    import store_root_fixture
 
     now = [0.0]
     monkeypatch.setattr(
-        backup,
+        store_root_fixture,
         "time",
         SimpleNamespace(
             monotonic=lambda: now[0],
@@ -1958,7 +2096,7 @@ def test_root_enrollment_discovery_consumes_the_shared_deadline(monkeypatch):
         pytest.fail("discovery exhausted the budget before mutation submission")
 
     with pytest.raises(AssertionError, match="route unavailable"):
-        backup._enroll_store_root_once(
+        store_root_fixture.enroll_store_root_once(
             SimpleNamespace(post=post),
             "http://unused/db/v1",
             {"identity": {}},
@@ -1970,11 +2108,11 @@ def test_root_enrollment_discovery_consumes_the_shared_deadline(monkeypatch):
 @pytest.mark.parametrize("uncertain", [False, True])
 def test_root_enrollment_rejects_late_success(monkeypatch, uncertain):
     import json
-    import test_backup_restore as backup
+    import store_root_fixture
 
     now = [0.0]
     monkeypatch.setattr(
-        backup,
+        store_root_fixture,
         "time",
         SimpleNamespace(
             monotonic=lambda: now[0],
@@ -1997,7 +2135,7 @@ def test_root_enrollment_rejects_late_success(monkeypatch, uncertain):
         return result
 
     with pytest.raises(AssertionError, match="exceeded deadline"):
-        backup._enroll_store_root_once(
+        store_root_fixture.enroll_store_root_once(
             SimpleNamespace(post=post),
             "http://metadata/db/v1",
             {"identity": identity},

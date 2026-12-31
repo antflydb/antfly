@@ -24139,7 +24139,7 @@ def _assert_mixed_restore_result(job):
     assert job["durability_pending_table_count"] == 0, job
 
 
-def _restore_topology_observation(cluster, target_id, groups):
+def _restore_topology_observation(cluster, target_id, groups, *, snapshots=None):
     """Only numeric identities and readiness gates from the last probe."""
 
     def number(value):
@@ -24159,7 +24159,9 @@ def _restore_topology_observation(cluster, target_id, groups):
         for probe in cluster.last_table_identity_observations[:3]
     ]
     catalogs = []
-    for index, snapshot in enumerate(cluster.last_metadata_snapshots[:3]):
+    if snapshots is None:
+        snapshots = cluster.last_metadata_snapshots
+    for index, snapshot in enumerate(snapshots[:3]):
         if snapshot is None:
             probes = getattr(cluster, "last_metadata_snapshot_observations", [])
             probe = probes[index] if index < len(probes) else {}
@@ -24220,6 +24222,9 @@ def _restore_topology_observation(cluster, target_id, groups):
                 decoder=number(metadata.get("table_topology_protocol_version")),
                 leader=number(metadata.get("metadata_raft_leader_id")),
                 commit=number(metadata.get("metadata_raft_commit_index")),
+                applied=number(metadata.get("metadata_raft_applied_index")),
+                table_count=number(metadata.get("projected_tables")),
+                range_count=number(metadata.get("projected_ranges")),
                 present=any(
                     number(row.get("table_id")) == target_id
                     for row in rows(snapshot, "tables")
@@ -24229,6 +24234,85 @@ def _restore_topology_observation(cluster, target_id, groups):
             )
         )
     return dict(target=number(target_id), public=public, catalogs=catalogs)
+
+
+def _restore_publication_observations(cluster, target_id):
+    """Compare cached routing with the durable cursor and private staging."""
+    node = cluster.data_node_ids[0]
+    reads = (
+        ("routing", "/metadata/v1/catalog/routing-snapshot", None),
+        ("cursor", "/internal/v1/catalog/routing-token", {}),
+        ("private", "/internal/v1/catalog/provisioning", {"node_id": node}),
+    )
+
+    def observe(base):
+        result = {}
+        deadline = time.monotonic() + 6
+        for label, path, body in reads:
+            # Only inspect this catalog voter. Never follow a redirect to
+            # the leader, log the private plan, or retry a failed probe.
+            result[label] = "unavailable"
+            if time.monotonic() >= deadline:
+                break
+            try:
+                with requests.request(
+                    "GET" if body is None else "POST",
+                    base + path,
+                    headers={
+                        **internal_service_headers(),
+                        "X-Antfly-Routing-Remaining-Ms": "1200",
+                    },
+                    json=body,
+                    timeout=(0.5, 1.5),
+                    allow_redirects=False,
+                    stream=True,
+                ) as response:
+                    if response.status_code != 200:
+                        result[label] = response.status_code
+                        continue
+                    raw = bytearray()
+                    for chunk in response.iter_content(64 * 1024):
+                        if (
+                            time.monotonic() >= deadline
+                            or len(raw) + len(chunk) > 2 << 20
+                        ):
+                            raise ValueError
+                        raw.extend(chunk)
+                    value = json.loads(raw)
+                if value["metadata_incarnation"] != cluster.catalog_incarnation:
+                    result[label] = "wrong_incarnation"
+                    continue
+                detail = {}
+                if label != "private":
+                    key = "revision" if label == "cursor" else "catalog_revision"
+                    revision = value[key]
+                    if type(revision) is not int or not 0 <= revision < 1 << 64:
+                        raise ValueError
+                    detail["revision"] = revision
+                else:
+                    if value["node_id"] != node:
+                        raise ValueError
+                    value = value["catalog"]
+                    detail["jobs"] = len(value["jobs_json"])
+                if label != "cursor":
+                    for field in ("tables", "ranges"):
+                        detail[field] = sum(
+                            row["table_id"] == target_id for row in value[field]
+                        )
+                result[label] = detail
+            except (
+                requests.RequestException,
+                KeyError,
+                ValueError,
+                TypeError,
+                RecursionError,
+            ):
+                continue
+        return result
+
+    return list(
+        cluster._metadata_probe_executor.map(observe, cluster.metadata_admin_urls[:3])
+    )
 
 
 def _mixed_restore_topology(cluster, session, table, source, reserved, *, document):
@@ -24252,9 +24336,15 @@ def _mixed_restore_topology(cluster, session, table, source, reserved, *, docume
         return True
 
     if not wait_until(discover, timeout_s=30, interval_s=0.25):
+        # Discovery only touches public gateways. The cached snapshots can
+        # still be from before the upgrade and publication of this job.
+        snapshots = cluster.metadata_snapshots(
+            request_timeout_s=3.0, annotate_names=False
+        )
+        groups = reserved[1] if reserved else set()
         pytest.fail(
             "restore binding not ready: "
-            f"{_restore_topology_observation(cluster, expected_id, set())}"
+            f"{_restore_topology_observation(cluster, expected_id, groups, snapshots=snapshots)}"
         )
     target_id = cluster.table_ids[table]
     current = wait_until(
@@ -24264,15 +24354,34 @@ def _mixed_restore_topology(cluster, session, table, source, reserved, *, docume
     )
     if current is None:
         groups = reserved[1] if reserved else set()
-        pytest.fail(
-            "restore topology not ready: "
-            f"{_restore_topology_observation(cluster, target_id, groups)}"
-        )
+        observed = _restore_topology_observation(cluster, target_id, groups)
+        if reserved:
+            observed["publication"] = _restore_publication_observations(
+                cluster, target_id
+            )
+        pytest.fail(f"restore topology not ready: {observed}")
     assert current[0] == target_id != source_id
     assert current[1].isdisjoint(source_groups)
     if reserved:
         assert current == reserved
     return current
+
+
+def _enroll_released_restore_roots(cluster, released_roots):
+    """Add verifiers to the original roots without replacing any owner."""
+    assert set(released_roots) == set(cluster.data_node_ids)
+    assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
+    proofs = {}
+    for node, old in released_roots.items():
+        proof = cluster._store_root_proof(node, cluster.catalog_incarnation)
+        identity = proof["identity"]
+        assert {k: v for k, v in identity.items() if k != "pq_key_id"} == old
+        assert identity["pq_key_id"] and proof["mldsa87"]["signature"]
+        proofs[node] = proof
+    assert len({p["identity"]["pq_key_id"] for p in proofs.values()}) == len(proofs)
+    for proof in proofs.values():
+        cluster._enroll_root_internally(proof)
+    return {node: proof["identity"] for node, proof in proofs.items()}
 
 
 def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
@@ -24699,6 +24808,10 @@ def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
         _assert_mixed_restore_result(completed)
         if upgrade_to:
             _assert_restore_continuity(recovered, completed, pending=False)
+            # The original plan and job completed under their historical
+            # pins. The newly published document now needs the current
+            # owners' verifiers to sign its first statement timeline.
+            upgraded = _enroll_released_restore_roots(cluster, released_roots)
         for table in tables:
             source = source_topologies[table]
             reserved = released_plan["targets"][source[0]][:2] if upgrade_to else None
@@ -24847,26 +24960,16 @@ def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
         )
         assert restored_sql_rows is not None, cluster.debug_logs()
         if upgrade_to:
-            # Recover and re-open the released job with its historical pins.
-            # A *new* publication requires the same owners to enroll their
-            # ML-DSA verifiers once the complete upgraded roster is available.
+            # Cold recovery must retain the exact enrollment without any
+            # second submission before the new index publication.
             from publication_rollout import verify_publication_gate
 
             assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
-            upgraded = {}
-            for node, old in released_roots.items():
-                proof = cluster._store_root_proof(node, cluster.catalog_incarnation)
-                identity = proof["identity"]
-                assert {k: v for k, v in identity.items() if k != "pq_key_id"} == old
-                assert identity["pq_key_id"] and proof["mldsa87"]["signature"]
-                cluster._enroll_root_internally(proof)
-                upgraded[node] = identity
-            assert len(
-                {identity["pq_key_id"] for identity in upgraded.values()}
-            ) == len(released_roots)
             leader = cluster.metadata_stable_leader_id(timeout_s=30)
             assert leader is not None
-            for identity in upgraded.values():
+            for node, identity in upgraded.items():
+                proof = cluster._store_root_proof(node, cluster.catalog_incarnation)
+                assert proof["identity"] == identity and proof["mldsa87"]["signature"]
                 verify_publication_gate(
                     cluster.metadata_admin_urls[leader - 1], identity, activated=True
                 )
