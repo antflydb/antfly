@@ -10304,6 +10304,48 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn("tryvalidateSearch(self)", flow[dispatch:])
             self.assertIn("self.ownerFailure(", flow[dispatch:])
 
+    def test_sql_owner_change_is_confined_to_an_unpublished_whole_statement(self):
+        api = ROOT / "antfly/src/api"
+        client = (api / "retained_read_client.zig").read_text()
+        delivery = function_flow(client, "executeInPhase")
+        admission = delivery.index("phase.sql_admission.rejection_deadline_ns=deadline")
+        self.assertEqual(client.count("rejection_deadline_ns = deadline"), 1)
+        denial = delivery.index("response.status==401orresponse.status==403")
+        self.assertLess(denial, admission)
+        self.assertIn(
+            "phase==.sql_admissionand(request.operation==.admitorrequest.operation==.capture)"
+            "andrequest.token==nullandresponse.status==503andacknowledgedand"
+            'std.mem.eql(u8,response.body,"NotLeader")',
+            delivery[denial:admission],
+        )
+        permit = function_flow(
+            client.split("const SqlAdmission = struct", 1)[1], "failure"
+        )
+        self.assertIn("self.rejection_deadline_nsorelse", permit)
+        self.assertIn("route.route.execution!=.replicated", permit)
+        self.assertIn("route.admission_cancellation.check()", permit)
+        self.assertIn("time.monotonicNs()>=deadline", permit)
+        for name in ("capture", "captureFor"):
+            self.assertNotIn("captureSqlAdmission(", function_flow(client, name))
+        sql = (api / "table_reads.zig").read_text()
+        scope = sql.split("const StatementRedirects = struct", 1)[1]
+        for name in ("openRelationalStatement", "openSnapshotInputs"):
+            body = function_flow(scope, name)
+            attempt = body.rindex(name + "Once(")
+            self.assertLess(body.index("redirects.rejected_count"), attempt)
+            self.assertGreater(body.index("redirects.advanced(prior,err)"), attempt)
+        self.assertIn("prior<self.rejected_count", function_flow(scope, "advanced"))
+        reject = function_flow(scope, "refusal")
+        self.assertIn("cause!=error.NotLeader", reject)
+        self.assertIn("table_catalog.routeMatchesFence(", reject)
+        self.assertIn("fence.admission_cancellation.check()", reject)
+        self.assertLess(
+            reject.index("entry.nodes.append("), reject.index("self.rejected_count+=1")
+        )
+        self.assertIn(
+            "table_catalog.routeMatchesFence(", function_flow(scope, "resolve")
+        )
+
     def test_retained_graph_calls_borrow_the_current_cancellation(self):
         api = ROOT / "antfly/src/api"
         client = (api / "retained_read_client.zig").read_text()
@@ -15278,6 +15320,34 @@ class ScratchPolicy(unittest.TestCase):
         )
         self.assertLess(configure_child, child.index(".DB.open(alloc,child_path,opts)"))
 
+    def test_cli_exports_share_one_deadline_through_archive_publication(self):
+        embedded = ROOT / "antfly-embedded/src"
+        server = (ROOT / "antfly/src/cmd/cli/backup.zig").read_text()
+        export = function_flow(server, "writeBundleFromLocalBackup")
+        self.assertEqual(export.count("LocalBudget.init("), 1)
+        self.assertIn("archive_cipher,budget.token())", export)
+        self.assertIn("&manifest,&budget)", export)
+        self.assertIn(
+            "directoryArtifactIntegrityAllocWithIdentityAndCancellation(", export
+        )
+        self.assertIn("&identity,budget.token())", export)
+        self.assertGreaterEqual(export.count(".cancellation=budget.token()"), 2)
+        portable = function_flow(server, "publishPortableBackup")
+        self.assertIn("companion,budget.token())", portable)
+        lite = (embedded / "cmd/lite.zig").read_text()
+        backup = function_flow(lite, "backupWithFileKey")
+        self.assertEqual(backup.count(".cancellation=budget.token()"), 2)
+        self.assertIn("&limited.interface,budget.token())", backup)
+        for name in ("exportSingleTableArchive", "validateLiteExport"):
+            self.assertIn(".cancellation=cancellation", function_flow(lite, name))
+        files = (embedded / "common/backup_files.zig").read_text()
+        archive = files.split("pub const ArchiveOutput = struct", 1)[1]
+        commit = function_flow(archive, "commit")
+        self.assertIn("constcancellation=self.options.cancellation;", commit)
+        self.assertIn("self.staged.file,cancellation)", commit)
+        self.assertIn("replaceChecked(self.io,generation,cancellation)", commit)
+        self.assertIn("publishChecked(self.io,cancellation,companion)", commit)
+
     def test_lite_archive_exports_stream_to_private_staging_before_publication(self):
         source = (ROOT / "antfly-embedded/src/cmd/lite.zig").read_text()
         body = function_flow(source, "backupWithFileKey")
@@ -15288,7 +15358,7 @@ class ScratchPolicy(unittest.TestCase):
             (
                 "archive.begin(",
                 ".sealed=",
-                "exportSingleTableArchive(allocator,&lite,writer)",
+                "exportSingleTableArchive(allocator,&lite,writer,budget.token())",
                 "archive.commit(",
             ),
             (
