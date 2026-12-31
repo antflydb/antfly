@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import encryption_qualification as migration
-from . import loopback_storage
+from . import loopback_storage, quepaxa_qualification
 from .authority import digest_pinned, pin_file
 from .evidence import canonical_json_sha256, file_generation, unique_fields
 from .key_dependency import valid_nonempty_pin
@@ -998,6 +998,7 @@ FOCUSED = {
             "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
             "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
             "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
+            quepaxa_qualification.TEST: quepaxa_qualification.MODES,
             "test_raft_encrypted_frozen_generation": (None,),
             "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
             "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
@@ -2505,6 +2506,7 @@ CASE_EVIDENCE = {
     "managed_sql_grant": "managed SQL grant",
     "reclaim_quorum": "retirement quorum",
     "maintenance_job_recovery": "maintenance job recovery",
+    quepaxa_qualification.FIELD: "QuePaxa compaction recovery",
     "mixed_index_recovery": "mixed index recovery",
     "quepaxa_restore": "QuePaxa restore",
     "quepaxa_statement_grants": "QuePaxa statement grant",
@@ -2773,6 +2775,23 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             ):
                 raise ValueError("reused maintenance job recovery store inventory")
             jobs[name] = receipt
+        if name in quepaxa_qualification.CASES:
+            field = quepaxa_qualification.FIELD
+            received = timings.setdefault(field, {})
+            receipt = quepaxa_qualification.validate(
+                release_observation(
+                    case, field, pending[field], quepaxa_qualification.ERROR
+                ),
+                quepaxa_qualification.CASES[name],
+            )
+            prior = {
+                voter["generation_sha256"]
+                for previous in received.values()
+                for voter in previous["voters"]
+            }
+            if any(v["generation_sha256"] in prior for v in receipt["voters"]):
+                raise ValueError("reused QuePaxa compaction recovery generation")
+            received[name] = receipt
         if name in MIXED_INDEX_CASES:
             timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
                 case, name, pending["mixed_index_recovery"]

@@ -14782,11 +14782,14 @@ separately.
 
 #### Local encrypted replica recovery
 
-For the 80 encrypted replica cases and 32 secondary index cases, build a
+For the 82 encrypted replica cases and 32 secondary index cases, build a
 stripped Debug CLI without local inference. These tests use supplied vectors and
 HTTP fixtures for embeddings. Keep the default model runtime for tests
-that exercise local models. Run from the repository root with the E2E
-Python environment installed.
+that exercise local models. The two compacted QuePaxa cases check each
+voter's selected generation against the dependency inventory after a cold
+restart. The receiver of an installed checkpoint must replay past its
+snapshot. Run from the repository root with the E2E Python environment
+installed.
 
 ```sh
 (cd zig && python3 tools/run_bounded_zig_build.py -- build antfly \

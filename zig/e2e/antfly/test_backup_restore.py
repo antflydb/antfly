@@ -115,7 +115,7 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
     from recovery.authority import pin_file, read_bytes
-    from recovery import envelope_rotation
+    from recovery import envelope_rotation, quepaxa_qualification
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
     from recovery.generations import current_generations, recovery_generation
@@ -21761,7 +21761,7 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, instal
             )
             settings = json.loads((root / "consensus-inventory-plan.json").read_bytes())
             report = json.loads((root / "consensus-inventory-audit.json").read_bytes())
-            _roll_audited_voters(
+            evidence = _roll_audited_voters(
                 cluster,
                 table,
                 topology,
@@ -21771,6 +21771,7 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, instal
                 profiles,
                 ["METADATA", "PRIMARY", "DATA_SNAPSHOT", "next-WAL", "next-DATA"],
                 expected_snapshot_key="DATA_SNAPSHOT",
+                compaction_mode="installed" if installed else "local",
             )
             if installed:
                 _reject_wrong_installation_receipt(cluster, group)
@@ -21778,6 +21779,9 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, instal
         finally:
             cluster.stop()
     record_volume_evidence(request)
+    request.node.user_properties.append(
+        (quepaxa_qualification.FIELD, json.dumps(evidence, sort_keys=True))
+    )
 
 
 def _reject_wrong_installation_receipt(cluster, group):
@@ -21868,6 +21872,7 @@ def _roll_audited_voters(
     voters=None,
     admitted=None,
     expected_snapshot_key=None,
+    compaction_mode=None,
 ):
     root = cluster.root
     (scope,) = settings["scopes"]
@@ -22015,6 +22020,17 @@ def _roll_audited_voters(
     del member["stores"][wal]
     roster["retained_directories"] = {member["scope_id"]: [*retained, wal]}
     report = json.loads(recovery.read_bytes())
+    evidence = None
+    if compaction_mode is not None:
+        evidence = quepaxa_qualification.observe(
+            compaction_mode,
+            scope=scope,
+            group=next(iter(topology[1])),
+            transfer_scope=cluster.process_env["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"],
+            copies=copies,
+            dependencies=verified["dependency_manifest"],
+            recovery=report,
+        )
     (receipt,) = (row for row in report["voters"] if row["voter"] == member["voter"])
     del receipt["stores"][wal]
     live = report["final"][member["cluster"]]["live_inputs"]
@@ -22038,6 +22054,7 @@ def _roll_audited_voters(
         else "live voter directory missing"
     )
     assert reason in blocked["fleet"]["voter_recovery"]["reason"]
+    return evidence
 
 
 def _verify_live_voters(plan, report, *, checkpoint=None, output=None):
