@@ -3640,3 +3640,32 @@ test "plan step values keep every extra a caller declares" {
     try std.testing.expectEqual(@as(u8, 2 + PlanCompute.max_step_extras), plan.dynamic_len);
     try std.testing.expectEqualSlices(u64, &.{ 2304, 4608, 1280, 288, 80, 208 }, plan.dynamic[0..plan.dynamic_len]);
 }
+
+test "plan compute follows a forward whose step operand matched another step value when recorded" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Step values (position, window start); the sliced row is the window
+    // start. The first forward's two values are both 0, so its recording
+    // names the row by the position's slot. The second parts from it and
+    // must record the row by the window start's slot, so the third and
+    // fourth follow the second's recording (each re-recorded before: the
+    // second hashed the row through the first's guide, by value, and the
+    // third parted from that).
+    // (Values other than 1: the row count, also a declared operand, is 1.)
+    const steps = [_][2]u64{ .{ 0, 0 }, .{ 5, 0 }, .{ 6, 2 }, .{ 7, 2 } };
+    for (steps) |step| {
+        const want = try stepForward(&native.cb, a, &input, step[1]);
+        defer a.free(want);
+        plan.beginDynamic(key("window-step", &.{}), &step);
+        const got = try stepForward(&cb, a, &input, step[1]);
+        defer a.free(got);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, want, got);
+    }
+    try std.testing.expectEqual(@as(u64, 2), plan.stats.guided_forwards);
+}
