@@ -116,6 +116,8 @@ STORAGE_TESTS = (
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "decision provider cancellation during post-quota revalidation prevents dispatch and retry",
+    "decision functions candidate filtering sorting and aggregates reuse a named binding",
     "relational statement retries unavailable capture with fresh remote ownership before evaluation",
     "SQL managed direct candidates require a common public filter on every global aggregate",
     "managed relational range stream retries only fresh unstarted probes under caller control",

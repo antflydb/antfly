@@ -69,8 +69,10 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply"
         "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
-    targets+=(antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
+    targets+=(functions-test antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
     release_checks+=(
+        "decision provider cancellation during post-quota revalidation prevents dispatch and retry"
+        "decision functions candidate filtering sorting and aggregates reuse a named binding"
         "db ordered timeline SQL range activation is a durable control without row time"
         "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart"
         "statement lock denials preserve the exact outcome through receipt replay"
