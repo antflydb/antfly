@@ -962,6 +962,7 @@ fn createCudaSessionWithRequiredProfileAndOptions(
     errdefer archClose(impl);
     try impl.model_lifetime.prepareFinalResources();
     try impl.backend_data.cuda.compute.publishLightOnNormCatalog();
+    if (prepared.projector_path) |path| try loadSessionProjector(impl, path);
     if (impl.arch_config == .gpt and impl.arch_config.gpt.family == .gemma) {
         const declared = archExecutionCapabilities(impl);
         const compute = impl.backend_data.cuda.compute;
@@ -3075,6 +3076,9 @@ fn loadSessionProjector(self: *ArchSession, path: []const u8) !void {
             defer cb.deinitWithCleanup(.{ .outside_execution = true });
             self.projector = try Weights.loadForBackend(self.allocator, path, &self.arch_config.gpt, &cb);
         } else return error.MetalNotEnabled,
+        .cuda => if (comptime build_options.enable_cuda) {
+            self.projector = try Weights.loadForCuda(self.allocator, path, &self.arch_config.gpt, self.backend_data.cuda.compute);
+        } else return error.CudaNotEnabled,
         else => return error.UnsupportedBackend,
     }
 }

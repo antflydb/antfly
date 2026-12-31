@@ -688,6 +688,9 @@ pub const PreparedCudaWeights = struct {
     decision_identity: ?gliner_decide_qualification.Identity,
     boundary_identity: ?boundary_bundle.Identity,
     budget_floor: runtime.tier.memory.Limits,
+    /// A Qwen3-VL reranker's GGUF projector, uploaded into the session's
+    /// weights once at load (`SharedGgufWeights.loadForCuda`).
+    projector_path: ?[]u8 = null,
 
     pub fn takeDeciderHead(self: *@This()) ?*@import("decider.zig").Head {
         const head = self.decider_head;
@@ -695,6 +698,8 @@ pub const PreparedCudaWeights = struct {
         return head;
     }
     pub fn deinit(self: *PreparedCudaWeights) void {
+        if (self.projector_path) |path| self.allocator.free(path);
+        self.projector_path = null;
         if (self.decider_head) |head| {
             host_weights.destroyDeciderHead(self.allocator, head);
             self.decider_head = null;
@@ -1298,6 +1303,12 @@ pub fn prepareWithOptions(
     } else null;
     const decider_head = try host_weights.loadDeciderHead(allocator, model_manifest, model_path, resolved_arch_config, .cuda);
     errdefer if (decider_head) |head| host_weights.destroyDeciderHead(allocator, head);
+    const projector_path: ?[]u8 = if (cuda_profile == .qwen3_vl_generation and source_task == .classifier and
+        model_manifest.isQwen3VlReranker() and model_manifest.hasQwen3VlGgufProjector())
+        try allocator.dupe(u8, model_manifest.gguf_projector_path.?)
+    else
+        null;
+    errdefer if (projector_path) |path| allocator.free(path);
     if (decider_head) |head| {
         const decider = @import("decider.zig");
         if (cuda_compute.resident_weights.contains(decider.readout_weight)) return error.InvalidDeciderReadout;
@@ -1324,6 +1335,7 @@ pub fn prepareWithOptions(
         .decision_identity = host_weights_owner.decision_identity,
         .boundary_identity = host_weights_owner.boundary_identity,
         .budget_floor = generation_budget,
+        .projector_path = projector_path,
     };
 }
 
@@ -1464,6 +1476,24 @@ test "CUDA reduced cold temporary half upload retries failed SDK wait before ret
     try std.testing.expect(Probe.calls >= 2);
     try std.testing.expect(!compute.resident_weights.contains("matrix.weight"));
     try std.testing.expectEqual(before.live, compute.ctx.device_allocations.snapshot().live);
+}
+
+test "CUDA admits the Qwen3-VL reranker on the VL generation profile as a classifier only" {
+    try built.skipUnlessPayload(.gpt);
+    // Qwen/Qwen3-VL-Reranker-2B: the GGUF bundle and the BF16 safetensors.
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .reranker, .config_model_arch = "qwen3_vl", .gguf_path = "model.gguf" };
+    var cfg = gpt_mod.Config{ .family = .qwen3_vl, .hidden_size = 2048, .num_hidden_layers = 28, .num_attention_heads = 16, .num_key_value_heads = 8, .attention_head_dim = 128, .intermediate_size = 6144, .vocab_size = 151936, .position_encoding = .rope, .norm_type = .rms_norm, .activation = .silu };
+    try std.testing.expectEqual(CudaCapabilityProfile.qwen3_vl_generation, cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest).?);
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    manifest.gguf_path = null;
+    manifest.safetensors_path = "model.safetensors";
+    try std.testing.expectEqual(CudaCapabilityProfile.qwen3_vl_generation, cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest).?);
+    // Not a reranker, or a geometry the dense prefill cannot take.
+    manifest.model_type = .generator;
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest) == null);
+    manifest.model_type = .reranker;
+    cfg.attention_head_dim = 127;
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest) == null);
 }
 
 test "CUDA causal transformer profile distinguishes generation from embedding and validates geometry" {

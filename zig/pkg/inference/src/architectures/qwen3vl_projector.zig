@@ -584,6 +584,9 @@ pub const SharedGgufWeights = struct {
         storage: Native.RetainedHostF32 = undefined,
         metal: ?MetalValue = null,
         values: []f32 = &.{},
+        /// Uploaded into the session's CUDA weights under the tensor's
+        /// name (`loadForCuda`); a request binds it with `getWeight`.
+        cuda: bool = false,
         identity: u64,
         shape: [2]i64,
         rank: usize,
@@ -595,6 +598,11 @@ pub const SharedGgufWeights = struct {
         }
 
         fn deinit(self: *Entry, current: Cleanup) void {
+            if (self.cuda) {
+                self.allocator.free(self.values);
+                self.allocator.destroy(self);
+                return;
+            }
             if (comptime build_options.enable_metal) {
                 if (self.metal) |*metal| {
                     switch (metal.*) {
@@ -657,7 +665,60 @@ pub const SharedGgufWeights = struct {
             return entry;
         }
 
-        fn bind(self: *Entry, cb: *const ComputeBackend) !CT {
+        fn loadCuda(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, compute: anytype) !*Entry {
+            const entry = try allocator.create(Entry);
+            errdefer allocator.destroy(entry);
+            entry.* = .{
+                .allocator = allocator,
+                .cuda = true,
+                .identity = @import("../execution/source_identity.zig").next(),
+                .shape = .{ shape.rows, shape.columns },
+                .rank = if (shape.columns == 0) 1 else 2,
+            };
+            var loaded = try projector_common.loadTensorF32(store, tensor.name);
+            defer loaded.deinit();
+            const values = try allocator.alloc(f32, loaded.data.len);
+            errdefer allocator.free(values);
+            if (shape.linear and loaded.shape[0] != shape.rows) {
+                const rows: usize = @intCast(shape.rows);
+                const columns: usize = @intCast(shape.columns);
+                if (values.len != rows * columns) return error.InvalidGgufProjector;
+                for (0..rows) |row| for (0..columns) |column| {
+                    values[row * columns + column] = loaded.data[column * rows + row];
+                };
+            } else @memcpy(values, loaded.data);
+            const logical = entry.shape[0..entry.rank];
+            var elements: usize = 1;
+            for (logical) |dim| elements *= @intCast(dim);
+            if (elements != values.len) return error.InvalidGgufProjector;
+            const host = @import("../backends/tensor.zig").Tensor{
+                .name = tensor.name,
+                .data = std.mem.sliceAsBytes(values),
+                .dtype = .f32,
+                .shape = logical,
+                .allocator = allocator,
+                .owns_data = false,
+                .owns_shape = false,
+            };
+            // The tower's matrices are held as BF16 (one copy, read by the
+            // vendor BF16 GEMM, as vLLM keeps the whole model): the Q8_0
+            // copy on the F16 tensor-core kernel ran its 2,204-row
+            // projections at about 5 TFLOP/s.
+            if (shape.linear)
+                try compute.insertBf16WeightFromF32Tensor(try compute.allocator.dupe(u8, tensor.name), &host)
+            else
+                try compute.insertWeightFromTensor(try compute.allocator.dupe(u8, tensor.name), &host);
+            if (std.mem.eql(u8, tensor.name, "v.position_embd.weight")) {
+                entry.values = values;
+            } else allocator.free(values);
+            return entry;
+        }
+
+        fn bind(self: *Entry, cb: *const ComputeBackend, name: []const u8) !CT {
+            if (self.cuda) {
+                if (cb.kind() != .cuda) return error.UnsupportedBackend;
+                return cb.getWeight(name);
+            }
             const shape = self.shape[0..self.rank];
             if (comptime build_options.enable_metal) {
                 if (cb.kind() == .metal) {
@@ -703,6 +764,40 @@ pub const SharedGgufWeights = struct {
             errdefer entry.deinit(.{ .outside_execution = true });
             try result.weights.putNoClobber(allocator, key, entry);
         }
+        return result;
+    }
+
+    /// The projector's weights uploaded once into a CUDA session's weights
+    /// (`compute`, its `CudaCompute`), under their GGUF names: matrices as
+    /// BF16 (one device copy, the vendor BF16 GEMM), everything else as F32
+    /// in the logical shape a request binds. Without it every request reopened the GGUF, widened
+    /// each matrix to F32 on the host and uploaded it again (the Qwen3-VL
+    /// reranker's tower took 20 s an image on the GB10, almost all host).
+    /// The position table also stays on the host: requests interpolate it.
+    pub fn loadForCuda(allocator: std.mem.Allocator, path: []const u8, decoder: *const gpt_config.Config, compute: anytype) !SharedGgufWeights {
+        // One sequential read instead of page faults over a cold file: the
+        // tensors were each faulted in at 4 KiB (27 s for 445 MB on the GB10).
+        _ = @import("../util/c_file.zig").readAheadFile(allocator, path) catch 0;
+        const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
+        defer store.tensorStore().deinit();
+        const config = try parseClipConfig(&store.parsed, if (decoder.isQwen35()) decoder else null);
+        if (config.text_hidden != decoder.hidden_size) return error.InvalidGgufProjector;
+        var result = SharedGgufWeights{ .allocator = allocator, .config = config };
+        errdefer result.deinit(.{ .outside_execution = true });
+        const started = monotonicNowNs();
+        var quantized_ns: u64 = 0;
+        for (store.parsed.tensors) |tensor| {
+            const shape = result.shapeFor(tensor.name) orelse continue;
+            if (result.weights.contains(tensor.name)) return error.InvalidProjectorContract;
+            const key = try allocator.dupe(u8, tensor.name);
+            errdefer allocator.free(key);
+            const entry_started = monotonicNowNs();
+            const entry = try Entry.loadCuda(allocator, store, tensor, shape, compute);
+            errdefer entry.deinit(.{ .outside_execution = true });
+            if (tensor.tensor_type.isQuantized()) quantized_ns +|= monotonicNowNs() -| entry_started;
+            try result.weights.putNoClobber(allocator, key, entry);
+        }
+        std.log.info("inference_model_load backend=cuda phase=projector_upload weights={d} elapsed_ms={d} quantized_ms={d}", .{ result.weights.count(), (monotonicNowNs() -| started) / std.time.ns_per_ms, quantized_ns / std.time.ns_per_ms });
         return result;
     }
 
@@ -829,7 +924,7 @@ pub const SharedGgufWeights = struct {
 
     fn bind(self: *const SharedGgufWeights, cb: *const ComputeBackend, name: []const u8) !CT {
         const entry = self.weights.get(name) orelse return error.MissingWeight;
-        return entry.bind(cb);
+        return entry.bind(cb, name);
     }
 
     pub fn encode(self: *const SharedGgufWeights, cb: *const ComputeBackend, allocator: std.mem.Allocator, images: []const []const u8, limits: Limits, collect_preprocess_evidence: bool) !ProjectedImages {
@@ -2700,6 +2795,11 @@ pub const TowerInput = struct {
 /// `[merged_rows, text_hidden]`. `taps` reads layers as they finish
 /// (DeepStack features, a qualification trace).
 fn towerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, taps: ?*Taps) !CT {
+    if (taps) |t| t.cb = cb;
+    return towerForwardCapturing(cb, allocator, weights, cfg, input, if (taps) |t| .{ .context = t, .call = Taps.call } else null);
+}
+
+fn towerForwardCapturing(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, capture: ?vision_encoder.Capture) !CT {
     if (cfg.block_count == 0) return error.InvalidShape;
     const layers = try allocator.alloc(vision_encoder.Layer, cfg.block_count);
     defer allocator.free(layers);
@@ -2720,10 +2820,9 @@ fn towerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
             .down = .{ .weight = try weights.linear(try named(&name, layer, "ffn_down.weight"), cfg.intermediate, hidden_size), .bias = try weights.weight(try named(&name, layer, "ffn_down.bias")) },
         };
     }
-    if (taps) |t| t.cb = cb;
     const e: vision_encoder.Encoder = .{
         .cb = cb,
-        .capture = if (taps) |t| .{ .context = t, .call = Taps.call } else null,
+        .capture = capture,
         .allocator = allocator,
         .config = .{
             .width = @intCast(hidden_size),
@@ -2793,6 +2892,30 @@ pub const Taps = struct {
     }
 };
 
+/// DeepStack taps that keep each tap's merged features on the forward's
+/// backend (`plannedTower` with `deepstack`), in tap order.
+const DeviceDeepstackTaps = struct {
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    weights: *WeightCache,
+    cfg: Config,
+    rows: usize,
+    merged_rows: usize,
+    features: [64]?CT = @splat(null),
+    len: usize = 0,
+
+    fn call(context: *anyopaque, layer: usize, hidden: CT) anyerror!void {
+        const self: *DeviceDeepstackTaps = @ptrCast(@alignCast(context));
+        if (self.len >= self.cfg.deepstack_len or self.cfg.deepstack_layers[self.len] != layer) return;
+        self.features[self.len] = try mergeProjected(self.cb, self.allocator, self.weights, self.cfg, hidden, self.rows, self.merged_rows, layer);
+        self.len += 1;
+    }
+
+    fn deinit(self: *DeviceDeepstackTaps) void {
+        for (self.features[0..self.len]) |feature| if (feature) |tensor| self.cb.free(tensor);
+    }
+};
+
 /// The tower through a plan, unless plans are off
 /// (`ANTFLY_INFERENCE_PLAN=0` or `ANTFLY_QWEN35_VISION_PLAN=0`), the forward
 /// reads layers between blocks (`taps`), or it needed an entry plans cannot
@@ -2800,7 +2923,29 @@ pub const Taps = struct {
 fn runTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, taps: ?*Taps) !CT {
     const reads_layers = if (taps) |t| t.wanted() else false;
     if (!reads_layers and plan_mod.requested() and platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", true)) {
-        if (try plannedTower(cb, allocator, weights, cfg, input)) |projected| return projected;
+        if (try plannedTower(cb, allocator, weights, cfg, input, false)) |projected| return projected;
+    }
+    // DeepStack taps alone (no qualification trace) run on the plan too:
+    // the forward keeps each tap's merged features on the device and
+    // returns them below the projected tokens, and they come to the host
+    // once, after the tower, instead of one readback per tap that ended
+    // the plan's segment.
+    if (taps) |t| deepstack: {
+        if (!reads_layers or t.trace_layer != null or t.next_deepstack != 0 or cfg.deepstack_len == 0 or
+            !plan_mod.requested() or !platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", true)) break :deepstack;
+        if (try plannedTower(cb, allocator, weights, cfg, input, true)) |stacked| {
+            defer cb.free(stacked);
+            const merged = input.merged_rows;
+            const projected = try cb.sliceRows2D(allocator, stacked, 0, merged, cfg.text_hidden);
+            errdefer cb.free(projected);
+            const features = try cb.sliceRows2D(allocator, stacked, merged, merged * cfg.deepstack_len, cfg.text_hidden);
+            defer cb.free(features);
+            const host = try cb.toFloat32(features, allocator);
+            defer allocator.free(host);
+            try t.deepstack.appendSlice(allocator, host);
+            t.next_deepstack = cfg.deepstack_len;
+            return projected;
+        }
     }
     const previous_resident = if (comptime build_options.enable_metal)
         (if (cfg.require_metal_resident_vision) metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, true) else null)
@@ -2832,7 +2977,7 @@ fn towerPlans() *plan_mod.Cache {
 
 /// The tower from positioned embeddings to projected tokens through a plan
 /// over `cb`. Null when a forward needed an entry plans cannot represent.
-fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput) !?CT {
+fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, deepstack: bool) !?CT {
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
     options.regions = .hidden;
@@ -2859,15 +3004,34 @@ fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
     var hasher = std.hash.Wyhash.init(0x71776e76);
     // The weight source and backend change the recorded entries (packed or
     // quantized projections, the native rewrites), so they key the plan too.
-    hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate, cfg.block_count, cfg.head_count, cfg.text_hidden, input.rows, input.images, input.merged_rows, @backingInt(std.meta.activeTag(weights.source)), @backingInt(cb.kind()), @intFromBool(cfg.is_qwen35) }));
+    hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate, cfg.block_count, cfg.head_count, cfg.text_hidden, input.rows, input.images, input.merged_rows, @backingInt(std.meta.activeTag(weights.source)), @backingInt(cb.kind()), @intFromBool(cfg.is_qwen35), @intFromBool(deepstack) }));
     const Forward = struct {
         weights: *WeightCache,
         allocator: std.mem.Allocator,
         cfg: Config,
         input: TowerInput,
+        deepstack: bool,
 
         pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
-            return towerForward(backend, f.allocator, f.weights, f.cfg, f.input, null);
+            if (!f.deepstack) return towerForward(backend, f.allocator, f.weights, f.cfg, f.input, null);
+            var taps = DeviceDeepstackTaps{ .cb = backend, .allocator = f.allocator, .weights = f.weights, .cfg = f.cfg, .rows = f.input.rows, .merged_rows = f.input.merged_rows };
+            defer taps.deinit();
+            var stacked = try towerForwardCapturing(backend, f.allocator, f.weights, f.cfg, f.input, .{ .context = &taps, .call = DeviceDeepstackTaps.call });
+            if (taps.len != f.cfg.deepstack_len) {
+                backend.free(stacked);
+                return error.InvalidGgufProjector;
+            }
+            var rows = f.input.merged_rows;
+            for (taps.features[0..taps.len]) |*feature| {
+                const joined = backend.concatRows2D(f.allocator, stacked, feature.*.?, rows, f.input.merged_rows, f.cfg.text_hidden) catch |err| {
+                    backend.free(stacked);
+                    return err;
+                };
+                backend.free(stacked);
+                stacked = joined;
+                rows += f.input.merged_rows;
+            }
+            return stacked;
         }
     };
     // The Metal tower's resident projections refuse a host fallback, and
@@ -2881,7 +3045,7 @@ fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
     };
     const tower_scopes = VisionTowerScopes.begin(cb);
     defer tower_scopes.end();
-    const forward = Forward{ .weights = weights, .allocator = allocator, .cfg = cfg, .input = input };
+    const forward = Forward{ .weights = weights, .allocator = allocator, .cfg = cfg, .input = input, .deepstack = deepstack };
     return plan_mod.runDetachedWith(cb.*, towerPlans(), hasher.final(), options, Forward, forward);
 }
 
