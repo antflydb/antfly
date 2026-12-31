@@ -22,7 +22,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-52 engine regressions. They include separate 4,096-range proof recovery
+56 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -33,6 +33,8 @@ fences.
 The release runner and CI both use `sql-protected-plan-test`. The SQL
 checks cover per-alias admission, mixed joins, ordering and grouping,
 public filters before decryption, and memory costs for encrypted spill.
+The managed execution check requires an allowance for private comparison
+keys even when a set operation or subquery hides the compared columns.
 A successful compile or a skipped case cannot supply a passing receipt.
 Each scale test reports its backend and complete command sizes in its
 own test log. A missing measurement or one taken from another test fails
@@ -40,7 +42,9 @@ the release check. The [declaration check](../../scripts/ci/test_zig_scratch_pol
 checks the full statement ladder for stale, partial and duplicate names
 before a release build. The focused Zig CI job runs the two activation
 profiles independently of the release drills and checks their measured
-sizes with the same parser.
+sizes with the same parser. The release also requires encrypted vector
+WAL rollover, authenticated posting recovery, and reader reuse confined
+to the original storage owner.
 
 The [six migration cases](../../scripts/recovery/encryption_qualification.py)
 cross each backend with document and relational storage. The
@@ -62,6 +66,49 @@ must all appear in the cold inventory. Both voter profiles must account
 for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
+
+### December 31 UTC ordered proof recovery and standby upgrades
+
+Merge `56c00ca33e` includes #2334. Its stripped Debug build, with local
+inference disabled, passed 51 frontier cases and both 4,096-range tests.
+The [activation verifier](../../scripts/recovery/encryption_release.py)
+checked each backend's command sizes and applied positions independently.
+The combined log has SHA-256 `09a4780aa5ede5233255b934998ef389475a9da4cade96640e81dec18cb1889a`.
+
+| Ordered catalog | PREPARE bytes | Largest page command | ACTIVATE bytes | Partial snapshot bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Raft | 1,041,867 | 462,083 | 1,278,074 | 32,014,531 |
+| QuePaxa | 1,792,801 | 462,083 | 1,278,074 | 37,908,579 |
+
+Both profiles used three issuers and 64 evidence pages. They installed
+a checkpoint at position 66 into a separate encrypted directory, resumed
+the last page, and reopened at 75. Each command must fit the 4 MiB frame.
+The checkpoint holds the staged evidence across many commands and uses
+the backend's own snapshot transport. This check exercises the ordered
+apply and install interfaces. Networked voter replacement requires a
+separate cluster run.
+
+The following results use the earlier stripped package from `533380703c`,
+CLI SHA-256 `5e1be6c5c9ba0e236ff84abbb8fa685bce8fb055c9be57c8f7b2b16b00c24978`.
+
+| Local check | Result |
+| --- | --- |
+| Released v0.3.10 and v0.3.12 hot-standby upgrades | Both document and relational cases passed on each release in 36.88 s and 34.51 s respectively. |
+| Current hot-standby migration | Both storage modes passed in 167.52 s. |
+| Hot-standby statement grants | Retained page, revocation and promotion passed in 41.53 s. |
+| Remote document and SQL revocation | Raft passed. QuePaxa passed a separate run in 99.62 s after the combined run timed out during enrollment. |
+| Offline recovery with CLI and embedded library | 4,433 cases and 327 subtests passed. |
+
+The [promotion check](../../zig/e2e/antfly/test_replication_conformance.py)
+verifies the acknowledged prefix before restart and the final position
+frozen by the primary fence. It requires the standby to apply that entire
+prefix and both nodes to report the same fence before promotion.
+The exact next position belongs to the new timeline. A write committed
+during restart can advance the final position beyond the earlier sample.
+
+The earlier component batch passed 3,519 tests and failed one deterministic
+merge test. That batch cannot issue a release receipt. Current component
+and package results must be recorded independently.
 
 ### December 31 UTC integration of QuePaxa and statement qualification
 

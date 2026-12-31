@@ -6004,6 +6004,24 @@ the open file across pathname changes. A standby seed binds the
 generation member and the hash of the sealed stream. These descriptors
 belong to the physical copy and stay outside the logical frontier.
 
+The [vector block store](pkg/antfly-embedded/src/storage/vector_block_store.zig)
+checks the storage provider and root before reusing a reader. For a protected
+directory it also checks the store incarnation and key. These checks apply
+to retained immutable blocks, validated staging blocks and the WAL view.
+A different owner forces a fresh authenticated read. The original query
+can finish on its own generation. The cache identity stays in memory.
+
+A native backup charges the physical length of each active WAL prefix,
+including authentication frames. When a posting WAL exceeds the remaining
+copy budget, the [index owner](pkg/antfly-embedded/src/storage/hbc_adapter.zig)
+seals a complete batch on the live writer under the publication fence.
+Cold capture authenticates the existing prefix without creating a missing
+store or repairing an incomplete tail. Only a writable mount can authorize
+a cold seal. If a required extent cannot be sealed, the backup reports
+`backup_seal_wal_budget_exceeded`. Optional vector accelerators can be
+omitted while their writer is busy. The primary records and required
+index state must still have a complete recovery path.
+
 The [storage guard](../scripts/ci/test_zig_scratch_policy.py) checks
 file acquisition, writes, links, rename and snapshot helpers against the
 [reviewed sites](../scripts/ci/zig_storage_io.json) by source, function
@@ -14665,9 +14683,14 @@ identity across restart. The drill removes only public enrollment records
 from a copy of the successor checkpoint. The verifier archive lives on
 a separate encrypted volume. Recovery must fail while it is detached and
 reconstruct the exact pinned bytes after remount. The standby installs
-that seed without the primary signing keys, replays a new write and
-acknowledges it under RemoteApply. After restart and promotion, the drill
-checks the former primary's fence, all rows and the relational index.
+that seed without the primary signing keys. It acknowledges the seed
+before the primary restarts with RemoteApply enabled. The drill verifies
+a new acknowledged write, restarts the standby, and acquires the primary
+fence. If another commit advanced the log in the meantime, both nodes
+must agree on the final frozen position. The standby must have applied
+that full prefix. Promotion must start at the next record, preserve the
+leadership identity from the fence and reject writes on the old primary.
+The drill then checks all rows and the relational index.
 The separate current-writer migration drill covers independent encrypted
 metadata stores and their key rotation.
 
@@ -21183,6 +21206,22 @@ six-pod fixture. Release settings retain their previous defaults.
 Keep these local results separate from operator reconciliation, fleet
 retirement, cloud volume encryption, IAM and retained provider backup
 evidence.
+
+### Restore completion evidence
+
+The [Zig client](pkg/antfly-client/src/client.zig) checks completion for
+admission replies, detached job lookups and subsequent observations.
+A pinned table job that reports success must identify a positive attempt,
+one published table, one completed table and zero tables waiting for
+durability. It must have no cancellation request. The client rejects a
+contradictory terminal result. A multi-table restore can skip existing
+tables. Released unpinned receipts may lack per-table checkpoints.
+
+[Lite promotion](pkg/antfly-embedded/src/cmd/lite.zig) includes the SHA-256
+of its staged table manifest in the restore request. The server must echo
+the same digest at admission and through completion. Keep the original
+admission receipt across a restart. A detached lookup alone cannot establish
+which manifest the original caller requested.
 
 ### Operator and hosted acceptance
 

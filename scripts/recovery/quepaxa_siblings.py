@@ -21,10 +21,54 @@ import stat
 
 from .evidence import canonical_json_sha256, file_generation
 from .generations import DirectoryListing, MAX_ROOT_FILES
-from .quepaxa_journals import SELECTOR_NAME, transfer_member
+from .quepaxa_journals import (
+    HISTORY_PACKAGE,
+    SELECTOR_NAME,
+    SNAPSHOT_NAME,
+    transfer_member,
+)
 from .replica_directories import replica_wal_path, voter_walk_root
 
 FIELD = "quepaxa_siblings_sha256"
+
+
+def control_name(name):
+    return transfer_member(name) or name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
+
+
+def controls(path):
+    """Transfer files and selectors cannot themselves contain detached copies."""
+    for depth, name in enumerate(reversed(path.parts)):
+        if control_name(name):
+            yield path.parents[depth - 1] if depth else path
+
+
+def control_group(path):
+    """Trace the same reserved sibling directories that observe() visits."""
+    directory = path.parent
+    while replica_wal_path(directory) or replica_wal_path(directory / "wal"):
+        directory = directory.parent
+    return directory
+
+
+def control_files(envelope, audit):
+    """Physical image and selector pins from an already matched WAL receipt."""
+    root = envelope.parent.parent
+    if "quepaxa_generation" in audit:
+        yield root / SNAPSHOT_NAME, audit["quepaxa_package_sha256"]
+        pin = audit["quepaxa_generation"]
+        if pin["id"] is not None:
+            yield root.parent / SELECTOR_NAME, pin["selector_sha256"]
+    elif "snapshot_index" in audit.get("quepaxa_history", {}):
+        yield root / HISTORY_PACKAGE, audit["quepaxa_package_sha256"]
+
+
+def covered_files(envelopes, controls):
+    if not controls:
+        return frozenset(envelopes)
+    return frozenset(envelopes).union(
+        member for path in envelopes for member in controls.get(path, ())
+    )
 
 
 def voter(path):
@@ -90,11 +134,7 @@ def observe(group, voters, limit=MAX_ROOT_FILES):
                 name = entry.name
                 names.add(name)
                 child = directory / name
-                if (
-                    transfer_member(name)
-                    or name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
-                    or voter(child)
-                ):
+                if control_name(name) or voter(child):
                     raise ValueError("unlisted QuePaxa transfer or WAL")
                 if directory == group:
                     if child not in voters and replica_wal_path(child / "wal"):

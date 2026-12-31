@@ -18,6 +18,8 @@
 import hashlib
 import json
 import struct
+from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -1022,6 +1024,269 @@ def test_retained_voter_statement_preserves_one_cut_and_releases_it(
         assert calls.count("fresh") == 1
 
 
+def _reader_reply(status=200, **body):
+    return SimpleNamespace(
+        status_code=status, json=lambda: body, text=json.dumps(body), headers={}
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "admit", "capture", "cancel", "next", "denied", "uncertain"]
+)
+def test_remote_sql_warmup_polls_only_before_owner_dispatch(fault):
+    import test_remote_document_revocation as remote
+
+    reads = remote._RemoteReads()
+    case = migration.Workload("document")
+    calls = []
+
+    def fetch():
+        calls.append("read")
+        if fault in ("admit", "capture", "cancel", "next"):
+            payload = json.dumps({"operation": fault}).encode()
+            reads.observe(0, "/retained-read", payload)
+        return _reader_reply(
+            403 if fault == "denied" else 503,
+            code="40003" if fault == "uncertain" else "53300",
+            message="A consistent SQL statement read is temporarily unavailable.",
+            transaction_status="idle",
+            retryable=True,
+        )
+
+    if fault:
+        with pytest.raises(AssertionError):
+            reads.initial(case, fetch)
+    else:
+        assert reads.initial(case, fetch) is None
+    assert calls == ["read"]
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize(
+    "fault", [None, "lag", "cancel", "unknown", "denied", "partial", "wrong_page"]
+)
+def test_remote_fresh_read_waits_for_owners_without_replaying_sql(
+    monkeypatch, mode, fault
+):
+    import test_remote_document_revocation as remote
+
+    case = migration.Workload(mode)
+    target = min(case.rows)
+    updated = replace(case, rows=case.rows | {target: case.later})
+    topology, owners = (1, {8}), {4, 6, 7}
+    cluster = SimpleNamespace(
+        data_node_ids=range(4, 8),
+        data_urls=["a", "b", "c", "d"],
+        last_metadata_snapshots=[{}],
+    )
+    reads = remote._RemoteReads()
+    reads.traffic[0] = []
+    path = "/internal/v1/groups/8/tables/private/retained-read"
+    calls = []
+
+    def ready(
+        owner, snapshot, urls, placement, docs, *, rosters, consistency, timeout_s
+    ):
+        calls.append("barrier")
+        assert owner is cluster and snapshot is cluster.last_metadata_snapshots[0]
+        assert urls == cluster.data_urls and placement == topology
+        assert docs == {target: case.later} and rosters == {8: owners}
+        assert consistency == "read_index" and 0 < timeout_s <= 5
+        if fault == "lag":
+            raise AssertionError("replica unavailable")
+
+    def rpc(operation, status, body):
+        reads.observe(0, path, json.dumps({"operation": operation}).encode())
+        reads.traffic[0].append(("POST", path, status, None))
+        reads.observe(0, path, body, reply_status=status)
+
+    def match(route, body):
+        if reads.exchange.operation == "next" and route == path:
+            calls.append("page")
+            return body == b"exact rows"
+        return False
+
+    def fetch():
+        calls.append("sql")
+        rpc("admit", 200, b"")
+        if fault in ("cancel", "unknown", "denied"):
+            reason = b"ReadUnavailable" if fault == "cancel" else target.encode()
+            rpc("capture", 403 if fault == "denied" else 503, reason)
+            rpc("cancel", 200, b"")
+        else:
+            rpc("capture", 200, b"")
+            rpc(
+                "next",
+                503 if fault == "partial" else 200,
+                target.encode() if fault else b"exact rows",
+            )
+        if fault:
+            return _reader_reply(
+                403 if fault == "denied" else 409,
+                code="42501" if fault == "denied" else "40001",
+                message=case.later["body"],
+                retryable=True,
+            )
+        return _reader_reply(rows=[[row["body"]] for row in updated.rows.values()])
+
+    monkeypatch.setattr(remote, "_assert_local_rows_at", ready)
+    with pytest.raises(AssertionError) if fault else nullcontext() as reason:
+        result = remote._fresh_after_overwrite(
+            cluster, topology, owners, target, updated, reads, match, fetch
+        )
+        remote.statements.allowed(updated, result)
+    expected = ["barrier"] if fault == "lag" else ["barrier", "sql"]
+    if fault in (None, "wrong_page"):
+        expected.append("page")
+    assert calls == expected
+    if fault and fault != "lag":
+        diagnostic = str(reason.value) + "".join(reason.value.__notes__)
+        assert ("42501" if fault == "denied" else "40001") in diagnostic
+        assert target not in diagnostic and case.later["body"] not in diagnostic
+        assert ("ReadUnavailable" in diagnostic) is (fault == "cancel")
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize(
+    "fault",
+    [None, "refreshed", "served", "unauthenticated", "wrong_code", "leak", "stale"],
+)
+def test_held_sql_grant_withdrawal_requires_the_open_transaction(
+    monkeypatch, mode, fault
+):
+    import retained_statement_qualification as readers
+
+    case = migration.Workload(mode)
+    updated = replace(case, rows=case.rows | {min(case.rows): case.later})
+    issued = {"transaction_status": "in_transaction", "session_id": "tx"}
+    calls = []
+
+    def rows(image):
+        return [[row["body"]] for row in image.rows.values()]
+
+    def post(url, *, json, allow_redirects, **options):
+        assert not allow_redirects and session.headers["Authorization"] == "Bearer test"
+        if url == "owner/sql/connections":
+            assert not calls
+            calls.append("open")
+            return _reader_reply(connection_id="bound")
+        assert url == "owner/sql" and json["connection_id"] == "bound"
+        query = json["statement"]
+        if query == "ROLLBACK":
+            calls.append("rollback")
+            return _reader_reply(transaction_status="idle", command_tag="ROLLBACK")
+        if query == "BEGIN" or query.startswith("SET "):
+            return _reader_reply(**issued)
+        assert query == f'SELECT "body" FROM "{case.table}"'
+        if "withdraw" in calls:
+            calls.append("denied")
+            if fault == "served":
+                return _reader_reply(rows=rows(case), **issued)
+            return _reader_reply(
+                401 if fault == "unauthenticated" else 403,
+                code="40001" if fault == "wrong_code" else "42501",
+                message=case.later["body"] if fault == "leak" else "forbidden",
+            )
+        calls.append("read")
+        changed = "overwrite" in calls and fault == "refreshed"
+        return _reader_reply(rows=rows(updated if changed else case), **issued)
+
+    def close(url, **options):
+        assert url == "owner/sql/connections/bound"
+        calls.append("close")
+        return _reader_reply(204)
+
+    def admin(method, path, **options):
+        if method == "DELETE":
+            assert path == f"/permissions?resource={case.table}&resourceType=table"
+            calls.append("withdraw")
+            return _reader_reply(204)
+        assert method == "POST" and path == "/sql"
+        assert "connection_id" not in options["json"]
+        calls.append("control")
+        return _reader_reply(rows=rows(case if fault == "stale" else updated))
+
+    session = SimpleNamespace(post=post, delete=close, headers={})
+    monkeypatch.setattr(
+        readers, "requests", SimpleNamespace(Session=lambda: nullcontext(session))
+    )
+    api = SimpleNamespace(
+        url="owner", request_raw=admin, post=lambda *args: calls.append("regrant")
+    )
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        with readers.revocable_statement(
+            api, "/permissions", case, updated, {"encoded": "test"}
+        ):
+            calls.append("overwrite")
+    expected = ["open", "read", "overwrite", "read"]
+    if fault != "refreshed":
+        expected += ["withdraw", "denied"]
+        if fault in (None, "stale"):
+            expected.append("control")
+        expected.append("regrant")
+    assert calls == [*expected, "rollback", "close"]
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize("endpoint", ["primary", "promoted"])
+@pytest.mark.parametrize(
+    "fault", [None, "missing_cut", "token", "source", "reused_cut", "stale"]
+)
+def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
+    monkeypatch, mode, endpoint, fault
+):
+    import retained_statement_qualification as readers
+
+    case = migration.Workload(mode)
+    first = min(case.rows)
+    cut = {"remote_snapshot": "native2:old", "search_after": [first]}
+    page = readers.StandbyPage("primary", case, cut)
+    calls = []
+
+    def session():
+        def post(url, *, json, allow_redirects, **options):
+            assert (
+                not allow_redirects and url == f"{endpoint}/tables/{case.table}/query"
+            )
+            calls.append(current.headers["Authorization"])
+            if len(calls) == 1:
+                assert json == cut
+                if fault == "missing_cut":
+                    return _reader_reply(
+                        409, error="retained_query_snapshot_unavailable"
+                    )
+                if fault == "token":
+                    return _reader_reply(401, opaque=cut["remote_snapshot"])
+                if fault == "source":
+                    return _reader_reply(401, debug=case.later["body"])
+                return _reader_reply(401, error="unauthorized")
+            token = "native2:old" if fault == "reused_cut" else "native2:fresh"
+            rows = case.rows | {"later": case.later}
+            if len(calls) == 2:
+                assert "remote_snapshot" not in json
+                keys = [first]
+            else:
+                assert json["remote_snapshot"] == token
+                keys = sorted(case.rows if fault == "stale" else rows)[1:]
+            hits = [{"_id": k, "_sort": [k], "_source": rows[k]} for k in keys]
+            return _reader_reply(
+                responses=[{"remote_snapshot": token, "hits": {"hits": hits}}]
+            )
+
+        current = SimpleNamespace(headers={}, post=post)
+        return nullcontext(current)
+
+    monkeypatch.setattr(readers, "requests", SimpleNamespace(Session=session))
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        page.assert_withdrawn(
+            SimpleNamespace(url=endpoint),
+            dict(key_id=1, encoded="old"),
+            dict(key_id=2, encoded="sibling"),
+        )
+    controls = 2 if fault in (None, "stale") else int(fault == "reused_cut")
+    assert calls == ["Bearer old", *(["Bearer sibling"] * controls)]
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize(
     "fault",
@@ -1042,6 +1307,10 @@ def test_retained_voter_statement_preserves_one_cut_and_releases_it(
         "fenced_token_disclosed",
         "fenced_source_disclosed",
         "promoted_reused_token",
+        "cold_reused_token",
+        "cold_wrong_conflict",
+        "cold_wrong_status",
+        "cold_token_disclosed",
     ],
 )
 def test_standby_rewrite_requires_replay_and_cold_index_removal(
@@ -1084,8 +1353,11 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             assert json["search_after"] == [first]
             assert json["limit"] > len(rows)
             if stages:
-                assert stages == ["promotion"]
-                pages.append(endpoint)
+                cold = stages == ["promotion", "restart"]
+                assert cold or stages == ["promotion"]
+                if cold:
+                    assert endpoint == "standby"
+                pages.append(f"cold-{endpoint}" if cold else endpoint)
                 if endpoint == "primary" and fault != "fenced_owner_served":
                     status, message = 503, {"code": "read_requires_primary"}
                     if fault == "fenced_token_disclosed":
@@ -1095,6 +1367,15 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
                 elif endpoint == "standby" and fault != "promoted_reused_token":
                     status = 409
                     message = {"error": "retained_query_snapshot_unavailable"}
+                    if cold:
+                        if fault == "cold_reused_token":
+                            status, message = 200, {"hits": [{"body": old}]}
+                        elif fault == "cold_wrong_conflict":
+                            message = {"error": "conflict"}
+                        elif fault == "cold_wrong_status":
+                            status = 503
+                        elif fault == "cold_token_disclosed":
+                            message["opaque"] = cut
                 else:
                     status, message = 200, {"hits": [{"body": old}]}
                 return SimpleNamespace(
@@ -1250,6 +1531,10 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             "promoted_reused_token",
         ):
             assert "reader_fencing" not in evidence.observations
+        if fault.startswith("cold_"):
+            assert stages == ["promotion", "restart"]
+            assert pages[-3:] == ["primary", "standby", "cold-standby"]
+            assert "reader_fencing" not in evidence.observations
     else:
         run()
         assert evidence.observations["replay"]["rewritten_rows"] == 1
@@ -1262,7 +1547,14 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             retired_body_absent=True,
         )
         assert stages == ["promotion", "restart", "retired"]
-        assert pages == ["capture", "resume", "resume", "primary", "standby"]
+        assert pages == [
+            "capture",
+            "resume",
+            "resume",
+            "primary",
+            "standby",
+            "cold-standby",
+        ]
         for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
             report = evidence.observations[step]
             assert report["page_sha256"] == canonical_json_sha256(cut)

@@ -2327,6 +2327,116 @@ def test_archive_walk_reconciles_other_approved_scopes(tmp_path):
     assert not list(evidence.inventory_walk_conflicts(bindings, set()))
 
 
+def _assert_wal_files_survive_reconciliation(base, entry, report, files):
+    bindings = dict(
+        evidence.match_local_inventory(
+            (base / entry["inventory"]).read_bytes(), report, inventory_dir=base
+        )
+    )
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+    for path, digest in files.items():
+        live = ("retained_path", path)
+        assert bindings[live] == digest
+        # A separate destruction record cannot clear a selected image,
+        # generation selector or archived cut while its WAL remains live.
+        missing = ("retained_absence", path)
+        conflict = evidence.inventory_walk_conflicts({**bindings, missing: None}, set())
+        assert set(conflict) == {missing, live}
+
+
+@pytest.mark.parametrize(
+    "backend,member",
+    [
+        ("raft", "node-4/snapshots/state-28-3.snap.tmp-123"),
+        ("raft", "node-4/snapshots/retained/interrupted.afe"),
+        ("quepaxa", "node-4/quepaxa-snapshot-download.v1.partial"),
+        ("quepaxa", "node-4/quepaxa-learner-source.v1.partial/backup.afe"),
+        ("quepaxa", "node-4/quepaxa-voter-wal.v1"),
+        ("quepaxa", "node-4/quepaxa-compaction-snapshot.v1"),
+        ("quepaxa", "node-5-learner.partial"),
+        ("quepaxa", "node-5-learner.partial/backup.afe"),
+        ("quepaxa", "node-5-learner-" + "ab" * 32 + ".snapshot"),
+        ("quepaxa", "node-4-quepaxa-epoch-3/quepaxa-voter-snapshot.partial"),
+        ("quepaxa", "node-4-quepaxa-epoch-3/wal/quepaxa-handoff-archive.v1"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["afe", "archives"])
+def test_complete_voter_walk_rejects_unlisted_detached_transfer(
+    directory_walk_plan, tmp_path, backend, member, kind
+):
+    plan, reports, write, now = directory_walk_plan
+    local = next(scope for scope in plan["scopes"] if scope["id"] == "local")
+    mirror = deepcopy(local)
+    mirror.update(id="mirror", inventory="mirror.inventory", report="mirror.json")
+    mirror["scope"]["directory_envelope_roots"] = []
+    plan["scopes"].insert(0, mirror)
+    plan["require_audit_pins"] = True
+    audit = reports["mirror"] = deepcopy(reports["local"])
+    audit["directory_envelope_coverage"] = []
+    group = tmp_path / "removed/group-17"
+    voter = group / "node-4"
+    inventory = tmp_path / local["inventory"]
+    document = json.loads(inventory.read_bytes())
+    wal = document["copies"][0]
+    coverage = dict(path=str(voter), status="verified", envelope_count=1)
+    if backend == "raft":
+        wal.update(
+            path=str(voter / "raft-log/state-wal/directory.key"),
+            owner=f"antfly/data-raft/wal/v1/{'ef' * 16}/17/4",
+        )
+        coverage["raft_snapshot_refs"] = []
+    else:
+        wal.update(
+            path=str(voter / "wal/directory.key"),
+            owner=f"quepaxa-wal/{'61' * 32}/7/17/1/4",
+        )
+        coverage["quepaxa_siblings_sha256"] = canonical_json_sha256(
+            {"node-4/wal/directory.key": [wal["sha256"], None, None]}
+        )
+    local["scope"]["directory_envelope_roots"].append(str(voter))
+    reports["local"]["directory_envelope_coverage"].append(coverage)
+    inventory.write_text(json.dumps(document))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    local["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
+
+    def reconcile(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"retained payload")
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        copy = dict(ref="offline", format="afe", path=str(path), sha256=sha)
+        root = path.parent if kind == "archives" else path
+        mirror["retained_roots"] = {str(root): dict(kind=kind, refs=["offline"])}
+        raw = json.dumps(dict(version=1, copies=[copy])).encode()
+        (tmp_path / mirror["inventory"]).write_bytes(raw)
+        mirror["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        audit["copies"] = [
+            dict(
+                ref="offline",
+                format="afe",
+                expected_sha256=sha,
+                object_id="ef" * 16,
+                wrapping_key_id="new",
+                status="verified_other_key",
+            )
+        ]
+        for entry in plan["scopes"]:
+            entry["report_sha256"] = hashlib.sha256(
+                json.dumps(reports[entry["id"]]).encode()
+            ).hexdigest()
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    # The same independently approved file on a separate disk is valid.
+    result = reconcile(tmp_path / "mirror/group-17" / member)
+    assert result["status"] == evidence.CLEAR, result["scopes"]
+    assert "dependency_manifest" in result
+    result = reconcile(group / member)
+    assert result["status"] == evidence.UNVERIFIED, result["scopes"]
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "mirror"}
+    assert "dependency_manifest" not in result
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -7667,6 +7777,15 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
             )
             pin(entry, history)
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        _assert_wal_files_survive_reconciliation(
+            tmp_path,
+            local,
+            reports["local"],
+            {
+                tmp_path / "local/archive.v1.json": first["manifest_sha256"],
+                tmp_path / "local/quepaxa-handoff-archive.v1": "bf" * 32,
+            },
+        )
         # Two mirrors of the same manifest cannot substitute a package.
         copy["quepaxa_package_sha256"] = "cf" * 32
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
@@ -22868,7 +22987,7 @@ def test_quepaxa_generation_reconciles_remote_seal(inventories, tmp_path, case):
     remote.update(id="remote", inventory="remote.inventory", report="remote.json")
     plan["scopes"].append(remote)
     reports["remote"] = deepcopy(reports["local"])
-    wal, _, package, pin = write_selected_generation(
+    wal, selector, package, pin = write_selected_generation(
         tmp_path / "local/group-42/node-1-quepaxa-epoch-7", 42
     )
     anchors = dict(
@@ -22926,6 +23045,16 @@ def test_quepaxa_generation_reconciles_remote_seal(inventories, tmp_path, case):
         ).hexdigest()
     result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
     allowed = case in ("same", "other_catalog", "next_seal")
+    if case == "same":
+        _assert_wal_files_survive_reconciliation(
+            tmp_path,
+            local,
+            reports["local"],
+            {
+                selector: pin["selector_sha256"],
+                package: anchors["quepaxa_package_sha256"],
+            },
+        )
     assert result["status"] == (evidence.CLEAR if allowed else evidence.UNVERIFIED), (
         result.get("scopes")
     )

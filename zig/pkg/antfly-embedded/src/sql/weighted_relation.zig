@@ -379,7 +379,7 @@ pub const Plan = struct {
                 break :blk .{ .replay = .{ .child = nested } };
             },
             .set => |set| blk: {
-                if (set.kind != .@"union" or !set.all) return null;
+                if (set.comparesRows()) return null;
                 const left = try child(a, set.left, try positional(a, node, set.left, mapped), cursors, parameters, depth + stages.items.len + 1);
                 const right = try child(a, set.right, try positional(a, node, set.right, mapped), cursors, parameters, depth + stages.items.len + 1);
                 width += @max(left.width, right.width);

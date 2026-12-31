@@ -588,6 +588,33 @@ def test_standalone_retention_cannot_cover_a_voter_wal(tmp_path, checkpoint):
         )
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        dict(format="afe", path="snapshots/state-28-3.snap.tmp-123"),
+        dict(format="aflite", path="snapshots/retained/archive.aflite"),
+        dict(format="afe", path="snapshots/retained/interrupted/backup.afe"),
+        dict(
+            format="directory_wal_segment",
+            path="elsewhere/segment",
+            envelope="snapshots/retained/directory.key",
+        ),
+    ],
+)
+def test_voter_recovery_checks_every_declared_location(tmp_path, item):
+    index = RaftSnapshotIndex()
+    index.register(tmp_path, dict(item, ref="detached"))
+    locations = {
+        path: {("offline", ref) for ref in refs}
+        for path, refs in index.locations.items()
+    }
+    assert not index.active_refs
+    wal = {"wal": "raft-log/state-wal/directory.key"}
+    index.validate("live", wal, tmp_path / "independent-volume", locations)
+    with pytest.raises(ValueError, match="outside its voter WAL audit"):
+        index.validate("live", wal, tmp_path, locations)
+
+
 @pytest.fixture
 def tree(tmp_path, checkpoint):
     root = tmp_path / "snapshots"

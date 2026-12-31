@@ -790,9 +790,19 @@ def root_signing_calls(source):
 
 
 def raw_proof_operations(source):
-    """Distinguish the four-argument primitive from receipt.verifyPq methods."""
-    historical = {"verifyRetainedClassical", "verifyReporterAtActivation"}
-    methods = historical | {
+    """Inventory primitive calls and the adapters that handle raw proof bytes."""
+    # A new use of a reviewed codec can still bypass an adapter's enrollment
+    # or historical policy. Pin the enclosing function and count references
+    # even when the call goes through a callback or a namespace alias.
+    scoped = {
+        "verifyRetainedClassical",
+        "verifyReporterAtActivation",
+        "signRaw",
+        "signWithVerifier",
+        "verifyRaw",
+        "decodeSignature",
+    }
+    methods = scoped | {
         "verifyPq",
         "verifyPinnedPq",
         "signWithContext",
@@ -833,8 +843,8 @@ def raw_proof_operations(source):
             and argument_count(ts, pairs, i + 1) < 4
         ):
             continue
-        if token.value in historical:
-            yield f"{token.value}:{owner}"
+        if token.value in scoped:
+            yield f"{token.value}:{owner or '<module>'}"
         else:
             yield token.value
 
@@ -1998,17 +2008,18 @@ class HybridProofPolicy(unittest.TestCase):
                     for _, kind in primitive_proof_operations(source)
                     if kind.startswith("mldsa") or kind == "pq_verifier"
                 )
+        schema = "storage/db/relational/schema_change/schema_root_contract.zig"
         self.assertCountEqual(
             direct,
             [
                 ("storage/db/root_signing_identity.zig", "signWithPublic"),
                 ("storage/db/root_signing_identity.zig", "verifyPq"),
+                ("storage/db/root_signing_identity.zig", "decodeSignature:<module>"),
                 ("storage/db/root_audit_checkpoint_io.zig", "signWithPublic"),
                 ("storage/db/root_audit_checkpoint_io.zig", "verifyPinnedPq"),
-                (
-                    "storage/db/relational/schema_change/schema_root_contract.zig",
-                    "domain",
-                ),
+                (schema, "domain"),
+                (schema, "decodeSignature:verifyCountersignature"),
+                (schema, "decodeSignature:encode"),
                 ("common/mldsa87.zig", "signWithContext"),
                 ("common/mldsa87.zig", "verifyWithContext"),
                 ("common/mldsa87.zig", "mldsa87"),
@@ -2200,6 +2211,8 @@ class HybridProofPolicy(unittest.TestCase):
         framework = "metadata/detached_proof.zig"
         fk = "metadata/fk_initial_retirement_ack.zig"
         store = "metadata/storage/apply_store.zig"
+        sql = "metadata/sql/relation_lifecycle/"
+        raft = "raft/transport/"
         self.assertCountEqual(
             direct,
             [
@@ -2209,6 +2222,47 @@ class HybridProofPolicy(unittest.TestCase):
                 (framework, "verifyPq"),
                 (framework, "verifyPinnedPq"),
                 (framework, "signWithPublic"),
+                (framework, "signWithVerifier:sign"),
+                (framework, "signRaw:sign"),
+                (framework, "verifyRaw:verify"),
+                (framework, "decodeSignature:<module>"),
+                (framework, "decodeSignature:validateSignatureEncoding"),
+                (framework, "decodeSignature:verify"),
+                # The codec, enrollment and outbox sign and carry the public
+                # verifier. The consuming path must confirm its enrollment.
+                ("metadata/hybrid_proof.zig", "signWithVerifier:sign"),
+                ("metadata/hybrid_proof.zig", "verifyRaw:verify"),
+                (
+                    "metadata/store_root_enrollment.zig",
+                    "signWithVerifier:signWithReplacement",
+                ),
+                (
+                    "metadata/schema_validation/source_outbox.zig",
+                    "signWithVerifier:save",
+                ),
+                # SQL persists binary signatures. Native restore validates
+                # staging syntax before admission verifies the transcript.
+                (sql + "attestation.zig", "signRaw:signHybrid"),
+                (sql + "attestation.zig", "verifyRaw:verifyPq"),
+                (
+                    sql + "boot_wire.zig",
+                    "decodeSignature:decodeDetachedBindingSignature",
+                ),
+                ("metadata/native_restore_acceptance.zig", "decodeSignature:decode"),
+                ("metadata/native_restore_acceptance.zig", "verifyRaw:verifyPq"),
+                # Statement seals pack newly issued evidence for bounded pages.
+                ("metadata/storage/statement_seal.zig", "decodeSignature:issue"),
+                (
+                    "data/native_initial_fk_retirement.zig",
+                    "decodeSignature:readProvision",
+                ),
+                ("data/managed_row_log.zig", "signRaw:countersign"),
+                (raft + "managed_checkpoint_signer.zig", "signRaw:sign"),
+                (raft + "managed_cohort.zig", "signRaw:signPeerProof"),
+                (
+                    "metadata/agent_authority_test.zig",
+                    "signRaw:exerciseRaftAgentAuthority",
+                ),
                 (fk, "verifyRetainedClassical:validate"),
                 (fk, "verifyRetainedClassical:testHybridRetirement"),
                 (store, "verifyReporterAtActivation:checkStandaloneNativeOwnerTxn"),
@@ -4054,37 +4108,43 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn("restore_staging.parseCommand(", replay)
 
-    def test_detached_proof_adapters_use_enrolled_evidence(self):
-        # SQL persists binary signatures and native restore distinguishes a
-        # malformed staging record from a signature rejected at publication.
-        # Encoded receipt adapters should bind enrollment before verification.
-        root = ROOT / "antfly/src/metadata"
-        direct = []
-        for path in root.rglob("*.zig"):
-            name = path.relative_to(root).as_posix()
-            if name == "detached_proof.zig":
-                continue
-            direct.extend(
-                (name, owner, op)
-                for owner, op in operations(
-                    path.read_text(), {"verifyRaw", "decodeSignature"}
-                )
-            )
+    def test_raw_proof_adapters_require_review_at_each_owner(self):
+        source = """
+            const Family = @import("detached_proof.zig").Family;
+            const Alias = Family;
+            const issue = @field(Alias, "signWithVerifier");
+            fn publish() error{Refused}!void {
+                const nested = struct {
+                    fn inspect() !void {
+                        const check = Alias.verifyRaw;
+                        try check(family, public, hash(a, b), signature);
+                    }
+                };
+                _ = try family(purpose).signRaw(root, &digest());
+                _ = try @field(family, "signRaw",)(root, message);
+                _ = Alias.@"signWithVerifier";
+                _ = try decodeSignature(signature);
+            }
+            fn replay() !void {
+                try @field(receipt.family, "verifyRaw")(public, msg, sig);
+                try verifyRaw(public, msg, sig);
+                register(codec.decodeSignature);
+            }
+            fn signRaw() void {}
+            test "fixture" { try alias.verifyRaw(public, msg, sig); }
+        """
         self.assertEqual(
-            sorted(direct),
+            list(raw_proof_operations(source)),
             [
-                ("hybrid_proof.zig", "verify", "verifyRaw"),
-                ("native_restore_acceptance.zig", "decode", "decodeSignature"),
-                ("native_restore_acceptance.zig", "verifyPq", "verifyRaw"),
-                ("sql/relation_lifecycle/attestation.zig", "verifyPq", "verifyRaw"),
-                (
-                    "sql/relation_lifecycle/boot_wire.zig",
-                    "decodeDetachedBindingSignature",
-                    "decodeSignature",
-                ),
-                # Only the newly issued, dual-signed proof is packed into
-                # a binary witness here. Enrollment is checked in verify.
-                ("storage/statement_seal.zig", "issue", "decodeSignature"),
+                "signWithVerifier:<module>",
+                "verifyRaw:inspect",
+                "signRaw:publish",
+                "signRaw:publish",
+                "signWithVerifier:publish",
+                "decodeSignature:publish",
+                "verifyRaw:replay",
+                "verifyRaw:replay",
+                "decodeSignature:replay",
             ],
         )
 
@@ -6436,6 +6496,9 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "restore owner canceled empty voter fences encrypted posting WAL before release and retries the same receipt",
             "db encrypted posting vector WAL close seals both native and imported sidecars without changing mutation authority",
             "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers",
+            "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry",
+            "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls",
+            "vector block reuse binds retained readers staged blocks and WAL to the storage owner",
             "antfly-storage-hot-standby-test",
             "antfly-api-ranked-cohort-test",
             "statement hybrid scale authenticates 4096 placements across a cold checkpoint",
@@ -13964,6 +14027,7 @@ class StorageKeyPolicy(unittest.TestCase):
                 "protected_posting_segment": ["derive"],
                 "protected_text_segment": ["directorySegmentProtection"],
                 "rewrite_tail_spool": ["receiveScoped"],
+                "vector_block_store": ["readerOwner"],
             },
             "hbcCompatibility": {
                 "hbc_adapter": ["openWithLsmOptions"],

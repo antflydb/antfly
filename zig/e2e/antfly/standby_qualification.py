@@ -615,12 +615,6 @@ def _promote(
     denied = acknowledged.retained_page.assert_fenced(backend)
     fence = cluster.standby.admin_get("/fence/current")["receipt"]
     assert fence["required_lsn"] == fence["observed_lsn"] == lsn
-    evidence.record_reader(
-        "reader_fencing",
-        switch_lsn=lsn + 1,
-        fence_sha256=ha._canonical_json_sha256(fence),
-        **denied,
-    )
     evidence.record(
         "promotion",
         switch_lsn=lsn + 1,
@@ -638,6 +632,15 @@ def _promote(
         volume_offline=offline,
     )
     check()
+    # A cold promoted writer must not adopt the previous owner's page
+    # when it recovers the table and the original acknowledgement.
+    acknowledged.retained_page.assert_promoted_unavailable(backend)
+    evidence.record_reader(
+        "reader_fencing",
+        switch_lsn=lsn + 1,
+        fence_sha256=ha._canonical_json_sha256(fence),
+        **denied,
+    )
     from standby_migration import _assert_index
 
     promoted = replace(workload, rows=workload.rows | {"later": workload.later})

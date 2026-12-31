@@ -284,6 +284,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "enrolled HBC posting WAL authenticates sealed extents",
             "posting vector WAL",
             "encrypted vector WAL idle publication",
+            "encrypted vector WAL rollover",
+            "vector block reuse binds retained readers",
+            "backup rotates only oversized vector WALs",
             "vector block rebuild fence survives encrypted",
             "vector block startup recognizes only its own unpublished files",
             "vector generation startup alone discards a crashed builder spool",
@@ -4314,18 +4317,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_cmd_tests = @import("../../../build_support/antfly/test_support.zig").addCuratedTestRunArtifact(b, cmd_tests, cmd_tests.filters);
     const cmd_test_step = b.step("antfly-cmd-test", "Run Antfly command and client CLI tests");
     cmd_test_step.dependOn(&run_cmd_tests.step);
-    const agent_policy_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/cmd/cli/agent.zig"),
+    const cli_output_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/cli_output_test_root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     }) });
-    cmd_test_step.dependOn(&b.addRunArtifact(agent_policy_tests).step);
-    const human_output_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/cmd/cli/human.zig"),
-        .target = target,
-        .optimize = optimize,
-    }) });
-    cmd_test_step.dependOn(&b.addRunArtifact(human_output_tests).step);
+    cmd_test_step.dependOn(&b.addRunArtifact(cli_output_tests).step);
     const invocation_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/cli_invocation.zig"),
         .target = target,

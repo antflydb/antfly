@@ -138,11 +138,24 @@ type ParentChangeError struct {
 	account, parent string
 }
 
+// SelectionKey identifies the account and parent for a later audit of
+// this acquisition. Callers may checkpoint it with the private manifest.
+// It is not a grant and must never be used to authorize a document.
+func (e *ParentChangeError) SelectionKey() string {
+	if e == nil || e.account == "" || !googleFileID(e.parent) {
+		return ""
+	}
+	return gmailSelectionKey(e.account, e.parent)
+}
+
+func gmailSelectionKey(account, parent string) string {
+	return acquisitionKey(refKey("gmail-selection/v1", account, parent))
+}
+
 // SelectionChangeError is returned only after validating the account and all
-// pinned identities against a complete, current listing. Its error text carries
+// required identities against a complete, current listing. Its error text carries
 // no account or message IDs. It does not authorize the old publication.
 type SelectionChangeError struct {
-	account string
 	missing map[string]struct{}
 }
 
@@ -152,10 +165,16 @@ func (*SelectionChangeError) Unwrap() error { return ErrSourceSelectionChanged }
 // Confirms reports whether this exact parent is absent from that account's
 // selection. Another message disappearing cannot explain this read failure.
 func (e *SelectionChangeError) Confirms(change *ParentChangeError) bool {
-	if change == nil || change.account == "" || change.account != e.account || change.parent == "" {
+	return e.ConfirmsKey(change.SelectionKey())
+}
+
+// ConfirmsKey checks a previously observed ParentChangeError.SelectionKey
+// after redelivery. A missing or unrecognized key is never evidence of removal.
+func (e *SelectionChangeError) ConfirmsKey(key string) bool {
+	if e == nil || key == "" {
 		return false
 	}
-	_, ok := e.missing[change.parent]
+	_, ok := e.missing[key]
 	return ok
 }
 

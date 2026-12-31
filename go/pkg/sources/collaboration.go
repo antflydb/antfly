@@ -484,6 +484,15 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	for _, ref := range refs {
 		items, err := c.hydrate(ctx, r, config, ref, nil)
 		if err != nil {
+			// A parent can disappear before there is a manifest to audit.
+			// A 404 by itself cannot distinguish removal from lost access.
+			if changed, ok := err.(*ParentChangeError); ok && !r.Preview && len(r.RetrySourceKeys) == 0 &&
+				c.ProviderName == ProviderGoogleWorkspace && config.Resource == "gmail" &&
+				changed.account == ref.Container && changed.parent == ref.ID && changed.SelectionKey() != "" {
+				if checkErr := c.checkGmailParents(ctx, config, ref.Container, map[string]struct{}{ref.ID: {}}); checkErr != nil {
+					return Inventory{}, checkErr
+				}
+			}
 			return Inventory{}, err
 		}
 

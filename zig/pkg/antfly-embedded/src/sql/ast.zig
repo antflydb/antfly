@@ -205,7 +205,20 @@ pub const PhaseScope = struct {
     columns: []const ?[]const u8,
     grouped: bool,
 };
-pub const SetKind = enum { @"union", intersect, except };
+pub const SetKind = enum {
+    @"union",
+    intersect,
+    except,
+
+    /// INTERSECT ALL and EXCEPT ALL compare entire rows to compute
+    /// multiplicity. Only UNION ALL can stream without retaining keys.
+    pub fn comparesRows(self: SetKind, all: bool) bool {
+        return switch (self) {
+            .@"union" => !all,
+            .intersect, .except => true,
+        };
+    }
+};
 pub const Cte = struct {
     pub const Materialization = enum { automatic, materialized, not_materialized };
     name: []const u8,

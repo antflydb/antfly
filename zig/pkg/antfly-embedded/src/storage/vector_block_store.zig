@@ -645,6 +645,21 @@ pub const Store = struct {
         return .{ .directory = self.directoryScope(), .protected_scratch = self.protected_scratch };
     }
 
+    /// Process-local cache identity. A descriptor alone cannot distinguish
+    /// identical shards in different roots or an owner replaced at the same
+    /// path. The directory tag binds both the store incarnation and its key.
+    /// A staged receipt owns only the digest, never a borrowed path or key.
+    fn readerOwner(self: *const Store) [32]u8 {
+        const provider = [_]usize{ @intFromPtr(self.storage.ptr), @intFromPtr(self.storage.vtable), @intFromPtr(self.storage.boundary_dispatch) };
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(std.mem.asBytes(&provider));
+        hash.update(self.root_dir);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        const scope = self.directoryScope() orelse return digest;
+        return scope.controlTag("antfly/directory/vector-reader-cache/v1", &digest);
+    }
+
     fn requiresAuthenticatedBlockReads(self: *const Store) bool {
         return self.directoryScope() != null or self.storage.vtable.authenticated_immutable_ranges;
     }
@@ -743,9 +758,9 @@ pub const Store = struct {
     }
 
     /// Opens the latest CURRENT/WAL while sharing unchanged immutable mmap
-    /// leases with an already-open generation. Descriptors are content-bound,
-    /// so copying the admitted Reader is safe and avoids O(corpus) key-index
-    /// revalidation after each small WAL commit.
+    /// leases from the same storage owner. Matching both the owner and the
+    /// content descriptor avoids O(corpus) key-index revalidation after each
+    /// small WAL commit without borrowing another generation's authority.
     pub fn openWithBlocksReusing(
         alloc: Allocator,
         storage: lsm_backend.Storage,
@@ -1560,10 +1575,10 @@ pub const Store = struct {
         /// writes continue. Only the latest WAL view is bound at publication.
         pub fn openReadersValidated(self: *const PreparedPublication, alloc: Allocator, previous: ?*const Opened, validated: []const ValidatedBlock) !Opened {
             if (self.committed) return error.VectorBlockPublicationAlreadyCommitted;
+            // openInternalWithState checks the owner once for the immutable
+            // blocks and WAL. Reuse also requires the same committed prefix.
             const reuse_after = if (previous) |old|
-                if (old.wal_tree_initialized and old.store.storage.ptr == self.next.storage.ptr and
-                    old.store.storage.vtable == self.next.storage.vtable and std.mem.eql(u8, old.store.root_dir, self.next.root_dir) and
-                    std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
+                if (old.wal_tree_initialized and std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
             else
                 null;
             return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.protection(), false);
@@ -6537,7 +6552,7 @@ fn openInternalWithState(
     storage: lsm_backend.Storage,
     root_dir: []const u8,
     retain_blocks: bool,
-    previous: ?*const Opened,
+    candidate: ?*const Opened,
     prepared: ?*const Store,
     reuse_wal: ?Store.WalReuse,
     read_only: bool,
@@ -6606,6 +6621,13 @@ fn openInternalWithState(
         }
     }
 
+    // A change of owner is a cache miss. Resolve and authenticate the new
+    // backing normally without invalidating the previous reader's lease.
+    const reuse_owner = if (candidate != null or validated.len != 0) store.readerOwner() else null;
+    const previous = if (candidate) |old|
+        if (std.crypto.timing_safe.eql([32]u8, reuse_owner.?, old.store.readerOwner())) old else null
+    else
+        null;
     const blocks = if (retain_blocks and store.manifest != null)
         try alloc.alloc(RetainedBlock, store.manifest_segments.len)
     else
@@ -6631,13 +6653,13 @@ fn openInternalWithState(
             }
         }
         var found: ?ValidatedBlock = null;
-        if (next_validated < validated.len and validated[next_validated].matches(descriptor)) {
+        if (next_validated < validated.len and validated[next_validated].matches(descriptor, reuse_owner.?)) {
             const item = validated[next_validated];
             found = .{ .block = item.block.retain(), .reader = item.reader };
             next_validated += 1;
         } else {
             // Callers can supply partial or unordered validated leases.
-            for (validated) |item| if (item.matches(descriptor)) {
+            for (validated) |item| if (item.matches(descriptor, reuse_owner.?)) {
                 found = .{ .block = item.block.retain(), .reader = item.reader };
                 break;
             };
@@ -6664,7 +6686,8 @@ fn openInternalWithState(
         shard_cursors[shard] += 1;
     }
 
-    if (reuse_wal) |reuse| {
+    const matching_wal = if (previous == null) null else reuse_wal;
+    if (matching_wal) |reuse| {
         const tree = switch (reuse) {
             .all => if (previous.?.wal_tree) |node| node.retain() else null,
             .after_batch => |batch| try wal_view.Node.afterBatch(alloc, previous.?.wal_tree, batch),
@@ -6730,7 +6753,7 @@ fn openInternalWithState(
     // Publish the replayed extent once on cold writer recovery. Staged
     // readers and refreshes must never race the publication owner. The
     // replay above has already repaired or synced the active generation.
-    if (directory_owner != null and prepared == null and previous == null and
+    if (directory_owner != null and prepared == null and candidate == null and
         !read_only and store.manifest != null and wal.committed_bytes > store.wal_committed_bytes)
     {
         var durable = store.manifest.?;
@@ -6976,12 +6999,16 @@ fn parseSpoolEntries(
 pub const ValidatedBlock = struct {
     block: RetainedBlock,
     reader: vector_block.Reader,
+    // Metadata-only views assembled by callers are not admission receipts.
+    owner: ?[32]u8 = null,
 
-    fn matches(self: @This(), descriptor: vector_manifest.Segment) bool {
+    fn matches(self: *const @This(), descriptor: vector_manifest.Segment, expected_owner: [32]u8) bool {
+        const verified = self.owner orelse return false;
         return self.block.len() == descriptor.bytes and
             self.reader.generation == descriptor.generation and self.reader.shard_id == descriptor.shard_id and
             self.reader.covered_source_sequence == descriptor.covered_source_sequence and
-            self.reader.admissionChecksum() == descriptor.admission_checksum;
+            self.reader.admissionChecksum() == descriptor.admission_checksum and
+            std.crypto.timing_safe.eql([32]u8, verified, expected_owner);
     }
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         self.block.deinit(alloc);
@@ -6990,7 +7017,9 @@ pub const ValidatedBlock = struct {
 };
 
 pub fn validateStagedBlock(store: *const Store, staged: StagedBlock) !ValidatedBlock {
-    return readBlockValidated(store, stagedDescriptor(staged));
+    var result = try readBlockValidated(store, stagedDescriptor(staged));
+    result.owner = store.readerOwner();
+    return result;
 }
 
 // This optional cache has no authority over CURRENT or WAL replay. One
@@ -8750,6 +8779,109 @@ test "vector block empty cut preserves batch zero in reused publication readers"
     var reopened = try Store.openWithBlocks(alloc, memory.storage(), root);
     defer reopened.deinit();
     try std.testing.expect((try reopened.get("a", 1, 1)) == .vector);
+}
+
+test "vector block reuse binds retained readers staged blocks and WAL to the storage owner" {
+    const Fixture = struct {
+        prior: Opened,
+        staged: ValidatedBlock,
+        publication: Store.PreparedPublication,
+        tail: f32,
+
+        fn deinit(self: *@This()) void {
+            self.staged.deinit(std.testing.allocator);
+            self.publication.deinit();
+            self.prior.deinit();
+        }
+
+        fn blockBytes(generation: u64, key: []const u8) ![]u8 {
+            var writer = try vector_block.Writer.initWithEncoding(std.testing.allocator, generation, 0, 1, 0, .float32);
+            defer writer.deinit();
+            try writer.appendVector(key, 0, 1, &.{7});
+            return writer.build();
+        }
+
+        fn init(storage: lsm_backend.Storage, root: []const u8, key_byte: u8, value: f32) !@This() {
+            const a = std.testing.allocator;
+            // The returned leases must survive destruction of both the input
+            // protection and the writer. All roots have identical descriptors.
+            var protection = lsm_backend.WalProtection.initForDirectory(std.testing.io, &@splat(key_byte), @splat(17));
+            defer protection.deinit();
+            protection.index_format = .graph;
+            const binding: Protection = .{ .directory = &protection };
+            var store = try Store.openWriter(a, storage, root, binding);
+            defer store.deinit();
+            const base = try blockBytes(1, "base");
+            defer a.free(base);
+            try store.publishGeneration(1, 0, &.{.{ .shard_id = 0, .bytes = base }}, true);
+            const boundary = store.walPrefixBoundary();
+            try store.appendBatch(1, &.{.{ .kind = .upsert, .key = "tail", .source_sequence = 1, .revision = 1, .vector = &.{value} }}, 1, .{});
+            var disk = try Store.openReaders(a, storage, root, binding, true, null);
+            defer disk.deinit();
+            var prior = try disk.clone(a);
+            errdefer prior.deinit();
+            const data = try blockBytes(2, "staged");
+            defer a.free(data);
+            const receipt = try store.stageBlock(2, 0, 0, data);
+            var staged = try validateStagedBlock(&store, receipt);
+            errdefer staged.deinit(a);
+            return .{
+                .prior = prior,
+                .staged = staged,
+                .publication = try store.prepareSourceCollection(2, &.{receipt}, &.{}, boundary),
+                .tail = value,
+            };
+        }
+
+        fn check(self: *const @This(), candidate: *const @This(), reuse: bool) !void {
+            try std.testing.expectEqualDeep(self.prior.store.walPrefixBoundary(), candidate.prior.store.walPrefixBoundary());
+            try std.testing.expectEqualDeep(self.publication.next.manifest_segments, candidate.publication.next.manifest_segments);
+            var admitted = try self.publication.openReadersValidated(std.testing.allocator, &candidate.prior, &.{candidate.staged});
+            defer admitted.deinit();
+            try std.testing.expectEqual(@as(usize, 2), admitted.blocks.len);
+            try std.testing.expectEqual(reuse, admitted.blocks[0].shared == candidate.prior.blocks[0].shared);
+            try std.testing.expectEqual(reuse, admitted.blocks[1].shared == candidate.staged.block.shared);
+            try std.testing.expectEqual(reuse, admitted.wal_inventory_delta != null);
+            try std.testing.expectEqualSlices(f32, &.{self.tail}, (try admitted.get("tail", 1, 1)).vector.vectorView().?);
+            try std.testing.expectEqualSlices(f32, &.{candidate.tail}, (try candidate.prior.get("tail", 1, 1)).vector.vectorView().?);
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const live = try std.fs.path.join(a, &.{ base, "live" });
+    defer a.free(live);
+    const peer = try std.fs.path.join(a, &.{ base, "peer" });
+    defer a.free(peer);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var original = try Fixture.init(native.storage(), live, 41, 1);
+    defer original.deinit();
+    try original.check(&original, true);
+    {
+        // Identical paths can be served by distinct storage instances. A
+        // provider handoff still has to authenticate the immutable base.
+        var next = try lsm_backend.NativeStorage.init(a, .threaded);
+        defer next.deinit();
+        var reopened = try Store.openReaders(a, next.storage(), live, original.prior.store.protection(), true, &original.prior);
+        defer reopened.deinit();
+        try std.testing.expect(reopened.blocks[0].shared != original.prior.blocks[0].shared);
+        try std.testing.expectEqualSlices(f32, &.{original.tail}, (try reopened.get("tail", 1, 1)).vector.vectorView().?);
+    }
+    // A copied key does not confer ownership of another root's readers.
+    var other = try Fixture.init(native.storage(), peer, 41, 2);
+    defer other.deinit();
+    try other.check(&original, false);
+    // Reinstall at the exact same path and scope ID with a different key.
+    // The old generation stays pinned but cannot supply the replacement.
+    try tmp.dir.rename("live", tmp.dir, "retired", io);
+    var replacement = try Fixture.init(native.storage(), live, 42, 3);
+    defer replacement.deinit();
+    try replacement.check(&original, false);
+    try replacement.check(&replacement, true);
 }
 
 test "sealed vector WAL recovers multiple extents and trims only active torn suffix" {

@@ -1553,7 +1553,7 @@ test "registered storage-kernel errors are unique and round trip without losing 
     try std.testing.expectEqual(@as(u32, 1245), @backingInt(fenced.status));
     try std.testing.expectError(error.PrimaryFenced, statusToError(fenced.status));
     try std.testing.expectError(error.HAFencedPrimary, statusToError(.ha_fenced_primary));
-    const budget = failureFromError(error.BackupSealWalBudgetExceeded, .storage_owner, abi.abi_version, 0);
+    const budget = failureFromError(error.BackupSealWalBudgetExceeded, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(budget.status, &budget, abi.abi_version);
     try std.testing.expectEqual(@as(u32, 1244), @backingInt(budget.status));
     try std.testing.expectError(error.BackupSealWalBudgetExceeded, statusToError(budget.status));

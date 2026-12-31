@@ -3257,7 +3257,7 @@ def test_released_plaintext_standby_verifier_upgrade(
     assert policy["status"] == "satisfied" and policy["mode"] == "remote_apply"
     assert policy["progress_lsn"] >= lsn and policy["satisfied_count"] == 1
     _standby_rows(cluster, workload, include_later=True)
-    _promote_applied_standby(cluster, table)
+    _promote_applied_standby(cluster, table, acknowledged_lsn=lsn)
     promoted = replace(workload, rows=workload.rows | change)
     _assert_rows(cluster.standby, promoted)
     if storage_mode == "relational":
@@ -4631,8 +4631,13 @@ def _check_standby_statement_grants(
         extra_grants=extra_grants,
     )
     publish("streamed", replicated=True)
+    pages = {}
     for case in cases:
-        write(case.table, "later", case.later, replicated=True)
+        with statements.bearer_reader(api, retired) as listener:
+            page = statements.StandbyPage.capture(listener, case)
+            write(case.table, "later", case.later, replicated=True)
+            page.resume(listener)
+            pages[case.mode] = page
         live = _standby_projection(api, case, retired)
         _record_revocation(request, f"streamed-{case.mode}-projection", live)
     echo_generator.stop()
@@ -4653,6 +4658,7 @@ def _check_standby_statement_grants(
     def verify(client):
         role = "primary" if client is api else "promoted"
         for case in cases:
+            pages[case.mode].assert_withdrawn(client, retired, reader)
             current = _standby_projection(client, case, reader)
             rejected = _standby_projection(client, case, retired, revoked=True)
             _record_revocation(

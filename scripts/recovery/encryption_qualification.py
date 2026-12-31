@@ -105,6 +105,9 @@ STORAGE_TESTS = (
     "restore owner canceled empty voter fences encrypted posting WAL before release and retries the same receipt",
     "db encrypted posting vector WAL close seals both native and imported sidecars without changing mutation authority",
     "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers",
+    "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry",
+    "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls",
+    "vector block reuse binds retained readers staged blocks and WAL to the storage owner",
 )
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
@@ -131,6 +134,7 @@ AUTHORIZATION_TESTS = (
     "SQL relation access keeps only live ordered projections and every private sort input",
     "SQL relation access resolves protected grouping keys before authorizing aggregate consumers",
     "SQL relation access retains managed input provenance across expression and operator boundaries",
+    "managed read resource requirements follow nested producers and reset at every bind",
     "SQL relation access narrows a nullable managed leaf from a preserved mixed join",
     "SQL managed hash join skips decryption on public misses without exporting build keys",
     "SQL managed hash join weighs physical bounds, private frames and authenticated spill",
