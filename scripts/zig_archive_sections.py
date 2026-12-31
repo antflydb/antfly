@@ -76,8 +76,8 @@ def macho(obj):
             symbols = struct.unpack_from("<IIII", obj, pos + 8)
         pos += length
     if not symbols:
-        if any(size for _, size, _ in sections.values()):
-            raise ValueError("missing Mach-O symbol table")
+        for _, size, offset in sections.values():
+            yield None, offset, size
         return
     start, n, strings, length = symbols
     names = bytes(obj[strings : strings + length])
@@ -95,14 +95,14 @@ def macho(obj):
         if not old or len(name) > len(old):
             labels[section][address] = name
     for section, (base, size, offset) in sections.items():
-        if size and not labels[section]:
-            raise ValueError("unattributed Mach-O text")
         end = base + size
         for address, name in sorted(labels[section].items(), reverse=True):
             if not base <= address <= end:
                 raise ValueError("symbol outside Mach-O text")
             yield name, offset + address - base, end - address
             end = address
+        if end > base:
+            yield None, offset, end - base
 
 
 def elf(obj):
@@ -122,7 +122,7 @@ def elf(obj):
     # Each SHT_SYMTAB_SHNDX links to one symbol table and has one
     # 32-bit section index per symbol, including non-functions.
     extended = {s[6]: s[4:6] for s in sections if s[1] == 18}
-    seen = set()
+    labels = defaultdict(list)
     for table, (_, kind, _, _, offset, size, link, _, _, step) in enumerate(sections):
         if kind != 2:  # SHT_SYMTAB
             continue
@@ -148,15 +148,30 @@ def elf(obj):
             elif idx >= len(sections):
                 raise ValueError("invalid ELF section index")
             _, _, flags, base, data, extent, *_ = sections[idx]
-            if not flags & 4 or (idx, addr) in seen:
+            if not flags & 4:
                 continue
             if not base <= addr <= base + extent - n:
                 raise ValueError("symbol outside ELF text")
-            seen.add((idx, addr))
-            yield string(names, key), data + addr - base, n
+            labels[idx].append((addr - base, -n, string(names, key)))
 
-    if not seen and any(flags & 4 and size for _, _, flags, _, _, size, *_ in sections):
-        raise ValueError("unattributed ELF text")
+    # Stripped objects often retain only a handful of exported symbols.
+    # Account for every file-backed executable byte, including alignment
+    # gaps. Prefer the longest alias and never hash a partial function.
+    for idx, (_, kind, flags, _, offset, size, *_) in enumerate(sections):
+        if not flags & 4 or kind == 8 or not size:  # SHT_NOBITS has no payload
+            continue
+        cursor = 0
+        for start, negative_size, name in sorted(labels.get(idx, ())):
+            if start > cursor:
+                yield None, offset + cursor, start - cursor
+            end = start - negative_size
+            if start >= cursor:
+                yield name or None, offset + start, -negative_size
+            elif end > cursor:
+                yield None, offset + cursor, end - cursor
+            cursor = max(cursor, end)
+        if cursor < size:
+            yield None, offset + cursor, size - cursor
 
 
 def code_ranges(path):
@@ -180,7 +195,9 @@ def code_ranges(path):
                 for name, offset, length in reader(obj):
                     if offset + length > len(obj):
                         raise ValueError("truncated code section")
-                    if length:
+                    if length and name is None:
+                        yield None, length, None
+                    elif length:
                         yield (
                             name,
                             length,

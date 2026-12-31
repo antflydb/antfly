@@ -145,6 +145,35 @@ class ArchiveCosts(unittest.TestCase):
         self.assertEqual(set(stats), {"storage", "antfly-runtime-cli"})
         self.assertEqual(stats["antfly-runtime-cli"]["peak_rss_bytes"], 2_000_000_000)
 
+    def test_stripped_code_counts_without_inventing_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stripped.a"
+            linux = elf()
+            # A short named prefix, padding, and one anonymous section.
+            struct.pack_into("<Q", linux, 408 + 24 + 16, 2)
+            struct.pack_into("<Q", linux, 408 + 48 + 16, 0)
+            darwin = macho()
+            struct.pack_into("<I", darwin, 16, 1)  # no LC_SYMTAB
+            path.write_bytes(
+                b"!<arch>\n" + member("a.o/", linux) + member("b.o/", darwin)
+            )
+            row = measure({"unit": path}, {})["units"]["unit"]
+            self.assertEqual(row["text_bytes"], 16)
+            self.assertEqual(row["unattributed_text_bytes"], 14)
+            self.assertEqual(row["unique_text_bytes"], 2)
+            self.assertEqual(row["repeated_text_bytes"], 0)
+
+    def test_elf_overlapping_aliases_count_once(self):
+        data = elf()
+        struct.pack_into("<HQQ", data, 408 + 48 + 6, 1, 1, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "alias.o"
+            path.write_bytes(data)
+            row = measure({"a": path}, {})["units"]["a"]
+            self.assertEqual(row["text_bytes"], 8)
+            self.assertEqual(row["unattributed_text_bytes"], 4)
+            self.assertEqual(row["unique_text_bytes"], 4)
+
     def test_tables_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "tables.a"

@@ -79,8 +79,13 @@ def measure(paths, stats):
         counts = Counter()
         categories = Counter()
         size = 0
+        unattributed = 0
         for symbol, length, digest in code_ranges(path):
             size += length
+            if symbol is None:
+                unattributed += length
+                categories["unattributed"] += length
+                continue
             kind = category(symbol)
             categories[kind] += length
             key = family(symbol)
@@ -91,7 +96,8 @@ def measure(paths, stats):
         row = units[name] = {
             "archive_bytes": path.stat().st_size,
             "text_bytes": size,
-            "unique_text_bytes": size,
+            "unattributed_text_bytes": unattributed,
+            "unique_text_bytes": size - unattributed,
             "categories": categories,
             **stats.get(name, {}),
         }
@@ -110,7 +116,11 @@ def measure(paths, stats):
                 max(row["peak_rss_bytes"], row.get("sampled_peak_bytes", 0))
             )
     for row in units.values():
-        row["repeated_text_bytes"] = row["text_bytes"] - row["unique_text_bytes"]
+        row["repeated_text_bytes"] = (
+            row["text_bytes"]
+            - row["unattributed_text_bytes"]
+            - row["unique_text_bytes"]
+        )
     top = sorted(
         (
             (sum(counts.values()) - max(counts.values()), key)
@@ -202,9 +212,9 @@ def main():
                 parser.error("--memory requires --summary")
             add_samples(stats, json.loads(args.memory.read_text()))
         result = measure(paths, stats)
-        result["format_version"] = 1
+        result["format_version"] = 2
         result["limitations"] = (
-            "Pre-link bytes include relocations with unresolved targets. Mach-O sizes include padding. Summary time and RSS are truncated, samples are lower bounds. Missing steps have no compile measurements."
+            "Pre-link bytes include relocations with unresolved targets. Text includes padding and anonymous ranges. Only named ranges enter duplication estimates. Summary time and RSS are truncated, samples are lower bounds. Missing steps have no compile measurements."
         )
         result["unmeasured"] = sorted(paths.keys() - stats.keys())
         result["profile"] = [args.target, args.mode, args.profile]
