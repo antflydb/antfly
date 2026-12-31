@@ -24,6 +24,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -891,7 +892,9 @@ class MultiNodeScalingCluster:
         self.process_env = dict(os.environ)
         self.catalog_incarnation = None
         if backend == "quepaxa":
-            self.catalog_incarnation = secrets.token_hex(16)
+            # A public, stable catalog ID belongs in each voter's profile.
+            # The independent peer secret stays in the process environment.
+            self.catalog_incarnation = uuid.uuid4().hex
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
         self.host = "127.0.0.1"
         self.tempdir = tempfile.TemporaryDirectory(
