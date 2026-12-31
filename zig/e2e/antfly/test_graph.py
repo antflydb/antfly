@@ -2395,6 +2395,11 @@ def test_dag_batch_retries_only_explicit_precommit_failures(monkeypatch):
     for response in (
         aborted,  # Its backoff would consume the entire remaining deadline.
         Mock(status_code=202, json=Mock(return_value={"status": "committed_pending"})),
+        Mock(
+            status_code=503,
+            text="write unavailable",
+            json=Mock(side_effect=ValueError),
+        ),
         refusal(**pending, mutation_outcome="unknown"),
         refusal(**pending, transaction_id="uncertain"),
         refusal(**graph_abort, transaction_id="uncertain"),
@@ -2561,27 +2566,15 @@ def _exercise_hosted_generated_dag_publication(
         )
 
         def write(key, value):
-            def attempt():
-                response = session.post(
-                    f"{base}/tables/{table}/batch",
-                    json={"inserts": {key: value}},
-                    timeout=30,
-                )
-                if response.status_code == 503:
-                    if response.text.strip() == "write unavailable":
-                        return None
-                    if response.headers.get("Content-Type", "").startswith(
-                        "application/json"
-                    ):
-                        if response.json().get("code") == "graph_constraint_not_ready":
-                            return None
-                assert response.status_code in (201, 202), (
-                    f"{response.text}\n{cluster.debug_logs()}"
-                )
-                return response
-
-            result = wait_until(attempt, timeout_s=60)
-            assert result is not None, cluster.debug_logs()
+            result = post_dag_batch(
+                session,
+                f"{base}/tables/{table}/batch",
+                {"inserts": {key: value}},
+                timeout_s=60,
+            )
+            assert result.status_code in (201, 202), (
+                f"{result.text}\n{cluster.debug_logs()}"
+            )
             assert result.json()["inserted"] == 1, result.text
             if result.status_code == 201:
                 return

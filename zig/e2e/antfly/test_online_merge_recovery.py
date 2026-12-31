@@ -23,11 +23,12 @@ case interrupts all advertised owner Raft links while leaving processes alive.
 
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
 from collections import deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
@@ -2703,6 +2704,58 @@ def inject_owner_link_fault(window, params, monkeypatch):
     yield from _proxy_links(params, monkeypatch, fault_type(window))
 
 
+class _OwnerProxyServer(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def __init__(self, *args):
+        self._connections = set()
+        self._connections_lock = threading.Lock()
+        super().__init__(*args)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        with self._connections_lock:
+            self._connections.add(connection)
+        return connection, address
+
+    def close_request(self, request):
+        with self._connections_lock:
+            self._connections.discard(request)
+        super().close_request(request)
+
+    def server_close(self):
+        # The accept loop has stopped. An abruptly killed peer may leave
+        # its handler blocked on the next HTTP/1.1 request indefinitely.
+        # Interrupt those reads before ThreadingMixIn joins the handlers.
+        with self._connections_lock:
+            for connection in self._connections:
+                with suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
+        super().server_close()
+
+
+def test_owner_proxy_joins_idle_connections_during_teardown():
+    waiting = threading.Event()
+    finished = threading.Event()
+
+    def idle(connection, _address, _server):
+        connection.settimeout(3)
+        waiting.set()
+        try:
+            if not connection.recv(1):
+                finished.set()
+        except TimeoutError:
+            pass
+
+    with _OwnerProxyServer(("127.0.0.1", 0), idle) as server:
+        with socket.create_connection(server.server_address, timeout=3):
+            server.process_request(*server.get_request())
+            assert waiting.wait(3)
+            server.server_close()
+            assert finished.is_set()
+            assert not server._connections
+
+
 def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     window = fault.window
     proxy_raft = (
@@ -2960,8 +3013,7 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     with ExitStack() as cleanup:
         urls = []
         for index in range(len(upstreams)):
-            server = ThreadingHTTPServer(("127.0.0.1", 0), handler(index))
-            server.daemon_threads = False
+            server = _OwnerProxyServer(("127.0.0.1", 0), handler(index))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             cleanup.callback(thread.join)
