@@ -5199,6 +5199,83 @@ pub const ProvisionedTableReadSource = struct {
         }
     };
 
+    // Consulted only during initial SQL admission. A remote leader refusal
+    // belongs to a single replicated route. Never transplant a cursor, grant,
+    // or borrowed cancellation signal into a different admission attempt.
+    const StatementRedirects = struct {
+        const Key = struct { table: u64, group: u64 };
+        const Displaced = struct {
+            route: metadata_api.CatalogRouteFence,
+            nodes: std.ArrayList(u64) = .empty,
+        };
+        alloc: std.mem.Allocator,
+        rejected: std.AutoHashMapUnmanaged(Key, Displaced) = .empty,
+        rejected_count: usize = 0,
+
+        fn advanced(self: *const @This(), prior: usize, cause: anyerror) bool {
+            // An identically named error from outside refusal() must not
+            // authorize a second dispatch.
+            return cause == error.StatementOwnerDisplaced and prior < self.rejected_count;
+        }
+
+        fn deinit(self: *@This()) void {
+            var it = self.rejected.valueIterator();
+            while (it.next()) |entry| entry.nodes.deinit(self.alloc);
+            self.rejected.deinit(self.alloc);
+        }
+
+        fn key(fence: metadata_api.CatalogRouteFence) Key {
+            return .{ .table = fence.table_id, .group = fence.route.group_id };
+        }
+
+        // The caller may enter here only on an initial admit or capture,
+        // before issuing any page or publishing the assembled cohort.
+        fn refusal(self: *@This(), router: ?table_router.HostedGroupRouter, fence: metadata_api.CatalogRouteFence, candidate: table_router.GroupRoute, cause: anyerror) anyerror {
+            if (cause != error.NotLeader or router == null or fence.route.execution != .replicated) return cause;
+            fence.admission_cancellation.check() catch |err| return err;
+            const node = switch (candidate) {
+                .local => router.?.localNodeId(),
+                .remote => |remote| remote.node_id,
+            };
+            if (node == 0) return cause;
+            const result = self.rejected.getOrPut(self.alloc, key(fence)) catch |err| return err;
+            if (!result.found_existing) result.value_ptr.* = .{ .route = .{
+                .metadata_group_id = fence.metadata_group_id,
+                .metadata_incarnation = fence.metadata_incarnation,
+                .catalog_revision = fence.catalog_revision,
+                .table_id = fence.table_id,
+                .topology_epoch = fence.topology_epoch,
+                .route = fence.route,
+                .requires_statement_timeline = fence.requires_statement_timeline,
+                .statement_timeline = fence.statement_timeline,
+            } };
+            const entry = result.value_ptr;
+            if (!table_catalog.routeMatchesFence(entry.route, fence)) return error.TopologyChanged;
+            if (std.mem.indexOfScalar(u64, entry.nodes.items, node) != null) return error.StatementPlacementExhausted;
+            entry.nodes.append(self.alloc, node) catch |err| return err;
+            self.rejected_count += 1;
+            return error.StatementOwnerDisplaced;
+        }
+
+        fn resolve(self: *const @This(), a: std.mem.Allocator, catalog: table_catalog.CatalogSource, router: table_router.HostedGroupRouter, fence: metadata_api.CatalogRouteFence) !table_router.GroupRoute {
+            const entry = self.rejected.getPtr(key(fence)) orelse
+                return (try table_router.resolveCapturedGroupRoute(a, catalog, router, fence, .prefer_leader)) orelse error.GroupLeaderUnavailable;
+            try fence.validate();
+            try fence.admission_cancellation.check();
+            if (!table_catalog.routeMatchesFence(entry.route, fence)) return error.TopologyChanged;
+            const rejected = entry.nodes.items;
+            var alternative = (try table_router.placementRoute(a, catalog, router, fence.route.group_id, rejected[rejected.len - 1])) orelse
+                return error.StatementPlacementExhausted;
+            errdefer alternative.deinit(a);
+            const node = switch (alternative) {
+                .local => router.localNodeId(),
+                .remote => |remote| remote.node_id,
+            };
+            if (node == 0 or std.mem.indexOfScalar(u64, rejected, node) != null) return error.StatementPlacementExhausted;
+            return alternative;
+        }
+    };
+
     const StatementDeadlines = struct {
         admission_ns: u64,
         execution_ns: u64,
@@ -5224,11 +5301,16 @@ pub const ProvisionedTableReadSource = struct {
         const execution_ns = requested_deadline orelse now +| @as(u64, @import("retained_read_rpc.zig").max_lease_ms) * std.time.ns_per_ms;
         const deadlines: StatementDeadlines = .{ .admission_ns = @min(execution_ns, now +| 5 * std.time.ns_per_s), .execution_ns = execution_ns };
         const budget = self.catalog.translateBudget(.{ .deadline_ns = deadlines.admission_ns });
+        var redirects: StatementRedirects = .{ .alloc = alloc };
+        defer redirects.deinit();
         var backoff: u64 = std.time.ns_per_ms;
         while (true) {
             for (scans) |input| if (input.opts.cancellation) |token| try token.check();
             budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.SqlStatementReadUnavailable else err;
-            return openRelationalStatementOnce(ptr, alloc, scans, consistency, deadlines) catch |err| {
+            const prior = redirects.rejected_count;
+            return openRelationalStatementOnce(ptr, alloc, scans, consistency, deadlines, &redirects) catch |err| {
+                if (err == error.StatementPlacementExhausted) return error.SqlStatementReadUnavailable;
+                if (redirects.advanced(prior, err)) continue;
                 // The five-second capture budget can expire inside an owner
                 // read as well as between attempts. Only the original caller
                 // can cancel the statement. Never retry an advanced page.
@@ -5248,7 +5330,7 @@ pub const ProvisionedTableReadSource = struct {
         }
     }
 
-    fn openRelationalStatementOnce(ptr: *anyopaque, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, deadlines: StatementDeadlines) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
+    fn openRelationalStatementOnce(ptr: *anyopaque, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, deadlines: StatementDeadlines, redirects: *StatementRedirects) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
         if (self.local_read_source == null and self.distributed_router == null) return error.SqlStatementSnapshotRequired;
@@ -5263,7 +5345,7 @@ pub const ProvisionedTableReadSource = struct {
         errdefer retained.proof_arena.deinit();
         // Initialization above owns only allocations; from here the helper
         // releases all initialized snapshots and routing activity on failure.
-        return finishRelationalStatement(self, alloc, scans, consistency, retained, deadlines) catch |err| {
+        return finishRelationalStatement(self, alloc, scans, consistency, retained, deadlines, redirects) catch |err| {
             // finishRelationalStatement retires completed and partial views
             // together with their acquisition fences before returning an error.
             for (retained.prepared[0..retained.prepared_count]) |*prepared| prepared.deinit();
@@ -5424,7 +5506,7 @@ pub const ProvisionedTableReadSource = struct {
             fn fork(raw: *anyopaque, batch: *sc.FenceBatch) !void {
                 const c: *@This() = @ptrCast(@alignCast(raw));
                 const separate = c.cuts.len - @as(usize, @intFromBool(c.joined.shared));
-                if (separate != 0 and !try c.source.tryCaptureSnapshotCohort(c.alloc, c.cuts[0..separate], c.routes, c.opts, batch, c.joined.budget))
+                if (separate != 0 and !try c.source.tryCaptureSnapshotCohort(c.alloc, c.cuts[0..separate], c.routes, c.opts, batch, c.joined.budget, null, c.opts.execution_deadline_ns))
                     return error.Backpressured;
                 if (!c.joined.shared) return;
                 // Self joins fork the exact already-held primary fences.
@@ -5450,7 +5532,7 @@ pub const ProvisionedTableReadSource = struct {
         };
     };
 
-    fn tryCaptureSnapshotCohort(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, cuts: []BoundTableReadSource.CoordinatedStatementSnapshot, participants: []SnapshotParticipant, opts: db_mod.types.ScanOptions, batch: *JoinedAcquisition.sc.FenceBatch, join_budget: table_router.RouteBudget) !bool {
+    fn tryCaptureSnapshotCohort(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, cuts: []BoundTableReadSource.CoordinatedStatementSnapshot, participants: []SnapshotParticipant, opts: db_mod.types.ScanOptions, batch: *JoinedAcquisition.sc.FenceBatch, join_budget: table_router.RouteBudget, redirects: ?*StatementRedirects, execution_ns: ?u64) !bool {
         const Fence = @import("antfly_local_sources").api_table_read_source.StatementReadFence;
         const Adapter = struct {
             fn validate(raw: *anyopaque) !void {
@@ -5478,8 +5560,12 @@ pub const ProvisionedTableReadSource = struct {
             const route_fence = cut.prepared.fenceAt(participant.group, opts.execution_deadline_ns, opts.cancellation);
             const fence = (switch (participant.route) {
                 .local => self.groupLocalSourceWithFence(route_fence).tryStatementReadFenceGroupLocal(alloc, group, cut.table, opts, if (route_fence.route.execution == .native_local) .read_index else .stale),
-                .remote => |remote| @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, cut.table, route_fence, cut.schema_version, opts.execution_deadline_ns),
+                .remote => |remote| if (redirects != null)
+                    @import("retained_read_client.zig").Client.captureSnapshotAdmission(alloc, self.distributedInternalExecutor(), remote.base_uri, cut.table, route_fence, cut.schema_version, execution_ns)
+                else
+                    @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, cut.table, route_fence, cut.schema_version, opts.execution_deadline_ns),
             } catch |err| {
+                if (err == error.NotLeader) if (redirects) |retry| return retry.refusal(self.distributed_router, route_fence, participant.route, err);
                 if (err == error.ReadUnavailable) return false;
                 return err;
             }) orelse return false;
@@ -5537,10 +5623,10 @@ pub const ProvisionedTableReadSource = struct {
     ) !void {
         switch (route) {
             .local => admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, fence, group, table, request) catch |err| switch (err) {
-                error.NotLeader => return error.ReadUnavailable,
+                error.NotLeader => return if (self.distributed_router != null and fence.route.execution == .replicated) error.NotLeader else error.ReadUnavailable,
                 else => return err,
             },
-            .remote => |remote| try @import("retained_read_client.zig").Client.admit(alloc, self.distributedInternalExecutor(), remote.base_uri, table, fence, schema_version, deadline_ns),
+            .remote => |remote| try @import("retained_read_client.zig").Client.admitStatement(alloc, self.distributedInternalExecutor(), remote.base_uri, table, fence, schema_version, deadline_ns),
         }
     }
 
@@ -5550,11 +5636,32 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     fn openSnapshotInputs(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, targets: []const @import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget, consistency: raft_mod.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64, joined: ?*JoinedAcquisition) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
+        // Joined acquisitions are owned by the ranked coordinator. Never
+        // restart an individual companion after its siblings have forked.
+        if (joined != null or consistency == .stale)
+            return self.openSnapshotInputsOnce(alloc, targets, consistency, cancellation, deadline_ns, joined, null, deadline_ns);
+        var redirects: StatementRedirects = .{ .alloc = alloc };
+        defer redirects.deinit();
+        const until = @min(deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        while (true) {
+            if (cancellation) |token| try token.check();
+            const prior = redirects.rejected_count;
+            return self.openSnapshotInputsOnce(alloc, targets, consistency, cancellation, deadline_ns, null, &redirects, until) catch |err| {
+                if (err == error.StatementPlacementExhausted) return error.SqlStatementReadUnavailable;
+                if (!redirects.advanced(prior, err)) return err;
+                if (cancellation) |token| try token.check();
+                if (platform_time.monotonicNs() >= until) return error.SqlStatementReadUnavailable;
+                continue;
+            };
+        }
+    }
+
+    fn openSnapshotInputsOnce(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, targets: []const @import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget, consistency: raft_mod.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64, joined: ?*JoinedAcquisition, redirects: ?*StatementRedirects, admission_ns: ?u64) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
         try self.ensureHotStandbyReadAllowed(consistency);
         const owner_limit = SnapshotCohort.Cleanup.max_owners;
         if (targets.len > owner_limit) return error.SqlProgramLimitExceeded;
         if (self.local_read_source == null and self.distributed_router == null) return error.SqlStatementSnapshotRequired;
-        const opts: db_mod.types.ScanOptions = .{ .cancellation = cancellation, .execution_deadline_ns = deadline_ns };
+        const opts: db_mod.types.ScanOptions = .{ .cancellation = cancellation, .execution_deadline_ns = admission_ns };
         const join_budget = if (joined) |join| join.budget else table_router.RouteBudget{};
         const owned = try alloc.create(SnapshotCohort);
         errdefer alloc.destroy(owned);
@@ -5606,22 +5713,28 @@ pub const ProvisionedTableReadSource = struct {
                 if (join.groups.len > owner_limit or participants.items.len + cut.prepared.group_ids.len > owner_limit - join.groups.len) return error.SqlProgramLimitExceeded;
             }
             for (cut.prepared.group_ids, 0..) |group, group_index| {
+                const route_fence = cut.prepared.fenceAt(group_index, admission_ns, cancellation);
                 var route: table_router.GroupRoute = if (self.distributed_router) |router| blk: {
                     const timer = CaptureQueue.RouteTimer.begin(if (joined) |join| join.options.capture_turn else null, .lookup);
                     defer if (timer) |t| t.end();
-                    break :blk (try table_router.resolveCapturedGroupRoute(temp, self.catalog, router.withBudget(.fromRequest(opts)), cut.prepared.fenceAt(group_index, deadline_ns, cancellation), .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+                    const bounded = router.withBudget(.fromRequest(opts));
+                    if (redirects) |retry| break :blk try retry.resolve(temp, self.catalog, bounded, route_fence);
+                    break :blk (try table_router.resolveCapturedGroupRoute(temp, self.catalog, bounded, route_fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
                 } else .local;
                 errdefer route.deinit(temp);
-                if (consistency != .stale) try self.admitStatementParticipant(
+                if (consistency != .stale) self.admitStatementParticipant(
                     alloc,
                     route,
-                    cut.prepared.fenceAt(group_index, deadline_ns, cancellation),
+                    route_fence,
                     group,
                     target.table,
                     target.schema_version,
                     .{ .scan = .{ .from_key = "", .to_key = "", .opts = target_opts } },
-                    deadline_ns,
-                );
+                    admission_ns,
+                ) catch |err| {
+                    if (redirects) |retry| return retry.refusal(self.distributed_router, route_fence, route, err);
+                    return if (err == error.NotLeader) error.ReadUnavailable else err;
+                };
                 try participants.append(temp, .{ .cut = cut_index, .group = group_index, .route = route });
             }
         }
@@ -5635,7 +5748,7 @@ pub const ProvisionedTableReadSource = struct {
         } else {
             var wait_budget = self.catalog.budget(null);
             wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
-            if (wait_budget.deadlineFrom(.{ .deadline_ns = deadline_ns })) |deadline|
+            if (wait_budget.deadlineFrom(.{ .deadline_ns = admission_ns })) |deadline|
                 wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, deadline);
             const slots = try temp.alloc(JoinedAcquisition.sc.Fence, participants.items.len);
             while (true) {
@@ -5646,7 +5759,7 @@ pub const ProvisionedTableReadSource = struct {
                 // before waiting; ambiguous transport failures never replay.
                 var batch = JoinedAcquisition.sc.FenceBatch{ .slots = slots };
                 defer batch.release();
-                if (try self.tryCaptureSnapshotCohort(alloc, cuts, participants.items, opts, &batch, .{})) break;
+                if (try self.tryCaptureSnapshotCohort(alloc, cuts, participants.items, opts, &batch, .{}, redirects, deadline_ns)) break;
                 try wait_budget.sleepNs(std.time.ns_per_ms);
             }
         }
@@ -5663,7 +5776,7 @@ pub const ProvisionedTableReadSource = struct {
         return .{ .ptr = owned, .vtable = &.{ .renew = SnapshotCohort.renew, .contains_table = SnapshotCohort.containsTable, .open = SnapshotCohort.open, .open_guarded = SnapshotCohort.openGuarded, .graph_page = SnapshotCohort.graphPage, .close = SnapshotCohort.close } };
     }
 
-    fn finishRelationalStatement(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, retained: *RetainedStatementRead, deadlines: StatementDeadlines) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
+    fn finishRelationalStatement(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, retained: *RetainedStatementRead, deadlines: StatementDeadlines, redirects: *StatementRedirects) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
         const Fence = table_read_source.StatementReadFence;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -5720,7 +5833,7 @@ pub const ProvisionedTableReadSource = struct {
             const prepared = &retained.prepared[participant.scan_index];
             const group = prepared.group_ids[participant.group_index];
             route.* = if (self.distributed_router) |router|
-                (try table_router.resolveCapturedGroupRoute(temporary, self.catalog, router.withBudget(.fromRequest(input.opts)), prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), .prefer_leader)) orelse return error.GroupLeaderUnavailable
+                try redirects.resolve(temporary, self.catalog, router.withBudget(.fromRequest(input.opts)), prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation))
             else
                 .local;
             routed_count += 1;
@@ -5728,7 +5841,7 @@ pub const ProvisionedTableReadSource = struct {
                 const row_request = input.opts.relational_query orelse try record_reader.parseFromSliceLeaky(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .parse_numbers = false });
                 break :schema row_request.schema_version orelse return error.InvalidRetainedReadQuery;
             } else 0;
-            if (consistency != .stale) try self.admitStatementParticipant(
+            if (consistency != .stale) self.admitStatementParticipant(
                 alloc,
                 route.*,
                 prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation),
@@ -5737,7 +5850,7 @@ pub const ProvisionedTableReadSource = struct {
                 schema_version.*,
                 .{ .scan = .{ .from_key = input.from, .to_key = input.to, .opts = input.opts } },
                 input.opts.execution_deadline_ns,
-            );
+            ) catch |err| return redirects.refusal(self.distributed_router, prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), route.*, err);
         }
         const fences = try temporary.alloc(Fence, participants.items.len);
         var held: usize = 0;
@@ -5762,6 +5875,8 @@ pub const ProvisionedTableReadSource = struct {
                     // publication. Unwind this whole admission and rediscover
                     // the route under the original deadline. Only local lock
                     // contention is worth retrying against the same owner.
+                    if (err == error.NotLeader and consistency != .stale)
+                        return redirects.refusal(self.distributed_router, route_fence, owner_route, err);
                     if (err != error.ReadUnavailable or owner_route == .remote) return err;
                     // A frozen read-index capture can lose a tryLock or lag
                     // apply briefly. It has published no rows; release the
@@ -25497,6 +25612,71 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(u64, 7002), point.owner_proofs[0].fence.route.group_id);
             }
             try std.testing.expectEqual(@as(usize, 6), fixture.snapshot_closes);
+        }
+
+        test "retained read client SQL admission visits each voter once without replaying transport errors" {
+            const Fixture = struct {
+                fn local(_: *anyopaque) u64 {
+                    return 1;
+                }
+                fn status(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
+                    return .active;
+                }
+                fn members(_: *anyopaque, a: std.mem.Allocator, group: u64, _: table_router.RouteBudget) ![]u64 {
+                    try std.testing.expectEqual(7001, group);
+                    return a.dupe(u64, &.{ 3, 1, 2 });
+                }
+                fn endpoint(_: *anyopaque, a: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
+                    return try a.dupe(u8, "http://voter");
+                }
+            };
+            const a = std.testing.allocator;
+            const catalog = SingleGroupReadTestCatalog.iface();
+            var fixture: Fixture = .{};
+            const router: table_router.HostedGroupRouter = .{ .ptr = &fixture, .vtable = &.{
+                .local_node_id = Fixture.local,
+                .local_status = Fixture.status,
+                .node_base_uri = Fixture.endpoint,
+                .group_node_ids = Fixture.members,
+            } };
+            var redirects: ProvisionedTableReadSource.StatementRedirects = .{ .alloc = a };
+            defer redirects.deinit();
+            var first: table_router.GroupRoute = .{ .remote = .{ .node_id = 3, .base_uri = try a.dupe(u8, "http://stale") } };
+            defer first.deinit(a);
+            const fence: metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .table_id = 7,
+                .catalog_revision = 1,
+                .topology_epoch = 1,
+                .route = .{ .group_id = 7001, .range_id = 7001, .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 7001 } },
+            };
+            for ([_]anyerror{ error.Forbidden, error.RowPolicyDenied, error.Unauthorized, error.RetainedReadRestartRequired, error.Canceled, error.Timeout, error.ReadUnavailable }) |cause| {
+                try std.testing.expectEqual(cause, redirects.refusal(router, fence, first, cause));
+            }
+            var cancelled = fence;
+            var signal = std.atomic.Value(bool).init(true);
+            cancelled.admission_cancellation = .fromAtomic(&signal);
+            try std.testing.expectEqual(error.Canceled, redirects.refusal(router, cancelled, first, error.NotLeader));
+            try std.testing.expectEqual(0, redirects.rejected.count());
+            try std.testing.expect(!redirects.advanced(0, error.StatementOwnerDisplaced));
+            try std.testing.expectEqual(error.StatementOwnerDisplaced, redirects.refusal(router, fence, first, error.NotLeader));
+            try std.testing.expect(redirects.advanced(0, error.StatementOwnerDisplaced));
+            try std.testing.expect(!redirects.advanced(0, error.Canceled));
+            try std.testing.expect(!redirects.advanced(1, error.StatementOwnerDisplaced));
+            try std.testing.expectError(error.Canceled, redirects.resolve(a, catalog, router, cancelled));
+            var changed = fence;
+            changed.topology_epoch += 1;
+            try std.testing.expectError(error.TopologyChanged, redirects.resolve(a, catalog, router, changed));
+            var next = try redirects.resolve(a, catalog, router, fence);
+            defer next.deinit(a);
+            try std.testing.expect(next == .local);
+            try std.testing.expectEqual(error.StatementOwnerDisplaced, redirects.refusal(router, fence, next, error.NotLeader));
+            var last = try redirects.resolve(a, catalog, router, fence);
+            defer last.deinit(a);
+            try std.testing.expectEqual(2, last.remote.node_id);
+            try std.testing.expectEqual(error.StatementOwnerDisplaced, redirects.refusal(router, fence, last, error.NotLeader));
+            try std.testing.expectError(error.StatementPlacementExhausted, redirects.resolve(a, catalog, router, fence));
+            try std.testing.expectEqual(error.StatementPlacementExhausted, redirects.refusal(router, fence, first, error.NotLeader));
         }
 
         test "retained read client search cohort walks past a refused projection worker and a lagging voter" {
