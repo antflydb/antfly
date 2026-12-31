@@ -10201,7 +10201,7 @@ test "CUDA prefill-only Q8_0 projections held as BF16 are one dequantized copy o
     };
 }
 
-test "CUDA BF16-projection gated FFN keeps BF16 gate, up and product, and its pre-norm form adds the norm and residual" {
+test "CUDA BF16-projection gated FFN rounds its SiLU product to BF16 once, and its pre-norm form adds the norm and residual" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -10256,7 +10256,7 @@ test "CUDA BF16-projection gated FFN keeps BF16 gate, up and product, and its pr
     const got = try cb.toFloat32(plain, a);
     defer a.free(got);
     // F64 over the BF16 copies of the weights and the BF16 activation, the
-    // gate and up rows and their product rounded to BF16 as the kernels do.
+    // SiLU product rounded to BF16 as the kernel does.
     const bf16 = struct {
         fn round(value: f64) f64 {
             return @as(f32, @bitCast(@as(u32, f32ToBf16BitsRoundNearestEven(@floatCast(value))) << 16));
@@ -10272,8 +10272,6 @@ test "CUDA BF16-projection gated FFN keeps BF16 gate, up and product, and its pr
                 g += xv * bf16(dequantized[0][c * hidden + k]);
                 u += xv * bf16(dequantized[1][c * hidden + k]);
             }
-            g = bf16(g);
-            u = bf16(u);
             product[c] = bf16(g / (1 + @exp(-g)) * u);
         }
         for (0..hidden) |c| {
@@ -12794,11 +12792,13 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
 /// A several-row gated SiLU FFN over BF16 projections held for a
 /// prefill-only session (`q8_bf16_projections`): the gate and up GEMMs read
 /// one BF16 activation (the input's BF16 mirror, or one staging) and write
-/// BF16, the SiLU product reads and writes BF16, and the down GEMM reads that
-/// product directly with F32 output. The F32 route writes F32 gate and up
-/// rows, an F32 product and then stages the product to BF16 again: 14 bytes
-/// a row x intermediate value held against 6 here, and the extra passes over
-/// them. Plans every GEMM before any launch, so a decline runs nothing; every
+/// F32, the SiLU product reads them and writes BF16 (rounded once, as the
+/// staging of an F32 product would), and the down GEMM reads that product
+/// directly with F32 output. The separate route writes an F32 product and
+/// then stages it to BF16 again: 14 bytes a row x intermediate value held
+/// against 10 here, and one pass fewer. BF16 gate and up outputs (6 bytes)
+/// moved the 0.6B reranker's scores away from the F32 oracle (8 x 4k: max
+/// |d| 0.049 to 0.055). Plans every GEMM before any launch, so a decline runs nothing; every
 /// buffer comes from the ordinary allocator (the plan arena in a planned
 /// forward) in a fixed order. With a pre-norm (`preNormResidual`, the whole
 /// FFN sublayer) the RMS norm writes the BF16 activation itself and the down
@@ -12838,28 +12838,20 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         .{ .buffer = normed_bf16, .cast = false, .count = narrow_count }
     else
         try acquireBf16ActivationForCublasLt(self, input, rows, hidden, rows) orelse return null;
-    const wide_bytes = try checkedMul(wide_count, 2);
-    var gate_values = try allocDeviceBuffer(self, wide_bytes);
+    var gate_values = try allocDeviceBuffer(self, try checkedMul(wide_count, @sizeOf(f32)));
     defer releaseDeviceBuffer(self, &gate_values);
-    var up_values = try allocDeviceBuffer(self, wide_bytes);
+    var up_values = try allocDeviceBuffer(self, try checkedMul(wide_count, @sizeOf(f32)));
     defer releaseDeviceBuffer(self, &up_values);
-    var product = try allocDeviceBuffer(self, wide_bytes);
+    var product = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
     defer releaseDeviceBuffer(self, &product);
     var output = try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32)));
     var published = false;
     defer if (!published) releaseDeviceBuffer(self, &output);
     const blas = &self.cublaslt.?;
     const workspace = cublasLtWorkspace(self);
-    const wide_request = cublaslt_mod.CublasLt.DenseRequest{ .precision = .bf16, .output_precision = .bf16, .rows = rows, .in_dim = hidden, .out_dim = intermediate };
-    var gate_plan = blas.preflightUntunedDense(&self.ctx, wide_request, .{ .dst = gate_values, .input = activation.buffer, .weight = gate.buffer, .workspace = workspace }) catch |err| switch (err) {
-        error.CublasLtUnsupported => return null,
-        else => return err,
-    };
+    var gate_plan = try prepareBf16Projection(self, gate_values, activation.buffer, gate.buffer, workspace, rows, hidden, intermediate, false) orelse return null;
     defer gate_plan.deinit();
-    var up_plan = blas.preflightUntunedDense(&self.ctx, wide_request, .{ .dst = up_values, .input = activation.buffer, .weight = up.buffer, .workspace = workspace }) catch |err| switch (err) {
-        error.CublasLtUnsupported => return null,
-        else => return err,
-    };
+    var up_plan = try prepareBf16Projection(self, up_values, activation.buffer, up.buffer, workspace, rows, hidden, intermediate, false) orelse return null;
     defer up_plan.deinit();
     var down_plan: ?Bf16Projection = if (pre_norm == null) try prepareBf16Projection(self, output, product, down.buffer, workspace, rows, intermediate, hidden, false) orelse return null else null;
     defer if (down_plan) |*plan| plan.deinit();
@@ -12873,9 +12865,9 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         self.stats.launch_norm += 1;
         self.stats.launch_norm_rms += 1;
     } else try convertBf16ActivationForCublasLt(self, input, activation, rows);
-    try gate_plan.submit(&self.ctx);
-    try up_plan.submit(&self.ctx);
-    try self.lighton.activation.runSeparateBf16Inputs(&self.ctx, .{ product.ptr, gate_values.ptr, up_values.ptr }, @intCast(wide_count));
+    try gate_plan.submit(self);
+    try up_plan.submit(self);
+    try self.lighton.activation.runSeparate(&self.ctx, .{ product.ptr, gate_values.ptr, up_values.ptr }, @intCast(wide_count));
     if (down_plan) |*plan| try plan.submit(self) else try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, product, down.buffer, input.buffer, workspace, rows, intermediate, hidden);
     self.stats.launch_elementwise += 1;
     self.stats.bf16_cublaslt_linear_calls += 3;
