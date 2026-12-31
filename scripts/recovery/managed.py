@@ -422,7 +422,9 @@ def _collect(name, table, secret, reclaimed, deadline=None):
     check_nested_key_claims(active, TABLE_KEY_FIELDS)
     policy = table.policy()
     lifecycle.require_finished_rewrap(policy)
+    lifecycle.check_deadline(deadline)
     inventory = table.file_inventory(**auth)
+    lifecycle.check_deadline(deadline)
     if policy["policy"]["table_id"] != inventory["table_id"]:
         raise ValueError("managed table identity mismatch")
     previous = {}
@@ -455,7 +457,11 @@ def _collect(name, table, secret, reclaimed, deadline=None):
         details = {}
         if entry["presence"] == "file":
             lifecycle.check_deadline(deadline)
-            report = table.retired_key_dependencies(v, **auth)
+            # Each retained or cancelled file shares the original inspection
+            # deadline, including time already spent on older generations.
+            report = table.retired_key_dependencies(
+                v, **auth, **lifecycle._native_timeout(deadline)
+            )
             lifecycle.check_deadline(deadline)
             # Check the full native report before selecting the file and field
             # pair. A later verifier cannot see claims omitted by this step.
@@ -498,8 +504,9 @@ def _collect(name, table, secret, reclaimed, deadline=None):
         raise ValueError("incomplete managed inventory")
     # Authenticating the retained files can outlast a concurrent rewrap.
     # Do not combine descriptors from different cuts in a fleet receipt.
-    lifecycle.check_deadline(deadline)
-    lifecycle.confirm_inventory(table, secret, active, inventory, policy)
+    lifecycle.confirm_inventory(
+        table, secret, active, inventory, policy, deadline=deadline
+    )
     return dict(
         table_id=inventory["table_id"],
         version=current[0],
@@ -508,10 +515,13 @@ def _collect(name, table, secret, reclaimed, deadline=None):
     )
 
 
-def _catalog_names(db, secret):
+def _catalog_names(db, secret, *, deadline=None):
+    lifecycle.check_deadline(deadline)
     if lifecycle.migration_reservations(db, secret):
         raise ValueError("pending plaintext migration")
+    lifecycle.check_deadline(deadline)
     rows = db.list_tables()
+    lifecycle.check_deadline(deadline)
     if not isinstance(rows, (list, tuple)):
         raise ValueError("invalid managed table inventory")
     names = set()
@@ -579,7 +589,7 @@ def inspect(
     with lifecycle.open_offline(
         directory, mount or {}, options, secret, check_store
     ) as db:
-        names = _catalog_names(db, secret)
+        names = _catalog_names(db, secret, deadline=deadline)
         managed, ordinary = managed_table_inventory(
             dict(
                 tables=list(names.difference(ordinary_tables)),
@@ -603,7 +613,7 @@ def inspect(
         lifecycle.check_deadline(deadline)
         # The file walk cannot detect an ordinary table or a migration
         # reservation added while another table's predecessors were read.
-        if _catalog_names(db, secret) != names:
+        if _catalog_names(db, secret, deadline=deadline) != names:
             raise ValueError("managed table inventory changed during inspection")
     if not tables or approved:
         raise ValueError("missing managed table or unmatched reclaim approval")
