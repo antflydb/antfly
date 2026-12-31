@@ -2429,9 +2429,15 @@ pub fn appendPlannedCapturing(cb: *const ComputeBackend, plan: *plan_mod.PlanCom
         try pre.uploadPageIds();
         break :blk pre.page_ids;
     };
+    // The page fields of both groups' ranges move with the position: as
+    // step values, as `stepRowsPlannedHead` declares them, every append of
+    // one width follows one recording (each append re-recorded without
+    // them: the local layers' attention signature changed every time).
+    const full = try kv_append.stagedRange(.full);
+    const sliding = try kv_append.stagedRange(.sliding);
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        plan.beginStepWithExtra(appendKeyCapturing(rows, input == .rows, features != null), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
+        plan.beginStepWithExtra(appendKeyCapturing(rows, input == .rows, features != null), position, position + rows, &.{ position -| @as(usize, text.sliding_window_size), full.page_count, sliding.first_page, sliding.page_count });
         var forward = plan.backend();
         var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true, .features = features, .page_ids = page_ids };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
