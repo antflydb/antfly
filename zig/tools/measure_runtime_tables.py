@@ -44,7 +44,7 @@ def library_peak_mb(summary, mode):
     return f"{max(peaks) / 1_000_000:g}" if peaks else "cached or unavailable"
 
 
-def build(mode, shared, functions=False):
+def build(mode, shared, probe="table"):
     name = "shared" if shared else "local"
     command = [
         sys.executable,
@@ -63,8 +63,8 @@ def build(mode, shared, functions=False):
         "all",
         "-j3",
     ]
-    if functions:
-        command.append("-Dfunctions=true")
+    if probe != "table":
+        command.append(f"-D{probe}=true")
     start = time.monotonic()
     result = subprocess.run(
         command,
@@ -78,7 +78,6 @@ def build(mode, shared, functions=False):
         sys.exit(result.stdout)
     elapsed = time.monotonic() - start
     peak = library_peak_mb(result.stdout, mode)
-    probe = "functions" if functions else "table"
     dest = ROOT / ".zig-cache" / f"{probe}-probe-{mode}-{name}"
     shutil.copy2(ROOT / "zig-out/bin/table-probe", dest)
     print(
@@ -87,8 +86,8 @@ def build(mode, shared, functions=False):
     return dest
 
 
-def measure(mode, rounds, functions=False):
-    paths = [build(mode, flag, functions) for flag in (False, True)]
+def measure(mode, rounds, probe="table"):
+    paths = [build(mode, flag, probe) for flag in (False, True)]
     samples = [[], []]
     checksums = set()
     for i in range(rounds + 1):
@@ -126,10 +125,20 @@ def measure(mode, rounds, functions=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=31)
-    parser.add_argument("--functions", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--functions", dest="probe", action="store_const", const="functions")
+    group.add_argument("--aacplus", dest="probe", action="store_const", const="aacplus")
+    group.add_argument("--mp3", dest="probe", action="store_const", const="mp3")
+    parser.set_defaults(probe="table")
     args = parser.parse_args()
     if not 1 <= args.rounds <= 1000:
         parser.error("rounds must be in 1..1000")
-    print("Shared native functions" if args.functions else "Shared runtime tables")
+    titles = {
+        "aacplus": "Shared AAC decoder",
+        "functions": "Shared native functions",
+        "mp3": "Shared MP3 synthesis",
+        "table": "Shared runtime tables",
+    }
+    print(titles[args.probe])
     for mode in ("debug", "fast"):
-        measure(mode, args.rounds, args.functions)
+        measure(mode, args.rounds, args.probe)

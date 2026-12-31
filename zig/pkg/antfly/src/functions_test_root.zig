@@ -201,6 +201,28 @@ test "api query contract decision options preserve JSON keys, ordering and optio
     }
 }
 
+test "api query contract SQL volatile slots validate bounds and retain the frame result" {
+    const std = @import("std");
+    const sql = @import("antfly_local_sources").sql_scalar;
+    const a = std.testing.allocator;
+    for (std.meta.tags(sql.Function)) |id| {
+        if (id.advisoryEffect() != null) try std.testing.expect(id.volatility() == .@"volatile");
+    }
+    const ty: sql.Type = .{ .kind = .boolean, .element_type = .boolean };
+    var program = try sql.Program.fromTypedInstructions(a, &.{
+        .{ .type = ty, .operation = .{ .call = .{ .function = .fips_mode, .args = &.{} } } },
+    }, 0, ty, .{});
+    defer program.deinit();
+    try std.testing.expectError(error.InvalidSqlProgram, program.evaluate(a, &.{}, &.{}, .{ .volatile_values = &.{} }));
+    var slots = [_]?sql.Datum{null};
+    const limits: sql.EvalLimits = .{ .volatile_values = &slots };
+    try std.testing.expect(!(try program.evaluate(a, &.{}, &.{}, limits)).value.bool);
+    try std.testing.expect(!slots[0].?.value.bool);
+    slots[0] = sql.Datum.json(.{ .bool = true });
+    try std.testing.expect((try program.evaluate(a, &.{}, &.{}, limits)).value.bool);
+    try std.testing.expect(!(try program.evaluate(a, &.{}, &.{}, .{})).value.bool);
+}
+
 test "api query contract SQL builtin lookup preserves exact names and catalog rules" {
     const std = @import("std");
     const sql = @import("antfly_local_sources").sql_scalar;

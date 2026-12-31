@@ -892,6 +892,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         runtime_tables.linkLibrary(shared);
         b.step("runtime-tables", "Compile shared Unicode and AAC tables").dependOn(&shared.step);
     }
+    resolver_mod.addImport("antfly_grapheme", regex_mod.import_table.get("antfly_grapheme").?);
     resolver_mod.addImport("antfly_matcher", matcher_mod);
     resolver_mod.addImport("antfly_hash", hash_mod);
     resolver_mod.addImport("antfly_platform", platform_mod);

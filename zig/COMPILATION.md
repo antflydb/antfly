@@ -596,6 +596,23 @@ Only units built together with the same Zig toolchain and target may use these
 interfaces. This includes the borrowed array of Zig string slices. SQL ordinals
 are internal to the linked build. The caller retains TLS keys and session state.
 
+Run `python3 tools/measure_runtime_tables.py --aacplus` to compare five
+independent decoders with one shared implementation. Each unit decodes a
+complete HE-AAC or HE-AAC v2 stream and hashes the PCM and output format.
+On macOS and Linux the storage kernel supplies initialization, configuration
+and frame decoding to the API, distributed and serverless archives. The
+standalone maintenance fixture supplies them when linking the API alone.
+The caller retains the decoder state, scratch memory, work checks and sink.
+The hidden interface uses the codec's C-layout state and integer results.
+Standalone audio builds and other targets keep their local implementation.
+
+Run `python3 tools/measure_runtime_tables.py --mp3` for the corresponding
+mono and stereo synthesis comparison. This probe feeds synthetic subband
+values through independent filter histories and checks both PCM and final
+history. The same native units that share AAC also share MP3 synthesis
+except in Linux Fast builds, where local calls measured 3% faster.
+Callers check dimensions before passing fixed-size sample arrays.
+
 The following measurements predate compile-time stripping of the server.
 The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)

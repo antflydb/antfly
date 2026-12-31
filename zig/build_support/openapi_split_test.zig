@@ -114,3 +114,58 @@ test "generated server readers agree with standard decoding on owned request bod
     }
     try std.testing.expectError(error.MissingField, usermgr_server.server.parseCreateUserBody(a, "{}"));
 }
+
+test "generated readers preserve absent, null, duplicate and missing fields" {
+    const a = std.testing.allocator;
+    const types = @import("antfly_admin_openapi").types;
+    const raw =
+        \\{"required_lsn":null,"metadata_applied_lsn":12}
+    ;
+    const source = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer source.deinit();
+    const scanned = try std.json.parseFromSlice(types.ReadCheckRequest, a, raw, .{});
+    defer scanned.deinit();
+    const parsed = try std.json.parseFromValue(types.ReadCheckRequest, a, source.value, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(scanned.value, parsed.value);
+    try std.testing.expect(scanned.value.consistency == null);
+    try std.testing.expect(scanned.value.required_lsn == .null_value);
+    try std.testing.expect(scanned.value.required_metadata_lsn == .absent);
+    try std.testing.expectEqual(12, scanned.value.metadata_applied_lsn.value);
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(types.StandbySyncPolicy, a, "{}", .{}));
+    try std.testing.expectError(error.MissingField, std.json.parseFromValue(types.StandbySyncPolicy, a, .{ .object = .{} }, .{}));
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(types.ReadCheckRequest, a,
+        \\{"required_lsn":1,"required_lsn":null}
+    , .{}));
+}
+
+test "wide generated object indexes preserve unknown keys, duplicates and null checks" {
+    const a = std.testing.allocator;
+    const T = public.VectorSourceStorageStatus;
+    // These two real keys and the unknown typo have the same length,
+    // first and last bytes. All three start at the same index bucket.
+    const raw =
+        \\{"collection_max_setup_ns":1,"checkpoint_receipt_hits":2,"checkpoint_receipt_hats":9,"unresolved_primary_commits":8,"":{"unknown":true},"directory_publications":3,"wal_bytes_written":7}
+    ;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const parsed = try std.json.parseFromSlice(T, a, raw, opts);
+    defer parsed.deinit();
+    const tree = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer tree.deinit();
+    const from_tree = try std.json.parseFromValue(T, a, tree.value, opts);
+    defer from_tree.deinit();
+    try std.testing.expectEqualDeep(parsed.value, from_tree.value);
+    try std.testing.expectEqual(1, parsed.value.collection_max_setup_ns.?);
+    try std.testing.expectEqual(2, parsed.value.checkpoint_receipt_hits.?);
+    try std.testing.expectEqual(8, parsed.value.unresolved_primary_commits.?);
+    try std.testing.expectEqual(3, parsed.value.directory_publications.?);
+    try std.testing.expectEqual(7, parsed.value.wal_bytes_written.?);
+    try std.testing.expectError(error.UnknownField, std.json.parseFromValue(T, a, tree.value, .{}));
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(T, a, raw, .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(T, a,
+        \\{"directory_publications":null}
+    , .{}));
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(T, a,
+        \\{"wal_bytes_written":1,"wal_bytes_written":2}
+    , .{}));
+}
