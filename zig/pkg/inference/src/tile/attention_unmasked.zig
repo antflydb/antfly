@@ -109,6 +109,27 @@ pub fn tilesLong(comptime head_dim: u32, comptime input: LongInput) attention.At
     return d;
 }
 
+/// `tilesLong` over F32 queries and output with F16 key and value buffers
+/// (the caller rounds K and V to F16 with `__float2half_rn`, the rounding
+/// the F32 tiles apply when they stage them): four warps of two 16-row
+/// tiles (128 queries a block, so two blocks share an SM), and each next
+/// key tile is copied to shared memory with `cp.async` while the current
+/// one is multiplied. Every row's arithmetic is `tilesLong(.f32)`'s, so the
+/// output bits are the same. On a GB10 at 65,536 rows, width 64 x 16 heads
+/// (the LightOnOCR-3 4B tower): 235 to 208 ms.
+pub fn tilesLongF16Kv(comptime head_dim: u32) attention.Attention {
+    var d = tilesLong(head_dim, .f32);
+    d.name = @import("std").fmt.comptimePrint("antfly_attention_tiles_long_f16kv_d{d}_token_major", .{head_dim});
+    d.storage.k = .f16;
+    d.storage.v = .f16;
+    d.schedule.matrix_tile.query_rows = 128;
+    d.schedule.matrix_tile.warps = 4;
+    d.schedule.matrix_tile.async_copy = true;
+    return d;
+}
+
+pub const tile_long_f16kv_widths = [_]u32{64};
+
 pub const tile_long_widths = [_]u32{ 64, 72 };
 /// Sequences of this many keys or more take `tilesLong` (shorter ones keep
 /// the `tiles`/`tilesBf16` schedules and their bits).
@@ -128,6 +149,10 @@ pub const tiles_source = blk: {
         const desc = tilesLong(w, input);
         s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
     };
+    for (tile_long_f16kv_widths) |w| {
+        const desc = tilesLongF16Kv(w);
+        s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
+    }
     break :blk s;
 };
 

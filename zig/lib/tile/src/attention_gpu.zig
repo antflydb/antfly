@@ -1085,7 +1085,7 @@ fn renderMatrixWarpRowsStaged(comptime att: Attention, comptime d: Dialect) []co
     s = s ++ fmt("    float o[{d}][{d}][4];\n    float m[{d}][2], l[{d}][2];\n", .{ R, NO, R, R });
     s = s ++ fmt("    #pragma unroll\n    for (unsigned int w = 0u; w < {d}u; ++w) {{\n        m[w][0] = m[w][1] = (-INFINITY);\n        l[w][0] = l[w][1] = 0.0f;\n", .{R});
     s = s ++ fmt("        #pragma unroll\n        for (unsigned int i = 0u; i < {d}u; ++i) o[w][i][0] = o[w][i][1] = o[w][i][2] = o[w][i][3] = 0.0f;\n    }}\n", .{NO});
-    s = s ++ fmt("    {s} rk[{d}];\n    {s} rv[{d}];\n", .{ cudaRaw4(att.storage.k), PER, cudaRaw4(att.storage.v), PER });
+    if (!m.async_copy) s = s ++ fmt("    {s} rk[{d}];\n    {s} rv[{d}];\n", .{ cudaRaw4(att.storage.k), PER, cudaRaw4(att.storage.v), PER });
     // Staging: element group i = tid + j * T is key row i / (DP / 4),
     // columns (i % (DP / 4)) * 4 .. + 3.
     const fetch = struct {
@@ -1108,11 +1108,34 @@ fn renderMatrixWarpRowsStaged(comptime att: Attention, comptime d: Dialect) []co
             return t;
         }
     }.f;
-    if (m.prefetch) {
+    // `async_copy`: 16-byte groups i = tid + j * T, key row i / (DP / 8),
+    // columns (i % (DP / 8)) * 8 .. + 7, zero-filled where `ok` is false.
+    const copy = struct {
+        fn f(comptime key0: []const u8, comptime base: []const u8) []const u8 {
+            const XX = Exprs(att, .{ .lang = .cuda });
+            const G = KT * DP / 8 / T;
+            var t: []const u8 = fmt("        #pragma unroll\n        for (unsigned int j = 0u; j < {d}u; ++j) {{\n", .{G});
+            t = t ++ fmt("            const unsigned int i = tid + j * {d}u, row = i / {d}u, col = (i % {d}u) * 8u, key = {s} + row;\n", .{ T, DP / 8, DP / 8, key0 });
+            t = t ++ "            const bool ok = key < k_len" ++ XX.keyPadding(XX.krow("key")) ++ ";\n";
+            t = t ++ fmt("            const unsigned int sk = (unsigned int)__cvta_generic_to_shared((half *)(antfly_attention_smem + {s}) + row * {d}u + col), sv = sk + {d}u, bytes = ok ? 16u : 0u;\n", .{ base, KP, L.v });
+            t = t ++ "            const half *gk = ok ? k + " ++ XX.kIdx("key", "col") ++ " : k;\n";
+            t = t ++ "            const half *gv = ok ? v + " ++ XX.vIdx("key", "col") ++ " : v;\n";
+            t = t ++ "            asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\\n\" :: \"r\"(sk), \"l\"(gk), \"r\"(bytes));\n";
+            t = t ++ "            asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\\n\" :: \"r\"(sv), \"l\"(gv), \"r\"(bytes));\n        }\n";
+            return t ++ "        asm volatile(\"cp.async.commit_group;\\n\" ::);\n";
+        }
+    }.f;
+    if (m.async_copy) {
+        s = s ++ "    {\n        const unsigned int key0 = 0u;\n" ++ copy("key0", "0u") ++ "        asm volatile(\"cp.async.wait_group 0;\\n\" ::);\n    }\n    __syncthreads();\n    unsigned int buf = 0u;\n";
+    } else if (m.prefetch) {
         s = s ++ "    {\n        const unsigned int key0 = 0u;\n" ++ fetch("key0") ++ put("0u") ++ "    }\n    __syncthreads();\n    unsigned int buf = 0u;\n";
     }
     s = s ++ fmt("    for (unsigned int key0 = 0u; key0 < k_len; key0 += {d}u) {{\n        const bool more = key0 + {d}u < k_len;\n", .{ KT, KT });
-    if (m.prefetch) {
+    if (m.async_copy) {
+        // The other buffer was last read before the previous tile's barrier.
+        s = s ++ "        if (more) {\n" ++ copy(fmt("(key0 + {d}u)", .{KT}), fmt("(buf ^ 1u) * {d}u", .{pair_bytes})) ++ "        }\n";
+        s = s ++ fmt("        const half *ks = (const half *)(antfly_attention_smem + buf * {d}u);\n        const half *vt = (const half *)(antfly_attention_smem + buf * {d}u + {d}u);\n", .{ pair_bytes, pair_bytes, L.v });
+    } else if (m.prefetch) {
         s = s ++ "        if (more) {\n" ++ fetch(fmt("(key0 + {d}u)", .{KT})) ++ "        }\n";
         s = s ++ fmt("        const half *ks = (const half *)(antfly_attention_smem + buf * {d}u);\n        const half *vt = (const half *)(antfly_attention_smem + buf * {d}u + {d}u);\n", .{ pair_bytes, pair_bytes, L.v });
     } else {
@@ -1176,7 +1199,9 @@ fn renderMatrixWarpRowsStaged(comptime att: Attention, comptime d: Dialect) []co
         s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", fmt("o[w][{d}u][", .{NO - 1}) }, .{ "A[", "pa[w][step][" }, .{ "B0", "b0" }, .{ "B1", "b1" } }) ++ "\n                }\n            }\n";
     }
     s = s ++ "        }\n";
-    if (m.prefetch) {
+    if (m.async_copy) {
+        s = s ++ "        if (more) {\n            asm volatile(\"cp.async.wait_group 0;\\n\" ::);\n            buf ^= 1u;\n            __syncthreads();\n        }\n";
+    } else if (m.prefetch) {
         s = s ++ "        if (more) {\n" ++ put(fmt("(buf ^ 1u) * {d}u", .{pair_bytes})) ++ "            buf ^= 1u;\n            __syncthreads();\n        }\n";
     }
     s = s ++ "    }\n";

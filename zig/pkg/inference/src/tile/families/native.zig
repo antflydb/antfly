@@ -322,6 +322,8 @@ pub const regions = r.regions(&.{
     r.shared(r.encodedMetalSourceFamily("tensor.layout.abi", program.render(@embedFile("native/metal/tensor_layout_abi.m"), layout_bindings.metal_abi)), &.{ .{ .operation = "layout.windows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "token-major pack/unpack; padded zero fill", .source_index = 2, .export_name = "antfly_florence_window_pack_f32" }, .{ .operation = "layout.windows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "token-major pack/unpack; padded zero fill", .source_index = 3, .export_name = "antfly_florence_window_unpack_f32" } }),
     // Append a separate family to preserve historical rotary region keys.
     r.cudaSourceFamily("reduce.rotary.axis.bf16_values_f32", @import("native/cuda_reduce_rope.zig").bf16_source),
+    r.cudaSourceFamily("reduce.rotary.split_qkv_f16kv", @import("native/cuda_reduce_rope.zig").split_rotary_qkv_source),
+    r.cudaSourceFamily("tensor.layout.widen_f16_f32", @import("native/cuda_reduce_rope.zig").widen_f16_source),
     // Appended source policies preserve every historical family/region key.
     // Preserve the live region keys after retiring the unused F32-storage .0.
     r.cudaFamily("attention.prefix.bf16.1", struct {

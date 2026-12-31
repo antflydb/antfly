@@ -2226,6 +2226,7 @@ pub const KernelModule = struct {
     attention_tiles_long_bf16_d64_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_f16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_bf16_d72_token_major: driver_mod.CUfunction = null,
+    attention_tiles_long_f16kv_d64_token_major: driver_mod.CUfunction = null,
     attention_tiles_shared_ready: u16 = 0,
     /// Generated from `tile/attention_unmasked.zig` window and register tiles.
     attention_window_tiles_f16_d64: driver_mod.CUfunction = null,
@@ -2261,6 +2262,8 @@ pub const KernelModule = struct {
     qwen3vl_mrope_f32: driver_mod.CUfunction = null,
     rotary_axis_bf16_values_f32: driver_mod.CUfunction = null,
     qwen3vl_vision_rope_f32: driver_mod.CUfunction = null,
+    split_rotary_qkv_f16kv_f32: driver_mod.CUfunction = null,
+    widen_f16_f32: driver_mod.CUfunction = null,
     rope_decode_scalars_f32: driver_mod.CUfunction = null,
     decode_scalars_advance: driver_mod.CUfunction = null,
     rope_scaled_f32: driver_mod.CUfunction = null,
@@ -8254,6 +8257,32 @@ pub const KernelModule = struct {
         return self.launchAttentionTiles(.bf16, ctx, dst, q, k, v, mask, batch, seq, heads, dim, head_major, scale);
     }
 
+    /// The long F32 tiles over F16 key and value buffers
+    /// (`attention_unmasked.tilesLongF16Kv`): token-major F32 Q and output,
+    /// K and V already rounded to F16 (`launchF32ToF16`), the same output
+    /// bits as `launchAttentionTilesF16` at `tile_long_min_keys` keys or
+    /// more. Returns false when no kernel serves the shape.
+    pub fn launchAttentionTilesLongF16Kv(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, scale: f32) driver_mod.Error!bool {
+        if (batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
+        if (ctx.info.compute_major < 8 or seq < attention_unmasked.tile_long_min_keys) return false;
+        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
+        try checkRawBytes(dst, count * 4);
+        try checkRawBytes(q, count * 4);
+        try checkRawBytes(k, count * 2);
+        try checkRawBytes(v, count * 2);
+        if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
+        // `cp.async` copies 16-byte groups.
+        if (k.ptr % 16 != 0 or v.ptr % 16 != 0) return false;
+        inline for (attention_unmasked.tile_long_f16kv_widths) |width| {
+            if (dim == width) {
+                const desc = comptime attention_unmasked.tilesLongF16Kv(width);
+                const function = @field(self, desc.name["antfly_".len..]) orelse return false;
+                return self.launchAttentionTilesKernel(desc, function, null, ctx, dst, q, k, v, mask, batch, seq, heads, dim, scale);
+            }
+        }
+        return false;
+    }
+
     fn launchAttentionTiles(self: *KernelModule, comptime input: enum { f32, bf16 }, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, scale: f32) driver_mod.Error!bool {
         if (batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
         // The flash rows use sm_80 mma.sync; older devices keep the F32 kernels.
@@ -9119,6 +9148,37 @@ pub const KernelModule = struct {
 
         var arguments: launch_abi.ArgumentsFor("ROTARY_AXIS_BF16_VALUES_F32") = .{ .dst = dst.ptr, .input = input.ptr, .positions = positions.ptr, .total_chunks = try toU32(total_chunks), .token_count = try toU32(token_count), .chunks_per_token = try toU32(chunks_per_token), .head_dim = try toU32(head_dim), .theta = theta, .freq_scale = freq_scale, .section_height = sections[1], .section_width = sections[2] };
         var params = launch_abi.fieldsFor("ROTARY_AXIS_BF16_VALUES_F32", &arguments);
+        try launch1d(function, ctx, count, &params);
+    }
+
+    /// Packed `[rows, 3 * hidden]` Q/K/V rows to rotated F32 Q and F16 K and
+    /// V (`antfly_split_rotary_qkv_f16kv_f32`): Q's bits are
+    /// `launchQwen3VlVisionRopeF32` of the split Q plane, K and V those of
+    /// the rotated K and the V plane rounded with `__float2half_rn`.
+    pub fn launchSplitRotaryQkvF16Kv(self: *KernelModule, ctx: *context_mod.CudaContext, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, positions: buffer_mod.DeviceBuffer, rows: usize, hidden: usize, head_dim: usize, theta: f32) driver_mod.Error!void {
+        const function = self.split_rotary_qkv_f16kv_f32 orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or head_dim == 0 or head_dim % 4 != 0 or hidden % head_dim != 0 or !(theta > 0)) return error.InvalidCudaState;
+        const count = try checkedTensorElements(rows, hidden);
+        const packed_count = try checkedTensorElements(count, 3);
+        _ = try toU32(packed_count);
+        try checkBytes(q, count);
+        try checkRawBytes(k, count * 2);
+        try checkRawBytes(v, count * 2);
+        try checkBytes(input, packed_count);
+        try checkRawBytes(positions, try checkedTensorElements(try checkedTensorElements(2, rows), @sizeOf(u32)));
+        var arguments: launch_abi.ArgumentsFor("SPLIT_ROTARY_QKV_F16KV") = .{ .q = q.ptr, .k = k.ptr, .v = v.ptr, .input = input.ptr, .positions = positions.ptr, .rows = try toU32(rows), .hidden = try toU32(hidden), .head_dim = try toU32(head_dim), .theta = theta };
+        var params = launch_abi.fieldsFor("SPLIT_ROTARY_QKV_F16KV", &arguments);
+        try launch1d(function, ctx, count, &params);
+    }
+
+    /// Exact F16 to F32 (`antfly_widen_f16_f32`).
+    pub fn launchWidenF16F32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, count: usize) driver_mod.Error!void {
+        const function = self.widen_f16_f32 orelse return error.CudaKernelUnavailable;
+        try checkBytes(dst, count);
+        try checkRawBytes(input, try checkedTensorElements(count, 2));
+        if (count == 0) return;
+        var arguments: launch_abi.ArgumentsFor("WIDEN_F16_F32") = .{ .dst = dst.ptr, .input = input.ptr, .count = try toU32(count) };
+        var params = launch_abi.fieldsFor("WIDEN_F16_F32", &arguments);
         try launch1d(function, ctx, count, &params);
     }
 

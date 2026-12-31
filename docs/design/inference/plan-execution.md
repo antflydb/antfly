@@ -24482,3 +24482,263 @@ one-row projections; the short-prompt decode gap to llama.cpp (264 against
 - Q8_0 one-copy layout and warm Q8_0/F32 comparison.
 - Whisper native F16/BF16 encoder weights; Gemma 4 vision tower and Qwen3
   reranker planned defaults on native: not started.
+## LightOnOCR-3 on CUDA: the vision tower's attention over F16 keys and values, and the Metal reader against llama.cpp, 2026-12-31
+
+### The 16 Mpx page's first token, measured again
+
+The previous section put 101.7 s of the 4B page's first token in the vision
+tower's attention, run by `antfly_qwen3vl_vision_attention_tc_bf16_m32n16`.
+That was the plan-2106-locr3 tree. The merged plan-2106 head (a7bcfd16a7)
+also carries the Qwen3-VL reranker branch, whose 9d8299b531 sends vision
+attention over pages of one geometry to the lib/tile F16 flash tiles (the
+long schedule from 2,048 keys) before the m32n16 kernel. LightOnOCR-3's
+F32 tower takes that route too (`sdpaUnmaskedVisionTensorCore`). On
+a7bcfd16a7 (glowworm, GB10, ReleaseFast, exclusive lane, quiet GPU):
+
+| 4B, 16,384-row page | a7bcfd16a7 | locr3 r4 (previous section) | vLLM 0.35 |
+|---|---|---|---|
+| Tower alone (`gpt vision`, 65,536 patches) | 9.0 to 9.1 s | 101.7 s | |
+| First token | 13.6 / 13.8 s | 107.3 s | 8.1 / 8.7 s |
+| Full read (3,898 tokens) | 186.7 s | 279.4 s | 210.5 s |
+| Device peak | 12,856 MiB | 12,856 MiB | |
+
+The text is identical to r4's. The full read is now 11% faster than vLLM;
+the first token is still 1.6 times vLLM's. The 0.8B page reads its first
+token in 4.8 s (r4: 39.3 s).
+
+`ANTFLY_QWEN3VL_HOST_TIMING=1` splits the 4B tower: 58 ms image decode,
+67 ms patchify, 160 to 210 ms patch embedding, 8.82 to 8.86 s for the 24
+blocks, 46 ms for the merger. A kernel harness on the same GPU (below)
+puts the blocks' attention at 233 to 238 ms a layer, 5.6 to 5.7 s for the
+tower (74 to 75 TFLOP/s; 4 x 65,536^2 x 64 x 16 = 17.6 TFLOP a layer).
+`mma.sync.m16n8k16` F16 with F32 accumulation peaks at 125 TFLOP/s on the
+GB10 (a register-only loop, 384 blocks). The first-token log's
+`cuda_prefill_profile_us` puts the 16 prompt chunks at about 4.2 s
+(bf16_projection 2.3 s, bf16_linear 0.77 s, attention 0.38 s, staging
+0.26 s).
+
+### F16 key/value long tiles
+
+The long F32 tiles (`tilesLong(64, .f32)`) read F32 keys and values and
+round each staged tile to F16 in every block: 256 query blocks a head each
+read the whole head's K and V as F32. A harness (the generated kernels
+copied verbatim, cudaEvent medians of 5) tried, at 65,536 rows x 16 heads
+of width 64:
+
+| Kernel | ms | TFLOP/s | Output against the F32 long tiles |
+|---|---|---|---|
+| F32 long tiles (production) | 233 to 238 | 74 to 75 | |
+| BF16 long tiles (BF16 Q/K/V) | 214 to 218 | 81 to 82 | other inputs |
+| F16 K/V, register prefetch, 8 warps | 220 | 80 | bit-identical |
+| F16 K/V, register prefetch, 4 warps | 252 | 70 | bit-identical |
+| F16 K/V, `cp.async` 2 stages, 8 warps | 216 to 218 | 81 | bit-identical |
+| F16 K/V, `cp.async` 2 stages, 4 warps | 208 to 213 | 83 to 85 | bit-identical |
+| F16 K/V, `cp.async` 3 or 4 stages, 4 warps | 259 to 271 | 65 to 68 | bit-identical |
+| F16 K/V, `cp.async` 3 or 4 stages, 8 warps | 216 to 234 | 75 to 82 | bit-identical |
+
+Halving the key/value bytes is most of the gain. `cp.async` frees the
+prefetch registers (234 instead of 254), so two four-warp blocks share an
+SM; three or four stages spill shared memory past two blocks.
+
+What changed:
+
+- `MatrixTile.async_copy` (lib/tile `attention.zig`, rendered in
+  `attention_gpu.zig` `renderMatrixWarpRowsStaged`): with `prefetch` over
+  F16 K/V buffers, the next key tile is copied global to shared memory with
+  `cp.async.cg` (16 bytes, zero-filled past the keys or at padded keys)
+  into the other buffer while the current one is multiplied. The staged
+  values and every row's arithmetic are the register prefetch's.
+- `attention_unmasked.tilesLongF16Kv(64)`
+  (`antfly_attention_tiles_long_f16kv_d64_token_major`): `tilesLong(64,
+  .f32)` with F16 K/V storage, 128 queries a block (4 warps of two 16-row
+  tiles) and `async_copy`.
+- `launchAttentionTilesLongF16Kv` and the tower route
+  (`launchLongTilesF16Kv` in `sdpaUnmaskedVisionTensorCore`): from 2,048
+  keys at width 64, K and V are rounded to F16 once into operation scratch
+  (`antfly_f32_to_f16`, `__float2half_rn`, the rounding the F32 tiles apply
+  to each staged tile) and the new tiles run. Shorter sequences, width 72
+  and the other callers of the F32 long tiles are unchanged.
+
+Output: bit-identical to the F32 long tiles. The harness compared all
+67,108,864 outputs at 65,536 x 16, 50,331,648 at 65,536 x 12 and a ragged
+4,100 x 12 (0 differing). A new CUDA test ("attention F16 key/value long
+tiles match the F32 long tiles bit for bit") checks 2,048 x 2 heads, two
+pages of 2,341 x 3 heads and 4,100 x 1 against the F32 long tiles (0
+differing bits) and the F64 oracle (bound 4e-3). The OCR text of every
+timed page is identical to the base's.
+
+The CUDA images were regenerated (CUDA 13.5.79 native code, 13.0.88 PTX,
+`regen-cuda-artifacts.sh --write --all` then `--check --all` on
+glowworm). The Q4_0 down q8_1 evidence is re-bound; its program is
+strict-identical on both images.
+
+### The fused vision split: F16 K and V without F32 planes
+
+The first route rounded K and V into operation scratch before the tiles.
+Its tower alone was faster (4B, 65,536 patches: 9.0 to 9.1 s to 8.2 s on the
+first pass and 6.7 s on the next two; 16,384 patches 666 to 671 to 631 ms;
+0.8B 2.71 to 2.53 s and 255 to 243 ms), and the served tower 9.86 to
+10.11 s to 9.24 to 9.35 s (`ANTFLY_QWEN3VL_HOST_TIMING=1`,
+interleaved arms, first token 14.26 to 14.84 s to 13.53 to 14.04 s). But
+the scratch raised the 0.8B device peak from 4,773 to 5,133 MiB (4B 12,812
+to 12,990), past vLLM's fair 4,180 by 23%.
+
+CUDA had no `splitRotaryQkv`, so the tower split the packed Q/K/V
+(`splitLastDim3`) and rotated Q and K (`visionRope`) as three F32 planes.
+`splitRotaryQkvF16Kv` (`antfly_split_rotary_qkv_f16kv_f32`, a
+`reduce.rotary.split_qkv_f16kv` source family next to the vision rope)
+does it in one pass: rotated F32 Q with `antfly_qwen3vl_vision_rope_f32`'s
+expressions, K rotated then rounded to F16, V rounded to F16. The
+attention entry takes F16 K and V straight to the F16 key/value tiles; a
+shape they decline (pages packed shorter than 2,048 keys) widens K and V
+(`antfly_widen_f16_f32`, exact) and takes the F32 routes. The split
+declines below 2,048 rows and at widths other than 64, where the F32 split
+and rope run as before. The separate cast route is gone, so F32 K and V
+reach only the F32 long tiles.
+
+A new CUDA test ("CUDA fused vision split gives the split, rope and F16
+rounding bits and the same attention") checks, at 2,112 rows x 3 heads,
+that Q is bit-identical to split + `visionRope`, that K and V equal the
+rotated K and V rounded by `antfly_f32_to_f16`, that attention over the F16
+planes is bit-identical to the F32 long tiles over the F32 planes, and that
+three packed pages of 704 rows (widened) serve.
+
+### Served pages against the base and vLLM
+
+glowworm (GB10), ReleaseFast, exclusive lane, both servers of a round
+started on a quiet GPU and no other user's process on the GPU during any
+arm (sampled every 0.5 s; arms that overlapped one were rerun), base
+(a7bcfd16a7) and new (the head) interleaved twice. Seconds; first tokens
+are the two requests of each round (round 1, round 2), all planned (tower
+plan, planned prompt chunks, planned decode steps); vLLM 0.35 (FlashInfer,
+TORCH_SDPA encoder attention, prefix caching off) ran the same pages in the
+same session.
+
+LightOnOCR-3 4B:
+
+| Page | Base, first token | New, first token | vLLM, first token | Base full read | New full read | vLLM full read |
+|---|---|---|---|---|---|---|
+| 1,024 rows | 0.36 to 0.38 | 0.34 to 0.36 | 0.22 / 0.24 | 21.68 | 21.60 | 27.01 |
+| dense 4,096 | 1.76 to 1.81 | 1.67 to 1.70 | 1.11 / 1.30 | | | |
+| 8,160 | 4.53 to 4.86 | 3.88 to 3.90 | 2.71 / 2.73 | | | |
+| 16,384 | 13.64 to 14.32 | 11.93 to 12.69 | 8.06 / 8.31 | 186.31 | 185.60 | 222.54 (another user's job overlapped; 210.5 on 2026-12-31 r4) |
+
+LightOnOCR-3 0.8B:
+
+| Page | Base, first token | New, first token | vLLM, first token | Base full read | New full read | vLLM full read |
+|---|---|---|---|---|---|---|
+| 1,024 rows | 0.13 to 0.15 | 0.13 | 0.08 / 0.09 | 4.85 | 4.83 | 5.16 |
+| dense 4,096 | 0.62 to 0.66 | 0.59 to 0.62 | 0.39 / 0.44 | 66.85 (7,210 tokens) | 66.90 | 72.97 (7,203) |
+| 8,160 | 1.46 to 1.50 | 1.35 to 1.38 | 1.09 / 1.23 | | | |
+| 16,384 | 4.81 to 4.85 | 4.39 to 4.47 | 3.25 / 3.94 | 45.04 | 44.68 | 43.26 |
+
+The text of every full read is identical between base and new, and equal
+to vLLM's on the 1,024 and 16,384-row pages of both models. The tower's
+projected rows (`gpt vision` `rows_sha256`) are identical between base and
+new on all four pages of both models. The dense 8,160 page needs more than
+8,192 output tokens in every runtime and was timed to its first token only.
+
+Device peak (MiB, the server's processes, sampled every 0.5 s): 4B 12,812
+base, 12,571 to 12,614 new; 0.8B 4,773 base, 4,824 new (the F16 planes of
+the 0.8B's 12 heads at 65,536 rows outlive the split by one op). vLLM at
+`--gpu-memory-utilization 0.45` holds 56 GB; its fair figure for the 0.8B
+full-size page was 4,180 MiB (2026-12-27), so the 0.8B is 15% above it;
+the 4B fair figure was not measured.
+
+The tower alone (`gpt vision`, three passes, MiB not tracked), seconds:
+
+| Page | 4B base | 4B new | 0.8B base | 0.8B new |
+|---|---|---|---|---|
+| 1,024 rows (4,096 patches) | 0.102 to 0.106 | 0.085 to 0.088 | 0.038 to 0.039 | 0.033 to 0.035 |
+| dense 4,096 (16,384) | 0.67 to 1.06 | 0.57 to 0.64 | 0.256 to 0.258 | 0.225 to 0.226 |
+| 8,160 (32,640) | 2.09 to 2.81 | 1.80 to 1.92 | 0.81 | 0.71 |
+| 16,384 (65,536) | 9.23 to 9.25 | 6.30 to 7.87 | 2.83 to 3.34, median 2.85 | 2.49 to 3.06, median 2.64 |
+
+The 0.8B 16 Mpx row is six passes in two interleaved rounds per arm; its
+passes split into two levels about 0.5 s apart in both builds. The 4B's 16
+Mpx tower drops by 2.9 s once warm, more than the attention
+(0.53 s) and the split (one pass instead of three over 805 MB planes)
+account for. The first pass is 7.87 s: the larger saving comes from the
+three F32 planes of 268 MB no longer being allocated and freed per layer
+(inferred; the CUDA temporary cache and the tower's unframed segments,
+`device_arena = false`, were not profiled further).
+
+### The Metal reader against llama.cpp
+
+wolfspider (M4 Max, 36 GB), ReleaseFast of a7bcfd16a7, warm server, one page
+at a time, two first-token requests per page after a warm-up, under the
+host's GPU lock with no build running (`mac-build-slot.sh --timing`).
+`ANTFLY_INFERENCE_PLAN_STATS=1` shows the whole read on plans: the tower
+(`plannedTower`, one forward per geometry), the prompt chunks over the
+recurrent slot pair and the decode steps. Their segments still break at
+host-visible entries (`toFloat32`, `addScalar`, `gatedDeltaStep`,
+`cacheAppendAttention`, `gatedFfnNoBias`, `mrope`, `cloneTensorShape`),
+which run eagerly between recorded segments; that is the remaining
+non-plan work on Metal.
+
+llama.cpp v1.2.0 (Metal) runs the 0.8B Q8_0 GGUF with its F16 mmproj
+(`qwen3vl_merger`, `qwen35`). Two things limit the comparison:
+
+- llama.cpp caps an image at 2,116 tokens by default (`image max tokens is
+  capped to 2116`), so the dense 4,096 and 16,384-row pages read as 2,128
+  prompt tokens and loop to the 8,192-token limit. Only the 1,024-row page
+  is the same input.
+- Our server refuses the same GGUF for `read` (400 `INCOMPATIBLE_MODEL`,
+  "the current decoder path is known to be missing, unsafe, or to produce
+  unusable output"), so our row is the BF16 checkpoint against llama.cpp's
+  Q8_0.
+
+| 0.8B page | Ours, BF16 (planned) | llama.cpp, Q8_0 |
+|---|---|---|
+| 1,024 rows, first token | 0.306 / 0.307 s | 0.332 / 0.332 s (prompt only) |
+| 1,024 rows, full read | 3.64 s, 540 tokens | 2.48 s, 527 tokens |
+| decode | 164 tok/s | 246 tok/s |
+| dense 4,096, first token | 1.96 / 1.97 s (4,110 rows) | 0.94 to 1.22 s (resized, 2,128) |
+| 16,384 rows, first token | 20.44 s (16,398 rows) | 0.98 s (resized, 2,128) |
+
+The first token at the same input is 8% ahead of llama.cpp. The decode is
+behind by the weight bytes: BF16 reads twice the bytes of Q8_0 per token
+and the step is bandwidth-bound. Closing it needs the LightOnOCR-3 GGUF
+read path (Q8_0 Qwen 3.5 decode on Metal), which the server declines
+today; that is not a small change and was not attempted. Against PyTorch
+MPS in BF16 (the like-for-like reference, 2026-12-27) the planned reader
+was already 9 to 26% ahead.
+
+### Kernels kept
+
+`antfly_qwen3vl_vision_attention_tc_bf16_m32n16` is not deleted: it is the
+EmbeddingGemma 2 vision tower's qualified native attention
+(`sdpaEmbeddingGemma2Vision`) and the fallback for shapes the tiles
+decline. The F32 long tiles (`tilesLong(64/72, .f32)`) still serve every other
+`launchAttentionTilesF16` caller (width 72, the BERT encoders, the query
+tiles and the tower when the fused split declines).
+
+### Not done
+
+- The first token is still behind vLLM at every page size: 4B 1.5 to 1.6
+  times (16 Mpx 12.3 against 8.2 s), 0.8B 1.2 to 1.6 times. The full read
+  is ahead on the 4B (16% at 16 Mpx, 20% at 1,024 rows) and level to 3%
+  behind on the 0.8B at 16 Mpx (44.7 against 43.3 s).
+- Where the 4B 16 Mpx first token goes now (inferred from the host timing
+  and the harness): tower about 7 to 8 s served (attention 5.1 s at 83
+  TFLOP/s, 66% of the 125 TFLOP/s MMA peak; the rest projections,
+  normalization and allocation), prompt chunks about 4.2 s (16 chunks of
+  1,024 rows; their BF16 projections run at about 42 TFLOP/s). The served
+  tower is 1 to 1.5 s slower than the same tower in `gpt vision`, and
+  passes of one binary vary by up to 1.5 s, which points at the CUDA
+  temporary cache under the tower's unframed, arena-less segments (owner:
+  the CUDA plan memory/replay agent).
+- A faster attention needs longer key tiles or more warps per SM (both
+  change the online-softmax order, so they need F64 requalification rather
+  than bit identity); `ex2.approx.ftz` was built into the harness but not
+  timed (the GPU queue timed the run out).
+- "attention tiles match the F64 oracle" fails its d32 case (8 x 510 rows,
+  padded keys: max error 1.675 against the 4e-3 bound) on the base binary
+  too (a7bcfd16a7); the d32 tiles are not changed here. Not investigated
+  (lib/tile attention owner).
+- The 0.8B device peak is 15% above vLLM's fair figure (4,824 against
+  4,180 MiB); the 4B's fair vLLM figure is unmeasured.
+- Metal: the GGUF (Q8_0) LightOnOCR-3 read path is declined by the server,
+  so the decode cannot match llama.cpp's Q8_0 bandwidth; segment breaks at
+  host-visible entries remain.
+- Concurrent planned page batching (task 3) was not started.

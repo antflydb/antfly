@@ -1013,6 +1013,22 @@ unsigned int log_softmax
     unsigned int output_rows
 
 
+#define ANTFLY_CUDA_SPLIT_ROTARY_QKV_F16KV_PARAMS \
+    float* q, \
+    unsigned short* k, \
+    unsigned short* v, \
+    const float* input, \
+    const unsigned int* positions, \
+    unsigned int rows, \
+    unsigned int hidden, \
+    unsigned int head_dim, \
+    float theta
+
+#define ANTFLY_CUDA_WIDEN_F16_F32_PARAMS \
+    float* dst, \
+    const unsigned short* input, \
+    unsigned int count
+
 #define ANTFLY_CUDA_ROTARY_AXIS_BF16_VALUES_F32_PARAMS \
     float* dst, \
     const float* input, \
