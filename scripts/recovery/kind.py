@@ -570,6 +570,65 @@ def volume_capture_digest(identity, row):
     )
 
 
+def volume_reopen(voter, rotations, auth_sha256):
+    """Commit the exact directory digests checked in the cold voter's pod."""
+    stores = {
+        row["store"]: row["envelope_sha256"]
+        for row in rotations
+        if row["voter"] == voter
+    }
+    if not stores:
+        raise ValueError("missing kind volume reopen inventory")
+    return dict(
+        version=1,
+        envelopes=1 + len(stores),
+        envelopes_sha256=canonical_json_sha256(
+            ["antfly/kind-volume-reopen/v1", voter, auth_sha256, stores]
+        ),
+    )
+
+
+def volume_restore_digest(report, row):
+    """Join the authenticated source to its replacement and recovery cut."""
+    voter = str(row["voter"])
+    # Catalog members have no shard cursors. The capture already binds each
+    # voter's rotation, store identities, original PVC, placement and binary.
+    return canonical_json_sha256(
+        [
+            "antfly/kind-volume-restore/v1",
+            row["capture_sha256"],
+            row["voter"],
+            row["restored_uid"],
+            row["restored_volume"],
+            row["restored_volume_uid"],
+            row["restored_path_sha256"],
+            row["restored_auth_sha256"],
+            row["reopened"],
+            report["restored_checkpoints"].get(voter),
+            report["post_restore_checkpoints"].get(voter),
+        ]
+    )
+
+
+_VOLUME_FIELDS = {
+    "voter",
+    "source_uid",
+    "source_volume",
+    "source_volume_uid",
+    "source_path_sha256",
+    "archive_bytes",
+    "sha256",
+    "capture_sha256",
+    "restored_uid",
+    "restored_volume",
+    "restored_volume_uid",
+    "restored_path_sha256",
+    "restored_auth_sha256",
+    "reopened",
+    "restore_sha256",
+}
+
+
 def _verify_volumes(report, claims, auth, incarnation):
     copies = report["volumes"]
     if not isinstance(copies, list) or len(copies) != len(claims):
@@ -589,6 +648,7 @@ def _verify_volumes(report, claims, auth, incarnation):
         ]
     )
     string_set([binary_digest(row["sha256"]) for row in copies])
+    rotations = report["rotations"] + report["catalog_rotations"]
     for row in copies:
         voter = row["voter"]
         if type(voter) is not int or claims.get(voter) != row["source_uid"]:
@@ -605,10 +665,20 @@ def _verify_volumes(report, claims, auth, incarnation):
         identity = volume_binding(incarnation, report, row)
         if row.get("capture_sha256") != volume_capture_digest(identity, row):
             raise ValueError("volume capture differs from rotated voter")
+        reopened = row.get("reopened")
+        if (
+            row.keys() != _VOLUME_FIELDS
+            or not isinstance(reopened, dict)
+            or type(reopened.get("version")) is not int
+            or type(reopened.get("envelopes")) is not int
+            or reopened != volume_reopen(voter, rotations, auth[voter])
+            or row["restore_sha256"] != volume_restore_digest(report, row)
+        ):
+            raise ValueError("volume restore differs from reopened voter")
     _count(
         report,
         "restored_envelopes",
-        len(report["rotations"]) + len(report["catalog_rotations"]) + len(auth),
+        len(rotations) + len(auth),
     )
     _count(report, "post_restore_writes", len(data_groups(report)))
 

@@ -79,9 +79,12 @@ def add_receipts(report, *, incarnation="ab" * 16, offset=0):
         rotation_receipt_digest,
         volume_binding,
         volume_capture_digest,
+        volume_reopen,
+        volume_restore_digest,
     )
     from recovery.kind_wal import initial_wal_digest
 
+    rows = report["rotations"] + report.get("catalog_rotations", [])
     for restart, rolling in zip(
         report.get("rotation_restarts", []),
         report.get("rolling_checks", []),
@@ -90,7 +93,6 @@ def add_receipts(report, *, incarnation="ab" * 16, offset=0):
         if "data_checkpoints" in rolling:
             before = rolling["data_checkpoints"]["before"][str(restart["voter"])]
             restart["initial_wals_sha256"] = initial_wal_digest(before)
-        rows = report["rotations"] + report.get("catalog_rotations", [])
         restart["wal_controls_sha256"] = control_digest(rows, restart["voter"])
         restart["rotation_receipts_sha256"] = rotation_receipt_digest(
             rows, restart, report["binary_sha256"]
@@ -98,6 +100,8 @@ def add_receipts(report, *, incarnation="ab" * 16, offset=0):
     for row in report.get("volumes", []):
         binding = volume_binding(bytes.fromhex(incarnation).decode(), report, row)
         row["capture_sha256"] = volume_capture_digest(binding, row)
+        row["reopened"] = volume_reopen(row["voter"], rows, row["restored_auth_sha256"])
+        row["restore_sha256"] = volume_restore_digest(report, row)
     return report
 
 

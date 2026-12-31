@@ -3002,6 +3002,75 @@ def test_volume_capture_matches_the_rotated_voter(fixture, fault):
         qualify_report(report, None)
 
 
+@pytest.mark.parametrize("shards", [1, 3])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "catalog",
+        "data",
+        "restored_uid",
+        "restored_volume",
+        "restored_volume_uid",
+        "restored_path_sha256",
+        "missing",
+        "duplicate",
+        "version",
+        "count",
+        "unbound",
+        "extra",
+        "cold_cut",
+        "write_cut",
+    ],
+)
+def test_volume_restore_joins_cold_receipts_to_the_replacement(shards, fault):
+    from recovery.kind import volume_restore_digest
+
+    report = fleet_report(shards=shards)
+    copies = report["volumes"]
+    index = 0 if fault == "catalog" else 3
+    left, right = copies[index : index + 2]
+    fields = (
+        "restored_uid",
+        "restored_volume",
+        "restored_volume_uid",
+        "restored_path_sha256",
+    )
+    if fault in ("catalog", "data"):
+        # The six replacements still have unique, non-source identities.
+        for field in fields:
+            left[field], right[field] = right[field], left[field]
+    elif fault in fields:
+        left[fault] = "ab" * 32 if fault == "restored_path_sha256" else "another"
+    elif fault == "missing":
+        del left["reopened"]
+    elif fault in ("duplicate", "version", "count"):
+        if fault == "duplicate":
+            left["reopened"] = right["reopened"]
+        elif fault == "version":
+            left["reopened"]["version"] = True
+        else:
+            left["reopened"]["envelopes"] = float(left["reopened"]["envelopes"])
+        # A self-consistent digest cannot replace a voter-specific cold reopen.
+        left["restore_sha256"] = volume_restore_digest(report, left)
+    elif fault == "unbound":
+        del left["restore_sha256"]
+    elif fault == "extra":
+        left["other_voter"] = right["voter"]
+    else:
+        # Both checkpoint histories still satisfy monotonic progress.
+        group = str(report.get("group", 13))
+        for row in report["post_restore_checkpoints"].values():
+            row[group] = data_cursor(int(group), 17, 19)
+        if fault == "cold_cut":
+            # Confirm an independent later write before varying only the
+            # cold sample. Both observations must be part of the receipt.
+            add_receipts(report)
+            qualify_report(report, None, shards=shards)
+            report["restored_checkpoints"]["4"][group] = data_cursor(int(group), 17, 18)
+    with pytest.raises(ValueError, match="volume restore"):
+        qualify_report(report, None, shards=shards)
+
+
 def test_multi_shard_kind_recovery_requires_owners_and_exact_range_order():
     report = multi_volume_report()
     qualify_report(report, report["binary_sha256"], shards=3)
