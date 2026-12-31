@@ -77,6 +77,62 @@ const Kind = enum(u8) {
     byte_range = 5,
     batch_admission = 6,
     statement_predecessor = 7,
+    native_return = 8,
+};
+
+/// Only protected transfer bytes cross the storage boundary. The owner
+/// retains the local primary and transfer providers.
+pub const NativeReturn = struct {
+    term: u64,
+    bytes: []const u8,
+    manifest: []const u8,
+
+    pub fn encode(self: NativeReturn, alloc: std.mem.Allocator) ![]u8 {
+        var writer = try Writer.init(alloc, .native_return);
+        errdefer writer.deinit();
+        try writer.int(u64, self.term);
+        try writer.bytes(self.manifest);
+        try writer.bytes(self.bytes);
+        return writer.finish();
+    }
+
+    pub fn decode(input: []const u8) !NativeReturn {
+        var reader = try Reader.init(input, .native_return);
+        const term = try reader.int(u64);
+        const manifest = try reader.borrowedBytes();
+        const bytes = try reader.borrowedBytes();
+        try reader.finish();
+        if (term == 0 or manifest.len == 0 or bytes.len == 0) return error.InvalidProjectionWire;
+        return .{ .term = term, .manifest = manifest, .bytes = bytes };
+    }
+};
+
+/// The receiver chooses the wire shape from its own transfer policy.
+/// A protected return always carries both independently approved digests.
+pub const ReturnVerification = struct {
+    plan: [32]u8,
+    expected_receipts: ?[32]u8,
+
+    pub const max_len = 64;
+
+    pub fn encodedLen(protected: bool) usize {
+        return if (protected) max_len else 32;
+    }
+
+    pub fn encode(self: ReturnVerification, protected: bool, buffer: *[max_len]u8) ![]const u8 {
+        if (protected != (self.expected_receipts != null)) return error.UnsupportedRaftReturnHost;
+        buffer[0..32].* = self.plan;
+        if (self.expected_receipts) |digest| buffer[32..64].* = digest;
+        return buffer[0..encodedLen(protected)];
+    }
+
+    pub fn decode(bytes: []const u8, protected: bool) !ReturnVerification {
+        if (bytes.len != encodedLen(protected)) return error.InvalidProjectionWire;
+        return .{
+            .plan = bytes[0..32].*,
+            .expected_receipts = if (protected) bytes[32..64].* else null,
+        };
+    }
 };
 
 /// Recovery only. Recheck the active route digest before using this
@@ -708,17 +764,40 @@ const Reader = struct {
         return @intCast(try self.int(u32));
     }
 
-    fn bytesAlloc(self: *Reader, alloc: std.mem.Allocator) ![]u8 {
+    fn borrowedBytes(self: *Reader) ![]const u8 {
         const len = try self.count();
         if (len > self.encoded.len - self.position) return error.InvalidProjectionWire;
-        const result = try alloc.dupe(u8, self.encoded[self.position..][0..len]);
-        self.position += len;
-        return result;
+        defer self.position += len;
+        return self.encoded[self.position..][0..len];
+    }
+
+    fn bytesAlloc(self: *Reader, alloc: std.mem.Allocator) ![]u8 {
+        return alloc.dupe(u8, try self.borrowedBytes());
     }
 };
 
 fn freeBytes(alloc: std.mem.Allocator, value: []u8) void {
     if (value.len > 0) alloc.free(value);
+}
+
+test "projection wire requires exactly the approved return commitments for the configured host" {
+    const t = std.testing;
+    const clear: ReturnVerification = .{ .plan = @splat(3), .expected_receipts = null };
+    const managed: ReturnVerification = .{ .plan = clear.plan, .expected_receipts = @as([32]u8, @splat(5)) };
+    var buffer: [ReturnVerification.max_len]u8 = undefined;
+    try t.expectError(error.UnsupportedRaftReturnHost, clear.encode(true, &buffer));
+    try t.expectError(error.UnsupportedRaftReturnHost, managed.encode(false, &buffer));
+    const short = try clear.encode(false, &buffer);
+    try t.expectEqualDeep(clear, try ReturnVerification.decode(short, false));
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(short, true));
+    const full = try managed.encode(true, &buffer);
+    try t.expectEqualSlices(u8, &clear.plan, full[0..32]);
+    try t.expectEqualSlices(u8, &managed.expected_receipts.?, full[32..64]);
+    try t.expectEqualDeep(managed, try ReturnVerification.decode(full, true));
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(full, false));
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(full[0..63], true));
+    const trailing = buffer ++ [_]u8{0};
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(&trailing, true));
 }
 
 test "return history carries the original identity and result without changing exact match responses" {

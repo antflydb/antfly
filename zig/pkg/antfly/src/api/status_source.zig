@@ -145,6 +145,7 @@ pub const StatusSource = struct {
         restore_table: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
+            request: api_operation.RequestContext,
             table_name: []const u8,
             location_uri: []const u8,
             connection: []const u8,
@@ -287,11 +288,34 @@ pub const StatusSource = struct {
     }
     fn rawSystemCatalog(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const callback = self.vtable.system_catalog orelse return error.UnsupportedOperation;
-        return BoundaryAbi.call("system_catalog", self.boundary_dispatch, callback, .{ self.ptr, alloc, context, input }) catch |err| switch (err) {
-            error.MetadataIncarnationUnavailable, error.InvalidMetadataIncarnation => error.CatalogRoutingUnavailable,
-            error.MetadataIncarnationMismatch => if (input == .relational_index_status or input == .relational_index_admission_status or input.isSchemaValidationCall()) err else error.CatalogRoutingUnavailable,
-            else => err,
-        };
+        // A newly visible table may precede its FK directory. Retry only
+        // the observation, preserving its identity, revision and deadline.
+        // The enclosing transaction or graph preparation can have effects.
+        const delays_ms = [_]u64{ 10, 25, 50 };
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            return BoundaryAbi.call("system_catalog", self.boundary_dispatch, callback, .{ self.ptr, alloc, context, input }) catch |err| switch (err) {
+                error.CatalogOccupancyNotReady => {
+                    const policy = input.policy();
+                    if (policy.access != .read) return err;
+                    switch (policy.read_strategy) {
+                        .write_preparation, .write_validation => {},
+                        else => return err,
+                    }
+                    try context.ensureActive();
+                    if (attempt >= delays_ms.len) return err;
+                    const clock: table_catalog.RoutingBudget = .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io };
+                    const delay = delays_ms[attempt] * std.time.ns_per_ms;
+                    if (clock.deadline_ns) |limit| if (limit -| clock.nowNs() <= delay) return err;
+                    try clock.sleepNs(delay);
+                    try context.ensureActive();
+                    continue;
+                },
+                error.MetadataIncarnationUnavailable, error.InvalidMetadataIncarnation => error.CatalogRoutingUnavailable,
+                error.MetadataIncarnationMismatch => if (input == .relational_index_status or input == .relational_index_admission_status or input.isSchemaValidationCall()) err else error.CatalogRoutingUnavailable,
+                else => err,
+            };
+        }
     }
 
     pub fn status(self: StatusSource) !metadata_api.MetadataStatus {
@@ -504,14 +528,16 @@ pub const StatusSource = struct {
     pub fn restoreTable(
         self: StatusSource,
         alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
         table_name: []const u8,
         location_uri: []const u8,
         connection: []const u8,
         artifact_backup_id: []const u8,
         manifest: *const backups_api.TableBackupManifest,
     ) !bool {
+        try request.ensureActive();
         const fn_ptr = self.vtable.restore_table orelse return false;
-        try BoundaryAbi.call("restore_table", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, location_uri, connection, artifact_backup_id, manifest });
+        try BoundaryAbi.call("restore_table", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest });
         return true;
     }
 
@@ -886,7 +912,7 @@ pub const StatusSource = struct {
             .get_restore_staging_progress = Gen.getRestoreStagingProgress,
             .get_restore_staging_receipt = Gen.getRestoreStagingReceipt,
             .apply_restore_staging = Gen.applyRestoreStaging,
-            .restore_table = Tables.restoreTable,
+            .restore_table = Tables.restoreTableWithContext,
             .drop_table = Tables.drop,
             .drop_table_exact = Tables.dropTableExact,
             .update_schema = Tables.updateSchema,
@@ -963,6 +989,60 @@ pub const StatusSource = struct {
         return fromMetadataHttpService(srv.svc);
     }
 };
+
+test "catalog preparation waits for a published directory without changing the request" {
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    const Fixture = struct {
+        attempts: usize = 0,
+        failure: anyerror = error.CatalogOccupancyNotReady,
+        expected_deadline: ?u64 = null,
+        cancel_after_read: ?*std.atomic.Value(bool) = null,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnexpectedCall;
+        }
+
+        fn catalog(raw: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, input: Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(self.expected_deadline, context.deadline_ns);
+            self.attempts += 1;
+            if (self.cancel_after_read) |signal| signal.store(true, .release);
+            if (self.attempts == 1) return self.failure;
+            try std.testing.expectEqualStrings("docs", input.write_validation);
+            return std.json.Stringify.valueAlloc(a, .{ .schema_json = "" }, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    const source: StatusSource = .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } };
+    const request: Call = .{ .write_validation = "docs" };
+    const clock_budget = table_catalog.RoutingBudget.init(null);
+    fixture.expected_deadline = clock_budget.nowNs() + std.time.ns_per_s;
+    const result = try source.systemCatalog(a, .{ .deadline_ns = fixture.expected_deadline }, request);
+    defer a.free(result);
+    try std.testing.expectEqual(@as(usize, 2), fixture.attempts);
+
+    fixture = .{ .failure = error.CatalogGenerationChanged };
+    try std.testing.expectError(error.CatalogGenerationChanged, source.systemCatalog(a, .{}, request));
+    try std.testing.expectEqual(@as(usize, 1), fixture.attempts);
+
+    var canceled = std.atomic.Value(bool).init(false);
+    fixture = .{ .cancel_after_read = &canceled };
+    try std.testing.expectError(error.Canceled, source.systemCatalog(a, .{ .cancellation = .fromAtomic(&canceled) }, request));
+    try std.testing.expectEqual(@as(usize, 1), fixture.attempts);
+
+    // An unrelated read must return the same signal to its coordinator.
+    fixture = .{};
+    try std.testing.expectError(error.CatalogOccupancyNotReady, source.systemCatalog(a, .{}, .{ .write_validation_revision = {} }));
+    try std.testing.expectEqual(@as(usize, 1), fixture.attempts);
+
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = std.time.ns_per_s });
+    defer clock.deinit();
+    const budget = table_catalog.RoutingBudget.initIo(std.time.ns_per_s + 1, clock.io());
+    fixture = .{ .expected_deadline = budget.deadline_ns };
+    try std.testing.expectError(error.CatalogOccupancyNotReady, source.systemCatalog(a, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io }, request));
+    try std.testing.expectEqual(@as(usize, 1), fixture.attempts);
+}
 
 test "system catalog storage policy reads reject missing and unsolicited decisions" {
     const Call = @import("../system_catalog/server_call.zig").Call;

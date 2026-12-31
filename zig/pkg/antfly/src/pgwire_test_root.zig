@@ -17,6 +17,7 @@
 // the anonymous reachability test itself.
 comptime {
     _ = @import("pgwire/mod.zig");
+    _ = @import("pgwire/protocol.zig");
     _ = @import("api/pgwire_catalog.zig");
 }
 

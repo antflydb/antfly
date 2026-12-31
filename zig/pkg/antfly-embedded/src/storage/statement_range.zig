@@ -55,6 +55,97 @@ pub const Rejection = enum(u8) {
     topology_catalog_changed = 17,
     handoff_sealed = 18,
     cutover_required = 19,
+    row_policy_denied = 20,
+    row_policy_authentication_required = 21,
+    row_policy_catalog_changed = 22,
+    row_policy_forbidden = 23,
+    row_policy_mutation_unsupported = 24,
+    row_policy_unsupported = 25,
+    // These values are durable. A lock refusal consumes one metadata
+    // position without creating a row version or advancing the read clock.
+    sql_invalid_lock_class = 26,
+    sql_invalid_lock_effect = 27,
+    sql_invalid_lock_owner = 28,
+    sql_invalid_lock_resource = 29,
+    sql_invalid_lock_scope = 30,
+    sql_lock_effect_changed = 31,
+    sql_lock_effect_expired = 32,
+    sql_lock_effect_out_of_order = 33,
+    sql_lock_limit_exceeded = 34,
+    sql_lock_owner_busy = 35,
+    sql_lock_owner_changed = 36,
+    sql_lock_owner_not_registered = 37,
+    sql_lock_plan_limit_exceeded = 38,
+
+    unique_constraint_violation = 39,
+
+    const LockFailure = @import("pessimistic_lock/control.zig").Rejection;
+    const LockMapping = struct { tag: Rejection, cause: LockFailure };
+    const lock_failures = [_]LockMapping{
+        .{ .tag = .sql_invalid_lock_class, .cause = error.InvalidLockClass },
+        .{ .tag = .sql_invalid_lock_effect, .cause = error.InvalidLockEffect },
+        .{ .tag = .sql_invalid_lock_owner, .cause = error.InvalidLockOwner },
+        .{ .tag = .sql_invalid_lock_resource, .cause = error.InvalidLockResource },
+        .{ .tag = .sql_invalid_lock_scope, .cause = error.InvalidLockScope },
+        .{ .tag = .sql_lock_effect_changed, .cause = error.LockEffectChanged },
+        .{ .tag = .sql_lock_effect_expired, .cause = error.LockEffectExpired },
+        .{ .tag = .sql_lock_effect_out_of_order, .cause = error.LockEffectOutOfOrder },
+        .{ .tag = .sql_lock_limit_exceeded, .cause = error.LockLimitExceeded },
+        .{ .tag = .sql_lock_owner_busy, .cause = error.LockOwnerBusy },
+        .{ .tag = .sql_lock_owner_changed, .cause = error.LockOwnerChanged },
+        .{ .tag = .sql_lock_owner_not_registered, .cause = error.LockOwnerNotRegistered },
+        .{ .tag = .sql_lock_plan_limit_exceeded, .cause = error.LockPlanLimitExceeded },
+    };
+
+    pub fn lockDecision(err: anyerror) ?Rejection {
+        inline for (lock_failures) |row| if (err == row.cause) return row.tag;
+        return null;
+    }
+
+    pub fn lockFailure(self: Rejection) ?LockFailure {
+        inline for (lock_failures) |row| if (self == row.tag) return row.cause;
+        return null;
+    }
+
+    const authority = @import("../usermgr/row_policy_authority.zig");
+    pub const PolicyRejection = authority.MutationRejection;
+
+    pub fn policyDecision(err: anyerror) ?Rejection {
+        return switch (authority.mutationRejection(err) orelse return null) {
+            error.RowPolicyDenied => .row_policy_denied,
+            error.RowPolicyAuthenticationRequired => .row_policy_authentication_required,
+            error.RowPolicyCatalogChanged => .row_policy_catalog_changed,
+            error.Forbidden => .row_policy_forbidden,
+            error.RowPolicyMutationUnsupported => .row_policy_mutation_unsupported,
+            error.RowPolicyUnsupported => .row_policy_unsupported,
+        };
+    }
+
+    /// These errors attest to an ordered no-effect receipt. A raw denial
+    /// before receipt publication must never advance the applied prefix.
+    pub fn policyFailure(self: Rejection) anyerror {
+        return switch (self) {
+            .row_policy_denied => error.TimelineRowPolicyDenied,
+            .row_policy_authentication_required => error.TimelineRowPolicyAuthenticationRequired,
+            .row_policy_catalog_changed => error.TimelineRowPolicyCatalogChanged,
+            .row_policy_forbidden => error.TimelineRowPolicyForbidden,
+            .row_policy_mutation_unsupported => error.TimelineRowPolicyMutationUnsupported,
+            .row_policy_unsupported => error.TimelineRowPolicyUnsupported,
+            else => error.InvalidTimelineRecord,
+        };
+    }
+
+    pub fn recordedPolicyFailure(err: anyerror) ?PolicyRejection {
+        return switch (err) {
+            error.TimelineRowPolicyDenied => error.RowPolicyDenied,
+            error.TimelineRowPolicyAuthenticationRequired => error.RowPolicyAuthenticationRequired,
+            error.TimelineRowPolicyCatalogChanged => error.RowPolicyCatalogChanged,
+            error.TimelineRowPolicyForbidden => error.Forbidden,
+            error.TimelineRowPolicyMutationUnsupported => error.RowPolicyMutationUnsupported,
+            error.TimelineRowPolicyUnsupported => error.RowPolicyUnsupported,
+            else => null,
+        };
+    }
 
     pub fn topologyDecision(err: anyerror) ?Rejection {
         return switch (err) {
@@ -158,10 +249,41 @@ pub const Rejection = enum(u8) {
             17 => .topology_catalog_changed,
             18 => .handoff_sealed,
             19 => .cutover_required,
-            else => error.InvalidTimelineRecord,
+            20 => .row_policy_denied,
+            21 => .row_policy_authentication_required,
+            22 => .row_policy_catalog_changed,
+            23 => .row_policy_forbidden,
+            24 => .row_policy_mutation_unsupported,
+            25 => .row_policy_unsupported,
+            39 => .unique_constraint_violation,
+            else => {
+                inline for (lock_failures) |row| if (@backingInt(row.tag) == bytes[16]) return row.tag;
+                return error.InvalidTimelineRecord;
+            },
         };
     }
 };
+
+test "statement lock denials preserve the exact outcome through receipt replay" {
+    const Failure = @import("pessimistic_lock/control.zig").Rejection;
+    const entry: ReceiptPosition = .{ .term = 7, .index = 13 };
+    inline for (@typeInfo(Failure).error_set.error_names.?) |name| {
+        const err = @field(Failure, name);
+        var bytes: [17]u8 = undefined;
+        const reason = Rejection.lockDecision(err) orelse return error.MissingLockRejection;
+        const restored = try Rejection.decode(reason.encode(entry, &bytes));
+        try std.testing.expectEqual(err, restored.lockFailure().?);
+    }
+    try std.testing.expect(Rejection.lockDecision(error.RaftApplyWriterUnavailable) == null);
+    try std.testing.expect(Rejection.lockDecision(error.InvalidLockRecord) == null);
+    try std.testing.expect(Rejection.dag_busy.lockFailure() == null);
+    var bytes: [17]u8 = undefined;
+    const unique = try Rejection.decode(Rejection.unique_constraint_violation.encode(entry, &bytes));
+    try std.testing.expectEqual(Rejection.unique_constraint_violation, unique);
+    try std.testing.expect(unique.lockFailure() == null);
+    bytes[16] = 40;
+    try std.testing.expectError(error.InvalidTimelineRecord, Rejection.decode(&bytes));
+}
 
 pub fn rejection(txn: anytype, position: ReceiptPosition) !?Rejection {
     const bytes = try raw(txn, &rejection_key) orelse return null;
@@ -236,7 +358,7 @@ pub const Owner = struct {
     lineage: Id,
     incarnation: Id,
 
-    fn validate(owner: Owner) !void {
+    pub fn validate(owner: Owner) !void {
         const zero: Id = @splat(0);
         if (std.meta.eql(owner.lineage, zero) or std.meta.eql(owner.incarnation, zero))
             return error.InvalidTimelineOwner;
@@ -273,33 +395,145 @@ pub const PreparedVoteV1 = struct {
     prepared_enrichments_json: ?[]const u8 = null,
     transforms: @FieldType(types.BatchRequest, "transforms"),
     predicates: @FieldType(types.BatchRequest, "predicates"),
+    guarded: ?Guarded = null,
+
+    // Range reads and explicit edges must be replayed with the same vote as
+    // the document writes. Never infer these from a newer graph or routing
+    // snapshot. Only the participant path may populate this envelope.
+    pub const Guarded = struct {
+        graph_writes: @FieldType(types.BatchRequest, "graph_writes"),
+        graph_deletes: @FieldType(types.BatchRequest, "graph_deletes"),
+        range_guards: @FieldType(types.BatchRequest, "range_guards"),
+        graph_preparation: @FieldType(types.BatchRequest, "graph_preparation"),
+        trigger_receipts: @FieldType(types.BatchRequest, "trigger_receipts"),
+        trigger_preparation_proof: []const u8,
+        trigger_preparation_group_id: u64,
+        trigger_preparation_command_digest: ?[32]u8,
+        trigger_preparation_admitted_at_seconds: i64,
+        normalized_graph_rows: bool,
+        schema_version: ?u32 = null,
+        row_policy_principal_proof: []const u8,
+        row_policy_database: []const u8,
+        row_policy_admitted_at_seconds: i64,
+
+        pub fn required(input: types.BatchRequest) bool {
+            return input.graph_writes.len != 0 or input.graph_deletes.len != 0 or
+                input.range_guards.len != 0 or input.normalized_graph_rows or input.graph_preparation != null or
+                input.trigger_receipts.len != 0 or input.schema_version != null or input.row_policy_principal_proof.len != 0;
+        }
+
+        fn take(input: *types.BatchRequest) Guarded {
+            var result: Guarded = undefined;
+            const defaults: types.BatchRequest = .{};
+            inline for (@typeInfo(Guarded).@"struct".field_names) |name| {
+                @field(result, name) = @field(input, name);
+                @field(input, name) = @field(defaults, name);
+            }
+            return result;
+        }
+
+        pub fn restore(self: Guarded, into: anytype) void {
+            inline for (@typeInfo(Guarded).@"struct".field_names) |name| @field(into.*, name) = @field(self, name);
+        }
+
+        pub fn validate(self: Guarded) !void {
+            const range = @import("range_protection.zig");
+            if (self.range_guards.len > range.max_proofs) return error.TransactionTooLarge;
+            for (self.range_guards) |proof| try range.validateProof(proof);
+            if (self.trigger_receipts.len != 0) {
+                if (self.trigger_preparation_group_id == 0 or self.trigger_preparation_admitted_at_seconds <= 0 or
+                    self.trigger_preparation_proof.len == 0 or
+                    self.trigger_preparation_proof.len > @import("../common/trigger_preparation_authority.zig").maximum_token_bytes)
+                    return error.InvalidTimelineVote;
+                // Only SQL commands carrying a command fence have this digest.
+                // Its absence on a native graph prepare is part of the signed scope.
+                if (self.trigger_preparation_command_digest) |digest|
+                    if (std.mem.allEqual(u8, &digest, 0)) return error.InvalidTimelineVote;
+                if (self.graph_preparation) |proof| try proof.validate();
+            } else if (self.graph_preparation != null or self.trigger_preparation_group_id != 0 or
+                self.trigger_preparation_admitted_at_seconds != 0 or self.trigger_preparation_proof.len != 0 or
+                self.trigger_preparation_command_digest != null) return error.InvalidTimelineVote;
+            if (self.row_policy_principal_proof.len == 0) {
+                if (self.row_policy_database.len != 0 or self.row_policy_admitted_at_seconds != 0) return error.InvalidTimelineVote;
+            } else {
+                const authority = @import("../usermgr/row_policy_authority.zig");
+                if (self.row_policy_principal_proof.len > authority.maximum_token_bytes or
+                    self.row_policy_database.len == 0 or self.row_policy_database.len > authority.maximum_name_bytes or
+                    self.row_policy_admitted_at_seconds <= 0) return error.InvalidTimelineVote;
+            }
+            inline for (.{ self.graph_writes, self.graph_deletes }) |edges| {
+                for (edges) |edge| {
+                    if (edge.index_name.len == 0 or edge.source.len == 0 or edge.target.len == 0 or edge.edge_type.len == 0)
+                        return error.InvalidGraphEdges;
+                    try @import("../graph/mutation_identity.zig").validate(edge.edge_id, edge.owner_document, edge.owner);
+                }
+            }
+            for (self.graph_writes) |edge| if (!std.math.isFinite(edge.weight)) return error.InvalidGraphEdges;
+        }
+    };
+
+    pub fn requiresUniqueAbsence(self: *const PreparedVoteV1) bool {
+        for (self.predicates) |predicate| if (predicate.unique_absence) return true;
+        return false;
+    }
+
+    pub fn hasPolicy(self: *const PreparedVoteV1) bool {
+        const proof = self.guarded orelse return false;
+        return proof.row_policy_principal_proof.len != 0;
+    }
+
+    /// SQL describes the operation to apply even on a table with policies
+    /// disabled. A column binding is not evidence of an authenticated user.
+    pub fn hasSqlBinding(self: *const PreparedVoteV1) bool {
+        const binding = self.guarded orelse return false;
+        return binding.schema_version != null or self.hasPolicy();
+    }
 
     /// Predicates are durable PREPARE inputs even on a shard with no
     /// postimages. They never authorize a standalone row or an empty vote.
     pub fn hasInput(writes: usize, deletes: usize, prepared: ?PreparedVoteV1) bool {
         const vote = prepared orelse return writes != 0 or deletes != 0;
+        if (vote.guarded) |guarded| {
+            const rows = writes != 0 or deletes != 0 or vote.transforms.len != 0;
+            const edges = guarded.graph_writes.len != 0 or guarded.graph_deletes.len != 0;
+            const fenced = vote.hasSqlBinding() and (rows or vote.predicates.len != 0);
+            if (!edges and guarded.range_guards.len == 0 and !fenced and
+                !(rows and (guarded.normalized_graph_rows or guarded.trigger_receipts.len != 0))) return false;
+            if (vote.document_version_scheme != .revision_v1 and (rows or vote.document_version_scheme != .legacy)) return false;
+            if (vote.prepared_enrichments_json) |packet| return packet.len != 0 and rows;
+            return vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
+        }
         if (vote.document_version_scheme != .revision_v1) return false;
         if (vote.prepared_enrichments_json) |packet|
             return packet.len != 0 and (writes != 0 or vote.transforms.len != 0 or deletes != 0);
         // A predicate may accompany literal deletes. No row, transform
         // or direct enrichment may evade frozen postimage validation.
-        return vote.predicates.len != 0 and writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
+        return vote.predicates.len != 0 and
+            writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
     }
 
     pub fn capture(input: types.BatchRequest, origin: MetadataReceipt.Input) !PreparedVoteV1 {
         var literal = input;
         literal.prepared_enrichments_json = null;
         literal.commit_requires = null;
-        try MetadataReceipt.requireLiteralInput(&literal, origin);
-        if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
-            literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
-            literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
+        const guarded = if (origin == .participant and Guarded.required(input)) Guarded.take(&literal) else null;
+        if (guarded) |evidence| {
+            if (literal.timestamp_ns == 0) return error.MissingTimelineClock;
+            try evidence.validate();
+            try MetadataReceipt.requireEnvelope(&literal);
+        } else try MetadataReceipt.requireLiteralInput(&literal, origin);
+        // Only a participant PREPARE can bind a schema or policy. Guarded.take
+        // moves the complete binding, including a zero schema version.
+        if (literal.source_producer != .ordinary or literal.schema_version != null or
+            literal.row_policy_principal_proof.len != 0 or literal.row_policy_database.len != 0 or
+            literal.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
         const vote: PreparedVoteV1 = .{
             .document_version_scheme = input.document_version_scheme,
             .commit_requires = input.commit_requires,
             .prepared_enrichments_json = input.prepared_enrichments_json,
             .transforms = input.transforms,
             .predicates = input.predicates,
+            .guarded = guarded,
         };
         if (!hasInput(input.writes.len, input.deletes.len, vote)) return error.InvalidTimelineVote;
         return vote;
@@ -311,6 +545,7 @@ pub const PreparedVoteV1 = struct {
         const left = self.prepared_enrichments_json orelse "";
         const right = other.prepared_enrichments_json orelse "";
         return self.document_version_scheme == other.document_version_scheme and self.commit_requires == other.commit_requires and
+            std.meta.eql(self.guarded, other.guarded) and
             left.ptr == right.ptr and left.len == right.len and
             self.transforms.ptr == other.transforms.ptr and self.transforms.len == other.transforms.len and
             self.predicates.ptr == other.predicates.ptr and self.predicates.len == other.predicates.len;
@@ -323,6 +558,10 @@ pub const PreparedVoteV1 = struct {
         req.prepared_enrichments_json = self.prepared_enrichments_json;
         req.transforms = self.transforms;
         req.predicates = self.predicates;
+        if (self.guarded) |guarded| {
+            try guarded.validate();
+            guarded.restore(req);
+        }
     }
 };
 
@@ -333,15 +572,18 @@ pub const PreparedVoteV1 = struct {
 pub const ArtifactEffect = struct {
     const Request = @import("db/types.zig").BatchRequest;
 
-    /// Context dependencies and LEANN records belong to the stamped range.
-    /// They have no artifact namespace and cannot carry a document effect.
+    /// Range activation, dependencies, policy installs and LEANN records
+    /// belong to the stamped range even without an artifact namespace.
+    /// None can carry a document.
     pub fn isControl(req: Request) bool {
-        return req.context_dependency != null or req.leann_record != null or namespace(req) != null;
+        return req.context_dependency != null or req.leann_record != null or req.graph_endpoint_cleanup or
+            req.activate_range_tracking or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0 or namespace(req) != null;
     }
 
     pub fn namespace(req: Request) ?[24]u8 {
         if (req.dag_source_fence) |command| return command.namespace;
         if (req.group_source) |command| return command.namespace;
+        if (req.resolver_review) |command| return command.namespace;
         if (req.artifact_catalog) |command| return command.namespace;
         if (req.artifact_publication) |command| return command.namespace;
         if (req.artifact_publication_transport) |command| return command.namespace;
@@ -371,11 +613,26 @@ pub const ArtifactEffect = struct {
         }
     }
 
+    pub fn requireGraphCleanup(req: Request) !void {
+        // Local scans can produce different work on different voters. The
+        // replicated effect must be the owner's bounded, guarded plan.
+        if (!req.graph_endpoint_cleanup or !req.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
+        return @import("db/types.zig").validateGraphEndpointCleanupCommand(req);
+    }
+
     pub fn requireIsolated(alloc: std.mem.Allocator, req: Request, clock: RowClock) !void {
         if (clock.history_commit_ns != null or req.sync_level != .write or req.timestamp_ns != 0 or
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
             req.merge_replication != null or req.merge_checkpoint != null)
             return error.UnsupportedTimelineEffect;
+        if (req.activate_range_tracking) {
+            if (clock.physical == 0) return error.MissingTimelineClock;
+            return @import("range_protection.zig").requireStatementActivation(req);
+        }
+        if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
+            if (clock.physical == 0) return error.MissingTimelineClock;
+            return @import("db/types.zig").validateRowPolicyPublicationRequest(req);
+        }
         if (req.group_source != null) {
             if (clock.physical == 0) return error.MissingTimelineClock;
             return requireOrderedGroupSource(req);
@@ -389,6 +646,11 @@ pub const ArtifactEffect = struct {
             try @import("db/types.zig").validateContextDependencyCommand(req);
             return command.validateStampedEffects(alloc);
         }
+        if (req.graph_endpoint_cleanup) return requireGraphCleanup(req);
+        if (req.activate_range_tracking) return @import("range_protection.zig").validateRequest(req);
+        if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0)
+            return @import("../api/batch_internal.zig").validateRowPolicyPublicationRequest(req);
+        if (req.resolver_review != null) return @import("db/types.zig").validateResolverReviewCommand(req);
         if (req.leann_record != null) return @import("db/types.zig").validateLeannRecordCommand(req);
         try @import("db/types.zig").validateContextArtifactOutputBinding(req);
         if (req.artifact_catalog != null) return @import("db/artifact_inventory.zig").validateRequest(req);
@@ -432,8 +694,38 @@ pub const SourceSeal = struct {
     plan: [32]u8,
     bounds: [32]u8,
     copy: [32]u8 = @splat(0),
+    // A draining donor has an immutable row image but cannot attest to a
+    // successor yet. Only history acknowledgements may advance its position.
+    drain: ?Drain = null,
+
+    pub const Drain = struct {
+        transition: u64,
+        receiver: u64,
+
+        pub fn encode(self: Drain, out: *[16]u8) void {
+            std.mem.writeInt(u64, out[0..8], self.transition, .big);
+            std.mem.writeInt(u64, out[8..16], self.receiver, .big);
+        }
+
+        pub fn decode(bytes: *const [16]u8) Drain {
+            return .{
+                .transition = std.mem.readInt(u64, bytes[0..8], .big),
+                .receiver = std.mem.readInt(u64, bytes[8..16], .big),
+            };
+        }
+    };
+
+    pub fn finishesDrain(self: SourceSeal, prior: SourceSeal) bool {
+        if (self.drain != null or prior.drain == null) return false;
+        var completed = prior;
+        completed.drain = null;
+        return std.meta.eql(self, completed);
+    }
 
     pub fn validate(self: SourceSeal) !void {
+        if (self.drain) |cut| {
+            if (cut.transition == 0 or cut.receiver == 0 or std.mem.allEqual(u8, &self.copy, 0)) return error.InvalidTimelineOwner;
+        }
         if (std.mem.allEqual(u8, &self.plan, 0) or std.mem.allEqual(u8, &self.bounds, 0))
             return error.InvalidTimelineOwner;
     }
@@ -496,10 +788,12 @@ const State = struct {
     row_since: Time,
     seal: ?SourceSeal = null,
     const seal_size = size + 112;
+    const drain_size = seal_size + 16;
     const size = 148;
     const successor_size = size + @sizeOf(SuccessorRecord);
     fn recognizable(b: []const u8) bool {
         return (b.len == seal_size and (std.mem.eql(u8, b[0..4], "STF1") or std.mem.eql(u8, b[0..4], "STR1"))) or
+            (b.len == drain_size and (std.mem.eql(u8, b[0..4], "STH1") or std.mem.eql(u8, b[0..4], "STX1"))) or
             (b.len == successor_size and std.mem.eql(u8, b[0..4], "STL4")) or
             (b.len == size and std.mem.eql(u8, b[0..4], "STL3"));
     }
@@ -533,8 +827,7 @@ const State = struct {
         return bytes;
     }
 
-    fn encodeSeal(s: State, prior_term: u64, action: SealAction, seal: SourceSeal) [seal_size]u8 {
-        var bytes: [seal_size]u8 = undefined;
+    fn encodeSeal(s: State, prior_term: u64, action: SealAction, seal: SourceSeal, bytes: *[drain_size]u8) []const u8 {
         bytes[0 .. size - 8].* = s.encode()[0 .. size - 8].*;
         bytes[0..4].* = if (action == .freeze) "STF1".* else "STR1".*;
         std.mem.writeInt(u64, bytes[140..148], s.entry.predecessor, .big);
@@ -542,8 +835,13 @@ const State = struct {
         bytes[180..212].* = seal.bounds;
         bytes[212..244].* = seal.copy;
         std.mem.writeInt(u64, bytes[244..252], prior_term, .big);
-        std.mem.writeInt(u64, bytes[252..], std.hash.XxHash64.hash(0, bytes[0..252]), .big);
-        return bytes;
+        const end: usize = if (seal.drain) |cut| blk: {
+            bytes[0..4].* = if (action == .freeze) "STH1".* else "STX1".*;
+            cut.encode(bytes[252..268]);
+            break :blk drain_size - 8;
+        } else seal_size - 8;
+        std.mem.writeInt(u64, bytes[end..][0..8], std.hash.XxHash64.hash(0, bytes[0..end]), .big);
+        return bytes[0 .. end + 8];
     }
 
     fn decode(b: []const u8, owner: Owner) !State {
@@ -553,6 +851,12 @@ const State = struct {
             return error.InvalidTimelineRecord;
         if (!std.mem.eql(u8, b[4..20], &owner.lineage) or !std.mem.eql(u8, b[20..36], &owner.incarnation))
             return error.IncompatibleTimeline;
+        const encoded_seal: ?SourceSeal = if (b.len == seal_size or b.len == drain_size) .{
+            .plan = b[148..180].*,
+            .bounds = b[180..212].*,
+            .copy = b[212..244].*,
+            .drain = if (b.len == drain_size) .decode(b[252..268]) else null,
+        } else null;
         const s = State{
             .entry = .{
                 .owner = owner,
@@ -560,7 +864,7 @@ const State = struct {
                 .index = std.mem.readInt(u64, b[44..52], .big),
                 .predecessor = 0,
             },
-            .seal = if (b.len == seal_size and b[2] == 'F') .{ .plan = b[148..180].*, .bounds = b[180..212].*, .copy = b[212..244].* } else null,
+            .seal = if (b[2] == 'F' or b[2] == 'H') encoded_seal else null,
             .row_position = std.mem.readInt(u64, b[116..124], .big),
             .last = try decodeTime(b[52..68]),
             .row_since = try decodeTime(b[124..140]),
@@ -569,12 +873,12 @@ const State = struct {
             .debts = std.mem.readInt(u64, b[92..100], .big),
             .oldest = try decodeTime(b[100..116]),
         };
-        if (b.len == seal_size) {
+        if (encoded_seal) |frozen| {
             const prior = std.mem.readInt(u64, b[140..148], .big);
             if (prior == 0 or prior >= s.entry.index or s.debts != 0) return error.InvalidTimelineRecord;
             const term = std.mem.readInt(u64, b[244..252], .big);
             if (term == 0 or term > s.entry.term) return error.InvalidTimelineRecord;
-            try (SourceSeal{ .plan = b[148..180].*, .bounds = b[180..212].*, .copy = b[212..244].* }).validate();
+            try frozen.validate();
         }
         if ((s.debts == 0) != (@backingInt(s.oldest) == 0) or @backingInt(s.oldest) > @backingInt(s.last))
             return error.InvalidTimelineRecord;
@@ -671,6 +975,49 @@ pub const Binding = struct {
     }
 };
 
+/// A same-group native checkpoint keeps its logical timeline and installs a
+/// fresh local root. The receiver derives source from the verified primary
+/// origin and cut independently from the ordered projection.
+pub const NativeMount = struct {
+    source: Binding,
+    cut: Cut,
+    cancellation: @import("antfly_cancellation").CancellationToken = .none,
+
+    pub const Cut = struct {
+        lineage: Id,
+        position: ReceiptPosition,
+        seal: ?SourceSeal,
+        bounds: [32]u8,
+    };
+
+    /// Only the private receiver generation may make this transition. The
+    /// donor must still own the exact installed effect, including its seal.
+    pub fn stageHead(self: NativeMount, txn: *@import("docstore.zig").DocStore.Txn, mounted: Binding) !void {
+        if (!self.source.namespace.eql(mounted.namespace) or self.source.root == mounted.root)
+            return error.InvalidTimelineOwner;
+        if (self.cut.seal) |seal| if (!std.meta.eql(self.cut.bounds, seal.bounds)) return error.InvalidTimelineOwner;
+        const donor = self.source.domain() orelse return error.InvalidTimelineOwner;
+        const destination = mounted.domain() orelse return error.InvalidTimelineOwner;
+        const receipt = try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn) orelse return error.InvalidTimelinePosition;
+        if (!std.meta.eql(receipt, self.cut.position)) return error.InvalidTimelinePosition;
+        const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
+        const held = try checkReceipt(try decodeHead(bytes, null), receipt);
+        if (!std.meta.eql(held.entry.owner.lineage, self.cut.lineage) or
+            !std.meta.eql(held.entry.owner.incarnation, donor) or
+            !std.meta.eql(held.seal, self.cut.seal)) return error.InvalidTimelineOwner;
+
+        // Keep all visibility clocks, debts and the original authenticated
+        // seal or successor extension. Only the current physical domain moves.
+        var storage: [State.successor_size]u8 = undefined;
+        const rebound = storage[0..bytes.len];
+        @memcpy(rebound, bytes);
+        rebound[20..36].* = destination;
+        const body = rebound[0 .. rebound.len - 8];
+        std.mem.writeInt(u64, rebound[body.len..][0..8], std.hash.XxHash64.hash(0, body), .big);
+        try txn.put(&state_key, rebound);
+    }
+};
+
 pub fn rootDomain(root: u128) ?Id {
     if (root == 0) return null;
     var input: [16]u8 = undefined;
@@ -762,7 +1109,7 @@ pub const MetadataReceipt = struct {
     // Provisional until the caller commits these writes. A duplicate
     // receipt must not report the current head as its own assignment.
     row_time: ?Time = null,
-    state: [State.size]u8 = undefined,
+    state: [State.drain_size]u8 = undefined,
     receipt: [16]u8 = undefined,
     writes: [2]@import("docstore.zig").KVPair = undefined,
 
@@ -833,6 +1180,16 @@ pub const MetadataReceipt = struct {
         close: struct { owner: Owner, through: Time },
         // Legacy resolutions cannot infer the timestamp of a 2PC decision.
         legacy_resolution,
+
+        // Both the pre-schema replay probe and durable apply must retain the
+        // lineage of a copy or cleanup without assigning it a new row time.
+        pub fn mutation(batch: *const @import("db/types.zig").BatchRequest, clock: ?RowClock) Effect {
+            if (clock) |stamp| {
+                if (batch.merge_replication != null or batch.graph_endpoint_cleanup or batch.activate_range_tracking or batch.row_policy_publication != null)
+                    return .{ .control = stamp.lineage };
+            }
+            return .{ .rows = .{ .batch = batch, .clock = clock } };
+        }
     };
 
     pub fn prepareAt(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
@@ -842,11 +1199,22 @@ pub const MetadataReceipt = struct {
         return self.prepareTxn(&read, incoming, effect, binding);
     }
 
-    pub fn prepareBoundControl(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, binding: Binding, lineage: Id) !?[]const @import("docstore.zig").KVPair {
+    pub fn prepareBoundControl(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, binding: Binding, lineage: ?Id) !?[]const @import("docstore.zig").KVPair {
         return self.prepareTxn(txn, incoming, .{ .control = lineage }, binding);
     }
 
+    pub fn prepareHistoryControl(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: ReceiptPosition, binding: Binding, lineage: ?Id, command: @import("history_consumer.zig").Command) !?[]const @import("docstore.zig").KVPair {
+        self.row_time = null;
+        var read = try store.beginProbeTxn();
+        defer read.abort();
+        return self.prepareOrdered(&read, incoming, .{ .control = lineage }, binding, command.permitsMergeDrain());
+    }
+
     fn prepareTxn(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
+        return self.prepareOrdered(txn, incoming, effect, binding, false);
+    }
+
+    fn prepareOrdered(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, effect: Effect, binding: ?Binding, history_drain: bool) !?[]const @import("docstore.zig").KVPair {
         const receipts = @import("db/apply_receipts.zig");
         const prior = try receipts.readOrderedApplyReceiptTxn(txn);
         const disposition = try receipts.orderedApplyDisposition(prior, incoming);
@@ -876,7 +1244,9 @@ pub const MetadataReceipt = struct {
         if (disposition == .already_applied) return null;
         self.writes[0] = receipts.orderedApplyReceiptWrite(incoming, &self.receipt);
         var head = current orelse return self.writes[0..1];
-        if (head.seal != null) return error.TimelineSealed;
+        if (head.seal) |seal| {
+            if (!history_drain or seal.drain == null or effect != .control) return error.TimelineSealed;
+        }
         if (incoming.term < head.entry.term) return error.InvalidTimelinePosition;
         head.entry = .{ .owner = head.entry.owner, .term = incoming.term, .index = incoming.index, .predecessor = prior.?.index };
         switch (effect) {
@@ -904,8 +1274,11 @@ pub const MetadataReceipt = struct {
                 self.row_time = assigned;
             },
         }
-        self.state = head.encode();
-        self.writes[1] = .{ .key = &state_key, .value = &self.state };
+        const encoded = if (head.seal) |seal| head.encodeSeal(prior.?.term, .freeze, seal, &self.state) else blk: {
+            self.state[0..State.size].* = head.encode();
+            break :blk self.state[0..State.size];
+        };
+        self.writes[1] = .{ .key = &state_key, .value = encoded };
         return self.writes[0..];
     }
 };
@@ -1048,19 +1421,24 @@ fn installDrained(txn: anytype, entry: Entry, instant: Time, successor: ?*const 
     try txn.put(&state_key, &initial.encode());
 }
 
+fn pendingDrain(comptime reason: []const u8) error{TimelineDrainRequired} {
+    std.log.debug("statement parent drain pending: " ++ reason, .{});
+    return error.TimelineDrainRequired;
+}
+
 /// Capture a parent only inside a fenced transition. Validate both the
 /// owner receipt and the durable vote/decision journals in this same view.
 /// Metadata must keep this parent fenced until cutover or rollback.
 pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
     const progress = try Progress.load(txn, owner);
     const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
-    if (state.debts != 0) return error.TimelineDrainRequired;
+    if (state.debts != 0) return pendingDrain("outstanding votes");
     {
         var cursor = try txn.openCursor();
         defer cursor.close();
         inline for (.{ intent_prefix, debt_prefix }) |key| {
             if (try cursor.seekAtOrAfter(&key)) |row| {
-                if (std.mem.startsWith(u8, row.key, &key)) return error.TimelineDrainRequired;
+                if (std.mem.startsWith(u8, row.key, &key)) return pendingDrain("unresolved intents");
             }
         }
         // Full terminal journals and compact retry receipts must have
@@ -1072,11 +1450,52 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
             if (!std.mem.startsWith(u8, row.key, &decision_prefix)) break;
             if (row.key.len != decision_prefix.len + 16) return error.InvalidTimelineRecord;
             const id = row.key[decision_prefix.len..][0..16].*;
-            if (!try @import("transactions.zig").retiredForHandoff(alloc, txn, owner, id)) return error.TimelineDrainRequired;
+            if (!try @import("transactions.zig").retiredForHandoff(alloc, txn, owner, id)) return pendingDrain("unretired decision");
         }
     }
-    try requireDrained(txn);
+    requireDrained(txn) catch |err| switch (err) {
+        error.TimelineDrainRequired => return pendingDrain("transaction or source work"),
+        else => return err,
+    };
     return progress;
+}
+
+/// A replicated snapshot preserves its lineage, receipts and pending
+/// transactions. Only the physical owner changes. Call exclusively on a
+/// verified private stage. On failure the caller discards the whole stage.
+pub fn bindReplicaSnapshot(
+    alloc: std.mem.Allocator,
+    store: *@import("docstore.zig").DocStore,
+    source_root: ?u128,
+    destination: Binding,
+) !void {
+    var bytes: [@max(State.size, State.successor_size, State.drain_size)]u8 = undefined;
+    var size: usize = undefined;
+    var previous: Owner = undefined;
+    var next: Owner = undefined;
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const head = try recoveryHead(&read) orelse return;
+        const source: Binding = .{ .root = source_root orelse return error.InvalidTimelineOwner, .namespace = destination.namespace };
+        previous = head.entry.owner;
+        if (!std.meta.eql(previous.incarnation, source.domain() orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        next = .{ .lineage = previous.lineage, .incarnation = destination.domain() orelse return error.InvalidTimelineOwner };
+        if (std.meta.eql(previous, next)) return;
+
+        // recoveryHead verified the record format, checksum and matching
+        // ordered receipt. Keep the entire historical parent or seal proof.
+        const original = try read.get(&state_key);
+        size = original.len;
+        @memcpy(bytes[0..size], original);
+        bytes[20..36].* = next.incarnation;
+        const body = bytes[0 .. size - 8];
+        std.mem.writeInt(u64, bytes[body.len..][0..8], std.hash.XxHash64.hash(0, body), .big);
+        _ = try State.decode(bytes[0..size], next);
+    }
+    try @import("transactions.zig").bindReplicaRetirements(alloc, store, previous, next);
+    try store.putBatch(&.{.{ .key = &state_key, .value = bytes[0..size] }}, &.{});
 }
 
 /// Detach a drained source history from an unpublished historical copy.
@@ -1137,18 +1556,21 @@ pub fn stageSeal(txn: anytype, entry: Entry, prior_term: u64, action: SealAction
     const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
     var state = try State.decode(bytes, entry.owner);
     state.entry = entry;
-    const encoded = state.encodeSeal(prior_term, action, seal);
+    var scratch: [State.drain_size]u8 = undefined;
+    const encoded = state.encodeSeal(prior_term, action, seal, &scratch);
     if (duplicate) {
-        if (!std.mem.eql(u8, bytes, &encoded)) return error.InvalidTimelinePosition;
+        if (!std.mem.eql(u8, bytes, encoded)) return error.InvalidTimelinePosition;
         return;
     }
     if (parent.position.index != entry.predecessor or parent.position.term != prior_term or prior_term > entry.term)
         return error.InvalidTimelinePosition;
     switch (action) {
-        .freeze => if (parent.seal != null) return error.TimelineSealed,
+        .freeze => if (parent.seal) |prior| {
+            if (!seal.finishesDrain(prior)) return error.TimelineSealed;
+        },
         .release => if (!std.meta.eql(parent.seal orelse return error.InvalidTimelineOwner, seal)) return error.InvalidTimelineOwner,
     }
-    try txn.put(&state_key, &encoded);
+    try txn.put(&state_key, encoded);
 }
 
 // A floor is not a handoff identity. Keep only the current installation
@@ -1157,6 +1579,9 @@ pub fn stageSeal(txn: anytype, entry: Entry, prior_term: u64, action: SealAction
 const split_state = @import("db/range_state.zig");
 pub const Receiver = union(enum) {
     retained: usize,
+    // An unchanged range keeps its one parent. Its ordered producer
+    // bindings can still refer to the donor of this exact merge.
+    merge_producer: @import("db/merge_contract.zig").TimelineMergeScope,
     split_destination: split_state.SplitImportProgress,
     split_source: struct { cut: split_state.SplitImportProgress, key: []const u8, end: []const u8 },
 };
@@ -1169,7 +1594,13 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     bytes[0] = 3;
     bytes[1] = @intCast(parents.len);
     switch (receiver) {
-        .retained => |slot| {
+        .retained, .merge_producer => {
+            const slot = if (receiver == .retained) receiver.retained else 0;
+            if (receiver == .merge_producer) {
+                const scope = receiver.merge_producer;
+                if (parents.len != 1) return error.InvalidTimelineOwner;
+                try scope.validate();
+            }
             if (slot >= parents.len) return error.InvalidTimelineOwner;
             if (parents.len == 1) {
                 const seal = parents[slot].seal orelse return error.InvalidTimelineOwner;
@@ -1196,6 +1627,18 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     }
     var proof = std.crypto.hash.Blake3.init(.{});
     proof.update("antfly/parent-seals/v1");
+    if (receiver == .merge_producer) {
+        const scope = receiver.merge_producer;
+        const canonical = @import("db/online_source_contract.zig").namespaceBytes;
+        proof.update("antfly/statement-merge/producer/v2");
+        var groups: [24]u8 = undefined;
+        std.mem.writeInt(u64, groups[0..8], scope.transition, .big);
+        std.mem.writeInt(u64, groups[8..16], scope.donor_group, .big);
+        std.mem.writeInt(u64, groups[16..24], scope.receiver_group, .big);
+        proof.update(&groups);
+        proof.update(&canonical(scope.donor));
+        proof.update(&canonical(scope.receiver));
+    }
     for (parents) |parent| {
         const seal = parent.seal orelse return error.InvalidTimelineOwner;
         proof.update(&seal.plan);
@@ -1217,6 +1660,49 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     return bytes;
 }
 
+test "db ordered timeline merge distinguishes sibling groups sharing a namespace" {
+    const Scope = @FieldType(Receiver, "merge_producer");
+    var scope = Scope{
+        .transition = 8,
+        .donor_group = 41,
+        .receiver_group = 42,
+        .donor = .{ .table_id = 7, .shard_id = 41, .range_id = 6 },
+        .receiver = .{ .table_id = 7, .shard_id = 41, .range_id = 6 },
+    };
+    const shared = scope.donor;
+    try std.testing.expectEqual(Scope.Side.donor, try scope.side(41, shared));
+    try std.testing.expectEqual(Scope.Side.receiver, try scope.side(42, shared));
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.side(43, shared));
+    try scope.requireProducer(43, shared);
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.requireProducer(41, shared));
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.requireProducer(42, shared));
+
+    const bounds: [32]u8 = @splat(4);
+    const parent: Progress = .{
+        .owner = .{ .lineage = @splat(1), .incarnation = @splat(2) },
+        .position = .{ .term = 3, .index = 7 },
+        .last = Time.tick(5),
+        .closed = Time.tick(5),
+        .seal = .{ .plan = @splat(3), .bounds = bounds },
+    };
+    const entry: Entry = .{ .owner = parent.owner, .term = 3, .index = 8, .predecessor = 7 };
+    const record = try successorRecord(entry, bounds, &.{parent}, .{ .merge_producer = scope });
+    std.mem.swap(u64, &scope.donor_group, &scope.receiver_group);
+    const reversed = try successorRecord(entry, bounds, &.{parent}, .{ .merge_producer = scope });
+    try std.testing.expect(!std.meta.eql(record, reversed));
+
+    scope.receiver_group = scope.donor_group;
+    try std.testing.expectError(error.InvalidTimelineOwner, successorRecord(entry, bounds, &.{parent}, .{ .merge_producer = scope }));
+    scope.receiver_group = 0;
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.validate());
+    scope.receiver_group = 41;
+    scope.receiver.range_id += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.validate());
+    scope.receiver.shard_id = 51;
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.side(41, shared));
+    try std.testing.expectEqual(Scope.Side.receiver, try scope.side(41, scope.receiver));
+}
+
 /// Input is the complete authenticated parent cover from the transition.
 /// A split has one source and a merge has two. Only logical clocks cross
 /// ranges. Raft terms, indices and physical identities remain local.
@@ -1226,6 +1712,7 @@ pub fn successorFloor(owner: Owner, parents: []const Progress) !Time {
     var floor = Time.tick(0);
     for (parents, 0..) |parent, i| {
         const seal = parent.seal orelse return error.InvalidTimelineOwner;
+        if (seal.drain != null) return error.InvalidTimelineOwner;
         try seal.validate();
         if (i != 0 and !std.meta.eql(seal.plan, parents[0].seal.?.plan)) return error.InvalidTimelineOwner;
         try parent.owner.validate();

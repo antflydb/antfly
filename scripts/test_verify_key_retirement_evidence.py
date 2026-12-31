@@ -16,14 +16,19 @@
 import hashlib
 import json
 import os
+import time
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
-import verify_key_retirement_evidence as evidence
+import verify_key_retirement_evidence as verifier
+from recovery import operation_control
+from recovery import retirement as evidence
 from recovery import retained_dependencies as retained_model
 from recovery import snapshots as snapshot_audit
-from recovery.evidence import canonical_json_sha256
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
 def manifest_trust():
@@ -204,7 +209,7 @@ MANAGED_TABLE_CIPHERS = (
 @pytest.mark.parametrize("field", MANAGED_TABLE_CIPHERS)
 def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
     plan, reports, write, _ = retirement
-    assert evidence.main([str(write())]) == 0
+    assert verifier.main([str(write())]) == 0
     verified = json.loads(capsys.readouterr().out)
     assert len(verified["scopes"]) == 5
     assert all(row["status"] == "verified_clear" for row in verified["scopes"])
@@ -215,14 +220,14 @@ def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
         "aes256-gcm"
     ]
     del table[field]
-    assert evidence.main([str(write())]) == 2
+    assert verifier.main([str(write())]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     table[field] = "aes256-gcm"
-    assert evidence.main([str(write())]) == 2
+    assert verifier.main([str(write())]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     copy["uses_retiring_archive_cipher"] = True
     reports["s3"]["status"] = "retirement_dependency"
-    assert evidence.main([str(write())]) == 1
+    assert verifier.main([str(write())]) == 1
     checked = json.loads(capsys.readouterr().out)
     assert checked["scopes"][-1]["status"] == "retirement_dependency"
 
@@ -817,7 +822,7 @@ def test_fleet_recomputes_hidden_local_ebs_and_vault_dependencies(retirement, ca
             required_retiring_keys=[],
         )
     ]
-    assert evidence.main([str(write())]) == 1
+    assert verifier.main([str(write())]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == evidence.DEPENDENCY
     cleared, blocked = report["fleet"]["keys"]
@@ -841,7 +846,7 @@ def test_fleet_recomputes_hidden_local_ebs_and_vault_dependencies(retirement, ca
     # Version 1 keeps the independent key namespaces of its original scopes.
     plan["version"] = 1
     del plan["fleet_retiring_keys"]
-    assert evidence.main([str(write())]) == 0
+    assert verifier.main([str(write())]) == 0
     assert "fleet" not in json.loads(capsys.readouterr().out)
 
 
@@ -964,7 +969,7 @@ def test_fleet_cannot_publish_after_report_changes(retirement, monkeypatch, caps
         return result
 
     monkeypatch.setattr(evidence, "fleet_status", mutate)
-    assert evidence.main([str(path)]) == 2
+    assert verifier.main([str(path)]) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == evidence.UNVERIFIED
     assert "changed during fleet reconciliation" in report["reason"]
@@ -1185,7 +1190,7 @@ def test_fleet_distinguishes_soft_deleted_gcs_copies(inventories, tmp_path):
 
 def test_version_three_matches_independent_inventories(inventories, capsys):
     plan, reports, write, _ = inventories
-    assert evidence.main([str(write())]) == 0
+    assert verifier.main([str(write())]) == 0
     result = json.loads(capsys.readouterr().out)
     assert [row["inventory_sha256"] for row in result["scopes"]] == [
         row["inventory_sha256"] for row in plan["scopes"]
@@ -1193,7 +1198,7 @@ def test_version_three_matches_independent_inventories(inventories, capsys):
     reports["s3"]["copies"][0]["managed_tables"][1]["field_wrapping_key_id"] = "old"
     reports["s3"]["copies"][0]["required_retiring_keys"] = ["old"]
     reports["s3"]["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(write())]) == 1
+    assert verifier.main([str(write())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["keys"][0]["dependencies"][0]["scope_id"] == "s3"
 
@@ -2014,7 +2019,7 @@ def test_version_three_rechecks_inventories_after_reconciliation(
         return result
 
     monkeypatch.setattr(evidence, "fleet_status", mutate)
-    assert evidence.main(["--dependency-manifest", str(path)]) == 2
+    assert verifier.main(["--dependency-manifest", str(path)]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == evidence.UNVERIFIED
     assert "fleet" not in result
@@ -2241,6 +2246,305 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
     assert all(key["status"] == evidence.UNVERIFIED for key in result["fleet"]["keys"])
 
 
+def test_referenced_envelope_requires_one_generation_per_inventory(
+    inventories, tmp_path
+):
+    plan, reports, write, now = inventories
+    scope = next(item for item in plan["scopes"] if item["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    report = reports["local"]
+    key = report["copies"][0]
+    shared = dict(
+        ref="segment",
+        format="directory_wal_segment",
+        lane="main",
+        segment=9,
+        envelope_sha256=key["expected_sha256"],
+    )
+    item = dict(
+        **shared,
+        path="segment",
+        owner="node",
+        envelope=document["copies"][0]["path"],
+        sha256="da" * 32,
+    )
+    row = dict(
+        **shared,
+        expected_sha256=item["sha256"],
+        object_id=key["object_id"],
+        wrapping_key_id=key["wrapping_key_id"],
+        status="verified_other_key",
+        wal_cipher_counts={"aes256-gcm": 1},
+    )
+    document["copies"].append(item)
+    report["copies"].append(row)
+
+    def verify():
+        raw = json.dumps(document).encode()
+        inventory.write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        return evidence.reconcile(write(), lambda: now)
+
+    assert verify()["status"] == evidence.CLEAR
+    # Distinct pins are legitimate across rewraps, never within one audit.
+    item["envelope_sha256"] = row["envelope_sha256"] = "db" * 32
+    assert verify()["fleet"]["unverified_scopes"] == ["local"]
+
+
+def test_payload_reference_still_conflicts_with_a_destroyed_mount(tmp_path):
+    item = dict(
+        format="directory_wal_segment",
+        path="retained/segment",
+        envelope="before/directory.key",
+        sha256="01" * 32,
+    )
+    bindings = dict(
+        snapshot_audit.retained_path_bindings(
+            tmp_path, item, {"envelope_sha256": "02" * 32}, "03" * 32
+        )
+    )
+    missing = ("retained_absence", tmp_path / "before")
+    bindings[missing] = None
+    # The payload survived elsewhere, but its envelope did not.
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {
+        missing,
+        ("retained_envelope", tmp_path / item["envelope"], "03" * 32),
+    }
+
+
+def test_payload_envelope_must_belong_to_the_covered_directory_walk(tmp_path):
+    root = tmp_path / "stopped"
+    path = root / "retained/wal/directory.key"
+    item = dict(
+        format="directory_wal_segment",
+        path="detached/segment",
+        envelope=str(path),
+        sha256="01" * 32,
+    )
+    bindings = dict(
+        snapshot_audit.retained_path_bindings(
+            tmp_path, item, {"envelope_sha256": "02" * 32}, "03" * 32
+        )
+    )
+    walk = ("directory_walk", root)
+    bindings[walk] = frozenset({root / "live/directory.key"})
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {
+        walk,
+        ("retained_envelope", path, "03" * 32),
+    }
+    # An independent payload audit can precede a rewrap at this location.
+    bindings[walk] |= {path}
+    bindings[("retained_path", path)] = "04" * 32
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+
+
+def test_archive_walk_reconciles_other_approved_scopes(tmp_path):
+    root = tmp_path / "cold"
+    first = ("retained_path", root / "daily.afe")
+    second = ("retained_path", root / "historical/offline.afe")
+    walk = ("archive_walk", root)
+    bindings = {
+        first: "02" * 32,
+        second: "02" * 32,
+        ("retained_path", tmp_path / "elsewhere.afe"): "02" * 32,
+        walk: frozenset({first[1]}),
+    }
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {walk, second}
+    bindings[walk] |= {second[1]}
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+
+
+def _assert_wal_files_survive_reconciliation(base, entry, report, files):
+    bindings = dict(
+        evidence.match_local_inventory(
+            (base / entry["inventory"]).read_bytes(), report, inventory_dir=base
+        )
+    )
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+    for path, digest in files.items():
+        live = ("retained_path", path)
+        assert bindings[live] == digest
+        # A separate destruction record cannot clear a selected image,
+        # generation selector or archived cut while its WAL remains live.
+        missing = ("retained_absence", path)
+        conflict = evidence.inventory_walk_conflicts({**bindings, missing: None}, set())
+        assert set(conflict) == {missing, live}
+
+
+@pytest.mark.parametrize(
+    "backend,member",
+    [
+        ("raft", "node-4/snapshots/state-28-3.snap.tmp-123"),
+        ("raft", "node-4/snapshots/retained/interrupted.afe"),
+        ("raft", "node-4/transport/17-1-4-27-2.v2.part"),
+        ("raft", "node-4/transport/managed-79-" + "ab" * 32 + ".v2"),
+        ("raft", "node-4/transport/cohort-v1-" + "cd" * 32 + ".v2.part/offline.afe"),
+        ("raft", "node-4/retained/directory.key"),
+        ("raft", "node-4/retained/directory.key/offline.afe"),
+        ("quepaxa", "node-5/wal/directory.key"),
+        ("quepaxa", "node-5-quepaxa-epoch-3/wal/directory.key/offline.afe"),
+        ("quepaxa", "node-4/quepaxa-snapshot-download.v1.partial"),
+        ("quepaxa", "node-4/quepaxa-learner-source.v1.partial/backup.afe"),
+        ("quepaxa", "node-4/quepaxa-voter-wal.v1"),
+        ("quepaxa", "node-4/quepaxa-compaction-snapshot.v1"),
+        ("quepaxa", "node-5-learner.partial"),
+        ("quepaxa", "node-5-learner.partial/backup.afe"),
+        ("quepaxa", "node-5-learner-" + "ab" * 32 + ".snapshot"),
+        ("quepaxa", "node-4-quepaxa-epoch-3/quepaxa-voter-snapshot.partial"),
+        ("quepaxa", "node-4-quepaxa-epoch-3/wal/quepaxa-handoff-archive.v1"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["afe", "archives", "empty_archives"])
+def test_complete_voter_walk_rejects_unlisted_detached_transfer(
+    directory_walk_plan, tmp_path, backend, member, kind
+):
+    plan, reports, write, now = directory_walk_plan
+    local = next(scope for scope in plan["scopes"] if scope["id"] == "local")
+    mirror = deepcopy(local)
+    mirror.update(id="mirror", inventory="mirror.inventory", report="mirror.json")
+    mirror["scope"]["directory_envelope_roots"] = []
+    plan["scopes"].insert(0, mirror)
+    plan["require_audit_pins"] = True
+    audit = reports["mirror"] = deepcopy(reports["local"])
+    audit["directory_envelope_coverage"] = []
+    group = tmp_path / "removed/group-17"
+    voter = group / "node-4"
+    inventory = tmp_path / local["inventory"]
+    document = json.loads(inventory.read_bytes())
+    wal = document["copies"][0]
+    coverage = dict(path=str(voter), status="verified", envelope_count=1)
+    if backend == "raft":
+        wal.update(
+            path=str(voter / "raft-log/state-wal/directory.key"),
+            owner=f"antfly/data-raft/wal/v1/{'ef' * 16}/17/4",
+        )
+        coverage["raft_snapshot_refs"] = []
+    else:
+        wal.update(
+            path=str(voter / "wal/directory.key"),
+            owner=f"quepaxa-wal/{'61' * 32}/7/17/1/4",
+        )
+        coverage["quepaxa_siblings_sha256"] = canonical_json_sha256(
+            {"node-4/wal/directory.key": [wal["sha256"], None, None]}
+        )
+    local["scope"]["directory_envelope_roots"].append(str(voter))
+    reports["local"]["directory_envelope_coverage"].append(coverage)
+    inventory.write_text(json.dumps(document))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    local["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
+
+    def reconcile(path):
+        if kind == "empty_archives":
+            # A directory at a reserved transfer name is an interruption
+            # even when the only recovered file lives on another disk.
+            empty = path
+            empty.mkdir(parents=True, exist_ok=True)
+            path = tmp_path / "offline.afe"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"retained payload")
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        copy = dict(ref="offline", format="afe", path=str(path), sha256=sha)
+        if kind == "empty_archives":
+            mirror["retained_roots"] = {
+                str(empty): dict(kind="archives", refs=[]),
+                str(path): dict(kind="afe", refs=["offline"]),
+            }
+        else:
+            root = path.parent if kind == "archives" else path
+            mirror["retained_roots"] = {str(root): dict(kind=kind, refs=["offline"])}
+        raw = json.dumps(dict(version=1, copies=[copy])).encode()
+        (tmp_path / mirror["inventory"]).write_bytes(raw)
+        mirror["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        audit["copies"] = [
+            dict(
+                ref="offline",
+                format="afe",
+                expected_sha256=sha,
+                object_id="ef" * 16,
+                wrapping_key_id="new",
+                status="verified_other_key",
+            )
+        ]
+        for entry in plan["scopes"]:
+            entry["report_sha256"] = hashlib.sha256(
+                json.dumps(reports[entry["id"]]).encode()
+            ).hexdigest()
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    # The same independently approved file on a separate disk is valid.
+    result = reconcile(tmp_path / "mirror/group-17" / member)
+    assert result["status"] == evidence.CLEAR, result["scopes"]
+    assert "dependency_manifest" in result
+    result = reconcile(group / member)
+    assert result["status"] == evidence.UNVERIFIED, result["scopes"]
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "mirror"}
+    assert "dependency_manifest" not in result
+
+    if backend == "raft" and kind == "empty_archives" and "/snapshots/" in member:
+        # Recovery plans use the per-WAL index for payloads. It must also
+        # retain namespace evidence, including a voter with no current cut.
+        bindings = dict(
+            evidence.match_local_inventory(
+                inventory.read_bytes(),
+                reports["local"],
+                inventory_dir=tmp_path,
+                raft_packages=evidence.RaftSnapshotIndex(),
+            )
+        )
+        root = voter / "snapshots"
+        walk = ("archive_walk", group / member)
+        assert set(
+            evidence.inventory_walk_conflicts({**bindings, walk: frozenset()}, set())
+        ) == {walk, ("raft_voter_snapshots", root)}
+        for directory in (root, root / "retained"):
+            allowed = {**bindings, ("archive_walk", directory): frozenset()}
+            assert not list(evidence.inventory_walk_conflicts(allowed, set()))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "relative",
+        "parent",
+        "overlap",
+        "duplicate",
+        "missing",
+        "extra",
+        "unknown",
+        "null",
+    ],
+)
+def test_rejects_ambiguous_retained_root_approvals(change):
+    from recovery import retained_roots
+
+    archive = dict(kind="archives", refs=["daily", "offline"])
+    loose = dict(kind="afe", refs=["mirror"])
+    roots = {"/cold": archive, "/other": loose}
+    if change == "relative":
+        roots["other"] = roots.pop("/other")
+    elif change == "parent":
+        roots["/cold/../other"] = roots.pop("/other")
+    elif change == "overlap":
+        roots["/cold/mirror.afe"] = roots.pop("/other")
+    elif change == "duplicate":
+        loose["refs"] = ["daily"]
+    elif change == "missing":
+        loose["refs"] = []
+    elif change == "extra":
+        loose["wildcard"] = True
+    elif change == "unknown":
+        archive["kind"] = "unsupported"
+    elif change == "null":
+        roots = None
+    with pytest.raises(ValueError):
+        retained_roots.validate(roots)
+
+
 @pytest.mark.parametrize(
     "fmt,identity,details,change",
     [
@@ -2345,6 +2649,7 @@ def test_identical_directory_artifacts_across_rewraps(
         scope = deepcopy(template)
         scope.update(id=name, report=name + ".json", inventory=name + ".inventory")
         scope["scope"]["directory_envelope_roots"] = []
+        scope["retained_roots"] = {str(tmp_path / name): {"kind": fmt, "refs": [name]}}
         plan["scopes"].append(scope)
         report = reports[name] = deepcopy(reports["local"])
         report["directory_envelope_coverage"] = []
@@ -2710,16 +3015,23 @@ def test_raft_rotation_retention_requires_exact_identity(fmt, fields, change):
 
 @pytest.fixture
 def destroyed_fleet_copies(inventories, tmp_path, capsys):
-    import verify_retained_backup_keys as local
-
     plan, reports, write, _ = inventories
     scope = next(item for item in plan["scopes"] if item["id"] == "local")
-    scope["scope"]["directory_envelope_roots"] = []
-    inventory = tmp_path / scope["inventory"]
     copies = [
         dict(ref=fmt, format=fmt, path=fmt, disposition="destroyed", sha256=token * 32)
         for fmt, token in (("afe", "ab"), ("aflite", "cd"))
     ]
+    reports["local"], registry, receipt = _audit_cleanup(
+        scope, copies, tmp_path, capsys
+    )
+    return scope, reports["local"], write, registry, receipt
+
+
+def _audit_cleanup(scope, copies, tmp_path, capsys):
+    import verify_retained_backup_keys as local
+
+    scope["scope"]["directory_envelope_roots"] = []
+    inventory = tmp_path / scope["inventory"]
     inventory.write_text(json.dumps(dict(version=1, copies=copies)))
     registry = tmp_path / "records" / "destruction.json"
     registry.parent.mkdir()
@@ -2753,8 +3065,7 @@ def destroyed_fleet_copies(inventories, tmp_path, capsys):
         )
         == 0
     )
-    reports["local"] = json.loads(capsys.readouterr().out)
-    return scope, reports["local"], write, registry, receipt
+    return json.loads(capsys.readouterr().out), registry, receipt
 
 
 def test_receipt_generation_selected_before_scope_reads(
@@ -3109,7 +3420,7 @@ def test_manifest_links_voter_restarts_to_final_membership(rolling_plan):
 
 def test_voter_recovery_and_retained_dependency(voter_plan, capsys):
     plan, reports, receipts, path, publish, now = voter_plan
-    assert evidence.main([str(publish())]) == 0
+    assert verifier.main([str(publish())]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["voter_recovery"] == dict(
         status="verified",
@@ -3120,11 +3431,11 @@ def test_voter_recovery_and_retained_dependency(voter_plan, capsys):
     )
     reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
     reports["local"]["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(publish())]) == 1
+    assert verifier.main([str(publish())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["voter_recovery"]["status"] == "verified"
     receipts.pop()
-    assert evidence.main([str(publish())]) == 2
+    assert verifier.main([str(publish())]) == 2
     result = json.loads(capsys.readouterr().out)
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
     assert any(
@@ -3273,6 +3584,255 @@ def directory_walk_plan(voter_plan, inventories):
     return inventories
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["same", "replaced", "released", "other_mount", "moved", "retiring", "successor"],
+)
+def test_fleet_reconciles_interrupted_restore_copies(inventories, tmp_path, change):
+    from recovery.index_controls import secondary_commitment
+    from recovery.key_dependency import restore_decoder_owner
+    from recovery.retained_inventory import restore_spool_commitment
+    from test_key_dependency import envelope
+    from test_verify_retained_backup_keys import history_transfer
+
+    plan, reports, publish, now = inventories
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    mirror = deepcopy(local)
+    mirror.update(id="mirror", report="mirror.json", inventory="mirror.inventory")
+    reports["mirror"] = deepcopy(reports["local"])
+    plan["scopes"].append(mirror)
+    scope = "a" * 64
+    for entry in (local, mirror):
+        name = entry["id"]
+        report = reports[name]
+        row = report["copies"][0]
+        second = name == "mirror"
+        disk = tmp_path / ("second" if second and change == "other_mount" else "first")
+        # The same directory has overlapping walks with different reference names.
+        group = disk / "group-5"
+        root = group if second else disk
+        item = dict(ref=name, format="directory_key", sha256=row["expected_sha256"])
+        row["ref"] = name
+        if change == "successor":
+            item.update(
+                path=str(group / "node-1-quepaxa-epoch-7/wal/directory.key"),
+                owner=f"quepaxa-wal/{'ce' * 32}/2/5/7/1",
+            )
+            if not second:
+                pin = dict(
+                    id=None,
+                    selector_sha256=None,
+                    cut_index=None,
+                    cut_hash=None,
+                    group=5,
+                    snapshot_index=28,
+                    snapshot_hash="33" * 32,
+                    transfer_scope="ab" * 16,
+                )
+                item.update(quepaxa_generation=pin, quepaxa_package_sha256="af" * 32)
+                row.update(
+                    quepaxa_generation=pin,
+                    quepaxa_package_sha256="af" * 32,
+                    quepaxa_transfer=history_transfer(group=5),
+                )
+        else:
+            item.update(path=str(group / "table-db/directory.key"), owner="primary")
+            _handoff_directory(item, row)
+            row["index_format"] = "graph"
+            if not second or change != "released":
+                slot = scope + (
+                    ".vectors-staged"
+                    if second and change == "moved"
+                    else ".vectors-working"
+                )
+                key = "old" if second and change == "retiring" else "earlier"
+                digest = (
+                    "e"
+                    if second and change in ("retiring", "replaced", "other_mount")
+                    else "b"
+                )
+                row["restore_spools"] = {
+                    slot: dict(
+                        format="restore_spool_key",
+                        sha256=digest * 64,
+                        wrapping_key_id=key,
+                        envelope_cipher="aes256-gcm",
+                        key_dependency=envelope(
+                            scope="antfly/restore/spool/key/v1",
+                            role="restore_spool",
+                            key_reference=key,
+                            member=restore_decoder_owner(scope, "primary"),
+                            recovery="cold_reopen_and_read",
+                        ),
+                    )
+                }
+                if key == "old":
+                    row["status"] = "requires_key"
+                    report["status"] = evidence.DEPENDENCY
+        entry["scope"]["directory_envelope_roots"] = [str(root)]
+        coverage = report["directory_envelope_coverage"][0]
+        coverage.update(path=str(root), envelope_count=1)
+        copies = {name: row}
+        if change != "successor":
+            coverage["secondary_index_sha256"] = secondary_commitment(
+                root, tmp_path, [item], copies
+            )
+        if "restore_spools" in row:
+            coverage["restore_spools_sha256"] = restore_spool_commitment(
+                tmp_path, [item], copies
+            )
+        raw = json.dumps(dict(version=1, copies=[item])).encode()
+        (tmp_path / entry["inventory"]).write_bytes(raw)
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    plan["require_audit_pins"] = True
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            json.dumps(reports[entry["id"]]).encode()
+        ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if change in ("same", "other_mount"):
+        assert result["status"] == evidence.CLEAR, result["scopes"]
+        return
+    assert result["status"] == evidence.UNVERIFIED, result["scopes"]
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "mirror"}
+    assert "dependency_manifest" not in result
+    if change == "retiring":
+        target = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert target["dependencies"] == [
+            dict(scope_id="mirror", ref="mirror", format="directory_key")
+        ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "same",
+        "empty",
+        "missing_active",
+        "missing_link",
+        "renamed_link",
+        "rewrapped",
+        "retiring",
+        "other_disk",
+        "single_link",
+        "extra_link",
+        "cleaned",
+        "still_present",
+        "pin_first",
+        "pin_last",
+    ],
+)
+def test_inventory_only_reconciles_raft_snapshot_walks(
+    directory_walk_plan, tmp_path, capsys, change
+):
+    plan, reports, write, _ = directory_walk_plan
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    original = json.loads((tmp_path / local["inventory"]).read_bytes())
+    template = deepcopy(reports["local"])
+    owner = f"antfly/data-raft/wal/v1/{'ef' * 16}/17/1"
+    active = "state-27-2.snap"
+    held = "retained/" + "ee" * 32 + ".snap"
+    other = "retained/" + "ab" * 32 + ".snap"
+    node = "replica/group-17/node-1"
+
+    def audit(entry, paths, *, walk=True, voter=node):
+        inventory = deepcopy(original)
+        report = reports[entry["id"]] = deepcopy(template)
+        if walk:
+            inventory["copies"][1].update(
+                path=f"{voter}/raft-log/state-wal/directory.key", owner=owner
+            )
+            root = report["directory_envelope_coverage"][0]
+            root["raft_snapshot_refs"] = []
+            if entry is not local:
+                root.update(path=str(tmp_path / voter), envelope_count=1)
+                entry["scope"]["directory_envelope_roots"] = [root["path"]]
+        else:
+            report["directory_envelope_coverage"] = []
+            entry["scope"]["directory_envelope_roots"] = []
+            inventory["copies"] = []
+            report["copies"] = []
+        for i, name in enumerate(paths):
+            changed = (
+                entry is not local
+                and name == held
+                and change in ("rewrapped", "retiring")
+            )
+            digest = ("bc" if changed else "ba") * 32
+            ref = f"{entry['id']}-{i}"
+            _add_transfer(inventory, report, voter, name, owner, digest, ref=ref)
+            if changed:
+                row = report["copies"][-1]
+                row["wrapping_key_id"] = "next"
+                if change == "retiring":
+                    row.update(wrapping_key_id="old", status="requires_key")
+                    report["status"] = evidence.DEPENDENCY
+        raw = json.dumps(inventory).encode()
+        (tmp_path / entry["inventory"]).write_bytes(raw)
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+
+    mirror = deepcopy(local)
+    mirror.update(id="mirror", inventory="mirror.inventory", report="mirror.json")
+    plan["scopes"].append(mirror)
+    audit(local, [active, held])
+    if change in ("cleaned", "still_present"):
+        # An approved cleanup pins absence at exactly one physical location.
+        filename = held if change == "still_present" else other
+        copies = [
+            dict(
+                ref="old",
+                format="raft_snapshot",
+                path=f"{node}/snapshots/{filename}",
+                disposition="destroyed",
+                sha256="ba" * 32,
+            )
+        ]
+        reports["mirror"], _, _ = _audit_cleanup(mirror, copies, tmp_path, capsys)
+    elif change in ("pin_first", "pin_last"):
+        # The file must appear in every complete roster, whatever the scan order.
+        pin = deepcopy(local)
+        pin.update(id="pin", inventory="pin.inventory", report="pin.json")
+        plan["scopes"].append(pin)
+        audit(mirror, [active])
+        audit(pin, [held], walk=False)
+        if change == "pin_first":
+            plan["scopes"].reverse()
+    elif change in ("single_link", "extra_link"):
+        audit(mirror, [held if change == "single_link" else other], walk=False)
+    elif change == "other_disk":
+        audit(mirror, [active, held], voter="restored/group-17/node-1")
+    else:
+        paths = {
+            "empty": [],
+            "missing_active": [held],
+            "missing_link": [active],
+            "renamed_link": [active, other],
+        }.get(change, [held, active])
+        audit(mirror, paths)
+    result = evidence.reconcile(
+        write(), lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    if change in ("same", "other_disk", "single_link", "cleaned"):
+        assert result["status"] == evidence.CLEAR, result["scopes"]
+        assert "dependency_manifest" in result
+        return
+    assert result["status"] == evidence.UNVERIFIED, result["scopes"]
+    expected = {"local", "mirror"}
+    if change in ("pin_first", "pin_last"):
+        expected.add("pin")
+    assert set(result["fleet"]["unverified_scopes"]) == expected
+    assert "dependency_manifest" not in result
+    if change == "retiring":
+        key = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert key["dependencies"] == [
+            dict(scope_id="mirror", ref="mirror-0", format="raft_snapshot")
+        ]
+
+
 @pytest.mark.parametrize("count", [None, True, 0, 2, 4, 3])
 def test_inventory_only_replays_reported_directory_count(directory_walk_plan, count):
     _, reports, write, now = directory_walk_plan
@@ -3404,6 +3964,124 @@ def test_fleet_compares_directory_walks_without_mount_access(
         ]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "same",
+        "rewrapped",
+        "omitted",
+        "nested",
+        "nested_omitted",
+        "detached",
+        "retiring",
+    ],
+)
+def test_fleet_reconciles_retained_capture_walks(
+    voter_plan, rolling_plan, tmp_path, change
+):
+    plan, reports, document, reconcile = rolling_plan
+    # Two audits of the same stopped voter can name a copy differently.
+    report = _add_offline_scope(voter_plan, "offline/replica")
+    source = plan["scopes"][-1]
+    mirror = deepcopy(source)
+    mirror.update(id="mirror", inventory="mirror.inventory", report="mirror.json")
+    plan["scopes"].append(mirror)
+    reports["mirror"] = deepcopy(report)
+    original = json.loads((tmp_path / source["inventory"]).read_bytes())
+    for entry in (source, mirror):
+        name = entry["id"]
+        plan["voter_recovery"]["retained_directories"][name] = ["live-1"]
+        inventory = deepcopy(original)
+        report = reports[name]
+        walk = report["directory_envelope_coverage"][0]
+        root = (
+            "detached"
+            if change == "detached" and entry is mirror
+            else "offline/replica"
+        )
+        inventory["copies"][0]["path"] = f"{root}/directory.key"
+        walk_root = (
+            "offline" if change.startswith("nested") and entry is source else root
+        )
+        walk["path"] = str(tmp_path / walk_root)
+        entry["scope"]["directory_envelope_roots"] = [walk["path"]]
+        if entry is source or not change.endswith("omitted"):
+            ref = f"{name}-capture"
+            identity = dict(
+                ref=ref,
+                format="raft_rotation_capture",
+                group=1,
+                term=2,
+                index=3,
+                donor=4,
+                cohort="aa" * 32,
+                scope="bb" * 16,
+                sequence=9,
+            )
+            path = f"{root}/group-1/node-4/cohort-rotation-input/capture-9"
+            replaced = entry is mirror and change in ("rewrapped", "detached")
+            digest = ("ee" if replaced else "fa") * 32
+            inventory["copies"].append(dict(**identity, path=path, sha256=digest))
+            retiring = change == "retiring"
+            report["copies"].append(
+                dict(
+                    **identity,
+                    expected_sha256=digest,
+                    status="requires_key" if retiring else "verified_other_key",
+                    wrappers=[
+                        dict(
+                            role=role,
+                            wrapping_key_id="old"
+                            if retiring and role == "primary"
+                            else "current",
+                            cipher="aes256-gcm",
+                        )
+                        for role in retained_model.RAFT_WRAPPER_ROLES[
+                            identity["format"]
+                        ]
+                    ],
+                )
+            )
+            if retiring:
+                report["status"] = evidence.DEPENDENCY
+            walk["managed_generation_refs"] = [ref]
+        raw = json.dumps(inventory).encode()
+        (tmp_path / entry["inventory"]).write_bytes(raw)
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+
+    # An inconsistent retained walk must stop the next voter and the
+    # independent final decision, even when every live reopen succeeded.
+    voters, final = document["voters"], document["final"]
+    document.update(voters=voters[:1], final={})
+    prior = tmp_path / "partial.json"
+    progress = reconcile(rotation_progress=True, checkpoint_out=prior)
+    document.update(voters=voters, final=final)
+    if change == "rewrapped" or change.endswith("omitted"):
+        assert progress["status"] == evidence.UNVERIFIED
+        assert not prior.exists()
+        result = reconcile(dependency_manifest=True)
+        assert result["status"] == evidence.UNVERIFIED
+        assert set(result["fleet"]["unverified_scopes"]) == {"offline", "mirror"}
+        assert "dependency_manifest" not in result
+        return
+
+    assert progress["status"] == evidence.PROGRESS
+    assert progress["retained_dependency"] is (change == "retiring")
+    if change == "retiring":
+        blockers = progress["retirement_blockers"]["keys"]["old"]
+        assert {row["scope_id"] for row in blockers} == {"offline", "mirror"}
+    checkpoint = tmp_path / "complete.json"
+    options = dict(rotation_progress=True, resume_from=prior, checkpoint_out=checkpoint)
+    completed = reconcile(**options)
+    assert completed["status"] == evidence.PROGRESS
+    assert completed["retirement_blockers"] == progress["retirement_blockers"]
+    assert reconcile(**options, retry_checkpoint=True) == completed
+    expected = evidence.DEPENDENCY if change == "retiring" else evidence.CLEAR
+    assert reconcile(resume_from=checkpoint)["status"] == expected
+
+
 @pytest.mark.parametrize("detached", [True, False])
 def test_fleet_reconciles_live_siblings_before_retained_classification(
     voter_plan, detached
@@ -3481,6 +4159,10 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
         scope["scope"]["directory_envelope_roots"] = roots
         walks = reports["local"]["directory_envelope_coverage"]
         walks[0].update(path=roots[0], envelope_count=1)
+        if backend == "quepaxa":
+            walks[0]["quepaxa_siblings_sha256"] = canonical_json_sha256(
+                {"node-1/wal/directory.key": [wal["sha256"], None, None]}
+            )
         walks.extend(
             dict(path=r, status="verified", envelope_count=1) for r in roots[1:]
         )
@@ -3568,9 +4250,9 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
     )
 
 
-def _add_transfer(items, local, node, name, owner, digest):
+def _add_transfer(items, local, node, name, owner, digest, *, ref="cut"):
     identity = dict(
-        ref="cut",
+        ref=ref,
         format="raft_snapshot",
         owner=owner,
         index=27,
@@ -3580,7 +4262,8 @@ def _add_transfer(items, local, node, name, owner, digest):
     items["copies"].append(
         dict(**identity, path=f"{node}/snapshots/{name}", sha256=digest)
     )
-    local["directory_envelope_coverage"][0]["raft_snapshot_refs"] = ["cut"]
+    if coverage := local["directory_envelope_coverage"]:
+        coverage[0].setdefault("raft_snapshot_refs", []).append(ref)
     local["copies"].append(
         dict(
             **identity,
@@ -3962,9 +4645,8 @@ def test_missing_generation_requires_nonempty_approved_envelope(
     assert "dependency_manifest" not in result
 
 
-def test_managed_directory_requires_cancelled_file_identity(managed_directory_receipt):
-    _, receipt, reconcile = managed_directory_receipt
-    cancelled = dict(
+def cancelled_managed_generation():
+    return dict(
         role="cancelled",
         version="33" * 16,
         presence="missing",
@@ -3974,6 +4656,48 @@ def test_managed_directory_requires_cancelled_file_identity(managed_directory_re
         file_wrapping_key_id="previous",
         field_wrapping_key_id="previous",
     )
+
+
+@pytest.mark.parametrize(
+    ("level", "claim"),
+    [
+        ("directory", {"wrappers": [{"wrapping_key_id": "previous"}]}),
+        ("table", {"file_wrapping_key_id": "previous"}),
+        ("active", {"wrapping_key_id": "previous"}),
+        ("retired", {"key_dependency": {"key_reference": "previous"}}),
+        ("cancelled", {"restore_spools": {"scope": {"wrapping_key_id": "previous"}}}),
+    ],
+)
+def test_managed_directory_rejects_unaccounted_key_claims(
+    managed_directory_receipt, level, claim
+):
+    _, receipt, reconcile = managed_directory_receipt
+    table = receipt["tables"]["documents"]
+    prior = table["retired"][0]
+    prior["file_wrapping_key_id"] = "retained"
+    prior["key_dependencies"]["file"]["key_reference"] = "retained"
+    cancelled = cancelled_managed_generation()
+    table["retired"].append(cancelled)
+    assert reconcile()["status"] == evidence.CLEAR
+    owner = dict(
+        directory=receipt,
+        table=table,
+        active=table["active"],
+        retired=prior,
+        cancelled=cancelled,
+    )
+    # Even a newly approved digest cannot cover a component the verifier
+    # would silently discard when projecting file and field dependency pairs.
+    owner[level].update(claim)
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+
+
+def test_managed_directory_requires_cancelled_file_identity(managed_directory_receipt):
+    _, receipt, reconcile = managed_directory_receipt
+    cancelled = cancelled_managed_generation()
     receipt["tables"]["documents"]["retired"].append(cancelled)
     assert reconcile()["status"] == evidence.DEPENDENCY
     cancelled["file_id"] = "00" * 16
@@ -4198,6 +4922,7 @@ def test_managed_directory_reconciles_reused_retained_field_envelope(
 def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope["retained_roots"] = _fixture_roots(tmp_path, offline="managed_afe")
     inventory = tmp_path / scope["inventory"]
     document = json.loads(inventory.read_bytes())
     remote = reports["s3"]["copies"][0]
@@ -4333,6 +5058,7 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
     elif change in MANAGED_TABLE_CIPHERS:
         local["tables"][0][change] = "unsupported"
     elif change == "missing-layer":
+        scope["retained_roots"] = _fixture_roots(tmp_path, offline="afe")
         for row in (local, item):
             row.update(format="afe")
             del row["tables"], row["ordinary_tables"]
@@ -4450,6 +5176,92 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
+
+
+def _retained_lite_scope(
+    inventories, tmp_path, name, path, token, *, retiring=False, mount=""
+):
+    plan, reports, _, _ = inventories
+    template = next(entry for entry in plan["scopes"] if entry["id"] == "local")
+    scope = dict(
+        deepcopy(template),
+        id=name,
+        inventory=os.path.join(mount, name + ".inventory.json"),
+        report=name + ".json",
+        scope={"directory_envelope_roots": [], "repository_roots": []},
+    )
+    scope.pop("destruction_records", None)
+    scope.pop("destruction_records_sha256", None)
+    item = {"ref": name, "format": "aflite", "path": str(path), "sha256": token * 32}
+    raw = json.dumps({"version": 1, "copies": [item]}).encode()
+    (tmp_path / mount).mkdir(exist_ok=True)
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = hashlib.sha256(raw).hexdigest()
+    plan["scopes"].append(scope)
+    reports[name] = dict(
+        deepcopy(reports["local"]),
+        inventory_sha256=scope["inventory_sha256"],
+        status=evidence.DEPENDENCY if retiring else evidence.CLEAR,
+        directory_envelope_coverage=[],
+        copies=[
+            {
+                "ref": name,
+                "format": "aflite",
+                "expected_sha256": item["sha256"],
+                "status": "requires_key" if retiring else "verified_other_key",
+                "wrapping_key_id": "old" if retiring else "active",
+                "object_id": token * 16,
+                "documents": 1,
+                "envelope_cipher": "aes256-gcm",
+            }
+        ],
+    )
+    reports[name].pop("destruction_records_sha256", None)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mode", ["agree", "separate", "changed", "still_needed"])
+def test_fleet_pins_local_generation_by_mount(inventories, tmp_path, reverse, mode):
+    plan, _, write, now = inventories
+    _retained_lite_scope(inventories, tmp_path, "first", "disk/copy.aflite", "65")
+    _retained_lite_scope(inventories, tmp_path, "mirror", "disk/./copy.aflite", "65")
+    detached = mode == "separate"
+    _retained_lite_scope(
+        inventories,
+        tmp_path,
+        "last",
+        "disk/copy.aflite" if detached else tmp_path / "disk/copy.aflite",
+        "65" if mode == "agree" else "66",
+        retiring=mode == "still_needed",
+        mount="detached" if detached else "",
+    )
+    if reverse:
+        plan["scopes"].reverse()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if mode in ("separate", "agree"):
+        assert result["status"] == evidence.CLEAR, result
+        return
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"first", "mirror", "last"}
+    assert "dependency_manifest" not in result
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    if mode == "still_needed":
+        old = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert any(row["scope_id"] == "last" for row in old["dependencies"])
+
+
+@pytest.mark.parametrize("path", ["aflite", "aflite/recovered.aflite"])
+def test_fleet_rejects_active_path_claimed_destroyed(
+    inventories, destroyed_fleet_copies, tmp_path, path
+):
+    _, _, write, _ = inventories
+    _retained_lite_scope(inventories, tmp_path, "survivor", path, "cd")
+    result = evidence.reconcile(
+        write(), lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "survivor"}
+    assert "dependency_manifest" not in result
 
 
 @pytest.mark.parametrize(
@@ -4652,6 +5464,9 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         from recovery.key_dependency import cohort_identity, primary_identity
 
         mirror["key_dependency_version"] = 1
+        mirror["retained_roots"] = {
+            str(tmp_path / "replica"): {"kind": fmt, "refs": ["retained"]}
+        }
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
         for wrapper in row["wrappers"]:
             role = wrapper["role"]
@@ -4891,6 +5706,13 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
                     cipher=member["envelope_cipher"],
                     recovery="restore_and_read",
                 )
+        # The repository is covered, but its independent mirror must also
+        # be approved when descriptors are nested inside native wrappers.
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        scope["retained_roots"] = _fixture_roots(tmp_path)
+        scope["retained_roots"][str(tmp_path / "shard.afe")] = dict(
+            kind="afe", refs=["blob"]
+        )
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
         del catalog["key_dependency"]
     elif change == "manifest":
@@ -4998,6 +5820,13 @@ def test_native_primary_binding_survives_archive_reencryption(
     inner = report["copies"][1]["native_primaries"][0]
     if change == "descriptors":
         scope["key_dependency_version"] = 1
+        scope["retained_roots"] = {
+            str(tmp_path / f"{name}.afe"): {
+                "kind": "native_primary_afe",
+                "refs": [name],
+            }
+            for name in ("original", "rewrapped")
+        }
         assert reconcile()["status"] == evidence.UNVERIFIED
         for row in report["copies"]:
             row["envelope_cipher"] = "aes256-gcm"
@@ -5199,6 +6028,13 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         row["wrapping_key_id"] = "replacement"
         row["envelope_cipher"] = "aes256-gcm"
         assert reconcile()["status"] == evidence.CLEAR
+        # Both generations can survive rewrap only at distinct locations.
+        # An index may retain the runs separately but share its envelope.
+        location = "envelope" if index else "path"
+        replacement = item[location]
+        item[location] = "directory.key" if index else "cut"
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        item[location] = replacement
         for replica in copies[-2:]:
             replica.update(run_ids=[7, 3], run_cipher_counts={"aes256-gcm": 2})
 
@@ -5611,6 +6447,39 @@ def test_one_key_keeps_each_directory_repository_and_cloud_use(
     ]
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_fleet_checks_destroyed_blob_against_retained_manifests(
+    inventories, two_generation_repository, tmp_path, capsys, retained
+):
+    plan, reports, write, _ = inventories
+    scope, _, _, _, catalog, _ = two_generation_repository
+    cleanup = dict(
+        deepcopy(scope),
+        id="cleanup",
+        inventory="cleanup.inventory.json",
+        report="cleanup.json",
+        scope={"directory_envelope_roots": [], "repository_roots": []},
+    )
+    # Both retained manifests reference this catalog blob. No standalone
+    # copy of the blob exists in the repository inventory.
+    digest = catalog["content_sha256"] if retained else "c5" * 32
+    removed = {
+        "ref": "removed",
+        "format": "afe",
+        "path": f"repository/blobs/sha256/{digest}",
+        "sha256": digest,
+        "disposition": "destroyed",
+    }
+    reports["cleanup"], _, _ = _audit_cleanup(cleanup, [removed], tmp_path, capsys)
+    plan["scopes"].append(cleanup)
+    result = evidence.reconcile(write(), lambda: datetime.now(UTC))
+    if retained:
+        assert result["status"] == evidence.UNVERIFIED
+        assert set(result["fleet"]["unverified_scopes"]) == {"local", "cleanup"}
+    else:
+        assert result["status"] == evidence.CLEAR, result
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -5663,6 +6532,19 @@ def test_s3_stream_identity_required_for_retirement(inventories, value):
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["s3"]
+
+
+def _fixture_roots(tmp_path, **archives):
+    return {
+        str(tmp_path / "directory.key"): {
+            "kind": "directory_key",
+            "refs": ["generation"],
+        },
+        **{
+            str(tmp_path / (ref + ".afe")): {"kind": kind, "refs": [ref]}
+            for ref, kind in archives.items()
+        },
+    }
 
 
 @pytest.fixture
@@ -5747,6 +6629,116 @@ def backup_plan(voter_plan, tmp_path):
         return write()
 
     return plan, reports, voters, report, path, publish, now
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "extra",
+        "misnamed",
+        "fewer",
+        "alias",
+        "shared",
+        "bytes",
+        "disposition",
+        "late",
+        "over_budget",
+        "split_budget",
+        "undeclared_in_empty",
+        "missing_empty",
+    ],
+)
+def test_approved_retained_archive_roots_cover_versions(
+    backup_plan, tmp_path, monkeypatch, fault
+):
+    from recovery import retained_roots
+
+    plan, reports, voters, backups, _, publish, now = backup_plan
+    entry = next(s for s in plan["scopes"] if s["id"] == "local")
+    root = tmp_path / "cold"
+    (root / "historical").mkdir(parents=True)
+    daily = root / "daily.afe"
+    offline = root / "historical/offline.afe"
+    if fault == "split_budget":
+        offline = tmp_path / "deep/offline.afe"
+        offline.parent.mkdir()
+    payload = b"retained bytes"
+    for path in (daily, offline):
+        path.write_bytes(payload)
+    entry["retained_roots"] = {
+        str(tmp_path / "directory.key"): {
+            "kind": "directory_key",
+            "refs": ["generation"],
+        },
+        str(root): {"kind": "archives", "refs": ["daily", "offline"]},
+    }
+    empty = tmp_path / "no-longer-in-use"
+    empty.mkdir()
+    entry["retained_roots"][str(empty)] = {"kind": "archives", "refs": []}
+    if fault == "undeclared_in_empty":
+        (empty / "interrupted.part").write_bytes(payload)
+    elif fault == "missing_empty":
+        empty.rmdir()
+    if fault == "split_budget":
+        entry["retained_roots"][str(root)]["refs"] = ["daily"]
+        entry["retained_roots"][str(offline.parent)] = {
+            "kind": "archives",
+            "refs": ["offline"],
+        }
+    raw = tmp_path / entry["inventory"]
+    inventory = json.loads(raw.read_bytes())
+    by_ref = {row["ref"]: row for row in reports["local"]["copies"]}
+    for item in inventory["copies"]:
+        if item["ref"] in ("daily", "offline"):
+            item["path"] = str(daily if item["ref"] == "daily" else offline)
+            item["sha256"] = by_ref[item["ref"]]["expected_sha256"] = hashlib.sha256(
+                payload
+            ).hexdigest()
+    raw.write_text(json.dumps(inventory))
+    pin = hashlib.sha256(raw.read_bytes()).hexdigest()
+    reports["local"]["inventory_sha256"] = entry["inventory_sha256"] = pin
+    for voter in voters:
+        voter["inventory_sha256"] = pin
+    for row in backups["copies"]:
+        row["inventory_sha256"] = pin
+        row["sha256"] = hashlib.sha256(payload).hexdigest()
+    if fault == "extra":
+        (root / "interrupted.part").write_bytes(payload)
+    elif fault == "misnamed":
+        offline.rename(root / "other.afe")
+    elif fault == "fewer":
+        entry["retained_roots"][str(root)]["refs"].pop()
+    elif fault == "alias":
+        (root / "alias").symlink_to(root / "historical")
+    elif fault == "shared":
+        (tmp_path / "detached").hardlink_to(offline)
+    elif fault == "bytes":
+        offline.write_bytes(bytes(len(payload)))
+    elif fault == "disposition":
+        offline.unlink()
+    elif fault == "late":
+        observe = retained_roots.root_generation
+
+        def add_after_scan(*args, **kwargs):
+            snapshot = observe(*args, **kwargs)
+            (root / "later.afe").write_bytes(payload)
+            return snapshot
+
+        monkeypatch.setattr(retained_roots, "root_generation", add_after_scan)
+    result = evidence.reconcile(
+        publish(),
+        lambda: now,
+        dependency_manifest=True,
+        max_archive_bytes=len(payload) * 2
+        - int(fault in ("over_budget", "split_budget")),
+    )
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, result
+        assert result["fleet"]["backup_recovery"]["copy_count"] == 2
 
 
 @pytest.mark.parametrize(
@@ -6012,8 +7004,9 @@ def _describe_retained_lite(source, scan):
     )
 
 
-def test_local_lite_requires_descriptor_pair_without_version_pin(backup_plan):
-    _, reports, _, report, _, publish, now = backup_plan
+def test_local_lite_requires_descriptor_pair_without_version_pin(backup_plan, tmp_path):
+    plan, reports, _, report, _, publish, now = backup_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
     sources = {row["ref"]: row for row in reports["local"]["copies"]}
     for drill in report["copies"]:
         source = sources[drill["source"]["ref"]]
@@ -6022,6 +7015,21 @@ def test_local_lite_requires_descriptor_pair_without_version_pin(backup_plan):
     def replay():
         return evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
 
+    # Omitting the optional version pin cannot bypass independent approval
+    # for a fleet report that supplies native dependency descriptors.
+    assert replay()["status"] == evidence.UNVERIFIED
+    legacy = dict(scope)
+    del legacy["inventory"]
+    with pytest.raises(ValueError, match="requires a pinned inventory"):
+        evidence.match_report(
+            legacy,
+            reports["local"],
+            evidence.timestamp(plan["not_before"]),
+            now,
+            now,
+            None,
+        )
+    scope["retained_roots"] = _fixture_roots(tmp_path, daily="afe", offline="afe")
     assert replay()["status"] == evidence.CLEAR
     # Removing a descriptor from just one copy cannot fall back to a key
     # name, even when the other mirror and both pinned canaries are valid.
@@ -6175,6 +7183,9 @@ def test_invalid_local_managed_pins(backup_plan, bad):
 def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, fault):
     plan, reports, voters, report, _, publish, now = backup_plan
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope["retained_roots"] = _fixture_roots(
+        tmp_path, daily="managed_afe", offline="managed_afe"
+    )
     inventory = tmp_path / scope["inventory"]
     document = json.loads(inventory.read_bytes())
     plan["backup_recovery"]["report_version"] = report["version"] = 2
@@ -6395,7 +7406,7 @@ def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
 ):
     plan, reports, voters, report, _, publish, _ = backup_plan
     report["copies"].reverse()
-    assert evidence.main([str(publish())]) == 0
+    assert verifier.main([str(publish())]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["backup_recovery"] == {
         "status": "verified",
@@ -6407,11 +7418,11 @@ def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
     assert result["fleet"]["voter_recovery"]["status"] == "verified"
     reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
     reports["local"]["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(publish())]) == 1
+    assert verifier.main([str(publish())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["backup_recovery"]["status"] == "verified"
     voters.pop()
-    assert evidence.main([str(publish())]) == 2
+    assert verifier.main([str(publish())]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
     assert result["fleet"]["backup_recovery"]["status"] == "verified"
@@ -6835,6 +7846,15 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
             )
             pin(entry, history)
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        _assert_wal_files_survive_reconciliation(
+            tmp_path,
+            local,
+            reports["local"],
+            {
+                tmp_path / "local/archive.v1.json": first["manifest_sha256"],
+                tmp_path / "local/quepaxa-handoff-archive.v1": "bf" * 32,
+            },
+        )
         # Two mirrors of the same manifest cannot substitute a package.
         copy["quepaxa_package_sha256"] = "cf" * 32
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
@@ -7398,7 +8418,7 @@ def test_restored_store_reconciles_owner_across_rewraps(snapshot_plan):
 def test_snapshot_drills_retain_inner_dependencies(snapshot_plan, capsys):
     plan, reports, report, publish, _ = snapshot_plan
     report["copies"].reverse()
-    assert evidence.main([str(publish())]) == 0
+    assert verifier.main([str(publish())]) == 0
     fleet = json.loads(capsys.readouterr().out)["fleet"]
     assert fleet["snapshot_recovery"] == {
         "status": "verified",
@@ -7410,7 +8430,7 @@ def test_snapshot_drills_retain_inner_dependencies(snapshot_plan, capsys):
     restored = reports["restored-ebs"]
     restored["copies"][0].update(wrapping_key_id="old", status="requires_key")
     restored["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(publish())]) == 1
+    assert verifier.main([str(publish())]) == 1
     fleet = json.loads(capsys.readouterr().out)["fleet"]
     assert fleet["snapshot_recovery"]["status"] == "verified"
     assert (
@@ -7521,6 +8541,30 @@ def test_snapshot_scope_rejects_nested_restore_root(snapshot_plan):
         check_mounts(scopes, {"restored-ebs", "restored-vaults"})
 
 
+@pytest.mark.parametrize("fault", [None, "other_restore", "shared"])
+def test_retained_archive_roots_cannot_borrow_a_restored_mount(
+    snapshot_plan, tmp_path, fault
+):
+    plan, _, _, publish, now = snapshot_plan
+    scopes = {s["id"]: s for s in plan["scopes"]}
+    # The last archive is gone. No member file remains to expose overlapping
+    # ownership, so the independently approved root must carry that boundary.
+    owner = "restored-vaults" if fault == "other_restore" else "restored-ebs"
+    root = tmp_path / owner / "archive"
+    root.mkdir(parents=True)
+    approval = {str(root): {"kind": "archives", "refs": []}}
+    scopes["restored-ebs"]["retained_roots"] = approval
+    if fault == "shared":
+        scopes["restored-vaults"]["retained_roots"] = approval
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault is None:
+        assert result["status"] == evidence.CLEAR, result
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "restored audit path" in result["fleet"]["snapshot_recovery"]["reason"]
+        assert "dependency_manifest" not in result
+
+
 def test_snapshot_drill_without_any_archive_payload(snapshot_plan):
     plan, reports, _, publish, now = snapshot_plan
     path = publish()
@@ -7591,6 +8635,7 @@ def test_missing_snapshot_audit_preserves_known_dependencies(snapshot_plan):
         ("transfer_missing_primary", evidence.UNVERIFIED),
         ("transfer_mismatch", evidence.UNVERIFIED),
         ("transfer_omission", evidence.UNVERIFIED),
+        ("transfer_unwitnessed", evidence.UNVERIFIED),
         ("transfer_scope", evidence.UNVERIFIED),
         ("rewrapped", evidence.CLEAR),
         ("changed_cut", evidence.UNVERIFIED),
@@ -7672,7 +8717,9 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
                     payload_key_id="previous"
                     if change == "transfer_payload"
                     else "current",
-                    witness_key_id="previous" if change == "transfer_witness" else None,
+                    witness_key_id="previous"
+                    if change == "transfer_witness"
+                    else "current",
                     primary_key_id="previous"
                     if change in ("transfer_primary", "transfer_shared")
                     else "live",
@@ -7691,6 +8738,9 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
                     row["witness_key_id"] = "other"
                 if link and change == "transfer_omission":
                     del row["witness_key_id"]
+                if change == "transfer_unwitnessed":
+                    # Even matching active and retained copies need a witness.
+                    row["witness_key_id"] = None
                 if change == "transfer_scope":
                     row["transfer_scope"] = "af" * 16
         if change == "wrong_owner":
@@ -7723,6 +8773,7 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
         ({}, evidence.CLEAR),
         ({"payload_key_id": "previous"}, evidence.UNVERIFIED),
         ({"witness_key_id": None}, evidence.UNVERIFIED),
+        ({"witness_key_id": "other"}, evidence.UNVERIFIED),
         ({"primary_key_id": "base", "frozen_key_id": "live"}, evidence.UNVERIFIED),
         ({"transfer_scope": "fe" * 16}, evidence.UNVERIFIED),
         ({"group": 18}, evidence.UNVERIFIED),
@@ -7790,9 +8841,13 @@ def test_raft_transfer_keys_across_independent_wal_encryption(
         assert "dependency_manifest" not in result
     assert result["status"] == expected
     fleet = result["fleet"]
-    assert fleet["unverified_scopes"] == (
-        ["sender", "receiver"] if expected == evidence.UNVERIFIED else []
-    )
+    if change == {"witness_key_id": None}:
+        # Invalid even in isolation, before comparing it with the sender.
+        assert fleet["unverified_scopes"] == ["receiver"]
+    else:
+        assert fleet["unverified_scopes"] == (
+            ["sender", "receiver"] if expected == evidence.UNVERIFIED else []
+        )
     if expected != evidence.UNVERIFIED:
         scopes = manifest_scopes(result)
         for ordinal, name in enumerate(("sender", "receiver"), 1):
@@ -8275,6 +9330,8 @@ def make_rolling_plan(voter_plan, cloud=None):
         plan["scopes"] = [
             scope for scope in plan["scopes"] if scope["id"] in ("local", cloud)
         ]
+        if cloud == "local":
+            plan["voter_recovery"].pop("volume_uses", None)
     plan["fleet_retiring_keys"] = sorted(
         {key for scope in plan["scopes"] for key in scope["retiring_keys"]}
     )
@@ -8554,25 +9611,62 @@ def test_rolling_tenant_only_backup_requires_drill(rolling_plan, tmp_path, segme
     assert reconcile(resume_from=checkpoint)["status"] == evidence.CLEAR
 
 
-def test_rolling_compute_snapshot_requires_drill_but_live_disks_do_not(
-    voter_plan, compute_plan
-):
+def _live_compute_volumes(plan, reports):
+    report = reports["compute"]
+    plan["voter_recovery"]["volume_uses"] = [
+        dict(
+            scope_id="compute",
+            source=dict(
+                project=report["project"], resource=disk["resource"], id=disk["id"]
+            ),
+            use="live",
+            local_scope_id="local",
+            stores=["live-" + disk["id"]],
+        )
+        for disk in report["copies"]
+        if "/disks/" in disk["resource"]
+    ]
+
+
+def test_rolling_compute_requires_drill_or_live_voter_store(voter_plan, compute_plan):
     _, reports, _, inventory, publish, _ = compute_plan
-    _, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
+    plan, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
     publish()
     assert_missing_rolling_drill(reconcile, "snapshot_recovery")
     del inventory["copies"][2:], reports["compute"]["copies"][2:]
     publish()
+    assert_missing_rolling_drill(reconcile, "volume_uses")
+    _live_compute_volumes(plan, reports)
     result = reconcile()
     assert result["status"] == evidence.CLEAR, result
+    retained = plan["voter_recovery"]["volume_uses"][1]
+    del retained["stores"]
+    retained["use"] = "retained"
+    assert_missing_rolling_drill(reconcile, "snapshot_recovery")
+
+
+def test_rolling_compute_disks_require_fresh_voter_recovery(voter_plan, compute_plan):
+    _, reports, _, inventory, publish, _ = compute_plan
+    plan, _, document, reconcile = make_rolling_plan(voter_plan, "compute")
+    del inventory["copies"][2:], reports["compute"]["copies"][2:]
+    _live_compute_volumes(plan, reports)
+    # The disk audit postdates the first store's successful cold read.
+    # Later recoveries on different voters cannot stand in for that read.
+    reports["compute"]["completed_at"] = document["voters"][1]["recovered_at"]
+    publish()
+    assert_missing_rolling_drill(reconcile, "predates its volume audit")
+    reports["compute"]["completed_at"] = document["voters"][0]["recovered_at"]
+    publish()
+    assert reconcile()["status"] == evidence.CLEAR
 
 
 def test_rolling_compute_requires_snapshot_coverage_for_each_regional_disk(
     voter_plan, compute_plan, tmp_path
 ):
     _, reports, entry, inventory, publish, _ = compute_plan
-    _, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
+    plan, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
     del inventory["copies"][2:], reports["compute"]["copies"][2:]
+    _live_compute_volumes(plan, reports)
     output = tmp_path / "progress"
 
     def approve(regions):
@@ -8601,6 +9695,12 @@ def test_rolling_compute_requires_snapshot_coverage_for_each_regional_disk(
         reconcile(resume_from=output, dependency_manifest=True)["status"]
         == evidence.CLEAR
     )
+    first, second = plan["voter_recovery"]["volume_uses"]
+    first["stores"], second["stores"] = second["stores"], first["stores"]
+    with pytest.raises(ValueError, match="rotation plan, audit or checkpoint changed"):
+        reconcile(resume_from=output, rotation_progress=True)
+    with pytest.raises(ValueError, match="matching completed checkpoint"):
+        reconcile(resume_from=output)
 
 
 def local_rolling_summary(summary, version):
@@ -8804,6 +9904,8 @@ def pin_gcs_lite_recovery(tmp_path, entry, audit, source):
     [
         {"incomplete_reasons": ["provider_confirmation_failed"]},
         {"restore_token": "soft-deleted-copy"},
+        {"credential_source": "unknown"},
+        {"media_request": None},
     ],
 )
 def test_gcs_restore_rejects_conflicting_generation_evidence(
@@ -8995,6 +10097,9 @@ def test_gcs_fleet_matches_actual_download_to_deployed_route(
     [
         "overlap",
         "distinct",
+        "rotated_principal",
+        "overlap_without_route",
+        "changed_generation_without_route",
         "changed_generation",
         "changed_listing",
         "changed_principal",
@@ -9024,7 +10129,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     distinct = case in ("distinct", "changed_listing") or case.startswith(
         "changed_session_"
     )
-    same_object = not distinct and case != "changed_generation"
+    same_object = not distinct and not case.startswith("changed_generation")
     other["scope"]["prefix"] = duplicate["prefix"] = "" if same_object else "warm/"
     if not same_object:
         duplicate["copies"][0].update(name="warm/one", generation="13")
@@ -9032,6 +10137,8 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
         # Both GETs verify independently. The broader inventory omitted
         # the retained generation seen in the nested prefix.
         other["scope"]["prefix"] = duplicate["prefix"] = ""
+    # A new GET can use a separately approved recovery workload.
+    second_read = distinct or case == "rotated_principal"
     item = duplicate["copies"][0]
     inventory = tmp_path / other["inventory"]
     inventory.write_text(
@@ -9048,7 +10155,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     ).hexdigest()
     for scope, report, copy, request in (
         (entry, audit, source, "media-42"),
-        (other, duplicate, item, "media-43" if distinct else "media-42"),
+        (other, duplicate, item, "media-43" if second_read else "media-42"),
     ):
         folder = tmp_path / scope["id"]
         folder.mkdir()
@@ -9076,6 +10183,11 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
             report=str(receipt.relative_to(tmp_path)),
             report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
         )
+        if scope is other and case.endswith("_without_route"):
+            # A plan may omit TLS qualification and still include the media
+            # observation. One request ID still names one retained generation.
+            del scope["recovery_transport"]
+            continue
         route, events = gcs_transport_documents(
             pins,
             when,
@@ -9083,7 +10195,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
             f"gs://test/{copy['name']}#{copy['generation']}",
             request,
         )
-        if scope is other and case == "changed_principal":
+        if scope is other and case in ("changed_principal", "rotated_principal"):
             for document in (route, events):
                 for side in ("client_request", "server_request"):
                     document["hops"][0][side]["principal_sha256"] = "aa" * 32
@@ -9109,6 +10221,10 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     if conflict:
         assert set(result["fleet"]["unverified_scopes"]) == {"gcs", "other"}
         assert all("recovery_transport" not in row for row in result["scopes"])
+    elif case == "overlap_without_route":
+        assert {
+            row["id"] for row in result["scopes"] if "recovery_transport" in row
+        } == {"gcs"}
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -9602,6 +10718,29 @@ def test_pinned_native_descriptors_replayed_against_each_fleet_inventory(
         assert resource["directory_policy"] == policy
         # Only the enrollment was verified, not the historical WAL frames.
         assert resource["cipher_scope_complete"] is None
+        # A rewrapped active envelope does not release a retained checkpoint.
+        checkpoint = dict(
+            key_dependency=dict(descriptor, key_reference="predecessor"),
+            wrapping_key_id="predecessor",
+            envelope_cipher="aes256-gcm",
+            sha256="b3" * 32,
+            size_bytes=256,
+            pins=1,
+        )
+        row["pinned_checkpoints"] = [checkpoint]
+        assert verdict() == evidence.UNVERIFIED
+        row["pinned_checkpoints"] = None
+        assert verdict() == evidence.UNVERIFIED
+        row["pinned_checkpoints"] = []
+        assert verdict() == evidence.CLEAR
+        del row["pinned_checkpoints"]
+        for summary in (
+            reports[scope],
+            reports[scope]["directory_envelope_coverage"][0],
+        ):
+            summary["pinned_checkpoints"] = [checkpoint]
+            assert verdict() == evidence.UNVERIFIED
+            del summary["pinned_checkpoints"]
         for field in policy:
             row[field] = "unknown"
             assert verdict() == evidence.UNVERIFIED
@@ -9719,6 +10858,77 @@ def pinned_managed_s3_receipt(audit, tmp_path):
     )
 
     return pin, report, path
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["session", "account", "role", "independent", "namesake", "replaced", "invalid"],
+)
+@pytest.mark.parametrize("retained", [False, True])
+def test_s3_fleet_recovery_role_agrees_across_prefixes(
+    inventories, tmp_path, change, retained
+):
+    plan, reports, write, now = inventories
+    parent = next(s for s in plan["scopes"] if s["id"] == "s3")
+    audit = reports["s3"]
+    if retained:
+        audit["status"] = evidence.DEPENDENCY
+        copy = audit["copies"][0]
+        copy["managed_tables"][0]["field_wrapping_key_id"] = "previous"
+        copy["required_retiring_keys"] = ["previous"]
+    pin, restored, path = pinned_managed_s3_receipt(audit, tmp_path)
+    child = deepcopy(parent)
+    child.update(id="nested", report="nested.json", inventory="nested.inventory")
+    plan["scopes"].append(child)
+    nested = reports["nested"] = deepcopy(audit)
+    inventory = json.loads((tmp_path / parent["inventory"]).read_bytes())
+    inventory["prefix"] = child["scope"]["prefix"] = nested["prefix"] = "vault/b"
+    raw = json.dumps(inventory).encode()
+    (tmp_path / child["inventory"]).write_bytes(raw)
+    child["inventory_sha256"] = nested["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+
+    def attach(scope, report, path):
+        path.write_text(json.dumps(report))
+        scope["archive_recoveries"] = [
+            dict(
+                pin,
+                report=path.name,
+                report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+        ]
+
+    attach(parent, restored, path)
+    # A new STS session is valid. Independently pinned cross-account
+    # recovery can use a namesake in another account. Replacing a role
+    # in the same account preserves the ARN but changes the immutable ID.
+    cross_account = change in ("account", "independent", "namesake")
+    account = "222222222222" if cross_account else "111111111111"
+    role = "other" if change in ("role", "independent") else "recovery"
+    principal = f"arn:aws:sts::{account}:assumed-role/{role}/"
+    nested["recovery_principal"] = (
+        "invalid" if change == "invalid" else principal + "listing"
+    )
+    if change in ("independent", "namesake", "replaced"):
+        nested["recovery_role_id"] = child["scope"]["recovery_role_id"] = "recovery2"
+    second = dict(
+        restored,
+        recovery_principal=principal + "restore",
+        recovery_role_id=nested["recovery_role_id"],
+    )
+    attach(child, second, tmp_path / "nested-restore.json")
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if change in ("session", "independent", "namesake"):
+        assert result["status"] == (evidence.DEPENDENCY if retained else evidence.CLEAR)
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        expected = ["nested"] if change == "invalid" else ["s3", "nested"]
+        assert result["fleet"]["unverified_scopes"] == expected
+        assert "dependency_manifest" not in result
+    if retained:
+        key = next(row for row in result["fleet"]["keys"] if row["key"] == "previous")
+        assert {row["scope_id"] for row in key["dependencies"]} == {"s3", "nested"}
 
 
 def test_managed_archive_generation_manifest(inventories, tmp_path):
@@ -10136,7 +11346,7 @@ def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
     plan = write()
     plain = evidence.reconcile(plan, lambda: now)
     assert "dependency_manifest" not in plain
-    assert evidence.main(["--dependency-manifest", str(plan)]) == 0
+    assert verifier.main(["--dependency-manifest", str(plan)]) == 0
     result = json.loads(capsys.readouterr().out)
     scopes = manifest_scopes(result)
     del result["dependency_manifest"]
@@ -10179,13 +11389,13 @@ def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
     assert components[0]["recovery_checks"] == sorted(evidence.BACKUP_RECOVERY_CHECKS)
     assert components[0]["ciphers"] == ["aes256-gcm"]
     reports["s3"]["copies"][0]["managed_tables"].pop()
-    assert evidence.main(["--dependency-manifest", str(write())]) == 2
+    assert verifier.main(["--dependency-manifest", str(write())]) == 2
     assert "dependency_manifest" not in json.loads(capsys.readouterr().out)
 
 
 def test_manifest_requires_independent_inventories(retirement, capsys):
     _, _, write, _ = fleet_plan(retirement)
-    assert evidence.main(["--dependency-manifest", str(write())]) == 2
+    assert verifier.main(["--dependency-manifest", str(write())]) == 2
     result = json.loads(capsys.readouterr().out)
     assert "dependency_manifest" not in result
     assert "version 3" in result["reason"]
@@ -10545,29 +11755,29 @@ def test_rotation_progress_cli_never_clears_a_retained_dependency(
         reports["gcs"]["retiring_keys"][0] + "/cryptoKeyVersions/3"
     )
     path = publish(document)
-    assert evidence.main(["--rotation-progress", str(path)]) == 3
+    assert verifier.main(["--rotation-progress", str(path)]) == 3
     progress = json.loads(capsys.readouterr().out)
     assert progress["retained_dependency"] is True
     checkpoint = tmp_path / "checkpoint.json"
     checkpoint.write_text(json.dumps(progress))
     assert (
-        evidence.main(
+        verifier.main(
             ["--rotation-progress", "--resume-from", str(checkpoint), str(path)]
         )
         == 3
     )
     assert json.loads(capsys.readouterr().out) == progress
-    assert evidence.main([str(path)]) == 1
+    assert verifier.main([str(path)]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == evidence.DEPENDENCY
-    assert evidence.main(["--resume-from", str(checkpoint), str(path)]) == 1
+    assert verifier.main(["--resume-from", str(checkpoint), str(path)]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == evidence.DEPENDENCY
     assert (
-        evidence.main(["--rotation-progress", "--dependency-manifest", str(path)]) == 2
+        verifier.main(["--rotation-progress", "--dependency-manifest", str(path)]) == 2
     )
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     progress["clusters"]["cluster-1"]["receipt_sha256"][0] = "00" * 32
     checkpoint.write_text(json.dumps(progress))
-    assert evidence.main(["--resume-from", str(checkpoint), str(path)]) == 2
+    assert verifier.main(["--resume-from", str(checkpoint), str(path)]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
 
 
@@ -10728,7 +11938,7 @@ def test_rotation_cli_binds_retry_to_approved_plan(
     expected = hashlib.sha256(approved).hexdigest()
     prior, output = tmp_path / "prior", tmp_path / "next"
     assert (
-        evidence.main(
+        verifier.main(
             ["--rotation-progress", "--checkpoint-out", str(prior), str(path)]
         )
         == 3
@@ -10764,15 +11974,15 @@ def test_rotation_cli_binds_retry_to_approved_plan(
                 "withdrawn approval reached voter verification"
             ),
         )
-        assert evidence.main(args) == 2
+        assert verifier.main(args) == 2
         assert "changed" in json.loads(capsys.readouterr().out)["reason"]
         assert "gcs" in seen
         seen.clear()
-        assert evidence.main(args) == 2
+        assert verifier.main(args) == 2
         assert "unapproved" in json.loads(capsys.readouterr().out)["reason"]
         assert not seen and not output.exists()
     path.write_bytes(approved)
-    assert evidence.main(args) == 3
+    assert verifier.main(args) == 3
     assert output.read_bytes() == prior.read_bytes() == capsys.readouterr().out.encode()
 
 
@@ -10797,19 +12007,19 @@ def test_retry_checkpoint_revalidates_ambiguous_publication(
 
     with monkeypatch.context() as faults:
         faults.setattr(rolling.os, "fsync", fail_directory)
-        assert evidence.main(args) == 2
+        assert verifier.main(args) == 2
     original = path.stat()
     capsys.readouterr()
 
-    assert evidence.main(["--retry-checkpoint", *args]) == 3
+    assert verifier.main(["--retry-checkpoint", *args]) == 3
     assert capsys.readouterr().out == path.read_text()
     assert original.st_ino == path.stat().st_ino
-    assert evidence.main(args) == 2
-    assert evidence.main(["--retry-checkpoint", "--resume-from", str(path), *args]) == 2
-    assert evidence.main(["--rotation-progress", "--retry-checkpoint", str(plan)]) == 2
+    assert verifier.main(args) == 2
+    assert verifier.main(["--retry-checkpoint", "--resume-from", str(path), *args]) == 2
+    assert verifier.main(["--rotation-progress", "--retry-checkpoint", str(plan)]) == 2
     document["final"].clear()
     voter_plan[4](document)
-    assert evidence.main(["--retry-checkpoint", *args]) == 2
+    assert verifier.main(["--retry-checkpoint", *args]) == 2
     assert path.stat().st_ino == original.st_ino
 
 
@@ -10825,7 +12035,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
     prior = tmp_path / "prior.json"
     output = tmp_path / "next.json"
     assert (
-        evidence.main(
+        verifier.main(
             ["--rotation-progress", "--checkpoint-out", str(prior), str(path)]
         )
         == 3
@@ -10839,7 +12049,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
         str(path),
     ]
     if stage == "retry":
-        assert evidence.main(args) == 3
+        assert verifier.main(args) == 3
         args.append("--retry-checkpoint")
     capsys.readouterr()
     scope = next(row for row in plan["scopes"] if row["id"] == "gcs")
@@ -10864,7 +12074,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
         calls += 1
         if calls == (1 if stage == "file" else 2):
             if source == "expiry":
-                monkeypatch.setattr(evidence, "datetime", Expired)
+                monkeypatch.setattr(verifier, "datetime", Expired)
             else:
                 original = sources[source]
                 replacement = tmp_path / "replacement"
@@ -10872,7 +12082,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
                 replacement.replace(original)
 
     monkeypatch.setattr(os, "fsync", change)
-    assert evidence.main(args) == 2
+    assert verifier.main(args) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == evidence.UNVERIFIED
     assert "clusters" not in result
@@ -10889,22 +12099,22 @@ def test_rotation_progress_publishes_only_verified_checkpoints(
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
     command = ["--checkpoint-out", str(first), str(path)]
-    assert evidence.main(command) == 2
+    assert verifier.main(command) == 2
     assert not first.exists()
     capsys.readouterr()
-    assert evidence.main(["--rotation-progress", *command]) == 3
+    assert verifier.main(["--rotation-progress", *command]) == 3
     original = first.read_bytes()
     assert original == capsys.readouterr().out.encode()
     assert first.stat().st_mode & 0o077 == 0
     resume = ["--rotation-progress", "--resume-from", str(first)]
-    assert evidence.main([*resume, *command]) == 2
+    assert verifier.main([*resume, *command]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     assert first.read_bytes() == original
-    assert evidence.main([*resume, "--checkpoint-out", str(second), str(path)]) == 3
+    assert verifier.main([*resume, "--checkpoint-out", str(second), str(path)]) == 3
     assert second.read_bytes() == original
     assert not list(tmp_path.glob(".rotation-*"))
     invalid = tmp_path / "unverified.json"
-    assert evidence.main([*resume, "--checkpoint-out", str(invalid), str(first)]) == 2
+    assert verifier.main([*resume, "--checkpoint-out", str(invalid), str(first)]) == 2
     assert not invalid.exists()
 
 
@@ -10935,7 +12145,7 @@ def test_rotation_checkpoint_publication_failure(
         if failure == "rename":
             faults.setattr(publication, "_publish_new_checkpoint", fail_rename)
         assert (
-            evidence.main(
+            verifier.main(
                 ["--rotation-progress", "--checkpoint-out", str(output), str(path)]
             )
             == 2
@@ -11033,6 +12243,7 @@ def mixed_snapshots(snapshot_plan, compute_plan, tmp_path):
     _, _, _, _, publish, _ = compute_plan
     publish()
     compute = reports["compute"]
+    _live_compute_volumes(plan, reports)
     for i, copy in enumerate(compute["copies"][2:], 2):
         receipts["copies"].append(
             restored_snapshot(
@@ -11054,6 +12265,153 @@ def mixed_snapshots(snapshot_plan, compute_plan, tmp_path):
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
     return plan, reports, receipts["copies"], reconcile
+
+
+@pytest.fixture
+def detached_volumes(mixed_snapshots, tmp_path):
+    plan, reports, receipts, reconcile = mixed_snapshots
+    _handoff_ebs_volume(tmp_path, plan, reports, {"copies": receipts})
+    uses = plan["voter_recovery"]["volume_uses"]
+    # Keep one live GCP disk. Reopen the second disk and the EBS volume
+    # against their own local audits alongside the four snapshot restores.
+    disk = uses.pop()
+    ebs = reports["ebs"]["volumes"][0]
+    for scope, source, keys in (
+        (
+            "compute",
+            disk["source"],
+            dict(kms_key_name=reports["compute"]["copies"][1]["kms_key_name"]),
+        ),
+        (
+            "ebs",
+            dict(volume_id=ebs["volume_id"]),
+            dict(kms_key_arn=ebs["kms_key_arn"], associated_kms_key_arns=[]),
+        ),
+    ):
+        row = restored_snapshot(
+            plan,
+            reports,
+            tmp_path,
+            len(receipts),
+            "detached-" + scope,
+            scope,
+            source,
+            **keys,
+        )
+        receipts.append(row)
+        uses.append(
+            dict(
+                scope_id=scope,
+                source=deepcopy(source),
+                use="retained",
+                local_scope_id=row["local_scope_id"],
+            )
+        )
+    return plan, reports, receipts, reconcile
+
+
+def test_retained_volumes_need_independent_recovery_and_keep_inner_keys(
+    detached_volumes,
+):
+    plan, reports, receipts, reconcile = detached_volumes
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    assert result["fleet"]["snapshot_recovery"]["copy_count"] == 6
+    assert (
+        result["dependency_manifest"]["volume_uses"]
+        == plan["voter_recovery"]["volume_uses"]
+    )
+    scopes = manifest_scopes(result)
+    for row in receipts[-2:]:
+        local = row["local_scope_id"]
+        assert scopes[local]["restored_from"]["resource"] == row["source"]
+        assert scopes[local]["resources"][0]["directory_use"] == "retained"
+        reports[local]["copies"][0].update(wrapping_key_id="old", status="requires_key")
+        reports[local]["status"] = evidence.DEPENDENCY
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"]["snapshot_recovery"]["status"] == "verified"
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == "old")
+    assert {r["scope_id"] for r in key["dependencies"]} == {
+        r["local_scope_id"] for r in receipts[-2:]
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_register",
+        "omitted_disk",
+        "duplicate_source",
+        "changed_id",
+        "reused_store",
+        "retained_as_live",
+        "reused_mount",
+        "swapped_mounts",
+        "missing_recovery",
+        "duplicate_recovery",
+        "snapshot_as_volume",
+        "volume_as_snapshot",
+        "changed_key",
+        "failed_read",
+        "no_cold_reopen",
+    ],
+)
+def test_volume_omissions_and_reused_evidence_block_retirement(detached_volumes, fault):
+    plan, _, receipts, reconcile = detached_volumes
+    voter = plan["voter_recovery"]
+    uses = voter["volume_uses"]
+    live, disk, volume = uses
+    if fault == "missing_register":
+        del voter["volume_uses"]
+    elif fault == "omitted_disk":
+        uses.remove(disk)
+    elif fault == "duplicate_source":
+        disk["source"] = live["source"]
+    elif fault == "changed_id":
+        disk["source"]["id"] = "9"
+    elif fault == "reused_store":
+        disk.update(use="live", local_scope_id="local", stores=live["stores"])
+        receipts.pop(-2)
+    elif fault == "retained_as_live":
+        volume.update(use="live", stores=["primary"])
+        receipts.pop()
+    elif fault == "reused_mount":
+        volume["local_scope_id"] = disk["local_scope_id"]
+    elif fault == "swapped_mounts":
+        volume["local_scope_id"], disk["local_scope_id"] = (
+            disk["local_scope_id"],
+            volume["local_scope_id"],
+        )
+    elif fault == "missing_recovery":
+        receipts.pop()
+    elif fault == "duplicate_recovery":
+        receipts[-2] = receipts[-1]
+    elif fault == "snapshot_as_volume":
+        receipts[0]["source"] = {"volume_id": receipts[0]["source"]["snapshot_id"]}
+    elif fault == "volume_as_snapshot":
+        receipts[-1]["source"] = {"snapshot_id": volume["source"]["volume_id"]}
+    elif fault == "changed_key":
+        receipts[-2]["kms_key_name"] = None
+    elif fault == "failed_read":
+        receipts[-2]["data_verified"] = False
+    elif fault == "no_cold_reopen":
+        receipts[-1]["cold_reopen"] = False
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
+    assert "dependency_manifest" not in result
+
+
+def test_detached_volume_cannot_replace_immutable_standby_snapshot(detached_volumes):
+    _, reports, receipts, _ = detached_volumes
+    for row in receipts[-2:]:
+        with pytest.raises(ValueError, match="immutable snapshot"):
+            list(
+                snapshot_audit.snapshot_identities(
+                    reports[row["scope_id"]], row["source"]
+                )
+            )
 
 
 def test_compute_and_aws_snapshot_recovery_preserves_inner_keys(mixed_snapshots):
@@ -11956,6 +13314,70 @@ def test_mounted_snapshot_rechecks_generation_after_key_read(
     assert "dependency_manifest" not in result
 
 
+def test_raft_transport_reserves_only_transfer_names_in_covered_trees(tmp_path):
+    root = tmp_path / "disk"
+    walk = ("directory_walk", root)
+    bindings = {walk: frozenset()}
+    for name in (
+        "group-17/node-4/quepaxa-results.v2",
+        "snapshots/state-2-1.snap",
+        "archive/cohort-v11-image.v2",
+        "archive/managed-790-image.v2",
+        "archive/17-1-4-27.v2",
+        "archive/notes.v2",
+    ):
+        path = root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"QRA4" + bytes(96))
+        bindings[("retained_path", path)] = "ad" * 32
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+    evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+    # The detached transport directory has no voter to supply a WAL root.
+    interrupted = root / "snapshots" / "custom.v2.part"
+    interrupted.mkdir()
+    archive = ("archive_walk", interrupted)
+    assert set(
+        evidence.inventory_walk_conflicts({**bindings, archive: frozenset()}, set())
+    ) == {walk, archive}
+    with pytest.raises(ValueError, match="unresolved Raft snapshot transfer"):
+        evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "replica/snapshots/17-1-4-27-2.v2",
+        "restored-compute-4/snapshots/locator.v2",
+        "restored-ebs/custom/cohort-v1-" + "ab" * 32 + ".v2",
+        "restored-compute-4/custom/locator.v2",
+    ],
+)
+def test_mounted_raft_transport_blocks_retirement_until_removed(
+    mounted_plan, tmp_path, relative
+):
+    _, reconcile = mounted_plan
+    committed = tmp_path / relative
+    committed.parent.mkdir(parents=True)
+    part = committed.with_suffix(".v2.part")
+    part.touch()
+
+    def blocked():
+        result = reconcile()
+        outcome = result["fleet"]["snapshot_recovery"]
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert "unresolved Raft snapshot transfer" in outcome["reason"]
+        assert "dependency_manifest" not in result
+
+    blocked()
+    part.write_bytes((0x80000000 + 4096).to_bytes(4, "little") + b"AFSNAP2\x00")
+    blocked()
+    part.rename(committed)
+    blocked()
+    committed.unlink()
+    assert reconcile()["status"] == evidence.CLEAR
+
+
 @pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
 def test_mounted_raft_snapshot_requires_audit_for_every_name(
     mounted_plan, mixed_snapshots, tmp_path, provider
@@ -11995,6 +13417,66 @@ def test_mounted_raft_snapshot_requires_audit_for_every_name(
         assert "unlisted mounted Raft snapshot" in outcome["reason"]
         assert "dependency_manifest" not in result
         extra.unlink()
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "absent",
+        "no-links",
+        "retained",
+        "staging",
+        "transport-absent",
+        "transport-empty",
+    ],
+)
+def test_mounted_raft_snapshot_keeps_listing_through_publication(
+    tmp_path, monkeypatch, cut
+):
+    root = tmp_path.resolve()
+    snapshots = root / "snapshots"
+    retained = snapshots / "retained"
+    pins = evidence.SnapshotPaths()
+    transport = cut.startswith("transport-")
+    if cut == "transport-empty":
+        snapshots.mkdir()
+    elif not transport and cut != "absent":
+        snapshots.mkdir()
+        current = snapshots / "state-4-1.snap"
+        current.write_bytes(b"snapshot")
+        pins.payloads[current] = hashlib.sha256(current.read_bytes()).hexdigest()
+        if cut != "no-links":
+            retained.mkdir()
+    if not transport:
+        pins.register_raft_snapshots([snapshots], pins.payloads)
+    scan = evidence.MountedGenerations()
+    evidence.verify_mounted_files(
+        {root: "voter"}, {"voter"}, {}, inventory=pins, generations=scan
+    )
+    scan.check()
+
+    # A new directory entry need not advance this filesystem's timestamps.
+    original = snapshot_audit.file_generation
+    by_identity = {tuple(values[:2]): values for values in scan.observed.values()}
+
+    def coarse(info):
+        return by_identity.get((info.st_dev, info.st_ino), original(info))
+
+    monkeypatch.setattr(snapshot_audit, "file_generation", coarse)
+    monkeypatch.setattr("recovery.generations.file_generation", coarse)
+    if transport:
+        snapshots.mkdir(exist_ok=True)
+        extra = snapshots / "17-1-4-27-2.v2.part"
+    else:
+        retained.mkdir(parents=True, exist_ok=True)
+        extra = (
+            snapshots / "state-8-2.snap.tmp-31"
+            if cut == "staging"
+            else retained / ("ab" * 32 + ".snap")
+        )
+    extra.write_bytes(b"arrived after the walk")
+    with pytest.raises(ValueError, match="mounted snapshot changed"):
+        scan.check()
 
 
 def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path, monkeypatch):
@@ -12067,6 +13549,91 @@ def test_mounted_snapshot_bounds_directory_walk(tmp_path):
     with pytest.raises(ValueError, match="scan limit"):
         evidence.verify_mounted_files(*args, max_entries=1)
     assert evidence.verify_mounted_files(*args, max_entries=2)["checked_entries"] == 2
+
+
+@pytest.mark.parametrize("phase", ["discovery", "restat", "listing"])
+@pytest.mark.parametrize("stop", ["cancel", "deadline"])
+def test_mounted_metadata_walk_stops_and_retries(tmp_path, monkeypatch, phase, stop):
+    root = tmp_path.resolve() / "snapshots"
+    root.mkdir()
+    for i in range(12):
+        (root / f"member-{i}").touch()
+    args = ({root: "restored"}, {"restored"}, {})
+    pins = evidence.MountedGenerations()
+    evidence.verify_mounted_files(*args, generations=pins)
+    visits = 0
+    deadline = time.monotonic() + 60
+    limits = dict(memory_bytes=4 << 20, max_bytes=1 << 20, max_rows=1, concurrency=1)
+    scandir = os.scandir
+    generation = snapshot_audit.file_generation
+
+    def visited(entries):
+        nonlocal visits
+        for entry in entries:
+            visits += 1
+            yield entry
+
+    @contextmanager
+    def listing(directory):
+        with scandir(directory) as entries:
+            yield visited(entries)
+
+    def restat(info):
+        nonlocal visits
+        visits += 1
+        return generation(info)
+
+    def monotonic():
+        return deadline if visits >= 3 and stop == "deadline" else time.monotonic()
+
+    expected = InterruptedError if stop == "cancel" else RecoveryDeadlineExceeded
+    with monkeypatch.context() as patch:
+        patch.setattr("recovery.evidence.time", SimpleNamespace(monotonic=monotonic))
+        if phase == "restat":
+            patch.setattr(snapshot_audit, "file_generation", restat)
+        else:
+            patch.setattr(os, "scandir", listing)
+        with (
+            pytest.raises(expected),
+            operation_control.admitted(
+                deadline, limits, cancelled=lambda: visits >= 3 and stop == "cancel"
+            ),
+        ):
+            if phase == "discovery":
+                evidence.verify_mounted_files(*args)
+            else:
+                pins.check()
+    assert visits == 3
+    pins.check()
+    assert evidence.verify_mounted_files(*args)["checked_entries"] == 13
+
+
+@pytest.mark.parametrize("voter_siblings", [False, True])
+def test_mounted_metadata_budget_includes_unlisted_names(tmp_path, voter_siblings):
+    group = tmp_path.resolve() / "group-42"
+    group.mkdir()
+    for i in range(512):
+        (group / f"marker-{i}").touch()
+    root = group
+    envelopes = {}
+    if voter_siblings:
+        root = group / "node-1"
+        key = root / "wal/directory.key"
+        key.parent.mkdir(parents=True)
+        key.write_bytes(b"verified")
+        envelopes[key] = hashlib.sha256(key.read_bytes()).hexdigest()
+    args = ({root: "restored"}, {"restored"}, envelopes)
+    limits = dict(memory_bytes=4 << 20, max_bytes=1 << 20, max_rows=1, concurrency=1)
+    with (
+        operation_control.admitted(time.monotonic() + 60, limits),
+        pytest.raises(ValueError, match="mounted snapshot scan exceeds memory budget"),
+    ):
+        evidence.verify_mounted_files(*args)
+    with operation_control.admitted(
+        time.monotonic() + 60, dict(limits, memory_bytes=16 << 20)
+    ):
+        result = evidence.verify_mounted_files(*args)
+    assert result["checked_entries"] == (3 if voter_siblings else 513)
 
 
 @pytest.fixture
@@ -12566,6 +14133,70 @@ def test_replaced_s3_receipt_preserves_audited_versions(
     assert scope["archive_recovery_count"] == 1
 
 
+@pytest.mark.parametrize("boundary", ["pin", "cancel", "reader", "expiry", "decision"])
+def test_fleet_cancellation_stops_per_version(
+    pinned_s3_versions, inventories, tmp_path, monkeypatch, boundary
+):
+    from time import monotonic
+
+    plan, reports, write, now = inventories
+    _, _, _, publish = pinned_s3_versions
+    assert publish()["status"] == evidence.CLEAR
+    gcs, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    pin_gcs_lite_recovery(tmp_path, gcs, audit, source)
+    path = write()
+    read = evidence.read_restore_receipt
+    pin_file = evidence.pin_file
+    attempted = []
+
+    def pin_receipt(source):
+        if boundary == "pin" and source.name == "drill-1.json":
+            raise InterruptedError("interrupted while admitting receipt")
+        return pin_file(source)
+
+    def restore(pin, report, *args):
+        attempted.append(report["audit"])
+        if boundary == "reader" and report["audit"] == evidence.GCS:
+            raise InterruptedError("stop reading GCS")
+        return read(pin, report, *args)
+
+    def check():
+        if boundary == "cancel" and attempted:
+            raise InterruptedError("stop before second S3 version")
+
+    def clock():
+        if boundary == "expiry" and attempted:
+            return evidence.timestamp(plan["valid_until"]) + timedelta(seconds=1)
+        return now
+
+    def elapsed():
+        # Advance only the monotonic clock, during final lease confirmation.
+        return monotonic() + (
+            600 if boundary == "decision" and len(attempted) == 3 else 0
+        )
+
+    monkeypatch.setattr(evidence, "read_restore_receipt", restore)
+    monkeypatch.setattr(evidence, "pin_file", pin_receipt)
+    monkeypatch.setattr(evidence, "monotonic", elapsed)
+    if boundary in ("expiry", "decision"):
+        with pytest.raises(ValueError, match="window expired"):
+            evidence.reconcile(path, clock, check_current=check)
+    else:
+        with pytest.raises(InterruptedError):
+            evidence.reconcile(path, clock, check_current=check)
+    if boundary == "pin":
+        assert attempted == []
+    elif boundary in ("reader", "decision"):
+        assert attempted == [evidence.S3, evidence.S3, evidence.GCS]
+    else:
+        assert attempted == [evidence.S3]
+    attempted.clear()
+    boundary = None
+    result = evidence.reconcile(path, clock, check_current=check)
+    assert result["status"] == evidence.CLEAR, result
+    assert attempted == [evidence.S3, evidence.S3, evidence.GCS]
+
+
 def test_fleet_pins_individual_restore_receipts_before_first_audit(
     pinned_s3_versions, tmp_path, monkeypatch
 ):
@@ -12716,6 +14347,11 @@ def test_retained_lite_and_cloud_recovery_agree_on_identical_bytes(
     plan, reports, receipts, verify = pinned_s3_versions
     lite = receipts[0]["lite_restore"]["file_protection"]
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope["retained_roots"] = _fixture_roots(tmp_path)
+    scope["retained_roots"][str(tmp_path / "copy.aflite")] = {
+        "kind": "aflite",
+        "refs": ["retained"],
+    }
     inventory = tmp_path / scope["inventory"]
     document = json.loads(inventory.read_bytes())
     document["copies"].append(
@@ -12927,6 +14563,10 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
                 "audit": evidence.LOCAL,
                 "scope": {"repository_roots": [], "directory_envelope_roots": []},
                 "inventory": "archives/inventory.json",
+                "retained_roots": {
+                    str(p): {"kind": p.suffix[1:], "refs": [p.name]}
+                    for p in (source, backup, mirror)
+                },
                 "inventory_sha256": pin,
                 "report": "archives.json",
                 "retiring_keys": ["archive"],
@@ -14105,6 +15745,9 @@ def test_packaged_mounted_artifact_retirement(packaged_artifact, retirement, cap
     entry = next(scope for scope in plan["scopes"] if scope["id"] == "local")
     entry.update(inventory=inventory.name, inventory_sha256=digest)
     entry["scope"]["directory_envelope_roots"] = []
+    entry["retained_roots"] = {
+        str(root): {"kind": item["format"], "refs": [item["ref"]]}
+    }
     restored = shutil.copytree(root, base / "cold")
     drill = base / "drill.json"
     scope = {
@@ -14713,6 +16356,7 @@ def _assert_standby_blocks_retirement(result):
 def standby_cli(standby_files, tmp_path, monkeypatch):
     import subprocess
     from pathlib import Path
+    from recovery import native
 
     document, _, checkpoint, archive = standby_files
     binary = tmp_path / "antfly"
@@ -14733,9 +16377,18 @@ def standby_cli(standby_files, tmp_path, monkeypatch):
         assert Path(args[0]) == binary
         assert list(args[1:3]) == ["storage", "verify-checkpoint-verifiers"]
         assert Path(args[3]) == checkpoint and Path(args[4]) == archive
+        assert 0 < kwargs["timeout"] <= 300
         assert args[5] == document["copies"][0]["checkpoint_sha256"]
         return subprocess.CompletedProcess(args, 0, json.dumps(report).encode())
 
+    def bounded(args, **kwargs):
+        assert kwargs["report_limit"] == 4096
+        assert kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        kwargs["read_check"]()
+        return subprocess.run(args, **kwargs)
+
+    monkeypatch.setattr(native, "_bounded_report", bounded)
     monkeypatch.setattr(subprocess, "run", verify)
     return binary, report
 
@@ -15210,6 +16863,21 @@ def mounted_artifact_standby(
     _, _, item, proof, target = packaged_artifact
     plan["version"] = 9
     scope = next(s for s in plan["scopes"] if s["id"] == "roots")
+    scope["retained_roots"] = {
+        str(tmp_path / item["path"]): {"kind": item["format"], "refs": [item["ref"]]}
+    }
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    local["retained_roots"] = _fixture_roots(tmp_path, daily="afe", offline="afe")
+    # These mounted images have only the live directory envelope. The
+    # checkpoint and archive are pinned through standby_recovery separately.
+    for entry in plan["scopes"]:
+        if entry["id"] in {
+            "restored-compute-3",
+            "restored-compute-4",
+            "restored-ebs",
+            "restored-vaults",
+        }:
+            entry["retained_roots"] = {}
     inventory = tmp_path / scope["inventory"]
     inventory.write_text(json.dumps({"version": 1, "copies": [item]}))
     audit = reports["roots"]
@@ -15590,6 +17258,15 @@ def test_retirement_across_mounted_handoff(
         row["inventory_sha256"] = scope["inventory_sha256"]
         _describe_retained_lite(audits[row["source"]["ref"]], row["lite_scan"])
     _handoff_ebs_volume(tmp_path, plan, reports, snapshot_plan[2])
+    plan["voter_recovery"]["volume_uses"].append(
+        dict(
+            scope_id="ebs",
+            source={"volume_id": reports["ebs"]["volumes"][0]["volume_id"]},
+            use="live",
+            local_scope_id="local",
+            stores=["live-3"],
+        )
+    )
     publish()
     plan["require_audit_pins"] = True
     for entry in plan["scopes"]:
@@ -15917,10 +17594,30 @@ def test_retirement_across_mounted_handoff(
         assert restored["snapshot_recovery_sha256"] == original_pin
 
 
+def test_version_nine_distinguishes_missing_retained_roots_from_explicit_approval(
+    standby_plan, standby_cli
+):
+    plan, _, write, now, _, _ = standby_plan
+    binary, _ = standby_cli
+    plan["version"] = 9
+    local = [entry for entry in plan["scopes"] if entry["audit"] == evidence.LOCAL]
+    assert local
+    for entry in local:
+        entry["retained_roots"] = {}
+    for entry in local:
+        del entry["retained_roots"]
+        with pytest.raises(ValueError, match="explicit retained root approvals"):
+            evidence.reconcile(write(binary), lambda: now, antfly=binary)
+        entry["retained_roots"] = {}
+
+
 def test_standby_snapshot_scopes_mandatory_in_version_nine(standby_plan, standby_cli):
     plan, _, write, now, _, _ = standby_plan
     binary, _ = standby_cli
     plan["version"] = 9
+    for entry in plan["scopes"]:
+        if entry["audit"] == evidence.LOCAL:
+            entry.setdefault("retained_roots", {})
     with pytest.raises(ValueError, match="mounted snapshot verification"):
         evidence.reconcile(write(binary), lambda: now, antfly=binary)
     plan["snapshot_recovery"]["verify_mounted_files"] = True
@@ -16045,17 +17742,20 @@ def test_standby_recovery_rechecks_files_before_clearance(
         )
 
 
-@pytest.mark.parametrize(
-    "change",
-    ["binary", "checkpoint", "archive", "unapproved_archive", "unapproved_checkpoint"],
-)
-def test_standby_rechecks_pending_pairs_before_dispatch(
-    standby_plan, standby_cli, monkeypatch, change
-):
-    import subprocess
+def test_standby_direct_cold_check_without_fleet_plan(standby_files, standby_cli):
+    from recovery.authority import pin_file
+    from recovery.standby import verify_standby
 
-    plan, document, write, now, checkpoint, archive = standby_plan
+    _, pin, checkpoint, _ = standby_files
     binary, _ = standby_cli
+    saved = pin(binary)
+    saved["path"] = checkpoint.parent.parent / saved["path"]
+    report = verify_standby(saved, saved["path"].read_bytes(), binary, pin_file)
+    assert report["status"] == "verified" and report["copy_count"] == 1
+
+
+def _standby_mirrors(standby_plan, binary):
+    plan, document, write, _, checkpoint, archive = standby_plan
     second = checkpoint.with_name("second-checkpoint")
     sidecar = archive.with_name("second-archive")
     second.write_bytes(checkpoint.read_bytes())
@@ -16071,6 +17771,115 @@ def test_standby_rechecks_pending_pairs_before_dispatch(
     path = write(binary)
     plan["standby_recovery"]["refs"].append("seed-b")
     path.write_text(json.dumps(plan))
+    return path, second, sidecar
+
+
+@pytest.mark.parametrize(
+    "boundary", ["preflight", "cancel", "interrupted", "expired", "late", "budget"]
+)
+def test_standby_recovery_bounds_each_dispatch(
+    standby_plan, standby_cli, monkeypatch, boundary
+):
+    import subprocess
+    from time import monotonic
+    from types import SimpleNamespace
+
+    from recovery import evidence as shared
+    from recovery import standby
+
+    plan, _, _, _, checkpoint, archive = standby_plan
+    binary, report = standby_cli
+    path, second, sidecar = _standby_mirrors(standby_plan, binary)
+    end = evidence.timestamp(plan["valid_until"])
+    now = end - timedelta(seconds=45)
+    calls, reads = [], []
+    revoked = False
+    hashed = standby.digest_pinned
+
+    def digest(pins, **kwargs):
+        value = hashed(pins, **kwargs)
+        reads.append(pins[-1][0])
+        return value
+
+    def check():
+        nonlocal revoked
+        if not revoked and (
+            (boundary == "preflight" and archive in reads)
+            or (boundary == "cancel" and calls)
+        ):
+            revoked = True
+            raise InterruptedError("lease withdrawn")
+
+    def run(args, **kwargs):
+        nonlocal now
+        calls.append(kwargs["timeout"])
+        pair = (checkpoint, archive) if len(calls) == 1 else (second, sidecar)
+        assert args[3:5] == [str(member) for member in pair]
+        if boundary == "interrupted":
+            raise InterruptedError("interrupted verifier")
+        if boundary == "expired":
+            now = end + timedelta(seconds=1)
+        if boundary == "late":
+            # The subprocess reported success despite consuming its entire
+            # timeout. A stationary wall clock must not revive this approval.
+            monkeypatch.setattr(
+                shared, "time", SimpleNamespace(monotonic=lambda: monotonic() + 60)
+            )
+        if boundary == "budget":
+            now = end - timedelta(seconds=7)
+        return subprocess.CompletedProcess(args, 0, json.dumps(report).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(standby, "digest_pinned", digest)
+
+    def reconcile():
+        return evidence.reconcile(
+            path,
+            lambda: now,
+            antfly=binary,
+            check_current=check,
+            dependency_manifest=True,
+        )
+
+    if boundary == "expired":
+        with pytest.raises(ValueError, match="window expired"):
+            reconcile()
+        assert len(calls) == 1
+        return
+    if boundary == "late":
+        _assert_standby_blocks_retirement(reconcile())
+        assert len(calls) == 1
+        return
+    if boundary != "budget":
+        with pytest.raises(InterruptedError):
+            reconcile()
+        if boundary == "preflight":
+            assert not calls and reads == [binary, archive]
+        else:
+            assert len(calls) == 1
+        # Resume the same pinned evidence after a one-shot interruption.
+        # The unacknowledged attempt cannot satisfy either mirror.
+        calls.clear()
+        boundary = "budget"
+
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["fleet"]["standby_recovery"]["copy_count"] == 2
+    assert len(calls) == 2 and 0 < calls[0] <= 45 and 0 < calls[1] <= 7
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["binary", "checkpoint", "archive", "unapproved_archive", "unapproved_checkpoint"],
+)
+def test_standby_rechecks_pending_pairs_before_dispatch(
+    standby_plan, standby_cli, monkeypatch, change
+):
+    import subprocess
+
+    _, _, _, now, _, _ = standby_plan
+    binary, _ = standby_cli
+    path, second, sidecar = _standby_mirrors(standby_plan, binary)
     verify = subprocess.run
     calls = []
 
@@ -16985,6 +18794,7 @@ def test_complete_signed_native_generation_on_gcs(
     entry, audit, native, check, prepare, now = native_gcs_fleet
     local = reports["local"]
     owner = next(row for row in plan["scopes"] if row["id"] == "local")
+    owner["retained_roots"] = _fixture_roots(tmp_path)
     root = str(tmp_path / "repo")
     owner["scope"]["repository_roots"] = [root]
     local["repository_coverage"] = [
@@ -19401,6 +21211,98 @@ def test_retained_wal_location_requires_coverage_with_opaque_owner(voter_plan, w
     assert all(row["status"] == evidence.UNVERIFIED for row in report["fleet"]["keys"])
 
 
+@pytest.mark.parametrize("fault", ["separate", "same_disk", "cloud", "copy"])
+def test_quepaxa_sibling_walks_bind_physical_mounts(
+    voter_plan, directory_walk_plan, tmp_path, fault
+):
+    plan, reports, publish, now = directory_walk_plan
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / local["inventory"]
+    docs = json.loads(inventory.read_bytes())
+    item = docs["copies"][0]
+    owner = f"quepaxa-wal/{'61' * 32}/7/17"
+    item.update(path="removed/group-17/node-4/wal/directory.key", owner=owner + "/1/4")
+    inventory.write_text(json.dumps(docs))
+    _bind_live_owners(voter_plan, {})
+    disk = tmp_path / ("removed" if fault == "same_disk" else "mirror")
+    other = disk / "group-17/node-4-quepaxa-epoch-2"
+    offline = _add_offline_scope(voter_plan, str(other / "wal"), owner + "/2/4")
+    archive = next(s for s in plan["scopes"] if s["id"] == "offline")
+    archive["scope"]["directory_envelope_roots"] = [str(other)]
+    offline["directory_envelope_coverage"][0].update(
+        path=str(other),
+        quepaxa_siblings_sha256=canonical_json_sha256(
+            {other.name + "/wal/directory.key": ["aa" * 32, None, None]}
+        ),
+    )
+    voter = (tmp_path / item["path"]).parents[1]
+    local["scope"]["directory_envelope_roots"].append(str(voter))
+    reports["local"]["directory_envelope_coverage"].append(
+        dict(
+            path=str(voter),
+            status="verified",
+            envelope_count=1,
+            quepaxa_siblings_sha256=canonical_json_sha256(
+                {"node-4/wal/directory.key": [item["sha256"], None, None]}
+            ),
+        )
+    )
+    if fault == "copy":
+        offline["copies"][0]["quepaxa_siblings_sha256"] = "aa" * 32
+    if fault == "cloud":
+        reports["ebs"]["directory_envelope_coverage"] = offline[
+            "directory_envelope_coverage"
+        ]
+    plan["require_audit_pins"] = True
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            json.dumps(reports[entry["id"]]).encode()
+        ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault == "separate":
+        assert result["status"] == evidence.CLEAR, result
+    else:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "dependency_manifest" not in result
+        assert (
+            set(result["fleet"]["unverified_scopes"])
+            == (
+                {
+                    "cloud": {"ebs"},
+                    "copy": {"offline"},
+                    "same_disk": {"local", "offline"},
+                }[fault]
+            )
+        )
+
+
+@pytest.mark.parametrize("agent_group", [None, 42])
+def test_retained_quepaxa_catalog_needs_transfer_coverage(voter_plan, agent_group):
+    from recovery.quepaxa import catalog_targets
+
+    plan, reports, _, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    item = documents["copies"][0]
+    assert item["ref"] == "generation"
+    disk = path.parent / "removed"
+    wal, _ = catalog_targets(4, "61" * 32, agent_group=agent_group)
+    item.update(owner=wal.owner, path=str(disk / wal.path / "directory.key"))
+    inventory.write_text(json.dumps(documents))
+    _bind_live_owners(voter_plan, {})
+
+    roots = scope["scope"]["directory_envelope_roots"]
+    roots.append(str(disk))
+    coverage = dict(path=str(disk), status="verified", envelope_count=1)
+    reports["local"]["directory_envelope_coverage"].append(coverage)
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    roots[-1] = coverage["path"] = str(disk / wal.path)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert "dependency_manifest" not in result
+
+
 @pytest.mark.parametrize("backend", ["raft", "quepaxa", "catalog_wal", "catalog_apply"])
 def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, backend):
     from recovery.replica_directories import raft_catalog_stores
@@ -19429,6 +21331,43 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
     scope["scope"]["directory_envelope_roots"].append(str(disk))
     coverage = dict(path=str(disk), status="verified", envelope_count=1)
     reports["local"]["directory_envelope_coverage"].append(coverage)
+    if backend == "quepaxa":
+        # A WAL-only walk cannot cover snapshot packages beside the WAL.
+        roots = scope["scope"]["directory_envelope_roots"]
+        roots[-1] = coverage["path"] = str(disk / "wal")
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
+        roots[-1] = coverage["path"] = str(disk)
+        # A narrow walk now needs a pinned sibling claim. A full group
+        # walk still works with older receipts that cover the same evidence.
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
+        coverage["quepaxa_siblings_sha256"] = canonical_json_sha256(
+            {"node-4/wal/directory.key": [item["sha256"], None, None]}
+        )
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
+
+        plan["require_audit_pins"] = True
+
+        def pin():
+            for entry in plan["scopes"]:
+                entry["report_sha256"] = hashlib.sha256(
+                    json.dumps(reports[entry["id"]]).encode()
+                ).hexdigest()
+            return evidence.reconcile(publish(), lambda: now)["status"]
+
+        assert pin() == evidence.CLEAR
+        coverage["quepaxa_siblings_sha256"] = "aa" * 32
+        assert pin() == evidence.UNVERIFIED
+        roots[-1] = coverage["path"] = str(disk.parent)
+        assert pin() == evidence.UNVERIFIED
+        del coverage["quepaxa_siblings_sha256"]
+        assert pin() == evidence.CLEAR
+        return
     if backend in ("raft", "catalog_wal"):
         assert (
             evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
@@ -19970,6 +21909,29 @@ def test_fleet_requires_both_catalog_stores(voter_plan, omit):
     else:
         assert outcome["status"] == evidence.CLEAR
         assert outcome["fleet"]["voter_recovery"]["store_count"] == 4
+
+
+def test_fleet_requires_catalog_voter_transfer_root(voter_plan):
+    _pair_catalog_voter(voter_plan, None)
+    plan, reports, _, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    base = path.parent / "replica"
+    roots = scope["scope"]["directory_envelope_roots"]
+    coverage = reports["local"]["directory_envelope_coverage"]
+
+    def reconcile(walks):
+        roots[:] = [str(base / name) for name, _ in walks]
+        coverage[:] = [
+            dict(path=root, status="verified", envelope_count=count)
+            for root, (_, count) in zip(roots, walks, strict=True)
+        ]
+        return evidence.reconcile(publish(), lambda: now)["status"]
+
+    # Correct cold-reopen receipts for both catalog stores still say
+    # nothing about an interrupted repair above the two subdirectories.
+    others = [("2", 1), ("3", 1)]
+    assert reconcile([("1", 2), *others]) == evidence.CLEAR
+    assert reconcile([("1/wal", 1), ("1/metadata", 1), *others]) == evidence.UNVERIFIED
 
 
 @pytest.mark.parametrize(
@@ -21261,7 +23223,7 @@ def test_quepaxa_generation_reconciles_remote_seal(inventories, tmp_path, case):
     remote.update(id="remote", inventory="remote.inventory", report="remote.json")
     plan["scopes"].append(remote)
     reports["remote"] = deepcopy(reports["local"])
-    wal, _, package, pin = write_selected_generation(
+    wal, selector, package, pin = write_selected_generation(
         tmp_path / "local/group-42/node-1-quepaxa-epoch-7", 42
     )
     anchors = dict(
@@ -21319,6 +23281,16 @@ def test_quepaxa_generation_reconciles_remote_seal(inventories, tmp_path, case):
         ).hexdigest()
     result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
     allowed = case in ("same", "other_catalog", "next_seal")
+    if case == "same":
+        _assert_wal_files_survive_reconciliation(
+            tmp_path,
+            local,
+            reports["local"],
+            {
+                selector: pin["selector_sha256"],
+                package: anchors["quepaxa_package_sha256"],
+            },
+        )
     assert result["status"] == (evidence.CLEAR if allowed else evidence.UNVERIFIED), (
         result.get("scopes")
     )
@@ -21804,6 +23776,9 @@ def test_azure_retirement_packaged_archive_mirror(tmp_path):
         "retiring_archive_ciphers": [],
         "azure_retention": [pin],
         "key_dependency_version": 1,
+        "retained_roots": {
+            str(tmp_path / "copy.afe"): {"kind": "afe", "refs": ["mirror"]}
+        },
     }
     probe = {
         "archive_keyring": "archive",
@@ -21963,45 +23938,35 @@ def test_tenant_reads_exact_preflight_generation(
     assert "dependency_manifest" not in result
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        None,
-        "generation",
-        "descriptor",
-        "missing_inventory",
-        "topology",
-        "omitted_topology",
-        "unchecked_credentials",
-        "missing_validation",
-        "size",
-    ],
-)
-@pytest.mark.parametrize("metadata", [False, True])
-def test_standby_auth_retirement_requires_pinned_generation(
-    backup_plan, tmp_path, fault, metadata
+def _standby_seed_scope(
+    backup_plan, tmp_path, name, fmt, fault=None, *, kind="capture"
 ):
-    fmt = "metadata_seed" if metadata else "auth_seed"
+    metadata = fmt == "metadata_seed"
     validated = "metadata_validated" if metadata else "credentials_validated"
-    plan, reports, _, _, _, publish, now = backup_plan
+    plan, reports, *_ = backup_plan
     entry = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
-    entry.update(
-        id="standby", report="standby.json", inventory="standby.inventory.json"
-    )
+    entry.update(id=name, report=f"{name}.json", inventory=f"{name}.inventory.json")
     entry["scope"] = {"directory_envelope_roots": [], "repository_roots": []}
     item = dict(ref="seed", format=fmt, generation="ha-1", topology_sha256="8f" * 32)
+    entry["retained_roots"] = {
+        str(tmp_path.resolve()): {"kind": kind, "refs": ["seed"]}
+    }
     seed = (
         tmp_path.resolve()
-        / "generations/ha-1/content"
+        / "generations/ha-1"
+        / ("content" if kind == "capture" else "")
         / ("standalone-metadata.afe" if metadata else "auth/auth-seed.afe")
     )
     inventory = tmp_path / entry["inventory"]
-    digest = "71" * 32
+    digest = ("71" if metadata else "72") * 32
     inventory.write_text(
         json.dumps(
             {
                 "version": 1,
                 "copies": [dict(**item, path=str(seed), sha256=digest, size_bytes=256)],
+                "standby_roots": {
+                    str(tmp_path.resolve()): {"kind": kind, "seed_count": 1}
+                },
             }
         )
     )
@@ -22050,6 +24015,30 @@ def test_standby_auth_retirement_requires_pinned_generation(
     audit["inventory_sha256"] = entry["inventory_sha256"] = hashlib.sha256(
         inventory.read_bytes()
     ).hexdigest()
+    return entry, audit
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "generation",
+        "descriptor",
+        "missing_inventory",
+        "topology",
+        "omitted_topology",
+        "unchecked_credentials",
+        "missing_validation",
+        "size",
+    ],
+)
+@pytest.mark.parametrize("metadata", [False, True])
+def test_standby_auth_retirement_requires_pinned_generation(
+    backup_plan, tmp_path, fault, metadata
+):
+    fmt = "metadata_seed" if metadata else "auth_seed"
+    plan, reports, _, _, _, publish, now = backup_plan
+    entry, audit = _standby_seed_scope(backup_plan, tmp_path, "standby", fmt, fault)
     if fault == "missing_inventory":
         del entry["inventory"]
         with pytest.raises(ValueError, match="pinned inventory"):
@@ -22069,3 +24058,157 @@ def test_standby_auth_retirement_requires_pinned_generation(
     assert previous["dependencies"] == [
         {"scope_id": "standby", "ref": "seed", "format": fmt}
     ]
+
+
+@pytest.mark.parametrize("change", ["topology", "role"])
+def test_fleet_requires_one_topology_for_standby_seed_pair(
+    backup_plan, tmp_path, change
+):
+    plan, reports, _, _, _, publish, now = backup_plan
+    for name in ("auth", "metadata"):
+        entry, audit = _standby_seed_scope(backup_plan, tmp_path, name, name + "_seed")
+        plan["scopes"].append(entry)
+        reports[name] = audit
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.DEPENDENCY
+
+    # Each audit still matches its own approved seed and credentials. The
+    # two roles share one topology file in this retained standby generation.
+    path = tmp_path / entry["inventory"]
+    document = json.loads(path.read_bytes())
+    item = document["copies"][0]
+    if change == "topology":
+        item["topology_sha256"] = audit["copies"][0]["topology_sha256"] = "8e" * 32
+    else:
+        # Both inventories pass alone, yet no root can act as both an
+        # activation target and a capture namespace at the same time.
+        root = str(tmp_path.resolve())
+        entry["retained_roots"][root]["kind"] = "activation"
+        document["standby_roots"][root]["kind"] = "activation"
+        item["path"] = item["path"].replace("/ha-1/content/", "/ha-1/")
+    path.write_text(json.dumps(document))
+    entry["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"auth", "metadata"}
+    assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize(
+    "kind,location,pending",
+    [
+        ("capture", ".capturing-next/content", True),
+        ("capture", "generations/.gc-old/content", True),
+        ("activation", "generations/.installing-next", True),
+        ("activation", "live-generations/.installing-next/metadata", True),
+        ("activation", "generations/.gc-old", True),
+        ("activation", "live-generations/.gc-old/metadata", True),
+        ("capture", "detached/.capturing-next/content", False),
+        ("capture", "generations/ha-1/content/.gc-old", False),
+        ("capture", "live-generations/.installing-next", False),
+        ("activation", "live-generations/ha-1/.installing-next", False),
+        ("activation", "generations/.installingnext", False),
+    ],
+)
+def test_fleet_reconciles_detached_copy_against_standby_root(
+    backup_plan, tmp_path, kind, location, pending
+):
+    plan, reports, voters, backups, _, publish, now = backup_plan
+    standby, reports["standby"] = _standby_seed_scope(
+        backup_plan, tmp_path, "standby", "auth_seed", kind=kind
+    )
+    # Both audits have valid pins. One has independently recovered a detached
+    # backup, while the standby audit observed a settled generation tree.
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    path = tmp_path / local["inventory"]
+    document = json.loads(path.read_bytes())
+    offline = next(row for row in document["copies"] if row["ref"] == "offline")
+    offline["path"] = str(tmp_path / location / "offline.afe")
+    roots = _fixture_roots(tmp_path, daily="afe", offline="afe")
+    roots[offline["path"]] = roots.pop(str(tmp_path / "offline.afe"))
+    local["retained_roots"] = roots
+    path.write_text(json.dumps(document))
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    local["inventory_sha256"] = reports["local"]["inventory_sha256"] = pin
+    for item in (*voters, *backups["copies"]):
+        item["inventory_sha256"] = pin
+    plan["scopes"].append(standby)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+    assert previous["dependencies"] == [
+        {"scope_id": "standby", "ref": "seed", "format": "auth_seed"}
+    ]
+    if pending:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert set(result["fleet"]["unverified_scopes"]) == {"standby", "local"}
+        assert {k["status"] for k in result["fleet"]["keys"]} == {evidence.UNVERIFIED}
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.DEPENDENCY, result
+        assert result["fleet"]["unverified_scopes"] == []
+        assert "dependency_manifest" in result
+
+
+def test_fleet_rejects_even_an_empty_archive_under_pending_standby_capture(
+    backup_plan, tmp_path
+):
+    plan, reports, _, _, _, publish, now = backup_plan
+    standby, reports["standby"] = _standby_seed_scope(
+        backup_plan, tmp_path, "standby", "auth_seed"
+    )
+    # No resource uses the retiring key. Verify the interruption alone blocks
+    # retirement regardless of which inventory arrived first.
+    seed = reports["standby"]["copies"][0]
+    seed["wrapping_key_id"] = seed["key_dependency"]["key_reference"] = "new"
+    plan["scopes"].insert(0, standby)
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    roots = local["retained_roots"] = _fixture_roots(
+        tmp_path, daily="afe", offline="afe"
+    )
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    # An empty archive walk still proves the directory itself exists.
+    archive = tmp_path / ".capturing-next/archives"
+    archive.mkdir(parents=True)
+    roots[str(archive)] = {"kind": "archives", "refs": []}
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert set(result["fleet"]["unverified_scopes"]) == {"standby", "local"}
+    assert "dependency_manifest" not in result
+
+
+def test_standby_interruption_distinguishes_destroyed_and_retained_envelopes(tmp_path):
+    root = ("retained_root_role", tmp_path)
+    location = tmp_path / "live-generations/.installing-next/old/directory.key"
+    member = ("retained_envelope", location, "03" * 32)
+    bindings = {root: "activation", member: "02" * 32}
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {root, member}
+    # A verified absence under the same prefix is consistent with a settled tree.
+    absent = ("retained_absence", location)
+    bindings = {root: "activation", absent: None}
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+
+
+@pytest.mark.parametrize("change", ["absent", "empty", "activation", "root", "ref"])
+def test_fleet_requires_separate_standby_root_approval(backup_plan, tmp_path, change):
+    plan, reports, _, _, _, publish, now = backup_plan
+    scope, reports["seed"] = _standby_seed_scope(
+        backup_plan, tmp_path, "seed", "auth_seed"
+    )
+    plan["scopes"].append(scope)
+    roots = scope["retained_roots"]
+    key = str(tmp_path.resolve())
+    if change == "absent":
+        del scope["retained_roots"]
+    elif change == "empty":
+        roots.clear()
+    elif change == "activation":
+        roots[key]["kind"] = "activation"
+    elif change == "root":
+        roots[str(tmp_path.resolve() / "elsewhere")] = roots.pop(key)
+    elif change == "ref":
+        roots[key]["refs"] = ["other"]
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert result["fleet"]["unverified_scopes"] == ["seed"]
+    assert "dependency_manifest" not in result

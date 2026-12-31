@@ -448,14 +448,6 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
     for url in receipt_urls:
         receipt(url)
 
-    owner_index = _metadata_work_owner_index(cluster)
-    owner = cluster.metadata_procs[owner_index]
-    owner.kill()
-    owner.wait(timeout=15)
-    for index, url in enumerate(receipt_urls):
-        if cluster.backend == "quepaxa" or index != owner_index:
-            receipt(url)
-
     # A committed request ID is globally reserved after metadata failover,
     # including on a different graph after the original table is removed.
     base = _cypher_public_endpoint(cluster)
@@ -494,8 +486,20 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
         return json.loads(content) if content else None
 
     try:
+        # Enroll the new document timeline while every decoder can vote.
+        # Create the graph and challenge the durable receipt with only the
+        # surviving metadata majority, through its newly elected endpoint.
         call(f"/tables/{table}", {"num_shards": 2})
         created_table = True
+        owner_index = _metadata_work_owner_index(cluster)
+        owner = cluster.metadata_procs[owner_index]
+        owner.kill()
+        owner.wait(timeout=15)
+        for index, url in enumerate(receipt_urls):
+            if cluster.backend == "quepaxa" or index != owner_index:
+                receipt(url)
+
+        base = _cypher_public_endpoint(cluster)
         call(
             f"/graphs/{graph}",
             {"labels": [{"name": "Document", "table": table}], "relationships": []},

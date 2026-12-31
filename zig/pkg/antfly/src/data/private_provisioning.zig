@@ -122,26 +122,14 @@ pub fn validate(alloc: std.mem.Allocator, public_tables: []const tables.TableRec
             .published, .canceled, .preparing_sources => return error.InvalidRestoreStaging,
         }
         if (parsed.value.revision == 0) return error.InvalidRestoreStaging;
-        var new_owners: usize = 0;
-        var old_owners: usize = 0;
-        var parent_owners: usize = 0;
-        for (parsed.value.plan.targets) |target| {
-            new_owners += target.ranges.len;
-            if (target.replace) |old| old_owners += old.ranges.len;
-        }
-        for (parsed.value.plan.external_fk_parents) |parent| parent_owners += parent.ranges.len;
-        // The metadata progress counter is reused for each phase: parent
-        // fences precede old-owner cutover, then activation counts parents
-        // alone. Match that state machine even though only hidden target
-        // owners are projected into this private routing view.
+        // The cut includes source admissions, handoffs, and signed native
+        // empty images even for restores without a catalog transaction.
+        const counts = parsed.value.plan.ownerCounts(.require_activation);
         const maximum = switch (parsed.value.state) {
-            .cutover => old_owners + parent_owners,
-            .activating => if (parsed.value.plan.catalog_binding != null)
-                (parsed.value.plan.catalogPublicationPhase() orelse return error.InvalidRestoreStaging).owners
-            else
-                parent_owners,
-            .canceling => new_owners + old_owners + parent_owners,
-            else => new_owners,
+            .cutover => counts.predecessors + counts.parents,
+            .activating => counts.parents + counts.admissions,
+            .canceling => parsed.value.plan.cancellationOwnerCount(),
+            else => counts.targets,
         };
         if (parsed.value.completed_owners > maximum) return error.InvalidRestoreStaging;
         for (parsed.value.plan.targets) |target| {
@@ -341,6 +329,31 @@ test "private provisioning validates immutable hidden owners and rejects forged 
     var table_values = [_]tables.TableRecord{target.table};
     var range_values = [_]tables.RangeRecord{target.ranges[0]};
     var projection: staging.ProvisioningProjection = .{ .tables = &table_values, .ranges = &range_values, .jobs_json = &.{bytes} };
+    // A non-catalog schema-only restore has an activation receipt even
+    // with no parent. Project the signed hidden image until publication.
+    {
+        var empty = target;
+        empty.table.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 7, .owner_store_id = 7, .generation_instance = @splat(8), .data_generation = 1 };
+        empty.table.desired_replica_count = 1;
+        empty.source_artifacts = &.{};
+        empty.target_schema_digest = try staging.runtimeSchemaDigestForTable(alloc, target.table.schema_json);
+        empty.empty_generation = true;
+        empty.schema_only_snapshot = .{ .manifest_digest = @splat(4), .schema_digest = empty.target_schema_digest.?, .source_table_id = empty.source_table_id };
+        var empty_plan = plan;
+        empty_plan.expected_incarnation = "07070707070707070707070707070707".*;
+        empty_plan.targets = &.{empty};
+        var active: staging.Job = .{ .plan = empty_plan, .plan_digest = try empty_plan.digest(alloc), .state = .activating, .revision = 3, .completed_owners = 1 };
+        var view = projection;
+        var empty_tables = [_]tables.TableRecord{empty.table};
+        view.tables = &empty_tables;
+        view.jobs_json = &.{try std.json.Stringify.valueAlloc(alloc, active, .{})};
+        const owners = try validate(alloc, &.{}, &.{}, view);
+        try std.testing.expectEqual(@as(usize, 1), owners.len);
+        try std.testing.expect(owners[0].bootstrap.native_empty_source != null);
+        active.completed_owners += 1;
+        view.jobs_json = &.{try std.json.Stringify.valueAlloc(alloc, active, .{})};
+        try std.testing.expectError(error.InvalidRestoreStaging, validate(alloc, &.{}, &.{}, view));
+    }
     var portable_target = target;
     portable_target.source_table_name = "source";
     portable_target.target_schema_digest = try staging.runtimeSchemaDigestForTable(alloc, target.table.schema_json);

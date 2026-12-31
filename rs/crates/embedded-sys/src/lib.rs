@@ -1035,6 +1035,13 @@ unsafe extern "C" {
         envelope_sha256: antfly_slice,
         out_removed_json: *mut antfly_buffer,
     ) -> antfly_error_code;
+    pub fn antfly_db_protected_retired_file(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        request_json: antfly_slice,
+        out_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
     pub fn antfly_db_protected_rewrap_key(
         db: *mut antfly_db,
         table_name: antfly_slice,
@@ -1065,6 +1072,24 @@ unsafe extern "C" {
         schema_json: antfly_slice,
         source_path: antfly_slice,
         source_sha256: antfly_slice,
+        out_receipt_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_stage_plaintext_page(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        schema_json: antfly_slice,
+        source_path: antfly_slice,
+        source_sha256: antfly_slice,
+        window_json: antfly_slice,
+        out_receipt_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_protected_finish_plaintext(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        schema_json: antfly_slice,
+        request_json: antfly_slice,
         out_receipt_json: *mut antfly_buffer,
     ) -> antfly_error_code;
     pub fn antfly_db_protected_pending_migrations(

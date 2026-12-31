@@ -38,12 +38,25 @@ pub fn version(prefix: []const u8) u32 {
     return 1;
 }
 
+/// Only for physical checkpoints. The logical KV stream has an independent
+/// version space. A missing or unrecognized version cannot select credentials.
+pub const Credential = enum { plaintext, wal_protection, directory_key };
+
+pub fn credentialForVersion(value: u32) error{InvalidNativeBackupManifest}!Credential {
+    return switch (value) {
+        1 => .plaintext,
+        2, directory_aes_version => .wal_protection,
+        managed_aes_version => .directory_key,
+        else => error.InvalidNativeBackupManifest,
+    };
+}
+
 pub fn isManagedVersion(value: u32) bool {
-    return value == managed_aes_version;
+    return (credentialForVersion(value) catch return false) == .directory_key;
 }
 
 pub fn isAesVersion(value: u32) bool {
-    return value == 2 or value == managed_aes_version or value == directory_aes_version;
+    return (credentialForVersion(value) catch return false) != .plaintext;
 }
 
 fn writeMagic(scope: *const Protection) []const u8 {

@@ -133,6 +133,14 @@ const record = await client.tables.lookup('products', 'product:123');
 const projected = await client.tables.lookup('records', 'row-1', {
   fields: 'patient.*,-patient.notes',
   decrypt: true,
+  scope: { database: 'clinic', namespace: 'care' },
+  filterQuery: { term: { visits: 7 } },
+});
+
+// Managed filters match public fields before decryption. A nonmatch
+// returns HTTP 404. Use raw JSON text for exact 64-bit integers.
+const exact = await client.tables.lookup('records', 'row-1', {
+  filterQuery: '{"term":{"visitId":9007199254740993}}',
 });
 
 // Encrypted document tables require the portable archive format.
@@ -151,7 +159,7 @@ const job = await client.tables.restore('recovered_products', {
   destination_primary_key_policy_id: '0123456789abcdef0123456789abcdef',
 }, { idempotencyKey: 'restore-products-001' });
 console.log(job.job_id, job.manifest_policy_generation, job.native_manifest_sha256);
-console.log((await client.restoreJobs.get(job.job_id)).phase);
+console.log((await client.restoreJobs.getProgress(job)).phase);
 ```
 
 When you supply a destination policy, the SDK checks the returned job's
@@ -159,6 +167,18 @@ backup identity and policy, the idempotency key if supplied, and the
 signed manifest details. Keep the job ID, manifest digest, repository ID,
 policy generation and both signing-key fingerprints for later checks.
 The server verifies the manifest signatures.
+
+Keep the original `job` for every poll. Use `verifyRestoreProgress(job, observed)`
+to check a separate replay receipt against it. A worker change is allowed,
+but a different creation time, restore identity or manifest pin raises
+`AntflyResponseError`. Use `restoreJobs.get(jobId)` for historical lookup.
+
+For an independent staged portable archive, set
+`RestoreRequest.table_manifest_sha256` to the trusted SHA-256 digest of
+the exact table manifest, encoded as 64 lowercase hexadecimal characters.
+Omit `destination_primary_key_policy_id`. This pin excludes cluster
+backup cohorts and native restores. The SDK checks the returned
+`job.table_manifest_sha256` and job identity.
 
 A generation above `Number.MAX_SAFE_INTEGER` cannot be identified reliably
 in JavaScript. If the response is lost or `AntflyResponseError` reports

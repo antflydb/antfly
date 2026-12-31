@@ -16,7 +16,6 @@ const std = @import("std");
 const antfly = @import("antfly-zig");
 
 const db_mod = antfly.db;
-const backfill_state_mod = db_mod.backfill_state;
 const platform_time = antfly.platform_time;
 const resource_manager_mod = antfly.resource_manager;
 
@@ -152,7 +151,7 @@ fn forceDenseArtifactRebuildFromStart(db: *db_mod.DB) !void {
             entry.config.name,
         });
         defer std.heap.page_allocator.free(rebuild_root_path);
-        const rebuild_state = backfill_state_mod.RebuildState.init(rebuild_root_path);
+        const rebuild_state = db.core.index_manager.rebuildState(.dense_vector, rebuild_root_path, entry.config);
         try rebuild_state.update("");
         std.debug.print("forced_dense_rebuild index={s} rebuild_root={s}\n", .{ entry.config.name, rebuild_root_path });
     }

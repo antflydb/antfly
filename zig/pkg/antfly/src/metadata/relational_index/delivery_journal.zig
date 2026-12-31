@@ -283,7 +283,8 @@ pub const SourceRecord = struct {
     }
     fn requireHead(head: Head, signed: delivery.Signed) !void {
         const data = signed.data;
-        data.requireTargetPolicy(signed.closure_mldsa87 != null) catch return error.InvalidCatalogRecord;
+        if (signed.closure_mldsa87 == null) return error.InvalidCatalogRecord;
+        data.requireTargetPolicy(true) catch return error.InvalidCatalogRecord;
         const raw = &data.header.bytes;
         if (!equal(head.metadata_incarnation, signed.proof.identity.metadata_incarnation) or !equal(head.binding_digest, try bindingDigest(data.source)) or
             !equal(head.scope_digest, raw[40..72].*) or head.ordinal != std.mem.readInt(u64, raw[104..112], .little) or
@@ -315,19 +316,17 @@ pub const SourceRecord = struct {
     pub fn snapshotDecoderVersion(bytes: []const u8) !u16 {
         const parts = try wireParts(bytes);
         const reader = @import("../schema_reader_wire.zig");
-        const version = @max(reader.indexDeliveryDecoderVersion(parts.signed), if (parts.completion.len == 0) 0 else reader.indexDeliveryDecoderVersion(parts.completion));
-        // Released classical rows predate the delivery command decoder.
-        return if (version == @import("../topology_protocol.zig").index_delivery_version) 0 else version;
+        if (!reader.requiresHybridIndexDelivery(parts.signed)) return error.InvalidCatalogRecord;
+        if (parts.completion.len != 0 and !reader.requiresHybridIndexDelivery(parts.completion)) return error.InvalidCatalogRecord;
+        return @max(reader.indexDeliveryDecoderVersion(parts.signed), if (parts.completion.len == 0) 0 else reader.indexDeliveryDecoderVersion(parts.completion));
     }
 
     pub const Prefix = struct { head: Head, binding: jobs.Binding, header: Source.Header, completion: ?Consumed, signed_bytes: []const u8 };
 
-    /// Completion may have been signed after a protocol upgrade. A classical
-    /// completion can only follow a classical closure. Use the same bounded
-    /// marker scan as decoder admission without materializing target proofs.
-    fn requireCompletionPolicy(signed_bytes: []const u8, consumption_mldsa87: ?[]const u8) !void {
-        if (consumption_mldsa87 != null) return;
-        if (@import("../schema_reader_wire.zig").requiresHybridIndexDelivery(signed_bytes)) return error.InvalidCatalogRecord;
+    /// A completion is independent signed evidence, even for a retry.
+    fn requireCompletionPolicy(consumption_mldsa87: ?[]const u8) !void {
+        const encoded = consumption_mldsa87 orelse return error.InvalidCatalogRecord;
+        if (encoded.len != @import("../hybrid_proof.zig").encoded_len) return error.InvalidCatalogRecord;
     }
 
     /// Bounded completion lookup never reparses all target delivery proofs.
@@ -359,12 +358,12 @@ pub const SourceRecord = struct {
             }
         }
         const signed_bytes = parts.signed;
-        if (complete) |item| try requireCompletionPolicy(signed_bytes, item.consumption_mldsa87);
+        if (complete) |item| try requireCompletionPolicy(item.consumption_mldsa87);
         return .{ .head = head, .binding = binding, .header = header, .completion = complete, .signed_bytes = signed_bytes };
     }
     pub fn completed(alloc: std.mem.Allocator, bytes: []const u8, consumed: Consumed) ![]u8 {
         const prefix_ = try peek(alloc, bytes);
-        try requireCompletionPolicy(prefix_.signed_bytes, consumed.consumption_mldsa87);
+        try requireCompletionPolicy(consumed.consumption_mldsa87);
         try consumed.requireHead(prefix_.head);
         try consumed.requireSource(prefix_.binding, prefix_.header);
         try consumed.verify();
@@ -774,7 +773,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
 fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest, encoded: ?[]const u8) !void {
     if (!equal(proof.identity.metadata_incarnation, incarnation)) return error.InvalidCatalogRecord;
     const hybrid_proof = @import("../hybrid_proof.zig");
-    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, proof.identity, encoded != null);
+    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, proof.identity);
     hybrid_proof.requireVerifier(encoded, public) catch return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };
@@ -820,28 +819,21 @@ pub fn deleteOwner(txn: anytype, group: u64, table: u64, owner: progress.OwnerSt
 }
 
 test "relational index publication hybrid proof policy follows the accepted delivery through completion" {
-    // Exercise the format decision separately from signature verification.
-    // A later completion can advance the floor without rewriting the closure.
-    const legacy = "{\"proof\":{}}";
-    const hybrid = "{\"proof\":{},\"closure_mldsa87\":\"signature\"}";
-    try SourceRecord.requireCompletionPolicy(legacy, null);
-    try SourceRecord.requireCompletionPolicy(legacy, "new");
-    try SourceRecord.requireCompletionPolicy(hybrid, "new");
-    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy(hybrid, null));
-    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy("{\"closure_\\u006dldsa87\" :\"signature\"}", null));
-    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy("{\"parts\":[{\"claim_mldsa87\":null}]}", null));
-    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy("{", null));
+    const signature: [@import("../hybrid_proof.zig").encoded_len]u8 = @splat('A');
+    try SourceRecord.requireCompletionPolicy(&signature);
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy(null));
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy(signature[1..]));
 }
 
 test "relational index publication snapshot decoder checks the retained completion and source independently" {
     const protocol = @import("../topology_protocol.zig");
     const header: [SourceRecord.prefix_len]u8 = @splat(0);
     const legacy = header ++ "{\"proof\":{}}".*;
-    try std.testing.expectEqual(@as(u16, 0), try SourceRecord.snapshotDecoderVersion(&legacy));
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.snapshotDecoderVersion(&legacy));
     const hybrid = header ++ "{\"closure_\\u006dldsa87\":\"proof\"}".*;
     try std.testing.expectEqual(protocol.index_ack_pq_version, try SourceRecord.snapshotDecoderVersion(&hybrid));
     const pinned = "{\"proof\":{\"native_\\u0070in\":{}},\"consumption_mldsa87\":\"proof\"}";
-    const native_source = header ++ "{\"parts\":[{\"target\":{\"proof\":{\"native_pin\":{}}}]}".*;
+    const native_source = header ++ "{\"closure_mldsa87\":\"proof\",\"parts\":[{\"target\":{\"proof\":{\"native_pin\":{}}}]}".*;
     try std.testing.expectEqual(protocol.index_command_fence_version, try SourceRecord.snapshotDecoderVersion(&native_source));
     var native_completion = header ++ pinned.* ++ "{\"closure_mldsa87\":\"proof\"}".*;
     std.mem.writeInt(u32, native_completion[SourceRecord.prefix_len - 4 ..][0..4], pinned.len, .little);
@@ -850,7 +842,7 @@ test "relational index publication snapshot decoder checks the retained completi
     var mixed = header ++ completion.* ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
     const boundary = mixed[SourceRecord.prefix_len - 4 ..][0..4];
     std.mem.writeInt(u32, boundary, completion.len, .little);
-    try std.testing.expectEqual(protocol.index_ack_pq_version, try SourceRecord.snapshotDecoderVersion(&mixed));
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.snapshotDecoderVersion(&mixed));
     std.mem.writeInt(u32, boundary, mixed.len - SourceRecord.prefix_len, .little);
     try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.snapshotDecoderVersion(&mixed));
     try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.snapshotDecoderVersion(&header));

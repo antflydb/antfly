@@ -2255,7 +2255,7 @@ fn runPersistentAlgebraicColdQuery(
 }
 
 fn openAlgebraicManager(alloc: std.mem.Allocator, config_json: []const u8) !db_mod.IndexManager {
-    var manager = try db_mod.IndexManager.init(alloc, ".");
+    var manager = try db_mod.IndexManager.initMounted(alloc, ".", .{}, .{ .primary = null });
     errdefer manager.deinit();
     const mutex = try alloc.create(std.atomic.Mutex);
     errdefer alloc.destroy(mutex);

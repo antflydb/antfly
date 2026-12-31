@@ -27,8 +27,9 @@
 //! are fused once, globally, with `graph_exec.fuseNamedSets`. Requests that
 //! fuse several lists without traversals take the same path.
 //!
-//! This only runs for `group_count > 1`; a single group keeps the
-//! shard-local fast path (`requiresCoordinatorFusion`).
+//! A single group can usually fuse locally. Statement readers that
+//! supply traversal seeds and requests that consume whole ranked lists
+//! also use the coordinator (see `requiresCoordinatorFusion`).
 
 const std = @import("std");
 const stable_sort = @import("antfly_local_sources").common_stable_sort;
@@ -39,6 +40,7 @@ const member_identity = @import("antfly_local_sources").storage_db_query_member_
 const graph_exec = @import("antfly_local_sources").storage_db_query_graph_exec;
 const table_catalog = @import("table_catalog.zig");
 const distributed_graph = @import("distributed_graph.zig");
+const graph_work_budget = @import("antfly_local_sources").graph_work_budget;
 const raft_mod = @import("../raft/mod.zig");
 const search_exec = @import("antfly_local_sources").storage_db_query_search_exec;
 pub const control_contract = @import("antfly_local_sources").storage_db_query_control_contract;
@@ -79,7 +81,7 @@ pub const AcrossGroupsFanout = struct {
     /// Reached IDs and their stored values belong to the same source
     /// snapshot as the ranked lists. Pin each shard before the lookup and
     /// verify the returned snapshot before using any membership or body.
-    fn callSelected(
+    pub fn callSelected(
         self: AcrossGroupsFanout,
         alloc: std.mem.Allocator,
         group_ids: []const u64,
@@ -112,17 +114,20 @@ const usesRetainedQueryCarrier = db_mod.types.SearchRequest.usesRetainedQueryCar
 /// Several groups fuse at the coordinator: every request with traversal
 /// retrievers, and every request that fuses more than one ranked list (each
 /// shard otherwise ranks lists over its own documents only, so per-shard
-/// fusion can rank a document differently than one node would). A single
-/// group keeps the shard-local path, which already fuses correctly.
+/// fusion can rank a document differently than one node would).
 ///
 /// `graph` operations and grouped hierarchy matches take their own
 /// coordinators, which fuse their base retrieval through this module
 /// (`graphCoordinatorBaseRequest`, `requiresGroupedSelectionFusion`).
-pub fn requiresCoordinatorFusion(group_count: usize, req: db_mod.types.SearchRequest) bool {
+pub fn requiresCoordinatorFusion(statement_active: bool, group_count: usize, req: db_mod.types.SearchRequest) bool {
     if (req.hierarchy_grouped_matches) return false;
     // A retriever's whole list exists only inside fusion, on one group too.
     if (req.relationAggregationsNeedLists() and unionFusionSupported(req)) return true;
-    if (group_count <= 1) return false;
+    if (group_count <= 1) {
+        // A published ranked statement cannot carry a traversal into its
+        // storage reader, even when only one owner supplies the seed.
+        return group_count == 1 and statement_active and req.graph_retrievers.len != 0 and statementRankedPage(req) != null;
+    }
     if (req.graph_retrievers.len > 0) return true;
     return search_exec.composedListCount(req) > 1 and unionFusionSupported(req);
 }
@@ -162,6 +167,33 @@ pub fn postFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchReq
     return copy;
 }
 
+/// Rank text and dense arms on the same pinned readers. Keep each
+/// arm's candidate window until traversal and global fusion. The page
+/// offset and graph weights apply only to the final list.
+pub fn statementRankedPage(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    const texts = if (control_contract.hasStatementText(req)) @max(req.full_text_queries.len, 1) else 0;
+    const count = search_exec.composedListCount(req);
+    if (count == 0 or count != texts + req.dense_queries.len) return null;
+    if (req.full_text != null and req.full_text.? == .match_all) return null;
+    if (req.full_text_queries.len == 1 and req.full_text_queries[0].query == .match_all) return null;
+    var rows = req;
+    if (req.fusion_union) {
+        // A lone vector list returns raw scores and needs its full k.
+        // For several lists statement_fusion applies each k separately.
+        const paging = control_contract.componentPaging(req);
+        rows.limit = if (count == 1 and req.dense_queries.len == 1)
+            control_contract.scoreOrderCandidateWindowK(req.dense_queries[0].query.k, paging)
+        else
+            control_contract.pagingCandidateWindow(paging);
+        rows.offset = 0;
+        // With several arms the outer graph coordinator needs each
+        // score, even if a document misses the intermediate fused page.
+        rows.fusion_union = count > 1;
+        rows.merge_config = null;
+    }
+    return rows;
+}
+
 /// The union fanout's request: each shard keeps the coordinator's candidate
 /// window for every list and returns its whole fused union with per-list
 /// scores. Coordinator stages run once, after global fusion, so none ride to
@@ -197,7 +229,10 @@ fn baseComponentRequest(req: db_mod.types.SearchRequest, window: u32) db_mod.typ
         .return_mode = req.return_mode,
         .offset = 0,
         .limit = window,
+        // Membership is a key-only statement. Winner hydration supplies
+        // its projection explicitly after deriving the same predicates.
         .include_stored = false,
+        .include_all_fields = false,
     });
 }
 
@@ -489,24 +524,40 @@ pub fn executeCoordinatorFusion(
         .identity_read_generation = merged.identity_read_generation,
         .shard_identity_read_generations = merged.shard_identity_read_generations,
     };
+    // Each traversal has its own worker lifetime. Keep the union of target
+    // grants through dependent seed lists, document hydration and fusion.
+    // Embedded callers may have a table authorizer without an HTTP grant.
+    var budget = graph_work_budget.WorkBudget.initWithLimits(req.graph_execution_limits);
+    var retained = graph_work_budget.RetainedAllocator{ .backing = alloc, .budget = &budget };
+    var targets = query_authorization.ForeignReads.init(retained.allocator(), req.graph_table_read_authorizer);
+    defer targets.deinit();
+    var traversal = req;
+    traversal.graph_table_read_authorizer = targets.authorizer();
     try owned_graph_results.ensureTotalCapacity(alloc, req.graph_retrievers.len);
     for (req.graph_retrievers) |retriever| {
+        try checkFusionInputs(alloc, &req, &targets);
         const start = search_exec.graphRetrieverSeedSet(req, named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
-        const graph_result = try distributed_graph.executeCrossRangeGraphRetriever(
+        const graph_result = distributed_graph.executeCrossRangeGraphRetriever(
             alloc,
             catalog,
             worker,
             table_name,
-            req,
+            traversal,
             stamp,
             retriever.query,
             retriever.name,
             retriever.score_json,
             start.hits,
             consistency,
-        );
+        ) catch |err| {
+            if (query_authorization.permissionFailure(err)) return err;
+            try checkFusionInputs(alloc, &req, &targets);
+            if (err == error.OutOfMemory and retained.denied) return error.GraphWorkBudgetExceeded;
+            return err;
+        };
         owned_graph_results.appendAssumeCapacity(graph_result);
         const stored = &owned_graph_results.items[owned_graph_results.items.len - 1];
+        try checkFusionInputs(alloc, &req, &targets);
         try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stamp, stored);
         try named_sets.append(arena, .{
             .name = retriever.name,
@@ -516,6 +567,7 @@ pub fn executeCoordinatorFusion(
         });
     }
 
+    if (req.graph_retrievers.len != 0) try checkFusionInputs(alloc, &req, &targets);
     const fusion_req = graphRetrieverFusionRequest(req);
     // Storage preserves the raw scores of a single list. Observing that list
     // for an aggregation must not turn its results into reciprocal ranks.
@@ -565,13 +617,22 @@ pub fn executeCoordinatorFusion(
             hit.highlights = source.highlights;
             source.highlights = &.{};
         }
-        if (missing and wants_bodies) try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
+        if (missing and wants_bodies) {
+            try checkFusionInputs(alloc, &req, &targets);
+            try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
+        }
     }
     // Graph metric retrievers run per node and were merged across shards.
     base.graph_metric_results = merged.graph_metric_results;
     merged.graph_metric_results = &.{};
     try recordFusionRelations(req, named_sets.items, &base);
+    try checkFusionInputs(alloc, &req, &targets);
     return base;
+}
+
+fn checkFusionInputs(alloc: std.mem.Allocator, req: *const db_mod.types.SearchRequest, targets: *const query_authorization.ForeignReads) !void {
+    if (!targets.empty()) try targets.revalidate(alloc);
+    try query_authorization.checkCoordinator(req);
 }
 
 /// Captures the relations aggregations read that only fusion sees: each
@@ -593,34 +654,34 @@ pub const ConsumerTests = struct {
             .query = .{ .query_type = .traverse, .index_name = "g", .start_nodes = .{ .keys = &.{} } },
         }};
         const with_retrievers = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
-        try std.testing.expect(!requiresCoordinatorFusion(1, with_retrievers));
-        try std.testing.expect(requiresCoordinatorFusion(2, with_retrievers));
-        try std.testing.expect(!requiresCoordinatorFusion(2, db_mod.types.SearchRequest{}));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 1, with_retrievers));
+        try std.testing.expect(requiresCoordinatorFusion(false, 2, with_retrievers));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 2, db_mod.types.SearchRequest{}));
         // Hybrid text + vector fuses globally on several groups only.
         const hybrid = db_mod.types.SearchRequest{
             .full_text = .{ .match_all = {} },
             .dense = .{ .vector = &.{ 1, 0 }, .k = 10 },
         };
-        try std.testing.expect(requiresCoordinatorFusion(3, hybrid));
-        try std.testing.expect(!requiresCoordinatorFusion(1, hybrid));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, hybrid));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 1, hybrid));
         // Highlighting, text filters, evaluation and the graph metric blend
         // fuse globally too.
         var highlighted = hybrid;
         highlighted.highlight = .{};
-        try std.testing.expect(requiresCoordinatorFusion(3, highlighted));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, highlighted));
         var text_filtered = hybrid;
         text_filtered.filter_text = .{ .match_all = {} };
-        try std.testing.expect(requiresCoordinatorFusion(3, text_filtered));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, text_filtered));
         var evaluated = hybrid;
         evaluated.evaluation_limit = 20;
-        try std.testing.expect(requiresCoordinatorFusion(3, evaluated));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, evaluated));
         var blended = hybrid;
         blended.graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" };
-        try std.testing.expect(requiresCoordinatorFusion(3, blended));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, blended));
         // Graph operations and grouped matches use their own coordinators.
         var grouped = hybrid;
         grouped.hierarchy_grouped_matches = true;
-        try std.testing.expect(!requiresCoordinatorFusion(3, grouped));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 3, grouped));
         try std.testing.expect(requiresGroupedSelectionFusion(3, grouped));
         try std.testing.expect(!requiresGroupedSelectionFusion(1, grouped));
         // Shards refuse text filters alongside traversals.
@@ -727,6 +788,30 @@ test "artifact graph expansion shares authorization with ranked lists and final 
     }
 }
 
+test "artifact graph expansion retains earlier traversal grants through chained ranked inputs" {
+    const Probe = struct {
+        revoke: bool = false,
+        fn authorize(ctx: ?*const anyopaque, _: std.mem.Allocator, table: []const u8) !db_mod.types.GraphTableReadAuthorization {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return .{ .allowed = !(self.revoke and std.mem.eql(u8, table, "earlier")) };
+        }
+    };
+    const a = std.testing.allocator;
+    var probe = Probe{};
+    const req = db_mod.types.SearchRequest{ .graph_table_read_authorizer = .{ .ctx = &probe, .authorize_table = Probe.authorize } };
+    var targets = query_authorization.ForeignReads.init(a, req.graph_table_read_authorizer);
+    defer targets.deinit();
+    for ([_][]const u8{ "earlier", "latest" }) |table| {
+        var attempt = query_authorization.ForeignReads.init(a, targets.authorizer());
+        defer attempt.deinit();
+        var target = try attempt.authorizer().?.authorize(a, table);
+        defer target.deinit(a);
+        try checkFusionInputs(a, &req, &targets);
+    }
+    probe.revoke = true;
+    try std.testing.expectError(error.Forbidden, checkFusionInputs(a, &req, &targets));
+}
+
 test "artifact graph expansion checks live access around ranked and hydration fanout" {
     const Probe = struct {
         calls: usize = 0,
@@ -785,6 +870,7 @@ test "artifact graph expansion pins membership and stored hits to the ranked sha
             try fixture.expectInherited(self.parent.*, req, self.revoked, self.parent.filter_query_json);
             try std.testing.expect(req.filter_doc_ids_positive and req.filter_doc_ids.len == 1);
             try std.testing.expectEqualStrings("visible", req.filter_doc_ids[0]);
+            if (!req.include_stored) try std.testing.expect(!req.include_all_fields and req.fields.len == 0);
 
             const id = try alloc.dupe(u8, "visible");
             errdefer alloc.free(id);

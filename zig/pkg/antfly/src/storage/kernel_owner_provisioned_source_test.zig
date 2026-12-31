@@ -1304,7 +1304,7 @@ test "native index owner adapter executes fresh permission stages and recovers r
         completed: bool = false,
         completion_writes: usize = 0,
         lose_completion_reply: bool = true,
-        cleanup_ack: ?publication.Ack = null,
+        cleanup_proof: ?publication.StoredProof = null,
         cleanup_acks: usize = 0,
         release_acks: usize = 0,
         cancellation_status_reads: usize = 0,
@@ -1341,9 +1341,9 @@ test "native index owner adapter executes fresh permission stages and recovers r
                     self.value.owner = update.owner;
                     self.value.owner.attestations[@backingInt(ack.signed.receipt.action)] = try ack.signed.commitment();
                     if (ack.signed.receipt.action == .canceled) {
-                        self.cleanup_ack = ack;
+                        self.cleanup_proof = try ack.storedProof();
                         self.cleanup_acks += @intFromBool(update.changed);
-                        self.value.cancellation_release = .{ .canceled = ack.cancellation.?.record, .cleanup_proof = ack.signed.proof, .decision_digest = try publication.cancellationReleaseDecisionDigest(self.value.metadata_group_id, self.value.metadata_incarnation, self.value.head) };
+                        self.value.cancellation_release = .{ .canceled = ack.cancellation.?.record, .cleanup_proof = ack.signed.proof, .predecessor_pq = ack.signed.mldsa87, .decision_digest = try publication.cancellationReleaseDecisionDigest(self.value.metadata_group_id, self.value.metadata_incarnation, self.value.head) };
                         if (self.lose_cleanup_ack_reply) {
                             self.lose_cleanup_ack_reply = false;
                             return error.MetadataMutationOutcomeUnknown;
@@ -1424,7 +1424,12 @@ test "native index owner adapter executes fresh permission stages and recovers r
             self.calls += 1;
             var result = try execution.step(a, self.owners, self.metadata, table, value, context);
             errdefer result.deinit();
-            if (result.needsSigning()) try result.signNative(self.signing_root, 2, 3, 4);
+            if (result.needsSigning()) {
+                if (result == .canceling) {
+                    const pq = try @import("../metadata/consensus_proof_fixture.zig").signer(self.signing_root);
+                    try result.signNativeHybrid(value, self.signing_root, 2, 3, 4, &pq);
+                } else try result.signNative(self.signing_root, 2, 3, 4);
+            }
             if (result == .canceling) {
                 const encoded = try std.json.Stringify.valueAlloc(a, try result.response(), .{});
                 defer a.free(encoded);
@@ -1916,6 +1921,8 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expectEqualSlices(u8, &metadata.value.dispatch.?.native_inputs_digest, &completed.outcome.value.record.?.binding.inputs_digest);
         try std.testing.expectEqual(metadata.value.dispatch.?.native_claim_allocation, completed.outcome.value.record.?.cleanup.claim_allocation);
         try std.testing.expect(!std.mem.eql(u8, &metadata.value.dispatch.?.native_schema_digest, &metadata.value.dispatch.?.table_guard.owner.schema_digest));
+        const cleanup_signer = try @import("../metadata/consensus_proof_fixture.zig").signer(signing_root);
+        metadata.value.native_signing.?.ack_pq_key_id = cleanup_signer.key_id;
         var checkpoint_request = request;
         checkpoint_request.operation = .cancel_complete;
         var signing_completion = try execution.step(alloc, &owners, &metadata, plan.before.name, checkpoint_request, .{});
@@ -1925,22 +1932,22 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expect(value.needsSigning());
         try std.testing.expectEqual(@as(?publication.Ack, null), try value.ack());
         value.root_generation += 1;
-        try std.testing.expectError(error.IndexOwnerReceiptChanged, signing_completion.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, signing_completion.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer));
         value.root_generation -= 1;
         const retained_receipt = value.outcome.value.receipt;
         value.outcome.value.replication_pending = true;
         value.outcome.value.error_name = "ReplicationOutboxPending";
         value.outcome.value.receipt = null;
         try std.testing.expect(!value.needsSigning());
-        try std.testing.expectError(error.NativeIndexSigningUnavailable, signing_completion.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.NativeIndexSigningUnavailable, signing_completion.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer));
         value.outcome.value.replication_pending = false;
         value.outcome.value.error_name = null;
         value.outcome.value.receipt = retained_receipt;
-        try signing_completion.signNative(signing_root, 2, 3, 4);
+        try signing_completion.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer);
         const cleanup_ack = (try value.ack()).?;
         try cleanup_ack.validate();
         try std.testing.expectEqualDeep(completed.outcome.value.record.?, cleanup_ack.cancellation.?.record);
-        const retained_proof = try publication.StoredProof.encode(cleanup_ack.signed, null, null, cleanup_ack.cancellation, null);
+        const retained_proof = try cleanup_ack.storedProof();
         try std.testing.expectEqualDeep(cleanup_ack.cancellation, (try publication.StoredProof.decode(alloc, retained_proof.slice())).cancellation);
         var signing_failure = try execution.cancelCompletionStep(alloc, &owners, &metadata, plan.before.name, cancel_request, .{});
         defer signing_failure.deinit();
@@ -1998,13 +2005,13 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expect(terminal.needsSigning());
         try std.testing.expectEqual(@as(?publication.Ack, null), try terminal.ack());
         terminal.pinned_root_generation += 1;
-        try std.testing.expectError(error.IndexOwnerReceiptChanged, receiving_release.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, receiving_release.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer));
         terminal.pinned_root_generation -= 1;
-        try receiving_release.signNative(signing_root, 2, 3, 4);
+        try receiving_release.signNativeHybrid(checkpoint_request, signing_root, 2, 3, 4, &cleanup_signer);
         const release_ack = (try terminal.ack()).?;
         try release_ack.validate();
         try std.testing.expect(release_ack.cancellation == null);
-        try publication.requireCancellationReleaseReceipt(metadata.value.metadata_group_id, metadata.value.metadata_incarnation, metadata.value.head, metadata.value.owner, try publication.StoredProof.decode(alloc, retained_proof.slice()), release_ack.signed, null);
+        try publication.requireCancellationReleaseReceipt(metadata.value.metadata_group_id, metadata.value.metadata_incarnation, metadata.value.head, metadata.value.owner, try publication.StoredProof.decode(alloc, metadata.cleanup_proof.?.slice()), release_ack.signed, null);
         for (0..100) |_| {
             const before = transport.calls;
             _ = try cancellation_scheduler.step(std.testing.io, alloc, null, &metadata, &local_transport, cancellation_now);
@@ -4710,14 +4717,18 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4), imports.storage_statement_read_fence.RankedRead.rangeDigest("", "m")));
         try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
         const migration = @import("../metadata/storage/statement_activation.zig");
-        const signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root);
+        var signer = migration.StatementSigner{
+            .root = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root),
+            .pq = try imports.storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, root),
+        };
+        defer signer.deinit();
         const range: migration.Range = .{
             .group = 21,
             .shard = 21,
             .range = 21,
             .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", ""),
             .primary_root = held.binding.root,
-            .placement = .{ .node = 1, .store = 2, .replica = 21, .version = 1, .root = signer.root_incarnation },
+            .placement = .{ .node = 1, .store = 2, .replica = 21, .version = 1, .root = signer.root.root_incarnation },
         };
         const intent: migration.Intent = .{ .metadata_group = 1, .table = 7, .incarnation = realm, .generation = 1, .definition = @splat(7), .baseline = 4, .ranges = &.{range} };
         const control = @import("../data/statement_route.zig");
@@ -4779,19 +4790,19 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             try std.testing.expectEqual(T.tick(4), progress.progress.closed);
             try std.testing.expectEqual(1, progress.progress.position.index);
         }
-        const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, signer);
-        try ack.verify(try intent.digest(a), range, signer.public_key);
+        const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, &signer);
+        try ack.verify(try intent.digest(a), range, signer.pin());
         const stored = try parsed.record.encode(a, 21);
         defer a.free(stored);
         const retained = try control.decode(a, 21, stored);
         defer retained.deinit();
         const accepted = try intent.digest(a);
-        const replacement_ack = try migration.Ack.recover(a, intent, accepted, &retained.value, range.placement, held, signer);
-        try replacement_ack.verify(accepted, range, signer.public_key);
-        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.recover(a, intent, accepted, &retained.value, stale, held, signer));
+        const replacement_ack = try migration.Ack.recover(a, intent, accepted, &retained.value, range.placement, held, &signer);
+        try replacement_ack.verify(accepted, range, signer.pin());
+        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.recover(a, intent, accepted, &retained.value, stale, held, &signer));
         var changed_cut = intent;
         changed_cut.definition = @splat(8);
-        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Ack.recover(a, changed_cut, try changed_cut.digest(a), &retained.value, range.placement, held, signer));
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Ack.recover(a, changed_cut, try changed_cut.digest(a), &retained.value, range.placement, held, &signer));
         const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds);
         try std.testing.expectError(error.IncompatibleTimeline, observe(held, @splat(6)));
         try std.testing.expectEqualDeep(installed, try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds));

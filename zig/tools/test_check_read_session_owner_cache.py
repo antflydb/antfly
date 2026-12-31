@@ -37,6 +37,17 @@ def summary():
 
 
 class SessionCacheBuilds(unittest.TestCase):
+    def test_memory_overrides_reach_the_recorded_session_command(self):
+        overrides = "antfly-storage-kernel=11GiB,antfly-runtime-distributed=11GiB"
+        argv = ["--report", "sessions.json", "--strip", "--no-local-inference"]
+        args = cache.parse_args([*argv, "--memory-overrides", overrides])
+        with patch.object(cache.subprocess, "check_output", return_value="fixture"):
+            command = cache.initial_report(args)["command"]
+        flag = f"-Dmemory-overrides={overrides}"
+        self.assertGreater(command.index(flag), command.index("--"))
+        command.remove(flag)
+        self.assertEqual(command, cache.build_command(cache.parse_args(argv)))
+
     def test_local_inference_defaults_to_the_existing_unstripped_configuration(self):
         args = cache.parse_args(["--report", "sessions.json"])
         self.assertTrue(args.local_inference)

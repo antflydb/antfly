@@ -655,6 +655,7 @@ def test_data_inventory_rejects_inconsistent_archived_journal(tmp_path, fault):
     [
         "quepaxa-compaction-snapshot.v1",
         "quepaxa-snapshot-download.v1.partial",
+        "quepaxa-voter-snapshot.partial",
         "quepaxa-learner-source.v1",
         "quepaxa-handoff-archive.v1",
         "node-4-learner.partial",
@@ -666,7 +667,10 @@ def test_orphan_snapshot_without_wal_blocks_collection_and_mount(tmp_path, name)
 
     voter = replica(tmp_path, 4)
     stage = voter[1] / "group-13"
-    if not name.startswith("node-"):
+    if name == "quepaxa-voter-snapshot.partial":
+        # Repair resumes from the voter root, outside any selected generation.
+        stage /= "node-4"
+    elif not name.startswith("node-"):
         stage = stage / "node-4" / ("quepaxa-wal-" + "a" * 32)
         stage.mkdir()
     (stage / name).write_bytes(b"retained envelope")

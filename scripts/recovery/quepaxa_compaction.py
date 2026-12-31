@@ -18,6 +18,7 @@
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -47,14 +48,39 @@ def verify_compaction(
         root, track_payloads=True
     )
     selected = resolve_generation(root, generations)
+    # A private rewrite uses the same reserved name as a published generation.
+    # As for restart, the stopped root must have only the selected directory.
+    # Inspect the pinned walk, including stages that do not have a key yet.
+    selected_key = selected.wal / "directory.key"
+    initial = selected.generation_id is not None and (root / "wal") in generations
+    unselected = sum(
+        1
+        for path in generations
+        if re.fullmatch(r"quepaxa-wal-[0-9a-f]{32}", path.name)
+        and path.parent == root
+        and path != selected.wal.parent
+    )
     if (
         selected.snapshot is None
-        or source != selected.wal / "directory.key"
+        or source != selected_key
+        or initial
+        or unselected
         or envelopes != {source}
         or not required <= envelopes
         or snapshots
     ):
-        raise ValueError("unexpected QuePaxa generation members")
+        # Report only fixed categories and counts. Member names can contain
+        # operator-supplied identifiers and are unbounded in number.
+        raise ValueError(
+            "unexpected QuePaxa generation members "
+            f"(missing_snapshot={selected.snapshot is None}, "
+            f"wrong_source={source != selected_key}, "
+            f"missing_key={selected_key not in envelopes}, "
+            f"initial_wal={initial}, unselected_generations={unselected}, "
+            f"extra_keys={len(envelopes) - int(selected_key in envelopes)}, "
+            f"missing_dependencies={sum(key not in envelopes for key in required)}, "
+            f"raft_snapshot_members={len(snapshots)})"
+        )
     require_transfer_coverage(generations, [selected.snapshot])
     observed.extend(generations.items())
     observed.append(

@@ -116,7 +116,21 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Publication uses the pinned replication contract and the storage outbox.
 // Version 172 lets a synchronous catalog projection release the caller's
 // admission guard as soon as the storage transaction owns the catalog cut.
-pub const abi_version: u32 = 172;
+// Version 173 adds authenticated native return preparation, the
+// checkpoint receipt verifier and explicit snapshot history reclamation.
+// It also binds pending standby acknowledgements to their exact publisher
+// and exposes the managed WAL directory ID independently of wrapping keys.
+// Version 174 carries bounded public key alternatives on retained managed reads.
+// Version 175 carries an optional bounded public ordering on managed range open.
+// Version 176 distinguishes an explicit empty public projection and
+// reports physical work even on an empty or scoring-only page.
+// Version 177 carries the same point-read deadline and cancellation
+// through the synchronous owner call as the caller's read barrier.
+// Version 178 carries the donor and receiver identities to surviving
+// statement producers during ordered merge installation.
+// Version 179 binds those roles to physical replication groups even
+// when the two ranges inherited one document identity namespace.
+pub const abi_version: u32 = 179;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -605,6 +619,13 @@ pub const ManagedFileReadRequest = extern struct {
     decrypt: u8 = 0,
     token: BorrowedBytes,
     key: BorrowedBytes,
+    /// Absolute platform monotonic time. Borrow callbacks only during this
+    /// synchronous read. The probe must stay separate from fallible checks.
+    execution_deadline_ns: u64 = 0,
+    has_execution_deadline: u8 = 0,
+    cancellation_ctx: ?*anyopaque = null,
+    cancellation_fn: ?CancellationCheckFn = null,
+    checkpoint_fn: ?*const fn (?*anyopaque) callconv(.c) Status = null,
 };
 
 pub const ManagedFileReadResult = extern struct {
@@ -636,6 +657,14 @@ pub const ManagedFileRangeRequest = extern struct {
     private_count: u32 = 0,
     conditions: ?[*]const ManagedFileRangeCondition = null,
     condition_count: u32 = 0,
+    public_primary_keys: ?[*]const BorrowedBytes = null,
+    public_primary_key_count: u32 = 0,
+    candidate_column: BorrowedBytes = .{},
+    candidate_count: u16 = 0,
+    candidate_descending: u8 = 0,
+    project_public: u8 = 0,
+    public_columns: ?[*]const BorrowedBytes = null,
+    public_count: u32 = 0,
 };
 
 pub const ManagedFileRangePosition = extern struct {
@@ -661,8 +690,15 @@ pub const ManagedFileRangeRow = extern struct {
     has_private_value: u8 = 0,
 };
 
-/// All row bytes are borrowed for the duration of this callback.
-pub const ManagedFileRangeConsumeFn = *const fn (?*anyopaque, ?[*]const ManagedFileRangeRow, u32, u8) callconv(.c) Status;
+pub const ManagedFileRangeWork = extern struct {
+    records_examined: u32,
+    primary_lookups: u32,
+    public_scores: u32,
+    projected_bytes: u32,
+};
+
+/// All row bytes and work statistics are borrowed for the duration of this callback.
+pub const ManagedFileRangeConsumeFn = *const fn (?*anyopaque, ?[*]const ManagedFileRangeRow, u32, u8, *const ManagedFileRangeWork) callconv(.c) Status;
 
 pub const ManagedFileReadVersion = extern struct {
     present: u8 = 0,
@@ -1164,6 +1200,7 @@ pub const DataApplyProjectionKind = enum(u32) {
     /// after_key=bounded return receipt lookup envelope.
     raft_return_receipt = 13,
     /// Verify the same receipt set and the published native primary.
+    /// Managed transfer hosts require after_key=plan || approved receipt digest.
     verify_native_raft_return = 14,
     /// after_sequence=cut, after_key=approved import origin.
     verify_native_raft_import = 15,
@@ -1176,6 +1213,39 @@ pub const DataApplyProjectionKind = enum(u32) {
     check_statement_successor = 19,
     /// Recheck the exact retained entry and return its validated split lineage.
     statement_predecessor = 20,
+    /// The two borrowed ranges carry the bounded ciphertext and its
+    /// witness. after_sequence is the cut, after_key the approval metadata.
+    prepare_native_return = 21,
+    /// Recheck a staged image against cut, term and
+    /// after_key=plan || approved receipt digest.
+    verify_staged_native_return = 22,
+    /// after_sequence=accepted compact index, through_sequence=snapshot index.
+    compact_snapshot_history = 23,
+};
+
+/// The former reserved word selects the verified directory policy. Ordinary
+/// snapshots leave the cut, plan and expected receipts zero.
+pub const DataApplyCheckpointKind = enum(u32) {
+    native_return = 0,
+    directory = 1,
+    _,
+};
+
+/// Borrowed synchronously while checking a protected Raft checkpoint.
+/// The reader reports EOF with zero and failure with a count above capacity.
+pub const DataApplyReturnCheckpoint = extern struct {
+    version: u32 = abi_version,
+    kind: DataApplyCheckpointKind = .native_return,
+    group_id: u64,
+    cut: u64,
+    plan: [32]u8,
+    expected_receipts: [32]u8,
+    index: u64,
+    term: u64,
+    payload_len: u64,
+    manifest: BorrowedBytes,
+    context: ?*anyopaque,
+    read: ?*const fn (?*anyopaque, [*]u8, usize) callconv(.c) usize,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.
@@ -1818,7 +1888,7 @@ pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, req
 
 pub const StatementProgressRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, _ } = .binding,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, history_probe, _ } = .binding,
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
     lineage: [16]u8 = @splat(0),
@@ -1852,6 +1922,7 @@ pub const StatementParentResult = extern struct {
     plan: [32]u8 = @splat(0),
     bounds: [32]u8 = @splat(0),
     copy: [32]u8 = @splat(0),
+    drain: [16]u8 = @splat(0),
 };
 
 /// Internal Raft apply boundary. The host authenticates the complete
@@ -1863,9 +1934,22 @@ pub const StatementSuccessorRequest = extern struct {
     retained: u32 = 0,
     parents: [2]Parent = @splat(.{}),
     copy: Copy = .{},
+    producer: Producer = .{},
+
     // Present only for the source. An empty end means an unbounded parent.
     split_key: BorrowedBytes = .{},
     original_end: BorrowedBytes = .{},
+
+    pub const Producer = extern struct {
+        transition: u64 = 0,
+        table: u64 = 0,
+        donor_group: u64 = 0,
+        receiver_group: u64 = 0,
+        donor_shard: u64 = 0,
+        donor_range: u64 = 0,
+        receiver_shard: u64 = 0,
+        receiver_range: u64 = 0,
+    };
 
     pub const Parent = extern struct {
         domain: [16]u8 = @splat(0),
@@ -3312,6 +3396,7 @@ pub extern fn antfly_data_apply_store_raft_batch_protocol_version(
     out_version: *u16,
 ) callconv(.c) Status;
 
+pub extern fn antfly_data_apply_verify_return_checkpoint(store: ?*anyopaque, request: *const DataApplyReturnCheckpoint) callconv(.c) Status;
 /// Read the batch floor and legacy admission in one storage transaction.
 /// A zero admission byte forbids an ordinary proposal at this prefix.
 pub extern fn antfly_data_apply_store_legacy_batch_admission(
@@ -3918,6 +4003,13 @@ pub extern fn antfly_storage_wal_read(
 pub extern fn antfly_storage_wal_stats_snapshot(
     wal: ?*anyopaque,
     out_stats: *WalStats,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_wal_directory_store_id(
+    handle: ?*anyopaque,
+    version: u32,
+    present: *u8,
+    store_id: *[16]u8,
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_wal_last_lsn(

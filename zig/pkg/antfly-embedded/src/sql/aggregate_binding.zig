@@ -41,6 +41,63 @@ pub const Bound = struct {
     collections: []const Collection = &.{},
     collection_slots: []const ?usize = &.{},
     collection_rowwise: bool = false,
+
+    fn inputProgram(self: *const Bound, ordinal: usize) ?*const scalar.Program {
+        if (ordinal >= self.input.projections.len) return null;
+        return if (self.input.projections[ordinal]) |*p| p else null;
+    }
+
+    // If the condition fails (including UNKNOWN), the CASE yields NULL.
+    // Only reducers that ignore NULL may omit that input row. This is a
+    // borrowed instruction prefix for access planning, never a replacement
+    // for the original projection or its authorization requirements.
+    fn conditionalInput(self: *const Bound, i: usize) ?scalar.Program {
+        switch (self.specs[i].kind) {
+            .count, .sum, .avg, .min, .max, .bool_and, .bool_or => {},
+            .array_agg, .pattern_set => return null,
+        }
+        const input = self.inputProgram(self.inputs[i] orelse return null) orelse return null;
+        if (input.root >= input.instructions.len or input.externalEffects()) return null;
+        const op = input.instructions[input.root].operation;
+        if (op != .case_when or op.case_when.branches.len != 1) return null;
+        if (op.case_when.otherwise) |slot| {
+            if (slot >= input.root) return null;
+            const fallback = input.instructions[slot].operation;
+            if (fallback != .literal or fallback.literal != .null) return null;
+        }
+        const root = op.case_when.branches[0].condition;
+        if (root >= input.root or input.instructions[root].type.kind != .boolean) return null;
+        var guard = input.*;
+        guard.instructions = input.instructions[0 .. root + 1];
+        guard.root = root;
+        guard.output_type = guard.instructions[root].type;
+        return guard;
+    }
+
+    /// A global reduction may omit rows that cannot contribute to *any*
+    /// reducer. Grouped reductions still need those rows to create groups.
+    /// Compare bound programs (including parameter identity). The owner
+    /// must independently prove it can evaluate the whole predicate and
+    /// can apply it alongside any WHERE condition before opening values.
+    /// The returned view borrows the bound statement. Do not deinit it.
+    pub fn commonInputFilter(self: *const Bound) ?scalar.Program {
+        if (self.group_count != 0 or self.filters.len == 0 or
+            self.filters.len != self.specs.len or self.inputs.len != self.specs.len or
+            self.ordered.len != 0 or self.collections.len != 0) return null;
+        var shared: ?scalar.Program = null;
+        for (self.filters, 0..) |slot, i| {
+            const guard = if (slot) |index|
+                (self.inputProgram(index) orelse return null).*
+            else
+                self.conditionalInput(i) orelse return null;
+            if (shared) |*first| {
+                if (first.instructions.ptr != guard.instructions.ptr or first.root != guard.root) {
+                    if (!@import("typed_kernel.zig").sameProgram(first, &guard)) return null;
+                }
+            } else shared = guard;
+        }
+        return shared;
+    }
 };
 
 pub fn functionName(name: []const u8) []const u8 {
@@ -430,6 +487,37 @@ pub fn bindWithSettings(alloc: Allocator, table: ?catalog.Table, statement: ast.
     return bindWithInvocation(alloc, table, statement, parameters, settings, null);
 }
 
+/// GROUP BY positions refer to output expressions. An unqualified name
+/// prefers an input column and falls back to an unambiguous output alias.
+/// Binding and input protection must consume the same expression.
+pub fn groupingProjection(group: *const ast.Scalar, columns: []const ast.Projection, table: ?*const catalog.Table) !?usize {
+    if (group.* == .literal and group.literal == .integer) {
+        const index = std.math.cast(usize, group.literal.integer) orelse return error.SqlGroupingError;
+        if (index == 0 or index > columns.len) return error.SqlGroupingError;
+        return index - 1;
+    }
+    if (group.* != .column) return null;
+    if (table) |source| {
+        if (source.column(group.column)) |_| {
+            return null;
+        } else |err| {
+            if (err != error.UndefinedColumn) return err;
+        }
+    }
+    var match: ?usize = null;
+    for (columns, 0..) |projection, index| {
+        if (!std.mem.eql(u8, projection.alias orelse projection.field, group.column)) continue;
+        if (match) |prior| {
+            const previous = columns[prior];
+            const left = ast.Scalar{ .column = previous.field };
+            const right = ast.Scalar{ .column = projection.field };
+            if (!same(previous.expression orelse &left, projection.expression orelse &right)) return error.AmbiguousSqlColumn;
+        }
+        match = index;
+    }
+    return match;
+}
+
 pub fn bindWithInvocation(alloc: Allocator, table: ?catalog.Table, statement: ast.Select, parameters: []?ast.ColumnType, settings: ?*const @import("setting_catalog.zig").View, invocation: ?*@import("parameter_binding.zig").Invocation) !Bound {
     const bind_limits = scalar.BindLimits{ .invocation = invocation };
     if (statement.columns.len == 0) return error.SqlGroupingError;
@@ -438,25 +526,8 @@ pub fn bindWithInvocation(alloc: Allocator, table: ?catalog.Table, statement: as
     for (statement.columns, projection_nodes) |projection, *node| node.* = projection.expression orelse try builder.node(.{ .column = projection.field });
     const groups = try alloc.alloc(*const ast.Scalar, statement.group_by.len);
     for (statement.group_by, groups) |group, *out| {
-        out.* = group;
-        if (group.* == .literal and group.literal == .integer) {
-            const index = std.math.cast(usize, group.literal.integer) orelse return error.SqlGroupingError;
-            if (index == 0 or index > projection_nodes.len) return error.SqlGroupingError;
-            out.* = projection_nodes[index - 1];
-        } else if (group.* == .column) {
-            const source_exists = if (table) |definition| blk: {
-                _ = definition.column(group.column) catch break :blk false;
-                break :blk true;
-            } else false;
-            if (!source_exists) {
-                var match: ?*const ast.Scalar = null;
-                for (statement.columns, projection_nodes) |projection, node| if (std.mem.eql(u8, projection.alias orelse projection.field, group.column)) {
-                    if (match) |previous| if (!same(previous, node)) return error.AmbiguousSqlColumn;
-                    match = node;
-                };
-                if (match) |node| out.* = node;
-            }
-        }
+        const projection = try groupingProjection(group, statement.columns, if (table) |*source| source else null);
+        out.* = if (projection) |index| projection_nodes[index] else group;
         if (contains(out.*)) return error.SqlGroupingError;
         try builder.arguments.append(alloc, .{ .expression = out.* });
     }
@@ -754,15 +825,22 @@ pub fn bindWithInvocation(alloc: Allocator, table: ?catalog.Table, statement: as
 /// and unused sorted streams disappear. GROUP BY/HAVING/order still own rows.
 pub fn project(alloc: Allocator, source: *const Bound, needed: []const bool) !Bound {
     if (needed.len != source.outputs.len) return error.InvalidSqlBackendResponse;
-    if (for (needed) |value| {
-        if (!value) break false;
-    } else true) return source.*;
-    var result = source.*;
+    if (std.mem.allEqual(bool, needed, true)) return source.*;
     const visible = try alloc.dupe(bool, needed);
+    defer alloc.free(visible);
+    return projectDemand(alloc, source, visible);
+}
+
+/// Complete the planner's mask in place so replay, costing and execution
+/// agree on which values the producer materializes for ORDER BY.
+pub fn projectDemand(alloc: Allocator, source: *const Bound, visible: []bool) !Bound {
+    if (visible.len != source.outputs.len) return error.InvalidSqlBackendResponse;
     for (source.order_outputs) |slot| if (slot) |index| {
         if (index >= visible.len) return error.InvalidSqlBackendResponse;
         visible[index] = true;
     };
+    if (std.mem.allEqual(bool, visible, true)) return source.*;
+    var result = source.*;
     const used = try alloc.alloc(bool, source.specs.len);
     @memset(used, false);
     const Mark = struct {
@@ -783,9 +861,7 @@ pub fn project(alloc: Allocator, source: *const Bound, needed: []const bool) !Bo
     if (source.having) |*program| Mark.program(used, source.group_count, program);
     const outputs = try alloc.dupe(scalar.Program, source.outputs);
     for (outputs, visible) |*program, live| if (!live) {
-        const instructions = try alloc.alloc(scalar.Instruction, 1);
-        instructions[0] = .{ .type = program.output_type, .operation = .{ .literal = .null } };
-        program.* = .{ .arena = program.arena, .instructions = instructions, .root = 0, .output_type = program.output_type, .parameter_types = program.parameter_types, .parameter_descriptors = program.parameter_descriptors, .required_columns = &.{}, .settings = program.settings, .invocation = program.invocation };
+        program.* = try program.nullOutput(alloc);
     };
     result.outputs = outputs;
     const specs = try alloc.dupe(operators.AggregateSpec, source.specs);

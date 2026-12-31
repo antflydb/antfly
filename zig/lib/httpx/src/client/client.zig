@@ -255,6 +255,10 @@ pub const ClientConfig = struct {
     tls_ca_file: ?[]const u8 = null,
     /// Fixed when the connection pools are created. Initialize a new client to change policy.
     tls_key_exchange: @FieldType(TlsConfig, "key_exchange_policy") = .hybrid_on_tls,
+    /// Raise the handshake minimum for HTTPS in mixed deployments. Only
+    /// tls_key_exchange decides whether an explicit HTTP URL is permitted.
+    /// Both settings are immutable for the lifetime of a connection pool.
+    https_profile: enum { inherit, mlkem1024_mldsa87 } = .inherit,
     tls_handshake_observer: @FieldType(TlsConfig, "handshake_observer") = null,
     /// Enable HTTP/2 via "prior knowledge" mode (RFC 7540 §3.4).
     /// The client sends the h2 preface directly without ALPN negotiation.
@@ -295,6 +299,13 @@ pub const ClientConfig = struct {
     /// Total time for the PING writer lock, frame write and ACK (ms).
     /// Similar to Go's http2.Transport.PingTimeout. Only used when read_idle_timeout > 0.
     h2_ping_timeout_ms: u64 = 15_000,
+
+    fn handshakePolicy(self: *const ClientConfig) @FieldType(TlsConfig, "key_exchange_policy") {
+        return switch (self.https_profile) {
+            .inherit => self.tls_key_exchange,
+            .mlkem1024_mldsa87 => .require_mlkem1024_mldsa87,
+        };
+    }
 };
 
 /// Per-request options.
@@ -1301,6 +1312,8 @@ pub const Client = struct {
     cookie_mutex: Io.Mutex = Io.Mutex.init,
     pool: ConnectionPool,
     tls_pool: TlsPool,
+    initial_key_exchange: @FieldType(ClientConfig, "tls_key_exchange"),
+    initial_https_profile: @FieldType(ClientConfig, "https_profile"),
     /// Cached HTTP/2 connections keyed by "host:port".
     h2_conns: std.StringHashMapUnmanaged(*H2PoolEntry) = .{},
     /// Protects h2_conns from concurrent fiber access during connection
@@ -1346,10 +1359,12 @@ pub const Client = struct {
             .config = config,
             .connection_slots = .{ .io = io, .limit = config.pool_max_connections },
             .pool = ConnectionPool.initWithConfig(allocator, io, pool_cfg, .{ .address_filter = config.address_filter }),
+            .initial_key_exchange = config.tls_key_exchange,
+            .initial_https_profile = config.https_profile,
             .tls_pool = TlsPool.initWithConfig(allocator, io, pool_cfg, .{
                 .verify_ssl = config.verify_ssl,
                 .ca_file = config.tls_ca_file,
-                .key_exchange_policy = config.tls_key_exchange,
+                .key_exchange_policy = config.handshakePolicy(),
                 .handshake_observer = config.tls_handshake_observer,
                 .address_filter = config.address_filter,
             }),
@@ -2336,8 +2351,10 @@ pub const Client = struct {
     }
 
     fn checkKeyExchangePolicy(self: *const Self, is_tls: bool) !void {
-        const policy = self.tls_pool.context.key_exchange_policy;
-        if (self.config.tls_key_exchange != policy or (policy.requiresTls() and !is_tls))
+        if (self.config.tls_key_exchange != self.initial_key_exchange or
+            self.config.https_profile != self.initial_https_profile or
+            self.config.handshakePolicy() != self.tls_pool.context.key_exchange_policy or
+            (self.initial_key_exchange.requiresTls() and !is_tls))
             return error.TlsKeyExchangePolicyMismatch;
     }
 
@@ -2699,7 +2716,7 @@ pub const Client = struct {
     fn executeOnNewTls(self: *Self, socket: *Socket, host: []const u8, req: *Request, deadline_ms: ?i64) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
-        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.key_exchange_policy = self.tls_pool.context.key_exchange_policy;
         tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
@@ -2720,7 +2737,7 @@ pub const Client = struct {
     ) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
-        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.key_exchange_policy = self.tls_pool.context.key_exchange_policy;
         tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
@@ -2864,7 +2881,7 @@ pub const Client = struct {
         if (is_tls) {
             var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
             tls_cfg.ca_file = self.config.tls_ca_file;
-            tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+            tls_cfg.key_exchange_policy = self.tls_pool.context.key_exchange_policy;
             tls_cfg.handshake_observer = self.config.tls_handshake_observer;
             tls_cfg.alpn_protocols = &.{}; // Explicit HTTP/2 prior knowledge.
             entry.session = TlsSession.init(tls_cfg, self.io);
@@ -6314,6 +6331,27 @@ test "TLS client refuses policy edits on a running connection pool" {
     try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("https://localhost", .{}));
 }
 
+test "TLS mixed peer profile strengthens HTTPS without changing scheme admission" {
+    var mixed = Client.initWithConfig(std.testing.allocator, std.testing.io, .{ .https_profile = .mlkem1024_mldsa87 });
+    defer mixed.deinit();
+    try mixed.checkKeyExchangePolicy(false);
+    try mixed.checkKeyExchangePolicy(true);
+    try std.testing.expectEqual(.require_mlkem1024_mldsa87, mixed.tls_pool.context.key_exchange_policy);
+    try std.testing.expectError(error.UnsafeRedirect, mixed.resolveRedirectUrl(try Uri.parse("https://localhost/"), "http://localhost/"));
+    mixed.config.https_profile = .inherit;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, mixed.checkKeyExchangePolicy(true));
+
+    var strict = Client.initWithConfig(std.testing.allocator, std.testing.io, .{
+        .tls_key_exchange = .require_hybrid,
+        .https_profile = .mlkem1024_mldsa87,
+    });
+    defer strict.deinit();
+    try strict.checkKeyExchangePolicy(true);
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.checkKeyExchangePolicy(false));
+    strict.config.tls_key_exchange = .hybrid_on_tls;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.checkKeyExchangePolicy(false));
+}
+
 test "TLS PQ policy enforces the selected group against OpenSSL" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -6436,9 +6474,13 @@ test "TLS requires ML-DSA-87 authentication and ML-KEM-1024 against OpenSSL" {
         trust: []const u8 = "pq-ca.pem",
         failure: ?anyerror = null,
         verify_ssl: bool = true,
+        mixed: bool = false,
     };
     for ([_]Case{
         .{},
+        .{ .mixed = true },
+        .{ .mixed = true, .group = "X25519MLKEM768", .failure = error.TlsAlert },
+        .{ .mixed = true, .leaf = "classical.pem", .key = "classical.key", .trust = "classical.pem", .failure = error.TlsAlert },
         .{ .group = "X25519MLKEM768", .failure = error.TlsAlert },
         .{ .leaf = "classical.pem", .key = "classical.key", .trust = "classical.pem", .failure = error.TlsAlert },
         .{ .leaf = "classical-issued.pem", .trust = "classical.pem", .failure = error.TlsAuthenticationPolicyMismatch },
@@ -6460,7 +6502,9 @@ test "TLS requires ML-DSA-87 authentication and ML-KEM-1024 against OpenSSL" {
         });
         defer child.kill(io);
         var client = Client.initWithConfig(alloc, io, .{
-            .tls_key_exchange = .require_mlkem1024_mldsa87,
+            .tls_key_exchange = if (case.mixed) .hybrid_on_tls else .require_mlkem1024_mldsa87,
+            .https_profile = if (case.mixed) .mlkem1024_mldsa87 else .inherit,
+            .keep_alive = !case.mixed,
             .tls_ca_file = ca_path,
             .verify_ssl = case.verify_ssl,
             .retry_policy = .{ .max_retries = 0 },

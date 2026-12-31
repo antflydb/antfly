@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import stat
 import subprocess
@@ -19,6 +20,7 @@ from voter_resources import APPEND_SYNC_TRACE
 HARNESS = Path(__file__).with_name("hosted_catalog_recovery.py").resolve()
 PROFILES = (
     "steady",
+    "row_lifecycle",
     "contended",
     "catalog_concurrent",
     "metadata_crash",
@@ -28,6 +30,12 @@ PROFILES = (
 
 
 METADATA_FAULTS = ("metadata_crash", "catalog_concurrent_crash")
+LIFECYCLE_LATENCIES = {
+    "inserts": "insert_p99_ms",
+    "deletes": "delete_p99_ms",
+    "reads_after_insert": "read_after_insert_p99_ms",
+    "reads_after_delete": "read_after_delete_p99_ms",
+}
 
 
 def digest(binary):
@@ -82,6 +90,8 @@ def arguments(binary, engine, profile, pairs=25, payload_bytes=0):
     ]
     if profile == "contended":
         args.append("--mixed-contended")
+    elif profile == "row_lifecycle":
+        args.append("--mixed-row-lifecycle")
     if profile in METADATA_FAULTS:
         args.append("--mixed-metadata-crash")
     return args
@@ -122,6 +132,27 @@ def verify_append_sync(samples, profile):
             != samples["data"][field] + samples["metadata"][field]
         ):
             raise ValueError(f"Inconsistent cluster {field}")
+
+
+def verify_row_lifecycle(measured, data, operations):
+    """Require an acknowledged insert and delete and both read probes per update."""
+    if (
+        measured.get("row_lifecycle") is not True
+        or data.get("verified_deleted_documents") != measured["clients"]
+    ):
+        raise ValueError("Missing cold verification of deleted documents")
+
+    def valid_ms(value):
+        return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+    for kind in (*LIFECYCLE_LATENCIES, "updates", "strong_reads"):
+        sample = measured.get(kind)
+        if not isinstance(sample, dict) or sample.get("count") != operations:
+            raise ValueError(f"Incomplete lifecycle sample for {kind}")
+        if not valid_ms(sample.get("p99_ms")):
+            raise ValueError(f"Invalid lifecycle p99 for {kind}")
+    if not valid_ms(measured.get("longest_write_ack_gap_ms")):
+        raise ValueError("Missing lifecycle write acknowledgement gap")
 
 
 def verify(rows, engine, profile, pairs=25, payload_bytes=0):
@@ -230,6 +261,10 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
             raise ValueError("Metadata fault missed concurrent catalog work")
     data = phase("cold_majority")
     catalog = phase("cold_metadata_majority")
+    if profile == "row_lifecycle":
+        verify_row_lifecycle(measured, data, expected_operations)
+    elif measured.get("row_lifecycle") or LIFECYCLE_LATENCIES.keys() & measured.keys():
+        raise ValueError("Unexpected row lifecycle activity in update workload")
     # Setup creates one additional sequence before the timed workload.
     committed = creates - unconfirmed
     if not (
@@ -375,6 +410,10 @@ def trial_metrics(profile, measured, storage):
             catalog_creates_per_s=measured["catalog_creates"]["operations_per_s"],
             catalog_create_p99_ms=measured["catalog_creates"]["p99_ms"],
         )
+        if profile == "row_lifecycle":
+            metrics["longest_write_ack_gap_ms"] = measured["longest_write_ack_gap_ms"]
+            for kind, name in LIFECYCLE_LATENCIES.items():
+                metrics[name] = measured[kind]["p99_ms"]
         if profile in METADATA_FAULTS:
             metrics.update(
                 ms_to_first_new_update_ack=measured["ms_to_first_new_update_ack"],

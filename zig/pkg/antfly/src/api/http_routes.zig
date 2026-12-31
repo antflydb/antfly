@@ -170,6 +170,10 @@ pub fn isPrivacyFindingsPath(path: []const u8) bool {
     return tablePathWithSuffix(path, "/privacy/findings", false);
 }
 
+pub fn isRelationalRowsQueryPath(path: []const u8) bool {
+    return tablePathWithSuffix(path, Routes.relational_rows_query_suffix, false);
+}
+
 pub fn isDependencyImpactPath(path: []const u8) bool {
     return tablePathWithSuffix(path, "/dependencies/impact", false);
 }
@@ -431,6 +435,7 @@ pub const Routes = struct {
     pub const indexes_marker = "/indexes/";
     pub const graph_metrics_marker = "/graph-metrics/";
     pub const documents_suffix = "/documents";
+    pub const relational_rows_query_suffix = "/rows/query";
     pub const artifacts_suffix = "/artifacts";
     pub const artifact_repair_suffix = "/repair/issues";
     pub const artifact_repair_run_suffix = "/repair/run";
@@ -816,7 +821,7 @@ pub const Routes = struct {
     }
 
     pub fn matchRelationalRowsQuery(path: []const u8) ?TableScan {
-        return matchRelationalRowsPath(path, "/rows/query");
+        return matchRelationalRowsPath(path, relational_rows_query_suffix);
     }
 
     pub fn matchRelationalRowsMutation(path: []const u8) ?TableScan {

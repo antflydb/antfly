@@ -112,7 +112,6 @@ def test_distributed_direct_enrichment_gate(three_by_three_backup_cluster):
             if cluster.backend == "raft":
                 for group in topology[1]:
                     cluster.wait_for_group_leader(group)
-                return None
             (group,) = topology[1]
             return group
 
@@ -388,6 +387,12 @@ def _exercise_direct_enrichment_gate(
     if identified_group is not None:
         replay = call("POST", route, mutation, headers)
         assert replay == outcome, replay
+        changed_requirement = dict(mutation)
+        del changed_requirement["commit_requires"]
+        conflict = client.post(
+            url + route, json=changed_requirement, headers=headers, timeout=30
+        )
+        assert conflict.status_code == 409, conflict.text
         mutation["transforms"][0]["operations"][0]["value"] = 10
         conflict = client.post(url + route, json=mutation, headers=headers, timeout=30)
         assert conflict.status_code == 409, conflict.text

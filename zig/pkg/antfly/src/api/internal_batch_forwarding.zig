@@ -68,6 +68,7 @@ pub const backup_decoder_unavailable_body = "backup decoder unavailable";
 /// Exact internal rejection: the destination was reachable, but validation,
 /// catalog, topology, or storage could not admit this write before proposal.
 /// This is not evidence that its Raft leader route is unreachable.
+pub const producer_unavailable_body = "direct enrichment producer unavailable";
 pub const admission_unavailable_body = "routed raft batch admission unavailable";
 pub const invalid_batch_body = "invalid batch request";
 pub const outcome_unknown_v1 = "unknown-v1";

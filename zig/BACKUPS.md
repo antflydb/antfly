@@ -1032,8 +1032,8 @@ Raft restored them in 22.85 and 22.43 seconds, respectively. QuePaxa
 restored them in 14.92 and 14.86 seconds. Each of the four runs passed
 all 108 local replica reads after cold reopen. Native tests also verify
 cursor recovery and exact timestamps for an individual record larger
-than the page target. The same package passed encrypted portable recovery
-in both directions between Raft and QuePaxa.
+than the page target. Keep the same consensus backend when restoring
+a portable archive. Transitions between Raft and QuePaxa are unsupported.
 
 Larger trials used 64 KiB of seeded input per document. The 768-document
 Raft fixture hit a write deadline while seeding. The 384-document
@@ -1044,9 +1044,8 @@ results. The data runtime now backs off and retries an expired store
 report, preserving the pending observation while the data voter stays
 online. A VoprIo regression verifies the backoff and pending report.
 The stripped package `80149587b027` also passed the restore CLI timeout
-and resume test, a mixed-table QuePaxa restore through coordinator and
-data-voter crashes, and encrypted portable document recovery in both
-directions between Raft and QuePaxa.
+and resume test and a mixed-table QuePaxa restore through coordinator and
+data-voter crashes.
 
 The 768-document QuePaxa rerun on `80149587b027` verified the complete
 source fixture and exported a 67,309,290-byte plaintext archive. All
@@ -1499,10 +1498,24 @@ verification.
   issues no polls. A terminal admission response needs no poll. If a wait
   times out after admission, retain the printed receipt and continue with
   `antfly restore --job-id ID --wait`. A timeout does not cancel the job.
-  After a worker change, each observation must still match the admitted
-  job ID, backup ID, scope, table and idempotency key. For a protected
-  native restore the destination policy and signed manifest pins must also
-  match.
+- When a caller supplies an idempotency key, table and cluster admission
+  must return the same key. A missing or different key leaves the outcome
+  uncertain. Reconcile the original request before making another submission.
+  Later observations must match the admitted job ID, creation time, backup
+  ID, scope, table and key, even after a worker change. A new admission can
+  reuse a job ID after expiration. Its creation time distinguishes it from
+  the original job. Protected native restores also pin the destination
+  policy and signed manifest.
+- For a `503` with `admission_outcome=unknown`, CLI diagnostics preserve
+  the validated `job_id` so you can check whether the restore was admitted.
+  For a `409` with `code=backup_outcome_ambiguous`, check the reported
+  `backup_id` and `artifact_backup_id` against the backup inventory before
+  retrying. The CLI only forwards validated identifiers from these receipts.
+- A detached wait pins the first valid job it reads. From the first GET
+  onward, it retries 408, 429, 502, 503 and 504 within the same deadline.
+  It also tolerates up to five consecutive 404 or 500 responses during
+  handoff. A lookup without `--wait` or `--wait-timeout` makes one GET.
+  Neither path repeats the restore submission.
 - Restore status uses one authoritative job record for both authorization and
   the response. If the replicated job store is temporarily unavailable,
   status returns `503` with `Retry-After`. Continue observing the same job ID
@@ -1745,6 +1758,17 @@ over `file://`, `s3://`, `gs://`, and `az://`:
 - restore modes (`fail_if_exists`, `skip_if_exists`, `overwrite`) follow the
   Go cluster contract
 - unsupported table layouts fail per-table instead of restoring
+
+Cluster backup admission and maintenance share a repository reservation.
+On remote storage, release writes a fresh vacancy marker conditional on the
+observed object revision. A later writer can claim that vacancy once.
+On a filesystem the publication lock protects the same transition.
+
+When a committed manifest belongs to a different attempt, reconciliation
+records the conflicting journal in quarantine before retiring its cleanup
+fence. A canceled pass can resume by verifying the quarantined journal.
+A legacy cleanup name can locate an attempt, but cannot authorize releasing
+a newer fence. An active publisher retains its lease until expiry.
 
 ## Object Store Backends
 

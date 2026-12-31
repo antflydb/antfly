@@ -140,8 +140,30 @@ pub const Checkpoint = struct {
     durable: bool = true,
 };
 
+/// Expectations survive the scenario callback, including injected failures.
+/// Release their storage only after checking this particular replay. Each
+/// concurrent simulation owns its own list and backing memory.
+pub const Checkpoints = struct {
+    arena: std.heap.ArenaAllocator,
+    list: std.ArrayListUnmanaged(Checkpoint) = .empty,
+
+    fn init(allocator: Allocator) Checkpoints {
+        return .{ .arena = .init(allocator) };
+    }
+
+    pub fn append(self: *Checkpoints, checkpoint: Checkpoint) !void {
+        try self.list.append(self.arena.allocator(), checkpoint);
+    }
+
+    fn deinit(self: *Checkpoints) void {
+        self.arena.deinit();
+    }
+};
+
 pub const Scenario = struct {
     name: []const u8,
+    /// Optional diagnostic for a single specific post-injection failure.
+    fault_diagnostic: ?*const fn (buffer: []u8, path: []const u8) anyerror![]const u8 = null,
     search_index: []const u8 = "",
     search_field: []const u8 = "",
     /// Runs the scenario's writes against a fresh database at `path` using
@@ -149,7 +171,7 @@ pub const Scenario = struct {
     /// attempting each mutating call (so the checkpoint for an interrupted
     /// call is still recorded) and must propagate every error, including
     /// the shim's injected crash error, to the caller.
-    run: *const fn (allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void,
+    run: *const fn (allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void,
     /// True if `run` opens the database through `db_mod.DB` (full-text /
     /// SQL visible); false if it talks to `native.NativeFile` directly.
     via_db: bool = false,
@@ -291,11 +313,11 @@ pub fn runCrashSweep(allocator: Allocator, scenario: Scenario, opts: SweepOption
         const sim = try sim_io.SimIo.init(allocator, std.testing.io);
         defer sim.deinit();
         sim.setRunLabel(scenario.name);
-        var checkpoints = std.ArrayListUnmanaged(Checkpoint).empty;
-        defer checkpoints.deinit(allocator);
+        var checkpoints = Checkpoints.init(allocator);
+        defer checkpoints.deinit();
         try scenario.run(allocator, path, sim.io(), &checkpoints);
         report.total_barriers = sim.barrierCount();
-        if (try checkInvariants(allocator, scenario, path, null, checkpoints.items)) |f| try report.failures.append(allocator, f);
+        if (try checkInvariants(allocator, scenario, path, null, checkpoints.list.items)) |f| try report.failures.append(allocator, f);
     }
 
     if (report.total_barriers == 0) return report;
@@ -513,15 +535,22 @@ fn runOneCrash(allocator: Allocator, scenario: Scenario, real_io: std.Io, barrie
     sim.setRunLabel(label);
     sim.setCrashPlan(.{ .at_barrier = barrier_seq, .when = when, .power_loss = power_loss });
 
-    var checkpoints = std.ArrayListUnmanaged(Checkpoint).empty;
-    defer checkpoints.deinit(allocator);
+    var checkpoints = Checkpoints.init(allocator);
+    defer checkpoints.deinit();
 
-    if (scenario.run(allocator, path, sim.io(), &checkpoints)) {
+    const result = blk: {
+        const logs = @import("antfly_test_error_logs");
+        var buf: [512]u8 = undefined;
+        if (scenario.fault_diagnostic) |format| logs.beginFaultLog(&sim.crashed, try format(&buf, path));
+        defer if (scenario.fault_diagnostic != null) logs.endFaultLog();
+        break :blk scenario.run(allocator, path, sim.io(), &checkpoints);
+    };
+    if (result) {
         // This particular (barrier, when) combination never actually
         // crashed the scenario (e.g. it has fewer barriers under this
         // path than the full discovery run). Nothing in flight; check the
         // fully-completed state.
-        return try checkInvariants(allocator, scenario, path, null, checkpoints.items);
+        return try checkInvariants(allocator, scenario, path, null, checkpoints.list.items);
     } else |err| {
         if (!sim.crashed) return err; // a real, non-injected failure: surface it.
         if (power_loss == .drop_unsynced) {
@@ -532,7 +561,7 @@ fn runOneCrash(allocator: Allocator, scenario: Scenario, real_io: std.Io, barrie
         }
         const barrier = sim.crash_barrier orelse Barrier{ .sequence = barrier_seq, .kind = .file_sync, .path = "" };
         const outcome = CrashOutcome{ .barrier = barrier, .when = when, .power_loss = power_loss, .run_err = err };
-        return try checkInvariants(allocator, scenario, path, outcome, checkpoints.items);
+        return try checkInvariants(allocator, scenario, path, outcome, checkpoints.list.items);
     }
 }
 
@@ -1149,22 +1178,22 @@ fn runRetirementTurn(allocator: Allocator, handle: *DbHandle) !void {
 // Scenarios
 // ---------------------------------------------------------------------
 
-fn runPrimarySingleDoc(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runPrimarySingleDoc(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var file = try native.NativeFile.createWithIo(allocator, io, path, .{});
     defer file.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed-value" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed-value" }} });
     try file.putDocument("seed", "seed-value");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "primary-doc", .before = null, .after = "primary-value" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "primary-doc", .before = null, .after = "primary-value" }} });
     try file.putDocument("primary-doc", "primary-value");
 }
 
-fn runPrimaryBatch(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runPrimaryBatch(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var file = try native.NativeFile.createWithIo(allocator, io, path, .{});
     defer file.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed-value" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed-value" }} });
     try file.putDocument("seed", "seed-value");
 
     const mutations = [_]native.DocumentMutation{
@@ -1172,7 +1201,7 @@ fn runPrimaryBatch(allocator: Allocator, path: []const u8, io: std.Io, checkpoin
         .{ .key = "batch-b", .value = "value-b" },
         .{ .key = "batch-c", .value = "value-c" },
     };
-    try checkpoints.append(allocator, .{ .expectations = &.{
+    try checkpoints.append(.{ .expectations = &.{
         .{ .key = "batch-a", .before = null, .after = "value-a" },
         .{ .key = "batch-b", .before = null, .after = "value-b" },
         .{ .key = "batch-c", .before = null, .after = "value-c" },
@@ -1180,17 +1209,17 @@ fn runPrimaryBatch(allocator: Allocator, path: []const u8, io: std.Io, checkpoin
     try file.putDocumentBatch(&mutations);
 }
 
-fn runPrimaryUpdateDelete(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runPrimaryUpdateDelete(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var file = try native.NativeFile.createWithIo(allocator, io, path, .{});
     defer file.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "key", .before = null, .after = "v1" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "key", .before = null, .after = "v1" }} });
     try file.putDocument("key", "v1");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "key", .before = "v1", .after = "v2" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "key", .before = "v1", .after = "v2" }} });
     try file.putDocument("key", "v2");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "key", .before = "v2", .after = null }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "key", .before = "v2", .after = null }} });
     try file.deleteDocument("key");
 }
 
@@ -1221,19 +1250,19 @@ fn runPrimaryUpdateDelete(allocator: Allocator, path: []const u8, io: std.Io, ch
 /// foreground `drainRetirement` call already exercises the completion
 /// path for a backlog this small -- no separate `reclaimPages` call or
 /// extra round is needed to reach it.
-fn runRedoIndexedCheckpointReclaim(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runRedoIndexedCheckpointReclaim(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var file = try native.NativeFile.createWithRedoLog(allocator, io, path, .{ .indexed_reclamation = true }, native.NativeFile.default_redo_log_capacity_bytes);
     defer file.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "r-doc-0", .before = null, .after = "r-doc-0-v1" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "r-doc-0", .before = null, .after = "r-doc-0-v1" }} });
     try file.beginTransaction();
     try file.putDocument("r-doc-0", "r-doc-0-v1");
     try file.commitTransaction();
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "r-doc-1", .before = null, .after = "r-doc-1-v1" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "r-doc-1", .before = null, .after = "r-doc-1-v1" }} });
     try file.beginTransaction();
     try file.putDocument("r-doc-1", "r-doc-1-v1");
     try file.commitTransaction();
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "r-doc-2", .before = null, .after = "r-doc-2-v1" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "r-doc-2", .before = null, .after = "r-doc-2-v1" }} });
     try file.beginTransaction();
     try file.putDocument("r-doc-2", "r-doc-2-v1");
     try file.commitTransaction();
@@ -1246,15 +1275,15 @@ fn runRedoIndexedCheckpointReclaim(allocator: Allocator, path: []const u8, io: s
     // these keys again is what gives the *next* checkpoint something to
     // retire (the v1 pages it supersedes), rather than only ever
     // allocating fresh ones.
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "r-doc-0", .before = "r-doc-0-v1", .after = "r-doc-0-v2" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "r-doc-0", .before = "r-doc-0-v1", .after = "r-doc-0-v2" }} });
     try file.beginTransaction();
     try file.putDocument("r-doc-0", "r-doc-0-v2");
     try file.commitTransaction();
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "r-doc-1", .before = "r-doc-1-v1", .after = "r-doc-1-v2" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "r-doc-1", .before = "r-doc-1-v1", .after = "r-doc-1-v2" }} });
     try file.beginTransaction();
     try file.putDocument("r-doc-1", "r-doc-1-v2");
     try file.commitTransaction();
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "r-doc-2", .before = "r-doc-2-v1", .after = "r-doc-2-v2" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "r-doc-2", .before = "r-doc-2-v1", .after = "r-doc-2-v2" }} });
     try file.beginTransaction();
     try file.putDocument("r-doc-2", "r-doc-2-v2");
     try file.commitTransaction();
@@ -1263,6 +1292,10 @@ fn runRedoIndexedCheckpointReclaim(allocator: Allocator, path: []const u8, io: s
     // superseded -- the second (and main) point this scenario's sweep can
     // crash mid-checkpoint, mid-retire, or mid-publish.
     try file.checkpointRedoLog();
+}
+
+pub fn vacuumDiagnostic(buffer: []u8, path: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "Lite restore published but parent directory sync failed path={s} class=InputOutput", .{path});
 }
 
 /// Regression coverage for the vacuum redo-log-retention fix
@@ -1275,27 +1308,28 @@ fn runRedoIndexedCheckpointReclaim(allocator: Allocator, path: []const u8, io: s
 /// including the moment the vacuum itself becomes durable, or mid-append
 /// of the very first commit the freshly-reserved post-vacuum log region
 /// ever receives -- must still recover correctly.
-fn runVacuumThenRedoWrites(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runVacuumThenRedoWrites(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var file = try native.NativeFile.createWithRedoLog(allocator, io, path, .{}, native.NativeFile.default_redo_log_capacity_bytes);
     defer file.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed-value" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed-value" }} });
     try file.beginTransaction();
     try file.putDocument("seed", "seed-value");
     try file.commitTransaction();
 
+    try checkpoints.append(.{ .expectations = &.{} });
     var image = try file.prepareVacuum(null);
     defer image.deinit();
     try file.publishVacuum(&image);
 
     // First commit into the vacuumed generation's own, freshly reserved
     // (and, before this fix, never-reserved-at-all) log region.
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "after-vacuum-1", .before = null, .after = "one" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "after-vacuum-1", .before = null, .after = "one" }} });
     try file.beginTransaction();
     try file.putDocument("after-vacuum-1", "one");
     try file.commitTransaction();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "after-vacuum-2", .before = null, .after = "two" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "after-vacuum-2", .before = null, .after = "two" }} });
     try file.beginTransaction();
     try file.putDocument("after-vacuum-2", "two");
     try file.commitTransaction();
@@ -1307,7 +1341,7 @@ fn runVacuumThenRedoWrites(allocator: Allocator, path: []const u8, io: std.Io, c
     // starts injecting crashes).
     try file.checkpointRedoLog();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "after-fold", .before = null, .after = "three" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "after-fold", .before = null, .after = "three" }} });
     try file.beginTransaction();
     try file.putDocument("after-fold", "three");
     try file.commitTransaction();
@@ -1341,24 +1375,24 @@ const concurrent_steps: [concurrent_writer_count * concurrent_round_count]Concur
 /// repeatable interleaving of several logical writers' commits -- matching
 /// this codebase's existing preference (VOPR, `storage/*sim*`) for
 /// deterministic simulation over real OS threads in crash tests.
-fn runDeterministicConcurrentWriters(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runDeterministicConcurrentWriters(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var file = try native.NativeFile.createWithIo(allocator, io, path, .{});
     defer file.close();
 
     inline for (concurrent_steps) |step| {
-        try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = step.key, .before = step.before, .after = step.after }} });
+        try checkpoints.append(.{ .expectations = &.{.{ .key = step.key, .before = step.before, .after = step.after }} });
         try file.putDocument(step.key, step.after);
     }
 }
 
-fn runFullTextSyncVisible(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runFullTextSyncVisible(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"body\":\"seed body\"}" }}, .sync_level = .write });
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "ft-doc", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "ft-doc", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "ft-doc", .value = "{\"body\":\"needle in a haystack\"}" }}, .sync_level = .full_text });
 }
 
@@ -1374,11 +1408,11 @@ fn runFullTextSyncVisible(allocator: Allocator, path: []const u8, io: std.Io, ch
 /// every crash point this sweep reaches, including inside and around this
 /// non-durable commit: a crash must never durably charge (or release)
 /// credit without the matching journal effect, or the reverse.
-fn runFullTextWithNonDurableCommit(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runFullTextWithNonDurableCommit(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"body\":\"seed body\"}" }}, .sync_level = .write });
 
     const store = handle.backend.native_docstore orelse return error.CrashConsistencyMissingDocstore;
@@ -1387,14 +1421,14 @@ fn runFullTextWithNonDurableCommit(allocator: Allocator, path: []const u8, io: s
             try file.putDocument("maybe-doc", "maybe body");
         }
     };
-    try checkpoints.append(allocator, .{
+    try checkpoints.append(.{
         .expectations = &.{.{ .key = "maybe-doc", .before = null, .after = "maybe body" }},
         .durable = false,
     });
     var non_durable_ctx: u8 = 0;
     try store.submitMutationWithDurability(&non_durable_ctx, NonDurableWrite.apply, false);
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "ft-doc", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "ft-doc", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "ft-doc", .value = "{\"body\":\"needle in a haystack\"}" }}, .sync_level = .full_text });
 }
 
@@ -1410,14 +1444,14 @@ const retirement_docs = [_]RetirementDoc{
 /// crosses barriers both inside the writes and inside the retirement call
 /// itself, exercising "crash during retirement" without a separate
 /// scenario.
-fn runFullTextWithRetirement(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runFullTextWithRetirement(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
     inline for (retirement_docs) |doc| {
         const json = try std.fmt.allocPrint(allocator, "{{\"body\":\"{s}\"}}", .{doc.body});
         defer allocator.free(json);
-        try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = doc.key, .before = null, .after = doc.body, .searchable_after = "retirement" }} });
+        try checkpoints.append(.{ .expectations = &.{.{ .key = doc.key, .before = null, .after = doc.body, .searchable_after = "retirement" }} });
         try handle.db.batch(.{ .writes = &.{.{ .key = doc.key, .value = json }}, .sync_level = .full_text });
     }
 
@@ -1457,11 +1491,11 @@ fn runFullTextWithRetirement(allocator: Allocator, path: []const u8, io: std.Io,
 /// both before and after `addIndex` proves the shared catalog/checkpoint
 /// state survives the second index's admission; the vector write afterward
 /// proves the new index's own admission+write path is crash-consistent too.
-fn runDenseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runDenseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"body\":\"seed body\"}" }}, .sync_level = .full_text });
 
     try handle.db.addIndex(.{
@@ -1470,14 +1504,14 @@ fn runDenseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io:
         .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
     });
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "after-add-index", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "after-add-index", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "after-add-index", .value = "{\"body\":\"needle in a haystack\"}" }}, .sync_level = .full_text });
 
     // `after` checks a substring of the stored document's own JSON (see
     // `checkInFlightResolutionDb`'s round-trip note), so this checks a
     // plain marker field rather than the `_embeddings` directive itself,
     // whose own on-disk round-trip shape is not this test's concern.
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "dv-doc", .before = null, .after = "dv-doc-marker" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "dv-doc", .before = null, .after = "dv-doc-marker" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "dv-doc", .value = "{\"marker\":\"dv-doc-marker\",\"_embeddings\":{\"dv_idx\":[1.0,0.0]}}" }}, .sync_level = .full_index });
 }
 
@@ -1499,7 +1533,7 @@ fn runDenseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io:
 /// `searchable_after`/`graph_edge_after` exist for full-text/graph; the
 /// marker-field substring check below is this harness's existing
 /// mechanism, same as the add-index-mid scenario above).
-fn runDenseVectorUpdateDeleteScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runDenseVectorUpdateDeleteScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
@@ -1509,14 +1543,14 @@ fn runDenseVectorUpdateDeleteScenario(allocator: Allocator, path: []const u8, io
         .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
     });
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "dv-doc", .before = null, .after = "dv-doc-marker-v1" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "dv-doc", .before = null, .after = "dv-doc-marker-v1" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "dv-doc", .value = "{\"marker\":\"dv-doc-marker-v1\",\"_embeddings\":{\"dv_idx\":[1.0,0.0]}}" }}, .sync_level = .full_index });
 
     // Update: a second write to the SAME key, with a different vector --
     // exercises `deleteDenseBatchByNameWithOptions`'s replacement-delete
     // lane (index_manager.zig) ahead of the re-insert, not just a fresh
     // insert's empty-index fast path.
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "dv-doc", .before = "dv-doc-marker-v1", .after = "dv-doc-marker-v2" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "dv-doc", .before = "dv-doc-marker-v1", .after = "dv-doc-marker-v2" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "dv-doc", .value = "{\"marker\":\"dv-doc-marker-v2\",\"_embeddings\":{\"dv_idx\":[0.0,1.0]}}" }}, .sync_level = .full_index });
 
     // Delete: the dense-vector mapping and HBC posting entry must both be
@@ -1525,14 +1559,14 @@ fn runDenseVectorUpdateDeleteScenario(allocator: Allocator, path: []const u8, io
     // exactly the "published metadata pointing at unwritten/removed
     // postings" invariant this change's ride-along collapse must not
     // introduce (lite-single-commit-write-path.md §3.2a).
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "dv-doc", .before = "dv-doc-marker-v2", .after = null }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "dv-doc", .before = "dv-doc-marker-v2", .after = null }} });
     try handle.db.batch(.{ .deletes = &.{"dv-doc"}, .sync_level = .full_index });
 
     // One more insert after the delete, proving the index (and its
     // ride-along checkpoint commit) is still writable/consistent --
     // nothing about the delete or the checkpoint's ride-along durability
     // left the index wedged.
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "dv-doc-2", .before = null, .after = "dv-doc-marker-v3" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "dv-doc-2", .before = null, .after = "dv-doc-marker-v3" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "dv-doc-2", .value = "{\"marker\":\"dv-doc-marker-v3\",\"_embeddings\":{\"dv_idx\":[0.5,0.5]}}" }}, .sync_level = .full_index });
 }
 
@@ -1568,7 +1602,7 @@ fn expectDenseHit(allocator: Allocator, handle: *DbHandle, id: []const u8) !void
     return error.TestExpectedDenseHit;
 }
 
-fn runDenseNativeCatalogDimensionDeleteScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runDenseNativeCatalogDimensionDeleteScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     _ = checkpoints;
     {
         var setup = try openDbWithIo(allocator, path, std.testing.io, true);
@@ -1653,7 +1687,7 @@ fn checkDenseNativeCatalogDimensionDeleteInvariant(
 /// orphan scope before seeding fresh metadata) is what makes crashing
 /// during the *first* admission self-heal on retry instead of surfacing a
 /// stale, mismatched generation's dims.
-fn runDenseNativeCatalogDimensionAdmitAndDeleteScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runDenseNativeCatalogDimensionAdmitAndDeleteScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     _ = checkpoints;
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
@@ -1747,11 +1781,11 @@ fn checkDenseNativeCatalogDimensionAdmitAndDeleteInvariant(
 /// `{"<token id>": <weight>}` `_embeddings` wire shape instead of a dense
 /// array (see `write_amplification_bench_test.zig`'s `sparseVectorJsonAlloc`
 /// for the same shape used elsewhere).
-fn runSparseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runSparseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"body\":\"seed body\"}" }}, .sync_level = .full_text });
 
     try handle.db.addIndex(.{
@@ -1760,10 +1794,10 @@ fn runSparseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io
         .config_json = "{\"field\":\"embedding\",\"external\":true}",
     });
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "after-add-index", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "after-add-index", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "after-add-index", .value = "{\"body\":\"needle in a haystack\"}" }}, .sync_level = .full_text });
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "sp-doc", .before = null, .after = "sp-doc-marker" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "sp-doc", .before = null, .after = "sp-doc-marker" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "sp-doc", .value = "{\"marker\":\"sp-doc-marker\",\"_embeddings\":{\"sp_idx\":{\"5\":1.0,\"12\":0.5}}}" }}, .sync_level = .full_index });
 }
 
@@ -1774,11 +1808,11 @@ fn runSparseVectorAddIndexMidScenario(allocator: Allocator, path: []const u8, io
 /// assertGraphEdgeConsistent) once it resolves durably/acknowledged --
 /// "every acked edge present after reopen, reverse consistent with
 /// forward".
-fn runGraphAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runGraphAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"body\":\"seed body\"}" }}, .sync_level = .full_text });
 
     try handle.db.addIndex(.{
@@ -1787,10 +1821,10 @@ fn runGraphAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.I
         .config_json = "{}",
     });
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "after-add-index", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "after-add-index", .before = null, .after = "needle in a haystack", .searchable_after = "needle" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "after-add-index", .value = "{\"body\":\"needle in a haystack\"}" }}, .sync_level = .full_text });
 
-    try checkpoints.append(allocator, .{ .expectations = &.{
+    try checkpoints.append(.{ .expectations = &.{
         .{
             .key = "edge-source",
             .before = null,
@@ -1843,11 +1877,11 @@ fn runGraphAddIndexMidScenario(allocator: Allocator, path: []const u8, io: std.I
 /// flakiness that reproduces with no graph or metric involvement at all
 /// (plain `openDbWithIo` + `runUntilIdle` alone, graph.zig fully
 /// reverted); see the handback's graph-crash-scenario note.
-fn runGraphMetricBuildWithCrashScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runGraphMetricBuildWithCrashScenario(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "seed", .before = null, .after = "seed body", .searchable_after = "seed" }} });
     try handle.db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"body\":\"seed body\"}" }}, .sync_level = .full_text });
 
     try handle.db.addIndex(.{
@@ -1862,7 +1896,7 @@ fn runGraphMetricBuildWithCrashScenario(allocator: Allocator, path: []const u8, 
     const entry = handle.db.core.graphIndex("gr_metric_idx") orelse return error.CrashConsistencyMissingGraphIndex;
     entry.index.metric_configs = &metrics;
 
-    try checkpoints.append(allocator, .{ .expectations = &.{
+    try checkpoints.append(.{ .expectations = &.{
         .{
             .key = "node-a",
             .before = null,
@@ -1913,7 +1947,11 @@ test "crash sweep: redo log checkpoint with indexed reclamation retires pages" {
 }
 
 test "crash sweep: a vacuum followed by ordinary redo writes survives a crash anywhere, including right after the vacuum itself" {
-    var report = try runCrashSweep(std.testing.allocator, .{ .name = "vacuum-then-redo-writes", .run = runVacuumThenRedoWrites }, .{});
+    var report = try runCrashSweep(std.testing.allocator, .{
+        .name = "vacuum-then-redo-writes",
+        .run = runVacuumThenRedoWrites,
+        .fault_diagnostic = vacuumDiagnostic,
+    }, .{});
     defer report.deinit();
     try reportFailures(&report);
 }
@@ -2131,6 +2169,81 @@ test "WS4 phase 2 round 2: a synchronous full_text write lands in one native com
         defer result.deinit();
         try std.testing.expectEqual(@as(usize, 2), result.hits.len);
     }
+}
+
+test "statement repair native graph cut certifies unrelated replay and refuses pending graph work" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testAflitePath(a, tmp);
+    defer a.free(path);
+    var owner = try backend.Handle.createWithOptions(a, path, .{ .exclusive = true, .io = std.testing.io });
+    defer owner.deinit();
+    const identity = connection.identityOpenOptions(true);
+    var opts: db_mod.OpenOptions = .{
+        .open_mode = .writer,
+        .identity_namespace = identity.identity_namespace,
+        .prefer_existing_identity_namespace = identity.prefer_existing_identity_namespace,
+        .start_index_workers = false,
+        .start_independent_maintenance = false,
+        .start_optional_runtimes = false,
+    };
+    try owner.configureDbOpenOptions(&opts);
+    var db = try db_mod.DB.open(a, path, opts);
+    defer db.close();
+    try std.testing.expect(db.core.store.sharedReplayLane());
+    const Snapshot = struct {
+        fn capture(database: *db_mod.DB) !db_mod.DB.RelationalStatementSnapshot {
+            var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+            defer fence.release();
+            return database.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = &.{"gr_idx"} });
+        }
+    };
+    try db.addIndex(.{ .name = "gr_idx", .kind = .graph, .config_json = "{}" });
+    try db.addIndex(.{ .name = "body_text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "seed", .value = "{\"body\":\"seed\"}" },
+        .{ .key = "one", .value = "{\"body\":\"one\"}" },
+        .{ .key = "two", .value = "{\"body\":\"two\"}" },
+    }, .sync_level = .full_index });
+    try db.batch(.{ .graph_writes = &.{
+        .{ .index_name = "gr_idx", .source = "seed", .target = "one", .edge_type = "links" },
+    }, .sync_level = .full_index });
+    const prior = try db.core.loadAppliedSequence(a, "gr_idx");
+    try std.testing.expect(prior > 0);
+
+    // Lite has only a producer head. This text-only suffix must not
+    // require a graph replay or turn the graph proof into a zero head.
+    try db.batch(.{ .writes = &.{.{ .key = "other", .value = "{\"body\":\"unrelated\"}" }}, .sync_level = .write });
+    const text_head = db.core.nextDerivedSequence();
+    try std.testing.expect(text_head > prior);
+    try std.testing.expectEqual(prior, try db.core.loadAppliedSequence(a, "gr_idx"));
+    {
+        var cut = try Snapshot.capture(&db);
+        defer cut.deinit();
+        var graph = try db.relationalGraphSnapshotPage(&cut, a, .{ .index = "gr_idx", .key = "seed", .edge_types = &.{"links"} });
+        defer graph.deinit(a);
+        try graph.proof.validate();
+        try std.testing.expectEqual(text_head, graph.proof.source_sequence);
+        try std.testing.expectEqual(prior, graph.proof.source_graph_sequence);
+        try std.testing.expectEqual(@as(usize, 1), graph.page.edges.len);
+    }
+
+    try db.batch(.{ .graph_writes = &.{
+        .{ .index_name = "gr_idx", .source = "seed", .target = "two", .edge_type = "links" },
+    }, .sync_level = .write });
+    const gap = db.core.nextDerivedSequence();
+    try std.testing.expect(gap > text_head);
+    try std.testing.expect(try db.core.loadAppliedSequence(a, "gr_idx") < gap);
+    try std.testing.expectError(error.ReadUnavailable, Snapshot.capture(&db));
+    try db.catchUpPendingDerivedReplay();
+    var cut = try Snapshot.capture(&db);
+    defer cut.deinit();
+    var graph = try db.relationalGraphSnapshotPage(&cut, a, .{ .index = "gr_idx", .key = "seed", .edge_types = &.{"links"} });
+    defer graph.deinit(a);
+    try graph.proof.validate();
+    try std.testing.expectEqual(gap, graph.proof.source_graph_sequence);
+    try std.testing.expectEqual(@as(usize, 2), graph.page.edges.len);
 }
 
 test "statement repair native graph publication cannot acknowledge a paused worker's older edge" {
@@ -4620,7 +4733,7 @@ fn assertFreshOnDiskValueContains(allocator: Allocator, handle: *DbHandle, key: 
     }
 }
 
-fn runSustainedFullIndexRideAlongUnderCrash(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runSustainedFullIndexRideAlongUnderCrash(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *Checkpoints) anyerror!void {
     if (native.recovery_debug_log) std.debug.print("[native-recovery] === subrun start path={s} ===\n", .{path});
     var handle = try openDbWithIo(allocator, path, io, true);
     defer handle.close();
@@ -4647,7 +4760,7 @@ fn runSustainedFullIndexRideAlongUnderCrash(allocator: Allocator, path: []const 
     // iteration of an ordinary (non-inline) `for` loop -- so every
     // `checkpoints.append` call's `expectations` slice ended up aliasing the
     // *same* address, and by the time a crashed run's invariant checker
-    // read `checkpoints.items` back, every entry showed the last iteration's
+    // read `checkpoints.list.items` back, every entry showed the last iteration's
     // own key/value instead of its own (confirmed directly: a debug dump of
     // `checkpoints[0..2]` during a failing run showed all three aliased to
     // the third write's own key, not the first and second writes' real
@@ -4663,7 +4776,7 @@ fn runSustainedFullIndexRideAlongUnderCrash(allocator: Allocator, path: []const 
     inline for (ride_along_steps) |step| {
         const json = try std.fmt.allocPrint(allocator, "{{\"body\":\"{s} churn alpha beta gamma\"}}", .{step.after});
         defer allocator.free(json);
-        try checkpoints.append(allocator, .{
+        try checkpoints.append(.{
             .expectations = &.{.{ .key = step.key, .before = step.before, .after = step.after, .searchable_after = step.after }},
         });
         var write_commit_sequence: u64 = 0;
@@ -4726,7 +4839,7 @@ test "crash sweep: sustained full_index writes survive a crash during ride-along
 // ride-along merge and retirement": a plain (non-`inline`) `for` loop
 // building `Checkpoint.expectations` via `&.{...}` reused the same loop-body
 // stack slot on every iteration, so by the time a crashed run's checker read
-// `checkpoints.items` back, every entry had silently aliased the *last*
+// `checkpoints.list.items` back, every entry had silently aliased the *last*
 // iteration's own key/value -- not a storage durability bug at all (nothing
 // was ever actually lost), but the harness itself misreporting an entirely
 // different, perfectly durable write as missing. This exercises the root
@@ -4742,12 +4855,12 @@ test "crash sweep: sustained full_index ride-along checkpoints are not aliased a
     const path = try testAflitePath(allocator, tmp);
     defer allocator.free(path);
 
-    var checkpoints = std.ArrayListUnmanaged(Checkpoint).empty;
-    defer checkpoints.deinit(allocator);
+    var checkpoints = Checkpoints.init(allocator);
+    defer checkpoints.deinit();
     try runSustainedFullIndexRideAlongUnderCrash(allocator, path, std.testing.io, &checkpoints);
 
-    try std.testing.expectEqual(ride_along_steps.len, checkpoints.items.len);
-    for (checkpoints.items, ride_along_steps) |cp, want| {
+    try std.testing.expectEqual(ride_along_steps.len, checkpoints.list.items.len);
+    for (checkpoints.list.items, ride_along_steps) |cp, want| {
         try std.testing.expectEqual(@as(usize, 1), cp.expectations.len);
         try std.testing.expectEqualStrings(want.key, cp.expectations[0].key);
         try std.testing.expectEqualStrings(want.after, cp.expectations[0].after.?);

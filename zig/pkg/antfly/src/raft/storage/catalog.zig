@@ -18,6 +18,7 @@ const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const raft_engine = @import("raft_engine");
 const platform_sync = @import("antfly_platform").sync;
@@ -1498,10 +1499,10 @@ fn writeCatalogAtomicallyDurableWithFailure(
         const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{s}-{d}", .{ path, &suffix, attempt });
         defer alloc.free(tmp_path);
 
-        var file = fs_paths.createFilePortable(io, tmp_path, .{
-            .truncate = true,
-            .exclusive = true,
-        }) catch |err| switch (err) {
+        // This routing catalog must be readable before a shard is mounted.
+        // Keep its restore locators in the same private staging boundary as
+        // the replica's checkpoint controls, including interrupted writes.
+        var file = snapshot_files.create(io, .cwd(), tmp_path, .exclusive) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return err,
         };
@@ -1966,6 +1967,10 @@ test "file replica catalog persists records across reopen" {
             .limited(max_replica_catalog_bytes),
         );
         defer std.testing.allocator.free(raw);
+        if (comptime builtin.os.tag != .windows) {
+            const stat = try std.Io.Dir.cwd().statFile(reopened.io(), path, .{});
+            try std.testing.expectEqual(0, stat.permissions.toMode() & 0o077);
+        }
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"format\"") == null);
         const records = try reopened.catalog().listReplicas(std.testing.allocator);
         defer freeReplicaRecords(std.testing.allocator, records);

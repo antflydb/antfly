@@ -576,30 +576,58 @@ type TableRestoreOptions struct {
 	// DestinationPrimaryKeyPolicyID selects the destination key policy for
 	// an encrypted native document backup.
 	DestinationPrimaryKeyPolicyID string
+	// TableManifestSHA256 pins an independent portable table manifest.
+	// It cannot be combined with DestinationPrimaryKeyPolicyID.
+	TableManifestSHA256 string
 }
 
-func validRestoreID(value string, width int) bool {
+func validRestoreHex(value string, width int) bool {
 	if len(value) != width {
 		return false
 	}
-	nonzero := false
 	for _, c := range value {
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
 			return false
 		}
-		nonzero = nonzero || c != '0'
 	}
-	return nonzero
+	return true
 }
 
-// Only a new encrypted restore must identify the manifest and both enrolled
-// verifiers. Generic restores and reads of historical jobs may omit the pins.
-func signedRestoreAdmission(job *RestoreJob, options TableRestoreOptions) bool {
+func validRestoreID(value string, width int) bool {
+	return validRestoreHex(value, width) && strings.Trim(value, "0") != ""
+}
+
+// Preserve the opaque wire ID, including values above JavaScript's safe integer range.
+func validRestoreJobID(id string) bool {
+	return len(id) > 0 && len(id) <= 19 && id[0] != '0' && strings.Trim(id, "0123456789") == ""
+}
+
+func validRestoreManifest(job *RestoreJob) bool {
+	return job.TableManifestSha256 == "" ||
+		(validRestoreHex(job.TableManifestSha256, 64) && validRestoreJobID(job.JobId) &&
+			job.Phase.Valid() && job.Scope == oapi.RestoreJobScopeTable &&
+			job.DestinationPrimaryKeyPolicyId == "" && job.NativeManifestSha256 == "" &&
+			job.ManifestPolicyGeneration == 0 && job.ManifestRepositoryId == "" &&
+			job.ManifestMldsaKeySha256 == "" && job.ManifestSlhdsaKeySha256 == "")
+}
+
+// Check explicit pins on admission. Historical jobs can omit the pins.
+func pinnedRestoreAdmission(job *RestoreJob, options TableRestoreOptions) bool {
 	if strings.TrimSpace(job.JobId) == "" || job.Scope != oapi.RestoreJobScopeTable ||
-		strings.TrimSpace(job.TableName) == "" || job.BackupId != options.BackupID ||
+		job.BackupId != options.BackupID || !job.Phase.Valid() ||
 		job.DestinationPrimaryKeyPolicyId != options.DestinationPrimaryKeyPolicyID ||
-		(options.IdempotencyKey != "" && job.IdempotencyKey != options.IdempotencyKey) ||
-		job.ManifestPolicyGeneration == 0 || !validRestoreID(job.ManifestRepositoryId, 64) {
+		job.TableManifestSha256 != options.TableManifestSHA256 ||
+		(options.IdempotencyKey != "" && job.IdempotencyKey != options.IdempotencyKey) {
+		return false
+	}
+	if options.TableManifestSHA256 != "" {
+		return job.TableName == "" || strings.TrimSpace(job.TableName) != ""
+	}
+	return strings.TrimSpace(job.TableName) != "" && validSignedManifest(job)
+}
+
+func validSignedManifest(job *RestoreJob) bool {
+	if job.ManifestPolicyGeneration == 0 || !validRestoreID(job.ManifestRepositoryId, 64) {
 		return false
 	}
 	const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -629,12 +657,21 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 	if policy := options.DestinationPrimaryKeyPolicyID; policy != "" && !validRestoreID(policy, 32) {
 		return nil, fmt.Errorf("invalid destination primary key policy ID")
 	}
+	if pin := options.TableManifestSHA256; pin != "" {
+		if !validRestoreHex(pin, 64) {
+			return nil, fmt.Errorf("invalid table manifest SHA-256")
+		}
+		if options.DestinationPrimaryKeyPolicyID != "" {
+			return nil, fmt.Errorf("table manifest SHA-256 cannot be combined with a destination primary key policy ID")
+		}
+	}
 
 	req := oapi.RestoreRequest{
 		BackupId:                      options.BackupID,
 		Location:                      options.Location,
 		Connection:                    options.Connection,
 		DestinationPrimaryKeyPolicyId: options.DestinationPrimaryKeyPolicyID,
+		TableManifestSha256:           options.TableManifestSHA256,
 	}
 
 	var params *oapi.RestoreTableParams
@@ -651,18 +688,16 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 		return nil, fmt.Errorf("restore failed: %w", readErrorResponse(resp))
 	}
 
-	if options.DestinationPrimaryKeyPolicyID == "" {
-		return decodeRestoreJob(resp)
-	}
 	const uncertain = "Restore admission is uncertain. Reconcile the original restore using the original idempotency key before retrying."
-	if resp.StatusCode != http.StatusAccepted {
+	pinned := options.DestinationPrimaryKeyPolicyID != "" || options.TableManifestSHA256 != ""
+	if pinned && resp.StatusCode != http.StatusAccepted {
 		return nil, fmt.Errorf("unexpected restore status %d. %s", resp.StatusCode, uncertain)
 	}
 	job, err := decodeRestoreJob(resp)
 	if err != nil {
 		return nil, fmt.Errorf("%s %w", uncertain, err)
 	}
-	if !signedRestoreAdmission(job, options) {
+	if (!pinned && job.TableManifestSha256 != "") || (pinned && !pinnedRestoreAdmission(job, options)) {
 		return nil, fmt.Errorf("restore job identity, manifest or destination policy mismatch. %s", uncertain)
 	}
 	return job, nil
@@ -670,6 +705,49 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 
 // RestoreJob is the durable asynchronous restore state returned by the API.
 type RestoreJob = oapi.RestoreJob
+
+func validRestoreProgress(job *RestoreJob) bool {
+	return job != nil && validRestoreManifest(job) && validRestoreJobID(job.JobId) &&
+		job.Phase.Valid() && job.Scope.Valid() &&
+		(job.DestinationPrimaryKeyPolicyId == "" ||
+			(validRestoreID(job.DestinationPrimaryKeyPolicyId, 32) && validSignedManifest(job)))
+}
+
+// VerifyRestoreProgress compares a poll, cancellation or replay to the
+// original admission. A worker handoff can change the attempt and status.
+func VerifyRestoreProgress(initial, observed *RestoreJob) error {
+	if !validRestoreProgress(initial) || !validRestoreProgress(observed) ||
+		initial.JobId != observed.JobId ||
+		initial.CreatedAtMs != observed.CreatedAtMs || initial.Scope != observed.Scope ||
+		initial.BackupId != observed.BackupId || initial.TableName != observed.TableName ||
+		initial.IdempotencyKey != observed.IdempotencyKey ||
+		initial.TableManifestSha256 != observed.TableManifestSha256 ||
+		initial.DestinationPrimaryKeyPolicyId != observed.DestinationPrimaryKeyPolicyId ||
+		initial.NativeManifestSha256 != observed.NativeManifestSha256 ||
+		initial.ManifestPolicyGeneration != observed.ManifestPolicyGeneration ||
+		initial.ManifestRepositoryId != observed.ManifestRepositoryId ||
+		initial.ManifestMldsaKeySha256 != observed.ManifestMldsaKeySha256 ||
+		initial.ManifestSlhdsaKeySha256 != observed.ManifestSlhdsaKeySha256 {
+		return fmt.Errorf("restore job identity or manifest pins changed")
+	}
+	return nil
+}
+
+// GetRestoreProgress polls once and checks the result against the accepted job.
+func (c *AntflyClient) GetRestoreProgress(ctx context.Context, initial *RestoreJob) (*RestoreJob, error) {
+	if !validRestoreProgress(initial) {
+		return nil, fmt.Errorf("invalid restore admission")
+	}
+	accepted := *initial
+	job, err := c.GetRestoreJob(ctx, accepted.JobId)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyRestoreProgress(&accepted, job); err != nil {
+		return nil, err
+	}
+	return job, nil
+}
 
 // RestoreJobPhase is a durable restore lifecycle phase.
 type RestoreJobPhase = oapi.ListRestoreJobsParamsPhase
@@ -835,7 +913,11 @@ func (c *AntflyClient) ClusterRestore(ctx context.Context, options ClusterRestor
 		return nil, fmt.Errorf("cluster restore failed: %w", readErrorResponse(resp))
 	}
 
-	return decodeRestoreJob(resp)
+	job, err := decodeRestoreJob(resp)
+	if err == nil && job.TableManifestSha256 != "" {
+		return nil, fmt.Errorf("cluster restore admission is uncertain. Reconcile the original idempotency key")
+	}
+	return job, err
 }
 
 // GetRestoreJob returns durable restore progress and terminal results.
@@ -848,7 +930,7 @@ func (c *AntflyClient) GetRestoreJob(ctx context.Context, jobID string) (*Restor
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("get restore job failed: %w", readErrorResponse(resp))
 	}
-	return decodeRestoreJob(resp)
+	return decodeObservedRestore(resp, jobID)
 }
 
 // CancelRestoreJob requests cancellation at the next safe restore boundary.
@@ -861,7 +943,15 @@ func (c *AntflyClient) CancelRestoreJob(ctx context.Context, jobID string) (*Res
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("cancel restore job failed: %w", readErrorResponse(resp))
 	}
-	return decodeRestoreJob(resp)
+	return decodeObservedRestore(resp, jobID)
+}
+
+func decodeObservedRestore(resp *http.Response, jobID string) (*RestoreJob, error) {
+	job, err := decodeRestoreJob(resp)
+	if err == nil && job.JobId != jobID {
+		return nil, fmt.Errorf("restore job ID mismatch")
+	}
+	return job, err
 }
 
 // ListRestoreJobsPage returns one authorization-filtered page of durable restore jobs.
@@ -883,6 +973,11 @@ func (c *AntflyClient) ListRestoreJobsPage(ctx context.Context, options RestoreJ
 	var result oapi.RestoreJobList
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("parsing restore jobs response: %w", err)
+	}
+	for i := range result.Jobs {
+		if !validRestoreManifest(&result.Jobs[i]) {
+			return nil, fmt.Errorf("invalid restore job manifest")
+		}
 	}
 	return &RestoreJobPage{Jobs: result.Jobs, NextCursor: result.NextCursor}, nil
 }
@@ -912,6 +1007,9 @@ func decodeRestoreJob(resp *http.Response) (*RestoreJob, error) {
 	var job RestoreJob
 	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
 		return nil, fmt.Errorf("parsing restore job response: %w", err)
+	}
+	if !validRestoreManifest(&job) {
+		return nil, fmt.Errorf("invalid restore job manifest")
 	}
 	return &job, nil
 }

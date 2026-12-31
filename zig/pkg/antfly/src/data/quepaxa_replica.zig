@@ -52,6 +52,19 @@ pub const RaftImportBundle = struct {
     image: snapshot_image.Image,
 };
 
+/// The caller still holds the replica's admission lock. Promote the
+/// authenticated bytes for a compacted voter, or retire that exact spool
+/// after full replay. Never act on a retry's replacement by name.
+fn finishSuccessorSnapshot(io: std.Io, dir: std.Io.Dir, source: snapshot_files.Published, archive: ?[]const u8) !void {
+    if (archive) |name| {
+        _ = try snapshot_files.moveStaging(io, dir, source, dir, name, .preserve);
+    } else {
+        try source.requireCurrent(io, dir);
+        try dir.deleteFile(io, source.path);
+    }
+    try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, dir);
+}
+
 pub const PlacementAuthority = struct {
     catalog: metadata.CatalogIdentity,
     assignment: placement.Admission,
@@ -111,6 +124,44 @@ fn replaySuccessor(
     }
 }
 
+test "QuePaxa slot admission rejects replaced successor snapshots through replay and cleanup" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const partial = try snapshot_files.create(io, dir, "partial", .exclusive);
+    defer partial.close(io);
+    try partial.writeStreamingAll(io, "original");
+    const selected = try snapshot_files.pinStaging(io, dir, "partial", partial);
+    const staged = try snapshot_files.moveStaging(io, dir, selected, dir, "stage", .replace);
+    try staged.requireCurrent(io, dir);
+    // Simulate interruption during replay followed by a same-size retry.
+    const other = try snapshot_files.create(io, dir, "retry", .exclusive);
+    defer other.close(io);
+    try other.writeStreamingAll(io, "replaced");
+    try dir.rename("retry", dir, "stage", io);
+    try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, "archive"));
+    try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, null));
+    // A canceled producer's deferred partial cleanup has no authority
+    // over a replacement, even though it still holds the old descriptor.
+    snapshot_files.discardStaging(io, dir, "stage", partial);
+    try t.expectError(error.FileNotFound, dir.access(io, "archive", .{}));
+    const retry = try snapshot_files.pinStaging(io, dir, "stage", other);
+    try finishSuccessorSnapshot(io, dir, retry, "archive");
+    const bytes = try dir.readFileAlloc(io, "archive", t.allocator, .limited(16));
+    defer t.allocator.free(bytes);
+    try t.expectEqualStrings("replaced", bytes);
+    const current = try snapshot_files.pinStaging(io, dir, "archive", other);
+    try finishSuccessorSnapshot(io, dir, current, null);
+    try t.expectError(error.FileNotFound, dir.access(io, "archive", .{}));
+    const interrupted = try snapshot_files.create(io, dir, "partial", .exclusive);
+    defer interrupted.close(io);
+    snapshot_files.discardStaging(io, dir, "partial", interrupted);
+    try t.expectError(error.FileNotFound, dir.access(io, "partial", .{}));
+}
+
 test "QuePaxa slot admission distinguishes successor progress from writer retries" {
     const Replay = struct {
         index: u64 = 7,
@@ -153,6 +204,225 @@ test "QuePaxa slot admission distinguishes successor progress from writer retrie
     try replay.replay(10, 1, bounded);
     try replay.replay(10, 0, .{});
     try std.testing.expectEqual(5, replay.attempts);
+}
+
+test "QuePaxa slot admission distinguishes sealed history from live placement across two handoffs" {
+    const activation = @import("../metadata/storage/statement_activation.zig");
+    const Config = activation.QuePaxaConfig;
+    const initial = try Config.init(1, 71, &.{ 1, 2, 3 });
+    const prior = try Config.init(2, 71, &.{ 2, 3, 4 });
+    const current = try Config.init(3, 71, &.{ 3, 4, 5 });
+    const cuts = [_]u64{ 6, 10 };
+    const History = struct {
+        fn epochAt(ptr: *const anyopaque, index: u64) !u64 {
+            const seals: *const [2]u64 = @ptrCast(@alignCast(ptr));
+            return qp.membership.originalEpoch(3, seals[1], seals, index);
+        }
+    };
+    const binding: TableApply.CheckpointBinding = .{
+        .owner = undefined,
+        .group = 7,
+        .table = 8,
+        .metadata_group = 9,
+        .incarnation = @splat(2),
+        .configuration = current.epoch,
+        .statement_config = current,
+        .member = .{ .node = 5, .store = 15, .replica = 25, .version = 3, .root = 35 },
+        .predecessor_history = .{ .log = &cuts, .epochAt = History.epochAt, .seal = 10, .predecessor = prior },
+    };
+    for (1..13) |slot| {
+        const epoch = qp.membership.originalEpoch(3, 10, &cuts, slot);
+        try binding.requireReplayPosition(epoch, slot);
+        for (1..5) |wrong| {
+            if (wrong == epoch) continue;
+            try std.testing.expectError(error.InvalidTimelineOwner, binding.requireReplayPosition(wrong, slot));
+        }
+    }
+    try std.testing.expectError(error.InvalidTimelinePosition, binding.requireReplayPosition(1, 0));
+    var ranges = [_]activation.Range{.{
+        .group = 7,
+        .shard = 1,
+        .range = 1,
+        .bounds = @splat(1),
+        .primary_root = 3,
+        .placement = binding.member,
+        .quepaxa = initial,
+    }};
+    const intent = activation.Intent{
+        .metadata_group = 9,
+        .incarnation = binding.incarnation,
+        .table = 8,
+        .generation = 1,
+        .definition = @splat(1),
+        .baseline = 1,
+        .ranges = &ranges,
+    };
+    try std.testing.expectEqual(initial, try binding.installationConfig(1, intent));
+    try std.testing.expectEqual(prior, try binding.installationConfig(2, intent));
+    try std.testing.expectEqual(current, try binding.installationConfig(3, intent));
+    ranges[0].quepaxa.?.application += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, binding.installationConfig(1, intent));
+    var fresh = binding;
+    fresh.predecessor_history = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, fresh.requireReplayPosition(1, 6));
+}
+
+const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "QuePaxa inherited statement replay requires the verified successor log and ends before mount" {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        const Log = qp.ReplicaLog(1, wal.WAL);
+        const local = @import("antfly_local_sources");
+        const command = @import("statement_entry.zig");
+        const realm: [32]u8 = @splat('a');
+        const fence: metadata.CatalogRouteFence = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = realm,
+            .catalog_revision = 10,
+            .table_id = 1,
+            .topology_epoch = 7,
+            .statement_timeline = try local.common_topology_records.TableRecord.StatementTimeline.derive(realm, 1, 3),
+            .route = .{ .group_id = 83, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+        };
+        const target: command.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+        };
+        const close = try command.encode(a, target, .{ .close = local.storage_statement_timeline.Time.tick(10) }, null);
+        defer a.free(close);
+        const different = try command.encode(a, target, .{ .close = local.storage_statement_timeline.Time.tick(11) }, null);
+        defer a.free(different);
+        var dir = std.testing.tmpDir(.{});
+        defer dir.cleanup();
+        const base = try dir.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(base);
+        const old_path = try std.fmt.allocPrintSentinel(a, "{s}/old", .{base}, 0);
+        defer a.free(old_path);
+        const new_path = try std.fmt.allocPrintSentinel(a, "{s}/new", .{base}, 0);
+        defer a.free(new_path);
+        var old_wal = try wal.WAL.open(old_path.ptr, wal.WalOptions{ .backend = .lsm });
+        defer old_wal.close();
+        var old = try Log.create(a, &old_wal, .{ .node = 1, .group = 83, .epoch = 1, .members = .{1}, .ordered_membership = true, .incarnation = realm, .application = 91 });
+        defer old.deinit();
+        var router: Router = .{ .alloc = a, .io = io };
+        defer router.deinit();
+        var peer: quepaxa.Peer(Log) = .{
+            .alloc = a,
+            .io = io,
+            .log = &old,
+            .transport = router.executor(),
+            .config = .{ .key = @splat(77), .endpoints = .{""}, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 },
+        };
+        var rng = std.Random.DefaultPrng.init(83);
+        const plan: [32]u8 = @splat(47);
+        try std.testing.expectEqual(1, try peer.submit(82, close, rng.random(), 32));
+        const last = try peer.reconfigurePlanned(&.{2}, plan, rng.random(), 32);
+        const cut: qp.membership.Anchor = .{ .index = last, .hash = try old.prefixHash(last) };
+        var journal = try wal.WAL.open(new_path.ptr, wal.WalOptions{ .backend = .lsm });
+        defer journal.close();
+        const voter = try a.create(Replica(1));
+        defer a.destroy(voter);
+        voter.alloc = a;
+        voter.log = try Log.installPlannedSuccessor(a, &journal, &old, .{ .node = 2, .group = 83, .epoch = 2, .members = .{2}, .application = 91, .ordered_membership = true, .incarnation = realm, .parent = cut }, plan);
+        defer voter.log.deinit();
+        try voter.log.requirePredecessorPlan(a, plan);
+        voter.application_binding = .{
+            .owner = undefined,
+            .group = 83,
+            .table = 1,
+            .metadata_group = 1,
+            .incarnation = realm,
+            .configuration = 2,
+            .statement_config = try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(2, 91, &.{2}),
+            .member = .{ .node = 2, .store = 2, .replica = 1, .version = 2, .root = 17 },
+        };
+        const Sink = struct {
+            binding: *TableApply.CheckpointBinding,
+            route: metadata.CatalogRouteFence,
+            other: []u8,
+            index: u64 = 0,
+
+            pub fn appliedIndex(self: *@This(), _: u64) !u64 {
+                return self.index;
+            }
+
+            pub fn isApplyRetryable(_: *@This(), _: anyerror) bool {
+                return false;
+            }
+
+            pub fn applyEntry(self: *@This(), decided: anytype) !void {
+                const entry = committedEntry(decided);
+                if (decided.disposition == .execute) {
+                    try std.testing.expectEqual(1, entry.term);
+                    try self.binding.requireStatementReplay(83, entry, self.route);
+                    var wrong = entry;
+                    wrong.data = self.other;
+                    try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, wrong, self.route));
+                    wrong = entry;
+                    wrong.index += 1;
+                    try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, wrong, self.route));
+                    wrong = entry;
+                    wrong.term += 1;
+                    try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, wrong, self.route));
+                    var other_route = self.route;
+                    other_route.metadata_group_id += 1;
+                    try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, entry, other_route));
+                    const other_binding = self.binding.*;
+                    try std.testing.expectError(error.InvalidTimelineOwner, other_binding.requireStatementReplay(83, entry, self.route));
+                    try std.testing.expectError(error.InvalidTimelineOwner, self.binding.placementFor(83, entry.term, self.route));
+                }
+                self.index = entry.index;
+            }
+        };
+        var sink: Sink = .{ .binding = &voter.application_binding, .route = fence, .other = different };
+        var wrong_cut = cut;
+        wrong_cut.hash[0] ^= 1;
+        try std.testing.expectError(error.WrongPredecessorHistory, voter.replayInherited(&sink, io, wrong_cut, 2, .{}));
+        try std.testing.expectError(error.ApplyBudgetExhausted, voter.replayInherited(&sink, io, cut, 1, .{}));
+        try std.testing.expectEqual(1, sink.index);
+        try std.testing.expect(sink.binding.inherited == null);
+        try voter.replayInherited(&sink, io, cut, 1, .{});
+        try std.testing.expectEqual(last, sink.index);
+        try std.testing.expect(sink.binding.inherited == null);
+        try std.testing.expectError(error.InvalidTimelineOwner, sink.binding.requireStatementReplay(83, .{ .term = 1, .index = 1, .data = close }, fence));
+        try sink.binding.requireStatementReplay(83, .{ .term = 2, .index = last + 1, .data = different }, fence);
+
+        // A second replacement may finish before the first mounted owner gets
+        // to submit a work claim. Only the two certified control slots can be
+        // skipped when the new owner reasserts the closed statement instant.
+        try std.testing.expect(voter.log.immediatelyPrecedesHandoffs(1, 1));
+        try std.testing.expect(!voter.log.immediatelyPrecedesHandoffs(1, last));
+        var next: quepaxa.Peer(Log) = .{ .alloc = a, .io = io, .log = &voter.log, .transport = router.executor(), .config = peer.config };
+        const plan2: [32]u8 = @splat(48);
+        const terminal = try next.reconfigurePlanned(&.{3}, plan2, rng.random(), 32);
+        try std.testing.expectEqual(last + 1, terminal);
+        const path = try std.fmt.allocPrintSentinel(a, "{s}/second", .{base}, 0);
+        defer a.free(path);
+        var second_wal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+        defer second_wal.close();
+        var second = try Log.installPlannedSuccessor(a, &second_wal, &voter.log, .{
+            .node = 3,
+            .group = 83,
+            .epoch = 3,
+            .members = .{3},
+            .application = 91,
+            .ordered_membership = true,
+            .incarnation = realm,
+            .parent = .{ .index = terminal, .hash = try voter.log.prefixHash(terminal) },
+        }, plan2);
+        defer second.deinit();
+        try second.requirePredecessorPlan(a, plan2);
+        try std.testing.expect(second.immediatelyPrecedesHandoffs(1, 1));
+        try std.testing.expect(!second.immediatelyPrecedesHandoffs(2, last));
+        try std.testing.expect(!second.immediatelyPrecedesHandoffs(2, 1));
+        try std.testing.expect(!second.immediatelyPrecedesHandoffs(3, terminal));
+        try std.testing.expect(!second.immediatelyPrecedesHandoffs(0, 0));
+    }
+};
+comptime {
+    if (@import("builtin").is_test) _ = consumer_tests;
 }
 
 pub fn Replica(comptime voters: usize) type {
@@ -455,18 +725,7 @@ pub fn Replica(comptime voters: usize) type {
             }
 
             pub fn requireSnapshotUnchanged(self: *const MountedCompaction) !void {
-                const io = self.source.genesis.io;
-                const dir = try self.generation.openDir(io, self.source.genesis.dir);
-                defer dir.close(io);
-                try self.requireSnapshotIn(dir);
-            }
-
-            fn requireSnapshotIn(self: *const MountedCompaction, dir: std.Io.Dir) !void {
-                const actual = dir.statFile(self.source.genesis.io, voter_wal.snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                    error.FileNotFound => return error.InvalidApplicationSnapshot,
-                    else => return err,
-                };
-                try requireSnapshotStat(self.snapshot_stat, actual);
+                try self.source.requireStagedSnapshot(self.generation, self.snapshot_stat);
             }
 
             /// Both routes have drained. Keep the already verified WAL and
@@ -478,7 +737,7 @@ pub fn Replica(comptime voters: usize) type {
                 const root = source.genesis.dir;
                 const dir = try self.generation.openDir(io, root);
                 errdefer dir.close(io);
-                try self.requireSnapshotIn(dir);
+                try requireSnapshotIn(io, dir, self.snapshot_stat);
                 try self.rewrite.finish(&source.log);
                 var replacement = try source.openCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
                 defer if (replacement) |*cursor| cursor.deinit();
@@ -602,15 +861,16 @@ pub fn Replica(comptime voters: usize) type {
             const dir = self.genesis.dir;
             const file = try snapshot_files.create(io, dir, learner_source_partial, .replace);
             defer file.close(io);
-            defer dir.deleteFile(io, learner_source_partial) catch {};
+            errdefer snapshot_files.discardStaging(io, dir, learner_source_partial, file);
             try pin.writeFile(io, file, self.peer.config.key, staged_snapshot_limit);
             try context.ensureActive();
             try file.sync(io);
+            const publication = try snapshot_files.pinStaging(io, dir, learner_source_partial, file);
             try self.peer.mutex.lock(io);
             defer self.peer.mutex.unlock(io);
             if (self.log.sealed != null) return error.ConfigurationSealed;
             self.peer.learner_snapshot = null;
-            try std.Io.Dir.rename(dir, learner_source_partial, dir, Peer.learner_snapshot_name, io);
+            _ = try snapshot_files.moveStaging(io, dir, publication, dir, Peer.learner_snapshot_name, .replace);
             self.peer.learner_snapshot = .{
                 .dir = dir,
                 .plan = digest,
@@ -639,21 +899,24 @@ pub fn Replica(comptime voters: usize) type {
             defer file.close(io);
             if (!try donor.resumeLearnerSnapshot(a, io, file, index, digest, progress))
                 return error.ApplicationSnapshotUnavailable;
+            const publication = try snapshot_files.pinStaging(io, dir, partial, file);
             // A complete spool skips the network on retry. Discard it if
             // authentication or cut validation fails, or it would poison retries.
             const image = Snapshot.NativePolicy.forTransfer(donor.required_snapshot_prefix != null).openFile(io, file, key, plan.metadata_incarnation, staged_snapshot_limit) catch |err| {
+                try publication.requireCurrent(io, dir);
                 try progress.clear(io);
                 try file.setLength(io, 0);
                 return err;
             };
             if (image.cut.group != plan.group or image.cut.application != plan.application or image.cut.index != index) {
+                try publication.requireCurrent(io, dir);
                 try progress.clear(io);
                 try file.setLength(io, 0);
                 return error.InvalidApplicationSnapshot;
             }
             try donor.context.ensureActive();
             try file.sync(io);
-            try std.Io.Dir.rename(dir, partial, dir, name, io);
+            _ = try snapshot_files.moveStaging(io, dir, publication, dir, name, .replace);
             try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
         }
@@ -730,9 +993,22 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         fn requireSnapshotStat(expected: std.Io.File.Stat, actual: std.Io.File.Stat) !void {
-            if (actual.kind != .file or expected.inode != actual.inode or expected.size != actual.size or
-                !std.meta.eql(expected.mtime, actual.mtime) or !std.meta.eql(expected.ctime, actual.ctime))
-                return error.InvalidApplicationSnapshot;
+            if (actual.kind != .file or !snapshot_files.sameVersion(expected, actual)) return error.InvalidApplicationSnapshot;
+        }
+
+        fn requireSnapshotIn(io: std.Io, dir: std.Io.Dir, expected: std.Io.File.Stat) !void {
+            const actual = dir.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return error.InvalidApplicationSnapshot,
+                else => return err,
+            };
+            try requireSnapshotStat(expected, actual);
+        }
+
+        fn requireStagedSnapshot(self: *const Self, generation: voter_wal.Generation, expected: std.Io.File.Stat) !void {
+            const io = self.genesis.io;
+            const dir = try generation.openDir(io, self.genesis.dir);
+            defer dir.close(io);
+            try requireSnapshotIn(io, dir, expected);
         }
 
         fn stageCompactionSnapshot(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !std.Io.File.Stat {
@@ -768,6 +1044,7 @@ pub fn Replica(comptime voters: usize) type {
             pinned: Log.VoterRewrite,
             journal: wal.WAL,
             log: Log,
+            snapshot_stat: std.Io.File.Stat,
             publishing: bool = false,
 
             pub fn deinit(self: *MountedSnapshotCatchUp) void {
@@ -781,9 +1058,15 @@ pub fn Replica(comptime voters: usize) type {
             /// Avoid draining a voter that recovered while staging ran.
             pub fn stillNeeded(self: *const MountedSnapshotCatchUp) !bool {
                 const source = self.source;
-                try source.peer.mutex.lock(source.peer.io);
-                defer source.peer.mutex.unlock(source.peer.io);
-                return source.canCatchUpTo(self.generation.snapshot.index);
+                {
+                    try source.peer.mutex.lock(source.peer.io);
+                    defer source.peer.mutex.unlock(source.peer.io);
+                    if (!source.canCatchUpTo(self.generation.snapshot.index)) return false;
+                }
+                // The checked package can wait for a later reconcile pass.
+                // Keep a working voter mounted if the stage changed meanwhile.
+                try source.requireStagedSnapshot(self.generation, self.snapshot_stat);
+                return true;
             }
 
             /// The host has drained both routes. Ordinary startup selects
@@ -792,6 +1075,7 @@ pub fn Replica(comptime voters: usize) type {
                 const source = self.source;
                 if (source.registration != null) return error.ReplicaStillServing;
                 if (!try self.pinned.finishCatchUp(&source.log, &self.log)) return;
+                try source.requireStagedSnapshot(self.generation, self.snapshot_stat);
                 try self.generation.publishTracked(source.genesis.io, source.genesis.dir, &self.publishing);
             }
         };
@@ -848,11 +1132,13 @@ pub fn Replica(comptime voters: usize) type {
             errdefer candidate.log.deinit();
             try candidate.journal.sync(true);
 
-            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
-            defer file.close(io);
-            const image = try self.checkedVoterSnapshot(io, file, &candidate.log, generation, key);
+            const package = try snapshot_files.Published.openFile(io, dir, voter_wal.snapshot_name, null, error.InvalidApplicationSnapshot);
+            defer package.file.close(io);
+            const image = try self.checkedVoterSnapshot(io, package.file, &candidate.log, generation, key);
             const Results = @import("../quepaxa/results.zig").Results;
-            try Results.verifySnapshotFile(&candidate.log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+            try Results.verifySnapshotFile(&candidate.log, image.cut.index, io, package.file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+            try package.requireCurrent(io, dir);
+            candidate.snapshot_stat = package.before;
             // Provision only the private cursor. Startup installs the native
             // projection after the generation selector is durable.
             var checkpoint = try Checkpoint.openWithResults(io, dir, &candidate.log, self.machine.stateMachine(), .create, self.results.observer());
@@ -898,27 +1184,7 @@ pub fn Replica(comptime voters: usize) type {
         /// Activate while the predecessor roster is intact. The ordinary
         /// successor seal can then proceed after a retiring voter stops.
         pub fn prepareProtectedCompaction(self: *Self, context: operation.RequestContext) !u64 {
-            if (comptime !linked_storage) return error.UnsupportedOperation;
-            const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            if (!projection.snapshot_transfer_configured) return error.ApplicationDecoderUnavailable;
-            try context.ensureActive();
-            try self.peer.requireDecoderVersion(table.protected_snapshot_decoder_version);
-            const protocol = table.protected_snapshot_decoder_version;
-            const group = self.log.config.group;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const random = entropy.interface();
-            for (0..self.mount.max_rounds) |_| {
-                try context.ensureActive();
-                const prefix = try self.peer.readBarrier(&self.checkpoint, random, self.mount.max_entries, self.mount.max_rounds);
-                if (try projection.raftBatchProtocolVersionForRequest(group) >= protocol) return prefix;
-                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.alloc, self.mount.binding.table, protocol);
-                defer self.alloc.free(barrier);
-                _ = self.peer.submitAfter(prefix, random.int(u128) | 1, barrier, random, self.mount.max_rounds) catch |err| switch (err) {
-                    error.PrefixChanged => continue,
-                    else => return err,
-                };
-            }
-            return error.ProposalBudgetExhausted;
+            return self.mount.prepareProtectedCompaction(context);
         }
 
         /// Reconciliation serializes this check with successor staging. Only
@@ -1014,7 +1280,7 @@ pub fn Replica(comptime voters: usize) type {
             }
             if (self.application_quiesced) return;
             self.follower.stop();
-            try registration.application.unmount();
+            try registration.application.unmountSealed(self.log.config, .{ .index = cut.cut.index, .hash = cut.cut.hash });
             self.application_quiesced = true;
         }
 
@@ -1048,6 +1314,34 @@ pub fn Replica(comptime voters: usize) type {
         pub fn publishServing(self: *Self, router: *Router) !void {
             if (self.registration != null) return error.ReplicaAlreadyOpen;
             self.registration = try self.host.mountReplica(router, &self.mount);
+        }
+
+        // The planned successor WAL keeps each decided command's original
+        // epoch. Only this private catch-up lane may replay those positions.
+        fn replayInherited(self: *Self, checkpoint: anytype, io: std.Io, cut: qp.membership.Anchor, max_entries: usize, context: operation.RequestContext) !void {
+            const cfg = self.log.config;
+            const binding = &self.application_binding;
+            if (binding.inherited != null or !cfg.ordered_membership or cfg.epoch != binding.configuration or
+                cfg.group != binding.group or cfg.node != binding.member.node or
+                !std.meta.eql(cfg.incarnation orelse return error.InvalidTimelineOwner, binding.incarnation) or
+                !std.meta.eql(binding.statement_config orelse return error.InvalidTimelineOwner, try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(cfg.epoch, cfg.application, &cfg.members)))
+                return error.InvalidTimelineOwner;
+            if (!std.meta.eql(cfg.parent orelse return error.WrongPredecessorHistory, cut) or
+                !std.meta.eql(try self.log.prefixHash(cut.index), cut.hash)) return error.WrongPredecessorHistory;
+            binding.inherited = .{ .ptr = self, .require = requireInheritedEntry };
+            defer {
+                binding.inherited = null;
+                binding.predecessor_history = null;
+            }
+            try replaySuccessor(self.alloc, io, &self.log, checkpoint, cfg.group, cut.index, max_entries, context);
+        }
+
+        fn requireInheritedEntry(ptr: *const anyopaque, binding: *const TableApply.CheckpointBinding, term: u64, index: u64, bytes: []const u8) !void {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const parent = self.log.config.parent orelse return error.InvalidTimelineOwner;
+            if (binding != &self.application_binding or index >= parent.index) return error.InvalidTimelineOwner;
+            const original = try self.log.executedCommand(index, bytes) orelse return error.InvalidTimelineOwner;
+            if (original.epoch != term) return error.InvalidTimelineOwner;
         }
 
         fn openReplica(host: *table.TableHost, options: Options, incoming: ?Successor) !*Self {
@@ -1231,7 +1525,7 @@ pub fn Replica(comptime voters: usize) type {
             // fails. Preserve the durable WAL for the next attempt.
             errdefer self.journal.abandonAfterCrash();
             var retained_copy: ?RetainedCopy = null;
-            defer if (retained_copy) |copy| copy.file.close(io);
+            defer if (retained_copy) |copy| copy.source.file.close(io);
             const compacted = if (generation != null) null else if (successor) |input|
                 try self.selectCompactedSuccessor(input, config, peer_config, admitted, &retained_copy)
             else
@@ -1293,6 +1587,21 @@ pub fn Replica(comptime voters: usize) type {
                 .incarnation = binding.metadata_incarnation,
                 .configuration = config.epoch,
                 .statement_config = try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(config.epoch, config.application, &config.members),
+                .predecessor_history = if (successor) |input| history: {
+                    // requirePredecessorPlan bound this WAL to the catalog
+                    // plan. Keep the log address, never a slice into a WAL
+                    // generation that compaction can replace.
+                    const Config = @import("../metadata/storage/statement_activation.zig").QuePaxaConfig;
+                    var nodes: [voters]u64 = undefined;
+                    if (input.plan.predecessor.len != nodes.len) return error.WrongReplicaPlacement;
+                    for (&nodes, input.plan.predecessor) |*id, previous| id.* = previous.node_id;
+                    break :history .{
+                        .log = &self.log,
+                        .epochAt = inheritedEpoch,
+                        .seal = input.cut.index,
+                        .predecessor = try Config.init(input.plan.predecessor_epoch, config.application, &nodes),
+                    };
+                } else null,
                 .member = .{ .node = local.node_id, .store = local.store_id, .replica = record.replica_id, .version = record.metadata_version, .root = local.root_incarnation },
             };
             self.machine = .{
@@ -1311,19 +1620,27 @@ pub fn Replica(comptime voters: usize) type {
                 var empty = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
                 empty.deinit();
             }
-            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted, options.apply) else false;
+            // Replay can outlive the installer. Keep the authenticated file
+            // selected until the last rename or removal, even on cold resume.
+            var recovery_package = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted, options.apply) else null;
+            defer if (recovery_package) |source| source.file.close(io);
+            const downloaded_snapshot = recovery_package != null;
             var promote_staged_snapshot = false;
             if (compacted) |selected| if (!downloaded_snapshot) {
                 // A retained cursor can skip installation. Authenticate the
                 // exact package we will promote as this voter's donor image.
                 const staged = try self.hasStagedSnapshot();
                 const pinned = if (staged) null else retained_copy;
-                const package_name: []const u8 = if (staged) staged_snapshot_name else Peer.compaction_snapshot_name;
-                const file = if (pinned) |copy| copy.file else try self.genesis.dir.openFile(io, package_name, .{ .follow_symlinks = false });
-                defer if (pinned == null) file.close(io);
+                if (pinned == null) recovery_package = if (staged)
+                    try openStaging(io, self.genesis.dir, staged_snapshot_name)
+                else
+                    try snapshot_files.Published.openFile(io, self.genesis.dir, Peer.compaction_snapshot_name, null, error.InvalidApplicationSnapshot);
+                const publication = if (pinned) |copy| copy.source else recovery_package.?;
+                const file = publication.file;
                 const image = if (pinned) |copy| copy.image else try self.openSuccessorSnapshot(io, file, peer_config.key, selected);
                 try Checkpoint.verifySnapshotCut(&self.log, image.cut, config.parent.?.index);
                 try @import("../quepaxa/results.zig").Results.verifySnapshotFile(&self.log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+                try publication.requireCurrent(io, self.genesis.dir);
                 promote_staged_snapshot = staged;
             };
             self.checkpoint = (if (generation != null and generation.?.checkpoint != .root) checkpoint: {
@@ -1353,8 +1670,7 @@ pub fn Replica(comptime voters: usize) type {
             if (successor == null) if (restore_owner) |value|
                 try self.prepareRestoreOwner(options, value, mode);
             if (successor) |input| {
-                const cut = config.parent.?.index;
-                try replaySuccessor(a, io, &self.log, &self.checkpoint, config.group, cut, input.max_replay_entries, input.context);
+                try self.replayInherited(&self.checkpoint, io, input.cut, input.max_replay_entries, input.context);
                 try self.validateProjection(options.projection);
                 // A crash can leave a partially replayed private bootstrap.
                 // Verify its publication receipt at the sealed cut even on
@@ -1368,16 +1684,19 @@ pub fn Replica(comptime voters: usize) type {
             // publishing the local admission marker, including successors.
             const protocol = @import("../common/data_raft_protocol.zig");
             const active = try options.projection.raftBatchProtocolVersionForRequest(config.group);
-            if (active >= protocol.statement_version and
-                active > protocol.mountedStatementDecoder(peer_config.decoder_version, peer_config.statement_decoder))
+            const statement_capability = protocol.mountedStatementDecoder(peer_config.decoder_version, peer_config.statement_decoder);
+            if (active > protocol.raft_portable_native_snapshot_protocol_version and
+                (!protocol.isMountedStatementFloor(active) or !protocol.supportsStatementDecoder(statement_capability)))
                 return error.ApplicationDecoderUnavailable;
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
             if (promote_staged_snapshot) {
                 // The retained projection already has its own verified cursor.
                 // Keep the package so this voter can donate its compacted history.
-                const dir = self.genesis.dir;
-                try std.Io.Dir.renamePreserve(dir, staged_snapshot_name, dir, Peer.compaction_snapshot_name, io);
-                try fs.syncDirectoryHandlePortable(io, dir);
+                try finishSuccessorSnapshot(io, self.genesis.dir, recovery_package.?, Peer.compaction_snapshot_name);
+            } else if (recovery_package) |source| {
+                try source.requireCurrent(io, self.genesis.dir);
+            } else if (retained_copy) |copy| {
+                try copy.source.requireCurrent(io, self.genesis.dir);
             }
             try self.genesis.finish(&self.log, &self.checkpoint);
             if (admission_dir) |dir| {
@@ -1387,15 +1706,9 @@ pub fn Replica(comptime voters: usize) type {
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
             if (downloaded_snapshot) {
-                const dir = self.genesis.dir;
-                if (compacted != null) {
-                    // Preserve the verified base as an independently durable
-                    // recovery package when this voter later retires.
-                    try std.Io.Dir.renamePreserve(dir, staged_snapshot_name, dir, Peer.compaction_snapshot_name, io);
-                } else {
-                    try dir.deleteFile(io, staged_snapshot_name);
-                }
-                try fs.syncDirectoryHandlePortable(io, dir);
+                // A compacted voter can donate the authenticated package
+                // after retirement. A fully replayed voter can drop it.
+                try finishSuccessorSnapshot(io, self.genesis.dir, recovery_package.?, if (compacted != null) Peer.compaction_snapshot_name else null);
             }
             // A learner checkpoint or full WAL replay can finish the handoff
             // even if a previous donor left an incomplete snapshot.
@@ -1412,6 +1725,7 @@ pub fn Replica(comptime voters: usize) type {
                 .config = peer_config,
                 .handoff_application = if (linked_storage) &self.checkpoint else null,
                 .voter_snapshot_dir = generation_dir,
+                .native_policy = self.native_policy,
             };
             self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .checkpoint_binding = &self.application_binding, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .replicated_transaction_authorizer = options.replicated_transaction_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
@@ -1485,7 +1799,16 @@ pub fn Replica(comptime voters: usize) type {
             self.genesis.dir.deleteFile(self.genesis.io, staged_snapshot_progress) catch {};
         }
 
-        const RetainedCopy = struct { file: std.Io.File, image: Snapshot.NativeFile };
+        const RetainedCopy = struct { source: snapshot_files.Published, image: Snapshot.NativeFile };
+
+        fn openStaging(io: std.Io, dir: std.Io.Dir, name: []const u8) !snapshot_files.Published {
+            const opened = try snapshot_files.Published.openFile(io, dir, name, null, error.InvalidApplicationSnapshot);
+            errdefer opened.file.close(io);
+            // A pre-enrollment spool can need tighter permissions. Capture
+            // the resulting ctime before package authentication.
+            _ = try snapshot_files.stagingSize(io, opened.file);
+            return snapshot_files.pinStaging(io, dir, name, opened.file);
+        }
 
         fn compactionCut(config: Log.Config, anchor: qp.membership.Anchor) Snapshot.Cut {
             return .{ .group = config.group, .application = config.application, .index = anchor.index, .prefix = anchor.hash };
@@ -1529,13 +1852,16 @@ pub fn Replica(comptime voters: usize) type {
                 // can leave a different or incomplete package at this path.
                 // Pin the verified handle through replay to avoid a second MAC
                 // pass over the full image when checking its receipt journal.
-                const file = try self.genesis.dir.openFile(io, name, .{ .follow_symlinks = false });
+                const publication = try openStaging(io, self.genesis.dir, name);
+                const file = publication.file;
                 var discard = false;
                 errdefer {
+                    if (discard) publication.requireCurrent(io, self.genesis.dir) catch {
+                        discard = false;
+                    };
+                    if (discard) snapshot_files.discardFile(io, self.genesis.dir, name);
                     file.close(io);
-                    if (discard) self.genesis.dir.deleteFile(io, name) catch {};
                 }
-                _ = try snapshot_files.stagingSize(io, file);
                 const image = self.native_policy.openCompacted(io, file, peer.key, config.incarnation, staged_snapshot_limit, compactionCut(config, anchor)) catch |err| {
                     discard = switch (err) {
                         error.InvalidApplicationSnapshot, error.SnapshotTooLarge, error.WrongApplicationCheckpoint, error.WrongApplicationHistory => true,
@@ -1545,7 +1871,8 @@ pub fn Replica(comptime voters: usize) type {
                 };
                 try file.sync(io);
                 try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, self.genesis.dir);
-                retained_copy.* = .{ .file = file, .image = image };
+                try publication.requireCurrent(io, self.genesis.dir);
+                retained_copy.* = .{ .source = publication, .image = image };
                 return Peer.archiveCompaction(anchor, peer.key);
             }
             const donor = input.predecessor orelse {
@@ -1580,7 +1907,8 @@ pub fn Replica(comptime voters: usize) type {
                 capability.deinit(a);
             }
             if (try self.hasStagedSnapshot()) {
-                const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
+                const publication = try openStaging(io, dir, staged_snapshot_name);
+                const file = publication.file;
                 defer file.close(io);
                 const image = try self.native_policy.openFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
                 const anchor = try snapshotAnchor(image.cut, config, input.cut, 0);
@@ -1588,6 +1916,7 @@ pub fn Replica(comptime voters: usize) type {
                     // A crash may have interrupted the previous rename before
                     // the directory sync. Settle it before committing the WAL.
                     try fs.syncDirectoryHandlePortable(io, dir);
+                    try publication.requireCurrent(io, dir);
                     return Peer.archiveCompaction(anchor, peer.key);
                 }
                 // No WAL has adopted this package yet. Another donor can
@@ -1611,16 +1940,19 @@ pub fn Replica(comptime voters: usize) type {
                 if (required) return error.ApplicationSnapshotRecoveryRequired;
                 return null;
             }
+            const partial = try snapshot_files.pinStaging(io, dir, staged_snapshot_partial, file);
             const image = self.native_policy.openFile(io, file, peer.key, config.incarnation, staged_snapshot_limit) catch |err| {
+                try partial.requireCurrent(io, dir);
                 self.discardSnapshotDownload();
                 return err;
             };
             const anchor = snapshotAnchor(image.cut, config, input.cut, history.compacted_through) catch |err| {
+                try partial.requireCurrent(io, dir);
                 self.discardSnapshotDownload();
                 return err;
             };
             try file.sync(io);
-            try std.Io.Dir.rename(dir, staged_snapshot_partial, dir, staged_snapshot_name, io);
+            _ = try snapshot_files.moveStaging(io, dir, partial, dir, staged_snapshot_name, .replace);
             try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
             try input.context.ensureActive();
@@ -1634,10 +1966,11 @@ pub fn Replica(comptime voters: usize) type {
             const spool = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{ .follow_symlinks = false });
             defer spool.close(io);
             const name = std.fs.path.basename(path);
-            const file = spool.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            const publication = openStaging(io, spool, name) catch |err| switch (err) {
                 error.FileNotFound => return null,
                 else => return err,
             };
+            const file = publication.file;
             defer file.close(io);
             const image = self.native_policy.openFile(io, file, peer.key, config.incarnation, staged_snapshot_limit) catch |err| switch (err) {
                 error.InvalidApplicationSnapshot, error.SnapshotTooLarge => return null,
@@ -1650,7 +1983,7 @@ pub fn Replica(comptime voters: usize) type {
                 else => return err,
             })) return null;
             try input.context.ensureActive();
-            try std.Io.Dir.rename(spool, name, self.genesis.dir, staged_snapshot_name, io);
+            _ = try snapshot_files.moveStaging(io, spool, publication, self.genesis.dir, staged_snapshot_name, .replace);
             try fs.syncDirectoryHandlePortable(io, self.genesis.dir);
             try fs.syncDirectoryHandlePortable(io, spool);
             std.log.info("QuePaxa successor adopted learner checkpoint group_id={d} index={d}", .{ config.group, anchor.index });
@@ -1728,9 +2061,9 @@ pub fn Replica(comptime voters: usize) type {
             try cursor.seedSuccessorPrefix(self.genesis.dir, &self.log, input.context);
         }
 
-        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, compacted: ?Log.Compaction, apply: *TableApply) !bool {
-            if (comptime !linked_storage) return false;
-            if (input.retained != null or (input.retained_root != null and compacted == null)) return false;
+        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, compacted: ?Log.Compaction, apply: *TableApply) !?snapshot_files.Published {
+            if (comptime !linked_storage) return null;
+            if (input.retained != null or (input.retained_root != null and compacted == null)) return null;
 
             const a = self.alloc;
             const io = self.genesis.io;
@@ -1750,11 +2083,12 @@ pub fn Replica(comptime voters: usize) type {
                     defer cursor.deinit();
                     break :blk try cursor.appliedIndex(self.log.config.group) > base.snapshot.index;
                 };
-                if (usable) return false;
+                if (usable) return null;
             };
             if (try self.hasStagedSnapshot()) {
-                const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
-                defer file.close(io);
+                const publication = try openStaging(io, dir, staged_snapshot_name);
+                const file = publication.file;
+                errdefer file.close(io);
                 const image = try self.openSuccessorSnapshot(io, file, peer.key, compacted);
                 try Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index);
                 if (input.application_snapshot) |explicit|
@@ -1763,9 +2097,10 @@ pub fn Replica(comptime voters: usize) type {
                 // checkpoint claim, which names these exact authenticated bytes.
                 try fs.syncDirectoryHandlePortable(io, dir);
                 try input.context.ensureActive();
+                try publication.requireCurrent(io, dir);
                 var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit, installer);
                 checkpoint.deinit();
-                return true;
+                return publication;
             }
 
             if (input.application_snapshot) |snapshot| {
@@ -1775,42 +2110,49 @@ pub fn Replica(comptime voters: usize) type {
                     empty.deinit();
                 }
                 try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, snapshot.bytes, peer.key, snapshot.max_bytes, input.cut.index, installer);
-                return false;
+                return null;
             }
 
-            const donor = input.predecessor orelse return false;
-            if (donor.history_epoch != null) return false;
+            const donor = input.predecessor orelse return null;
+            if (donor.history_epoch != null) return null;
             {
                 var checkpoint = try self.genesis.openApplication(&self.log, machine, observer);
                 defer checkpoint.deinit();
-                if (!try checkpoint.canRestoreSnapshot()) return false;
+                if (!try checkpoint.canRestoreSnapshot()) return null;
             }
             const progress = try self.successorSnapshotProgress(input);
             const file = try snapshot_files.create(io, dir, staged_snapshot_partial, .preserve);
-            defer file.close(io);
+            errdefer file.close(io);
             const downloaded = donor.resumeApplicationSnapshot(a, io, file, input.cut.index, progress) catch |err| switch (err) {
-                error.HandoffUnavailable, error.UnknownPeer, error.ConnectionRefused, error.Timeout => return false,
+                error.HandoffUnavailable, error.UnknownPeer, error.ConnectionRefused, error.Timeout => false,
                 else => return err,
             };
-            if (!downloaded) return false;
+            if (!downloaded) {
+                file.close(io);
+                return null;
+            }
+            const partial = try snapshot_files.pinStaging(io, dir, staged_snapshot_partial, file);
             const image = self.openSuccessorSnapshot(io, file, peer.key, compacted) catch |err| {
+                try partial.requireCurrent(io, dir);
                 self.discardSnapshotDownload();
                 return err;
             };
             Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index) catch |err| {
+                try partial.requireCurrent(io, dir);
                 self.discardSnapshotDownload();
                 return err;
             };
             // Persist the verified package before storage installation. The
             // donor can disappear while the installer is recovering.
             try file.sync(io);
-            try std.Io.Dir.renamePreserve(dir, staged_snapshot_partial, dir, staged_snapshot_name, io);
+            const publication = try snapshot_files.moveStaging(io, dir, partial, dir, staged_snapshot_name, .preserve);
             try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
             try input.context.ensureActive();
+            try publication.requireCurrent(io, dir);
             var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit, installer);
             checkpoint.deinit();
-            return true;
+            return publication;
         }
 
         fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner, mode: Genesis.Mode) !void {
@@ -1862,6 +2204,11 @@ pub fn Replica(comptime voters: usize) type {
             } else {
                 try native.primeRestoreOwner(group, admitted.table_name, descriptor);
             }
+        }
+
+        fn inheritedEpoch(ptr: *const anyopaque, index: u64) !u64 {
+            const log: *const Log = @ptrCast(@alignCast(ptr));
+            return (try log.committedPosition(index)).epoch;
         }
 
         fn validateProjection(self: *Self, projection: *ApplyStore) !void {
@@ -1953,12 +2300,19 @@ pub fn Replica(comptime voters: usize) type {
 
         fn observeWalFreeBytes(ptr: *anyopaque) ?u64 {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            // Called only by WalStore.noteDiskFull on ENOSPC. An append
+            // can fail before reaching the LSM file writer.
+            var available: ?u64 = null;
+            defer std.log.warn("QuePaxa WAL full group_id={d} voter={d} available_bytes={?d}", .{
+                self.log.config.group, self.log.config.node, available,
+            });
             const fs = @import("antfly_platform").filesystem;
             if (!fs.capacity_supported) return null;
             const path = self.activeWalPath() orelse return null;
             defer self.alloc.free(path);
             const capacity = fs.capacity(path) catch return null;
-            return capacity.available_bytes;
+            available = capacity.available_bytes;
+            return available;
         }
 
         fn activeWalPath(self: *Self) ?[:0]u8 {

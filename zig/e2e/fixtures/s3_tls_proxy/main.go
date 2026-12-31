@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The qualification proxy forwards loopback S3, KMS and OAuth requests without changing their
+// The qualification proxy forwards loopback S3, GCS, KMS and OAuth requests without changing their
 // signed Host or request target and records the negotiated TLS key exchange.
 package main
 
@@ -36,6 +36,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -119,11 +120,12 @@ func main() {
 	weakerHybrid := flag.Bool("mlkem768", false, "Offer only X25519MLKEM768 key exchange")
 	issuer := flag.Bool("issuer", false, "Record TLS parameters for the test issuer's two fixed GET routes")
 	s3 := flag.Bool("s3", false, "Record TLS parameters and HTTP methods for the loopback S3 drill")
+	gcs := flag.Bool("gcs", false, "Record TLS parameters and operation kinds for the loopback GCS drill")
 	flag.Parse()
-	if *s3 && *issuer {
+	if (*s3 && *gcs) || (*issuer && (*s3 || *gcs)) {
 		log.Fatal("select only one trace format")
 	}
-	if *s3 {
+	if *s3 || *gcs {
 		log.SetFlags(0)
 	}
 	if *weakerHybrid && *classical {
@@ -163,6 +165,16 @@ func main() {
 					route = "jwks"
 				}
 				log.Printf("issuer %s %s %s %s %s", r.Method, route, tls.VersionName(r.TLS.Version), r.TLS.CurveID, tls.CipherSuiteName(r.TLS.CipherSuite))
+			} else if *gcs {
+				// A listing alone cannot attest a restore. Never record the
+				// bucket, generation, upload session or authorization header.
+				kind := "metadata"
+				if r.Method == http.MethodGet && r.URL.Query().Get("alt") == "media" {
+					kind = "media"
+				} else if strings.HasPrefix(r.URL.Path, "/upload/") {
+					kind = "upload"
+				}
+				log.Printf("gcs %s %s %s %s %s", r.Method, kind, tls.VersionName(r.TLS.Version), r.TLS.CurveID, tls.CipherSuiteName(r.TLS.CipherSuite))
 			} else if *s3 {
 				// Object keys, request URLs and signing headers stay out of the trace.
 				log.Printf("s3 %s %s %s %s", r.Method, tls.VersionName(r.TLS.Version), r.TLS.CurveID, tls.CipherSuiteName(r.TLS.CipherSuite))

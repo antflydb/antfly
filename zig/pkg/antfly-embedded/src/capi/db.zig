@@ -1232,6 +1232,46 @@ pub const HandleGuard = struct {
         return true;
     }
 
+    /// Legacy ID searches stamp the current primary identity and cannot
+    /// select an older published cut. Catch up only the requested projection
+    /// before stamping. Never replay through a Lite reader slot or change an
+    /// explicit caller pin. A lease-backed request owns its own admission.
+    fn prepareStampedIndexRead(self: *HandleGuard, ptr: ?*anyopaque, index: ?[]const u8, pinned: ?u64) ?capi.ErrorCode {
+        const name = index orelse return null;
+        if (name.len == 0 or pinned != null or self.handle.readable_lease_hook != null or self.handle.open_mode != .writer) return null;
+        if (self.connection) |connection| if (connection.options.open_mode != .writer) return null;
+        const current = self.handle.database();
+        if (current.open_mode != .writer) return null;
+        const target = current.core.nextDerivedSequence();
+        if (target == 0) return null;
+        if (current.executor.appliedSequence(name)) |applied| {
+            if (applied >= target) return null;
+        } else if (current.executor.hasWorkers()) return null;
+
+        // Use a single admission window, including any wait to reacquire
+        // the writer lease. A spent budget must never initiate maintenance.
+        const budget: i96 = @min(self.admission_budget_ns orelse std.time.ns_per_s, std.time.ns_per_s);
+        if (budget <= 0) return capi.mapError(error.IndexRebuilding);
+        const until = std.Io.Clock.awake.now(handleLockIo()).nanoseconds + budget;
+        if (self.read_slot) {
+            self.admission_budget_ns = budget;
+            self.suspendQuery();
+            if (!self.resumeAccess(ptr, .maintain)) return capi.mapError(error.InvalidArgument);
+            if (self.entry_error) |code| return code;
+        }
+        // Reentry can refresh the foreground root. Never retain the earlier
+        // database or index across the handoff.
+        const database = self.handle.database();
+        const remaining = until - std.Io.Clock.awake.now(handleLockIo()).nanoseconds;
+        if (remaining <= 0) return capi.mapError(error.IndexRebuilding);
+        const deadline = database.backend_runtime.monotonicClock().nowRealtimeNs() +| @as(u64, @intCast(remaining));
+        _ = database.waitForCurrentIndexTargets(&.{name}, deadline) catch |err| return capi.mapError(switch (err) {
+            error.DerivedWorkerPaused, error.EnrichmentWaitTimeout => error.IndexRebuilding,
+            else => err,
+        });
+        return null;
+    }
+
     pub fn leave(self: HandleGuard) void {
         self.leaveWithRegistry(true);
     }
@@ -1280,11 +1320,7 @@ pub const HandleGuard = struct {
                     const store = connection.current.?.owned_lite_backend.?.native_docstore.?;
                     connection.owner.writer_lane.checkin(connection, store);
                 }
-                if (guard.entry_error == null) {
-                    if (connection.current) |root| {
-                        if (root.owned_lite_backend.?.native_docstore.?.file.activeCheckpoint().commit_sequence != guard.entry_sequence) connection.notifyMutation();
-                    }
-                }
+                if (guard.entry_error == null) connection.notifyLaneMutation(guard.lane_pinned_root.?, guard.entry_sequence);
                 if (!guard.writer_lane_released) connection.mutex.unlock(io);
                 // Unpin last: this call's own durability wait (if any) has
                 // already resolved by the time `leave`/`leaveWithRegistry`
@@ -7949,6 +7985,18 @@ pub fn searchPublicQueryJson(
     request_json: capi.Slice,
     out_buf: *capi.Buffer,
 ) capi.ErrorCode {
+    return searchPublicQueryAttempt(handle, table_name, request_json, out_buf, false) orelse unreachable;
+}
+
+/// Null means that storage admitted no statement. All request allocations,
+/// including any table-local bindings, are gone before releasing the gate.
+fn searchPublicQueryAttempt(
+    handle: *Handle,
+    table_name: []const u8,
+    request_json: capi.Slice,
+    out_buf: *capi.Buffer,
+    wait_for_publication: bool,
+) ?capi.ErrorCode {
     capi.clearLastError();
     query_api.validateStoragePublicQueryRequestWithOptions(handle.alloc, request_json.bytes(), .{ .relation_aggregations = true }) catch |err| return capi.mapError(err);
     // `linked_storage` says this compiled library links the full storage
@@ -8006,14 +8054,24 @@ pub fn searchPublicQueryJson(
         // A standalone Lite read owns its primary and index identity.
         // Stamping the latest identity before admission can disqualify a
         // compatible earlier publication while replay is behind.
-        fn local(h: *Handle, request: *db_mod.types.SearchRequest) !?Result {
+        fn local(h: *Handle, request: *db_mod.types.SearchRequest, wait: bool) !?Result {
             if (h.readable_lease_hook != null or h.owned_lite_backend == null) return null;
             if (request.read_mode != null and request.read_mode != .published and request.read_mode != .at_least) return null;
             if (request.relation_aggregations_json.len != 0) return null;
             var probe = request.*;
             if (probe.read_mode == null) probe.read_mode = .published;
             try h.prepareSearchRequest(probe);
-            var captured = h.database().searchWithCapturedRequest(h.alloc, probe) catch |err| switch (err) {
+            // A pinned, explicit or provider-backed request has its own
+            // deadline and visibility contract. Never silently reinterpret it.
+            const may_wait = wait and request.read_mode == null and
+                request.minimum_revision == null and request.identity_read_generation == null and
+                request.execution_deadline_ns == null and request.cancellation == null and
+                request.dense == null and request.dense_queries.len == 0 and request.sparse == null and
+                request.sparse_queries.len == 0 and request.graph_queries.len == 0;
+            var captured = (if (may_wait)
+                h.database().searchWithLiteAdmission(h.alloc, probe)
+            else
+                h.database().searchWithCapturedRequest(h.alloc, probe)) catch |err| switch (err) {
                 error.UnsupportedQueryRequest => if (request.read_mode == null) return null else return err,
                 else => return err,
             };
@@ -8040,7 +8098,10 @@ pub fn searchPublicQueryJson(
             return .{ .search = search, .meta = .{ .aggregation_results = aggregations } };
         }
     };
-    var result = (DbSearchQuery.local(handle, &owned.req) catch |err| return capi.mapError(err)) orelse
+    var result = (DbSearchQuery.local(handle, &owned.req, wait_for_publication) catch |err| switch (err) {
+        error.LiteRankedAdmissionPending => return null,
+        else => return capi.mapError(err),
+    }) orelse
         (runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err));
     defer result.search.deinit();
     defer result.meta.deinit(handle.alloc);
@@ -8409,16 +8470,52 @@ pub fn antfly_db_search_json(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_json), .{ .name = "antfly_db_search_json" }), .{ handle_ptr, request_json, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
-    if (guard.entry_error) |code| {
-        guard.leave();
-        return capi.ensureError(code, @src().fn_name);
+    const entry = HandleEntry.capture(handle_ptr) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    defer entry.release();
+    const io = handleLockIo();
+    const clock = std.Io.Clock.awake;
+    var deadline: ?i96 = null;
+    var backoff: i96 = std.time.ns_per_ms;
+    while (true) {
+        const budget = if (deadline) |end| end - clock.now(io).nanoseconds else null;
+        if (budget != null and budget.? <= 0) return capi.mapError(error.IndexRebuilding);
+        {
+            var guard = enterWithAdmissionBudget(entry, handle_ptr, .read, .read_only, true, budget).?;
+            defer guard.leaveAccess();
+            if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
+            const handle = guard.handle;
+            if (!(requestLooksLikePublicQueryJson(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err)))
+                return searchInternalQueryJson(handle_ptr, &guard, request_json, out_buf);
+
+            const wait = if (guard.connection) |connection|
+                connection.options.profile == .native and connection.options.open_mode == .writer
+            else
+                false;
+            if (wait and @import("antfly_platform").env.getenv("ANTFLY_BENCH_QUERY_PROFILE") != null) {
+                const connection = guard.connection.?;
+                const root = connection.current.?;
+                const file = &root.owned_lite_backend.?.native_docstore.?.file;
+                std.log.info("antfly_bench_ranked phase=admit runtime={} committed={} durable={} index_changed={} maintenance={} pending_refresh={}", .{
+                    root.lite_runtime_sequence, file.committedSequence(), file.durableSequence(), file.indexCatalogChangedAfter(root.lite_runtime_sequence), connection.owner.maintenance_turn_root != null, connection.owner.foreground_runtime_stale,
+                });
+            }
+            if (searchPublicQueryAttempt(handle, handle.selected_table_name orelse "docs", request_json, out_buf, wait)) |code| return code;
+            // Selection failed before evaluation. Drop the runtime and
+            // reader slot for publication, keeping only the registry pin.
+            // Follow the one-second ranked admission limit, shortened by
+            // the remaining connection budget. No fresh budget on reentry.
+            const allowance = @min(guard.admission_budget_ns orelse std.time.ns_per_s, std.time.ns_per_s);
+            deadline = @min(deadline orelse std.math.maxInt(i96), clock.now(io).nanoseconds + allowance);
+        }
+        const left = deadline.? - clock.now(io).nanoseconds;
+        if (left <= 0) return capi.mapError(error.IndexRebuilding);
+        io.sleep(.fromNanoseconds(@min(backoff, left)), .awake) catch |err| return capi.mapError(err);
+        backoff = @min(backoff * 2, 16 * std.time.ns_per_ms);
     }
-    defer guard.leave();
-    const handle = guard.handle;
-    if (requestLooksLikePublicQueryJson(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err)) {
-        return searchPublicQueryJson(handle, handle.selected_table_name orelse "docs", request_json, out_buf);
-    }
+}
+
+fn searchInternalQueryJson(handle_ptr: ?*anyopaque, guard: *HandleGuard, request_json: capi.Slice, out_buf: *capi.Buffer) capi.ErrorCode {
+    const allocator = guard.lock_handle.alloc;
     const Request = struct {
         mode: []const u8,
         index_name: []const u8 = "",
@@ -8443,12 +8540,12 @@ pub fn antfly_db_search_json(
         identity_read_generation: ?u64 = null,
         aggregations: []const JsonSearchAggregationRequest = &.{},
     };
-    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| {
+    var parsed = record_reader.parseFromSlice(Request, allocator, request_json.bytes(), .{}) catch |err| {
         return capi.mapError(err);
     };
     defer parsed.deinit();
 
-    var query_arena = std.heap.ArenaAllocator.init(handle.alloc);
+    var query_arena = std.heap.ArenaAllocator.init(allocator);
     defer query_arena.deinit();
     const query_alloc = query_arena.allocator();
 
@@ -8504,6 +8601,8 @@ pub fn antfly_db_search_json(
         return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": search mode must be full_text, dense, or sparse");
     }
 
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, req.identity_read_generation)) |code| return code;
+    const handle = guard.handle;
     var result = runAtStampedGeneration(handle, &req, LocalSearchQuery{}) catch |err| return capi.mapError(err);
     defer result.deinit();
 
@@ -8592,14 +8691,15 @@ pub fn antfly_db_search_dense(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense), .{ .name = "antfly_db_search_dense" }), .{ handle_ptr, index_name, vector_ptr, vector_len, k, limit, offset, out_result });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
     if (vector_ptr == null or vector_len == 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": query vector must be nonempty and have a non-null pointer");
+    if (guard.prepareStampedIndexRead(handle_ptr, index_name.bytes(), null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(index_name.bytes(), vector_ptr.?[0..vector_len], k, limit, offset) catch |err| return capi.mapError(err);
     const identity_read_generation = currentIdentityReadGenerationForHandle(handle, null) catch |err| return capi.mapError(err);
 
@@ -8626,14 +8726,15 @@ pub fn antfly_db_search_dense_profile(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense_profile), .{ .name = "antfly_db_search_dense_profile" }), .{ handle_ptr, index_name, vector_ptr, vector_len, k, limit, offset, out_profile });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
     if (vector_ptr == null or vector_len == 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": query vector must be nonempty and have a non-null pointer");
+    if (guard.prepareStampedIndexRead(handle_ptr, index_name.bytes(), null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(index_name.bytes(), vector_ptr.?[0..vector_len], k, limit, offset) catch |err| return capi.mapError(err);
 
     var profiled = searchDenseOwnedProfiled(handle, index_name.bytes(), vector_ptr.?[0..vector_len], k, limit, offset) catch |err| return capi.mapError(err);
@@ -8710,16 +8811,18 @@ pub fn antfly_db_search_dense_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense_wire), .{ .name = "antfly_db_search_dense_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeDenseRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeDenseRequest(handle.alloc, &req);
+    var req = search_wire.decodeDenseRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeDenseRequest(allocator, &req);
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(req.index_name, req.vector, req.k, req.limit, req.offset) catch |err| return capi.mapError(err);
 
     const identity_read_generation = currentIdentityReadGenerationForHandle(handle, null) catch |err| return capi.mapError(err);
@@ -8745,16 +8848,18 @@ pub fn antfly_db_search_dense_wire_profile(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_dense_wire_profile), .{ .name = "antfly_db_search_dense_wire_profile" }), .{ handle_ptr, request_buf, out_buf, out_profile });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeDenseRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeDenseRequest(handle.alloc, &req);
+    var req = search_wire.decodeDenseRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeDenseRequest(allocator, &req);
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, null)) |code| return code;
+    const handle = guard.handle;
     handle.prepareDenseSearchRequest(req.index_name, req.vector, req.k, req.limit, req.offset) catch |err| return capi.mapError(err);
 
     const profiled = searchDenseWireOwnedProfiled(handle, request_buf.bytes()) catch |err| return capi.mapError(err);
@@ -8800,12 +8905,14 @@ pub fn antfly_db_search_text_match(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_match), .{ .name = "antfly_db_search_text_match" }), .{ handle_ptr, index_name, field, text, limit, offset, out_result });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
+    const selected = if (index_name.len == 0) tables_api.default_full_text_index_name else index_name.bytes();
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
     const handle = guard.handle;
     var owned = searchTextMatchOwned(handle, index_name.bytes(), field.bytes(), text.bytes(), "", 1.0, limit, offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8845,16 +8952,19 @@ pub fn antfly_db_search_text_match_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_match_wire), .{ .name = "antfly_db_search_text_match_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeTextMatchRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeTextMatchRequest(handle.alloc, &req);
+    var req = search_wire.decodeTextMatchRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeTextMatchRequest(allocator, &req);
+    const selected = if (req.index_name.len == 0) tables_api.default_full_text_index_name else req.index_name;
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
+    const handle = guard.handle;
 
     var owned = searchTextMatchOwned(handle, req.index_name, req.field, req.text, req.analyzer, req.boost, req.limit, req.offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8871,16 +8981,19 @@ pub fn antfly_db_search_text_term_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_term_wire), .{ .name = "antfly_db_search_text_term_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeTextTermRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeTextTermRequest(handle.alloc, &req);
+    var req = search_wire.decodeTextTermRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeTextTermRequest(allocator, &req);
+    const selected = if (req.index_name.len == 0) tables_api.default_full_text_index_name else req.index_name;
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
+    const handle = guard.handle;
 
     var owned = searchTextTermOwned(handle, req.index_name, req.field, req.text, req.boost, req.limit, req.offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8897,16 +9010,19 @@ pub fn antfly_db_search_text_match_phrase_wire(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_text_match_phrase_wire), .{ .name = "antfly_db_search_text_match_phrase_wire" }), .{ handle_ptr, request_buf, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
 
-    var req = search_wire.decodeTextMatchPhraseRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
-    defer search_wire.freeTextMatchPhraseRequest(handle.alloc, &req);
+    var req = search_wire.decodeTextMatchPhraseRequest(allocator, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer search_wire.freeTextMatchPhraseRequest(allocator, &req);
+    const selected = if (req.index_name.len == 0) tables_api.default_full_text_index_name else req.index_name;
+    if (guard.prepareStampedIndexRead(handle_ptr, selected, null)) |code| return code;
+    const handle = guard.handle;
 
     var owned = searchTextMatchPhraseOwned(handle, req.index_name, req.field, req.text, req.analyzer, req.fuzziness, req.auto, req.boost, req.limit, req.offset) catch |err| return capi.mapError(err);
     defer owned.deinit();
@@ -8923,13 +9039,13 @@ pub fn antfly_db_search_hits_json(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_search_hits_json), .{ .name = "antfly_db_search_hits_json" }), .{ handle_ptr, request_json, out_result });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    const allocator = guard.lock_handle.alloc;
     const Request = struct {
         mode: []const u8,
         index_name: []const u8 = "",
@@ -8949,13 +9065,13 @@ pub fn antfly_db_search_hits_json(
         identity_read_generation: ?u64 = null,
     };
 
-    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, allocator, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     if (parsed.value.include_stored) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": ID-only search does not support include_stored");
     if (!std.mem.eql(u8, parsed.value.return_mode, "parent")) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": ID-only search requires return_mode parent");
 
-    var query_arena = std.heap.ArenaAllocator.init(handle.alloc);
+    var query_arena = std.heap.ArenaAllocator.init(allocator);
     defer query_arena.deinit();
     const query_alloc = query_arena.allocator();
 
@@ -8992,6 +9108,8 @@ pub fn antfly_db_search_hits_json(
         return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": hit-only search mode must be full_text or sparse");
     }
 
+    if (guard.prepareStampedIndexRead(handle_ptr, req.index_name, req.identity_read_generation)) |code| return code;
+    const handle = guard.handle;
     var result = runAtStampedGeneration(handle, &req, LocalSearchQuery{}) catch |err| return capi.mapError(err);
     defer result.deinit();
     if (result.graph_results.len > 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": ID-only search cannot return graph result documents");
@@ -12084,6 +12202,70 @@ comptime {
 
 pub const antfly_sources = @import("../source_owner_storage.zig");
 
+test "capi search json returns stamped identity generation after bounded selected replay" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("capi-stamped-replay");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, tmp.path());
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/replay.aflite", .{tmp.path()}, 0);
+    defer a.free(path);
+    // A hosted owner never starts resident workers. Any progress here must
+    // come from the selected barrier under the foreground writer lease.
+    const wrapper = try openLiteHandleAlloc(path, .{ .profile = .hosted, .no_sync = true }, true);
+    const id = try publishHandle(wrapper);
+    defer antfly_db_close(id);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_index_json(id, .fromSlice(
+        \\{"name":"dv_v1","kind":"dense_vector","config_json":"{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}"}
+    )));
+    var batch: capi.Buffer = .{};
+    defer antfly_buffer_free(&batch);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch_json(id, .fromSlice(
+        \\{"sync_level":"write","inserts":{"doc:a":{"title":"alpha","_embeddings":{"dv_v1":[1,0]}}}}
+    ), &batch));
+
+    const query =
+        \\{"mode":"dense","index_name":"dv_v1","vector":[1,0],"k":1,"include_stored":false
+    ;
+    var out: capi.Buffer = .{};
+    defer antfly_buffer_free(&out);
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_search_json(id, .fromSlice(query ++ ",\"identity_read_generation\":0}"), &out));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(antfly_last_error_detail()), "IdentityReadGenerationChanged") != null);
+    try std.testing.expect(out.ptr == null);
+    {
+        const readonly = try openLiteHandleAlloc(path, .{ .profile = .hosted, .no_sync = true, .open_mode = .query_readonly }, false);
+        const reader = try publishHandle(readonly);
+        defer antfly_db_close(reader);
+        try std.testing.expectEqual(capi.ErrorCode.busy, antfly_db_search_json(reader, .fromSlice(query ++ "}"), &out));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(antfly_last_error_detail()), "IndexRebuilding") != null);
+        try std.testing.expect(out.ptr == null);
+    }
+    {
+        var guard = enterHandle(id, .read) orelse return error.InvalidHandle;
+        defer guard.leave();
+        try std.testing.expect(guard.entry_error == null);
+        guard.admission_budget_ns = 0;
+        try std.testing.expectEqual(@as(?capi.ErrorCode, .busy), guard.prepareStampedIndexRead(id, "dv_v1", null));
+        const db = guard.handle.database();
+        try std.testing.expectEqual(@as(?u64, 0), db.executor.appliedSequence("dv_v1"));
+        try std.testing.expectEqual(@as(?u64, 0), db.executor.appliedSequence(tables_api.default_full_text_index_name));
+    }
+
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_search_json(id, .fromSlice(query ++ "}"), &out));
+    const response = try std.json.parseFromSlice(std.json.Value, a, out.ptr.?[0..out.len], .{});
+    defer response.deinit();
+    const hits = response.value.object.get("hits").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), hits.len);
+    const guard = enterHandle(id, .read) orelse return error.InvalidHandle;
+    defer guard.leave();
+    try std.testing.expect(guard.entry_error == null);
+    const db = guard.handle.database();
+    const target = db.core.nextDerivedSequence();
+    try std.testing.expect(target != 0);
+    try std.testing.expectEqual(@as(i64, @intCast(target)), response.value.object.get("identity_read_generation").?.integer);
+    try std.testing.expectEqual(@as(?u64, target), db.executor.appliedSequence("dv_v1"));
+    try std.testing.expectEqual(@as(?u64, 0), db.executor.appliedSequence(tables_api.default_full_text_index_name));
+}
+
 test "capi search json returns stamped identity generation and complete aggregates on Lite" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("capi-aggregation");
@@ -12772,9 +12954,11 @@ fn testWriterLaneDurabilityWait(indexed: bool) !void {
     if (indexed) {
         // A table's first row also writes its catalog's empty-to-populated
         // transition, which keeps that one write off queued index
-        // publication (it installs the catalog under the apply lock). Seed
-        // a row so the probed write is an ordinary one.
-        const seed = "{\"inserts\":{\"seed\":{\"v\":\"seed\"}},\"sync_level\":\"write\"}";
+        // publication (it installs the catalog under the apply lock).
+        // Drain both indexes before parking on the probed write. An earlier
+        // replay gap deliberately routes that write away from the queued
+        // participant whose lock handoff this test exercises.
+        const seed = "{\"inserts\":{\"seed\":{\"v\":\"seed\",\"_embeddings\":{\"vec\":{\"indices\":[2],\"values\":[1.0]}}}},\"sync_level\":\"full_index\"}";
         var seed_output: capi.Buffer = .{};
         defer antfly_buffer_free(&seed_output);
         try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch_json(handle, .{ .ptr = seed.ptr, .len = seed.len }, &seed_output));

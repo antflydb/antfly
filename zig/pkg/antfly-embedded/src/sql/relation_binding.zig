@@ -38,9 +38,14 @@ pub const Column = struct {
     domain_view: ?*const @import("../schema/domain_value.zig").View = null,
     nullable: bool,
     visible: bool = true,
-    /// A protected input remains addressable by explicit references and
-    /// NATURAL discovery. A star must not project its decrypted value.
-    managed_private: bool = false,
+    /// Bits identify the statement's physical scans whose protected
+    /// inputs contribute to this value. An alias or expression changes
+    /// the output name, never the underlying grant dependencies. A star
+    /// expands only public values. Explicit references remain legal.
+    private_sources: u64 = 0,
+    /// A public outer-join field stays in its original table's star. Its
+    /// possible NULL still depends on the protected inputs to the match.
+    private_match: u64 = 0,
     /// Original USING keys remain available to qualified names and stars.
     unqualified_visible: bool = true,
     read_type_guard: bool = false,
@@ -53,6 +58,10 @@ pub const Column = struct {
     outer_dependencies: u32 = 0,
     /// Diagnostic-only source domain, never a forwarded raw grouping row.
     grouped_scope: ?*const []const Column = null,
+
+    fn observedSources(self: *const Column) u64 {
+        return self.private_sources | self.private_match;
+    }
 };
 
 /// Lowering passes resolve against the complete authorized lexical domain
@@ -84,7 +93,7 @@ pub fn expandWildcards(alloc: Allocator, columns: []const Column, projections: [
         // An empty projection would be interpreted as another implicit
         // star by the next binding stage. Never widen a private-only star.
         if (count == before and projection.field.len == 0) {
-            for (columns) |column| if (column.managed_private) return error.UndefinedColumn;
+            for (columns) |column| if (column.private_sources != 0) return error.UndefinedColumn;
         }
         if (projection.field.len != 0 and count == before)
             return if (Builder.containsQualifier(columns, projection.field)) error.UndefinedColumn else error.UndefinedTable;
@@ -108,7 +117,7 @@ pub fn expandWildcards(alloc: Allocator, columns: []const Column, projections: [
 }
 
 fn wildcardMatches(columns: []const Column, column: Column, projection: ast.Projection, default_qualifier: ?[]const u8) bool {
-    if (!column.visible or column.managed_private) return false;
+    if (!column.visible or column.private_sources != 0) return false;
     const qualifier = if (projection.field.len != 0) projection.field else default_qualifier orelse return column.outer_level == 0 and column.unqualified_visible;
     for (columns) |other| if (other.outer_level < column.outer_level and qualifierMatches(other, qualifier)) return false;
     return qualifierMatches(column, qualifier);
@@ -127,6 +136,23 @@ fn physicalScope(table: catalog.Table, name: ast.Name, aliased: bool) ?catalog.T
 
 pub const Node = struct {
     pub const ConstantRef = struct { frame: usize, ordinal: usize };
+    pub const Set = struct {
+        kind: ast.SetKind,
+        all: bool,
+        left: *const Node,
+        right: *const Node,
+
+        pub fn comparesRows(self: Set) bool {
+            return self.kind.comparesRows(self.all);
+        }
+    };
+
+    /// No optimizer callback may use the source below a policy boundary.
+    /// Test both fields even while a view is being assembled.
+    pub fn restrictsPushdown(self: *const Node) bool {
+        return self.security_barrier or self.row_filter != null;
+    }
+
     /// A bound ownership property, not a row estimate. Captured producers may
     /// never be restarted against an exhausted native statement cursor.
     pub const ReplayPolicy = enum {
@@ -140,6 +166,13 @@ pub const Node = struct {
         }
     };
     columns: []const Column,
+    /// Predicates, joins and ordering can reveal protected values through
+    /// membership or sequence even when every projected field is public.
+    private_rows: u64 = 0,
+    /// A compiler-owned selection has already established the final row
+    /// sequence. Producers attached for its projection must stream it in
+    /// order. An ordinary derived table starts a new ordering domain.
+    selection_order: bool = false,
     replay_policy: ReplayPolicy = .captured,
     security_barrier: bool = false,
     row_filter: ?catalog.ViewRowFilter = null,
@@ -171,7 +204,7 @@ pub const Node = struct {
             output_needed: ?[]const bool = null,
             constant_refs: []const ConstantRef = &.{},
         },
-        set: struct { kind: ast.SetKind, all: bool, left: *const Node, right: *const Node },
+        set: Set,
         /// Compiler-generated INSERT VALUES arms in input order. Each arm
         /// retains its own captured source dependencies, but execution opens
         /// only one arm iterator at a time after statement capture.
@@ -185,7 +218,24 @@ pub const Node = struct {
 };
 pub const virtual_table_name = "$sql_relation";
 pub const ColumnDependency = struct { table_id: u64, column: catalog.Column, ordinal: u32, virtual: bool };
-pub const Bound = struct { root: *const Node, scans: []const catalog.StatementScan, table: catalog.Table, statement: ast.Select, prepared_fields: []const []const u8 = &.{}, access_graph: ?*const @import("relation_access.zig").Graph = null, column_dependencies: []const ColumnDependency = &.{} };
+pub const Bound = struct {
+    root: *const Node,
+    scans: []const catalog.StatementScan,
+    table: catalog.Table,
+    statement: ast.Select,
+    protection: ProjectionProtection = .{},
+    prepared_fields: []const []const u8 = &.{},
+    access_graph: ?*const @import("relation_access.zig").Graph = null,
+    column_dependencies: []const ColumnDependency = &.{},
+    /// A lowering pass may resolve additional keys after inspecting a
+    /// projection. Its lexical lookup must observe the same grant denials
+    /// as the original binder. Discard this index at alias admission.
+    pending_references: ?*const Builder.ManagedReferences = null,
+
+    pub fn lookupInput(self: *const Bound, name: []const u8) !Column {
+        return Builder.checkedField(self.root.columns, name, self.pending_references);
+    }
+};
 pub const prepared_scope_name = "$sql_prepared_scope";
 
 fn qualified(node: *const ast.Scalar) bool {
@@ -235,7 +285,7 @@ pub fn hasQualifiedPredicate(node: ?*const ast.Predicate) bool {
 /// Push only through transparent bag-preserving frames. Materialization,
 /// aggregation, outer joins and row bounds are semantic barriers.
 fn textScan(node: *const Node) anyerror!?usize {
-    if (node.security_barrier) return error.UnsupportedSqlShape;
+    if (node.restrictsPushdown()) return error.UnsupportedSqlShape;
     return switch (node.operation) {
         .scan => |scan| scan.index,
         .singleton, .outer_ref, .literal_rows, .prepared_rows => null,
@@ -311,6 +361,18 @@ fn catalogPredicate(predicate: *const ast.Predicate) bool {
         else => false,
     };
 }
+
+/// Inspect execution structure before a backend selects streaming or
+/// materialized admission. A column expression can introduce its own
+/// window or query producer even for a simple, unaliased FROM table.
+pub fn requiresStructuredRead(statement: ast.Select) bool {
+    if (statement.ctes.len != 0 or statement.windows.len != 0 or
+        statement.set_operation != null or statement.values_arms.len != 0) return true;
+    if (statement.source) |source| if (source.* != .table) return true;
+    return @import("window_binding.zig").accepts(statement) or
+        @import("subquery_lowering.zig").accepts(statement);
+}
+
 pub fn acceptsWithCatalog(statement: ast.Select, resolver: ?@import("routine_bindings.zig").Resolver) bool {
     if (accepts(statement)) return true;
     if (statement.catalog_calls_bound or resolver == null or resolver.?.resolve_aggregate == null) return false;
@@ -495,6 +557,9 @@ const Builder = struct {
     capture_dependencies: bool = false,
     dependency_origins: std.StringHashMapUnmanaged(ColumnDependency) = .empty,
     dependency_references: std.StringHashMapUnmanaged(void) = .empty,
+    /// Bound identities, collected before an optimizer can discard an
+    /// unused expression. Each physical alias has distinct internal slots.
+    managed_references: ManagedReferences = .empty,
     identities: std.StringHashMapUnmanaged(catalog.ReadRelation) = .empty,
     view_path: [64]u64 = undefined,
     view_depth: usize = 0,
@@ -512,6 +577,9 @@ const Builder = struct {
     // correlation sites. Share a producer only within its binding authority
     // and defining outer frame, never by AST address alone.
     materialized_nodes: std.AutoHashMapUnmanaged(MaterializedIdentity, *const Node) = .empty,
+    // Producers are inserted after binding their dependencies. Track
+    // reachability separately from the requested columns for COUNT(*).
+    materialized_demand: std.AutoArrayHashMapUnmanaged(*const Node, MaterializedDemand) = .empty,
     auto_materialized: std.AutoHashMapUnmanaged(*const ast.Select, void) = .empty,
     recursive_active: ?*const RecursiveFrame = null,
     recursive_next: usize = 0,
@@ -519,11 +587,12 @@ const Builder = struct {
     outer_next: usize = 0,
     outer_used: [32]bool = @splat(false),
     assignment_expected: []const scalar.Type = &.{},
-    const OuterScope = struct { id: usize, columns: []const Column, parent: ?*const OuterScope, cte_boundary: usize };
+    const MaterializedDemand = struct { before_apply: ?usize, construct_all_fields: bool, reachable: bool = false };
+    const OuterScope = struct { id: usize, columns: []const Column, parent: ?*const OuterScope, cte_boundary: usize, before_apply: ?usize = null };
     const RecursiveFrame = struct { id: usize, query: *const ast.Select, columns: []const Column, parent: ?*const RecursiveFrame };
     const Constraint = struct { expression: *const ast.Scalar, expected: ?ast.ColumnType = null, expected_type: ?scalar.Type = null, type_mismatch: ?anyerror = null };
 
-    const Prepared = struct { source: *const Node, lowered: ast.Select, expressions: []const *const ast.Scalar, types: []scalar.Type };
+    const Prepared = struct { source: *const Node, lowered: ast.Select, distinct_query: ?*const ast.Select = null, expressions: []const *const ast.Scalar, types: []scalar.Type };
 
     fn inferenceExpression(self: *Builder, expression_: *const ast.Scalar, columns: []const Column) anyerror!*const ast.Scalar {
         if (expression_.* == .column) for (columns) |column| {
@@ -839,7 +908,12 @@ const Builder = struct {
         }
         const types = try self.alloc.alloc(scalar.Type, expressions.len);
         @memset(types, .{});
-        try self.prepared.put(self.alloc, query, .{ .source = source, .lowered = lowered, .expressions = expressions, .types = types });
+        const distinct_query = if (normalized.distinct != null) blk: {
+            const saved = try self.alloc.create(ast.Select);
+            saved.* = normalized;
+            break :blk saved;
+        } else null;
+        try self.prepared.put(self.alloc, query, .{ .source = source, .lowered = lowered, .distinct_query = distinct_query, .expressions = expressions, .types = types });
         try leaves.append(self.alloc, query);
     }
 
@@ -987,10 +1061,54 @@ const Builder = struct {
     }
 
     fn node(self: *Builder, columns: []const Column, operation: @FieldType(Node, "operation")) !*const Node {
+        return self.nodeWithRows(columns, operation, 0);
+    }
+
+    fn nodeWithRows(self: *Builder, columns: []const Column, operation: @FieldType(Node, "operation"), row_inputs: u64) !*const Node {
         self.nodes += 1;
         if (self.nodes > self.node_limit) return error.SqlProgramLimitExceeded;
         const result = try self.alloc.create(Node);
-        result.* = .{ .columns = columns, .operation = operation, .replay_policy = replayPolicy(operation) };
+        const Inherited = struct { private_rows: u64, selection_order: bool = false };
+        const inherited: Inherited = switch (operation) {
+            .scan, .singleton, .statement_cte, .recursive_ref, .outer_ref, .literal_rows, .prepared_rows => .{ .private_rows = 0 },
+            .materialized_ref => |producer| .{ .private_rows = producer.private_rows },
+            .query => |query| .{
+                .private_rows = query.source.private_rows,
+                .selection_order = query.preserve_scope and query.statement.order_by.len != 0,
+            },
+            .join => |join| .{
+                .private_rows = join.left.private_rows | if (join.membership == null) join.right.private_rows else 0,
+                .selection_order = join.left.selection_order,
+            },
+            .apply => |apply| .{
+                .private_rows = apply.left.private_rows | apply.right.private_rows,
+                .selection_order = apply.left.selection_order,
+            },
+            .recursive => |part| .{ .private_rows = part.seed.private_rows | part.step.private_rows | if (part.all) 0 else privateColumns(columns) },
+            .unnest => |part| .{ .private_rows = part.source.private_rows | privateColumns(columns) },
+            .set => |part| .{ .private_rows = part.left.private_rows | part.right.private_rows | if (part.comparesRows()) privateColumns(columns) else 0 },
+            .values => |arms| blk: {
+                var mask: u64 = 0;
+                for (arms) |arm| mask |= arm.private_rows;
+                break :blk .{ .private_rows = mask };
+            },
+        };
+        result.* = .{
+            .columns = columns,
+            .private_rows = inherited.private_rows | row_inputs,
+            .selection_order = inherited.selection_order,
+            .operation = operation,
+            .replay_policy = replayPolicy(operation),
+        };
+        // Nested query executors receive a virtual table. Keep the already
+        // resolved input contract on that frame instead of rediscovering
+        // private fields by looking at its generated column names.
+        if (operation == .query and (result.private_rows != 0 or privateColumns(columns) != 0)) {
+            const outputs = try self.alloc.alloc(u64, columns.len);
+            for (outputs, columns) |*mask, column| mask.* = column.observedSources();
+            const protection: ProjectionProtection = .{ .rows = result.private_rows, .outputs = outputs };
+            result.operation.query.binding.private_inputs = try protection.retain(self.alloc);
+        }
         return result;
     }
     fn repeatable(program: scalar.Program) bool {
@@ -1045,10 +1163,17 @@ const Builder = struct {
         for (columns, result) |column, *out| out.* = .{ .name = column.internal, .type = column.type, .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = column.enum_view, .domain_view = scalar.domainViewOf(column), .temporal_kind = column.temporal_kind, .nullable = column.nullable };
         return result;
     }
+    const ManagedReferences = std.StringHashMapUnmanaged(enum { denied, requested });
+
     fn field(columns: []const Column, name: []const u8) !Column {
+        return checkedField(columns, name, null);
+    }
+
+    fn checkedField(columns: []const Column, name: []const u8, access: ?*const ManagedReferences) !Column {
         var found: ?Column = null;
+        var ambiguous = false;
+        var denied = false;
         for (columns) |column| {
-            if (std.mem.eql(u8, column.name, name) and !column.unqualified_visible) continue;
             // Compiler-owned mutation metadata names themselves begin with
             // NUL. Match the complete bound column suffix before splitting
             // qualification; splitting at the last NUL would lose provenance.
@@ -1059,15 +1184,22 @@ const Builder = struct {
                 const separator = name.len - column.name.len - 1;
                 if (name[separator] != 0 or !qualifierMatches(column, name[0..separator])) continue;
             }
+            // Resolve every matching owner at the closest lexical level.
+            // A denied candidate takes precedence over an ambiguity, even
+            // when two earlier candidates were both public.
             if (found) |prior| {
                 if (prior.outer_level < column.outer_level) continue;
-                if (prior.outer_level == column.outer_level) return error.AmbiguousSqlColumn;
+                ambiguous = prior.outer_level == column.outer_level;
+                if (!ambiguous) denied = false;
             }
+            if (access) |requests| denied = denied or requests.get(column.internal) == .denied;
             found = column;
         }
+        if (denied) return error.Forbidden;
+        if (ambiguous) return error.AmbiguousSqlColumn;
         if (found) |column| return column;
         for (columns) |column| if (column.grouped_scope) |original| {
-            const rejected = field(original.*, name) catch |err| {
+            const rejected = checkedField(original.*, name, access) catch |err| {
                 if (err == error.UndefinedColumn) continue;
                 return err;
             };
@@ -1076,7 +1208,7 @@ const Builder = struct {
         return error.UndefinedColumn;
     }
     fn resolveField(self: *Builder, columns: []const Column, name: []const u8) !Column {
-        const column = field(columns, name) catch |err| {
+        const column = checkedField(columns, name, if (self.managed_references.count() == 0) null else &self.managed_references) catch |err| {
             if (err == error.UndefinedColumn and name.len != 0 and name[0] != 0) if (std.mem.lastIndexOfScalar(u8, name, 0)) |separator| {
                 const qualifier = name[0..separator];
                 var present = containsQualifier(columns, qualifier);
@@ -1104,6 +1236,10 @@ const Builder = struct {
         return false;
     }
     fn referenceColumn(self: *Builder, column: Column) !void {
+        if (column.private_sources != 0 and self.backend.managed_read_authorizer != null) {
+            if (self.managed_references.get(column.internal) == .denied) return error.Forbidden;
+            if (!self.shape_only) try self.managed_references.put(self.alloc, column.internal, .requested);
+        }
         if (self.capture_dependencies and self.dependency_origins.contains(column.internal))
             try self.dependency_references.put(self.alloc, column.internal, {});
     }
@@ -1217,8 +1353,25 @@ const Builder = struct {
     }
     fn lower(self: *Builder, source: *const Node, statement: ast.Select) !ast.Select {
         const requested = if (statement.columns.len == 0 and !statement.count_all) &[_]ast.Projection{.{ .wildcard = true }} else statement.columns;
-        const expanded = try expandWildcards(self.alloc, source.columns, requested, null);
+        // Set, VALUES and compiler wrappers forward already bound results.
+        // Applying wildcard policy again would silently drop explicitly
+        // selected private values. Keep ordinal references (including duplicate
+        // labels) on the normal referenceColumn authorization path below.
+        const expanded = if (statement.columns.len == 0 and (statement.forward_bound_outputs or statement.set_operation != null or statement.values_arms.len != 0)) forward: {
+            const all = try self.alloc.alloc(ast.Projection, source.columns.len);
+            var count: usize = 0;
+            for (source.columns, 0..) |column, index| {
+                // Lateral captures and hidden ORDER BY producers are inputs,
+                // never outputs of the wrapped query.
+                if (column.outer_level != 0 or (statement.forward_bound_outputs and !column.visible)) continue;
+                all[count] = .{ .bound_column = index, .alias = column.name };
+                count += 1;
+            }
+            if (statement.forward_bound_outputs and count == 0) return error.UndefinedColumn;
+            break :forward all[0..count];
+        } else try expandWildcards(self.alloc, source.columns, requested, null);
         var result = statement;
+        result.forward_bound_outputs = false;
         result.source = null;
         result.ctes = &.{};
         result.set_operation = null;
@@ -1272,14 +1425,9 @@ const Builder = struct {
         for (statement.group_by, groups) |input, *out| {
             out.* = self.expression(source.columns, input, &.{}) catch |err| fallback: {
                 if (err != error.UndefinedColumn or input.* != .column) return err;
-                var found: ?*const ast.Scalar = null;
-                for (result.columns) |projection| {
-                    if (!std.mem.eql(u8, projection.alias orelse projection.field, input.column)) continue;
-                    const candidate = projection.expression orelse try self.scalarNode(.{ .column = projection.field });
-                    if (found) |prior| if (!@import("aggregate_binding.zig").same(prior, candidate)) return error.AmbiguousSqlColumn;
-                    found = candidate;
-                }
-                break :fallback found orelse return err;
+                const index = try @import("aggregate_binding.zig").groupingProjection(input, result.columns, null) orelse return err;
+                const projection = result.columns[index];
+                break :fallback projection.expression orelse try self.scalarNode(.{ .column = projection.field });
             };
         }
         result.group_by = groups;
@@ -1310,7 +1458,8 @@ const Builder = struct {
         for (statement.windows, windows) |definition, *out| {
             const wrapped = try self.scalarNode(.{ .call = .{ .name = "row_number", .args = &.{}, .window = definition.window } });
             const rewritten = try self.expression(source.columns, wrapped, &.{});
-            out.* = .{ .name = definition.name, .window = rewritten.call.window.? };
+            out.* = definition;
+            out.window = rewritten.call.window.?;
         }
         result.windows = windows;
         if (result.predicate) |predicate_| {
@@ -1541,6 +1690,7 @@ const Builder = struct {
                         if (column.type != other.type or scalar.columnElementType(column.type, column.element_type) != scalar.columnElementType(other.type, other.element_type)) return error.SqlTypeMismatch;
                         column.element_type = scalar.columnElementType(column.type, column.element_type);
                     }
+                    column.private_sources |= other.observedSources();
                     column.nullable = column.nullable or other.nullable;
                     column.untyped_null = column.untyped_null and other.untyped_null;
                 }
@@ -1593,10 +1743,12 @@ const Builder = struct {
                     if (!scalar.NumericModifier.eql(column.numeric_modifier, other.numeric_modifier)) column.numeric_modifier = null;
                 }
                 column.internal = try self.internal();
+                column.private_sources |= other.observedSources();
+                column.read_type_guard = column.read_type_guard or other.read_type_guard;
                 column.nullable = column.nullable or other.nullable;
                 column.untyped_null = column.untyped_null and other.untyped_null;
             }
-            if (!set.all or set.kind != .@"union") for (columns) |column| if (column.type == .void) return error.SqlUndefinedFunction;
+            if (set.kind.comparesRows(set.all)) for (columns) |column| if (column.type == .void) return error.SqlUndefinedFunction;
             return self.node(columns, .{ .set = .{ .kind = set.kind, .all = set.all, .left = left, .right = right } });
         }
         if (statement.source) |relation_node| return self.relation(relation_node, ctes, depth + 1);
@@ -1619,9 +1771,10 @@ const Builder = struct {
             .expression = if (column.untyped_null) try self.scalarNode(.{ .literal = .null }) else null,
         };
         lowered.columns = projections;
+        const protection = try ProjectionProtection.resolve(self.alloc, source, lowered);
         if (self.shape_only) {
             _ = try self.constrainSelect(source, lowered);
-            return self.node(source.columns, .singleton);
+            return self.nodeWithRows(source.columns, .singleton, protection.rows);
         }
         const table = try self.virtualTable(source.columns);
         var adapter: ResolveAdapter = .{ .backend = self.backend, .table = table };
@@ -1630,7 +1783,7 @@ const Builder = struct {
         for (bound.parameter_types, self.parameters) |hint, *parameter| if (hint != null) {
             parameter.* = hint;
         };
-        return self.node(source.columns, .{ .query = .{ .source = source, .statement = lowered, .binding = bound, .preserve_scope = true } });
+        return self.nodeWithRows(source.columns, .{ .query = .{ .source = source, .statement = lowered, .binding = bound, .preserve_scope = true } }, protection.rows);
     }
 
     fn derived(self: *Builder, query: *const ast.Select, alias: []const u8, names: []const []const u8, scope: []const ast.Cte, depth: usize) anyerror!*const Node {
@@ -1644,7 +1797,7 @@ const Builder = struct {
             rewritten.* = try self.lowerSubqueries(query.*, scope, depth);
             return self.derivedContext(rewritten, alias, names, scope, depth + 1, resolve_unknown);
         }
-        var child = if (prepared) |entry| entry.source else try self.querySource(query.*, scope, depth + 1);
+        const child = if (prepared) |entry| entry.source else try self.querySource(query.*, scope, depth + 1);
         var lowered = if (prepared) |entry| entry.lowered else try self.lower(child, query.*);
         if (self.shape_only) {
             const expressions = try self.constrainSelect(child, lowered);
@@ -1667,7 +1820,9 @@ const Builder = struct {
                     .origin = if (resolve_unknown and (output.kind == null or (expression_.* == .literal and expression_.literal == .string))) try self.scalarNode(.{ .cast = .{ .operand = expression_, .type = .string } }) else expression_,
                 };
             }
-            return self.node(columns, .singleton);
+            const protection = try ProjectionProtection.resolve(self.alloc, child, lowered);
+            try protection.install(columns);
+            return self.nodeWithRows(columns, .singleton, protection.rows);
         }
         if (prepared) |entry| if (!lowered.count_all) {
             const projections = try self.alloc.dupe(ast.Projection, lowered.columns);
@@ -1679,6 +1834,43 @@ const Builder = struct {
             };
             lowered.columns = projections;
         };
+        if (lowered.distinct != null) {
+            const lexical = if (prepared) |entry| entry.distinct_query orelse query else query;
+            return self.derivedDistinct(child, lexical, lowered, alias, names, resolve_unknown);
+        }
+        return self.bindDerived(child, lowered, alias, names, resolve_unknown, query.required_output_columns);
+    }
+
+    // A derived iterator consumes the physical child directly. Asking the
+    // flat row binder to lower DISTINCT would create a second relation whose
+    // slots do not belong to that child. Keep both phases in this builder.
+    fn derivedDistinct(self: *Builder, source: *const Node, lexical: *const ast.Select, lowered: ast.Select, alias: []const u8, names: []const []const u8, resolve_unknown: bool) anyerror!*const Node {
+        const distinct = @import("distinct_lowering.zig");
+        const normalized = try @import("order_aliases.zig").normalize(self.alloc, lexical.*);
+        var projection = distinct.projectionInput(lowered);
+        var adapter: ResolveAdapter = .{ .backend = self.backend, .table = try self.virtualTable(source.columns) };
+        const compiled: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = projection }, .parameter_count = @intCast(self.parameters.len) };
+        const shape = try describe.bindProjectionInput(self.alloc, adapter.iface(), &compiled, self.parameters);
+        const outer = try distinct.lowerResolved(self.alloc, normalized, shape.columns, source.columns, null);
+        const stage = outer.source.?.derived;
+        if (stage.phase_scope != null) {
+            // DISTINCT ON filters on a generated row number. Rebind the
+            // forwarded values and rank against the same input slots. Text
+            // search and residual predicates were already lowered once.
+            var rank = stage.query.*;
+            rank.predicate = null;
+            projection = try self.lower(source, rank);
+            projection.predicate = lowered.predicate;
+        }
+        const inner = try self.bindDerived(source, projection, stage.alias, stage.columns, true, null);
+        try self.applyDerivedScope(inner, stage, &.{}, 0);
+        const result = try self.lower(inner, outer);
+        return self.bindDerived(inner, result, alias, names, resolve_unknown, lexical.required_output_columns);
+    }
+
+    fn bindDerived(self: *Builder, source: *const Node, statement: ast.Select, alias: []const u8, names: []const []const u8, resolve_unknown: bool, required_width: ?usize) anyerror!*const Node {
+        var child = source;
+        var lowered = statement;
         if (child.operation == .join and child.operation.join.correlation and lowered.predicate != null) {
             const join = child.operation.join;
             const expression_ = lowered.predicate.?.scalar;
@@ -1693,7 +1885,7 @@ const Builder = struct {
         for (bound.parameter_types, self.parameters) |hint, *parameter| if (hint != null) {
             parameter.* = hint;
         };
-        if (query.required_output_columns) |width| if (bound.columns.len != width) return error.InvalidSqlSyntax;
+        if (required_width) |width| if (bound.columns.len != width) return error.InvalidSqlSyntax;
         if (names.len != 0 and names.len != bound.columns.len) return error.InvalidSqlParameters;
         const columns = try self.alloc.alloc(Column, bound.columns.len);
         for (bound.columns, columns, 0..) |column, *out, index| {
@@ -1714,7 +1906,9 @@ const Builder = struct {
                 break .{ .frame = column.outer_frame orelse return error.InvalidSqlBackendResponse, .ordinal = column.outer_ordinal orelse return error.InvalidSqlBackendResponse };
             } else return error.InvalidSqlBackendResponse;
         }
-        return self.node(columns, .{ .query = .{ .source = child, .statement = lowered, .binding = bound, .constant_refs = constants } });
+        const protection = try ProjectionProtection.resolve(self.alloc, child, lowered);
+        try protection.install(columns);
+        return self.nodeWithRows(columns, .{ .query = .{ .source = child, .statement = lowered, .binding = bound, .constant_refs = constants } }, protection.rows);
     }
     fn recursiveAlias(self: *Builder, source: *const Node, alias: []const u8) !*const Node {
         const columns = try self.alloc.dupe(Column, source.columns);
@@ -1724,7 +1918,7 @@ const Builder = struct {
             column.scope = null;
             column.nullable = true;
         }
-        return self.node(columns, source.operation);
+        return self.nodeWithRows(columns, source.operation, source.private_rows);
     }
 
     fn prepareRecursiveTerm(self: *Builder, query: *const ast.Select, columns: []const Column, scope: []const ast.Cte, depth: usize) !void {
@@ -1785,9 +1979,37 @@ const Builder = struct {
             } else if (!other.untyped_null and column.type != other.type and !(column.type == .number and other.type == .integer)) return error.SqlTypeMismatch;
         }
         if (!set.all) for (columns) |column| if (column.type == .void) return error.SqlUndefinedFunction;
-        const result = try self.node(columns, if (self.shape_only) .singleton else .{ .recursive = .{ .id = id, .seed = seed, .step = step, .all = set.all } });
+        // A recursive step can feed a different ordinal on a later
+        // iteration. Without an identity proof, treat the working row as
+        // a single protection domain rather than trust one unrolling.
+        const loop = privateColumns(seed.columns) | privateColumns(step.columns);
+        for (columns) |*column| column.private_sources |= loop;
+        const result = try self.nodeWithRows(columns, if (self.shape_only) .singleton else .{ .recursive = .{ .id = id, .seed = seed, .step = step, .all = set.all } }, seed.private_rows | step.private_rows | if (set.all) 0 else loop);
         try self.recursive_nodes.put(self.alloc, cte.query, result);
         return self.recursiveAlias(result, alias);
+    }
+
+    fn applyDerivedScope(self: *Builder, result: *const Node, query: @FieldType(ast.Relation, "derived"), scope: []const ast.Cte, depth: usize) anyerror!void {
+        if (query.phase_scope) |phase| {
+            if (phase.columns.len != result.columns.len) return error.InvalidSqlBackendResponse;
+            const original = if (self.shape_only) try self.querySource(query.query.*, scope, depth + 1) else if (result.operation == .query) result.operation.query.source else return error.InvalidSqlBackendResponse;
+            const grouped_scope = if (phase.grouped) try self.alloc.create([]const Column) else null;
+            if (grouped_scope) |domain| domain.* = original.columns;
+            for (@constCast(result.columns), phase.columns) |*column, reference| {
+                if (reference) |name| {
+                    const source_column = try field(original.columns, name);
+                    column.name = source_column.name;
+                    column.qualifier = source_column.qualifier;
+                    column.scope = source_column.scope;
+                    column.visible = source_column.visible;
+                    column.unqualified_visible = source_column.unqualified_visible;
+                } else column.visible = false;
+            }
+            if (result.columns.len != 0) @constCast(result.columns)[0].grouped_scope = grouped_scope;
+        }
+        if (query.hidden) for (@constCast(result.columns)) |*column| {
+            column.visible = false;
+        };
     }
 
     fn relation(self: *Builder, input: *const ast.Relation, scope: []const ast.Cte, depth: usize) anyerror!*const Node {
@@ -1807,8 +2029,11 @@ const Builder = struct {
                 const types = try self.scalarColumns(source.columns);
                 const columns = try self.alloc.alloc(Column, width);
                 const programs = try self.alloc.alloc(scalar.Program, if (self.shape_only) 0 else function.args.len);
+                var provenance = try privateDomain(self.alloc, source.columns);
+                defer provenance.deinit(self.alloc);
                 for (function.args, columns[0..function.args.len], 0..) |arg, *column, index| {
                     const expression_ = try self.expression(source.columns, arg, &.{});
+                    const private_sources = try Inputs.expressionSources(&provenance, expression_);
                     const symbolic = if (self.shape_only) try self.inferenceExpression(expression_, source.columns) else expression_;
                     const output = try scalar.inferOutputWithInvocation(self.alloc, symbolic, if (self.shape_only) self.shape_columns.items else types, self.parameters, self.backend.parameter_invocation);
                     if (function.armor_headers) {
@@ -1823,6 +2048,7 @@ const Builder = struct {
                                 .name = if (i < function.columns.len) function.columns[i] else if (i == 0) "key" else "value",
                                 .internal = try self.internal(),
                                 .qualifier = function.alias orelse "pgp_armor_headers",
+                                .private_sources = private_sources,
                                 .type = .string,
                                 .element_type = .text,
                                 .nullable = true,
@@ -1842,15 +2068,16 @@ const Builder = struct {
                         .boolean => .boolean,
                         .jsonb => .json,
                     };
-                    column.* = .{ .name = if (index < function.columns.len) function.columns[index] else if (function.args.len == 1) function.alias orelse "unnest" else "unnest", .internal = try self.internal(), .qualifier = function.alias orelse "unnest", .type = kind, .element_type = element, .nullable = true, .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = kind, .element_type = element, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null };
+                    column.* = .{ .private_sources = private_sources, .name = if (index < function.columns.len) function.columns[index] else if (function.args.len == 1) function.alias orelse "unnest" else "unnest", .internal = try self.internal(), .qualifier = function.alias orelse "unnest", .type = kind, .element_type = element, .nullable = true, .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = kind, .element_type = element, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null };
                     if (self.shape_only) {
                         try self.constraints.append(self.alloc, .{ .expression = symbolic, .expected = .array });
                     } else {
                         programs[index] = try scalar.bindExpectedWithSettings(self.alloc, expression_, types, self.parameters, .array, .{ .invocation = self.backend.parameter_invocation }, self.backend.settings_view);
                     }
                 }
-                if (function.ordinality) columns[width - 1] = .{ .name = if (function.columns.len == width) function.columns[width - 1] else "ordinality", .internal = try self.internal(), .qualifier = function.alias orelse "unnest", .type = .integer, .element_type = .int64, .nullable = false, .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = .integer, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null };
-                break :blk try self.node(columns, if (self.shape_only) .singleton else .{ .unnest = .{ .armor_headers = function.armor_headers, .source = source, .arrays = programs, .ordinality = function.ordinality } });
+                const private_rows = source.private_rows | privateColumns(columns[0 .. width - @intFromBool(function.ordinality)]);
+                if (function.ordinality) columns[width - 1] = .{ .private_sources = private_rows, .name = if (function.columns.len == width) function.columns[width - 1] else "ordinality", .internal = try self.internal(), .qualifier = function.alias orelse "unnest", .type = .integer, .element_type = .int64, .nullable = false, .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = .integer, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null };
+                break :blk try self.nodeWithRows(columns, if (self.shape_only) .singleton else .{ .unnest = .{ .armor_headers = function.armor_headers, .source = source, .arrays = programs, .ordinality = function.ordinality } }, private_rows);
             },
             .table => |reference| blk: {
                 if (reference.prepared_rows and std.mem.eql(u8, reference.name.table, prepared_scope_name)) {
@@ -1898,6 +2125,10 @@ const Builder = struct {
                                 const materialized = self.materialized_nodes.get(materialized_identity) orelse source: {
                                     const source = try self.derived(cte.query, cte.name, cte.columns, scope[0..i], depth + 1);
                                     try self.materialized_nodes.put(self.alloc, materialized_identity, source);
+                                    try self.materialized_demand.putNoClobber(self.alloc, source, .{
+                                        .construct_all_fields = cte.construct_all_fields,
+                                        .before_apply = if (self.outer_scope) |frame| frame.before_apply else null,
+                                    });
                                     break :source source;
                                 };
                                 const columns = try self.alloc.dupe(Column, materialized.columns);
@@ -1993,6 +2224,7 @@ const Builder = struct {
                     // Authorization uses the complete view output before a
                     // parent's frozen exposure narrows/relabels its columns.
                     @constCast(result).row_filter = view.row_filter;
+                    if (view.row_filter != null) @constCast(result).private_rows |= privateColumns(result.columns);
                     if (view.exposure) |exposure| {
                         if (exposure.len == 0) return error.InvalidSqlBackendResponse;
                         const projections = try self.alloc.alloc(ast.Projection, exposure.len);
@@ -2017,6 +2249,10 @@ const Builder = struct {
                     };
                     break :blk result;
                 }
+                // Discovery tables belong to an executable admission owner.
+                // A schema-only resolver (including persisted view capture)
+                // cannot retain their transient grant masks.
+                if (resolved.table.managed_read_pending and self.backend.managed_read_authorizer == null) return error.Forbidden;
                 if (reference.graph_search) |graph| {
                     if (!self.backend.supports_graph_relations or reference.search != null or reference.mutation_target or reference.prepared_rows) return error.UnsupportedSqlExecution;
                     if (self.capture_dependencies) return error.UnsupportedSqlShape;
@@ -2111,11 +2347,11 @@ const Builder = struct {
                 const fields = try self.alloc.alloc([]const u8, table.columns.len);
                 for (table.columns, columns[0..table.columns.len], source_columns[0..table.columns.len], fields, 0..) |column, *out, *source_name, *field_name, position| {
                     out.* = .{ .name = try self.alloc.dupe(u8, column.name), .internal = try self.internal(), .qualifier = reference.alias orelse reference.name.table, .scope = physicalScope(table, reference.name, reference.alias != null), .type = column.type, .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = column.enum_view, .domain_view = scalar.domainViewOf(column), .temporal_kind = column.temporal_kind, .read_type_guard = column.read_type_guard, .nullable = column.nullable };
-                    for (table.managed_private_projections) |name| {
-                        if (std.mem.eql(u8, column.name, name)) {
-                            out.managed_private = true;
-                            break;
-                        }
+                    if (table.isManagedPrivateColumn(column)) {
+                        if (self.scans.items.len >= 64) return error.SqlProgramLimitExceeded;
+                        out.private_sources = @as(u64, 1) << @intCast(self.scans.items.len);
+                        if (table.managed_read_pending and (try table.managedReadBit(column)) & table.managed_read_grants == 0)
+                            try self.managed_references.put(self.alloc, out.internal, .denied);
                     }
                     source_name.* = column.name;
                     field_name.* = column.path;
@@ -2147,26 +2383,7 @@ const Builder = struct {
             },
             .derived => |query| blk: {
                 const result = if (query.preserve_scope) try self.selectionStage(query.query.*, scope, depth + 1) else try self.derived(query.query, query.alias, query.columns, scope, depth + 1);
-                if (query.phase_scope) |phase| {
-                    if (phase.columns.len != result.columns.len) return error.InvalidSqlBackendResponse;
-                    const original = if (self.shape_only) try self.querySource(query.query.*, scope, depth + 1) else if (result.operation == .query) result.operation.query.source else return error.InvalidSqlBackendResponse;
-                    const grouped_scope = if (phase.grouped) try self.alloc.create([]const Column) else null;
-                    if (grouped_scope) |domain| domain.* = original.columns;
-                    for (@constCast(result.columns), phase.columns) |*column, reference| {
-                        if (reference) |name| {
-                            const source_column = try field(original.columns, name);
-                            column.name = source_column.name;
-                            column.qualifier = source_column.qualifier;
-                            column.scope = source_column.scope;
-                            column.visible = source_column.visible;
-                            column.unqualified_visible = source_column.unqualified_visible;
-                        } else column.visible = false;
-                    }
-                    if (result.columns.len != 0) @constCast(result.columns)[0].grouped_scope = grouped_scope;
-                }
-                if (query.hidden) for (@constCast(result.columns)) |*column| {
-                    column.visible = false;
-                };
+                try self.applyDerivedScope(result, query, scope, depth);
                 break :blk result;
             },
             .join => |join| blk: {
@@ -2178,12 +2395,22 @@ const Builder = struct {
                     if (self.outer_next == 32) return error.SqlProgramLimitExceeded;
                     const id = self.outer_next;
                     self.outer_next += 1;
-                    const frame: OuterScope = .{ .id = id, .columns = left.columns, .parent = self.outer_scope, .cte_boundary = scope.len };
+                    // RIGHT/FULL reject references to their left input and
+                    // run as ordinary joins. Any producer inside them still
+                    // belongs to the enclosing Apply, if there is one.
+                    const independent = join.kind == .right or join.kind == .full;
+                    const frame: OuterScope = .{
+                        .id = id,
+                        .columns = left.columns,
+                        .parent = self.outer_scope,
+                        .cte_boundary = scope.len,
+                        .before_apply = if (!independent) id else if (self.outer_scope) |parent| parent.before_apply else null,
+                    };
                     const saved_scope = self.outer_scope;
                     defer self.outer_scope = saved_scope;
                     self.outer_scope = &frame;
                     const source = try self.relation(join.right, scope, depth + 1);
-                    if (join.kind == .right or join.kind == .full) {
+                    if (independent) {
                         if (self.outer_used[id]) return error.InvalidLateralReference;
                         try self.uncorrelated(source, id);
                     } else {
@@ -2204,21 +2431,30 @@ const Builder = struct {
                     // An omitted protected column must never silently weaken
                     // NATURAL into a join on just the remaining public keys.
                     if (join.keys == .natural) for (self.scans.items[first_scan..]) |scan| {
-                        if (scan.table.managed_relational == null) continue;
+                        // Pending owners bind the full schema here, including
+                        // protected names, before granting any projection.
+                        if (scan.table.managed_relational == null or scan.table.managed_read_pending) continue;
                         const peer_id = scan.table.managed_natural_peer_id orelse return error.Forbidden;
                         if (left.operation != .scan or right.operation != .scan) return error.Forbidden;
                         const l = self.scans.items[left.operation.scan.index].table.id;
                         const r = self.scans.items[right.operation.scan.index].table.id;
                         if (peer_id != (if (scan.table.id == l) r else l)) return error.CatalogGenerationChanged;
                     };
-                    break :blk try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
+                    const keyed = try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
+                    if (!self.shape_only and keyed.operation != .query and self.requiresJoinEquality(first_scan))
+                        return error.UnsupportedSqlExecution;
+                    break :blk keyed;
                 }
                 const columns = try self.joinColumns(left, right, join.kind);
                 const expression_ = if (join.condition) |condition| try self.expression(columns, condition, &.{}) else null;
                 var demand: ?scalar.Program = null;
+                var demand_sources: u64 = 0;
                 if (join.demand) |mask| {
                     if (!lateral or join.kind != .left or apply_id == null) return error.InvalidSqlBackendResponse;
                     const guard_expression = try self.expression(left.columns, mask, &.{});
+                    var provenance = try privateDomain(self.alloc, left.columns);
+                    defer provenance.deinit(self.alloc);
+                    demand_sources = try Inputs.expressionSources(&provenance, guard_expression);
                     if (self.shape_only) {
                         try self.constraints.append(self.alloc, .{ .expression = try self.inferenceExpression(guard_expression, left.columns), .expected = .boolean });
                     } else {
@@ -2228,10 +2464,18 @@ const Builder = struct {
                     }
                 }
                 const result = try self.joinNode(left, right, join.kind, expression_, apply_id);
+                if (!self.shape_only and self.requiresJoinEquality(first_scan) and
+                    !pairedEquality(expression_, left.columns, right.columns) and !scalarInput(join, right))
+                    return error.UnsupportedSqlExecution;
                 if (join.single_row) {
                     if (!lateral or join.kind != .left or apply_id == null or join.condition != null or join.membership != null) return error.InvalidSqlBackendResponse;
                     if (!self.shape_only) @constCast(result).operation.apply.single_row = true;
                 }
+                // Guarded Apply exposes a NULL when the producer was not
+                // demanded, independently of the join's match predicate.
+                if (demand_sources != 0) for (@constCast(result.columns[left.columns.len..])) |*column| {
+                    column.private_sources |= demand_sources;
+                };
                 if (!self.shape_only and demand != null) {
                     const mutable = @constCast(result);
                     mutable.operation.apply.demand = demand;
@@ -2299,17 +2543,20 @@ const Builder = struct {
             column.* = .{ .name = name, .internal = try self.internal(), .qualifier = alias orelse "", .type = output.kind orelse .string, .element_type = output.element_type, .numeric_modifier = output.numeric_modifier, .enum_view = output.enum_view, .domain_view = scalar.domainViewOf(output), .temporal_kind = output.temporal_kind, .nullable = true, .origin = if (self.shape_only) symbolic else null };
             projection.* = .{ .expression = expression_, .alias = column.internal };
         }
-        for (source.columns, columns[names.len..], projections[names.len..]) |input, *column, *projection| {
+        for (source.columns, columns[names.len..], projections[names.len..], 0..) |input, *column, *projection, ordinal| {
             column.* = input;
             for (names, 0..) |name, i| if (std.mem.eql(u8, input.name, name)) {
-                // A merged key can return either side on an outer join.
-                if (input.unqualified_visible and input.managed_private) columns[i].managed_private = true;
+                // USING coalesces the original keys. A missing match can
+                // make a qualified key NULL, but a different protected join
+                // key must not hide a public coalesced value.
+                const key = if (ordinal < left.columns.len) left.columns[ordinal] else right.columns[ordinal - left.columns.len];
+                if (input.unqualified_visible) columns[i].private_sources |= key.observedSources();
                 column.unqualified_visible = false;
                 break;
             };
             projection.* = .{ .field = input.internal, .alias = input.internal };
         }
-        if (self.shape_only) return self.node(columns, .singleton);
+        if (self.shape_only) return self.nodeWithRows(columns, .singleton, source.private_rows);
         const statement: ast.Select = .{ .table = .{ .table = "$sql_relation" }, .columns = projections, .internal_projection = true };
         var adapter: ResolveAdapter = .{ .backend = self.backend, .table = try self.virtualTable(source.columns) };
         const compiled: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = statement }, .parameter_count = @intCast(self.parameters.len) };
@@ -2340,8 +2587,12 @@ const Builder = struct {
         const right_programs = try self.alloc.alloc(scalar.Program, if (self.shape_only) 0 else probes.len);
         const left_types = try self.scalarColumns(left.columns);
         const right_types = try self.scalarColumns(right.columns);
+        var provenance = try privateDomain(self.alloc, left.columns);
+        defer provenance.deinit(self.alloc);
+        columns[left.columns.len].private_sources = right.private_rows;
         for (probes, right.columns, 0..) |probe, right_column, index| {
             const left_expression = try self.expression(left.columns, probe, &.{});
+            columns[left.columns.len].private_sources |= right_column.observedSources() | try Inputs.expressionSources(&provenance, left_expression);
             const right_expression = try self.scalarNode(.{ .column = right_column.internal });
             if (self.shape_only) {
                 const comparison = try self.scalarNode(.{ .binary = .{ .op = .eq, .left = try self.inferenceExpression(left_expression, left.columns), .right = right_column.origin orelse return error.InvalidSqlBackendResponse } });
@@ -2364,24 +2615,39 @@ const Builder = struct {
             right_programs[index] = try scalar.bindWithSettings(self.alloc, r, right_types, self.parameters, .{ .invocation = self.backend.parameter_invocation }, self.backend.settings_view);
         }
         if (self.shape_only) columns[left.columns.len].origin = try self.scalarNode(.{ .cast = .{ .type = .boolean, .operand = try self.scalarNode(.{ .literal = .null }) } });
-        return self.node(columns, if (self.shape_only) .singleton else .{ .join = .{ .kind = .left, .left = left, .right = right, .condition = null, .left_keys = left_programs, .right_keys = right_programs, .membership = .{ .correlations = correlations } } });
+        return self.nodeWithRows(columns, if (self.shape_only) .singleton else .{ .join = .{ .kind = .left, .left = left, .right = right, .condition = null, .left_keys = left_programs, .right_keys = right_programs, .membership = .{ .correlations = correlations } } }, left.private_rows);
+    }
+
+    fn inheritMatch(columns: []Column, sources: u64) void {
+        if (sources == 0) return;
+        for (columns) |*column| column.private_match |= sources;
     }
 
     fn joinNode(self: *Builder, left: *const Node, right: *const Node, kind: ast.JoinKind, expression_: ?*const ast.Scalar, apply_id: ?usize) !*const Node {
         const columns = try self.joinColumns(left, right, kind);
+        const private_rows: u64 = if (expression_) |condition| condition_inputs: {
+            var domain = try privateDomain(self.alloc, columns);
+            defer domain.deinit(self.alloc);
+            break :condition_inputs try Inputs.expressionSources(&domain, condition);
+        } else 0;
+        // NULL extension exposes whether a match existed, including for
+        // correlated EXISTS and scalar lookups lowered to a left join.
+        // Keep public identities on the preserved side independent.
+        if (kind == .right or kind == .full) inheritMatch(columns[0..left.columns.len], private_rows | left.private_rows);
+        if (kind == .left or kind == .full) inheritMatch(columns[left.columns.len..], private_rows | right.private_rows);
         if (self.shape_only) {
             if (expression_) |condition| try self.constraints.append(self.alloc, .{ .expression = try self.inferenceExpression(condition, columns), .expected = .boolean });
-            return self.node(columns, .singleton);
+            return self.nodeWithRows(columns, .singleton, left.private_rows | right.private_rows | private_rows);
         }
         const column_types = try self.scalarColumns(columns);
         if (expression_) |condition| _ = try scalar.inferParameters(self.alloc, condition, column_types, self.parameters, .boolean, .{ .invocation = self.backend.parameter_invocation });
         const program = if (expression_) |condition| try scalar.bindExpectedWithSettings(self.alloc, condition, column_types, self.parameters, .boolean, .{ .invocation = self.backend.parameter_invocation }, self.backend.settings_view) else null;
         if (program) |bound| if (bound.output_type.kind != null and bound.output_type.kind != .boolean) return error.SqlTypeMismatch;
-        if (apply_id) |id| return self.node(columns, .{ .apply = .{ .id = id, .kind = kind, .left = left, .right = right, .condition = program } });
+        if (apply_id) |id| return self.nodeWithRows(columns, .{ .apply = .{ .id = id, .kind = kind, .left = left, .right = right, .condition = program } }, private_rows);
         var left_keys: std.ArrayList(scalar.Program) = .empty;
         var right_keys: std.ArrayList(scalar.Program) = .empty;
         if (expression_) |condition| try self.joinKeys(condition, left, right, &left_keys, &right_keys);
-        return self.node(columns, .{ .join = .{ .kind = kind, .left = left, .right = right, .condition = program, .left_keys = try left_keys.toOwnedSlice(self.alloc), .right_keys = try right_keys.toOwnedSlice(self.alloc) } });
+        return self.nodeWithRows(columns, .{ .join = .{ .kind = kind, .left = left, .right = right, .condition = program, .left_keys = try left_keys.toOwnedSlice(self.alloc), .right_keys = try right_keys.toOwnedSlice(self.alloc) } }, private_rows);
     }
 
     fn uncorrelated(self: *Builder, source: *const Node, id: usize) anyerror!void {
@@ -2414,6 +2680,51 @@ const Builder = struct {
             else => {},
         }
     }
+    fn requiresJoinEquality(self: *const Builder, first_scan: usize) bool {
+        for (self.scans.items[first_scan..]) |scan| if (scan.table.requires_join_equality) return true;
+        return false;
+    }
+
+    /// An expression can be lowered into a hidden, one-row input. It
+    /// cannot multiply its left rows. Establish that fact on the bound
+    /// producer before applying the owner's equijoin requirement to joins.
+    fn scalarInput(join: @FieldType(ast.Relation, "join"), right: *const Node) bool {
+        if (join.kind != .left or join.condition != null or join.right.* != .derived or
+            !join.right.derived.hidden) return false;
+        if (join.single_row) return true;
+        if (right.operation != .query) return false;
+        const query = right.operation.query;
+        return query.statement.count_all or (query.binding.aggregate != null and query.statement.group_by.len == 0) or
+            singletonFrame(query.source);
+    }
+
+    // A conditional expression's guard can see several correlated frames.
+    // Each frame contributes exactly the current outer row, or a single
+    // literal placeholder after unused correlations have been eliminated.
+    fn singletonFrame(source: *const Node) bool {
+        return switch (source.operation) {
+            .singleton, .outer_ref => true,
+            .literal_rows => |rows| rows.len == 1,
+            .join => |join| join.kind == .cross and join.condition == null and
+                singletonFrame(join.left) and singletonFrame(join.right),
+            else => false,
+        };
+    }
+
+    /// Validate after name resolution. A comparison can have two genuine
+    /// owners even when its coercion domain prevents hash acceleration.
+    /// Neither a constant nor a same-side residual can supply the pair.
+    fn pairedEquality(condition: ?*const ast.Scalar, left: []const Column, right: []const Column) bool {
+        const input = condition orelse return false;
+        if (input.* != .binary) return false;
+        const term = input.binary;
+        if (term.op == .@"and")
+            return pairedEquality(term.left, left, right) or pairedEquality(term.right, left, right);
+        if (term.op != .eq or sideLocal(&.{}, term.left) or sideLocal(&.{}, term.right)) return false;
+        return (sideLocal(left, term.left) and sideLocal(right, term.right)) or
+            (sideLocal(left, term.right) and sideLocal(right, term.left));
+    }
+
     fn joinKeys(self: *Builder, input: *const ast.Scalar, left: *const Node, right: *const Node, left_keys: *std.ArrayList(scalar.Program), right_keys: *std.ArrayList(scalar.Program)) anyerror!void {
         if (input.* != .binary) return;
         const binary = input.binary;
@@ -2492,73 +2803,252 @@ pub fn outputUntypedNull(bound: Bound, index: usize) bool {
     return false;
 }
 
+fn privateDomain(a: Allocator, columns: []const Column) !std.StringHashMapUnmanaged(u64) {
+    var domain: std.StringHashMapUnmanaged(u64) = .empty;
+    errdefer domain.deinit(a);
+    for (columns) |column| {
+        const sources = column.observedSources();
+        if (sources != 0) try domain.put(a, column.internal, sources);
+    }
+    return domain;
+}
+
+fn privateColumns(columns: []const Column) u64 {
+    var mask: u64 = 0;
+    for (columns) |column| mask |= column.observedSources();
+    return mask;
+}
+
+/// The same exhaustive walk drives scan liveness and managed input
+/// provenance. It runs after lexical resolution and subquery lowering.
+/// All identifiers are internal slots, never ambiguous SQL basenames.
+const Inputs = struct {
+    const Names = struct { alloc: Allocator, needed: *std.StringHashMapUnmanaged(void) };
+    names: ?Names = null,
+    sources: ?*const std.StringHashMapUnmanaged(u64) = null,
+    private_sources: u64 = 0,
+    reduces_rows: bool = false,
+    named_windows: ?*const std.StringHashMapUnmanaged(u64) = null,
+
+    fn expressionSources(domain: *const std.StringHashMapUnmanaged(u64), input: *const ast.Scalar) !u64 {
+        if (domain.count() == 0) return 0;
+        var usage: Inputs = .{ .sources = domain };
+        try usage.expression(input);
+        return usage.private_sources;
+    }
+
+    fn field(self: *Inputs, name: []const u8) !void {
+        if (self.names) |names| try names.needed.put(names.alloc, name, {});
+        if (self.sources) |sources| self.private_sources |= sources.get(name) orelse 0;
+    }
+
+    fn expression(self: *Inputs, input: *const ast.Scalar) anyerror!void {
+        switch (input.*) {
+            .column => |name| try self.field(name),
+            .literal => {},
+            .unary => |part| try self.expression(part.operand),
+            .binary => |part| {
+                try self.expression(part.left);
+                try self.expression(part.right);
+            },
+            .cast => |part| try self.expression(part.operand),
+            .call => |part| {
+                // A discarded EXISTS expression was already validated. It
+                // contributes no live data and must not fetch cold payloads.
+                if (std.mem.eql(u8, part.name, "$validate")) return;
+                if (self.sources != null) {
+                    if (part.subquery != null) return error.InvalidSqlBackendResponse;
+                    const agg = @import("aggregate_binding.zig");
+                    self.reduces_rows = self.reduces_rows or part.window != null or part.aggregate != null or
+                        part.within_group != null or agg.collection(part) or agg.aggregateKind(part.name) != null;
+                }
+                for (part.args) |arg| try self.expression(arg);
+                if (part.filter) |filter| try self.expression(filter);
+                if (part.window) |spec| try self.window(spec, null);
+            },
+            .case_when => |part| {
+                for (part.branches) |branch| {
+                    try self.expression(branch.condition);
+                    try self.expression(branch.value);
+                }
+                if (part.otherwise) |other| try self.expression(other);
+            },
+            .in_list => |part| {
+                try self.expression(part.operand);
+                for (part.values) |value| try self.expression(value);
+            },
+        }
+    }
+
+    fn predicate(self: *Inputs, input: *const ast.Predicate) anyerror!void {
+        switch (input.*) {
+            .comparison => |part| try self.field(part.field),
+            .is_null => |part| try self.field(part.field),
+            .scalar => |part| try self.expression(part),
+            .negation => |part| try self.predicate(part),
+            .conjunction, .disjunction => |part| {
+                try self.predicate(part.left);
+                try self.predicate(part.right);
+            },
+        }
+    }
+
+    fn order(self: *Inputs, key: ast.Order) !void {
+        if (key.expression) |expr| try self.expression(expr) else if (key.position == null) try self.field(key.field);
+    }
+
+    fn window(self: *Inputs, spec: ast.Window, staged: ?[]const bool) !void {
+        if (staged) |mask| if (mask.len != spec.partition.len + spec.order.len) return error.InvalidSqlBackendResponse;
+        if (spec.reference) |name| {
+            if (self.named_windows) |named| self.private_sources |= named.get(name) orelse 0;
+        }
+        for (spec.partition, 0..) |part, i| {
+            if (staged == null or staged.?[i]) try self.expression(part);
+        }
+        for (spec.order, spec.partition.len..) |key, i| {
+            if (staged == null or staged.?[i]) try self.order(key);
+        }
+    }
+
+    fn selection(self: *Inputs, statement: ast.Select, table: ?*const catalog.Table) !void {
+        if (statement.predicate) |condition| try self.predicate(condition);
+        for (statement.group_by) |group| {
+            // Lowered names already identify lexical inputs. Direct SELECTs
+            // still need alias resolution, and both shapes can use positions.
+            // Pruned scan liveness consumes the typed grouping inputs instead.
+            if (self.sources != null and (table != null or group.* != .column)) {
+                if (try @import("aggregate_binding.zig").groupingProjection(group, statement.columns, table)) |index| {
+                    try self.projection(statement.columns[index]);
+                    continue;
+                }
+            }
+            try self.expression(group);
+        }
+        if (statement.having) |having| try self.expression(having);
+    }
+
+    fn projection(self: *Inputs, item: ast.Projection) !void {
+        if (item.expression) |expr| try self.expression(expr) else try self.field(item.field);
+    }
+};
+
 fn markExpression(alloc: Allocator, needed: *std.StringHashMapUnmanaged(void), input: *const ast.Scalar) anyerror!void {
-    switch (input.*) {
-        .column => |name| try needed.put(alloc, name, {}),
-        .literal => {},
-        .unary => |part| try markExpression(alloc, needed, part.operand),
-        .binary => |part| {
-            try markExpression(alloc, needed, part.left);
-            try markExpression(alloc, needed, part.right);
-        },
-        .cast => |part| try markExpression(alloc, needed, part.operand),
-        .call => |part| {
-            // Binding already validated the discarded EXISTS expression.
-            // It has no runtime dependencies and must not fetch cold payloads.
-            if (std.mem.eql(u8, part.name, "$validate")) return;
-            for (part.args) |arg| try markExpression(alloc, needed, arg);
-            if (part.filter) |filter| try markExpression(alloc, needed, filter);
-            if (part.window) |spec| {
-                for (spec.partition) |item| try markExpression(alloc, needed, item);
-                for (spec.order) |item| if (item.expression) |expression_| try markExpression(alloc, needed, expression_) else try needed.put(alloc, item.field, {});
-            }
-        },
-        .case_when => |part| {
-            for (part.branches) |branch| {
-                try markExpression(alloc, needed, branch.condition);
-                try markExpression(alloc, needed, branch.value);
-            }
-            if (part.otherwise) |other| try markExpression(alloc, needed, other);
-        },
-        .in_list => |part| {
-            try markExpression(alloc, needed, part.operand);
-            for (part.values) |value| try markExpression(alloc, needed, value);
-        },
-    }
+    var inputs: Inputs = .{ .names = .{ .alloc = alloc, .needed = needed } };
+    try inputs.expression(input);
 }
-fn markPredicate(alloc: Allocator, needed: *std.StringHashMapUnmanaged(void), input: *const ast.Predicate) anyerror!void {
-    switch (input.*) {
-        .comparison => |part| try needed.put(alloc, part.field, {}),
-        .is_null => |part| try needed.put(alloc, part.field, {}),
-        .scalar => |part| try markExpression(alloc, needed, part),
-        .negation => |part| try markPredicate(alloc, needed, part),
-        .conjunction, .disjunction => |part| {
-            try markPredicate(alloc, needed, part.left);
-            try markPredicate(alloc, needed, part.right);
-        },
-    }
-}
+
 fn markSelect(alloc: Allocator, needed: *std.StringHashMapUnmanaged(void), statement: ast.Select) !void {
-    for (statement.columns) |projection| if (projection.expression) |expression| {
-        try markExpression(alloc, needed, expression);
-    } else {
-        try needed.put(alloc, projection.field, {});
-    };
-    if (statement.predicate) |predicate| try markPredicate(alloc, needed, predicate);
-    for (statement.group_by) |expression| try markExpression(alloc, needed, expression);
-    if (statement.having) |expression| try markExpression(alloc, needed, expression);
-    // Lowering preserves named-window input demand even for an unused
-    // definition. Its staged scalar subqueries retain cardinality errors.
-    for (statement.windows) |definition| {
-        for (definition.window.partition) |expression| try markExpression(alloc, needed, expression);
-        for (definition.window.order) |order| if (order.expression) |expression| try markExpression(alloc, needed, expression) else if (order.position == null) try needed.put(alloc, order.field, {});
-    }
-    for (statement.order_by) |order| if (order.expression) |expression| {
-        try markExpression(alloc, needed, expression);
-    } else if (order.position == null) {
-        try needed.put(alloc, order.field, {});
-    };
+    var inputs: Inputs = .{ .names = .{ .alloc = alloc, .needed = needed } };
+    for (statement.columns) |item| try inputs.projection(item);
+    try inputs.selection(statement, null);
+    // Active uses already contain the expanded window. Binding checked
+    // every declaration's grants. Only staged scalar subqueries still
+    // require evaluation of an otherwise unused definition.
+    for (statement.windows) |definition| if (definition.staged_inputs) |mask| try inputs.window(definition.window, mask);
+    for (statement.order_by) |key| try inputs.order(key);
 }
+
+/// A protection mask refers only to the immutable bound scan array. No
+/// grants, key material or storage generations are copied into expressions.
+pub const ProjectionProtection = struct {
+    rows: u64 = 0,
+    outputs: []const u64 = &.{},
+
+    pub fn sources(self: ProjectionProtection) u64 {
+        var result = self.rows;
+        for (self.outputs) |mask| result |= mask;
+        return result;
+    }
+
+    fn install(self: ProjectionProtection, columns: []Column) !void {
+        if (self.outputs.len == 0) return;
+        if (self.outputs.len != columns.len) return error.InvalidSqlBackendResponse;
+        for (self.outputs, columns) |mask, *column| column.private_sources |= mask;
+    }
+
+    fn resolve(a: Allocator, source: *const Node, statement: ast.Select) !ProjectionProtection {
+        var provenance = try privateDomain(a, source.columns);
+        defer provenance.deinit(a);
+        return resolveDomain(a, &provenance, source.private_rows, statement, null, null);
+    }
+
+    /// A direct read has one physical scan. Reuse the expression walker
+    /// instead of requiring the relation lowering path for point reads.
+    pub fn direct(a: Allocator, table: *catalog.Table, statement: ast.Select) !?*const ProjectionProtection {
+        if (!table.managed_read_pending and table.managed_relational == null and table.managed_private_columns.len == 0 and table.managed_private_projections.len == 0) return null;
+        var provenance: std.StringHashMapUnmanaged(u64) = .empty;
+        defer provenance.deinit(a);
+        for (table.columns) |column| {
+            if (table.isManagedPrivateColumn(column)) try provenance.put(a, column.name, 1);
+        }
+        if (provenance.count() == 0 and !table.managed_read_pending) return null;
+        var selection = statement;
+        if (selection.columns.len == 0 and !selection.count_all) {
+            const all = try a.alloc(ast.Projection, table.columns.len);
+            for (all, table.columns) |*item, column| item.* = .{ .field = column.name };
+            selection.columns = all;
+        }
+        var required: std.StringHashMapUnmanaged(void) = .empty;
+        defer required.deinit(a);
+        const names: ?Inputs.Names = if (table.managed_read_pending) .{ .alloc = a, .needed = &required } else null;
+        const contract = try resolveDomain(a, &provenance, 0, selection, names, table);
+        try table.selectManagedRead(&required);
+        return contract.retain(a);
+    }
+
+    fn retain(self: ProjectionProtection, a: Allocator) !?*const ProjectionProtection {
+        if (self.sources() == 0) return null;
+        const result = try a.create(ProjectionProtection);
+        result.* = self;
+        return result;
+    }
+
+    fn resolveDomain(a: Allocator, provenance: *const std.StringHashMapUnmanaged(u64), rows: u64, statement: ast.Select, names: ?Inputs.Names, table: ?*const catalog.Table) !ProjectionProtection {
+        if (provenance.count() == 0 and rows == 0) return .{};
+        var windows: std.StringHashMapUnmanaged(u64) = .empty;
+        defer windows.deinit(a);
+        for (statement.windows) |definition| {
+            // Named windows can inherit earlier definitions. An unrelated
+            // declaration must not taint the public ranking in this one.
+            var named: Inputs = .{ .names = names, .sources = provenance, .named_windows = &windows };
+            try named.window(definition.window, null);
+            if (named.private_sources != 0) try windows.put(a, definition.name, named.private_sources);
+        }
+        var selection: Inputs = .{ .names = names, .sources = provenance, .private_sources = rows, .named_windows = &windows };
+        try selection.selection(statement, table);
+
+        const outputs = try a.alloc(u64, if (statement.count_all) 1 else statement.columns.len);
+        if (statement.count_all) {
+            outputs[0] = selection.private_sources;
+        } else for (statement.columns, outputs) |item, *mask| {
+            var value: Inputs = .{ .names = names, .sources = provenance, .named_windows = &windows };
+            try value.projection(item);
+            mask.* = value.private_sources;
+            // COUNT, grouped reductions and ranking also depend on which
+            // rows survive selection. Plain identity fields remain public.
+            if (value.reduces_rows) mask.* |= selection.private_sources;
+        }
+        if (statement.distinct != null) for (outputs) |mask| {
+            selection.private_sources |= mask;
+        };
+        for (statement.order_by) |key| {
+            if (key.position) |position| {
+                if (position > 0 and position <= outputs.len) selection.private_sources |= outputs[position - 1];
+            } else if (key.expression == null) {
+                // ORDER BY resolves a projection alias before an input field.
+                if (statement.count_all and std.mem.eql(u8, statement.count_alias orelse "count", key.field)) continue;
+                for (statement.columns, 0..) |item, index| {
+                    if (std.mem.eql(u8, item.alias orelse item.field, key.field)) {
+                        selection.private_sources |= outputs[index];
+                        break;
+                    }
+                } else try selection.field(key.field);
+            } else try selection.order(key);
+        }
+        return .{ .rows = selection.private_sources, .outputs = outputs };
+    }
+};
+
 fn constantScanOperand(program: scalar.Program, index: u32, depth: usize) bool {
     if (depth >= 128 or index >= program.instructions.len) return false;
     return switch (program.instructions[index].operation) {
@@ -2690,6 +3180,9 @@ pub fn attachGraphConditions(alloc: Allocator, root: *const Node, program: scala
     try attachGraphConditionsAt(alloc, root, root, program, scans);
 }
 fn attachGraphConditionsAt(alloc: Allocator, root: *const Node, node: *const Node, program: scalar.Program, scans: []catalog.StatementScan) anyerror!void {
+    // A graph or ranked search has its own physical candidate window.
+    // Evaluate a caller's predicate above an intervening view policy.
+    if (node.restrictsPushdown()) return;
     switch (node.operation) {
         .scan => |scan| {
             const source = &scans[scan.index];
@@ -2730,6 +3223,39 @@ fn attachGraphConditionsAt(alloc: Allocator, root: *const Node, node: *const Nod
         else => {},
     }
 }
+/// An ordered derived table feeds the same typed sort as a root SELECT.
+/// Preserve ordinal slots for that operator, but do not evaluate a discarded
+/// expression against inputs removed by physical projection. Identity cells
+/// already come from the demand-aware source row.
+fn projectOrderedPrograms(alloc: Allocator, source: []const ?scalar.Program, live: []const bool) ![]const ?scalar.Program {
+    if (source.len == 0) return source;
+    if (source.len != live.len) return error.InvalidSqlBackendResponse;
+    var copy: ?[]?scalar.Program = null;
+    for (source, live, 0..) |*slot, required, index| {
+        if (required) continue;
+        if (slot.*) |*program| {
+            if (copy == null) copy = try alloc.dupe(?scalar.Program, source);
+            copy.?[index] = try program.nullOutput(alloc);
+        }
+    }
+    if (copy) |projections| return projections;
+    return source;
+}
+
+// Project each shared producer once, in reverse binding order within its
+// lexical scope. A dependent CTE contributes all references to its inputs
+// first. Re-projecting the producer could discard a live aggregate argument.
+fn projectMaterializations(builder: *Builder, needed: *std.StringHashMapUnmanaged(void), before_apply: ?usize) anyerror!void {
+    const producers = builder.materialized_demand.keys();
+    const demand = builder.materialized_demand.values();
+    var cursor = producers.len;
+    while (cursor != 0) {
+        cursor -= 1;
+        if (demand[cursor].before_apply == before_apply and demand[cursor].reachable)
+            try projectScans(builder, producers[cursor], needed);
+    }
+}
+
 fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMapUnmanaged(void)) anyerror!void {
     // Authorization consumes the complete declared view row before caller
     // projection. Cold-column pruning must not replace policy inputs by NULL.
@@ -2746,11 +3272,17 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             };
         },
         .materialized_ref => |source| {
-            // A materialized CTE stores its complete declared output once;
-            // references can project different columns without changing its
-            // producer's physical scan contract.
-            for (source.columns) |column| try needed.put(builder.alloc, column.internal, {});
-            try projectScans(builder, source, needed);
+            // The cache has a fixed row layout, but aliases can read
+            // disjoint subsets of it. Combine their needs by ordinal.
+            // All lexical dependencies remain bound for authorization.
+            if (source.columns.len != node.columns.len) return error.InvalidSqlBackendResponse;
+            const demand = builder.materialized_demand.getPtr(source) orelse return error.InvalidSqlBackendResponse;
+            demand.reachable = true;
+            const full = demand.construct_all_fields or node.restrictsPushdown() or source.restrictsPushdown();
+            for (node.columns, source.columns) |ref, field| {
+                if (full or needed.contains(ref.internal) or field.type == .void or field.read_type_guard or field.domain_view != null)
+                    try needed.put(builder.alloc, field.internal, {});
+            }
         },
         .recursive => |recursive| {
             for (recursive.seed.columns) |column| try needed.put(builder.alloc, column.internal, {});
@@ -2779,14 +3311,22 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
                 @constCast(node).operation.scan.demanded = mask;
                 break :blk mask;
             };
+            var private_inputs: std.StringHashMapUnmanaged(void) = .empty;
+            defer private_inputs.deinit(builder.alloc);
             for (node.columns, scan.source_columns, demanded) |column, name, *required| {
                 required.* = required.* or needed.contains(column.internal);
+                if (request.table.managed_read_pending and column.private_sources != 0 and
+                    (required.* or builder.managed_references.get(column.internal) == .requested))
+                    try private_inputs.put(builder.alloc, name, {});
                 if (!required.* or std.mem.eql(u8, name, "_id") or @import("joined_mutation.zig").isMetadata(name)) continue;
                 // Graph fields belong to the native binding relation, not
                 // the underlying table schema retained for authorization.
                 // Preserve their qualified identities through cold projection.
                 try fields.append(builder.alloc, if (request.request.graph != null) name else (try request.table.column(name)).path);
             }
+            // Authorization includes references discarded by projection
+            // pruning. Decryption demand remains the narrower live field set.
+            try request.table.selectManagedRead(&private_inputs);
             request.request.fields = try fields.toOwnedSlice(builder.alloc);
         },
         .join => |join| {
@@ -2800,6 +3340,9 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             if (apply.condition) |program| for (program.required_columns) |ordinal| try needed.put(builder.alloc, node.columns[ordinal].internal, {});
             if (apply.demand) |program| for (program.required_columns) |ordinal| try needed.put(builder.alloc, apply.left.columns[ordinal].internal, {});
             try projectScans(builder, apply.right, needed);
+            // A shared producer can reference an outer column which no
+            // consumer reads directly. Mark it before pruning the left.
+            try projectMaterializations(builder, needed, apply.id);
             try projectScans(builder, apply.left, needed);
         },
         .query => |query| {
@@ -2807,7 +3350,7 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             var required = query.statement;
             const decisions = @import("decision_eval.zig");
             const prunable = blk: {
-                if (query.binding.aggregate != null or query.binding.window != null or query.statement.count_all or query.binding.order_keys.len != 0) break :blk false;
+                if (query.binding.aggregate != null or query.binding.window != null or query.statement.count_all) break :blk false;
                 for (query.binding.scalars.projections) |*optional| if (optional.*) |*program| if (decisions.hasExternal(program) or !Builder.repeatable(program.*)) break :blk false;
                 break :blk true;
             };
@@ -2828,15 +3371,15 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             if (grouped_prunable) {
                 const outputs = try builder.alloc.alloc(bool, node.columns.len);
                 for (outputs, node.columns) |*output, column| output.* = needed.contains(column.internal);
-                @constCast(node).operation.query.output_needed = outputs;
                 const original = query.binding.aggregate.?;
                 const active = if (std.mem.allEqual(bool, outputs, true)) original else active: {
                     const projected = try builder.alloc.create(@import("aggregate_binding.zig").Bound);
-                    projected.* = try @import("aggregate_binding.zig").project(builder.alloc, original, outputs);
+                    projected.* = try @import("aggregate_binding.zig").projectDemand(builder.alloc, original, outputs);
                     @constCast(node).operation.query.binding.aggregate = projected;
                     @constCast(node).operation.query.binding.scalars = projected.input;
                     break :active projected;
                 };
+                @constCast(node).operation.query.output_needed = outputs;
                 for (active.input.required) |ordinal| try needed.put(builder.alloc, active.input.columns[ordinal].name, {});
                 const Constants = struct {
                     fn mark(alloc: Allocator, map: *std.StringHashMapUnmanaged(void), program: *const scalar.Program, offset: usize, names: []const []const u8) !void {
@@ -2854,16 +3397,32 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
                 for (active.outputs) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 for (active.orders) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 if (active.having) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
+                // WITHIN GROUP evaluates a percentile's fraction against the
+                // grouped frame. Its row input and output slot contain no
+                // reference to the fraction's captured outer columns.
+                for (active.ordered) |plan| if (plan.direct) |*program|
+                    try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 // The active typed inputs already include grouping, HAVING,
                 // ordering and live reducer dependencies. Visiting the old
                 // projection AST would resurrect discarded argument programs.
                 required.columns = &.{};
             } else if (prunable) {
                 const outputs = try builder.alloc.alloc(bool, node.columns.len);
-                for (outputs, node.columns, query.statement.columns) |*output, column, projection| {
-                    output.* = needed.contains(column.internal);
-                    if (!output.*) continue;
+                for (outputs, node.columns) |*output, column| output.* = needed.contains(column.internal);
+                // ORDER BY can consume an output by alias or position even
+                // when no parent projects it. Hidden key expressions and
+                // input columns are handled by markSelect below.
+                for (query.binding.order_keys) |key| if (key.source == .output) {
+                    if (key.source.output >= outputs.len) return error.InvalidSqlBackendResponse;
+                    outputs[key.source.output] = true;
+                };
+                for (outputs, query.statement.columns) |live, projection| {
+                    if (!live) continue;
                     if (projection.expression) |expression| try markExpression(builder.alloc, needed, expression) else try needed.put(builder.alloc, projection.field, {});
+                }
+                if (query.binding.order_keys.len != 0) {
+                    const scalars = &@constCast(node).operation.query.binding.scalars;
+                    scalars.projections = try projectOrderedPrograms(builder.alloc, scalars.projections, outputs);
                 }
                 @constCast(node).operation.query.output_needed = outputs;
                 required.columns = &.{};
@@ -2883,8 +3442,20 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             try projectScans(builder, query.source, needed);
         },
         .set => |set| {
-            for (set.left.columns) |column| try needed.put(builder.alloc, column.internal, {});
-            for (set.right.columns) |column| try needed.put(builder.alloc, column.internal, {});
+            // The set result has its own names. Map demand by ordinal to
+            // both inputs before pruning either one. Each child still binds
+            // all references for admission and retains its own policy, order
+            // and non-repeatable expressions.
+            if (node.columns.len != set.left.columns.len or node.columns.len != set.right.columns.len)
+                return error.InvalidSqlBackendResponse;
+            const full = set.comparesRows() or node.restrictsPushdown();
+            for (node.columns, set.left.columns, set.right.columns) |output, left, right| {
+                if (!full and !needed.contains(output.internal) and
+                    output.type != .void and !output.read_type_guard and
+                    left.domain_view == null and right.domain_view == null) continue;
+                try needed.put(builder.alloc, left.internal, {});
+                try needed.put(builder.alloc, right.internal, {});
+            }
             try projectScans(builder, set.left, needed);
             try projectScans(builder, set.right, needed);
         },
@@ -2979,7 +3550,7 @@ fn bindWithPurpose(alloc: Allocator, backend: catalog.Backend, statement: ast.Se
     // At the statement boundary all scalar names have already been bound.
     // Discard unused synthetic USING cells for count/qualified-only queries
     // without altering any nested join's ordinal layout or skipping binding.
-    while (root.row_filter == null and root.operation == .query and root.operation.query.elidable_projection) {
+    while (!root.restrictsPushdown() and root.operation == .query and root.operation.query.elidable_projection) {
         const source = root.operation.query.source;
         const required = for (root.columns) |column| {
             if (needed.contains(column.internal) and !hasInternal(source.columns, column.internal)) break true;
@@ -2988,6 +3559,7 @@ fn bindWithPurpose(alloc: Allocator, backend: catalog.Backend, statement: ast.Se
         root = source;
     }
     try projectScans(&builder, root, &needed);
+    try projectMaterializations(&builder, &needed, null);
     const prepared_fields = try alloc.alloc([]const u8, builder.prepared_demands.count());
     var iterator = builder.prepared_demands.keyIterator();
     for (prepared_fields) |*field| field.* = iterator.next().?.*;
@@ -2995,7 +3567,15 @@ fn bindWithPurpose(alloc: Allocator, backend: catalog.Backend, statement: ast.Se
     const dependencies = try alloc.alloc(ColumnDependency, builder.dependency_references.count());
     var references = builder.dependency_references.keyIterator();
     for (dependencies) |*dependency| dependency.* = builder.dependency_origins.get(references.next().?.*).?;
-    return .{ .root = root, .scans = scans, .table = try builder.virtualTable(root.columns), .statement = lowered, .prepared_fields = prepared_fields, .access_graph = try @import("relation_access.zig").prepareGraph(alloc, root, scans, backend), .column_dependencies = dependencies };
+    var pending: ?*const Builder.ManagedReferences = null;
+    if (builder.managed_references.count() != 0) for (scans) |*scan| {
+        if (!scan.table.managed_read_pending or @popCount(scan.table.managed_read_grants) == scan.table.managed_private_columns.len) continue;
+        const permissions = try alloc.create(Builder.ManagedReferences);
+        permissions.* = builder.managed_references;
+        pending = permissions;
+        break;
+    };
+    return .{ .root = root, .scans = scans, .table = try builder.virtualTable(root.columns), .statement = lowered, .protection = try ProjectionProtection.resolve(alloc, root, lowered), .prepared_fields = prepared_fields, .access_graph = try @import("relation_access.zig").prepareGraph(alloc, root, scans, backend), .column_dependencies = dependencies, .pending_references = pending };
 }
 
 /// Assignment types cross arbitrary derived/CTE/set boundaries before binding
@@ -3082,13 +3662,15 @@ pub fn scanColumn(node_: *const Node, position_: usize) ?ScanColumn {
     var node = node_;
     var position = position_;
     for (0..32) |_| {
-        if (position >= node.columns.len) return null;
+        if (node.restrictsPushdown() or position >= node.columns.len) return null;
         switch (node.operation) {
             .scan => |scan| return if (position < scan.source_columns.len) .{ .scan_index = scan.index, .position = position, .name = scan.source_columns[position] } else null,
             .query => |query| {
-                if (query.statement.limit != null or query.statement.offset != null or query.statement.scalar_cardinality_limit or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or query.constant_refs.len != 0) return null;
+                if (query.statement.limit != null or query.statement.offset != null or query.statement.scalar_cardinality_limit or
+                    query.statement.distinct != null or query.statement.count_all or query.statement.locking != null or
+                    query.statement.invocation_constants.len != 0 or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or query.constant_refs.len != 0) return null;
                 // Every output must be safe, including columns beside the key.
-                for (query.binding.scalars.projections) |program| if (program) |value| if (JoinPlanning.identity(value) == null) return null;
+                if (!identityProjections(query.binding.scalars.projections)) return null;
                 if (query.binding.scalars.predicate) |predicate| if (!JoinPlanning.purePredicate(predicate)) return null;
                 if (position >= query.statement.columns.len) return null;
                 if (position < query.binding.scalars.projections.len and query.binding.scalars.projections[position] != null) {
@@ -3104,20 +3686,89 @@ pub fn scanColumn(node_: *const Node, position_: usize) ?ScanColumn {
     return null;
 }
 
+pub fn identityProjections(programs: []const ?scalar.Program) bool {
+    for (programs) |program| if (program) |value| if (JoinPlanning.identity(value) == null) return false;
+    return true;
+}
+
+/// Output-only license for a managed public top K. The coordinator still
+/// evaluates the projection on hydrated rows. Never use this to propagate
+/// ordering, predicates or column identity through a computed expression.
+pub fn managedCandidateOutputs(bound: *const describe.BoundStatement, columns: []const ast.Projection) bool {
+    if (bound.projectionProtection().rows != 0) return false;
+    const programs = bound.scalars.projections;
+    if (programs.len == 0) {
+        for (columns) |column| if (column.expression != null) return false;
+        return true;
+    }
+    if (programs.len != columns.len) return false;
+    for (columns, programs) |column, maybe| {
+        const program = maybe orelse {
+            if (column.expression != null) return false;
+            continue;
+        };
+        if (JoinPlanning.identity(program) != null) continue;
+        // These builtins share the bytea length kernel. A managed cell is
+        // at most 64 KiB, so even its bit count fits the int32 result.
+        if (program.instructions.len != 2 or program.root != 1) return false;
+        const input = program.instructions[0];
+        const result = program.instructions[1];
+        if (input.operation != .column or input.type.kind != .bytea or input.type.domain_binding != null or
+            result.operation != .call or result.type.kind != .integer or result.type.domain_binding != null) return false;
+        const call = result.operation.call;
+        if (call.routine != null or call.args.len != 1 or call.args[0] != 0) return false;
+        switch (call.function) {
+            .octet_length, .length, .bit_length => {},
+            else => return false,
+        }
+        const ordinal = input.operation.column;
+        if (ordinal >= bound.scalars.columns.len or program.required_columns.len != 1 or
+            program.required_columns[0] != ordinal) return false;
+        var name = bound.scalars.columns[ordinal].name;
+        const table = if (bound.relation) |relation| physical: {
+            if (relation.scans.len != 1 or ordinal >= relation.root.columns.len or
+                !std.mem.eql(u8, relation.root.columns[ordinal].internal, name)) return false;
+            const source = scanColumn(relation.root, ordinal) orelse return false;
+            if (source.scan_index != 0) return false;
+            name = source.name;
+            break :physical &relation.scans[0].table;
+        } else if (bound.table) |*direct| direct else return false;
+        const field = table.column(name) catch return false;
+        if (table.managed_relational == null or field.type != .bytea or field.read_type_guard or field.domain_view != null) return false;
+        for (table.managed_private_projections) |authorized| {
+            if (std.mem.eql(u8, field.path, authorized)) break;
+        } else return false;
+    }
+    return true;
+}
+
 /// Exact row-preserving identity lineage. Selection and every cardinality,
-/// effect, or invocation boundary decline the finite-prefix capability.
-pub fn rowPreservingScan(original: *const Node) ?usize {
+/// security, effect or invocation boundary decline the finite-prefix proof.
+/// The physical node also retains the demand mask used for build costing.
+pub fn rowPreservingSource(original: *const Node) ?*const Node {
     var node = original;
-    for (0..32) |_| switch (node.operation) {
-        .scan => |scan| return scan.index,
-        .query => |query| {
-            if (query.statement.predicate != null or query.binding.scalars.predicate != null or query.statement.limit != null or query.statement.offset != null or query.statement.scalar_cardinality_limit or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or query.constant_refs.len != 0) return null;
-            for (query.binding.scalars.projections) |program| if (program) |value| if (JoinPlanning.identity(value) == null) return null;
-            node = query.source;
-        },
-        else => return null,
-    };
+    for (0..32) |_| {
+        if (node.restrictsPushdown()) return null;
+        switch (node.operation) {
+            .scan => return node,
+            .query => |query| {
+                const s = query.statement;
+                if (s.predicate != null or query.binding.scalars.predicate != null or s.limit != null or s.offset != null or
+                    s.scalar_cardinality_limit or s.distinct != null or s.count_all or s.locking != null or s.invocation_constants.len != 0 or
+                    query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or
+                    query.constant_refs.len != 0) return null;
+                if (!identityProjections(query.binding.scalars.projections)) return null;
+                node = query.source;
+            },
+            else => return null,
+        }
+    }
     return null;
+}
+
+pub fn rowPreservingScan(original: *const Node) ?usize {
+    const source = rowPreservingSource(original) orelse return null;
+    return source.operation.scan.index;
 }
 
 /// Certify the entire outer predicate across row-preserving identity frames.
@@ -3141,6 +3792,51 @@ pub fn orderedGraphPredicate(a: Allocator, root: *const Node, program: scalar.Pr
 /// Snapshot-local estimates guide bounded left-deep enumeration. Unknown
 /// estimates decline reordering; estimates never become execution row limits.
 pub const JoinPlanning = struct {
+    const Join = @FieldType(@FieldType(Node, "operation"), "join");
+
+    /// A logical equality can survive binding without a common hash domain.
+    /// A second conjunct such as l.flag = true does not turn it into a
+    /// partition key. Test the programs left after type resolution.
+    pub fn hasPairedHashKey(join: Join) bool {
+        if (join.left_keys.len != join.right_keys.len) return false;
+        for (join.left_keys, join.right_keys) |l, r| {
+            if (l.required_columns.len != 0 and r.required_columns.len != 0) return true;
+        }
+        return false;
+    }
+
+    /// Only source guarantees can establish a singleton. In particular a
+    /// FULL join of two singletons can produce two unmatched rows.
+    pub fn pairBound(kind: ast.JoinKind, left: ?u64, right: ?u64) ?u64 {
+        if (left == 0 and kind != .right and kind != .full) return 0;
+        if (right == 0 and kind != .left and kind != .full) return 0;
+        const l = left orelse return null;
+        const r = right orelse return null;
+        return switch (kind) {
+            .inner, .cross => l *| r,
+            .left => l *| @max(1, r),
+            .right => @max(1, l) *| r,
+            .full => @max(l *| r, l +| r),
+        };
+    }
+
+    /// Local build costing also applies when the optimizer preserved the
+    /// input tree. Use the same fallback as joinedRows for a paired equality,
+    /// but budget every candidate when only a residual is available.
+    pub fn nestedRows(join: Join, left: ?u64, right: ?u64) ?u64 {
+        if (join.estimated_rows) |rows| return rows;
+        if (!hasPairedHashKey(join)) return pairBound(join.kind, left, right);
+        const l = left orelse return null;
+        const r = right orelse return null;
+        return switch (join.kind) {
+            .inner => @min(l, r),
+            .left => l,
+            .right => r,
+            .full => @max(l, r),
+            .cross => l *| r,
+        };
+    }
+
     pub const Estimate = struct {
         ptr: *anyopaque,
         rows: *const fn (*anyopaque, *const Node) ?u64,
@@ -3148,6 +3844,7 @@ pub const JoinPlanning = struct {
         bytes: ?*const fn (*anyopaque, *const Node) ?u64 = null,
         indexed: ?*const fn (*anyopaque, *const Node, usize) bool = null,
         memory_bytes: u64 = 64 * 1024 * 1024,
+        protected_spill: ?@import("cost_model.zig").ProtectedSpill = null,
     };
     const Edge = struct {
         left: []const u8,
@@ -3200,10 +3897,10 @@ pub const JoinPlanning = struct {
     /// Keep WHERE above the join; eliminate only NULL padding that cannot
     /// make that predicate TRUE. No predicate crosses a policy/view boundary.
     pub fn reduceOuter(a: Allocator, source: *const Node, predicate: ?scalar.Program) !*const Node {
-        if (source.operation != .join or source.security_barrier or source.row_filter != null) return source;
+        if (source.operation != .join or source.restrictsPushdown()) return source;
         const join = source.operation.join;
         if (join.kind != .left and join.kind != .right and join.kind != .full) return source;
-        if (join.correlation or join.membership != null or join.output_order != null or
+        if (source.selection_order or join.correlation or join.membership != null or join.output_order != null or
             source.columns.len != join.left.columns.len + join.right.columns.len) return source;
         const program = predicate orelse return source;
         if (!purePredicate(program)) return source;
@@ -3259,7 +3956,7 @@ pub const JoinPlanning = struct {
     fn collect(self: *JoinPlanning, node: *const Node) bool {
         if (node.operation == .join) {
             const join = node.operation.join;
-            if (join.kind != .inner or join.correlation or join.membership != null or join.output_order != null or join.left_keys.len == 0 or join.left_keys.len != join.right_keys.len) return false;
+            if (join.kind != .inner or join.left.selection_order or join.correlation or join.membership != null or join.output_order != null or join.left_keys.len == 0 or join.left_keys.len != join.right_keys.len) return false;
             const condition = join.condition orelse return false;
             if ((equalities(condition) orelse return false) != join.left_keys.len) return false;
             if (!self.collect(join.left) or !self.collect(join.right)) return false;
@@ -3279,9 +3976,7 @@ pub const JoinPlanning = struct {
             if (node.operation != .query or node.operation.query.source.operation != .scan) return false;
             const query = node.operation.query;
             if (query.statement.limit != null or query.statement.offset != null or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0) return false;
-            for (query.binding.scalars.projections) |program| if (program) |value| {
-                if (identity(value) == null) return false;
-            };
+            if (!identityProjections(query.binding.scalars.projections)) return false;
             if (query.binding.scalars.predicate) |predicate| for (predicate.instructions) |instruction| switch (instruction.operation) {
                 .column, .literal => {},
                 .binary => |binary| switch (binary.op) {
@@ -3379,8 +4074,16 @@ pub const JoinPlanning = struct {
         var cost = lb + rb + @as(f64, @floatFromInt(output)) * self.width(lmask | rmask);
         // Account for hash metadata and serialized state; crossing the memory
         // grant adds write/read traffic instead of treating spill as free.
-        const build_bytes = @min(lb + @as(f64, @floatFromInt(lrows)) * 32, rb + @as(f64, @floatFromInt(rrows)) * 32);
-        if (build_bytes > @as(f64, @floatFromInt(self.estimate.memory_bytes))) cost += build_bytes * 2;
+        const left_build = lb + @as(f64, @floatFromInt(lrows)) * 32;
+        const right_build = rb + @as(f64, @floatFromInt(rrows)) * 32;
+        const build_bytes = @min(left_build, right_build);
+        if (build_bytes > @as(f64, @floatFromInt(self.estimate.memory_bytes))) {
+            cost += build_bytes * 2;
+            if (self.estimate.protected_spill) |scratch| {
+                const count = if (left_build < right_build) lrows else rrows;
+                cost += 2 * @as(f64, @floatFromInt(scratch.overhead(count, number(build_bytes))));
+            }
+        }
         for (self.edges[0..self.edge_count]) |edge| {
             const l = self.leaf(edge.left);
             const r = self.leaf(edge.right);
@@ -3459,7 +4162,7 @@ pub const JoinPlanning = struct {
             const bit = @as(usize, 1) << @intCast(next);
             rows = self.joinedRows(mask, bit, rows, estimates[next]);
             mask |= bit;
-            node.* = .{ .columns = logical, .operation = .{ .join = .{ .kind = .inner, .left = left, .right = right, .condition = condition, .left_keys = try left_keys.toOwnedSlice(a), .right_keys = try right_keys.toOwnedSlice(a), .output_order = permutation, .estimated_rows = rows } } };
+            node.* = .{ .columns = logical, .private_rows = original.private_rows, .operation = .{ .join = .{ .kind = .inner, .left = left, .right = right, .condition = condition, .left_keys = try left_keys.toOwnedSlice(a), .right_keys = try right_keys.toOwnedSlice(a), .output_order = permutation, .estimated_rows = rows } } };
             left = node;
         }
         return left;
@@ -3555,6 +4258,18 @@ pub const JoinPlanning = struct {
         return if (changed) plan.build(a, original, order[0..plan.count], cardinality[0..plan.count]) else original;
     }
 };
+
+test "SQL managed join bounds preserve unmatched rows without trusting a soft singleton" {
+    const bound = JoinPlanning.pairBound;
+    try std.testing.expectEqual(@as(?u64, null), bound(.inner, 1, null));
+    try std.testing.expectEqual(@as(?u64, 0), bound(.inner, null, 0));
+    try std.testing.expectEqual(@as(?u64, 1), bound(.left, 1, 0));
+    try std.testing.expectEqual(@as(?u64, 1), bound(.right, 0, 1));
+    try std.testing.expectEqual(@as(?u64, 2), bound(.full, 1, 1));
+    try std.testing.expectEqual(@as(?u64, 3), bound(.full, 0, 3));
+    try std.testing.expectEqual(@as(?u64, 6), bound(.full, 3, 2));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), bound(.full, std.math.maxInt(u64), 2));
+}
 
 test "SQL snapshot join planning reduces connected intermediates and preserves logical output coordinates" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

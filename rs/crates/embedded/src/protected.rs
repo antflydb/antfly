@@ -350,7 +350,42 @@ impl ProtectedTable<'_> {
         })
     }
 
-    /// Change a file or field wrapping key. Retry with the same key ID.
+    /// Bound a retained file operation with a positive `u32` `timeout_ms`.
+    /// Pass the inventory `version` as 32 lowercase hex digits or JSON `null`
+    /// for the original file. Each `action` has its own JSON response.
+    ///
+    /// - `verify` returns `true` on successful authentication.
+    /// - `dependencies` returns the historical key dependency report.
+    /// - `reclaim` returns whether the file was removed. Pass the approved
+    ///   64-digit lowercase hex `envelope_sha256` only for this action.
+    ///   Omit the digest only for a cancelled rewrap.
+    pub fn retired_file_json(&self, secret: &[u8], request: &[u8]) -> Result<Vec<u8>> {
+        if request.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        self.db.read_buffer(|h, out| unsafe {
+            sys::antfly_db_protected_retired_file(
+                h,
+                self.name(),
+                slice(secret),
+                slice(request),
+                out,
+            )
+        })
+    }
+
+    /// Change a wrapping key with `scope` (`file` or `field`) and `key_id`.
+    /// Optional `timeout_ms` is a positive `u32` checked at safe boundaries.
+    ///
+    /// For a staged file rewrap, keep a fresh nonzero 32-digit lowercase hex
+    /// `operation_id` and the same `key_id` across retries. Set `stage_only`
+    /// to true to prepare the file. Read `file_rewrap` from [`Self::policy_json`]
+    /// and pin its `successor.version` and `verified_envelope_sha256` as lowercase
+    /// hex in `verified_successor.version` and `verified_successor.file_envelope_sha256`.
+    /// Keep `stage_only` to recheck that exact file or omit it to publish.
+    /// Optional `max_file_bytes` bounds each staged copy, check or publication.
+    /// To cancel before publication, pass `cancel=true` with the same IDs and
+    /// omit `stage_only`, `verified_successor` and `max_file_bytes`.
     pub fn rewrap_key_json(&self, secret: &[u8], request: &[u8]) -> Result<Vec<u8>> {
         self.db.read_buffer(|h, out| unsafe {
             sys::antfly_db_protected_rewrap_key(h, self.name(), slice(secret), slice(request), out)
@@ -358,6 +393,14 @@ impl ProtectedTable<'_> {
     }
 
     /// Advance a bounded field rekey with stable operation and source IDs.
+    /// For retryable staging, set `stage_only` and `after_rows` (zero initially,
+    /// then the last acknowledged `rows_copied`). Retry with unchanged `max_rows`
+    /// and `after_rows`. Once `staged_file_id` appears, omit `after_rows` and
+    /// pass that ID and `rows_copied` in `verified_successor`.
+    /// Keep `stage_only` for verification or omit it to publish.
+    /// `copy_limits` accepts the per-call budgets of [`Self::stage_plaintext_page_json`].
+    /// Cancellation accepts only `timeout_ms`. Retry deferred cleanup with the
+    /// same operation ID.
     pub fn rekey_field_json(&self, secret: &[u8], request: &[u8]) -> Result<Vec<u8>> {
         self.db.read_buffer(|h, out| unsafe {
             sys::antfly_db_protected_rekey_field(h, self.name(), slice(secret), slice(request), out)
@@ -375,7 +418,69 @@ impl ProtectedTable<'_> {
         self.copy_plaintext(secret, schema, path.as_ref(), pin, true)
     }
 
-    /// Publish a migration or resume a staged copy with the original SHA-256 hex pin.
+    /// Stage one page using a fresh nonzero 32-digit lowercase hex `operation_id`
+    /// per import, `max_rows` from 1 to 256 and `after_rows` from the previous
+    /// receipt's `rows` (zero initially). Repeat a window after a lost reply.
+    /// Optional `copy_limits` accepts `timeout_ms` (1..=4294967295) and
+    /// `max_batch_bytes` (1..=2097152 pending key and ciphertext bytes).
+    /// Both can change on retry without changing the operation or window.
+    /// Wait for `verified=true` before using [`Self::finish_plaintext_json`].
+    pub fn stage_plaintext_page_json(
+        &self,
+        secret: &[u8],
+        schema: &[u8],
+        path: impl AsRef<Path>,
+        pin: &str,
+        window: &[u8],
+    ) -> Result<Vec<u8>> {
+        let path = path_to_bytes(path.as_ref());
+        if window.is_empty() || path.contains(&0) {
+            return Err(Error::InvalidArgument);
+        }
+        self.db.read_buffer(|h, out| unsafe {
+            sys::antfly_db_protected_stage_plaintext_page(
+                h,
+                self.name(),
+                slice(secret),
+                slice(schema),
+                slice(&path),
+                slice(pin.as_bytes()),
+                slice(window),
+                out,
+            )
+        })
+    }
+
+    /// Verify or publish a previously verified reservation without reopening
+    /// the source. Supply the original schema and copy `table_id`, `file_id`,
+    /// `stage_id`, `operation_id` (null for an unpaged import), `source_sha256`,
+    /// `file_sha256` and `rows` from [`Database::pending_protected_migrations_json`].
+    /// Set `publish` to false to check the reservation or true to publish it.
+    /// Optional `timeout_ms` bounds work before atomic publication begins.
+    /// The result has the same JSON shape as [`Self::stage_plaintext_json`].
+    pub fn finish_plaintext_json(
+        &self,
+        secret: &[u8],
+        schema: &[u8],
+        request: &[u8],
+    ) -> Result<Vec<u8>> {
+        if request.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        self.db.read_buffer(|h, out| unsafe {
+            sys::antfly_db_protected_finish_plaintext(
+                h,
+                self.name(),
+                slice(secret),
+                slice(schema),
+                slice(request),
+                out,
+            )
+        })
+    }
+
+    /// Publish a migration using the original schema, path and SHA-256 hex pin.
+    /// Finish any bounded copy with `stage_plaintext_page_json` first.
     pub fn migrate_plaintext_json(
         &self,
         secret: &[u8],

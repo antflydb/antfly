@@ -1,0 +1,468 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Join engine checks, migration drills and packaged statement authorization.
+
+This runs under the release ladder. Historical writers have their own
+release-specific fixtures. A selected-case report cannot satisfy this gate.
+"""
+
+import argparse
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import encryption_qualification as contract
+from . import local_transport as local
+from . import quepaxa_enrollment as rolling
+from .authority import PinnedInventory, open_pinned
+from .evidence import canonical_json_sha256, fresh_observation
+from .generations import current_generations
+from .zig_evidence import require_passes
+
+
+_SCALE = re.compile(
+    r"paged activation backend=(?P<backend>raft|quepaxa) ranges=(?P<ranges>[1-9][0-9]*) pages=(?P<pages>[1-9][0-9]*) "
+    r"largest_page_bytes=(?P<largest_page_bytes>[1-9][0-9]*) "
+    r"compact_bytes=(?P<compact_bytes>[1-9][0-9]*) "
+    r"partial_snapshot_bytes=(?P<partial_snapshot_bytes>[1-9][0-9]*) "
+    r"issuers=(?P<issuers>[1-9][0-9]*) "
+    r"prepare_wire_bytes=(?P<prepare_wire_bytes>[1-9][0-9]*) "
+    r"page_wire_bytes=(?P<page_wire_bytes>[1-9][0-9]*) "
+    r"activation_wire_bytes=(?P<activation_wire_bytes>[1-9][0-9]*) "
+    r"checkpoint_index=(?P<checkpoint_index>[1-9][0-9]*) "
+    r"reopened_index=(?P<reopened_index>[1-9][0-9]*)"
+)
+
+
+def _activation_scale(line, backend):
+    match = _SCALE.fullmatch(line)
+    if not match or match["backend"] != backend:
+        raise ValueError("malformed activation scale evidence")
+    sizes = {
+        key: int(value) for key, value in match.groupdict().items() if key != "backend"
+    }
+    # A checkpoint contains many pages. The frame cap applies separately
+    # to PREPARE, each page and ACTIVATE, never to the whole checkpoint.
+    limit = 4 << 20
+    # This fixture checkpoints after all but the last full SWP1 page.
+    # Each page holds 64 ML-DSA-87 public keys and signatures plus the
+    # header defined in metadata/storage/statement_evidence.zig. A tiny
+    # measurement cannot demonstrate cold recovery of the staged vector.
+    full_page = 57 + 64 * (2592 + 4627)
+    # This is the first SAP1 activation (no predecessor). Its header is
+    # followed by one range, position, compact seal and prefix slot per
+    # owner. An unmounted range still has a zero-filled prefix slot.
+    compact_header = 4 + 32 + 32 + 5 * 8 + 4
+    receipt = 168 + 2 * 8 + (64 + 32) + 32
+    compact = compact_header + 4096 * receipt
+    # afmd1, command tag and counted payload. PREPARE uses variable-size
+    # JSON, but commits at least the 32-byte bounds of every range.
+    frame = 5 + 1 + 4
+    if not (
+        sizes["ranges"] == 4096
+        and sizes["pages"] == 64
+        # Initialization, PREPARE, pages except the tail, one duplicate.
+        and sizes["checkpoint_index"] == 2 + sizes["pages"]
+        # Incomplete activation, stale and damaged tails with their
+        # activation attempts, corrected tail, two activations and replay.
+        and sizes["reopened_index"] == sizes["checkpoint_index"] + 9
+        and sizes["issuers"] == 3
+        and sizes["largest_page_bytes"] == full_page <= 512 << 10
+        and (sizes["pages"] - 1) * full_page <= sizes["partial_snapshot_bytes"] < 2**64
+        and frame + sizes["ranges"] * 32 <= sizes["prepare_wire_bytes"] <= limit
+        and sizes["page_wire_bytes"] == frame + full_page <= limit
+        and sizes["compact_bytes"] == compact
+        and sizes["activation_wire_bytes"] == frame + compact <= limit
+    ):
+        raise ValueError("invalid activation scale evidence")
+    return sizes
+
+
+def engine_checks(lines):
+    """Read the bounds and result from the same completed Zig test."""
+    if contract.READER_TESTS.keys() != contract.CAPABILITIES.keys():
+        raise ValueError("missing retained-reader backend")
+    return _measured_checks(
+        lines,
+        (
+            *contract.READER_TESTS.values(),
+            *contract.STORAGE_TESTS,
+            *contract.AUTHORIZATION_TESTS,
+        ),
+    )
+
+
+def activation_checks(lines):
+    """Check both proof fixtures in isolation. Cannot issue a release report."""
+    return _measured_checks(lines, ())["activation_scale"]
+
+
+def _measured_checks(lines, additional):
+    # Both profiles measure their own frames in a separate, fixed-backend
+    # cold recovery. A Raft measurement cannot attest a QuePaxa prefix.
+    voters = {
+        name for name, caps in contract.CAPABILITIES.items() if contract.VOTERS <= caps
+    }
+    profiles = {test: backend for backend, test in contract.PROOF_TESTS.items()}
+    if set(profiles.values()) != voters:
+        raise ValueError("missing activation scale backend")
+    required = (*profiles, *additional)
+    scale = {}
+    pending = None
+
+    def observe(name, line):
+        nonlocal pending
+        if name not in profiles:
+            return
+        backend = profiles[name]
+        if line.startswith("paged activation "):
+            if pending is not None:
+                raise ValueError("duplicate activation scale evidence")
+            pending = _activation_scale(line, backend)
+        elif line == "OK":
+            if pending is None:
+                raise ValueError("missing activation scale evidence")
+            # The isolated job invokes the target once. Combined component
+            # logs can include a repeated successful build, but no later
+            # measurement may silently replace its earlier checkpoint.
+            if backend in scale and (not additional or scale[backend] != pending):
+                raise ValueError("duplicate or conflicting activation scale evidence")
+            scale[backend], pending = pending, None
+
+    checks = require_passes(lines, required, observe=observe, exact_suite=profiles)
+    return {"engine_checks": checks, "activation_scale": scale}
+
+
+def require_matrix(report, scope, pins, cases, key=None):
+    if not isinstance(report, dict):
+        raise ValueError(f"missing package evidence for {scope}")
+    digests = {"antfly": pins["antfly"][1]}
+    if scope == rolling.FOCUS:
+        digests["hosted_catalog_recovery"] = pins["hosted_catalog_recovery"][1]
+    passed = report.get("passed")
+    expected = set(cases)
+    if (
+        report.get("scope") != scope
+        or "selection" in report
+        or not isinstance(passed, list)
+        or len(passed) != len(expected)
+        or not all(type(case) is str for case in passed)
+        or set(passed) != expected
+        or type(report.get("version")) is not int
+        or report["version"] != 1
+        or report.get("sha256") != digests
+        or (
+            key is not None
+            and (
+                not isinstance(report.get(key), dict) or report[key].keys() != expected
+            )
+        )
+    ):
+        raise ValueError(f"incomplete or mismatched package evidence for {scope}")
+
+
+def _matches_receipt(row, expected):
+    # JSON floats and booleans can compare equal to integer counts or statuses.
+    return (
+        isinstance(row, dict)
+        and row == expected
+        and all(type(row[key]) is type(value) for key, value in expected.items())
+    )
+
+
+def _require_volumes(report, cases, *, remounted=False):
+    expected = {**local.volume_environment(), "verified_cases": len(cases)}
+    if remounted:
+        expected["verified_remounts"] = len(cases)
+    if not _matches_receipt(report.get("volume_recovery"), expected):
+        raise ValueError(f"incomplete or mismatched volumes for {report['scope']}")
+
+
+def _require_revocations(report, cases):
+    # A passing node name alone cannot establish that the grant was revoked
+    # after the owner finished its read. Use the same case-specific status
+    # sequences as the JUnit verifier, including the active standby SQL fence.
+    expected = {
+        case: steps
+        for case in cases
+        if (steps := local.query_revocation_steps(case.split("::", 1)[1]))
+    }
+    observed = report.get("query_revocation")
+    if not isinstance(observed, dict) or observed.keys() != expected.keys():
+        raise ValueError("incomplete packaged revocation evidence")
+    for case, steps in expected.items():
+        rows = observed[case]
+        if not isinstance(rows, dict) or rows.keys() != steps.keys():
+            raise ValueError(f"incomplete packaged revocation checks for {case}")
+        for step, allowed in steps.items():
+            codes = rows[step]
+            if (
+                not isinstance(codes, list)
+                or not all(type(code) is int for code in codes)
+                or ":".join(map(str, codes)) not in allowed
+            ):
+                raise ValueError(
+                    f"invalid packaged revocation outcome for {case}/{step}"
+                )
+    return observed
+
+
+def _controller_takeover(report, pins):
+    focus = contract.TAKEOVER_FOCUS
+    require_matrix(
+        report,
+        f"local-loopback/{focus}",
+        pins,
+        contract.TAKEOVER_NODES,
+        "replica_takeovers",
+    )
+    _require_volumes(report, contract.TAKEOVER_NODES)
+    contract.validate_takeovers(report["replica_takeovers"])
+
+
+def _remote_reads(report, pins):
+    focus = local.REMOTE_DOCUMENT_FOCUS
+    voters = {
+        backend
+        for backend, capabilities in contract.CAPABILITIES.items()
+        if contract.VOTERS <= capabilities
+    }
+    cases = {
+        "test_remote_document_revocation.py::"
+        f"test_remote_document_grant_revocation[{backend}]"
+        for backend in voters
+    }
+    require_matrix(report, f"local-loopback/{focus}", pins, cases)
+    checked = _require_revocations(report, cases)
+    grants = report.get("remote_document_grants")
+    if not isinstance(grants, dict) or grants.keys() != voters:
+        raise ValueError("incomplete packaged remote voter evidence")
+    for backend, surfaces in grants.items():
+        if (
+            not isinstance(surfaces, dict)
+            or surfaces.keys() != local.REMOTE_DOCUMENT_STATUS.keys()
+        ):
+            raise ValueError(f"incomplete remote grant coverage for {backend}")
+        for surface, row in surfaces.items():
+            if not isinstance(row, dict) or not _matches_receipt(
+                row,
+                local.remote_document_receipt(
+                    surface, row.get("key_withdrawal_status")
+                ),
+            ):
+                raise ValueError(
+                    f"invalid remote grant outcome for {backend}/{surface}"
+                )
+    required = {
+        prefix + mode
+        for mode in contract.MODES
+        for prefix in ("remote-sql-", "remote-sql-same-key-")
+    }
+    if not all(required <= checked.get(case, {}).keys() for case in cases):
+        raise ValueError("incomplete packaged retained SQL reads")
+
+
+def _standby_promotion(report, pins):
+    focus = local.STANDBY_FOCUS
+    cases = local.expected_cases(local.FOCUSED[focus])
+    require_matrix(report, f"local-loopback/{focus}", pins, cases)
+    checked = _require_revocations(report, cases)
+    _require_volumes(report, cases, remounted=True)
+
+    # SQL is admitted before seeding. The active HA listener fences SQL
+    # POST. Require the authenticated projections after replay and promotion.
+    statement = "test_standby.py::test_standby_promotion_preserves_statement_grants"
+    required = {
+        name
+        for mode in contract.MODES
+        for name in (
+            f"seed-sql-{mode}",
+            f"streamed-{mode}-projection",
+            f"primary-{mode}-projection",
+            f"promoted-{mode}-projection",
+            f"primary-sql-guard-{mode}",
+            f"promoted-sql-guard-{mode}",
+        )
+    }
+    if not required <= checked.get(statement, {}).keys():
+        raise ValueError("incomplete standby projection or SQL fence evidence")
+
+
+def _migration(report, pins):
+    require_matrix(
+        report,
+        f"local-loopback/{contract.FOCUS}",
+        pins,
+        contract.NODES,
+        "encryption_migrations",
+    )
+    _require_volumes(report, contract.NODES, remounted=True)
+    contract.validate_migrations(report["encryption_migrations"])
+
+
+def _enrollment(report, pins):
+    require_matrix(report, rolling.FOCUS, pins, rolling.CASES, "quepaxa_enrollment")
+    if report.get("complete") is not True:
+        raise ValueError("incomplete rolling enrollment")
+    rolling.validate_enrollments(report["quepaxa_enrollment"])
+
+
+# Run and replay share the same ordered checks. Validate each scope before
+# admitting the next drill. No receipt can replace a missing or partial scope.
+_DRILLS = (
+    ("migration", contract.FOCUS, _migration),
+    ("controller_takeover", contract.TAKEOVER_FOCUS, _controller_takeover),
+    ("rolling_enrollment", rolling.FOCUS, _enrollment),
+    ("remote_reads", local.REMOTE_DOCUMENT_FOCUS, _remote_reads),
+    ("standby_promotion", local.STANDBY_FOCUS, _standby_promotion),
+)
+_SCOPE = "local-loopback/encryption-release"
+
+
+def _components(binary, component_log):
+    inputs = {
+        "antfly": binary.resolve(strict=True),
+        "components": component_log.resolve(strict=True),
+        "hosted_catalog_recovery": rolling.DRIVER.resolve(strict=True),
+    }
+    pins = {key: local.fingerprint(path) for key, path in inputs.items()}
+    log = inputs["components"], pins["components"][0]
+    with open_pinned((log,)) as (stream, _):
+        engine = engine_checks(line.decode(errors="replace") for line in stream)
+    return inputs, pins, engine
+
+
+def _run_time(value):
+    # Local reports use datetime.isoformat(), including microseconds
+    # when present. Keep their precision for ordering and age checks.
+    if not isinstance(value, str):
+        raise ValueError("missing local qualification timestamp")
+    observed = datetime.fromisoformat(value)
+    if observed.tzinfo != UTC or observed.isoformat() != value:
+        raise ValueError("invalid local qualification timestamp")
+    return observed
+
+
+def _review(pins, started, collect):
+    cursor = started
+    reports = {}
+    passed = []
+    for name, focus, verify in _DRILLS:
+        report = collect(name, focus)
+        verify(report, pins)
+        start = _run_time(report.get("started_at"))
+        finish = _run_time(report.get("finished_at"))
+        if not cursor <= start <= finish:
+            raise ValueError(f"out of order release drill for {focus}")
+        cursor = finish
+        reports[name] = report
+        passed.extend(report["passed"])
+    return passed, reports, cursor
+
+
+def qualify(binary, component_log):
+    inputs, pins, engine = _components(binary, component_log)
+
+    def run(_name, focus):
+        if focus == rolling.FOCUS:
+            return rolling.qualify(inputs["antfly"], pins["antfly"][1])
+        return local.qualify_focused(inputs["antfly"], focus)
+
+    started = datetime.now(UTC)
+    passed, reports, finished = _review(pins, started, run)
+    result = local.report_run(
+        _SCOPE, inputs, pins, started, passed, {**engine, **reports}
+    )
+    if finished > _run_time(result["finished_at"]):
+        raise ValueError("release drill finished outside qualification interval")
+    return result
+
+
+def audit(binary, component_log, path, sha256, max_age_seconds):
+    """Reconcile an independently pinned report without running any tools."""
+    source = PinnedInventory.load(path)
+    if source.sha256 != sha256:
+        raise ValueError("release report differs from approved digest")
+    report = source.document
+    inputs, pins, engine = _components(binary, component_log)
+    expected = {key: pin[1] for key, pin in pins.items()}
+    if (
+        not isinstance(report, dict)
+        or report.keys()
+        != {
+            "version",
+            "scope",
+            "started_at",
+            "finished_at",
+            "sha256",
+            "passed",
+            *engine,
+            *(name for name, _, _ in _DRILLS),
+        }
+        or type(report["version"]) is not int
+        or report["version"] != 1
+        or report["scope"] != _SCOPE
+        or report["sha256"] != expected
+        or canonical_json_sha256({k: report[k] for k in engine})
+        != canonical_json_sha256(engine)
+    ):
+        raise ValueError("inconsistent release inputs or component results")
+    start = _run_time(report["started_at"])
+    finish = _run_time(report["finished_at"])
+    passed, _, cursor = _review(pins, start, lambda name, _: report[name])
+    if report["passed"] != passed or finish < cursor:
+        raise ValueError("release report does not cover the completed drills")
+    files = [(path, pins[name][0]) for name, path in inputs.items()]
+    if not current_generations((*source.pins, *files)):
+        raise ValueError("release inputs changed during verification")
+    now = datetime.now(UTC)
+    if finish > now or not fresh_observation(start, now, max_age_seconds):
+        raise ValueError("release evidence outside the accepted time window")
+    return {
+        "scope": _SCOPE,
+        "status": "consistent",
+        "started_at": report["started_at"],
+        "finished_at": report["finished_at"],
+        "sha256": expected,
+        "report_sha256": source.sha256,
+        "passed": passed,
+        **engine,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--component-log", type=Path, required=True)
+    parser.add_argument("--audit-report", type=Path)
+    parser.add_argument("--report-sha256")
+    parser.add_argument("--max-age-seconds", type=int)
+    args = parser.parse_args()
+    verification = (args.audit_report, args.report_sha256, args.max_age_seconds)
+    if all(item is None for item in verification):
+        result = qualify(args.binary, args.component_log)
+    elif any(item is None for item in verification) or args.max_age_seconds <= 0:
+        parser.error(
+            "audit requires a report, an approved SHA-256 and a positive maximum age"
+        )
+    else:
+        result = audit(args.binary, args.component_log, *verification)
+    print(json.dumps(result, sort_keys=True, indent=2))
+
+
+if __name__ == "__main__":
+    main()

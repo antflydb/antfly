@@ -36,10 +36,10 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
-/// Version 1 covers timeline activation, complete split parents, and both
-/// Raft and mounted split formats. It never enables data-plane activation.
+/// Version 2 includes hybrid statement proofs and staged witnesses on both
+/// metadata backends. It never enables data-plane activation.
 pub const statement_decoder_header = "X-Antfly-Statement-Decoder";
-pub const statement_decoder_version = "1";
+pub const statement_decoder_version = "2";
 
 pub fn observedStatementDecoder(headers: anytype) bool {
     var seen = false;
@@ -52,12 +52,12 @@ pub fn observedStatementDecoder(headers: anytype) bool {
 }
 
 test "metadata table topology protocol requires one exact statement decoder vote" {
-    const H = struct { name: []const u8 = statement_decoder_header, value: []const u8 = "1" };
+    const H = struct { name: []const u8 = statement_decoder_header, value: []const u8 = statement_decoder_version };
     const vote = H{ .name = "x-antfly-statement-decoder" };
     try std.testing.expect(observedStatementDecoder(&[_]H{vote}));
     try std.testing.expect(!observedStatementDecoder(&[_]H{}));
     try std.testing.expect(!observedStatementDecoder(&[_]H{ .{}, vote }));
-    for ([_][]const u8{ "", "0", "01", "2", "1, 1", "1 " }) |invalid| {
+    for ([_][]const u8{ "", "0", "1", "01", "02", "3", "2, 2", "2 " }) |invalid| {
         try std.testing.expect(!observedStatementDecoder(&[_]H{.{ .value = invalid }}));
         try std.testing.expect(!observedStatementDecoder(&[_]H{ vote, .{ .value = invalid } }));
     }
@@ -1178,14 +1178,37 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
 }
 
 pub fn captureSnapshotWithBudget(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !AdminSnapshot {
-    var snapshot = try captureSnapshotProjection(alloc, source, budget);
+    var snapshot = try captureSnapshotProjection(alloc, source, budget, .full);
     errdefer freeSnapshot(alloc, source, &snapshot);
     try finishSnapshot(alloc, &snapshot, budget);
     return snapshot;
 }
 
+/// Control views need every store header, but only the group reports used
+/// for placement and transitions. Select these before reading report payloads
+/// so an unrelated runtime inventory cannot exhaust the control transfer lane.
+pub fn readControlStores(alloc: std.mem.Allocator, store: anytype, snapshot: *const AdminSnapshot) ![]table_manager.StoreRecord {
+    var control_groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer control_groups.deinit(alloc);
+    for (snapshot.ranges) |range| try control_groups.put(alloc, range.group_id, {});
+    for (snapshot.placement_intents) |intent| try control_groups.put(alloc, intent.record.group_id, {});
+    for (snapshot.split_transitions) |transition| {
+        try control_groups.put(alloc, transition.source_group_id, {});
+        try control_groups.put(alloc, transition.destination_group_id, {});
+    }
+    for (snapshot.merge_transitions) |transition| {
+        try control_groups.put(alloc, transition.donor_group_id, {});
+        try control_groups.put(alloc, transition.receiver_group_id, {});
+    }
+    const ids = try alloc.alloc(u64, control_groups.count());
+    defer alloc.free(ids);
+    var it = control_groups.keyIterator();
+    for (ids) |*id| id.* = it.next().?.*;
+    return store.readControlStores(alloc, snapshot.status.metadata_group_id, ids);
+}
+
 /// Copy the authoritative records while the caller holds its read fence.
-pub fn captureSnapshotProjection(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !AdminSnapshot {
+pub fn captureSnapshotProjection(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget, comptime view: enum { full, control }) !AdminSnapshot {
     try budget.checkpoint();
     const SourceType = @TypeOf(source);
     const SourceDeclType = switch (@typeInfo(SourceType)) {
@@ -1213,7 +1236,7 @@ pub fn captureSnapshotProjection(alloc: std.mem.Allocator, source: anytype, budg
         snapshot.nodes = try source.listProjectedNodes(alloc);
     }
     try budget.checkpoint();
-    snapshot.stores = try source.listProjectedStores(alloc);
+    if (view == .full) snapshot.stores = try source.listProjectedStores(alloc);
     snapshot.placement_intents = try source.listProjectedPlacementIntents(alloc);
     if (@hasDecl(SourceDeclType, "listProjectedShuffleJoinLeases")) {
         snapshot.shuffle_join_leases = try source.listProjectedShuffleJoinLeases(alloc);
@@ -1248,6 +1271,10 @@ pub fn captureSnapshotProjection(alloc: std.mem.Allocator, source: anytype, budg
     try budget.checkpoint();
     snapshot.split_transitions = try source.listProjectedSplitTransitions(alloc);
     snapshot.merge_transitions = try source.listProjectedMergeTransitions(alloc);
+    if (view == .control) {
+        try budget.checkpoint();
+        snapshot.stores = try readControlStores(alloc, source.store, &snapshot);
+    }
     if (@hasDecl(SourceDeclType, "observeSplitTransition")) {
         snapshot.split_observations = try captureSplitObservations(alloc, source, snapshot.split_transitions);
     }

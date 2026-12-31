@@ -19,15 +19,27 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const Allocator = std.mem.Allocator;
 
+fn windowHasSubquery(window: ast.Window) bool {
+    for (window.partition) |value| if (has(value)) return true;
+    for (window.order) |order| if (order.expression) |value| if (has(value)) return true;
+    return false;
+}
+
+fn stagedWindowInputs(alloc: Allocator, definition: ast.NamedWindow) !?[]const bool {
+    const window = definition.window;
+    if (!windowHasSubquery(window)) return definition.staged_inputs;
+    const staged = try alloc.alloc(bool, window.partition.len + window.order.len);
+    for (window.partition, 0..) |input, i| staged[i] = has(input);
+    for (window.order, window.partition.len..) |order, i| staged[i] = if (order.expression) |input| has(input) else false;
+    return staged;
+}
+
 pub fn has(node: *const ast.Scalar) bool {
     return switch (node.*) {
         .call => |part| blk: {
             if (part.subquery != null) break :blk true;
             for (part.args) |arg| if (has(arg)) break :blk true;
-            if (part.window) |window| {
-                for (window.partition) |value| if (has(value)) break :blk true;
-                for (window.order) |order| if (order.expression) |value| if (has(value)) break :blk true;
-            }
+            if (part.window) |window| if (windowHasSubquery(window)) break :blk true;
             break :blk if (part.filter) |filter| has(filter) else false;
         },
         .unary => |part| has(part.operand),
@@ -94,10 +106,7 @@ pub fn accepts(statement: ast.Select) bool {
     for (statement.group_by) |value| if (has(value)) return true;
     if (statement.having) |value| if (has(value)) return true;
     for (statement.order_by) |order| if (order.expression) |value| if (has(value)) return true;
-    for (statement.windows) |definition| {
-        for (definition.window.partition) |value| if (has(value)) return true;
-        for (definition.window.order) |order| if (order.expression) |value| if (has(value)) return true;
-    }
+    for (statement.windows) |definition| if (windowHasSubquery(definition.window)) return true;
     return false;
 }
 const Names = std.StringHashMapUnmanaged(void);
@@ -263,6 +272,7 @@ const Builder = struct {
             if (column.expression) |value| if (self.nestedOuterScalar(value, &scope)) return true;
         }
         if (query.predicate) |predicate| if (self.nestedOuterPredicate(predicate, &scope)) return true;
+        for (query.distinct orelse &.{}) |key| if (self.nestedOuterScalar(key, &scope)) return true;
         for (query.group_by) |value| if (self.nestedOuterScalar(value, &scope)) return true;
         if (query.having) |value| if (self.nestedOuterScalar(value, &scope)) return true;
         for (query.order_by) |order| {
@@ -404,7 +414,7 @@ const Builder = struct {
         const exists = std.mem.eql(u8, expression.call.name, "$exists");
         const original = if (exists) expression.call.subquery.? else try self.valueQuery(expression.call.subquery.?, false);
         if (exists and (original.count_all or @import("aggregate_binding.zig").accepts(original.*))) return error.UnsupportedSqlShape;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*)) return error.UnsupportedSqlShape;
         if (!exists and original.columns.len != 1 and !original.count_all) return error.InvalidSqlParameters;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
@@ -428,7 +438,18 @@ const Builder = struct {
         };
         var keys: std.ArrayList(Key) = .empty;
         var range: ?Key = null;
-        const residual = if (original.predicate) |predicate| try self.extract(try self.predicateScalar(predicate), local, &keys, if (exists) &range else null) else null;
+        const residual = if (original.predicate) |predicate| residual: {
+            const filter = try self.predicateScalar(predicate);
+            break :residual self.extract(filter, local, &keys, if (exists) &range else null) catch |err| {
+                // A grouped key and a single extremum cannot represent
+                // arbitrary comparisons. Before attaching a producer, keep
+                // the entire predicate in the child's correlation frame.
+                // Nested reads need their own lexical binding and demand.
+                if (err == error.UnsupportedSqlShape and exists and !has(filter))
+                    return self.existsProducer(original, null);
+                return err;
+            };
+        } else null;
         var query = original.*;
         query.order_by = &.{};
         query.count_all = false;
@@ -444,7 +465,10 @@ const Builder = struct {
         for (probes, 0..) |*probe, index| {
             const projection = original.columns[index];
             probe.* = projection.expression orelse try self.scalar(.{ .column = projection.field });
-            if (self.referencesOuter(probe.*, local)) return error.UnsupportedSqlShape;
+            if (self.referencesOuter(probe.*, local)) {
+                if (has(probe.*)) return error.UnsupportedSqlShape;
+                return self.existsProducer(original, null);
+            }
         }
         const columns = try self.alloc.alloc(ast.Projection, keys.items.len + 2);
         const groups = try self.alloc.alloc(*const ast.Scalar, keys.items.len);
@@ -523,7 +547,7 @@ const Builder = struct {
     /// Binding that child independently rejects outer references: correlated
     /// top-K/group/window semantics must not be silently changed by hoisting.
     fn valueQuery(self: *Builder, original: *const ast.Select, wrap_aggregate: bool) !*const ast.Select {
-        if (original.set_operation == null and original.ctes.len == 0 and original.order_by.len == 0 and original.limit == null and original.offset == null and original.group_by.len == 0 and original.having == null and !@import("window_binding.zig").accepts(original.*) and !(wrap_aggregate and (original.count_all or @import("aggregate_binding.zig").accepts(original.*)))) return original;
+        if (!scalarBoundary(original.*) and !(wrap_aggregate and (original.count_all or @import("aggregate_binding.zig").accepts(original.*)))) return original;
         const wrapped = try self.alloc.create(ast.Select);
         wrapped.* = .{
             .source = try self.relation(.{ .derived = .{ .query = original, .alias = "$value_source", .columns = &.{"$value"} } }),
@@ -586,7 +610,7 @@ const Builder = struct {
         }
         const original = try self.valueQuery(expression.call.subquery.?, true);
         if (expression.call.args.len != 1 or original.columns.len != 1 or original.count_all) return error.InvalidSqlParameters;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("aggregate_binding.zig").accepts(original.*) or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*) or @import("aggregate_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         const value = original.columns[0].expression orelse try self.scalar(.{ .column = original.columns[0].field });
@@ -650,7 +674,7 @@ const Builder = struct {
         if (try self.quantifiedNeedsApply(expression.call.subquery.?)) return self.quantifiedProducer(expression, if (insensitive) .ilike else .like, every, negated);
         const original = try self.valueQuery(expression.call.subquery.?, true);
         if (expression.call.args.len != 1 or original.columns.len != 1 or original.count_all) return error.InvalidSqlParameters;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("aggregate_binding.zig").accepts(original.*) or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*) or @import("aggregate_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         const value = original.columns[0].expression orelse try self.scalar(.{ .column = original.columns[0].field });
@@ -701,7 +725,7 @@ const Builder = struct {
         if (try self.quantifiedNeedsApply(expression.call.subquery.?)) return self.quantifiedProducer(expression, .eq, false, false);
         const original = try self.valueQuery(expression.call.subquery.?, true);
         if (expression.call.args.len != 1 or original.columns.len != 1 or original.count_all) return error.InvalidSqlParameters;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("aggregate_binding.zig").accepts(original.*) or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*) or @import("aggregate_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         const value = original.columns[0].expression orelse try self.scalar(.{ .column = original.columns[0].field });
@@ -846,6 +870,7 @@ const Builder = struct {
         const original = expression.call.subquery.?;
         const operands = expression.call.args[0].call.args;
         if (operands.len == 0 or operands.len > 256) return error.InvalidSqlSyntax;
+        if (original.distinct != null and try self.quantifiedNeedsApply(original)) return self.tupleProducer(original, operands);
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         var keys: std.ArrayList(Key) = .empty;
@@ -1028,8 +1053,37 @@ const Builder = struct {
         return self.field(alias, output_name);
     }
 
+    /// A set's comparison keys, grouped rows and pagination can change
+    /// existence. Let the normal child binder keep that complete domain,
+    /// then ask for one marker rather than forwarding any of its values.
+    /// The hidden left input gives the parent one Boolean even when the
+    /// child returns no rows. A guarded expression only opens it on demand.
+    fn existsProducer(self: *Builder, original: *const ast.Select, demand: ?*const ast.Scalar) !*const ast.Scalar {
+        const alias = try self.quantifiedAlias("$exists_demand");
+        const probe = try self.alloc.create(ast.Select);
+        probe.* = .{
+            .source = try self.relation(.{ .derived = .{ .query = original, .alias = "$exists_source" } }),
+            .columns = try self.alloc.dupe(ast.Projection, &.{.{
+                .alias = "$present",
+                .expression = try self.scalar(.{ .literal = .{ .boolean = true } }),
+            }}),
+            .limit = .{ .integer = 1 },
+        };
+        self.source = try self.relation(.{ .join = .{
+            .kind = .left,
+            .left = self.source,
+            .right = try self.relation(.{ .derived = .{ .query = probe, .alias = alias, .hidden = true, .lateral = true } }),
+            .single_row = true,
+            .demand = demand,
+        } });
+        return self.testValue(.is_true, try self.field(alias, "$present"));
+    }
+
     fn scalarBoundary(query: ast.Select) bool {
-        return query.set_operation != null or query.ctes.len != 0 or query.order_by.len != 0 or query.limit != null or query.offset != null or query.group_by.len != 0 or query.having != null or @import("window_binding.zig").accepts(query);
+        // Scalar cardinality and membership must observe the child's distinct
+        // rows. Replacing its outputs with COUNT/MIN first would also rebind
+        // any hidden DISTINCT ON keys against the synthetic aggregate.
+        return query.distinct != null or query.set_operation != null or query.ctes.len != 0 or query.order_by.len != 0 or query.limit != null or query.offset != null or query.group_by.len != 0 or query.having != null or @import("window_binding.zig").accepts(query);
     }
 
     fn scalarNeedsApply(self: *Builder, query: ast.Select) !bool {
@@ -1129,9 +1183,29 @@ const Builder = struct {
         if (input.* == .call and input.call.subquery != null) {
             if (std.mem.eql(u8, input.call.name, "$array_subquery")) return error.UnsupportedSqlShape;
             if (std.mem.eql(u8, input.call.name, "$row_scalar")) return self.rowProducer(input, demand);
+            var operation = input;
+            if (std.mem.eql(u8, input.call.name, "$exists")) {
+                const query = input.call.subquery.?;
+                // Plain DISTINCT cannot change emptiness without a further
+                // boundary. Keep the projections for $validate so the binder
+                // checks their grants without evaluating discarded values.
+                var probe = query.*;
+                if (probe.distinct) |keys| {
+                    if (keys.len == 0) probe.distinct = null;
+                }
+                if (scalarBoundary(probe) or probe.count_all or @import("aggregate_binding.zig").accepts(probe))
+                    return self.existsProducer(query, demand);
+                if (query.distinct != null) {
+                    const child = try self.alloc.create(ast.Select);
+                    child.* = probe;
+                    var copy = input.call;
+                    copy.subquery = child;
+                    operation = try self.scalar(.{ .call = copy });
+                }
+            }
             if (std.mem.eql(u8, input.call.name, "$scalar") and (demand != null or try self.scalarNeedsApply(input.call.subquery.?.*)))
                 return self.scalarProducer(input.call.subquery.?, demand);
-            return if (demand != null) self.produce(input, demand) else self.subquery(input);
+            return if (demand != null) self.produce(operation, demand) else self.subquery(operation);
         }
         return self.scalar(switch (input.*) {
             .call => |part| blk: {
@@ -1284,9 +1358,11 @@ pub fn lowerWithPreparedScope(alloc: Allocator, statement: ast.Select, prepared_
         source.* = .{ .derived = .{ .query = projected, .alias = "$offset_output" } };
         return .{
             .source = source,
+            .forward_bound_outputs = true,
             .limit = statement.limit,
             .offset = statement.offset,
             .scalar_cardinality_limit = statement.scalar_cardinality_limit,
+            .required_output_columns = statement.required_output_columns,
         };
     }
     var builder: Builder = .{ .alloc = alloc, .source = undefined, .prepared_scope = prepared_scope };
@@ -1365,6 +1441,7 @@ pub fn lowerWithPreparedScope(alloc: Allocator, statement: ast.Select, prepared_
     for (statement.windows, definitions) |definition, *out| out.* = .{
         .name = definition.name,
         .window = try builder.rewriteWindow(definition.window, builder.window_demand),
+        .staged_inputs = try stagedWindowInputs(alloc, definition),
     };
     result.windows = definitions;
     const groups = try alloc.alloc(*const ast.Scalar, statement.group_by.len);
@@ -1383,6 +1460,7 @@ pub fn lowerWithPreparedScope(alloc: Allocator, statement: ast.Select, prepared_
         projected.* = result;
         return .{
             .source = try builder.relation(.{ .derived = .{ .query = projected, .alias = "$sorted_offset_output" } }),
+            .forward_bound_outputs = true,
             .limit = statement.limit,
             .offset = statement.offset,
             .scalar_cardinality_limit = statement.scalar_cardinality_limit,

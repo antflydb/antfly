@@ -33,6 +33,8 @@ pub const Options = struct {
     /// Dedicated offline handles verify a rewrap from disk while holding
     /// the root lock. Normal serving keeps its cached writer.
     offline_key_inventory: bool = false,
+    sql_limits: values.SqlLimits = .{},
+    document_limits: values.DocumentLimits = .{},
     auth_revision: u64,
     catalog_epoch: u64,
 };
@@ -57,6 +59,8 @@ pub const Mount = struct {
         if (opts.auth_revision == 0 or opts.catalog_epoch == 0 or opts.issuer.len == 0 or opts.issuer.len > 256 or
             opts.file_keyring.len == 0 or (opts.field_keyring != null and opts.field_keyring.?.len == 0)) return error.InvalidArgument;
         try @import("../common/secret_contract.zig").validateName(opts.database);
+        try opts.sql_limits.validate();
+        try opts.document_limits.validate();
         self.options = opts;
         self.secret = try owned.dupe(u8, secret);
         self.io = .init(a, .{});
@@ -109,6 +113,8 @@ pub const Mount = struct {
             .signing_secret = self.secret,
             .auth_revision = &self.revision,
             .sql_catalog_epoch = &self.epoch,
+            .sql_limits = self.options.sql_limits,
+            .document_limits = self.options.document_limits,
             .file_keys = self.disk.provider(),
             .file_cipher = desc.file_cipher,
             .enrolled_file_id = desc.enrolled_file_id,
@@ -136,6 +142,7 @@ pub fn pathAlloc(a: A, base: []const u8, record: catalog.Record) ![]u8 {
 }
 
 const GenerationVersion = [16]u8;
+const CopyWork = @import("../storage/lite/protected_copy.zig").Work;
 const unsuffixed_generation: GenerationVersion = @splat(0);
 const GenerationPresence = enum { missing, file, unexpected_type };
 const GenerationRole = enum { active, retired, pending, cancelled, untracked };
@@ -172,13 +179,13 @@ fn generationVersion(stem: []const u8, name: []const u8) ?GenerationVersion {
 }
 
 /// Verify the exact retired path and the dependency record signed at cutover.
-pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8, report: ?*values.DependencyReport) !void {
+pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8, report: ?*values.DependencyReport, work: CopyWork) !void {
     const authority = handle.protected_authority orelse return error.Forbidden;
     const cfg = try authority.config(protection);
     const retired = try findRetiredGeneration(protection, version);
     const path = try generationPath(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, id, version);
     defer handle.alloc.free(path);
-    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired, secret, report);
+    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired, secret, report, work);
 }
 
 fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVersion) !catalog.RetiredGeneration {
@@ -189,7 +196,7 @@ fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVer
     return error.FileNotFound;
 }
 
-pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, digest: ?[32]u8, secret: []const u8) !bool {
+pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, digest: ?[32]u8, secret: []const u8, work: CopyWork) !bool {
     const retired = try findRetiredGeneration(protection, version);
     if (retired.cancelled_rewrap) {
         if (digest != null) return error.InvalidArgument;
@@ -198,17 +205,18 @@ pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.
         const submitted = digest orelse return error.InvalidArgument;
         if (!std.crypto.timing_safe.eql([32]u8, recorded, submitted)) return error.SourceFileChanged;
     }
-    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret);
+    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret, work);
 }
 
-pub fn reclaimCancelledRekey(handle: *h.Handle, id: u64, protection: catalog.Protection, generation: catalog.RetiredGeneration, secret: []const u8) !bool {
+pub fn reclaimCancelledRekey(handle: *h.Handle, id: u64, protection: catalog.Protection, generation: catalog.RetiredGeneration, secret: []const u8, work: CopyWork) !bool {
     const retired = try findRetiredGeneration(protection, generation.version);
     if (retired.cancelled_rekey == null or !std.meta.eql(retired.cancelled_rekey, generation.cancelled_rekey))
         return error.InvalidProtectedFieldPolicy;
-    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret);
+    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret, work);
 }
 
-fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, file: catalog.RetiredGeneration, secret: []const u8) !bool {
+fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, file: catalog.RetiredGeneration, secret: []const u8, work: CopyWork) !bool {
+    try work.check();
     const authority = handle.protected_authority orelse return error.Forbidden;
     const cfg = try authority.config(protection);
     const a = handle.alloc;
@@ -222,7 +230,9 @@ fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.P
         try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
         return false;
     }
-    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, file, secret, null);
+    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, file, secret, null, work);
+    // Do not interrupt unlink and parent sync once the removal is admitted.
+    try work.check();
     try native.reclaimRetiredDataFile(a, io, path, verified);
     return true;
 }
@@ -274,7 +284,8 @@ pub fn offlineKeyDependencies(a: A, handle: *h.Handle, name: []const u8, secret:
     return bytes;
 }
 
-fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, file: catalog.RetiredGeneration, secret: []const u8, report: ?*values.DependencyReport) !std.Io.File.Stat {
+fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, file: catalog.RetiredGeneration, secret: []const u8, report: ?*values.DependencyReport, work: CopyWork) !std.Io.File.Stat {
+    try work.check();
     const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     if (initial.kind != .file) return error.SourceFileChanged;
     const keys = file.keys;
@@ -284,17 +295,23 @@ fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, 
     cfg.file_wrapping_key_id = keys.file_wrapping_key_id;
     const receipt = try values.EnrollmentReceipt.expectedForEmbedded(a, cfg.policy, cfg.issuer, schema, secret, keys.file_id);
     cfg.enrollment = .{ .confirmed = receipt.tag };
+    try work.check();
     const owner = try openRecordedFile(a, io, path, cfg, schema);
     defer owner.close();
+    try work.check();
     const opened = switch (owner) {
         inline else => |table| verified: {
             const stat = try table.verifyGenerationKeyDependencies(secret, keys, report);
             if (file.cancelled_rewrap) try table.fieldRekeyFence(secret, file.version orelse return error.InvalidProtectedFieldPolicy, .verify);
+            // Inventory reads prove the dependencies only. Verification and
+            // removal also require a recoverable committed image.
+            if (report == null) try table.verifyFileIntegrity(secret, work);
             break :verified stat;
         },
     };
     const observed = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     if (!native.sameRetiredFile(initial, opened) or !native.sameRetiredFile(opened, observed)) return error.SourceFileChanged;
+    try work.check();
     return observed;
 }
 
@@ -459,7 +476,8 @@ pub fn stagedMigrationPath(a: A, io: std.Io, stage_dir: []const u8) ![]const u8 
     return path;
 }
 
-pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
+pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation, work: @import("../storage/lite/protected_copy.zig").Work) !VerifiedMigration {
+    try work.check();
     const authority = handle.protected_authority orelse return error.Forbidden;
     const confirmed = try authenticateMigration(handle, a, entry);
     const job = entry.migration.?;
@@ -472,7 +490,7 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
     const installed = locations.installed;
     const path = if (installed) final else try stagedMigrationPath(a, io, dir);
     if (job.file_sha256) |expected| {
-        const digest = try values.Table.migrationDigest(io, path);
+        const digest = try values.Table.migrationDigest(io, path, work);
         if (!std.mem.eql(u8, &expected, &digest)) return error.SourceFileChanged;
     } else if (installed) return error.SourceFileChanged;
     const owner = try openRecordedFile(handle.alloc, io, path, cfg, confirmed.relational_schema);
@@ -480,6 +498,7 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
     switch (owner) {
         inline else => |t| _ = try t.confirmEnrollment(authority.secret),
     }
+    try work.check();
     return .{ .confirmed = confirmed, .receipt = receipt, .stage_dir = dir, .path = path, .installed = installed };
 }
 

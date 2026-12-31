@@ -75,6 +75,10 @@ pub const KeyProvider = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+    /// A table-scoped provider authenticates a second AFSE envelope in
+    /// wrapped_key. Its outer ID identifies the table.
+    wrapping: Wrapping = .direct,
+    pub const Wrapping = enum { direct, scoped };
     const Boundary = callback.Boundary(VTable);
     pub const VTable = struct {
         wrap: *const fn (*anyopaque, std.mem.Allocator, Identity, *const DataKey) anyerror!WrappedKey,
@@ -194,9 +198,16 @@ pub fn decode(encoded: []const u8) !View {
     };
 }
 
+/// The owner frees encoded with the caller's allocator. The receipt borrows
+/// its identity from these authenticated bytes and moves with them.
+pub const SealedEnvelope = struct {
+    encoded: []u8,
+    dependency: KeyDependency,
+};
+
 /// One fixed authenticated payload per storage owner. Credential records
 /// have separate historical read rules and never supply a storage key.
-pub fn KeyEnvelope(comptime size: usize, comptime bad_size: anyerror) type {
+pub fn KeyEnvelope(comptime size: usize, comptime invalid_payload: anyerror) type {
     comptime std.debug.assert(size > 0 and size <= contract.max_value_bytes);
     return struct {
         const Self = @This();
@@ -217,8 +228,25 @@ pub fn KeyEnvelope(comptime size: usize, comptime bad_size: anyerror) type {
                 max_wrapped_key_bytes + size + Aes.tag_length;
         }
 
-        pub fn wrap(self: Self, a: std.mem.Allocator, io: std.Io, payload: *const [size]u8) ![]u8 {
-            return seal(a, io, self.provider, self.identity, payload);
+        /// Borrow the provider's concrete wrapping reference from the issued
+        /// bytes without a second provider call. Retain the descriptor before
+        /// releasing the encoded envelope if the mount outlives it.
+        pub fn wrapTracked(self: Self, a: std.mem.Allocator, io: std.Io, payload: *const [size]u8) !SealedEnvelope {
+            const encoded = try seal(a, io, self.provider, self.identity, payload);
+            errdefer a.free(encoded);
+            const dependency = try KeyDependency.fromAuthenticated(encoded, self.provider.wrapping);
+            return .{ .encoded = encoded, .dependency = dependency };
+        }
+
+        /// Reopen an issued replacement before publication. Check both the
+        /// concrete wrapper identity and the payload using the destination
+        /// provider. This is an enrollment or rotation check, never page I/O.
+        pub fn verifyIssued(self: Self, issued: SealedEnvelope, expected: *const [size]u8) !void {
+            var recovered: [size]u8 = undefined;
+            defer std.crypto.secureZero(u8, &recovered);
+            const actual = try self.unlock(issued.encoded, &recovered);
+            if (!actual.eql(issued.dependency) or !std.crypto.timing_safe.eql([size]u8, recovered, expected.*))
+                return invalid_payload;
         }
 
         /// The descriptor borrows the authenticated envelope. No provider
@@ -228,9 +256,9 @@ pub fn KeyEnvelope(comptime size: usize, comptime bad_size: anyerror) type {
             try self.identity.validate();
             const view = try decode(encoded);
             if (view.cipher != .aes256_gcm) return error.UnsupportedVersion;
-            if (view.ciphertext.len != size) return bad_size;
+            if (view.ciphertext.len != size) return invalid_payload;
             try authenticate(self.provider, self.identity, view, out);
-            return .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher };
+            return KeyDependency.authenticatedView(view, self.provider.wrapping);
         }
     };
 }
@@ -277,6 +305,58 @@ pub const KeyDependency = struct {
             try stream.write(self.key_reference);
         }
     };
+
+    /// Only for an envelope just issued or authenticated by its owner,
+    /// including a mounted reader verifying an authenticated file header.
+    /// Never infer nesting from labels or arbitrary provider output.
+    pub fn fromAuthenticated(encoded: []const u8, wrapping: KeyProvider.Wrapping) !KeyDependency {
+        return authenticatedView(try decode(encoded), wrapping);
+    }
+
+    fn authenticatedView(view: View, wrapping: KeyProvider.Wrapping) !KeyDependency {
+        const authority = switch (wrapping) {
+            .direct => view,
+            .scoped => try decode(view.wrapped_key),
+        };
+        return .{ .identity = authority.identity, .key_id = authority.key_id, .cipher = authority.cipher };
+    }
+
+    pub fn eql(self: KeyDependency, other: KeyDependency) bool {
+        return self.identity.eql(other.identity) and self.cipher == other.cipher and std.mem.eql(u8, self.key_id, other.key_id);
+    }
+
+    /// Storage-owned receipt. A single allocation keeps the public identity
+    /// usable after the source envelope or provider has gone away. It travels
+    /// with the backing generation on publication.
+    pub const Registration = struct {
+        alloc: std.mem.Allocator,
+        bytes: []u8,
+        value: KeyDependency,
+
+        pub fn deinit(self: *Registration) void {
+            self.alloc.free(self.bytes);
+            self.* = undefined;
+        }
+    };
+
+    pub fn register(self: KeyDependency, a: std.mem.Allocator) !Registration {
+        const scope_end = self.identity.scope.len;
+        const member_end = scope_end + self.identity.key.len;
+        const bytes = try std.mem.concat(a, u8, &.{ self.identity.scope, self.identity.key, self.key_id });
+        return .{
+            .alloc = a,
+            .bytes = bytes,
+            .value = .{
+                .identity = .{
+                    .scope = bytes[0..scope_end],
+                    .key = bytes[scope_end..member_end],
+                    .revision = self.identity.revision,
+                },
+                .key_id = bytes[member_end..],
+                .cipher = self.cipher,
+            },
+        };
+    }
 
     /// Keep the authenticated identity after the backing AFSE buffer is released.
     pub fn dupe(self: KeyDependency, a: std.mem.Allocator) !KeyDependency {
@@ -544,12 +624,29 @@ test "secret record wire matches independent libsodium and AES-GCM vectors" {
     try std.testing.expectError(error.CorruptInput, open(std.testing.allocator, provider, test_identity, aes));
 }
 
+test "secret record storage key envelope verifies the exact replacement receipt and payload" {
+    const a = std.testing.allocator;
+    var backend: TestProvider = .{};
+    const owner: KeyEnvelope(32, error.CorruptInput) = .{ .provider = backend.provider(), .identity = test_identity };
+    const payload: DataKey = @splat(12);
+    const issued = try owner.wrapTracked(a, std.testing.io, &payload);
+    defer a.free(issued.encoded);
+    try std.testing.expectEqual(0, backend.unwrap_calls);
+    try owner.verifyIssued(issued, &payload);
+    var stale = issued;
+    stale.dependency.key_id = "earlier-version";
+    try std.testing.expectError(error.CorruptInput, owner.verifyIssued(stale, &payload));
+    const other: DataKey = @splat(7);
+    try std.testing.expectError(error.CorruptInput, owner.verifyIssued(issued, &other));
+}
+
 test "secret record storage key envelope rejects malformed payloads before provider access and clears outputs" {
     const a = std.testing.allocator;
     var backend: TestProvider = .{};
     const envelope: KeyEnvelope(32, error.BadKeySize) = .{ .provider = backend.provider(), .identity = test_identity };
     const payload: DataKey = @splat(12);
-    const encoded = try envelope.wrap(a, std.testing.io, &payload);
+    const issued = try envelope.wrapTracked(a, std.testing.io, &payload);
+    const encoded = issued.encoded;
     defer a.free(encoded);
     var out: DataKey = undefined;
     const dependency = try envelope.unlock(encoded, &out);
@@ -601,7 +698,8 @@ test "backup preflight secret record dependency architecture shares one versione
     var backend: TestProvider = .{};
     const envelope: KeyEnvelope(32, error.BadKeySize) = .{ .provider = backend.provider(), .identity = test_identity };
     const payload: DataKey = @splat(12);
-    const encoded = try envelope.wrap(a, std.testing.io, &payload);
+    const issued = try envelope.wrapTracked(a, std.testing.io, &payload);
+    const encoded = issued.encoded;
     defer a.free(encoded);
     var out: DataKey = undefined;
     defer std.crypto.secureZero(u8, &out);

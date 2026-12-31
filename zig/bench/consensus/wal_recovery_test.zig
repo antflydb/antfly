@@ -322,7 +322,7 @@ fn checkCompactedCatchUp(fault: ?CatchUpFault, no_sync: bool) !void {
     }
 }
 
-test "QuePaxa quota probe waits for writable WAL storage even when free blocks stay constant" {
+test "QuePaxa WAL recovery requires a writable filesystem after quota or capacity failures" {
     const canAttemptRecovery = @import("wal").voter_wal.canAttemptRecovery;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -337,6 +337,12 @@ test "QuePaxa quota probe waits for writable WAL storage even when free blocks s
             if (len != 64 * 1024) return error.InputOutput;
             return error.DiskQuota;
         }
+        fn fullDisk(_: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            const len = file.length(std.testing.io) catch return error.InputOutput;
+            if (len != 512) return error.InputOutput;
+            return error.NoSpaceLeft;
+        }
+
         fn broken(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
             return error.InputOutput;
         }
@@ -352,7 +358,11 @@ test "QuePaxa quota probe waits for writable WAL storage even when free blocks s
     // ENOSPC uses the original free-space delta without issuing a test write.
     const full: qp.WalCapacityFailure = .{ .bytes = 512, .cause = .{ .filesystem = available } };
     try std.testing.expect(!try canAttemptRecovery(injected, path, available + 511, full));
-    try std.testing.expect(try canAttemptRecovery(injected, path, available + 512, full));
+    try std.testing.expectError(error.InputOutput, canAttemptRecovery(injected, path, available + 512, full));
+    vtable.fileSync = Fault.fullDisk;
+    try std.testing.expect(!try canAttemptRecovery(injected, path, available + 512, full));
+    try std.testing.expect(!try canAttemptRecovery(injected, path, available, .{ .bytes = 512, .cause = .{ .filesystem = null } }));
+    try std.testing.expect(try canAttemptRecovery(io, path, available + 512, full));
     try std.testing.expect(try canAttemptRecovery(io, path, available, pressure));
     var entries = tmp.dir.iterate();
     try std.testing.expect(try entries.next(io) == null);

@@ -345,6 +345,36 @@ pub const GraphEdgesRequest = struct {
     execution_deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
 
+    /// Bind the physical edge program for an in-process request. The storage
+    /// owner checks the same proof for local, routed and continued reads.
+    pub fn init(alloc: std.mem.Allocator, name: []const u8, key: []const u8, direction: graph_mod.EdgeDirection) !GraphEdgesRequest {
+        const owned_name = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned_name);
+        const owned_key = try alloc.dupe(u8, key);
+        errdefer alloc.free(owned_key);
+        const path = algebraic_ir.graphEdgeAccessPath(name);
+        const owner = try alloc.dupe(u8, path.owner);
+        errdefer alloc.free(owner);
+        const fragments = try alloc.dupe(algebraic_ir.TensorFragment, path.fragments);
+        errdefer alloc.free(fragments);
+        const dims = try alloc.dupe(algebraic_ir.Dimension, path.output_dims);
+        errdefer alloc.free(dims);
+        const laws = try alloc.dupe(algebraic_law.Id, path.law_ids);
+        errdefer alloc.free(laws);
+        return .{
+            .index_name = owned_name,
+            .key = owned_key,
+            .direction = direction,
+            .tensor_access_path = .{ .owner = owner, .layout = path.layout, .fragments = fragments, .output_dims = dims, .law_ids = laws },
+            .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, name),
+        };
+    }
+
+    pub fn checkActive(self: *const GraphEdgesRequest) !void {
+        if (self.cancellation) |token| try token.check();
+        if (self.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+    }
+
     pub fn deinit(self: *GraphEdgesRequest, alloc: std.mem.Allocator) void {
         if (self.artifact_scope_owned) self.artifact_scope.?.deinit(alloc);
         alloc.free(self.index_name);
@@ -729,7 +759,9 @@ pub fn graphEdgesRequestFromJson(alloc: std.mem.Allocator, input: GraphEdgesRequ
 // Capacity exhaustion returns a complete prefix and charges the unsuccessful
 // key's scans too; the coordinator can continue with a single-key read.
 pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIndex, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
+    // Context acquisition cannot consume an edge scan budget.
     if (req.physical_scan_observation) |observed| observed.* = 0;
+    try req.checkActive();
     var context = if (req.allow_partial_keys and req.keys.len != 0)
         try index.beginEdgeReadContextWithProof(req.direction)
     else
@@ -740,15 +772,18 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
 
 /// Scalar, batch and continuation calls consume one already acquired cut.
 pub fn readGraphEdgesInContext(alloc: std.mem.Allocator, read_context: *graph_mod.GraphIndex.EdgeReadContext, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
-    if (read_context.direction != req.direction) return error.InvalidQueryRequest;
     var scanned: usize = 0;
     defer if (req.physical_scan_observation) |observed| {
         observed.* = scanned;
     };
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
+    if (read_context.direction != req.direction) return error.InvalidQueryRequest;
     if (req.resume_cursor != null and (req.keys.len != 1 or !req.allow_partial_keys)) return error.InvalidQueryRequest;
     if (req.keys.len == 0) {
+        try req.checkActive();
         const result = try read_context.getBounded(alloc, req.key, req.edge_types, req.max_edges, req.max_owned_bytes, req.max_scanned_rows, now_ns, &scanned);
+        errdefer graph_mod.GraphIndex.freeEdges(alloc, result.edges);
+        try req.checkActive();
         return .{ .edges = result.edges, .scanned_rows = @intCast(result.scanned_rows) };
     }
     if (req.keys.len > 64 or !std.mem.eql(u8, req.key, req.keys[0])) return error.InvalidQueryRequest;
@@ -777,8 +812,7 @@ pub fn readGraphEdgesInContext(alloc: std.mem.Allocator, read_context: *graph_mo
     errdefer if (continuation) |*cursor| cursor.deinit(alloc);
     for (req.keys, 0..) |key, key_index| {
         if (scanned >= req.max_scanned_rows or edges.items.len >= req.max_edges or owned_bytes >= req.max_owned_bytes) break;
-        if (req.cancellation) |token| try token.check();
-        if (req.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+        try req.checkActive();
         var attempted: usize = 0;
         // Native readers publish attempted rows even when allocation fails.
         // Commit once on all exits, before publishing the request observation.
@@ -848,6 +882,7 @@ pub fn readGraphEdgesInContext(alloc: std.mem.Allocator, read_context: *graph_mo
         scans.appendAssumeCapacity(@intCast(page.scanned_rows));
         offsets.appendAssumeCapacity(@intCast(edges.items.len));
     }
+    try req.checkActive();
     const owned_edges = try edges.toOwnedSlice(alloc);
     errdefer graph_mod.GraphIndex.freeEdges(alloc, owned_edges);
     const owned_offsets = try offsets.toOwnedSlice(alloc);
@@ -2425,6 +2460,29 @@ test "public graph metric borrowed wire partial batch resumes expired-row scan w
         .allow_partial_keys = true,
         .ttl_now_ns = 100,
     };
+    {
+        var observed: ?usize = null;
+        var scalar = request;
+        scalar.keys = &.{};
+        scalar.physical_scan_observation = &observed;
+        scalar.execution_deadline_ns = 0;
+        try std.testing.expectError(error.Timeout, readGraphEdgesRequest(a, &index, scalar, 100));
+        try std.testing.expectEqual(@as(?usize, 0), observed);
+
+        // DB callers can already have acquired a physical cut when the
+        // request is interrupted. Neither entry point should scan a row.
+        var held = try index.beginEdgeReadContext(.out);
+        defer held.deinit();
+        observed = null;
+        try std.testing.expectError(error.Timeout, readGraphEdgesInContext(a, &held, scalar, 100));
+        try std.testing.expectEqual(@as(?usize, 0), observed);
+        const canceled = std.atomic.Value(bool).init(true);
+        scalar.execution_deadline_ns = null;
+        scalar.cancellation = CancellationToken.fromAtomic(&canceled);
+        observed = null;
+        try std.testing.expectError(error.Canceled, readGraphEdgesInContext(a, &held, scalar, 100));
+        try std.testing.expectEqual(@as(?usize, 0), observed);
+    }
     var partial = try readGraphEdgesRequest(a, &index, request, 100);
     defer partial.deinit(a);
     try std.testing.expectEqual(@as(?u32, 0), partial.partial_key);
@@ -2523,6 +2581,22 @@ test "public graph metric borrowed wire reverse-only contributions fence data cu
     try std.testing.expect(fresh.resume_cursor != null);
     try std.testing.expectEqual(partial.resume_cursor.?.read_generation, fresh.resume_cursor.?.read_generation);
     try std.testing.expect(partial.resume_cursor.?.reverse_generation != fresh.resume_cursor.?.reverse_generation);
+}
+
+test "public graph metric borrowed wire rejected direction reports zero physical scans" {
+    const a = std.testing.allocator;
+    var index = try graph_mod.GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem });
+    defer index.close();
+    var pinned = try index.beginEdgeReadContext(.out);
+    defer pinned.deinit();
+    var observed: ?usize = null;
+    try std.testing.expectError(error.InvalidQueryRequest, readGraphEdgesInContext(a, &pinned, .{
+        .index_name = @constCast("g"),
+        .key = @constCast("root"),
+        .direction = .in,
+        .physical_scan_observation = &observed,
+    }, 1));
+    try std.testing.expectEqual(@as(?usize, 0), observed);
 }
 
 test "public graph metric borrowed wire contributor selection retains pinned snapshot" {

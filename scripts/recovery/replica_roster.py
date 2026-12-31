@@ -1531,10 +1531,13 @@ class LiveReplicaOwners:
 
 
 class ReplicaRoster:
-    def __init__(self, members, retired_members):
+    def __init__(self, members, retired_members, *, retained_only=False):
         self.members = self._nodes(members)
         self.retired = self._nodes(retired_members)
-        if not self.members or self.members & self.retired:
+        if retained_only:
+            if self.members or not self.retired:
+                raise ValueError("expected only a nonempty retired donor roster")
+        elif not self.members or self.members & self.retired:
             raise ValueError(
                 "expected a nonempty live roster disjoint from retired members"
             )

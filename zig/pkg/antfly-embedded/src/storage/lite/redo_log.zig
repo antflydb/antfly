@@ -1056,9 +1056,24 @@ const ReplayReadWindow = struct {
     output: ?*File.Writer = null,
     cancellation: @import("antfly_cancellation").CancellationToken = .none,
 
+    // One redo record can span many windows. Bound the time between checks
+    // during monitored snapshot copies without splitting record validation.
+    const copy_chunk_size = 64 * 1024;
+
     fn read(window: *ReplayReadWindow, file: File, io: Io, out: []u8, offset: u64, limit: u64) !usize {
         if (out.len == 0) return 0;
-        if (out.len > window.scratch.len) return file.readPositionalAll(io, out, offset);
+        if (out.len > window.scratch.len) {
+            if (window.output == null or window.cancellation.ptr == null) return file.readPositionalAll(io, out, offset);
+            var total: usize = 0;
+            while (total < out.len) {
+                try window.cancellation.check();
+                const n = @min(copy_chunk_size, out.len - total);
+                const got = try file.readPositionalAll(io, out[total..][0..n], offset + total);
+                total += got;
+                if (got < n) break;
+            }
+            return total;
+        }
         if (offset < window.start or offset - window.start > window.len or
             out.len > window.len - (offset - window.start))
         {
@@ -1070,6 +1085,20 @@ const ReplayReadWindow = struct {
         const count = @min(out.len, window.len - index);
         @memcpy(out[0..count], window.scratch[index..][0..count]);
         return count;
+    }
+
+    fn writeVerified(window: *const ReplayReadWindow, header: []const u8, payload: []const u8) !void {
+        const output = window.output orelse return;
+        try window.cancellation.check();
+        try output.interface.writeAll(header);
+        if (window.cancellation.ptr == null or payload.len <= copy_chunk_size) return output.interface.writeAll(payload);
+        var remaining = payload;
+        while (remaining.len != 0) {
+            try window.cancellation.check();
+            const n = @min(copy_chunk_size, remaining.len);
+            try output.interface.writeAll(remaining[0..n]);
+            remaining = remaining[n..];
+        }
     }
 };
 
@@ -1278,10 +1307,7 @@ fn replayBoundedWithWindow(
             }
         }
 
-        if (window.output) |output| {
-            try output.interface.writeAll(raw_header[0..header_len]);
-            try output.interface.writeAll(payload_buf.items);
-        }
+        if (window.output != null) try window.writeVerified(raw_header[0..header_len], payload_buf.items);
 
         if (!superseded) {
             if (on_record) |cb| {
@@ -2292,6 +2318,60 @@ test "replay rejects an unsupported format version as corrupt, not benign" {
         try testing.expectEqual(@as(u64, 1), outcome.valid_count);
         try testing.expectEqual(StopReason.corrupt_record, outcome.stop_reason);
     }
+}
+
+test "encrypted redo snapshot stops inside a large record read or verified write and retries from the same frontier" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer source.close(io);
+    const target = try tmp.dir.createFile(io, "snapshot", .{ .read = true });
+    defer target.close(io);
+    const capacity = 4 * ReplayReadWindow.copy_chunk_size;
+    try source.setLength(io, capacity);
+    const cipher: FileCipher = .{ .file_id = @splat(3), .key = @splat(7) };
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(a);
+    var writer = Writer.initEncryptedAt(source, io, 0, capacity, 0, null, a, &cipher, &scratch);
+    const payload = try a.alloc(u8, 3 * ReplayReadWindow.copy_chunk_size);
+    defer a.free(payload);
+    @memset(payload, 'v');
+    try writer.append(1, payload);
+    try writer.sync();
+    const frontier: Frontier = .{ .generation = writer.salt.?, .sequence = 1, .end_offset = writer.tail };
+    const Stop = struct {
+        fn read(raw: *const anyopaque) !void {
+            const first: *const u8 = @ptrCast(raw);
+            if (first.* != 0) return error.Canceled;
+        }
+        fn write(raw: *const anyopaque) !void {
+            const file: *const File = @ptrCast(@alignCast(raw));
+            if ((try file.stat(testing.io)).size > header_len) return error.DeadlineExceeded;
+        }
+    };
+    var buffer: [4096]u8 = undefined;
+    var output = target.writer(io, &buffer);
+    const bytes = try a.alloc(u8, @intCast(writer.tail));
+    defer a.free(bytes);
+    @memset(bytes, 0);
+    var window: ReplayReadWindow = .{ .output = &output, .cancellation = .{ .ptr = &bytes[0], .check_fn = Stop.read } };
+    try testing.expectError(error.Canceled, window.read(source, io, bytes, 0, capacity));
+    try testing.expect(bytes[0] != 0 and bytes[ReplayReadWindow.copy_chunk_size] == 0);
+    try testing.expectError(error.DeadlineExceeded, copyEncryptedPrefix(a, source, io, 0, capacity, frontier, 0, 0, &cipher, &output, .{ .ptr = &target, .check_fn = Stop.write }));
+    const partial = (try target.stat(io)).size;
+    try testing.expect(partial > header_len and partial < writer.tail);
+
+    // Discard the interrupted writer's buffer and replay the whole private copy.
+    output = target.writer(io, &buffer);
+    try output.seekTo(0);
+    const cancelled = std.atomic.Value(bool).init(false);
+    const result = try copyEncryptedPrefix(a, source, io, 0, capacity, frontier, 0, 0, &cipher, &output, .fromAtomic(&cancelled));
+    try output.interface.flush();
+    try testing.expectEqual(writer.tail, result.valid_bytes);
+    const reopened = try replayEncryptedPrefix(a, target, io, 0, capacity, frontier, 0, 0, &cipher, null, null);
+    try testing.expectEqual(@as(?u64, 1), reopened.last_sequence);
 }
 
 test "encrypted redo group assembly reuses its buffer and keeps the writer in encrypted mode" {

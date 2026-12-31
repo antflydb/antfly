@@ -119,6 +119,13 @@ the same precondition. A coordinator must consult its own durable step.
 Losing a response or failing to copy an applied result invalidates the
 cached view without authorizing another write.
 
+[Journaled SQL handlers](../api/sql/recovery/catalog_recovery.zig) pass the
+result of the mutation to `journaledReply`. Only `MetadataMutationNotApplied`
+proves the command missed admission. After a possible submission, look up
+the original request in the catalog journal. If its outcome is still
+unknown, return the recovery token to the caller. Creating a new request
+identity here could apply the operation twice.
+
 ## Request and worker lifetime
 
 [Hosted application startup](hosted_catalog.zig) wires storage sources,
@@ -134,6 +141,12 @@ uses a consistent read cut and a conditional compare bound to the group
 incarnation. Work carrying a metadata assignment stays local and must match
 the current assignment at admission. An ownership change never transfers an
 open compare to another worker.
+
+Advancing a SQL publication and acknowledging collection both require a
+local assignment. The [catalog policy](../system_catalog/operation_policy.zig)
+marks these calls so the remote client and RPC receiver reject them
+before submission. Even a signed administrator request cannot delegate
+that assignment. The metadata worker revalidates its token at admission.
 
 The public SQL endpoint admits ordinary statements, prepared execution and
 managed receipt lookups on the issuing gateway. Schema rewrites, type

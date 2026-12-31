@@ -37,6 +37,7 @@ from conftest import (
 from helpers import (
     assert_created_index,
     json_doc,
+    post_dag_batch,
     query_hits_total_value,
     upsert,
     wait_until,
@@ -922,22 +923,9 @@ def test_hosted_cross_shard_dag_survives_authority_loss(
         url = f"{cluster.data_api_urls[new - 4]}{path}/batch"
 
         def write(documents):
-            def attempt():
-                response = session.post(url, json={"inserts": documents}, timeout=15)
-                if response.status_code == 503:
-                    outcome = response.json()
-                    if outcome.get("retryable") and outcome.get("code") in {
-                        "graph_constraint_not_ready",
-                        "transaction_precommit_aborted",
-                    }:
-                        return None
-                return response
-
-            result = wait_until(
-                attempt, timeout_s=60, ready_when=lambda r: r is not None
+            return post_dag_batch(
+                session, url, {"inserts": documents}, timeout_s=60, request_s=15
             )
-            assert result is not None, cluster.debug_logs()
-            return result
 
         result = write({last: {"parents": first}})
         assert result.status_code == 409 and result.json()["code"] == "graph_cycle", (
@@ -1055,30 +1043,12 @@ def test_hosted_dag_transactions_across_replica_sets(
         assert members[narrow] < members[wide], members
 
         def submit(endpoint, batch):
-            last_response = None
-
-            def attempt():
-                nonlocal last_response
-                response = session.post(
-                    f"{endpoint}/batch",
-                    json={"tables": batch, "sync_level": "write"},
-                    timeout=30,
-                )
-                last_response = (response.status_code, response.text)
-                if response.status_code == 503:
-                    outcome = response.json()
-                    if outcome.get("retryable") and outcome.get("code") in {
-                        "graph_constraint_not_ready",
-                        "transaction_precommit_aborted",
-                    }:
-                        return None
-                return response
-
-            response = wait_until(
-                attempt, timeout_s=60, ready_when=lambda value: value is not None
+            return post_dag_batch(
+                session,
+                f"{endpoint}/batch",
+                {"tables": batch, "sync_level": "write"},
+                timeout_s=60,
             )
-            assert response is not None, (last_response, cluster.debug_logs())
-            return response
 
         initial = {
             table: {"inserts": {"source": {"parents": "target"}}}
@@ -1862,7 +1832,15 @@ def test_identified_dag_receipt_survives_source_shard_split(
     three_by_three_backup_cluster,
     touch_both_ranges,
 ):
-    cluster = three_by_three_backup_cluster
+    _exercise_dag_split(three_by_three_backup_cluster, touch_both_ranges, active=False)
+
+
+@both_replication_backends
+def test_active_dag_survives_source_shard_split(three_by_three_backup_cluster):
+    _exercise_dag_split(three_by_three_backup_cluster, True, active=True)
+
+
+def _exercise_dag_split(cluster, touch_both_ranges, *, active):
     table = "identified_dag_split"
     parent, child = "0:parent", "z:child"
     keys = (parent, child) if touch_both_ranges else (child,)
@@ -1902,7 +1880,8 @@ def test_identified_dag_receipt_survives_source_shard_split(
         assert response.status_code == 201, (response.text, cluster.debug_logs())
         expected_receipt = response.json()
         assert expected_receipt["status"] == "committed", response.text
-        _remove_hosted_taxonomy(cluster, session, base, table)
+        if not active:
+            _remove_hosted_taxonomy(cluster, session, base, table)
 
         _seed_cluster_docs_when_writable(
             cluster,
@@ -1942,9 +1921,28 @@ def test_identified_dag_receipt_survives_source_shard_split(
         }
         assert routed_groups[parent] == group != routed_groups[child], routed_groups
 
+        def update_parents(gateway, source, parents):
+            return post_dag_batch(
+                session,
+                f"{gateway}/tables/{table}/batch",
+                {"inserts": {source: {"parents": parents}}, "sync_level": "full_index"},
+            )
+
+        def reject_cycle(gateway, source, target):
+            response = update_parents(gateway, source, [target])
+            assert response.status_code == 409, (response.text, cluster.debug_logs())
+            assert response.json()["code"] == "graph_cycle", response.text
+
+        if active:
+            # The original edge moved to the child. It must still constrain
+            # a write on the original range before either group restarts.
+            reject_cycle(base, parent, child)
+
         cluster.restart_cold_majority(metadata=True)
-        cluster.restart_cold_majority(metadata=False)
-        for base in cluster.data_api_urls[1:]:
+        voters = (1, 2)
+        cluster.restart_cold_majority(metadata=False, voters=voters)
+        gateways = [cluster.data_api_urls[voter] for voter in voters]
+        for base in gateways:
             path = f"{base}/tables/{table}"
             replay = session.post(
                 f"{path}/batch", json=increment(1), headers=headers, timeout=30
@@ -1985,10 +1983,75 @@ def test_identified_dag_receipt_survives_source_shard_split(
                 },
             )
 
+        if active:
+            # New child writes must reach that same ledger after recovery.
+            base, other = gateways
+            reject_cycle(base, parent, child)
+
+            from test_hourly_statement import statement_read_time
+
+            # A 202 is a commit. Never repeat it to wait for visibility.
+            # Even a successful point read can precede DAG publication.
+            # Require both gateways to see the new edge in the same
+            # statement as the earlier changes on the other range.
+            expected = {parent: [], child: [parent]}
+
+            def published(gateway):
+                result = session.post(
+                    f"{gateway}/tables/{table}/query",
+                    json={
+                        "query": {"match_all": {}},
+                        "fields": ["parents"],
+                        "limit": 100,
+                        "profile": True,
+                    },
+                    timeout=10,
+                )
+                if result.status_code in (503, 504):
+                    return False
+                assert result.status_code == 200, (result.text, cluster.debug_logs())
+                (page,) = result.json()["responses"]
+                assert page["status"] == 200, page
+                statement_read_time(page, 2, "published")
+                assert {s["group_id"] for s in page["shard_reads"]} == set(
+                    routed_groups.values()
+                )
+                rows = {
+                    hit["_id"]: (hit.get("_source") or {}).get("parents", [])
+                    for hit in page["hits"]["hits"]
+                    if hit["_id"] in expected
+                }
+                return rows == expected
+
+            def set_parents(gateway, source, parents):
+                response = update_parents(gateway, source, parents)
+                assert response.status_code in (201, 202), (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                receipt = response.json()
+                assert receipt["inserted"] == 1, receipt
+                if response.status_code == 202:
+                    assert receipt["status"] == "committed_pending", receipt
+                expected[source] = parents
+                assert wait_until(
+                    lambda: published(base) and published(other), timeout_s=30
+                ), cluster.debug_logs()
+
+            set_parents(base, "z:grandchild", [child])
+            reject_cycle(other, parent, "z:grandchild")
+            # The physical handoff must also let the new writer remove
+            # the original contribution. A stale copy would reject this
+            # legal reversal, while a lost binding would admit the cycle.
+            set_parents(base, child, [])
+            set_parents(other, parent, ["z:grandchild"])
+            reject_cycle(base, child, parent)
+
 
 @both_replication_backends
+@pytest.mark.parametrize("index_at_merge", ["retired", "active"])
 def test_identified_dag_receipt_survives_online_merge(
-    three_by_three_backup_cluster,
+    three_by_three_backup_cluster, index_at_merge
 ):
     cluster = three_by_three_backup_cluster
     key = "0:small"
@@ -2077,7 +2140,8 @@ def test_identified_dag_receipt_survives_online_merge(
         receipt = response.json()
         assert receipt["status"] == "committed", receipt
         rows[key]["counter"] = 1
-        _remove_hosted_taxonomy(cluster, session, base, table)
+        if index_at_merge == "retired":
+            _remove_hosted_taxonomy(cluster, session, base, table)
 
     def observe_admitted_merge(
         cluster, _table_id, actual_donor, receiver, _table, _rows
@@ -2284,6 +2348,77 @@ def _assign_dag_work_owners(cluster, session, table, snapshot, shards, links):
     assert wait_until(aligned, timeout_s=20 * len(groups)), cluster.debug_logs()
 
 
+def test_dag_batch_retries_only_explicit_precommit_failures(monkeypatch):
+    from unittest.mock import Mock, call
+
+    import helpers
+
+    clock = Mock(monotonic=Mock(return_value=0))
+
+    def sleep(delay):
+        clock.monotonic.return_value += delay
+
+    clock.sleep.side_effect = sleep
+    monkeypatch.setattr(helpers, "time", clock)
+
+    def refusal(**body):
+        return Mock(status_code=503, json=Mock(return_value=body))
+
+    aborted = refusal(
+        code="transaction_precommit_aborted",
+        retryable=True,
+        status="aborted",
+        retry_after_ms=1500,
+    )
+    pending = {"code": "graph_constraint_not_ready", "retryable": True}
+    cycle = Mock(status_code=409, json=Mock(return_value={"code": "graph_cycle"}))
+    session = Mock()
+    batch = {"inserts": {"a": {"parents": "b"}}}
+    graph_abort = dict(
+        pending,
+        status="aborted",
+        error=pending["code"],
+        message="Graph validation is temporarily unavailable.",
+    )
+    session.post.side_effect = [
+        aborted,
+        refusal(**pending),
+        refusal(**graph_abort),
+        cycle,
+    ]
+    assert post_dag_batch(session, "/batch", batch, timeout_s=4) is cycle
+    assert clock.sleep.call_args_list == [call(1.5), call(1.0), call(1.0)]
+    assert session.post.call_args_list == [
+        call("/batch", json=batch, timeout=limit) for limit in (4, 2.5, 1.5, 0.5)
+    ]
+
+    for response in (
+        aborted,  # Its backoff would consume the entire remaining deadline.
+        Mock(status_code=202, json=Mock(return_value={"status": "committed_pending"})),
+        Mock(
+            status_code=503,
+            text="write unavailable",
+            json=Mock(side_effect=ValueError),
+        ),
+        refusal(**pending, mutation_outcome="unknown"),
+        refusal(**pending, transaction_id="uncertain"),
+        refusal(**graph_abort, transaction_id="uncertain"),
+        refusal(**graph_abort, mutation_outcome="unknown"),
+        refusal(**dict(graph_abort, status="committed")),
+        refusal(**dict(graph_abort, error="other")),
+        refusal(code="graph_constraint_not_ready", retryable=1),
+        refusal(
+            code="transaction_precommit_aborted", retryable=True, status="committed"
+        ),
+    ):
+        session.post.side_effect = [response]
+        assert post_dag_batch(session, "/batch", batch, timeout_s=1.5) is response
+    session.post.side_effect = [requests.Timeout("lost reply")]
+    with pytest.raises(requests.Timeout):
+        post_dag_batch(session, "/batch", batch)
+    assert clock.sleep.call_count == 3
+
+
 def test_dag_assignment_rechecks_shards_displaced_by_a_later_handoff():
     links = DagWorkProbe()
 
@@ -2431,27 +2566,15 @@ def _exercise_hosted_generated_dag_publication(
         )
 
         def write(key, value):
-            def attempt():
-                response = session.post(
-                    f"{base}/tables/{table}/batch",
-                    json={"inserts": {key: value}},
-                    timeout=30,
-                )
-                if response.status_code == 503:
-                    if response.text.strip() == "write unavailable":
-                        return None
-                    if response.headers.get("Content-Type", "").startswith(
-                        "application/json"
-                    ):
-                        if response.json().get("code") == "graph_constraint_not_ready":
-                            return None
-                assert response.status_code in (201, 202), (
-                    f"{response.text}\n{cluster.debug_logs()}"
-                )
-                return response
-
-            result = wait_until(attempt, timeout_s=60)
-            assert result is not None, cluster.debug_logs()
+            result = post_dag_batch(
+                session,
+                f"{base}/tables/{table}/batch",
+                {"inserts": {key: value}},
+                timeout_s=60,
+            )
+            assert result.status_code in (201, 202), (
+                f"{result.text}\n{cluster.debug_logs()}"
+            )
             assert result.json()["inserted"] == 1, result.text
             if result.status_code == 201:
                 return

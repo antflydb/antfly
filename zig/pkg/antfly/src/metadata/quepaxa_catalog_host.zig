@@ -61,7 +61,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = topology_protocol.statement_version;
+    pub const decoder_version = topology_protocol.current_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };
@@ -80,7 +80,18 @@ test "QuePaxa proof decoder advertisement matches catalog admission" {
     try testing.expect(topology_protocol.statement_version > topology_protocol.lost_native_settlement_version);
     const mounted = topology_protocol.statement_version;
     try testing.expectEqual(@as(?u16, mounted), catalog.catalogDecoderVersion(mounted));
-    try testing.expectEqual(mounted, Application.decoder_version);
+    const stream = topology_protocol.stream_progress_version;
+    try testing.expect(stream > mounted);
+    try testing.expectEqual(@as(?u16, stream), catalog.catalogDecoderVersion(stream));
+    try testing.expect(stream <= Application.decoder_version);
+    try testing.expectEqual(topology_protocol.current_version, Application.decoder_version);
+    try testing.expect(topology_protocol.native_return_cutover_version < topology_protocol.native_fk_lifetime_version);
+    try testing.expect(topology_protocol.native_fk_lifetime_version < mounted);
+    try testing.expectEqual(topology_protocol.mixed_statement_version, Application.decoder_version);
+    for ([_]u16{ topology_protocol.native_fk_lifetime_version, mounted }) |version| {
+        try testing.expectEqual(@as(?u16, version), catalog.topologyActivationDecoder(version));
+    }
+    try testing.expectEqual(@as(?u16, null), catalog.topologyActivationDecoder(topology_protocol.native_return_cutover_version));
     // A proof can be checked under a higher active floor without being an
     // independently admissible activation. Keep these two cases distinct.
     inline for (comptime @import("std").meta.tags(ProofPolicy).*) |policy| {

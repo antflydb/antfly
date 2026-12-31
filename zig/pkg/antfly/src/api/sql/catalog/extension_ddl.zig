@@ -70,7 +70,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
     errdefer receipt.deinit(allocators.result);
     if (root.notice_sink) |sink| if (sink.reserve) |reserve| try reserve(sink.ptr, 1, 1024);
     try root.context.ensureActive();
-    const bytes = root.server.source.systemCatalog(a, private, .{ .sql_extension_mutate = request }) catch null;
+    const bytes = try common.journaledReply(root.server.source.systemCatalog(a, private, .{ .sql_extension_mutate = request }));
     var known = if (bytes) |value| recovery.decodeOutcome(a, value, observation, snapshot.revision) else null;
     if (known == null) known = recovery.observe(root.server, root.identity.*, root.context, a, observation, snapshot.revision);
     if (known) |outcome| {

@@ -10096,9 +10096,14 @@ const UnsupportedEnrichmentRuntime = struct {
     /// Explicit drains have no visibility deadline, but must still report
     /// terminal request failures rather than treating parked repair debt as success.
     pub fn catchUpUntilForDrain(self: *@This(), sequence: u64) !void {
+        return self.catchUpUntilForDrainWithCancellation(sequence, .none);
+    }
+
+    pub fn catchUpUntilForDrainWithCancellation(self: *@This(), sequence: u64, cancellation: CancellationToken) !void {
         if (sequence == 0) return;
+        try cancellation.check();
         const before = self.replayCut();
-        try self.catchUpUntil(sequence);
+        try self.catchUpUntilGuarded(sequence, .{ .cancellation = cancellation });
         const after = if (before.generation == self.replay_generation) before.applied else 0;
         if (terminalFailurePendingInRange(self, terminalFailureEnvelopeSnapshot(self), after, sequence))
             return RuntimeError.EnrichmentWorkerFailed;
@@ -10940,11 +10945,17 @@ const PlatformEnrichmentRuntime = struct {
     /// Run without a visibility deadline while preserving the wait API's
     /// durable terminal-failure check, including already-applied prefixes.
     pub fn catchUpUntilForDrain(self: *EnrichmentRuntime, sequence: u64) !void {
+        return self.catchUpUntilForDrainWithCancellation(sequence, .none);
+    }
+
+    pub fn catchUpUntilForDrainWithCancellation(self: *EnrichmentRuntime, sequence: u64, cancellation: CancellationToken) !void {
+        if (comptime @import("../../engine_selection.zig").enabled) return @import("antfly_source_root").antfly_sources.storage_engine.call("enrichmentCatchUpUntilForDrainWithCancellation", .{ self, sequence, cancellation });
+        try cancellation.check();
         const io = (self.io_impl orelse return error.MissingBackendRuntimeIo).io();
         self.mutex.lockUncancelable(io);
         const before: ReplayCut = .{ .applied = self.applied_sequence, .generation = self.replay_generation };
         self.mutex.unlock(io);
-        try self.catchUpUntil(sequence);
+        try self.catchUpUntilGuarded(sequence, .{ .cancellation = cancellation });
         self.mutex.lockUncancelable(io);
         const after = if (before.generation == self.replay_generation) before.applied else 0;
         const envelope = terminalFailureEnvelopeSnapshot(self);
@@ -63321,6 +63332,13 @@ test "enrichment terminal failure envelope is preserved by unbounded drains" {
     // distinguish successfully generated output from durable repair debt.
     try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.waitForApplied(10));
     try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.catchUpUntilForDrain(10));
+    var cancelled = std.atomic.Value(bool).init(false);
+    const token = CancellationToken.fromAtomic(&cancelled);
+    try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.catchUpUntilForDrainWithCancellation(10, token));
+    cancelled.store(true, .release);
+    try std.testing.expectError(error.Canceled, runtime.catchUpUntilForDrainWithCancellation(9, token));
+    cancelled.store(false, .release);
+    try runtime.catchUpUntilForDrainWithCancellation(9, token);
     try runtime.catchUpUntilForDrain(9);
     runtime.terminal_failure_min_sequence = 0;
     runtime.terminal_failure_max_sequence = 0;

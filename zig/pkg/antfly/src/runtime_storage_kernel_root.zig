@@ -99,6 +99,7 @@ comptime {
     exportInternal(&restore_staging_exports.freeInspection, "antfly_backup_preflight_free");
     exportInternal(&restore_staging_exports.create, "antfly_restore_staging_create");
     exportInternal(&restore_staging_exports.createArchive, "antfly_restore_staging_create_archive");
+    exportInternal(&restore_staging_exports.createControlled, "antfly_restore_staging_create_controlled");
     exportInternal(&restore_staging_exports.destroy, "antfly_restore_staging_destroy");
     exportInternal(&@import("antfly_local_sources").storage_db_enrichment_enrichment_types.interactiveActivity, "antfly_storage_interactive_activity");
     exportInternal(&storage_kernel_exports.storageOwnerContextCreate, "antfly_storage_context_create");
@@ -228,6 +229,7 @@ comptime {
     exportInternal(&storage_kernel_exports.dataApplyStoreLatestForTransition, "antfly_data_apply_store_latest_for_transition");
     exportInternal(&storage_kernel_exports.dataApplyStoreLegacyBatchAdmission, "antfly_data_apply_store_legacy_batch_admission");
     exportInternal(&storage_kernel_exports.dataApplyStoreRaftBatchProtocolVersion, "antfly_data_apply_store_raft_batch_protocol_version");
+    exportInternal(&storage_kernel_exports.dataApplyVerifyReturnCheckpoint, "antfly_data_apply_verify_return_checkpoint");
     exportInternal(&storage_kernel_exports.dataApplyStoreProjection, "antfly_data_apply_store_projection");
     exportInternal(&storage_kernel_exports.dataApplyStoreReconcileOwner, "antfly_data_apply_store_reconcile_owner");
     exportInternal(&storage_kernel_exports.dataApplyStoreRetainGroups, "antfly_data_apply_store_retain_groups");
@@ -374,6 +376,7 @@ comptime {
     exportInternal(&@import("storage/wal_runtime.zig").recordRaftEvent, "antfly_raft_event_v1");
     exportInternal(&processWriteTotals, "antfly_process_write_totals_v2");
     exportInternal(&storage_kernel_exports.storageWalStatsSnapshot, "antfly_storage_wal_stats_snapshot");
+    exportInternal(&storage_kernel_exports.storageWalDirectoryStoreId, "antfly_storage_wal_directory_store_id");
     exportInternal(&storage_kernel_exports.storageWalLastLsn, "antfly_storage_wal_last_lsn");
     exportInternal(&storage_kernel_exports.storageOwnerBufferDestroy, "antfly_storage_owner_buffer_destroy");
 }

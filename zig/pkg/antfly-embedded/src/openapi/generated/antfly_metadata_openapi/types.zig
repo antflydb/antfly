@@ -11040,6 +11040,8 @@ pub const RestoreJob = struct {
     manifest_mldsa_key_sha256: ?[]const u8 = null,
     /// SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
     manifest_slhdsa_key_sha256: ?[]const u8 = null,
+    /// SHA-256 of the independent table manifest pinned at restore admission.
+    table_manifest_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -11066,6 +11068,7 @@ pub const RestoreJob = struct {
         .{ "manifest_repository_id", "manifest_repository_id", true },
         .{ "manifest_mldsa_key_sha256", "manifest_mldsa_key_sha256", true },
         .{ "manifest_slhdsa_key_sha256", "manifest_slhdsa_key_sha256", true },
+        .{ "table_manifest_sha256", "table_manifest_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -11123,6 +11126,8 @@ pub const RestoreRequest = struct {
     location: []const u8,
     /// ID of a configured `external_io` connection with `restore.read`. Object locations enforce bucket and prefix scopes; filesystem URI paths resolve beneath the connection root.
     connection: []const u8,
+    /// SHA-256 of the exact independent table manifest. Excludes cohorts and native restores.
+    table_manifest_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -11131,6 +11136,7 @@ pub const RestoreRequest = struct {
         .{ "backup_id", "backup_id", false },
         .{ "location", "location", false },
         .{ "connection", "connection", false },
+        .{ "table_manifest_sha256", "table_manifest_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -16605,6 +16611,7 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
             "manifest_repository_id",
             "manifest_mldsa_key_sha256",
             "manifest_slhdsa_key_sha256",
+            "table_manifest_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -16677,6 +16684,7 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
             "manifest_repository_id",
             "manifest_mldsa_key_sha256",
             "manifest_slhdsa_key_sha256",
+            "table_manifest_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }

@@ -55,11 +55,12 @@ pub const BatchRequirements = struct {
     }
 
     /// A statement replays the chosen postimage, even on a table without
-    /// seed mappings. PREPARE must also preserve the checked predicate set.
-    /// Keep signed, already frozen and propose-only envelopes unchanged.
+    /// seed mappings. Preserve policy-checked postimages on a participant
+    /// without predicates as well. The seed candidate excludes trigger
+    /// signatures, already frozen writes and propose-only envelopes.
     pub fn needsStatementPacket(self: BatchRequirements, req: types.BatchRequest) bool {
-        return self.seed_preparation != .none and
-            (req.transforms.len != 0 or (req.transaction != null and req.predicates.len != 0));
+        const guarded = req.transaction != null and (req.predicates.len != 0 or req.row_policy_principal_proof.len != 0);
+        return self.seed_preparation != .none and (req.transforms.len != 0 or guarded);
     }
 
     /// A command captures either one complete packet or none. Resolve this

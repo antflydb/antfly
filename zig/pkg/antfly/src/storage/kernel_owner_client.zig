@@ -812,14 +812,33 @@ pub const Owner = struct {
             return self.parentProgress(req);
         }
 
+        /// Only ordered history controls may request the sealed head. The
+        /// proposal and state machine both verify the specific command.
+        pub fn probeHistory(self: Timeline, lineage: [16]u8) !visibility.TimelineProbe {
+            const req: abi.StatementProgressRequest = .{
+                .operation = .history_probe,
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = lineage,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+            };
+            return .{ .binding = self.binding, .progress = try self.parentProgress(req) };
+        }
+
         fn parentProgress(self: Timeline, req: abi.StatementProgressRequest) !visibility.Progress {
             var result: abi.StatementParentResult = .{};
             try statusToError(abi.antfly_storage_owner_statement_parent(self.owner.handle, &req, &result));
             var point = (try self.decodeProgress(req, result.progress)).progress;
-            if (!std.mem.allEqual(u8, &result.plan, 0) or !std.mem.allEqual(u8, &result.bounds, 0) or !std.mem.allEqual(u8, &result.copy, 0)) {
-                const seal = visibility.SourceSeal{ .plan = result.plan, .bounds = result.bounds, .copy = result.copy };
+            const draining = !std.mem.allEqual(u8, &result.drain, 0);
+            if (draining or !std.mem.allEqual(u8, &result.plan, 0) or !std.mem.allEqual(u8, &result.bounds, 0) or !std.mem.allEqual(u8, &result.copy, 0)) {
+                const seal = visibility.SourceSeal{
+                    .plan = result.plan,
+                    .bounds = result.bounds,
+                    .copy = result.copy,
+                    .drain = if (draining) .decode(&result.drain) else null,
+                };
                 try seal.validate();
-                if (!std.meta.eql(seal.bounds, req.bounds)) return error.InvalidTimelineOwner;
+                if (req.operation != .history_probe and !std.meta.eql(seal.bounds, req.bounds)) return error.InvalidTimelineOwner;
                 point.seal = seal;
             }
             return point;
@@ -956,6 +975,20 @@ pub const Owner = struct {
             }, .count = @intCast(parents.len) };
             switch (receiver) {
                 .retained => |slot| input.retained = @intCast(slot + 1),
+                .merge_producer => |scope| {
+                    try scope.requireProducer(self.group, self.binding.namespace);
+                    input.retained = 1;
+                    input.producer = .{
+                        .transition = scope.transition,
+                        .donor_group = scope.donor_group,
+                        .receiver_group = scope.receiver_group,
+                        .table = scope.donor.table_id,
+                        .donor_shard = scope.donor.shard_id,
+                        .donor_range = scope.donor.range_id,
+                        .receiver_shard = scope.receiver.shard_id,
+                        .receiver_range = scope.receiver.range_id,
+                    };
+                },
                 .split_source, .split_destination => {
                     const cut = switch (receiver) {
                         .split_source => |source| blk: {
@@ -970,7 +1003,7 @@ pub const Owner = struct {
                             if (destination.marker.destination_group_id != self.group) return error.InvalidTimelineOwner;
                             break :blk destination;
                         },
-                        .retained => unreachable,
+                        .retained, .merge_producer => unreachable,
                     };
                     const marker = cut.marker;
                     if (parents.len != 1 or !marker.bootstrap_complete or marker.transition_id == 0 or marker.attempt_epoch == 0 or
@@ -987,6 +1020,7 @@ pub const Owner = struct {
             }
             for (parents, 0..) |parent, i| {
                 const seal = parent.seal.?;
+                if (seal.drain != null) return error.InvalidTimelineOwner;
                 const row = &input.parents[i];
                 row.* = .{ .domain = parent.owner.incarnation, .term = parent.position.term, .index = parent.position.index, .bounds = seal.bounds, .plan = seal.plan, .copy = seal.copy };
                 std.mem.writeInt(u128, &row.last, @backingInt(parent.last), .big);

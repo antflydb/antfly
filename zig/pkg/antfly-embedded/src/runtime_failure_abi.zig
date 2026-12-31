@@ -17,7 +17,8 @@
 //! Keep this module free of storage, inference, and control-runtime imports.
 
 // Includes identity and replay journal failures from ordered copy and cleanup.
-pub const abi_version: u32 = 101;
+// Preserve superseded native snapshots and fenced primary writes separately.
+pub const abi_version: u32 = 102;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1197,6 +1198,16 @@ pub const Status = enum(u32) {
     sync_policy_unsatisfied = 1242,
     identified_batch_unsupported = 1243,
     backup_seal_wal_budget_exceeded = 1244,
+    primary_fenced = 1245,
+    timeline_row_policy_denied = 1246,
+    timeline_row_policy_authentication_required = 1247,
+    timeline_row_policy_catalog_changed = 1248,
+    timeline_row_policy_forbidden = 1249,
+    timeline_row_policy_mutation_unsupported = 1250,
+    timeline_row_policy_unsupported = 1251,
+    timeline_topology_busy = 1252,
+    timeline_unique_constraint_violation = 1253,
+    native_snapshot_superseded = 1254,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

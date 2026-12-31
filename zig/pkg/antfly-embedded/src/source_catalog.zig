@@ -434,12 +434,12 @@ pub const storage_db_derived_apply_state = @import("storage/db/derived/apply_sta
 pub const storage_db_derived_backlog_tracker = @import("storage/db/derived/backlog_tracker.zig");
 pub const storage_db_derived_catch_up_policy = @import("storage/db/derived/catch_up_policy.zig");
 pub const storage_db_derived_change_journal = @import("storage/db/derived/change_journal.zig");
+pub const storage_db_derived_derived_executor = @import("storage/db/derived/derived_executor.zig");
 pub const storage_db_derived_derived_log = @import("storage/db/derived/derived_log.zig");
 pub const storage_db_derived_derived_types = @import("storage/db/derived/derived_types.zig");
 pub const storage_db_derived_derived_worker = @import("storage/db/derived/derived_worker.zig");
 pub const storage_db_derived_index_generation_manifest = @import("storage/db/derived/index_generation_manifest.zig");
 pub const storage_db_derived_index_repair_state = @import("storage/db/derived/index_repair_state.zig");
-pub const storage_db_derived_derived_executor = @import("storage/db/derived/derived_executor.zig");
 pub const storage_db_derived_io_threaded_runtime = @import("storage/db/derived/io_threaded_runtime.zig");
 pub const storage_db_derived_replay_budget = @import("storage/db/derived/replay_budget.zig");
 pub const storage_db_derived_replay_chunks = @import("storage/db/derived/replay_chunks.zig");
@@ -683,8 +683,6 @@ pub const storage_db_text_memory_stats = @import("storage/db/text_memory_stats.z
 pub const storage_db_transaction_recovery_contract = @import("storage/db/transaction_recovery_contract.zig");
 pub const storage_db_transform = @import("storage/db/transform.zig");
 pub const storage_db_mutation_materialization = @import("storage/db/mutation_materialization.zig");
-pub const storage_db_flight = @import("storage/db/flight.zig");
-pub const storage_db_mutation_admission = @import("storage/db/mutation_admission.zig");
 pub const storage_db_mutation_coalescing = @import("storage/db/mutation_coalescing.zig");
 pub const storage_db_prepared_graph_effects = @import("storage/db/prepared_graph_effects.zig");
 pub const storage_db_typed_doc_values_coverage = @import("storage/db/typed_doc_values_coverage.zig");
@@ -1111,13 +1109,17 @@ pub const storage_db_enrichment_media_output = @import("storage/db/enrichment/me
 pub const storage_db_enrichment_media_output_counts = @import("storage/db/enrichment/media_output_counts.zig");
 
 pub const storage_db_field_projection_source = @import("storage/db/field_projection_source.zig");
+pub const storage_db_flight = @import("storage/db/flight.zig");
 pub const storage_source_value_identity = @import("storage/source_value_identity.zig");
 
 pub const storage_db_mutation_commit_disposition_test = @import("storage/db/mutation_commit_disposition_test.zig");
 
 pub const storage_db_commit_requirements = @import("storage/db/commit_requirements.zig");
 pub const storage_db_prepared_producer_acceptance = @import("storage/db/prepared_producer_acceptance.zig");
+pub const storage_db_mutation_admission = @import("storage/db/mutation_admission.zig");
 pub const storage_db_mutation_plan = @import("storage/db/mutation_plan.zig");
+pub const storage_db_operation_metrics = @import("storage/db/operation_metrics.zig");
+pub const storage_db_operation_trace = @import("storage/db/operation_trace.zig");
 
 pub const storage_db_transform_read_plan = @import("storage/db/transform_read_plan.zig");
 
@@ -1165,11 +1167,9 @@ pub const storage_db_raw_graph_read_lease = @import("storage/db/raw_graph_read_l
 pub const storage_db_relational_rows_enum_test = @import("storage/db/relational/rows/enum_test.zig");
 pub const storage_db_relational_rows_frozen_key = @import("storage/db/relational/rows/frozen_key.zig");
 pub const storage_db_row_policy_schema_pair_test = @import("storage/db/row_policy_schema_pair_test.zig");
-pub const storage_db_operation_metrics = @import("storage/db/operation_metrics.zig");
-pub const storage_db_operation_trace = @import("storage/db/operation_trace.zig");
 pub const storage_db_temporal_delta = @import("storage/db/temporal_delta.zig");
-pub const storage_db_timeline_vector_proof = @import("storage/db/timeline_vector_proof.zig");
 pub const storage_db_temporal_integrity_contract = @import("storage/db/temporal_integrity_contract.zig");
+pub const storage_db_timeline_vector_proof = @import("storage/db/timeline_vector_proof.zig");
 pub const storage_document_revision_control = @import("storage/document_revision_control.zig");
 pub const storage_graph_read_snapshot = @import("storage/graph_read_snapshot.zig");
 pub const storage_pessimistic_lock_native_test = @import("storage/pessimistic_lock/native_test.zig");

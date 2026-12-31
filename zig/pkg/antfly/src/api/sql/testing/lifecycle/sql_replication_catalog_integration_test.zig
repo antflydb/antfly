@@ -19,6 +19,14 @@ const fixture = @import("../owner_test_fixture.zig");
 const client = @import("../owner_test_client.zig");
 const wire = @import("antfly_metadata_openapi").types;
 
+fn publicationWork(ctx: *fixture.Context) !local.api_operation.RequestContext {
+    const coordinator = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataStore;
+    const owner = coordinator.cfg.prepared_transaction_leadership orelse return error.NotLeader;
+    var context: local.api_operation.RequestContext = .{ .setting_admin = true };
+    if (!try owner.bindMetadataWork(coordinator.cfg.prepared_transaction_group_id, &context)) return error.NotLeader;
+    return context;
+}
+
 const Campaign = struct {
     pub const native_sessions = true;
     pub const native_auth = true;
@@ -70,9 +78,18 @@ const Campaign = struct {
             ctx.alloc.free(unauthorized);
             return error.UnexpectedPublicationWorkerAuthority;
         } else |err| try std.testing.expectEqual(error.Forbidden, err);
-        const stale = try server.source.systemCatalog(ctx.alloc, .{ .setting_admin = true }, advance);
-        defer ctx.alloc.free(stale);
-        try std.testing.expectEqualStrings("null", stale);
+        // Neither a data gateway nor an administrator can mint the
+        // scheduler's assignment. Only the current owner may publish.
+        const coordinator = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataStore;
+        try std.testing.expectError(error.Forbidden, server.source.systemCatalog(ctx.alloc, .{ .setting_admin = true }, advance));
+        try std.testing.expectError(error.Forbidden, coordinator.source.systemCatalog(ctx.alloc, .{ .setting_admin = true }, advance));
+        const assigned = try publicationWork(ctx);
+        var stale = assigned;
+        stale.metadata_work.?.generation += 1;
+        try std.testing.expectError(error.NotLeader, coordinator.source.systemCatalog(ctx.alloc, stale, advance));
+        const ignored = try coordinator.source.systemCatalog(ctx.alloc, assigned, advance);
+        defer ctx.alloc.free(ignored);
+        try std.testing.expectEqualStrings("null", ignored);
         const capture_route = @import("../../../logical_replication_capture_worker.zig");
         const proof: capture_route.Capture.ObservationRequest = .{
             .scope = .{ .realm = .{ .group_id = 1, .incarnation = @splat('1'), .database_id = 1 }, .subject = .{ .publication = .{ .id = 2, .generation = 1 } }, .operation_id = @splat(3), .change_digest = @splat(4) },
@@ -214,10 +231,13 @@ const PublicationCampaign = struct {
         while (time.monotonicNs() < deadline) {
             try ctx.checkDrivers();
             if (coordinator.subscriptionSnapshotSigner()) |signer| {
-                const proof = signer.proof(ctx.alloc, expected, .{
-                    .setting_admin = true,
-                    .deadline_ns = @min(deadline, time.monotonicNs() +| std.time.ns_per_s),
-                }) catch |err| switch (err) {
+                try std.testing.expectError(error.Forbidden, signer.proof(ctx.alloc, expected, .{ .setting_admin = true }));
+                var assigned = try publicationWork(ctx);
+                assigned.deadline_ns = @min(deadline, time.monotonicNs() +| std.time.ns_per_s);
+                var stale = assigned;
+                stale.metadata_work.?.generation += 1;
+                try std.testing.expectError(error.Forbidden, signer.proof(ctx.alloc, expected, stale));
+                const proof = signer.proof(ctx.alloc, expected, assigned) catch |err| switch (err) {
                     error.GroupLeaderUnavailable, error.DeadlineExceeded => {
                         try ctx.io.sleep(.fromMilliseconds(25), .awake);
                         continue;

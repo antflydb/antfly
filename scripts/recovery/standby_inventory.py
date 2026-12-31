@@ -41,6 +41,25 @@ MAX_ARTIFACT_BYTES = 64 * 1024**3
 PLAINTEXT_METADATA = "standalone-metadata.bin"
 SEED_NAMES = {seed.path.name: fmt for fmt, seed in SEEDS.items()}
 SEED_NAMES["auth-seed.json"] = None
+# The capture, activation and generation GC writers reserve these prefixes
+# in specific directories. Detached copies can reuse the names elsewhere.
+CAPTURING = ".capturing-"
+INSTALLING = ".installing-"
+GC_TOMBSTONE = ".gc-"
+
+
+def interrupted_member(root, path, *, activation):
+    """Would this live path contradict a settled standby walk at root?"""
+    parts = path.relative_to(root).parts
+    if parts and parts[0].startswith(CAPTURING):
+        return True
+    if len(parts) < 2 or not (
+        parts[0] == "generations" or (activation and parts[0] == "live-generations")
+    ):
+        return False
+    return parts[1].startswith(GC_TOMBSTONE) or (
+        activation and parts[1].startswith(INSTALLING)
+    )
 
 
 def credential_member(path):
@@ -62,6 +81,14 @@ def _generation_directory(content):
     if content.parent.name == "generations":
         return content
     return None
+
+
+def standby_generation_scope(content, generation):
+    """Identify the whole physical namespace of an immutable, topology-bound seed."""
+    directory = _generation_directory(content)
+    if directory is None or directory.name != generation:
+        raise ValueError("invalid standby capture identity")
+    return directory.parent.parent, directory == content
 
 
 def verify_historical_metadata(paths, observed):
@@ -96,7 +123,7 @@ def _identifier(name):
     if (
         not isinstance(name, str)
         or name in (".", "..")
-        or name.startswith(".gc-")
+        or name.startswith(GC_TOMBSTONE)
         or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", name)
     ):
         raise ValueError("invalid standby capture generation")
@@ -145,7 +172,7 @@ def _generation(path, pins, plaintext, *, activation=False):
     content = path if activation else path / "content"
     _pin(path, pins, True)
     if activation:
-        if path.name.startswith(".installing-") or not path_absent(path / "content"):
+        if path.name.startswith(INSTALLING) or not path_absent(path / "content"):
             raise ValueError("pending or ambiguous standby activation")
     else:
         if not path_absent(path / TOPOLOGY):
@@ -290,7 +317,7 @@ def _activation_stores(root, pins, copies, *, observed=None):
         for child in children:
             _identifier(child.name)
             if (
-                child.name.startswith(".installing-")
+                child.name.startswith(INSTALLING)
                 or (root / "generations" / child.name) not in roster
             ):
                 raise ValueError("pending or orphaned standby activation")
@@ -321,7 +348,7 @@ def _declared_generations(root, pins, plaintext, *, activation, observed=None):
         raise ValueError("expected a physical standby capture root")
     _pin(root, pins, True)
     with os.scandir(root) as entries:
-        if any(entry.name.startswith(".capturing-") for entry in entries):
+        if any(entry.name.startswith(CAPTURING) for entry in entries):
             raise ValueError("pending standby capture")
     generations = root / "generations"
     _pin(generations, pins, True)
@@ -349,21 +376,25 @@ def discover(root, pins, *, activation=False, stores=None):
     return sorted(copies, key=lambda row: row["generation"])
 
 
-def verify_mounted_activations(inventory, observed, envelopes, historical):
+def verify_mounted_standby(inventory, observed, envelopes, historical):
     """Replay the generation roster after the bounded physical mount walk."""
     remaining = set(historical)
-    for root in inventory.standby_activations:
+    for root, activation in inventory.standby_roots.items():
         if root not in observed:
-            raise ValueError("unobserved standby activation")
+            raise ValueError("unobserved standby root")
         pins, legacy = {}, set()
         copies = _declared_generations(
-            root, pins, legacy, activation=True, observed=observed
+            root, pins, legacy, activation=activation, observed=observed
         )
-        installed = _activation_stores(root, pins, copies, observed=observed)
+        installed = (
+            _activation_stores(root, pins, copies, observed=observed)
+            if activation
+            else ()
+        )
         if not pins.items() <= observed.items() or any(
             store / "directory.key" not in envelopes for store in installed
         ):
-            raise ValueError("incomplete mounted standby activation")
+            raise ValueError("incomplete mounted standby inventory")
         for row in copies:
             path = Path(row["path"])
             topology = SEEDS[row["format"]].content(path) / TOPOLOGY
@@ -372,12 +403,16 @@ def verify_mounted_activations(inventory, observed, envelopes, historical):
                 or inventory.payloads.get(path) != row["sha256"]
                 or inventory.payloads.get(topology) != row["topology_sha256"]
             ):
-                raise ValueError("mounted standby activation differs from audit")
+                raise ValueError("mounted standby generation differs from audit")
         remaining.difference_update(legacy)
     verify_historical_metadata(remaining, observed)
 
 
-def validate_captures(copies, pins):
+def _root_scope(activation, seeds):
+    return {"kind": "activation" if activation else "capture", "seed_count": len(seeds)}
+
+
+def validate_captures(copies, pins, standby_roots):
     """Replay path bindings offline and rediscover sibling copies on the collector."""
     groups = {}
     topologies = {}
@@ -393,7 +428,7 @@ def validate_captures(copies, pins):
             if root is not None:
                 generation = path.relative_to(root).parts[1]
                 _identifier(generation)
-                if generation.startswith(".installing-"):
+                if generation.startswith(INSTALLING):
                     raise ValueError("pending standby activation")
                 if path.parent.name == "auth":
                     if auth_root_id(item["owner"]) is None:
@@ -422,13 +457,13 @@ def validate_captures(copies, pins):
                 raise ValueError("unexpected topology on detached standby credentials")
             continue
         _identifier(generation.name)
-        activation = generation == content
+        scope = standby_generation_scope(content, item["generation"])
+        _, activation = scope
         if (
             not path.is_absolute()
             or str(path) != item["path"]
             or ".." in parts
-            or generation.name != item["generation"]
-            or (activation and generation.name.startswith(".installing-"))
+            or (activation and generation.name.startswith(INSTALLING))
             or type(item.get("size_bytes")) is not int
             or not 0 < item["size_bytes"] <= MAX_ARTIFACT_BYTES
             or not isinstance(item.get("topology_sha256"), str)
@@ -440,10 +475,26 @@ def validate_captures(copies, pins):
             != item["topology_sha256"]
         ):
             raise ValueError("conflicting standby topology pins")
-        group = groups.setdefault((generation.parent.parent, activation), {})
+        group = groups.setdefault(scope, {})
         if path in group:
             raise ValueError("duplicate standby capture generation")
         group[path] = item
+    # A walk driven only by the remaining rows cannot rediscover a capture
+    # after its last row is lost. Compare with the collector's root roster
+    # before any physical reads, including during offline fleet reconciliation.
+    if (
+        not isinstance(standby_roots, dict)
+        or len(standby_roots) != len(groups)
+        or any(
+            not isinstance(item, dict) or type(item.get("seed_count")) is not int
+            for item in standby_roots.values()
+        )
+        or any(
+            standby_roots.get(str(root)) != _root_scope(activation, expected)
+            for (root, activation), expected in groups.items()
+        )
+    ):
+        raise ValueError("incomplete or changed standby capture inventory")
     if pins is not None:
         for (root, activation), expected in groups.items():
             installed = set()
@@ -532,6 +583,7 @@ def main(argv=None):
     pins = {}
     try:
         copies = []
+        roster = {}
         roots = set()
         installed = set()
         # An operator may already have listed a physical installed store. Its
@@ -548,7 +600,10 @@ def main(argv=None):
             if root in roots:
                 raise ValueError("duplicate standby root")
             roots.add(root)
+            installed_before = len(installed)
             rows = discover(root, pins, activation=index > 0, stores=installed)
+            if rows or len(installed) > installed_before:
+                roster[str(root)] = _root_scope(index > 0, rows)
             prefix = f"standby-activation/{index}" if index else "standby"
             for row in rows:
                 row["ref"] = prefix + "/" + row["generation"]
@@ -578,7 +633,10 @@ def main(argv=None):
             raise ValueError("standby capture changed during inventory")
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
-    print(json.dumps({"version": 1, "copies": copies}, sort_keys=True))
+    inventory = {"version": 1, "copies": copies}
+    if roster:
+        inventory["standby_roots"] = roster
+    print(json.dumps(inventory, sort_keys=True))
 
 
 if __name__ == "__main__":

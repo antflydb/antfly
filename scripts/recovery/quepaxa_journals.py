@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stopped QuePaxa journal layout checks shared by collection and rotation."""
+"""QuePaxa journal layout checks shared by collection and rotation."""
 
 from dataclasses import dataclass
 import hashlib
@@ -22,7 +22,11 @@ from pathlib import Path
 import re
 import stat
 
+from . import operation_control
+from .authority import pin_file, read_bytes
 from .evidence import file_generation
+from .generations import path_absent
+from .replica_directories import replica_wal_path
 from .quepaxa import (
     CheckpointPrefixes,
     Shard,
@@ -45,7 +49,39 @@ TRANSFER_NAMES = frozenset(
         "quepaxa-snapshot-download.v1",
     )
     for suffix in ("", ".partial")
-)
+) | {
+    # stageVoterSnapshot retains the image at the voter root until it
+    # moves into a generation as SNAPSHOT_NAME. Its progress marker only
+    # contains hashes and offsets.
+    "quepaxa-voter-snapshot.partial",
+}
+
+
+def confirmed_learner_progress(plan_digest, index, image_id, size):
+    """Reproduce the synced QPSPOOL1 marker at a fully copied learner cut."""
+    if (
+        any(
+            type(pin) is not bytes or len(pin) != 32 or not any(pin)
+            for pin in (plan_digest, image_id)
+        )
+        or type(index) is not int
+        or not 0 < index < 1 << 64
+        or type(size) is not int
+        # Match wire.zig's inclusive max_handoff_snapshot_bytes limit.
+        or not 88 + 32 < size <= 16 << 30
+    ):
+        raise ValueError("invalid QuePaxa learner confirmation")
+    try:
+        from blake3 import blake3
+    except ImportError as exc:
+        raise ValueError("QuePaxa learner confirmation requires blake3") from exc
+    # handoff_client.SnapshotResume.learner scopes the transfer by the
+    # replacement plan and the offered index. The final durable offset
+    # must cover every encrypted byte, including the image authenticator.
+    scope = blake3(plan_digest + index.to_bytes(8, "little")).digest()
+    length = size.to_bytes(8, "little")
+    prefix = b"QPSPOOL1" + scope + image_id + length + length
+    return prefix + blake3(prefix).digest()
 
 
 def transfer_member(name):
@@ -64,9 +100,13 @@ def require_transfer_coverage(generations, approved=()):
     if actual != expected or any(
         not generations[p][2] or not stat.S_ISREG(p.lstat().st_mode) for p in actual
     ):
-        extra = sorted({p.name for p in actual - expected})
+        # Learner spool names can contain a node identifier and image digest.
+        extra = actual - expected
         raise ValueError(
-            f"unaccounted or missing QuePaxa snapshot package (unexpected={extra[:4]}, missing={len(expected - actual)})"
+            "unaccounted or missing QuePaxa snapshot package "
+            f"(unexpected={len(extra)}, "
+            f"unexpected_partial={sum(p.name.endswith('.partial') for p in extra)}, "
+            f"missing={len(expected - actual)})"
         )
 
 
@@ -125,6 +165,131 @@ def _pinned(path, generations, *, directory=False):
     valid = stat.S_ISDIR if directory else stat.S_ISREG
     if not valid(info.st_mode) or file_generation(info) != generations.get(path):
         raise ValueError("changed or invalid QuePaxa generation member")
+    if directory:
+        # Only stopped or mounted trees reach this selector. Each has a
+        # complete inventory. A new name can leave every stat field of
+        # its parent unchanged within a single filesystem clock tick.
+        with os.scandir(path) as entries:
+            for entry in entries:
+                member = path / entry.name
+                observed = generations.get(member)
+                if observed is None:
+                    raise ValueError("unlisted QuePaxa generation member")
+                if file_generation(entry.stat(follow_symlinks=False)) != observed:
+                    raise ValueError("changed QuePaxa generation member")
+
+
+def _selected_generation(root, generations, *, pin):
+    """Resolve the native selector, WAL, snapshot and checkpoint owner together."""
+    selector = root / SELECTOR_NAME
+    pin(selector, generations)
+    raw, size = _read_member(selector, generations, 132)
+    kinds = {b"QWG1": "root", b"QWG2": "install_snapshot", b"QWG3": "copied"}
+    if size != 132 or len(raw) != size or raw[:4] not in kinds:
+        raise ValueError("invalid QuePaxa generation selector")
+    try:
+        from blake3 import blake3
+    except ImportError as exc:
+        raise ValueError("QuePaxa generation verification requires blake3") from exc
+    if blake3(raw[:100]).digest() != raw[100:]:
+        raise ValueError("wrong QuePaxa generation checksum")
+    checkpoint = kinds[raw[:4]]
+    identifier = raw[4:20]
+    cut = int.from_bytes(raw[20:28], "little")
+    snapshot = int.from_bytes(raw[60:68], "little")
+    if (
+        not 0 < snapshot <= cut
+        or (checkpoint == "install_snapshot" and snapshot != cut)
+        or (snapshot == cut and raw[68:100] != raw[28:60])
+    ):
+        raise ValueError("invalid QuePaxa generation anchors")
+    selected = root / ("quepaxa-wal-" + identifier.hex())
+    payload = selected / SNAPSHOT_NAME
+    pin(selected, generations, directory=True)
+    pin(selected / "wal", generations, directory=True)
+    pin(payload, generations)
+    if not generations[payload][2]:
+        raise ValueError("empty QuePaxa generation snapshot")
+    install_tag = None
+    if checkpoint == "install_snapshot":
+        # application_snapshot.Snapshot stores its authenticated tag in
+        # the final 32 bytes. Native replay still verifies the full MAC.
+        size = generations[payload][2]
+        if size <= 88 + 32:
+            raise ValueError("truncated QuePaxa installation package")
+        tag, _ = _read_member(payload, generations, 32, offset=size - 32)
+        if len(tag) != 32:
+            raise ValueError("short QuePaxa installation tag")
+        install_tag = tag.hex()
+    return WalGeneration(
+        wal=selected / "wal",
+        checkpoint_dir=root if checkpoint == "root" else selected,
+        checkpoint=checkpoint,
+        generation_id=identifier,
+        snapshot=payload,
+        cut_index=cut,
+        cut_hash=raw[28:60],
+        snapshot_index=snapshot,
+        snapshot_hash=raw[68:100],
+        selector_sha256=hashlib.sha256(raw).hexdigest(),
+        install_tag=install_tag,
+    )
+
+
+def _pin_live(path, generations, *, directory=False):
+    # Live WAL and result directories can grow while we read the application
+    # cursor. Only the selector and its snapshot are immutable for this cut.
+    info = path.lstat()
+    valid = stat.S_ISDIR if directory else stat.S_ISREG
+    if not valid(info.st_mode):
+        raise ValueError("expected physical QuePaxa generation member")
+    if not directory:
+        generations[path] = file_generation(info)
+
+
+def _check_cursor(selected, group, raw):
+    app, index = applied_checkpoint(raw, group)
+    if selected.snapshot_index is not None:
+        if (
+            index < selected.snapshot_index
+            or (
+                index == selected.snapshot_index
+                and raw[28:60] != selected.snapshot_hash
+            )
+            or (index == selected.cut_index and raw[28:60] != selected.cut_hash)
+        ):
+            raise ValueError("QuePaxa checkpoint differs from selected generation")
+        require_install_claim(raw, selected.snapshot_index, selected.install_tag)
+    return app, index
+
+
+def live_generation_checkpoint(voter_root, group, generations):
+    """Sample a live WAL and cursor. Recheck generations after the observation.
+
+    An unselected root may retain a successor image. Only a stopped inventory
+    identifies all such packages and their independent key dependencies.
+    """
+    operation_control.check()
+    root = Path(voter_root).absolute()
+    if root.resolve(strict=True) != root:
+        raise ValueError("expected a physical QuePaxa voter root")
+    selector = root / SELECTOR_NAME
+    if path_absent(selector):
+        generations[selector] = None
+        selected = WalGeneration(wal=root / "wal", checkpoint_dir=root)
+    else:
+        selected = _selected_generation(root, generations, pin=_pin_live)
+    pins = pin_file(selected.checkpoint_dir / "quepaxa-applied.v1")
+    if len(pins) != 1:
+        raise ValueError("expected physical QuePaxa checkpoint")
+    cursor = read_bytes(pins, limit=132)
+    _check_cursor(selected, group, cursor)
+    return selected, cursor
+
+
+def live_checkpoint(voter_root, group, generations):
+    """Sample a settled cursor. Recheck generations after the catalog observation."""
+    return live_generation_checkpoint(voter_root, group, generations)[1]
 
 
 def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
@@ -168,62 +333,43 @@ def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
                 return WalGeneration(wal=root / "wal", checkpoint_dir=root)
             raise ValueError("unlisted QuePaxa generation selector")
 
-        _pinned(selector, generations)
-        raw, size = _read_member(selector, generations, 132)
-        kinds = {b"QWG1": "root", b"QWG2": "install_snapshot", b"QWG3": "copied"}
-        if size != 132 or len(raw) != size or raw[:4] not in kinds:
-            raise ValueError("invalid QuePaxa generation selector")
-        try:
-            from blake3 import blake3
-        except ImportError as exc:
-            raise ValueError("QuePaxa generation verification requires blake3") from exc
-        if blake3(raw[:100]).digest() != raw[100:]:
-            raise ValueError("wrong QuePaxa generation checksum")
-        checkpoint = kinds[raw[:4]]
-        identifier = raw[4:20]
-        cut = int.from_bytes(raw[20:28], "little")
-        snapshot = int.from_bytes(raw[60:68], "little")
-        if (
-            not 0 < snapshot <= cut
-            or (checkpoint == "install_snapshot" and snapshot != cut)
-            or (snapshot == cut and raw[68:100] != raw[28:60])
-        ):
-            raise ValueError("invalid QuePaxa generation anchors")
-        selected = root / ("quepaxa-wal-" + identifier.hex())
-        payload = selected / SNAPSHOT_NAME
-        _pinned(selected, generations, directory=True)
-        _pinned(selected / "wal", generations, directory=True)
-        _pinned(payload, generations)
-        if not generations[payload][2]:
-            raise ValueError("empty QuePaxa generation snapshot")
-        install_tag = None
-        if checkpoint == "install_snapshot":
-            # application_snapshot.Snapshot stores its authenticated tag in
-            # the final 32 bytes. Native replay still verifies the full MAC.
-            size = generations[payload][2]
-            if size <= 88 + 32:
-                raise ValueError("truncated QuePaxa installation package")
-            tag, _ = _read_member(payload, generations, 32, offset=size - 32)
-            if len(tag) != 32:
-                raise ValueError("short QuePaxa installation tag")
-            install_tag = tag.hex()
+        selected = _selected_generation(root, generations, pin=_pinned)
         _pinned(selector, generations)
         _pinned(root, generations, directory=True)
-        return WalGeneration(
-            wal=selected / "wal",
-            checkpoint_dir=root if checkpoint == "root" else selected,
-            checkpoint=checkpoint,
-            generation_id=identifier,
-            snapshot=payload,
-            cut_index=cut,
-            cut_hash=raw[28:60],
-            snapshot_index=snapshot,
-            snapshot_hash=raw[68:100],
-            selector_sha256=hashlib.sha256(raw).hexdigest(),
-            install_tag=install_tag,
-        )
+        return selected
     except (OSError, RuntimeError) as exc:
         raise ValueError("missing or inaccessible QuePaxa generation member") from exc
+
+
+def _check_successor(selected, generations, group, app, index, epoch):
+    header, _ = _read_member(selected.snapshot, generations, 88)
+    if (
+        epoch <= 1
+        or index < selected.snapshot_index
+        or int.from_bytes(header[8:16], "big") != group
+        or int.from_bytes(header[16:24], "big") != app
+    ):
+        raise ValueError("wrong QuePaxa successor snapshot identity")
+
+
+def stopped_generation_checkpoint(voter_root, group, generations):
+    """Read the selected cursor from the same physical cut as its stopped WAL."""
+    operation_control.check()
+    root = Path(voter_root)
+    selected = resolve_generation(root, generations)
+    path = selected.checkpoint_dir / "quepaxa-applied.v1"
+    cursor, _ = _read_member(path, generations, 133)
+    app, index = _check_cursor(selected, group, cursor)
+    if selected.checkpoint == "successor":
+        location = replica_wal_path(selected.wal)
+        epoch = int(location["epoch"]) if location and location["epoch"] else 1
+        _check_successor(selected, generations, group, app, index, epoch)
+    if selected.snapshot is not None:
+        _pinned(selected.snapshot, generations)
+    _pinned(path, generations)
+    _pinned(root, generations, directory=True)
+    operation_control.check()
+    return selected, cursor
 
 
 def _archive_end(path, generations, cursor):
@@ -295,14 +441,7 @@ def check_result_journals(root, generations, targets, *, prefixes=None):
             if anchor is not None:
                 prefixes.observe(shard, anchor, prefix)
         if selected.checkpoint == "successor":
-            header, _ = _read_member(selected.snapshot, generations, 88)
-            if (
-                epoch <= 1
-                or index < selected.snapshot_index
-                or int.from_bytes(header[8:16], "big") != group
-                or int.from_bytes(header[16:24], "big") != app
-            ):
-                raise ValueError("wrong QuePaxa successor snapshot identity")
+            _check_successor(selected, generations, group, app, index, epoch)
         require_install_claim(cursor, selected.snapshot_index, selected.install_tag)
         tail = legacy if cursor[:4] in (b"QPC2", b"QPC3") else compact
         width = 256 if tail == legacy else 128

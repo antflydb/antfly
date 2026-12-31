@@ -275,6 +275,7 @@ pub const Session = struct {
     deadline_ns: std.atomic.Value(i64) = .init(0),
     connection_budget: ?*Budget = null,
     retained_allocator: ?std.mem.Allocator = null,
+    retained_values: ?@import("antfly_local_sources").sql_memory_budget = null,
     retaining_result: bool = false,
     timer: ?*@import("deadlines.zig").Timer = null,
     diagnostic: backend.Diagnostic = .{},
@@ -339,6 +340,7 @@ pub const Session = struct {
         self.sql_cursors.deinit(self.retainedAllocator());
         self.clearPrepared();
         self.prepared.deinit(self.retainedAllocator());
+        if (self.retained_values) |*owner| std.debug.assert(owner.live == 0);
         if (self.database) |value| self.alloc.free(value);
         if (self.namespace) |value| self.alloc.free(value);
         if (self.session_id) |value| self.alloc.free(value);
@@ -346,6 +348,19 @@ pub const Session = struct {
 
     fn retainedAllocator(self: *Session) std.mem.Allocator {
         return self.retained_allocator orelse self.alloc;
+    }
+
+    // Parse and Bind must survive independent frontend messages, including
+    // a Close of the originating statement while a portal is suspended. Wipe
+    // every arena block at its own lifetime boundary, including partial
+    // decodes, without changing connection or listener admission.
+    fn retainedValuesAllocator(self: *Session) std.mem.Allocator {
+        if (self.retained_values == null) self.retained_values = .{
+            .backing = self.retainedAllocator(),
+            .limit = std.math.maxInt(usize),
+            .erase_on_free = true,
+        };
+        return self.retained_values.?.allocator();
     }
 
     fn cleanupCredit(self: *Session, enabled: bool) void {
@@ -383,6 +398,13 @@ pub const Session = struct {
 
     fn checkConnection(self: *Session) error{Canceled}!void {
         if (self.timer) |timer| if (timer.finished.isSet()) return error.Canceled;
+    }
+
+    fn checkEnrollment(self: *Session, enrollment: backend.Request) !void {
+        // The listener marks the socket finished before canceling its task.
+        // A live socket can instead have a canceled SQL request.
+        try self.checkConnection();
+        try enrollment.check();
     }
 
     pub fn requestDrain(self: *Session) void {
@@ -484,7 +506,7 @@ pub const Session = struct {
             var local: [512]u8 = undefined;
             const received = try self.readFrontendPayload(&local);
             const payload = received orelse local[0..0];
-            defer if (payload.len > local.len) self.alloc.free(payload);
+            defer self.releaseFrontendPayload(payload, local.len);
             const rollback = tag == 'Q' and payload.len <= local.len and payload.len > 1 and payload[payload.len - 1] == 0 and commands.isRollback(payload[0 .. payload.len - 1]);
             if (rollback) self.cleanupCredit(true);
             try self.checkConnection();
@@ -709,17 +731,26 @@ pub const Session = struct {
                     try self.io.randomSecure(&pid_bytes);
                     self.backend_pid = @intCast(1 + std.mem.readInt(u32, &pid_bytes, .little) % std.math.maxInt(i32));
                 }
-                var accepted = false;
-                for (0..8) |attempt| {
-                    if (attempt != 0) {
-                        // A PID collision belongs only to the previous attempt.
-                        // It must not mask an admission or lease error on retry.
-                        self.diagnostic.clearNotices();
-                        self.diagnostic = .{ .notice_allocator = self.alloc };
-                    }
-                    start_connection(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{})) catch |err| {
+                const max_attempts = 8;
+                for (0..max_attempts) |attempt| {
+                    const enrollment = self.request("", &.{}, &.{});
+                    start_connection(self.source.context, self.alloc, self.identity.?, enrollment) catch |err| {
+                        // A storage checkpoint reports Canceled for the request
+                        // token. Check only cancellation errors here, so a late
+                        // cancel cannot replace an uncertain write outcome.
+                        if (err == error.Canceled or err == error.DeadlineExceeded) {
+                            if (self.diagnostic.transaction_id != null) return self.startupFailure(error.SqlMutationOutcomeUnknown);
+                            try self.checkEnrollment(enrollment);
+                            if (err == error.DeadlineExceeded) return error.QueryCanceled;
+                        }
                         if (err != error.SqlBackendPidInUse)
                             return self.startupFailure(@import("antfly_local_sources").sql_errors.commandAdmissionError(err));
+                        // A collision must never discard an unresolved receipt.
+                        if (self.diagnostic.transaction_id != null) return self.startupFailure(error.SqlMutationOutcomeUnknown);
+                        if (attempt + 1 == max_attempts) return self.startupFailure(err);
+                        self.diagnostic.clearNotices();
+                        self.diagnostic = .{ .notice_allocator = self.alloc };
+                        try self.checkEnrollment(enrollment);
                         if (self.hooks) |hooks| {
                             try (hooks.rekey orelse return err)(hooks.context, self);
                         } else {
@@ -729,10 +760,11 @@ pub const Session = struct {
                         }
                         continue;
                     };
-                    accepted = true;
+                    // The backend joins its durable cleanup even after the
+                    // socket deadline. Never acknowledge a canceled startup.
+                    try self.checkEnrollment(enrollment);
                     break;
                 }
-                if (!accepted) return error.SqlBackendPidInUse;
             }
         }
         if (self.replication_mode == .logical and self.replication == null) {
@@ -811,9 +843,16 @@ pub const Session = struct {
             try self.reader.discardAll(len);
             return null;
         };
-        errdefer if (len > local.len) self.alloc.free(payload);
+        errdefer self.releaseFrontendPayload(payload, local.len);
         try self.reader.readSliceAll(payload);
         return payload;
+    }
+
+    fn releaseFrontendPayload(self: *Session, payload: []u8, local_capacity: usize) void {
+        std.crypto.secureZero(u8, payload);
+        // Pass the erased bytes directly to the allocator. Allocator.free
+        // may overwrite the slice with undefined bytes in safety builds.
+        if (payload.len > local_capacity) self.alloc.rawFree(payload, .of(u8), @returnAddress());
     }
 
     fn effectiveNamespace(self: *const Session) []const u8 {
@@ -977,7 +1016,6 @@ pub const Session = struct {
     }
     fn describeNativeOids(self: *Session, alloc: std.mem.Allocator, statement: []const u8, types: []const backend.Type, descriptors: []const backend.Parameter, declared_oids: []const u32) !backend.Description {
         var req = self.request(statement, &.{}, types);
-        if (commands.isCopy(statement)) req.scratch_allocator = alloc;
         req.parameter_descriptors = descriptors;
         req.parameter_oids = declared_oids;
         try req.check();
@@ -1014,7 +1052,7 @@ pub const Session = struct {
 
         // Replace the entire generation only after validation succeeds. Portals
         // own their copies, including when the originating statement is closed.
-        var fresh = std.heap.ArenaAllocator.init(self.retainedAllocator());
+        var fresh = std.heap.ArenaAllocator.init(self.retainedValuesAllocator());
         errdefer fresh.deinit();
         const current = try self.rebindCached(fresh.allocator(), prepared.statement, prepared.description);
         const owned_namespace = try fresh.allocator().dupe(u8, namespace);
@@ -1090,7 +1128,7 @@ pub const Session = struct {
     fn rebindCached(self: *Session, alloc: std.mem.Allocator, statement: []const u8, original: backend.Description) !backend.Description {
         // Backends may return the input hints as part of the new description.
         const types = try alloc.dupe(backend.Type, original.parameter_types);
-        const descriptors = try alloc.dupe(backend.Parameter, original.parameter_descriptors);
+        const descriptors = try backend.cloneParametersLeaky(alloc, original.parameter_descriptors);
         const current = try self.describeTyped(alloc, statement, types, descriptors);
         if (!columnsEqual(original.columns, current.columns) or
             (original.copy_out == null) != (current.copy_out == null) or
@@ -1631,6 +1669,19 @@ pub const Session = struct {
         try self.replicationWrite(bytes, deadline);
     }
     fn replicationCopy(self: *Session, a: std.mem.Allocator, statement: []const u8, owner: backend.ReplicationSession, command_value: replication_commands.Command) !void {
+        // Another connection can drop or resume this slot as soon as it
+        // receives CopyDone. Drain publication and run the lease release
+        // before exposing that completion, including on unbuffered writers.
+        const deadline = try self.runReplicationStream(a, statement, owner, command_value);
+        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_write_ms) * std.time.ns_per_ms));
+        try self.message('c', "");
+        try self.command("COPY 0");
+        try self.command("START_REPLICATION");
+        try self.writer.flush();
+        self.replication_copy_active = false;
+    }
+
+    fn runReplicationStream(self: *Session, a: std.mem.Allocator, statement: []const u8, owner: backend.ReplicationSession, command_value: replication_commands.Command) !i64 {
         const limits = self.limits;
         if (limits.replication_timeout_ms == 0 or limits.replication_keepalive_ms == 0 or limits.replication_keepalive_ms >= limits.replication_timeout_ms or limits.replication_poll_ms == 0 or limits.replication_callback_ms == 0 or limits.replication_write_ms == 0) return error.InvalidParameter;
         var deadline = self.replicationNow() +| @as(i64, limits.replication_timeout_ms) * std.time.ns_per_ms;
@@ -1762,21 +1813,10 @@ pub const Session = struct {
                 },
             }
         }
-        // The input task returned exactly at CopyDone, so no next-command
-        // bytes were consumed. Cancellation joins only the outstanding timer.
-        while (select.cancel()) |remaining| switch (remaining) {
-            .input => |result| {
-                var value = result catch continue;
-                value.deinit(self.alloc);
-            },
-            .tick => {},
-        };
-        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
-        try self.message('c', "");
-        try self.command("COPY 0");
-        try self.command("START_REPLICATION");
-        try self.writer.flush();
-        self.replication_copy_active = false;
+        // The input task stopped exactly at CopyDone. Deferred cancellation
+        // joins the timer before the stream closes and leaves pipelined input
+        // for the next command.
+        return deadline;
     }
 
     fn replicationCommand(self: *Session, a: std.mem.Allocator, statement: []const u8, command_value: replication_commands.Command) !void {
@@ -1884,7 +1924,14 @@ pub const Session = struct {
                 if (try commands.isEmptyQuery(statement)) {
                     try self.message('I', "");
                 } else {
-                    var arena = std.heap.ArenaAllocator.init(self.alloc);
+                    // SQL EXECUTE also carries parameter expressions on the
+                    // simple-query path. Their decoded values are per call.
+                    var transient: @import("antfly_local_sources").sql_memory_budget = .{
+                        .backing = self.alloc,
+                        .limit = std.math.maxInt(usize),
+                        .erase_on_free = true,
+                    };
+                    var arena = std.heap.ArenaAllocator.init(transient.allocator());
                     defer arena.deinit();
                     if (self.logical) |logical| {
                         if (try @import("logical_replication_commands.zig").parse(arena.allocator(), statement)) |replication_command| {
@@ -1971,7 +2018,7 @@ pub const Session = struct {
                 if (count > self.limits.parameters) return error.ProgramLimitExceeded;
                 if (name.len != 0 and self.prepared.contains(name)) return error.DuplicatePreparedStatement;
                 if (!self.prepared.contains(name)) try self.requirePreparedSlot();
-                var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
+                var arena = std.heap.ArenaAllocator.init(self.retainedValuesAllocator());
                 var transferred = false;
                 errdefer if (!transferred) arena.deinit();
                 const a = arena.allocator();
@@ -2019,7 +2066,7 @@ pub const Session = struct {
                 const portal = try self.retainedAllocator().create(Portal);
                 var transferred = false;
                 errdefer if (!transferred) self.retainedAllocator().destroy(portal);
-                portal.* = .{ .arena = .init(self.retainedAllocator()), .statement = "", .parameters = &.{}, .types = &.{}, .formats = &.{}, .description = .{ .columns = &.{} } };
+                portal.* = .{ .arena = .init(self.retainedValuesAllocator()), .statement = "", .parameters = &.{}, .types = &.{}, .formats = &.{}, .description = .{ .columns = &.{} } };
                 errdefer if (!transferred) portal.arena.deinit();
                 const a = portal.arena.allocator();
                 const current = description: {
@@ -2065,6 +2112,7 @@ pub const Session = struct {
                 // Ordinary scalars need no extra region/refcount. Compact
                 // arrays and managed JSON containers require a stable owner.
                 const parameter_owner = if (needs_owner) try frames.Ingress.create(self.retainedAllocator(), (frames.Limits{}).bytes) else null;
+                if (parameter_owner) |owner| owner.budget.erase_on_free = true;
                 errdefer if (!transferred) if (parameter_owner) |owner| owner.release();
                 const parameter_alloc = if (parameter_owner) |owner| owner.allocator() else a;
                 const native_cells = if (self.source.vtable.native_parameters) try parameter_alloc.alloc(@import("antfly_local_sources").sql_scalar.Datum, count) else null;
@@ -2300,7 +2348,7 @@ pub const Session = struct {
             .prepare => |prepare| {
                 if (self.prepared.contains(prepare.name)) return error.DuplicatePreparedStatement;
                 try self.requirePreparedSlot();
-                var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
+                var arena = std.heap.ArenaAllocator.init(self.retainedValuesAllocator());
                 errdefer arena.deinit();
                 const a = arena.allocator();
                 const sql = try a.dupe(u8, prepare.statement);
@@ -2383,7 +2431,7 @@ pub const Session = struct {
         if (!hold and (self.status != .in_transaction or self.session_id == null)) return error.CursorMustBeInTransaction;
         if (self.sql_cursors.contains(name)) return error.DuplicateCursorName;
         if (self.sql_cursors.count() >= self.limits.portals) return error.ProgramLimitExceeded;
-        var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
+        var arena = std.heap.ArenaAllocator.init(self.retainedValuesAllocator());
         var arena_moved = false;
         defer if (!arena_moved) arena.deinit();
         const description = try self.describe(arena.allocator(), statement, &.{});
@@ -2958,7 +3006,7 @@ pub const Session = struct {
             }
             var local: [512]u8 = undefined;
             const bytes = try self.readFrontendPayload(&local) orelse return error.OutOfMemory;
-            defer if (bytes.len > local.len) self.alloc.free(bytes);
+            defer self.releaseFrontendPayload(bytes, local.len);
             switch (tag) {
                 'd' => {
                     var remaining: []const u8 = bytes;
@@ -3612,6 +3660,45 @@ fn columnsEqual(a: []const backend.Column, b: []const backend.Column) bool {
     if (a.len != b.len) return false;
     for (a, b) |left, right| if (!backend.sameColumnType(left, right) or !std.mem.eql(u8, left.name, right.name)) return false;
     return true;
+}
+
+test "pgwire retained SQL and parameter arenas wipe independently on close" {
+    var bytes: [16384]u8 = @splat(0);
+    var pool = std.heap.FixedBufferAllocator.init(&bytes);
+    var session: Session = .{ .alloc = pool.allocator(), .io = std.testing.io, .source = undefined, .reader = undefined, .writer = undefined };
+    const statement = "SELECT pgp_sym_encrypt($1, 'retained-secret')";
+    const parameter = "portal-parameter";
+    {
+        var portal = std.heap.ArenaAllocator.init(session.retainedValuesAllocator());
+        defer portal.deinit();
+        const copied = blk: {
+            var prepared = std.heap.ArenaAllocator.init(session.retainedValuesAllocator());
+            defer prepared.deinit();
+            const source = try prepared.allocator().dupe(u8, statement);
+            _ = try prepared.allocator().dupe(u8, "prepared-generation");
+            try std.testing.expect(std.mem.indexOf(u8, &bytes, "prepared-generation") != null);
+            break :blk try portal.allocator().dupe(u8, source);
+        };
+        try std.testing.expect(std.mem.indexOf(u8, &bytes, "prepared-generation") == null);
+        try std.testing.expectEqualStrings(statement, copied);
+        _ = try portal.allocator().dupe(u8, parameter);
+        try std.testing.expect(std.mem.indexOf(u8, &bytes, parameter) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), session.retained_values.?.live);
+    try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
+}
+
+test "pgwire truncated frontend messages wipe partial input on stack and heap" {
+    var bytes: [64]u8 = @splat(0);
+    var pool = std.heap.FixedBufferAllocator.init(&bytes);
+    for ([_]usize{ 8, 1 }) |capacity| {
+        var reader = std.Io.Reader.fixed("\x00\x00\x00\x0cdata");
+        var session: Session = .{ .alloc = pool.allocator(), .io = std.testing.io, .source = undefined, .reader = &reader, .writer = undefined };
+        var local: [8]u8 = @splat(1);
+        try std.testing.expectError(error.EndOfStream, session.readFrontendPayload(local[0..capacity]));
+        if (capacity == local.len) try std.testing.expect(std.mem.allEqual(u8, &local, 0));
+        try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
+    }
 }
 
 test "pgwire result shape fences array element identity across prepared and cursor pages" {

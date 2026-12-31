@@ -7537,13 +7537,18 @@ def _protected_lake_cluster(binary, backend, config, cache_configs):
             "released-upgrade",
             marks=pytest.mark.skipif(
                 not os.environ.get("ANTFLY_RELEASED_LAKE_BIN"),
-                reason="set ANTFLY_RELEASED_LAKE_BIN to a released plaintext lake CLI",
+                reason="set ANTFLY_RELEASED_LAKE_BIN and ANTFLY_RELEASED_LAKE_SHA256",
             ),
         ),
     ],
 )
-def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
-    _exercise_lake_recovery(tmp_path, mode)
+def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode, request):
+    writer = (
+        request.getfixturevalue("pinned_lake_plaintext_writer")
+        if mode == "released-upgrade"
+        else None
+    )
+    _exercise_lake_recovery(tmp_path, mode, released_writer=writer)
 
 
 @pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
@@ -7614,7 +7619,9 @@ def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode, mode):
             assert log.count("POST SecP384r1MLKEM1024") == len(calls)
 
 
-def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
+def _exercise_lake_recovery(
+    tmp_path, mode, kms=None, *, cache_kms=None, released_writer=None
+):
     from retained_root import check_retained_root
 
     plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
@@ -7711,8 +7718,8 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
         config.write_text(json.dumps({"storage": {"engine": "local", "local": {}}}))
     writer = binary
     if mode == "released-upgrade":
-        writer = resolve_binary_path(os.environ["ANTFLY_RELEASED_LAKE_BIN"])
-        assert not os.path.samefile(writer, binary)
+        assert released_writer is not None
+        writer = released_writer
     server = (
         _protected_lake_cluster(binary, backend, config, cache_configs)
         if clustered
@@ -7765,7 +7772,7 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
                 status = call("GET", "/tables/events/indexes/labels")["status"]
                 state = status.get("readiness_state")
                 if server.binary != binary:
-                    # v0.3.10 exposed readiness as a nested object.
+                    # The v0.3.12 writer exposes readiness as a nested object.
                     state = status.get("readiness", {}).get("state", state)
                 if state == "ready" and (status.get("published_revision") or 0) > after:
                     break

@@ -106,6 +106,7 @@ fn commitment(raw: *const [fixed]u8, wrapped: []const u8) [32]u8 {
 }
 
 const local = @import("antfly_local_sources");
+pub const FileReceipt = @import("../../storage/retained_receipt.zig").SnapshotEnvelope;
 
 /// A sequential verifier owns this accumulator for the entire file read.
 pub const CiphertextAudit = struct {
@@ -113,15 +114,6 @@ pub const CiphertextAudit = struct {
     frames: ?Sha = null,
     staged: ?File = null,
     staged_offset: u64 = 0,
-
-    key_id: [local.common_secret_contract.max_identity_bytes]u8 = undefined,
-    key_id_len: usize = 0,
-    envelope_cipher: local.common_secret_record.Cipher = undefined,
-    member: [64]u8 = undefined,
-
-    pub fn dependency(self: *const CiphertextAudit) local.common_secret_record.KeyDependency {
-        return .{ .identity = crypto.fileIdentity(&self.member), .key_id = self.keyId(), .cipher = self.envelope_cipher };
-    }
 
     fn frame(self: *CiphertextAudit, io: std.Io, sealed: []const u8) !void {
         self.hasher.update(sealed);
@@ -131,10 +123,6 @@ pub const CiphertextAudit = struct {
             self.staged_offset += sealed.len;
         }
     }
-
-    pub fn keyId(self: *const CiphertextAudit) []const u8 {
-        return self.key_id[0..self.key_id_len];
-    }
 };
 
 pub const Open = struct {
@@ -142,6 +130,7 @@ pub const Open = struct {
     io: std.Io,
     h: Header,
     cipher: crypto.Cipher,
+    envelope: FileReceipt,
     audit: ?*CiphertextAudit = null,
 
     pub fn init(a: A, file: File, io: std.Io, index: u64, term: u64, config: Config) !Open {
@@ -158,24 +147,19 @@ pub const Open = struct {
 
     fn initWrapped(a: A, file: File, io: std.Io, config: Config, header: Header, wrapped: []const u8, audit: ?*CiphertextAudit) !Open {
         var h = header;
-        var cipher = try crypto.unlock(a, io, config, h.receipt.identity.index, h.receipt.identity.term, wrapped);
-        errdefer cipher.deinit();
+        var key = try crypto.unlock(a, io, config, h.receipt.identity.index, h.receipt.identity.term, wrapped);
+        defer key.cipher.deinit();
         var digests: [64]u8 = undefined;
         defer std.crypto.secureZero(u8, &digests);
-        try cipher.openAt(crypto.header_domain, 0, &commitment(&h.encode(), wrapped), &h.sealed_receipt, &digests);
+        try key.cipher.openAt(crypto.header_domain, 0, &commitment(&h.encode(), wrapped), &h.sealed_receipt, &digests);
         h.receipt.digest = digests[0..32].*;
         h.receipt.manifest_digest = digests[32..64].*;
         if (audit) |state| {
-            const envelope = try local.common_secret_record.decode(wrapped);
-            const key_id = envelope.key_id;
-            if (envelope.identity.key.len != 64) return error.InvalidSnapshotPayloadHeader;
-            state.* = .{ .envelope_cipher = envelope.cipher, .member = envelope.identity.key[0..64].* };
+            state.* = .{};
             state.hasher.update(&h.encode());
             state.hasher.update(wrapped);
-            @memcpy(state.key_id[0..key_id.len], key_id);
-            state.key_id_len = key_id.len;
         }
-        return .{ .file = file, .io = io, .h = h, .cipher = cipher, .audit = audit };
+        return .{ .file = file, .io = io, .h = h, .cipher = key.cipher, .envelope = try FileReceipt.authenticated(key.dependency), .audit = audit };
     }
 
     pub fn deinit(self: *Open) void {
@@ -327,11 +311,14 @@ pub const BodyReader = struct {
     }
 };
 
-pub fn writeFile(a: A, io: std.Io, file: File, config: Config, index: u64, term: u64, source: anytype, manifest: []const u8) !Receipt {
+pub const SealedFile = struct { receipt: Receipt, envelope: FileReceipt };
+
+pub fn writeFile(a: A, io: std.Io, file: File, config: Config, index: u64, term: u64, source: anytype, manifest: []const u8) !SealedFile {
     const length = source.len();
     var cipher = try crypto.Cipher.create(io);
     defer cipher.deinit();
-    const wrapped = try crypto.wrap(a, io, config, index, term, &cipher);
+    const issued = try crypto.wrap(a, io, config, index, term, &cipher);
+    const wrapped = issued.encoded;
     defer a.free(wrapped);
     var header: Header = .{
         .receipt = .{ .identity = .{ .index = index, .term = term }, .payload_len = length, .digest = @splat(0), .manifest_len = manifest.len, .manifest_digest = @splat(0) },
@@ -369,7 +356,7 @@ pub fn writeFile(a: A, io: std.Io, file: File, config: Config, index: u64, term:
     header.ciphertext_digest = physical.hasher.finalResult();
     try sealReceipt(io, &cipher, &header, wrapped);
     try file.writePositionalAll(io, &header.encode(), 0);
-    return header.receipt;
+    return .{ .receipt = header.receipt, .envelope = try FileReceipt.authenticated(issued.dependency) };
 }
 
 fn sealReceipt(io: std.Io, cipher: *const crypto.Cipher, header: *Header, wrapped: []const u8) !void {
@@ -386,18 +373,15 @@ pub const Verification = struct {
     sha256: [32]u8,
     ciphertext_digest: [32]u8,
     cipher: []const u8,
-    envelope_cipher: local.common_secret_record.Cipher,
-    member: [64]u8,
+    envelope: FileReceipt,
     changed: bool = false,
-    key_id: [local.common_secret_contract.max_identity_bytes]u8,
-    key_id_len: usize,
 
     pub fn dependency(self: *const Verification) local.common_secret_record.KeyDependency {
-        return .{ .identity = crypto.fileIdentity(&self.member), .key_id = self.keyId(), .cipher = self.envelope_cipher };
+        return self.envelope.dependency();
     }
 
     pub fn keyId(self: *const Verification) []const u8 {
-        return self.key_id[0..self.key_id_len];
+        return self.dependency().key_id;
     }
 };
 
@@ -423,11 +407,8 @@ pub fn finishAudit(opened: *const Open) !Verification {
         .receipt = opened.h.receipt,
         .sha256 = audit.hasher.finalResult(),
         .cipher = opened.cipher.suite.name(),
-        .envelope_cipher = audit.envelope_cipher,
-        .member = audit.member,
+        .envelope = opened.envelope,
         .ciphertext_digest = opened.h.ciphertext_digest,
-        .key_id = audit.key_id,
-        .key_id_len = audit.key_id_len,
     };
 }
 
@@ -492,9 +473,10 @@ pub fn rewrapInspected(a: A, io: std.Io, source: File, staged: File, index: u64,
     if (retry) return verifyOpened(a, &opened, inspector);
     defer opened.deinit();
 
-    const wrapped = try crypto.wrap(a, io, replacement, index, term, &opened.cipher);
+    const issued = try crypto.wrap(a, io, replacement, index, term, &opened.cipher);
+    const wrapped = issued.encoded;
     defer a.free(wrapped);
-    if (!std.mem.eql(u8, (try local.common_secret_record.decode(wrapped)).key_id, target))
+    if (!std.mem.eql(u8, issued.dependency.key_id, target))
         return error.InvalidSnapshotRetention;
     var next = opened.h;
     next.wrapped_len = @intCast(wrapped.len);
@@ -547,12 +529,19 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
             try writer.splatByteAll(42, @intCast(self.len()));
         }
     }{};
-    const receipt = try writeFile(a, io, source, old, 72, 4, body, "manifest");
+    const sealed = try writeFile(a, io, source, old, 72, 4, body, "manifest");
+    const receipt = sealed.receipt;
     const before = try verify(a, io, source, 72, 4, old);
+    try std.testing.expectEqualDeep(sealed.envelope.descriptor(), before.envelope.descriptor());
+    {
+        var ordinary = try Open.init(a, source, io, 72, 4, old);
+        defer ordinary.deinit();
+        try std.testing.expectEqualDeep(sealed.envelope.descriptor(), ordinary.envelope.descriptor());
+    }
     const after = try rewrap(a, io, source, staged, 72, 4, old, next);
     try std.testing.expect(after.changed);
-    try std.testing.expectEqualStrings("aes256-gcm", before.envelope_cipher.name());
-    try std.testing.expectEqualStrings("aes256-gcm", after.envelope_cipher.name());
+    try std.testing.expectEqualStrings("aes256-gcm", before.envelope.cipher.name());
+    try std.testing.expectEqualStrings("aes256-gcm", after.envelope.cipher.name());
     const staged_path = try tmp.dir.realPathFileAlloc(io, "staged", a);
     defer a.free(staged_path);
     const json = try @import("snapshot_rotation.zig").run(a, io, .{ .path = staged_path, .owner = next.owner, .keyring = next_path, .replacement = null, .index = 72, .term = 4, .max_bytes = 1 << 20 });
@@ -562,7 +551,7 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
     const dep = parsed.value.object.get("key_dependency").?.object;
     try std.testing.expectEqualStrings("raft_snapshot", dep.get("role").?.string);
     try std.testing.expectEqualStrings("replacement", dep.get("key_reference").?.string);
-    try std.testing.expectEqualStrings(&before.member, dep.get("member").?.string);
+    try std.testing.expectEqualStrings(&before.envelope.member, dep.get("member").?.string);
     try std.testing.expectEqualStrings("aes256-gcm", dep.get("cipher").?.string);
     try std.testing.expect(dep.get("key_version").? == .null);
     try std.testing.expect(!parsed.value.object.contains("transfer_scope"));

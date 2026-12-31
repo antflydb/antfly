@@ -30,6 +30,7 @@ const generating = @import("antfly_generating");
 const agent_context = @import("agent_context.zig");
 const platform_time = @import("antfly_platform").time;
 const query_api = @import("antfly_local_sources").api_query;
+const permissionFailure = @import("antfly_local_sources").api_query_response.permissionFailure;
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const query_builder_agent = @import("query_builder_agent.zig");
 const json_helpers = @import("antfly_local_sources").api_json_helpers;
@@ -129,9 +130,12 @@ pub const EventSink = struct {
         const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(encoded);
         try authorization.check();
-        const emitted = self.emit_json_fn(self.ptr, alloc, event_name, encoded);
+        self.emit_json_fn(self.ptr, alloc, event_name, encoded) catch |err| {
+            if (isReadPolicyError(err)) return err;
+            try authorization.check();
+            return err;
+        };
         try authorization.check();
-        return emitted;
     }
 };
 
@@ -316,15 +320,15 @@ pub const QueryRunner = struct {
     ) !void {
         try self.authorization.check();
         const fn_ptr = self.vtable.authorize_query orelse return;
-        const result = fn_ptr(self.ptr, table_name, discovers_tree_roots);
+        fn_ptr(self.ptr, table_name, discovers_tree_roots) catch |err| return self.failedRead(err);
         try self.authorization.check();
-        return result;
     }
 
     // A failed provider or owner call can race withdrawal too. Give the
     // admission check precedence before an optional probe or model fallback
     // can treat the original error as recoverable.
     fn failedRead(self: QueryRunner, err: anyerror) anyerror {
+        if (isReadPolicyError(err)) return err;
         self.authorization.check() catch |denied| return denied;
         return err;
     }
@@ -353,7 +357,7 @@ pub const QueryRunner = struct {
     pub fn buildQuery(self: QueryRunner, alloc: std.mem.Allocator, request: metadata_openapi.QueryBuilderRequest, generator: query_builder_agent.GenerationRunner) !metadata_openapi.QueryBuilderResult {
         const build = self.vtable.build_query orelse return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
-        const plan = build(self.ptr, alloc, request, generator);
+        const plan = build(self.ptr, alloc, request, generator) catch |err| return self.failedRead(err);
         try self.authorization.check();
         return plan;
     }
@@ -403,7 +407,7 @@ pub const QueryRunner = struct {
         const prepare = self.vtable.prepare_web_search orelse return error.UnsupportedRetrievalAgentRequest;
         if (self.vtable.web_search == null) return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
-        const config = prepare(self.ptr, arena, options);
+        const config = prepare(self.ptr, arena, options) catch |err| return self.failedRead(err);
         try self.authorization.check();
         return config;
     }
@@ -411,7 +415,7 @@ pub const QueryRunner = struct {
     fn searchWeb(self: QueryRunner, arena: std.mem.Allocator, config: web_search.Config, query: []const u8) ![]const QueryHit {
         const search = self.vtable.web_search orelse return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
-        const hits = search(self.ptr, arena, config, query);
+        const hits = search(self.ptr, arena, config, query) catch |err| return self.failedRead(err);
         try self.authorization.check();
         return hits;
     }
@@ -419,7 +423,7 @@ pub const QueryRunner = struct {
     fn fetchUrl(self: QueryRunner, arena: std.mem.Allocator, config: web_fetch.Config, url: []const u8) !web_fetch.Download {
         const fetch = self.vtable.fetch_url orelse return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
-        const download = fetch(self.ptr, arena, config, url);
+        const download = fetch(self.ptr, arena, config, url) catch |err| return self.failedRead(err);
         try self.authorization.check();
         return download;
     }
@@ -428,6 +432,7 @@ pub const QueryRunner = struct {
 pub const GenerationRunner = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    source: generating.ChainControl = .{},
 
     pub const VTable = struct {
         check: ?*const fn (*anyopaque) anyerror!void = null,
@@ -439,11 +444,37 @@ pub const GenerationRunner = struct {
         ) anyerror!generating.GenerateResult,
     };
 
-    pub fn check(self: GenerationRunner) !void {
-        if (self.vtable.check) |check_fn| try check_fn(self.ptr);
+    /// A model may receive snippets, tool history and generated summaries.
+    /// Its provider controls do not establish permission to send that input.
+    /// Nested researchers reuse the same grant and cannot replace it.
+    pub fn forRead(self: GenerationRunner, reader: QueryRunner) !GenerationRunner {
+        const grant = reader.authorization;
+        if (grant.check_fn == null) return self;
+        if (self.source.check_fn != null and
+            (self.source.context != grant.context or self.source.check_fn != grant.check_fn)) return error.Forbidden;
+        var scoped = self;
+        scoped.source = grant;
+        return scoped;
     }
-    pub fn control(self: GenerationRunner) agent_context.context.preparation.Control {
-        return .{ .ptr = self.ptr, .check_fn = self.vtable.check };
+
+    pub fn check(self: GenerationRunner) !void {
+        if (self.vtable.check) |check_fn| check_fn(self.ptr) catch |err| {
+            if (isReadPolicyError(err)) return err;
+            try self.source.check();
+            return err;
+        };
+        try self.source.check();
+    }
+
+    fn checkPreparation(ptr: *anyopaque) !void {
+        const runner: *const GenerationRunner = @ptrCast(@alignCast(ptr));
+        try runner.check();
+    }
+
+    // Context preparation is synchronous and borrows its runner.
+    pub fn control(self: *const GenerationRunner) agent_context.context.preparation.Control {
+        if (self.source.check_fn == null) return .{ .ptr = self.ptr, .check_fn = self.vtable.check };
+        return .{ .ptr = @constCast(self), .check_fn = checkPreparation };
     }
 
     pub fn executeChain(
@@ -454,6 +485,7 @@ pub const GenerationRunner = struct {
     ) !generating.GenerateResult {
         try self.check();
         var result = self.vtable.execute_chain(self.ptr, alloc, chain, messages) catch |err| {
+            if (isReadPolicyError(err)) return err;
             try self.check();
             return err;
         };
@@ -741,14 +773,11 @@ pub fn isReadSourceChange(err: anyerror) bool {
 /// Optional retrieval probes and research retries may discard operational
 /// failures. A denied or unconfirmed read must stop the entire derivation.
 pub fn isReadPolicyError(err: anyerror) bool {
+    if (permissionFailure(err)) return true;
     return switch (err) {
-        error.Forbidden,
-        error.Unauthorized,
         error.AuthorizationChanged,
         error.StaleAuthorization,
         error.UnsupportedCredentialFilter,
-        error.RowPolicyAuthenticationRequired,
-        error.RowPolicyDenied,
         error.InferenceAttributionDenied,
         error.RowPolicyAuthorityUnavailable,
         error.RowPolicyUnsupported,
@@ -758,6 +787,12 @@ pub fn isReadPolicyError(err: anyerror) bool {
         => true,
         else => isReadSourceChange(err),
     };
+}
+
+/// A tool failure can be sent to an event sink or folded into a later
+/// answer. A rejected or cancelled read ends the derivation before either.
+pub fn abortsDerivation(err: anyerror) bool {
+    return isReadPolicyError(err) or err == error.Canceled or err == error.Cancelled;
 }
 
 pub const RetryableReadFailure = struct {
@@ -784,7 +819,7 @@ fn failAgentResult(
     err: anyerror,
     kind: enum { retrieval, generation },
 ) !EncodedResponse {
-    if (isReadPolicyError(err)) return err;
+    if (abortsDerivation(err)) return err;
     try live.finishPipeline(true);
     if (format == .json) return err;
     if (agent_context.failure(err)) |detail| return sseFailureResult(alloc, live, detail.payload(err));
@@ -900,7 +935,8 @@ fn executeInternal(
         for (out.items[prior_tables..]) |table| if (table) |name| alloc.free(name);
         out.shrinkRetainingCapacity(prior_tables);
     };
-    const response = executeLowered(alloc, runner, generation_runner, lowered_body orelse body, event_sink, exec_options) catch |err| return runner.failedRead(err);
+    const generator = if (generation_runner) |model| try model.forRead(runner) else null;
+    const response = executeLowered(alloc, runner, generator, lowered_body orelse body, event_sink, exec_options) catch |err| return runner.failedRead(err);
     return runner.releaseResponse(alloc, response);
 }
 
@@ -1938,16 +1974,20 @@ test "model-directed retrieval executes authorized tools and returns results to 
         search_step_started: bool = false,
         search_step_completed: bool = false,
         sent_answer: bool = false,
+        owner_failure: ?anyerror = null,
+        events_after_failure: usize = 0,
 
         fn check(ptr: *const anyopaque) !void {
             const self: *const @This() = @ptrCast(@alignCast(ptr));
             if (self.turn == 2) return error.Forbidden;
         }
         fn emit(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, json: []const u8) !void {
-            if (std.mem.eql(u8, name, "generation") or std.mem.eql(u8, name, "done")) {
-                const sink: *@This() = @ptrCast(@alignCast(ptr));
-                sink.sent_answer = true;
+            const sink: *@This() = @ptrCast(@alignCast(ptr));
+            if (sink.owner_failure != null and sink.searches != 0) {
+                sink.events_after_failure += 1;
+                return error.ConnectionResetByPeer;
             }
+            if (std.mem.eql(u8, name, "generation") or std.mem.eql(u8, name, "done")) sink.sent_answer = true;
             const start = std.mem.eql(u8, name, "step_started");
             const complete = std.mem.eql(u8, name, "step_completed");
             if (!start and !complete) return;
@@ -1968,6 +2008,7 @@ test "model-directed retrieval executes authorized tools and returns results to 
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(self.search_step_started and !self.search_step_completed);
             self.searches += 1;
+            if (self.owner_failure) |failure| return failure;
             try std.testing.expectEqualStrings("docs", table);
             // Model refinements must not replace mandatory table predicates.
             try std.testing.expect(std.mem.indexOf(u8, body, "tenant-a") != null);
@@ -2010,6 +2051,22 @@ test "model-directed retrieval executes authorized tools and returns results to 
     try std.testing.expectEqual(AgentStatus.completed, result.value.status);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "model_tool_call") != null);
     try std.testing.expect(fake.sent_answer);
+
+    // The root may remain valid when a remote owner rejects this read.
+    // No tool arguments, step details or subsequent model output may be
+    // delivered. A failing sink must not replace the owner's rejection.
+    for ([_]anyerror{ error.RowPolicyDenied, error.CatalogGenerationChanged, error.Cancelled, error.Canceled }) |failure| {
+        fake = .{ .owner_failure = failure };
+        try std.testing.expectError(failure, executeWithEventSink(std.testing.allocator, .{
+            .ptr = &fake,
+            .vtable = &.{ .run_query = Fake.query },
+            .authorization = .{ .context = &fake, .check_fn = Fake.check },
+        }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body, .{ .ptr = &fake, .emit_json_fn = Fake.emit }));
+        try std.testing.expectEqual(@as(usize, 1), fake.turn);
+        try std.testing.expectEqual(@as(usize, 1), fake.searches);
+        try std.testing.expectEqual(@as(usize, 0), fake.events_after_failure);
+        try std.testing.expect(!fake.sent_answer and !fake.search_step_completed);
+    }
 
     // A non-HTTP observer receives the same release check. Revoke after
     // the last model turn, when there will be no more tool calls.
@@ -2510,15 +2567,12 @@ fn executeModelTools(
                     try rejectModelToolCall(arena, steps, live, &history, call, "Use a nonempty query of at most 8192 bytes.");
                     continue;
                 }
-                const found = runner.searchWeb(arena, config, args.value.query) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
-                    else => {
-                        if (isReadPolicyError(err)) return err;
-                        // Never forward provider response bodies or request config.
-                        const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .provider = @tagName(config.provider) }, .{});
-                        try rejectModelToolCall(arena, steps, live, &history, call, feedback);
-                        continue;
-                    },
+                const found = runner.searchWeb(arena, config, args.value.query) catch |err| {
+                    if (err == error.OutOfMemory or abortsDerivation(err)) return err;
+                    // Never forward provider response bodies or request config.
+                    const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .provider = @tagName(config.provider) }, .{});
+                    try rejectModelToolCall(arena, steps, live, &history, call, feedback);
+                    continue;
                 };
                 successful_searches += 1;
                 try accumulateHits(arena, hits, seen, state_ptrs.hit_tables, null, found);
@@ -2566,15 +2620,12 @@ fn executeModelTools(
                         continue;
                     },
                 };
-                const page_hit = fetchPage(arena, runner, config, admitted.url) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
-                    else => {
-                        if (isReadPolicyError(err)) return err;
-                        // Never forward remote response bodies.
-                        const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .url = admitted.url }, .{});
-                        try rejectModelToolCall(arena, steps, live, &history, call, feedback);
-                        continue;
-                    },
+                const page_hit = fetchPage(arena, runner, config, admitted.url) catch |err| {
+                    if (err == error.OutOfMemory or abortsDerivation(err)) return err;
+                    // Never forward remote response bodies.
+                    const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .url = admitted.url }, .{});
+                    try rejectModelToolCall(arena, steps, live, &history, call, feedback);
+                    continue;
                 };
                 successful_searches += 1;
                 try accumulateHits(arena, hits, seen, state_ptrs.hit_tables, null, &.{page_hit});
@@ -2657,6 +2708,7 @@ fn executeModelTools(
                     .generator = generating.openApiFromConfig(base_chain[0].generator),
                     .max_internal_iterations = @min(rounds - budget.used, planning_calls),
                 }, .{ .ptr = &budget, .vtable = &.{ .execute_chain = AgentGenerationBudget.generate } }) catch |err| {
+                    if (abortsDerivation(err)) return err;
                     try live.completeStep(step_index, plan_step);
                     if (err == error.AgentToolLimitExceeded) {
                         outcome.rounds = budget.used;
@@ -2812,6 +2864,7 @@ fn executeModelTools(
             search_step.details = details;
             const step_index = try live.startStep(search_step);
             const executed = runQueryWithResults(alloc, arena, runner, table, query_json, request.query, query.tree_search != null, true) catch |err| {
+                if (abortsDerivation(err)) return err;
                 try live.completeStep(step_index, search_step);
                 return err;
             };
@@ -3329,6 +3382,7 @@ fn readQueryEvidence(
         try normalizeRetrievalQueryResponsesJson(arena, table_name, response.json)
     else
         response.json;
+    if (normalize) try runner.authorization.check();
     return queryEvidence(arena, encoded);
 }
 
@@ -3360,6 +3414,7 @@ fn runQueryWithResults(
         if (result.hits) |*query_hits| query_hits.hits = &.{};
         result.profile = null;
     }
+    try runner.authorization.check();
     return .{ .hits = hits, .summaries = summaries };
 }
 
@@ -6068,10 +6123,11 @@ fn maybeProbeAgenticSelection(
             query_json,
             false,
         ) catch |err| {
-            if (isReadPolicyError(err)) return err;
+            if (abortsDerivation(err)) return err;
             continue;
         };
 
+        try runner.authorization.check();
         const fallback_tree_root = if (retrieval_query.tree_search != null)
             try extractTreeFallbackRootKeyAlloc(arena, query_json)
         else
@@ -6234,10 +6290,11 @@ fn probeAgenticFallbackCandidates(
             query_json,
             false,
         ) catch |err| {
-            if (isReadPolicyError(err)) return err;
+            if (abortsDerivation(err)) return err;
             continue;
         };
 
+        try runner.authorization.check();
         const fallback_tree_root = if (retrieval_query.tree_search != null)
             try extractTreeFallbackRootKeyAlloc(arena, query_json)
         else
@@ -8657,10 +8714,11 @@ test "retrieval agent revocation takes precedence over failed model and owner ca
     const Fixture = struct {
         revoke: bool = false,
         denied: bool = false,
+        failure: anyerror = error.Timeout,
 
         fn check(ptr: *const anyopaque) !void {
             const self: *const @This() = @ptrCast(@alignCast(ptr));
-            if (self.denied) return error.Forbidden;
+            if (self.denied) return if (isReadPolicyError(self.failure)) error.Timeout else error.Forbidden;
         }
         fn checkModel(ptr: *anyopaque) !void {
             return check(ptr);
@@ -8668,7 +8726,7 @@ test "retrieval agent revocation takes precedence over failed model and owner ca
         fn fail(ptr: *anyopaque) anyerror {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.denied = self.revoke;
-            return error.Timeout;
+            return self.failure;
         }
         fn authorize(ptr: *anyopaque, _: []const u8, _: bool) !void {
             return fail(ptr);
@@ -8705,6 +8763,16 @@ test "retrieval agent revocation takes precedence over failed model and owner ca
         try t.expectError(expected, runner.probeIncomingEdges(t.allocator, "docs", "links", &.{"doc"}));
         fixture.denied = false;
         try t.expectError(expected, generator.executeChain(t.allocator, &.{}, &.{}));
+        // A definitive owner rejection must not become a retryable timeout
+        // if checking the root happens to race a catalog outage.
+        for ([_]anyerror{ error.RowPolicyDenied, error.StaleAuthorization, error.CatalogGenerationChanged }) |failure| {
+            fixture = .{ .failure = failure, .revoke = true };
+            try t.expectError(failure, runner.runQuery(t.allocator, "docs", "{}"));
+            fixture.denied = false;
+            try t.expectError(failure, runner.authorizeQuery("docs", true));
+            fixture.denied = false;
+            try t.expectError(failure, generator.executeChain(t.allocator, &.{}, &.{}));
+        }
     }
 }
 
@@ -11263,6 +11331,63 @@ test "retrieval agent supports generation step in phase 2" {
     try std.testing.expectEqualStrings("Generated answer citing doc:a", parsed.value.generation.?);
     try std.testing.expectEqualStrings("local-generator", parsed.value.model.?);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.steps.?.len);
+}
+
+test "retrieval agent binds source authorization to model preparation and dispatch" {
+    const Fixture = struct {
+        revoked: bool = false,
+        calls: usize = 0,
+
+        fn authorize(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.revoked) return error.AccessDenied;
+        }
+
+        fn prepare(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.revoked = true;
+        }
+
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            return .{ .json = try a.dupe(u8,
+                \\{"responses":[{"status":200,"took":1,"hits":{"hits":[{"_id":"a","_score":1.0,"_source":{"content":"private snippet"}}]}}]}
+            ) };
+        }
+
+        fn generate(ptr: *anyopaque, a: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.revoked = true;
+            return .{ .content = try a.dupe(u8, "derived answer"), .allocator = a };
+        }
+    };
+    var fixture = Fixture{};
+    var reader = QueryRunner{
+        .ptr = &fixture,
+        .authorization = .{ .context = &fixture, .check_fn = Fixture.authorize },
+        .vtable = &.{ .run_query = Fixture.query },
+    };
+    const model = GenerationRunner{ .ptr = &fixture, .vtable = &.{ .check = Fixture.prepare, .execute_chain = Fixture.generate } };
+    const body =
+        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
+    ;
+    const t = std.testing;
+    try t.expectError(error.AccessDenied, executeJson(t.allocator, reader, model, body));
+    try t.expect(fixture.revoked and fixture.calls == 0);
+    try t.expect(isReadPolicyError(error.AccessDenied));
+
+    // Even a model with no provider check inherits the source admission.
+    // The generated output is discarded if access changes during execution.
+    fixture.revoked = false;
+    const independent = GenerationRunner{ .ptr = &fixture, .vtable = &.{ .execute_chain = Fixture.generate } };
+    const scoped = try independent.forRead(reader);
+    const nested = try scoped.forRead(reader);
+    try t.expectError(error.AccessDenied, nested.executeChain(t.allocator, &.{}, &.{}));
+    try t.expectError(error.AccessDenied, nested.control().check());
+    try t.expectEqual(@as(usize, 1), fixture.calls);
+    const other = Fixture{};
+    reader.authorization.context = &other;
+    try t.expectError(error.Forbidden, nested.forRead(reader));
 }
 
 test "retrieval agent event sink receives live milestones" {

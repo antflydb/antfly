@@ -25,14 +25,20 @@ import requests
 from conftest import (
     ANTFLY_PUBLIC_API_ROOT,
     AUTH_BOOTSTRAP_PASSWORD,
+    REPO_ROOT,
+    internal_service_headers,
     raise_if_server_process_exited,
+    setting_authority_header,
 )
+from helpers import wait_until
 
 
-def store_root_proof(command):
+def store_root_proof(command, *, cwd=None):
     # This runs before the workload. Preserve the reason a fresh owner was
     # unavailable without logging a proof, path, key or command arguments.
-    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=15, cwd=cwd
+    )
     if result.returncode:
         code = "unclassified"
         try:
@@ -47,6 +53,135 @@ def store_root_proof(command):
             f"store-root proof failed before enrollment: exit={result.returncode} code={code}"
         )
     return json.loads(result.stdout)
+
+
+def registered_store_root(snapshot, node_id):
+    """Check the one-store-per-node local fixtures before signing a proof."""
+    stores = [
+        store for store in snapshot.get("stores") or [] if store["store_id"] == node_id
+    ]
+    if not stores:
+        return False
+    if len(stores) != 1 or stores[0]["node_id"] != node_id:
+        raise AssertionError(f"unexpected owner of local store {node_id}")
+    store = stores[0]
+    return bool(
+        store["live"]
+        and store["reporter_incarnation"]
+        and store["replica_root_incarnation"]
+        and any(store["replica_root_public_key"])
+    )
+
+
+def local_store_proof(binary, root, node_id, incarnation, *, cwd=None):
+    return store_root_proof(
+        [
+            binary,
+            "internal",
+            "store-root",
+            "proof",
+            "--replica-root-dir",
+            str(root),
+            "--metadata-incarnation",
+            incarnation,
+            "--node-id",
+            str(node_id),
+            "--store-id",
+            str(node_id),
+        ],
+        cwd=cwd,
+    )
+
+
+def volume_store_proof(binary, volume, node_id, incarnation):
+    return local_store_proof(
+        binary, volume / f"data-{node_id}-replicas", node_id, incarnation, cwd=REPO_ROOT
+    )
+
+
+def enroll_internal_store_root(proof, authorities, debug_logs):
+    # Keep the CLI representation intact. Internal identity and Ed25519
+    # fields are byte arrays, while the ML-DSA binding stays hexadecimal.
+    assert proof.get("replaces_root") is None
+    identity = dict(proof["identity"])
+    identity["root_incarnation"] = int(identity["root_incarnation"])
+    identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+    if "pq_key_id" in identity:
+        identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
+    proof = dict(
+        proof, identity=identity, signature=list(bytes.fromhex(proof["signature"]))
+    )
+    deadline = time.monotonic() + 45
+
+    def call(voter, query):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout("store root enrollment deadline expired")
+        body = json.dumps(query).encode()
+        return requests.post(
+            f"{voter}/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": str(
+                    max(1, min(5000, int(remaining * 1000)))
+                ),
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=min(6, remaining),
+        )
+
+    def confirmed():
+        voters = authorities()
+        if not voters:
+            return False
+        for voter in voters:
+            try:
+                response = call(voter, {"store_root_enrollment_status": identity})
+            except (requests.ConnectionError, requests.Timeout):
+                return False
+            if response.status_code in (404, 503):
+                return False
+            response.raise_for_status()
+            assert response.json() == identity
+        return True
+
+    # Only explicit non-application permits a new submission. After
+    # transport loss or an unknown outcome, observe the exact identity.
+    attempt = 0
+    while time.monotonic() < deadline:
+        voters = authorities()
+        if not voters:
+            time.sleep(0.2)
+            continue
+        voter = voters[attempt % len(voters)]
+        attempt += 1
+        try:
+            response = call(voter, {"store_root_enroll": proof})
+        except (requests.ConnectionError, requests.Timeout):
+            response = None
+        if response is not None:
+            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            if response.ok:
+                assert response.json() == identity
+            elif response.status_code == 503 and outcome == "not-applied-v1":
+                if wait_until(
+                    confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
+                ):
+                    return
+                continue
+            elif response.status_code != 503 or outcome != "unknown-v1":
+                response.raise_for_status()
+        assert wait_until(confirmed, timeout_s=max(0, deadline - time.monotonic())), (
+            debug_logs()
+        )
+        return
+    raise AssertionError(
+        f"store root enrollment {identity['store_id']} did not converge\n{debug_logs()}"
+    )
 
 
 def registered_local_incarnation(server, *, timeout_s=15.0):
@@ -67,21 +202,9 @@ def registered_local_incarnation(server, *, timeout_s=15.0):
         if incarnation is not None and current != incarnation:
             raise AssertionError("local metadata incarnation changed before enrollment")
         incarnation = current
-        stores = [
-            store for store in snapshot.get("stores") or [] if store["store_id"] == 2
-        ]
-        if stores:
-            if len(stores) != 1 or stores[0]["node_id"] != 2:
-                raise AssertionError("unexpected owner of local store 2")
-            store = stores[0]
-            if (
-                store["live"]
-                and store["reporter_incarnation"]
-                and store["replica_root_incarnation"]
-                and any(store["replica_root_public_key"])
-            ):
-                raise_if_server_process_exited(server)
-                return current
+        if registered_store_root(snapshot, 2):
+            raise_if_server_process_exited(server)
+            return current
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
     raise AssertionError(
         "local store 2 did not advertise a signing identity before enrollment"
@@ -102,21 +225,7 @@ def enroll_local_root(server):
         )
         url = server.api_url
     identity = registered_local_incarnation(server)
-    command = [
-        server.binary,
-        "internal",
-        "store-root",
-        "proof",
-        "--replica-root-dir",
-        str(server.replica_root),
-        "--metadata-incarnation",
-        identity,
-        "--node-id",
-        "2",
-        "--store-id",
-        "2",
-    ]
-    proof = store_root_proof(command)
+    proof = local_store_proof(server.binary, server.replica_root, 2, identity)
     enroll_store_root_once(requests, url, proof)
 
 

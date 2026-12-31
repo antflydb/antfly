@@ -95,7 +95,7 @@ pub const Record = struct {
         const intent = if (side == .prior) plan.prior else plan.next;
         const epoch = if (side == .prior) plan.prior_epoch else plan.next_epoch;
         if (self.fence.topology_epoch != epoch) return error.InvalidTableTransitionFence;
-        try self.verifyPreparation(a, intent, try intent.digest(a));
+        try self.verifyPreparation(a, intent, if (side == .prior) plan.prior_preparation else plan.next_preparation);
     }
 
     pub fn target(self: *const Record) Target {
@@ -210,6 +210,7 @@ const max_body = 16 * 1024 * 1024;
 // The leader must authorize these exact bytes against the frozen cut.
 const Intent = @import("../metadata/storage/statement_activation.zig").Intent;
 const install_format = @import("../common/data_raft_protocol.zig").statement_version;
+const successor_format = @import("../common/data_raft_protocol.zig").statement_decoder_version;
 const Install = struct {
     statement_v1: []const u8,
     table: []const u8,
@@ -252,6 +253,38 @@ pub fn isInstall(bytes: []const u8) bool {
     return @import("../common/data_raft_protocol.zig").isStatementInstall(bytes);
 }
 
+/// An initial installation is decoded against the proposed log position
+/// before taking the Raft mutex. Own the encoder's only buffer, so the
+/// locked append cannot be given a different payload after validation.
+/// Fresh metadata and voter authority remain mandatory at admission.
+/// Apply and recovery independently decode the committed entry.
+pub const PreparedInstall = struct {
+    group: u64,
+    position: Position,
+    digest: [32]u8,
+    bytes: []const u8,
+
+    pub fn init(a: std.mem.Allocator, group: u64, position: Position, intent: Intent, digest: [32]u8, target: Target, predecessor: u64) !PreparedInstall {
+        const bytes = try encodeInstall(a, intent, digest, target, predecessor);
+        errdefer a.free(bytes);
+        const installation = try decodeInstall(a, group, position, bytes);
+        defer installation.deinit();
+        if (installation.replacement != null or !std.meta.eql(installation.authorization, digest))
+            return error.InvalidTableTransitionFence;
+        return .{ .group = group, .position = position, .digest = digest, .bytes = bytes };
+    }
+
+    pub fn require(self: *const PreparedInstall, group: u64, position: Position, digest: [32]u8) ![]const u8 {
+        if (self.group != group or !std.meta.eql(self.position, position) or !std.meta.eql(self.digest, digest))
+            return error.InvalidTableTransitionFence;
+        return self.bytes;
+    }
+
+    pub fn deinit(self: *const PreparedInstall, a: std.mem.Allocator) void {
+        a.free(self.bytes);
+    }
+};
+
 pub fn encodeInstall(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, target: Target, predecessor: u64) ![]u8 {
     try target.validate();
     _ = try Record.preparationBounds(a, intent, accepted, target);
@@ -282,8 +315,8 @@ const SuccessorWire = struct {
     fence: Fence,
     descriptor: Descriptor,
     decision: []const u8,
-    parent_key: [32]u8,
-    other_parent_key: ?[32]u8 = null,
+    parent_key: Activation.StatementPin,
+    other_parent_key: ?Activation.StatementPin = null,
 };
 
 pub const Replacement = struct {
@@ -294,13 +327,13 @@ pub const Replacement = struct {
 /// Only the data leader may propose these bytes after matching SSD2 and
 /// the enrolled parent key under a linearizable metadata read. Replicas
 /// use the committed copy, including arbitrary binary partition keys.
-pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, other_parent_key: ?[32]u8, target: Target, copy_predecessor: u64) ![]u8 {
+pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: Activation.StatementPin, other_parent_key: ?Activation.StatementPin, target: Target, copy_predecessor: u64) ![]u8 {
     try target.validate();
     if (committed.len > 4 * 1024 * 1024) return error.InvalidTimelineRecord;
     const encoder = std.base64.standard.Encoder;
     const encoded = try a.alloc(u8, encoder.calcSize(committed.len));
     defer a.free(encoded);
-    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = install_format, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key, .other_parent_key = other_parent_key }, .{});
+    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = successor_format, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key, .other_parent_key = other_parent_key }, .{});
     errdefer a.free(bytes);
     if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
     return bytes;
@@ -314,7 +347,7 @@ fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: 
     var parsed = try record_reader.parseFromSlice(SuccessorWire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     const raw = parsed.value;
-    if (raw.decoder != install_format or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
+    if (raw.decoder != successor_format or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
     const arena = parsed.arena.allocator();
     const decoder = std.base64.standard.Decoder;
     const size = decoder.calcSizeForSlice(raw.decision) catch return error.InvalidTimelineRecord;
@@ -322,15 +355,16 @@ fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: 
     const body = try a.alloc(u8, size);
     defer a.free(body);
     decoder.decode(body, raw.decision) catch return error.InvalidTimelineRecord;
-    const cut = try Split.Decision.read(arena, body);
-    const plan = try cut.split.prepare(arena, Activation.Receipt.from(cut.prior), cut.prior);
+    const opened = try Split.Decision.readPrepared(arena, body);
+    const cut = opened.decision;
+    const plan = opened.plan;
     const parents = try Split.Parents.select(&plan, group, &cut, raw.parent_key, raw.other_parent_key);
     const mounted = for (plan.next.ranges) |r| {
         if (r.group == group) break r;
     } else return error.InvalidTimelineOwner;
     const successor = try parents.derive(&plan, mounted, raw.copy_predecessor, position);
     const target = Target{ .table = raw.table, .fence = &raw.fence, .descriptor = raw.descriptor };
-    var record = try Record.fromPreparation(a, plan.next, try plan.next.digest(a), target, position);
+    var record = try Record.fromPreparation(a, plan.next, plan.next_preparation, target, position);
     record.copy_predecessor = raw.copy_predecessor;
     if (raw.fence.topology_epoch != plan.next_epoch) return error.InvalidTableTransitionFence;
     return .{ .backing = .{ .successor = parsed }, .intent = plan.next, .record = record, .predecessor = successor.entry.predecessor, .authorization = Split.Publication.identity(body), .replacement = .{ .plan = plan, .parents = parents } };
@@ -372,7 +406,7 @@ pub const Installation = struct {
             member.node == 0 or member.store == 0 or member.replica == 0 or member.version == 0 or member.root == 0)
             return error.InvalidTimelineOwner;
         var historical = member;
-        if (member.replica == selected.placement.replica) {
+        if (selected.bindsPlacement(member)) {
             if (member.version < selected.placement.version) return error.InvalidTimelineOwner;
             historical.version = selected.placement.version;
         }

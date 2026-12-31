@@ -2451,7 +2451,7 @@ pub const InvertedIndexReader = struct {
         projected_posting_count_blocks_256: u64 = 0,
     };
 
-    pub fn layoutStats(self: *const InvertedIndexReader) LayoutStats {
+    pub fn layoutBytes(self: *const InvertedIndexReader) LayoutStats {
         const dict_len = std.mem.readInt(u32, self.data[21..25], .little);
         const bloom_len = std.mem.readInt(u32, self.data[25..29], .little);
         const norms_len = std.mem.readInt(u32, self.data[29..33], .little);
@@ -2464,23 +2464,6 @@ pub const InvertedIndexReader = struct {
                 @intCast(self.data.len - v7_header_size - @as(usize, dict_len) - @as(usize, bloom_len) - @as(usize, norms_len))
             else
                 0,
-        };
-        // Each blocked-dictionary index record gives the corresponding block
-        // offset, and every block begins with prefix length plus entry count.
-        // This is O(number of 25-48 term blocks), touches dictionary metadata
-        // only, and is cached in SegmentEntry at open. It avoids deriving the
-        // public term count by decoding every posting on every status poll.
-        stats.term_count = count_terms: {
-            var total: u64 = 0;
-            for (0..self.dict_block_count) |block_idx| {
-                const block_offset = self.termBlockOffset(block_idx);
-                if (block_offset >= self.dict_blocks.len) break :count_terms 0;
-                var block_cursor: usize = block_offset;
-                _ = readVarintU32(self.dict_blocks, &block_cursor) catch break :count_terms 0;
-                const block_terms = readVarintU32(self.dict_blocks, &block_cursor) catch break :count_terms 0;
-                total +|= @as(u64, block_terms);
-            }
-            break :count_terms total;
         };
         const dict_offset = self.data.len - @as(usize, dict_len);
         if (dict_len >= term_dict_header_size and dict_offset < self.data.len) {
@@ -2496,6 +2479,25 @@ pub const InvertedIndexReader = struct {
                 }
             }
         }
+        return stats;
+    }
+
+    pub fn layoutStats(self: *const InvertedIndexReader) LayoutStats {
+        var stats = self.layoutBytes();
+        // Each block starts with a prefix length and an entry count.
+        // Only diagnostics need to visit all the dictionary blocks.
+        stats.term_count = count_terms: {
+            var total: u64 = 0;
+            for (0..self.dict_block_count) |block_idx| {
+                const block_offset = self.termBlockOffset(block_idx);
+                if (block_offset >= self.dict_blocks.len) break :count_terms 0;
+                var block_cursor: usize = block_offset;
+                _ = readVarintU32(self.dict_blocks, &block_cursor) catch break :count_terms 0;
+                const block_terms = readVarintU32(self.dict_blocks, &block_cursor) catch break :count_terms 0;
+                total +|= @as(u64, block_terms);
+            }
+            break :count_terms total;
+        };
         return stats;
     }
 
@@ -6260,8 +6262,15 @@ fn writeMappedInvertedSection(
 
     const stream_maps = effective_maps;
     const stream_postings = config.wireVersion() == wire_version_current and config.postings_layout == .posting_count_v35 and monotonicDocMaps(stream_maps);
+    // One-hit terms can stay in the dictionary until finalization.
+    // Waiting for a sink write would delay shutdown for an entire field.
+    var terms: u8 = 0;
     while (true) {
         const min_term = findMinCurrentTerm(current_entries) orelse break;
+        if (comptime @hasField(@TypeOf(sink.*), "merge_cancellation")) {
+            if (terms == 0) try sink.merge_cancellation.check();
+            terms +%= 1;
+        }
         defer workspace.finishTerm(alloc);
         merged_term.clearRetainingCapacity();
         try merged_term.appendSlice(alloc, min_term);
@@ -9354,12 +9363,12 @@ pub const RangeInvertedIndexReader = struct {
         return .{ .allocator = allocator, .view = view, .doc_count = std.mem.readInt(u32, header[5..9], .little), .total_field_len = std.mem.readInt(u64, header[9..17], .little), .chunk_size = chunk_size, .version = version, .block_count = count, .blocks_offset = dict_offset + term_dict_header_size, .blocks_length = blocks_length, .index_offset = dict_offset + term_dict_header_size + blocks_length, .index_length = index_length, .norms_offset = norms_offset, .norms_length = norms_length, .norm_count = norm_count, .norm_bits = norm_bits, .max_dictionary_block_bytes = max_dictionary_block_bytes, .term_bloom = if (term_bloom) |filter| .{ .bytes_offset = filter.bytes_offset, .bit_count = filter.bit_count, .hash_count = filter.hash_count } else null };
     }
 
-    pub fn layoutStats(self: *const RangeInvertedIndexReader) !InvertedIndexReader.LayoutStats {
+    pub fn layoutBytes(self: *const RangeInvertedIndexReader) !InvertedIndexReader.LayoutStats {
         var header: [v7_header_size]u8 = undefined;
         try self.view.readInto(0, &header);
         const dictionary_length = std.mem.readInt(u32, header[21..25], .little);
         const bloom_length = std.mem.readInt(u32, header[25..29], .little);
-        var stats = InvertedIndexReader.LayoutStats{
+        return .{
             .header_bytes = v7_header_size,
             .term_dict_bytes = dictionary_length,
             .norm_bytes = self.norms_length,
@@ -9369,6 +9378,10 @@ pub const RangeInvertedIndexReader = struct {
             .term_index_bytes = self.index_length,
             .fst_bytes = dictionary_length - term_dict_header_size - @as(u64, self.blocks_length) - self.index_length,
         };
+    }
+
+    pub fn layoutStats(self: *const RangeInvertedIndexReader) !InvertedIndexReader.LayoutStats {
+        var stats = try self.layoutBytes();
         for (0..self.block_count) |block| {
             const offset = try self.blockOffset(@intCast(block));
             if (offset >= self.blocks_length) return error.InvalidData;

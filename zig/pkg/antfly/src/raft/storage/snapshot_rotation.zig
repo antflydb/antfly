@@ -20,6 +20,7 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const RaftOwner = @import("../../storage/replica_protection.zig").Raft;
 const replica = @import("../../replication/replica_root.zig");
 const encrypted = @import("snapshot_payload_encryption.zig");
+const payload_store = @import("snapshot_payload_store.zig");
 const snapshot_files = @import("../../storage/snapshot_files.zig");
 const Dir = std.Io.Dir;
 const File = std.Io.File;
@@ -50,7 +51,7 @@ fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *Fil
     return source.file;
 }
 
-fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport) ![]u8 {
+fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport, returned: ?apply_snapshot.NativeReturnReport) ![]u8 {
     if (keys) |report| {
         if (report.index != result.receipt.identity.index) return error.SnapshotPayloadIdentityMismatch;
     }
@@ -65,6 +66,7 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
         .ciphertext_digest = std.fmt.bytesToHex(result.ciphertext_digest, .lower),
         .cipher = result.cipher,
         .changed = result.changed,
+        .native_return = returned,
         .transfer_scope = if (keys) |ids| ids.transfer_scope else null,
         .transfer_ciphers = if (keys) |ids| ids.transfer_ciphers else null,
         .transfer_dependencies = if (keys) |ids| ids.transfer_dependencies else null,
@@ -82,12 +84,64 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
 const TransferInspection = struct {
     checkpoint: *apply_snapshot.RetainedCheckpoint,
     group: u64,
-    input: Input,
+    index: u64,
+    term: u64,
+    max_bytes: u64,
+
+    fn init(checkpoint: *apply_snapshot.RetainedCheckpoint, group: u64, input: anytype) @This() {
+        return .{ .checkpoint = checkpoint, .group = group, .index = input.index, .term = input.term, .max_bytes = input.max_bytes };
+    }
 
     pub fn inspect(self: *@This(), reader: *std.Io.Reader, witness: []const u8) !void {
-        try self.checkpoint.verifyTransfer(self.group, self.input.index, self.input.term, reader, witness, self.input.max_bytes);
+        try self.checkpoint.verifyTransfer(self.group, self.index, self.term, reader, witness, self.max_bytes);
     }
 };
+
+/// A checksummed Raft container has no authenticated WAL owner. Its sealed
+/// transfer authenticates the group and materialization under a separate key.
+pub const InnerInput = struct {
+    path: []const u8,
+    group: u64,
+    index: u64,
+    term: u64,
+    max_bytes: u64,
+    transfer: Transfer,
+};
+
+pub fn verifyInner(a: A, io: std.Io, input: InnerInput) ![]u8 {
+    if (input.group == 0 or input.index == 0 or input.term == 0 or input.max_bytes == 0) return error.InvalidArguments;
+    var checkpoint = try apply_snapshot.RetainedCheckpoint.beginRaftTransfer(a, io, input.transfer);
+    defer checkpoint.deinit();
+    const source = try snapshot_files.Published.openFile(io, .cwd(), input.path, input.max_bytes, error.InvalidSnapshot);
+    defer source.file.close(io);
+    var inspection = TransferInspection.init(&checkpoint, input.group, input);
+    const result = try payload_store.inspectClearTransfer(a, io, source.file, input.index, input.term, &inspection);
+    const keys = try checkpoint.report(false) orelse return error.InvalidSnapshot;
+    if (keys.index != result.receipt.identity.index) return error.SnapshotPayloadIdentityMismatch;
+    if (keys.witness_key_id == null or keys.primary_key_id == null or checkpoint.nativeReturn() != null) return error.InvalidSnapshot;
+    try source.requireCurrent(io, .cwd());
+
+    // A distinct report prevents a transfer-only audit from being consumed
+    // as evidence for a protected journal or its wrapping-key retirement.
+    return std.json.Stringify.valueAlloc(a, .{
+        .format = "raft_snapshot_transfer",
+        .outer_protected = false,
+        .group = input.group,
+        .index = result.receipt.identity.index,
+        .term = result.receipt.identity.term,
+        .size_bytes = source.before.size,
+        .sha256 = std.fmt.bytesToHex(result.sha256, .lower),
+        .digest = std.fmt.bytesToHex(result.receipt.digest, .lower),
+        .transfer_scope = keys.transfer_scope,
+        .transfer_ciphers = keys.transfer_ciphers,
+        .transfer_dependencies = keys.transfer_dependencies,
+        .transfer_materialization = keys.transfer_materialization,
+        .payload_key_id = keys.payload_key_id,
+        .witness_key_id = keys.witness_key_id,
+        .primary_key_id = keys.primary_key_id,
+        .frozen_key_id = keys.frozen_key_id,
+    }, .{});
+}
 
 pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     var checkpoint = try apply_snapshot.RetainedCheckpoint.begin(a, io, .raft, .{
@@ -98,11 +152,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     defer checkpoint.deinit();
     var inspection: TransferInspection = undefined;
     const inspector: ?*TransferInspection = if (input.transfer != null) blk: {
-        inspection = .{
-            .group = (try RaftOwner.parse(input.owner)).group,
-            .checkpoint = &checkpoint,
-            .input = input,
-        };
+        inspection = TransferInspection.init(&checkpoint, (try RaftOwner.parse(input.owner)).group, input);
         break :blk &inspection;
     } else null;
     const current: encrypted.Config = .{ .owner = input.owner, .keyring_path = input.keyring };
@@ -112,7 +162,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         defer file.close(io);
         const verified = try encrypted.verifyInspected(a, io, file, input.index, input.term, current, inspector);
         try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        return encode(a, input, &verified, before.size, try checkpoint.report(false));
+        return encode(a, input, &verified, before.size, try checkpoint.report(false), checkpoint.nativeReturn());
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -124,7 +174,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     const base = if (retained) std.fs.path.dirname(parent) orelse return error.InvalidSnapshot else parent;
     if (!std.mem.eql(u8, std.fs.path.basename(base), "snapshots")) return error.InvalidSnapshot;
     if (retained) {
-        if (!@import("snapshot_payload_store.zig").isRetainedPayloadName(name)) return error.InvalidSnapshotRetention;
+        if (!payload_store.isRetainedPayloadName(name)) return error.InvalidSnapshotRetention;
     } else {
         var buf: [64]u8 = undefined;
         const expected = try std.fmt.bufPrint(&buf, "state-{d}-{d}.snap", .{ input.index, input.term });
@@ -183,5 +233,5 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
     try requireSameFile(installed, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-    return encode(a, input, &result, installed.size, try checkpoint.report(result.changed));
+    return encode(a, input, &result, installed.size, try checkpoint.report(result.changed), checkpoint.nativeReturn());
 }

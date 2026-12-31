@@ -968,7 +968,39 @@ def workload_mismatches(manifest, arm, metrics):
         )
     ):
         mismatches.append("revision_progress")
+    if manifest["size"] == "release" and not verified_read_probes(metrics, rounds):
+        mismatches.append("read_probes")
     return mismatches
+
+
+def verified_read_probes(metrics, rounds):
+    """Recheck the raw pre-write, post-write and changed-row evidence on replay."""
+    receipts = metrics.get("sentinel_receipts")
+    if (
+        metrics.get("initial") != "ok"
+        or metrics.get("final") != ["ok", "ok"]
+        or metrics.get("sentinel") != ["ok", "ok"]
+        or type(rounds) is not int
+        or rounds <= 0
+        or not isinstance(receipts, list)
+        or len(receipts) != 1
+        or not isinstance(receipts[0], dict)
+    ):
+        return False
+    # A 202 is only acceptable after confirm_batch has checked visibility.
+    # This unmeasured receipt never counts toward full_index commit latency.
+    receipt = receipts[0]
+    ack, end = receipt.get("ack_ns"), receipt.get("confirmed_ns")
+    return (
+        type(receipt.get("batch")) is int
+        and receipt["batch"] == rounds + 1
+        and type(receipt.get("rows")) is int
+        and receipt["rows"] == 1
+        and receipt.get("status") in ("committed", "committed_pending")
+        and type(ack) is int
+        and type(end) is int
+        and 0 < ack <= end
+    )
 
 
 def covered_metrics(run):
@@ -988,6 +1020,10 @@ def covered_metrics(run):
         or metrics.get("outcomes") != {"ok": reads}
         or not writes
         or metrics.get("batches") != writes
+        or (
+            metrics.get("size") == "release"
+            and not verified_read_probes(metrics, writes)
+        )
     ):
         return set()
 
@@ -1319,6 +1355,25 @@ def main():
         pending.write_text(json.dumps(manifest, indent=2))
         pending.replace(output / "manifest.json")
 
+    def verify_baseline(index, phase):
+        # A fetch in another worktree can move origin/main without changing
+        # either detached checkout. Keep the original pin and any finished runs.
+        if not args.native_main:
+            return True
+        try:
+            actual = remote_commit(args.base_ref)
+        except (OSError, subprocess.CalledProcessError):
+            actual = None
+        if actual == base:
+            return True
+        mismatch = dict(
+            ref=args.base_ref, expected=base, actual=actual, index=index, phase=phase
+        )
+        print("Native baseline changed or unavailable", mismatch, flush=True)
+        manifest["baseline_mismatch"] = mismatch
+        save()
+        return False
+
     def verify_executable(arm, index, phase):
         # A long build or idle wait can separate the install from a measured
         # run by hours. Check outside the timed region, including mirrored runs.
@@ -1519,6 +1574,8 @@ def main():
             break
         if not verify_executable(arm, index, "before"):
             return 1
+        if not verify_baseline(index, "before"):
+            return 1
         progress = dest / f"{index}.progress.json"
         # The first fixture callback runs only after both servers start.
         progress.write_text(
@@ -1693,6 +1750,8 @@ def main():
             )
         manifest["runs"].append(run)
         manifest["comparison_coverage"] = comparison_coverage(manifest["runs"], order)
+        if not verify_baseline(index, "after"):
+            return 1
         save()
         if termination == "measurement_interrupted":
             break
@@ -1707,8 +1766,10 @@ def main():
     # A control can finish the workload and still return a torn result.
     # Never count that as a passing comparison or use it to claim a speedup.
     manifest["measured_all_arms"] = len(manifest["runs"]) == len(order) and all(
-        not r.get("workload_mismatches")
-        and "outcomes" in r.get("metrics", {})
+        r.get("exit_code") == 0
+        and not r.get("workload_mismatches")
+        and r.get("metrics", {}).get("workload_verified") is True
+        and "outcomes" in r["metrics"]
         and r["metrics"]["batches"] == r["metrics"]["requested"]
         for r in manifest["runs"]
     )

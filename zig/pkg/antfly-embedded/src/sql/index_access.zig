@@ -21,11 +21,21 @@ const catalog = @import("catalog.zig");
 const native = @import("../storage/relational_index.zig");
 const Budget = @import("memory_budget.zig");
 const Allocator = std.mem.Allocator;
+const Comparison = @import("ast.zig").Comparison;
 /// A statement-local comparison on a public text column. Its operand came
 /// directly from the query or its parameter frame, never from a stored row.
-pub const JoinTerm = struct { column: []const u8, op: @import("ast.zig").Comparison, key: []const u8 };
+pub const JoinTerm = struct {
+    column: []const u8,
+    op: Comparison,
+    key: []const u8,
+    /// An additional necessary restriction, carried with the lower endpoint
+    /// so it follows exactly the same public equality edges as the span.
+    alternatives: []const []const u8 = &.{},
+};
 pub const Control = struct {
     include_conditions: bool = false,
+    /// Applies to every owner in a managed statement, including native ones.
+    public_operands_only: bool = false,
     /// Optional planner scratch owned by the same region as the access facts.
     join_terms: ?*std.ArrayList(JoinTerm) = null,
     null_extended_columns: []const bool = &.{},
@@ -91,6 +101,11 @@ fn classify(a: Allocator, program: *const scalar.Program) ![]const bool {
 }
 
 pub const Prepared = struct {
+    /// Every leaf produced either a direct public condition or an
+    /// exact primary interval. Only the bind that installed both may
+    /// use this result to stop materialization early.
+    complete_public_conditions: bool = false,
+    primary_interval: bool = false,
     equalities: []const native.ExpressionEqualityHint = &.{},
     conditions: []const catalog.Condition = &.{},
     primary_key: ?[]const u8 = null,
@@ -143,6 +158,8 @@ const Preparation = struct {
     constants: []const bool,
     nullable: []const bool,
     state: State,
+    complete_public_conditions: bool = true,
+    primary_intervals: usize = 0,
     hints: std.ArrayList(native.ExpressionEqualityHint) = .empty,
     conditions: std.ArrayList(catalog.Condition) = .empty,
     primary_key: ?[]const u8 = null,
@@ -178,22 +195,44 @@ const Preparation = struct {
         };
     }
 
+    fn losslessIntegerCast(source: scalar.Type, target: scalar.Type) bool {
+        if (source.kind != .integer or target.kind != .integer) return false;
+        const from = canonicalElement(.integer, source.element_type) orelse return false;
+        const to = canonicalElement(.integer, target.element_type) orelse return false;
+        const casts = @import("builtin_cast.zig");
+        return casts.integral(from) and casts.integral(to) and (casts.commonNumeric(from, to) catch return false) == to;
+    }
+
     fn explicitOperand(self: *const @This(), root: u32) bool {
         const value = self.program.instructions[root];
         switch (value.operation) {
             .literal, .parameter => return true,
             .cast => |cast| {
-                // The binder may wrap a text parameter to give both sides
-                // the same text type. Admit only this identity operation.
-                if (cast.operand >= root or cast.type != .string or canonicalElement(cast.type, cast.element_type) != .text or
-                    cast.domain_check or cast.domain_source or cast.enum_view != null or value.type.domain_binding != null) return false;
+                // Only identity text/boolean casts and lossless integer promotion
+                // preserve a public input. Never unwrap computed operands.
+                if (cast.operand >= root or cast.domain_check or cast.domain_source or
+                    cast.enum_view != null or cast.numeric_modifier != null or
+                    value.type.kind != cast.type or value.type.domain_binding != null or
+                    value.type.enum_view != null or value.type.enum_reference != null or
+                    canonicalElement(cast.type, value.type.element_type) != canonicalElement(cast.type, cast.element_type)) return false;
                 const source = self.program.instructions[cast.operand];
-                return (source.operation == .parameter or source.operation == .literal) and
-                    source.type.kind == .string and canonicalElement(.string, source.type.element_type) == .text and
-                    source.type.domain_binding == null and source.type.enum_view == null and source.type.enum_reference == null;
+                if ((source.operation != .parameter and source.operation != .literal) or
+                    source.type.domain_binding != null or source.type.enum_view != null or source.type.enum_reference != null) return false;
+                return losslessIntegerCast(source.type, value.type) or
+                    (cast.type == .boolean and canonicalElement(.boolean, cast.element_type) == .boolean and
+                        source.type.kind == .boolean and canonicalElement(.boolean, source.type.element_type) == .boolean) or
+                    (cast.type == .string and canonicalElement(.string, cast.element_type) == .text and
+                        source.type.kind == .string and canonicalElement(.string, source.type.element_type) == .text);
             },
             else => return false,
         }
+    }
+
+    fn joinComparison(op: catalog.Condition.Op) Comparison {
+        return switch (op) {
+            inline .eq, .lt, .lte, .gt, .gte => |tag| @field(Comparison, @tagName(tag)),
+            else => unreachable,
+        };
     }
 
     fn key(self: *@This(), root: u32, key_root: u32, value_root: u32, op: catalog.Condition.Op) !void {
@@ -202,13 +241,14 @@ const Preparation = struct {
         const direct = if (self.state.control.include_conditions and self.conditions.items.len < 256) self.directColumn(key_root) else null;
         if (direct == null and (self.schema == null or op != .eq or self.hints.items.len == 256)) return;
         // Never export a computed result (e.g. a decryption function) as
-        // an operand to a managed owner. The coordinator keeps the residual.
+        // an operand to any owner in a managed join. Check before evaluating
+        // the value, including for expression-index and primary-key hints.
         const explicit = self.explicitOperand(value_root);
+        if (!explicit and (self.table.managed_relational != null or self.state.control.public_operands_only)) return;
         if (direct) |column| if (std.mem.eql(u8, column.name, "_id")) {
             if (self.primary_key != null or op == .neq) return;
             if (op != .eq and (!explicit or self.state.control.join_terms == null)) return;
         };
-        if (self.table.managed_relational != null and !explicit) return;
         try State.poll(&self.state);
         var budget: Budget = .{ .backing = self.backing, .limit = temporaryLimit(self.backing) };
         var scratch = std.heap.ArenaAllocator.init(budget.allocator());
@@ -232,8 +272,7 @@ const Preparation = struct {
         const source_type = self.program.instructions[value_root].type;
         if (type_.kind != source_type.kind or type_.kind == null or canonicalElement(type_.kind.?, type_.element_type) != canonicalElement(source_type.kind.?, source_type.element_type)) {
             const unknown_text_literal = type_.kind == .string and source_type.kind == .string and source_type.element_type == null and self.program.instructions[value_root].operation == .literal;
-            const casts = @import("builtin_cast.zig");
-            const integral_widening = type_.kind == .integer and source_type.kind == .integer and type_.element_type != null and source_type.element_type != null and casts.integral(type_.element_type.?) and casts.integral(source_type.element_type.?) and (try casts.commonNumeric(type_.element_type.?, source_type.element_type.?)) == type_.element_type.?;
+            const integral_widening = losslessIntegerCast(source_type, type_);
             if (!unknown_text_literal and !integral_widening and !(type_.kind == .number and type_.element_type == .numeric and source_type.kind == .integer)) return;
         }
         if (!(self.rejectsNull(a, root, key_root) catch |err| {
@@ -274,11 +313,8 @@ const Preparation = struct {
                 if (terms.items.len < 256 and explicit and op != .neq and column.type == .string and
                     owned == .string and validJoinKey(owned.string))
                 {
-                    const comparison: @import("ast.zig").Comparison = switch (op) {
-                        inline .eq, .lt, .lte, .gt, .gte => |tag| @field(@import("ast.zig").Comparison, @tagName(tag)),
-                        else => unreachable,
-                    };
-                    try terms.append(self.output, .{ .column = column.name, .op = comparison, .key = owned.string });
+                    try terms.append(self.output, .{ .column = column.name, .op = joinComparison(op), .key = owned.string });
+                    if (op != .eq and std.mem.eql(u8, column.name, "_id")) self.primary_intervals += 1;
                 }
             }
             if (std.mem.eql(u8, column.name, "_id")) {
@@ -295,10 +331,59 @@ const Preparation = struct {
             std.mem.indexOfScalar(u8, text, 0) == null and std.unicode.utf8ValidateSlice(text);
     }
 
-    const max_join_alternatives = 256;
+    const max_join_alternatives = catalog.Scan.max_managed_primary_keys;
 
-    // An OR can use the IN span only if *every* branch is an equality
-    // on the same bound ordinal. Equal names on two aliases do not count.
+    fn sortedAlternatives(self: *@This(), keys: [][]const u8) ![]const []const u8 {
+        // SQL terms outlive this evaluation's temporary parameter storage.
+        const distinct = catalog.Scan.ManagedPrimaryBounds.sortedAlternatives(keys);
+        const result = try self.output.alloc([]const u8, distinct.len);
+        for (result, distinct) |*slot, item| slot.* = try self.output.dupe(u8, item);
+        return result;
+    }
+
+    const JoinEquality = struct { operand: u32, value: u32 };
+
+    // A true conjunction requires both operands. Look only through AND
+    // nodes for a necessary public equality, never through NOT or another
+    // disjunction. Leave all guards (including protected ones) in SQL.
+    fn requiredEquality(self: *@This(), branch: u32, operand: ?u32, scratch: []u32, budget: *usize) !?JoinEquality {
+        const instructions = self.program.instructions;
+        scratch[0] = branch;
+        var remaining: usize = 1;
+        while (remaining != 0) {
+            remaining -= 1;
+            const current = scratch[remaining];
+            const operation = instructions[current].operation;
+            if (operation != .binary) continue;
+            const part = operation.binary;
+            if (part.left >= current or part.right >= current) return error.InvalidSqlProgram;
+            if (part.op == .@"and") {
+                if (budget.* == 0 or remaining + 2 > scratch.len) return null;
+                budget.* -= 1;
+                try State.poll(&self.state);
+                scratch[remaining] = part.right;
+                scratch[remaining + 1] = part.left;
+                remaining += 2;
+                continue;
+            }
+            if (part.op != .eq) continue;
+            const key_root = if (instructions[part.left].operation == .column) part.left else part.right;
+            if (instructions[key_root].operation != .column) continue;
+            const value = if (key_root == part.left) part.right else part.left;
+            if (!self.explicitOperand(value)) continue;
+            if (operand) |first| {
+                if (instructions[first].operation.column != instructions[key_root].operation.column) continue;
+            } else {
+                const column = self.directColumn(key_root) orelse continue;
+                if (column.type != .string or column.domain_view != null or column.enum_view != null) continue;
+            }
+            return .{ .operand = key_root, .value = value };
+        }
+        return null;
+    }
+
+    // Every OR branch must imply an equality on the same bound ordinal.
+    // Equal names on two aliases do not count.
     fn joinDisjunction(self: *@This(), root: u32) !void {
         const terms = self.state.control.join_terms orelse return;
         if (terms.items.len > 254) return;
@@ -306,6 +391,7 @@ const Preparation = struct {
         var pending: [max_join_alternatives]u32 = undefined;
         var values: [max_join_alternatives]u32 = undefined;
         var operand: ?u32 = null;
+        var guard_budget: usize = max_join_alternatives;
         var count: usize = 0;
         var remaining: usize = 1;
         pending[0] = root;
@@ -325,39 +411,78 @@ const Preparation = struct {
                 remaining += 2;
                 continue;
             }
-            if (part.op != .eq) return;
-            const key_root = if (instructions[part.left].operation == .column) part.left else part.right;
-            if (instructions[key_root].operation != .column) return;
-            if (operand) |first| {
-                if (instructions[first].operation.column != instructions[key_root].operation.column) return;
-            } else operand = key_root;
-            values[count] = if (key_root == part.left) part.right else part.left;
+            // Reuse the just-popped slot and free tail of the pending
+            // stack. Exhaustion discards the whole span before publication.
+            const term = try self.requiredEquality(current, operand, pending[remaining..], &guard_budget) orelse return;
+            operand = term.operand;
+            values[count] = term.value;
             count += 1;
         }
         try self.joinSpan(root, operand orelse return, values[0..count], .alternatives);
     }
 
     // Never evaluate a row-dependent expression for a remote range hint.
-    // A SQL NULL is distinct from an unsupported operand in an IN list.
-    fn joinText(self: *@This(), root: u32, item: u32, temporary: Allocator, budget: *Budget) !?scalar.Datum {
+    // Keep typed invocation values and checkpoint errors on the same path
+    // for pattern text, slice widths and field positions.
+    fn joinArgument(self: *@This(), root: u32, item: u32, temporary: Allocator, budget: *Budget, comptime kind: @import("ast.zig").ColumnType) !?scalar.Datum {
         try State.poll(&self.state);
         if (item >= root) return error.InvalidSqlProgram;
         if (!self.explicitOperand(item)) return null;
         const type_ = self.program.instructions[item].type;
         if (type_.domain_binding != null or type_.enum_view != null or type_.enum_reference != null) return null;
-        if (type_.kind != null and (type_.kind != .string or canonicalElement(.string, type_.element_type) != .text)) return null;
+        if (type_.kind != null and type_.kind != kind) return null;
+        if (kind == .string and type_.kind != null and canonicalElement(.string, type_.element_type) != .text) return null;
         const value = self.program.evaluateInstructionWithLimits(temporary, item, self.parameters, self.limits()) catch |err| {
             try self.state.optional(err, budget);
             return null;
         };
-        if (!value.sql_null and value.value != .string) return null;
+        // A SQL NULL is distinct from an unsupported operand in an IN list.
+        if (!value.sql_null) switch (kind) {
+            .integer => if (value.value != .integer) return null,
+            .string => if (value.value != .string) return null,
+            else => @compileError("unsupported join argument"),
+        };
         return value;
     }
 
-    const JoinMatch = union(enum) { alternatives, starts_with, like, escaped: u32 };
+    fn joinInteger(self: *@This(), root: u32, item: u32, temporary: Allocator, budget: *Budget) !?i64 {
+        const value = (try self.joinArgument(root, item, temporary, budget, .integer)) orelse return null;
+        if (value.sql_null) return null;
+        return value.value.integer;
+    }
+
+    const JoinMatch = union(enum) {
+        alternatives,
+        starts_with,
+        like,
+        escaped: u32,
+        position: u32,
+        component: struct { delimiter: u32, field: u32 },
+        slice: struct { start: ?u32 = null, width: u32, comparison: Comparison },
+    };
+
+    // A comparison on the first part of a public column implies a bound on
+    // the original column, even if the joined managed key is on another scan.
+    // Never evaluate the function or transfer a computed join key.
+    fn joinPrefixComparison(self: *@This(), root: u32, operand: u32, value: u32, comparison: Comparison) !void {
+        if (operand >= root or value >= root) return error.InvalidSqlProgram;
+        const op = self.program.instructions[operand].operation;
+        if (op != .call or op.call.routine != null) return;
+        const args = op.call.args;
+        const match: JoinMatch = switch (op.call.function) {
+            .left => if (args.len == 2) .{ .slice = .{ .width = args[1], .comparison = comparison } } else return,
+            .substring => if (args.len == 3) .{ .slice = .{ .start = args[1], .width = args[2], .comparison = comparison } } else return,
+            .split_part => if (args.len == 3 and comparison == .eq) .{ .component = .{ .delimiter = args[1], .field = args[2] } } else return,
+            .strpos => if (args.len == 2 and comparison == .eq) .{ .position = value } else return,
+            else => return,
+        };
+        for (args) |arg| if (arg >= operand) return error.InvalidSqlProgram;
+        const text = if (match == .position) args[1] else value;
+        return self.joinSpan(root, args[0], &.{text}, match);
+    }
 
     // All admitted predicates reject NULL, including outer-join padding.
-    // A prefix pattern is one operand, with a separately bound escape.
+    // Only explicit public text can contribute a point or prefix.
     // Keep gaps, pattern suffixes and SQL three-valued logic in the residual.
     fn joinSpan(self: *@This(), root: u32, operand: u32, values: []const u32, match: JoinMatch) !void {
         const terms = self.state.control.join_terms orelse return;
@@ -371,26 +496,58 @@ const Preparation = struct {
         var scratch = std.heap.ArenaAllocator.init(budget.allocator());
         defer scratch.deinit();
         var span: ?struct { low: []const u8, high: []const u8 } = null;
+        var alternatives: [max_join_alternatives][]const u8 = undefined;
+        var count: usize = 0;
         for (values) |item| {
-            const value = (try self.joinText(root, item, scratch.allocator(), &budget)) orelse return;
+            const value = (try self.joinArgument(root, item, scratch.allocator(), &budget, .string)) orelse return;
             if (value.sql_null) continue;
             if (!validJoinKey(value.value.string)) return;
             // Plain text comparison in the scalar executor is bytewise.
             const key_ = value.value.string;
+            if (match == .alternatives) {
+                alternatives[count] = key_;
+                count += 1;
+            }
             if (span) |*keys| {
                 if (std.mem.order(u8, key_, keys.low) == .lt) keys.low = key_;
                 if (std.mem.order(u8, key_, keys.high) == .gt) keys.high = key_;
             } else span = .{ .low = key_, .high = key_ };
         }
         var keys = span orelse return;
+        const a = scratch.allocator();
+        const prefix = switch (match) {
+            .alternatives => false,
+            .starts_with, .like, .escaped => true,
+            .position => |position| blk: {
+                if ((try self.joinInteger(root, position, a, &budget)) != 1) return;
+                break :blk true;
+            },
+            .component => |component| blk: {
+                if ((try self.joinInteger(root, component.field, a, &budget)) != 1) return;
+                const delimiter = (try self.joinArgument(root, component.delimiter, a, &budget, .string)) orelse return;
+                if (delimiter.sql_null) return;
+                // split_part(text, '', 1) is the identity.
+                break :blk delimiter.value.string.len != 0;
+            },
+            .slice => |slice| blk: {
+                if (slice.start) |start| if ((try self.joinInteger(root, start, a, &budget)) != 1) return;
+                const width = (try self.joinInteger(root, slice.width, a, &budget)) orelse return;
+                if (width <= 0 or width > std.math.maxInt(i32)) return;
+                const characters = std.unicode.utf8CountCodepoints(keys.low) catch return;
+                if (characters > width) return;
+                // A shorter result means the input ended inside the slice.
+                // For < and >= the original key is already the endpoint.
+                break :blk characters == width and slice.comparison != .lt and slice.comparison != .gte;
+            },
+        };
         var inclusive = true;
-        if (match != .alternatives) {
+        if (prefix) {
             const escape: ?[]const u8 = switch (match) {
                 .alternatives => unreachable,
-                .starts_with => null,
+                .starts_with, .position, .component, .slice => null,
                 .like => "\\",
                 .escaped => |index| blk: {
-                    const value = (try self.joinText(root, index, scratch.allocator(), &budget)) orelse return;
+                    const value = (try self.joinArgument(root, index, scratch.allocator(), &budget, .string)) orelse return;
                     if (value.sql_null) return;
                     break :blk value.value.string;
                 },
@@ -405,13 +562,26 @@ const Preparation = struct {
             inclusive = upper.inclusive;
         }
         try State.poll(&self.state);
+        if (match == .slice and match.slice.comparison != .eq) {
+            // A full-width slice includes every extension of its prefix.
+            // Shift > and <= to the successor. Shorter comparisons already
+            // use the same order as a comparison against the entire key.
+            const comparison = match.slice.comparison;
+            try terms.append(self.output, .{
+                .column = column.name,
+                .op = if (!prefix) comparison else if (comparison == .gt) .gte else .lt,
+                .key = try self.output.dupe(u8, if (prefix) keys.high else keys.low),
+            });
+            return;
+        }
         const low = try self.output.dupe(u8, keys.low);
         if (inclusive and std.mem.eql(u8, low, keys.high)) {
             try terms.append(self.output, .{ .column = column.name, .op = .eq, .key = low });
         } else {
             const high = try self.output.dupe(u8, keys.high);
+            const sparse = if (count > 1) try self.sortedAlternatives(alternatives[0..count]) else &.{};
             try terms.appendSlice(self.output, &.{
-                .{ .column = column.name, .op = .gte, .key = low },
+                .{ .column = column.name, .op = .gte, .key = low, .alternatives = sparse },
                 .{ .column = column.name, .op = if (inclusive) .lte else .lt, .key = high },
             });
         }
@@ -420,6 +590,34 @@ const Preparation = struct {
     fn walk(self: *@This(), root: u32, depth: usize) !void {
         if (depth >= 128 or root >= self.program.instructions.len) return error.InvalidSqlProgram;
         try State.poll(&self.state);
+        const instruction = self.program.instructions[root];
+        if (instruction.operation == .binary and instruction.operation.binary.op == .@"and") {
+            try self.walk(instruction.operation.binary.left, depth + 1);
+            return self.walk(instruction.operation.binary.right, depth + 1);
+        }
+        const before = self.conditions.items.len;
+        const intervals = self.primary_intervals;
+        try self.prepareLeaf(root);
+        // Only these comparisons can fully discharge a SQL WHERE leaf.
+        // Hints from OR, prefix and IN terms may include additional rows.
+        const exact_form = switch (instruction.operation) {
+            .column => instruction.type.kind == .boolean,
+            .unary => |part| switch (part.op) {
+                .is_null, .is_not_null, .is_true, .is_false, .not => true,
+                else => false,
+            },
+            .binary => |part| switch (part.op) {
+                .eq, .neq, .lt, .lte, .gt, .gte => true,
+                else => false,
+            },
+            else => false,
+        };
+        const added = self.conditions.items.len - before + (self.primary_intervals - intervals);
+        if (!exact_form or added != 1)
+            self.complete_public_conditions = false;
+    }
+
+    fn prepareLeaf(self: *@This(), root: u32) !void {
         const instruction = self.program.instructions[root];
         if (instruction.operation == .column and instruction.type.kind == .boolean and self.state.control.include_conditions and self.conditions.items.len < 256) {
             if (self.directColumn(root)) |column| try self.conditions.append(self.output, .{ .column = column.name, .op = .eq, .value = .{ .bool = true } });
@@ -460,10 +658,6 @@ const Preparation = struct {
         const binary = instruction.operation.binary;
         if (binary.op == .like) return self.joinSpan(root, binary.left, &.{binary.right}, .like);
         if (binary.op == .@"or") return self.joinDisjunction(root);
-        if (binary.op == .@"and") {
-            try self.walk(binary.left, depth + 1);
-            return self.walk(binary.right, depth + 1);
-        }
         const op: catalog.Condition.Op = switch (binary.op) {
             .eq => .eq,
             .neq => .neq,
@@ -473,7 +667,6 @@ const Preparation = struct {
             .gte => .gte,
             else => return,
         };
-        try self.key(root, binary.left, binary.right, op);
         const reverse: catalog.Condition.Op = switch (op) {
             .lt => .gt,
             .lte => .gte,
@@ -481,6 +674,11 @@ const Preparation = struct {
             .gte => .lte,
             else => op,
         };
+        if (op != .neq and self.state.control.join_terms != null) {
+            try self.joinPrefixComparison(root, binary.left, binary.right, joinComparison(op));
+            try self.joinPrefixComparison(root, binary.right, binary.left, joinComparison(reverse));
+        }
+        try self.key(root, binary.left, binary.right, op);
         try self.key(root, binary.right, binary.left, reverse);
     }
 };
@@ -521,7 +719,15 @@ pub fn prepareAccess(output: Allocator, temporary: Allocator, table: catalog.Tab
     };
     var preparation: Preparation = .{ .output = output, .backing = temporary, .table = table, .columns = columns, .schema = schema, .program = program, .parameters = parameters, .constants = constants, .nullable = nullable, .state = state };
     try preparation.walk(program.root, 0);
-    return .{ .equalities = try preparation.hints.toOwnedSlice(output), .conditions = try preparation.conditions.toOwnedSlice(output), .primary_key = preparation.primary_key };
+    return .{
+        .complete_public_conditions = table.managed_relational != null and
+            control.public_operands_only and preparation.complete_public_conditions and
+            (preparation.conditions.items.len != 0 or preparation.primary_intervals != 0) and preparation.primary_key == null,
+        .primary_interval = preparation.primary_intervals != 0,
+        .equalities = try preparation.hints.toOwnedSlice(output),
+        .conditions = try preparation.conditions.toOwnedSlice(output),
+        .primary_key = preparation.primary_key,
+    };
 }
 
 pub fn prepareEqualities(output: Allocator, temporary: Allocator, table: catalog.Table, program: *const scalar.Program, columns: []const scalar.Column, parameters: []const std.json.Value, control: Control) ![]const native.ExpressionEqualityHint {
@@ -620,7 +826,10 @@ test "SQL relation access bounds equality alternatives and cancels before publis
     var balanced: []const u8 = "item='a'";
     for (0..8) |_| balanced = try std.fmt.allocPrint(owned, "({s} OR {s})", .{ balanced, balanced });
     const oversized = try std.fmt.allocPrint(owned, "{s} OR item='z'", .{balanced});
-    for ([_][]const u8{ balanced, oversized, "item='a' OR other='z'", "item='a' OR item=other" }, 0..) |source, i| {
+    var guards: []const u8 = "other>'a'";
+    for (0..8) |_| guards = try std.fmt.allocPrint(owned, "({s} AND {s})", .{ guards, guards });
+    const over_budget = try std.fmt.allocPrint(owned, "item='a' OR ({s} AND other>'b' AND item='z')", .{guards});
+    for ([_][]const u8{ balanced, oversized, over_budget, "item='a' OR other='z'", "item='a' OR item=other" }, 0..) |source, i| {
         var parsed = try compiler.compileScalar(a, source, .{});
         defer parsed.deinit();
         var program = try scalar.bindExpected(a, parsed.expression, &columns, &.{}, .boolean, .{});
@@ -654,6 +863,49 @@ test "SQL relation access bounds equality alternatives and cancels before publis
         canceled.ptr = &cancel;
         canceled.checkpoint = Cancel.check;
         try std.testing.expectError(error.SqlQueryCanceled, prepareAccess(owned, a, table, &program, &columns, &.{}, canceled));
+        try std.testing.expectEqual(0, terms.items.len);
+    }
+}
+
+test "SQL relation access cancels public prefix planning before publishing either bound" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const columns = [_]scalar.Column{.{ .name = "item", .type = .string, .element_type = .text }};
+    const table: catalog.Table = .{
+        .id = 1,
+        .physical_name = "items",
+        .schema_version = 1,
+        .storage_mode = .document,
+        .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+        .columns = &.{.{ .name = "item", .path = "item", .type = .string, .element_type = .text }},
+    };
+    var parsed = try @import("compiler.zig").compileScalar(a, "substring(item, 1, 2)='ab'", .{});
+    defer parsed.deinit();
+    var program = try scalar.bindExpected(a, parsed.expression, &columns, &.{}, .boolean, .{});
+    defer program.deinit();
+    const Cancel = struct {
+        polls: usize = 0,
+        stop: usize = 0,
+
+        fn check(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.polls += 1;
+            if (self.polls == self.stop) return error.SqlQueryCanceled;
+        }
+    };
+    var terms: std.ArrayList(JoinTerm) = .empty;
+    var cancel: Cancel = .{};
+    const control: Control = .{ .include_conditions = true, .join_terms = &terms, .ptr = &cancel, .checkpoint = Cancel.check };
+    _ = try prepareAccess(owned, a, table, &program, &columns, &.{}, control);
+    try std.testing.expectEqual(2, terms.items.len);
+    const polls = cancel.polls;
+    try std.testing.expect(polls > 0);
+    terms.clearRetainingCapacity();
+    for (1..polls + 1) |cut| {
+        cancel = .{ .stop = cut };
+        try std.testing.expectError(error.SqlQueryCanceled, prepareAccess(owned, a, table, &program, &columns, &.{}, control));
         try std.testing.expectEqual(0, terms.items.len);
     }
 }
