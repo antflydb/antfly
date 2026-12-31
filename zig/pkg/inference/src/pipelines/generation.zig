@@ -5921,7 +5921,16 @@ pub const NativeGenerationPipeline = struct {
         if (state.total_tokens != start or state.kvView() == null) return error.InvalidSpeculativeState;
         errdefer decoder.abortSuffix(state, start) catch platform.inference_process_supervisor.restartWorker();
         @memcpy(tokens[start..][0..proposal.len], proposal);
-        const verification = try decoder.verifyTarget(tokens, start + proposal.len, proposal.len, state, true);
+        // A sequence on planned steps verifies its drafts as one planned
+        // forward of one-row steps (`planned_speculation.verifyHostDrafts`):
+        // each row's logits are the planned step's.
+        const verification: decoder_forward.Runtime.Verification = if (self.lookupVerifiesPlanned(state)) planned: {
+            try decoder.appendGenerated(state, proposal.len);
+            const plain = try self.plainKvState(state, start);
+            plain.drain(&self.cb);
+            const values = try planned_speculation.verifyHostDrafts(plain.plan, &self.cb, self.allocator, &self.gpt_config, &plain.cache, tokens[start - 1 .. start + proposal.len], start - 1);
+            break :planned .{ .logits = .{ .allocator = self.allocator, .values = values, .query_rows = proposal.len + 1, .vocabulary_size = self.gpt_config.vocab_size } };
+        } else try decoder.verifyTarget(tokens, start + proposal.len, proposal.len, state, true);
         stats.rounds += 1;
         var penalties = SamplingPenaltyState.init(false);
         const bonus = shouldAcceptSpeculativeBonus(true, proposal.len, remaining);
@@ -5947,6 +5956,13 @@ pub const NativeGenerationPipeline = struct {
             stats.adaptive_fallbacks += 1;
         }
         return .{ .end = start + result.accepted, .matched_end = start + result.matched_drafts, .eos = result.hit_eos, .bonus = result.had_bonus };
+    }
+
+    /// Whether a prompt-lookup round verifies through planned steps: a
+    /// native sequence whose ordinary steps are planned.
+    fn lookupVerifiesPlanned(self: *const NativeGenerationPipeline, state: *const NativeDecodeState) bool {
+        return self.cb.kind() == .native and self.plainKvEnabled() and !self.compiledWholeModel() and state.kv_manager != null and
+            state.sequence_id != null and state.pool_id != null and self.gpt_config.family != .qwen3_5;
     }
 
     /// Standard autoregressive decode loop: generate one token at a time
@@ -5989,7 +6005,9 @@ pub const NativeGenerationPipeline = struct {
         // whole-model prefill does not fill (that runtime keeps its own).
         // Planned steps can leave a successor in flight. A lookup round
         // must own the next write and any rollback of its pages exclusively.
-        const plain_kv = lookup_stats == null and self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
+        // A native prompt-lookup request takes planned steps between its
+        // rounds, which verify through them too (`lookupVerifiesPlanned`).
+        const plain_kv = (lookup_stats == null or self.lookupVerifiesPlanned(decode_state)) and self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
             decode_state.sequence_id != null and decode_state.pool_id != null;
         if (plan_mod.stats_requested()) std.log.info("plain kv: decode {s} (serves={} enabled={} whole_model={} paged={} lock={} scheduler={} lease={} io={})", .{
             if (plain_kv) "planned" else "unplanned",                                                              self.plannedStepServes(),    self.plainKvEnabled(),  self.compiledWholeModel(),
