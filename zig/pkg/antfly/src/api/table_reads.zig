@@ -40269,7 +40269,11 @@ fn implementationTests() type {
                 .query = .{ .match = .{ .field = "body", .text = "hello" } },
                 .limit = 5,
             };
-            try std.testing.expectError(error.NotLeader, source.source().query(alloc, "docs", query, .read_index));
+            // The exported query callback translates a lost leader to an
+            // unavailable query. It must neither admit the read nor retry stale.
+            try std.testing.expectEqual(@as(usize, 1), barrier.count);
+            try std.testing.expectError(error.DistributedQueryUnavailable, source.source().query(alloc, "docs", query, .read_index));
+            try std.testing.expectEqual(@as(usize, 2), barrier.count);
             try std.testing.expectEqual(@as(usize, 1), reads.begins);
             var response = (try source.source().query(alloc, "docs", query, .stale)).?;
             defer response.deinit(alloc);
