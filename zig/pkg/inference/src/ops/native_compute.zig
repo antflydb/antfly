@@ -27261,14 +27261,17 @@ fn Q4Q5KRawFormat(comptime high_bit: bool) type {
 
         inline fn fold(acc: f32, block: *const [block_bytes]u8, x: *const [292]u8) f32 {
             const sm = scaleMins(block[4..16]);
-            var sumi: i32 = 0;
+            // Scaled sub-block dots stay in lanes and reduce once per block:
+            // integer sums, so the same value as a reduction per sub-block.
+            var scaled: I32x4 = @splat(0);
             var summ: i32 = 0;
             inline for (0..8) |s| {
                 var dot: I32x4 = @splat(0);
                 inline for (0..2) |half| dot = kRawDot16(dot, x[4 + s * 32 + half * 16 ..][0..16].*, values(block, s, half));
-                sumi += sm.sc[s] * @reduce(.Add, dot);
+                scaled += dot * @as(I32x4, @splat(sm.sc[s]));
                 summ += sm.m[s] * bsum32(x, s);
             }
+            const sumi = @reduce(.Add, scaled);
             const dx = readF32Le(x[0..4]);
             const folded = @mulAdd(f32, -(dx * decodeFp16Le(block[2], block[3])), @floatFromInt(summ), acc);
             return @mulAdd(f32, dx * decodeFp16Le(block[0], block[1]), @floatFromInt(sumi), folded);
@@ -27359,11 +27362,14 @@ const Q6KRawFormat = struct {
     }
 
     inline fn fold(acc: f32, block: *const [210]u8, x: *const [292]u8) f32 {
-        var sumi: i32 = 0;
+        // Scaled sub-block dots stay in lanes and reduce once per block
+        // (integer sums: the same value as a reduction per sub-block).
+        var scaled: I32x4 = @splat(0);
         inline for (0..16) |j| {
             const dot = kRawDot16(@splat(0), x[4 + j * 16 ..][0..16].*, values(block, j));
-            sumi += scale(block, j) * @reduce(.Add, dot);
+            scaled += dot * @as(I32x4, @splat(scale(block, j)));
         }
+        const sumi = @reduce(.Add, scaled);
         const dx = readF32Le(x[0..4]);
         return @mulAdd(f32, dx * decodeFp16Le(block[208], block[209]), @floatFromInt(sumi), acc);
     }
@@ -27414,7 +27420,23 @@ fn KRawQ8K(comptime F: type) type {
             const x_bytes = row_blocks * k_raw_q8_block_bytes;
             for (0..rows) |r| {
                 const x_row = q_input[r * x_bytes ..][0..x_bytes];
-                for (first..end) |o| {
+                var o = first;
+                // Two columns at once: independent chains in flight, each
+                // column's arithmetic unchanged.
+                while (o + 2 <= end) : (o += 2) {
+                    const w0 = raw[o * row_bytes ..][0..row_bytes];
+                    const w1 = raw[(o + 1) * row_bytes ..][0..row_bytes];
+                    var acc0: f32 = 0;
+                    var acc1: f32 = 0;
+                    for (0..row_blocks) |b| {
+                        const xb = x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes];
+                        acc0 = F.fold(acc0, w0[b * bb ..][0..bb], xb);
+                        acc1 = F.fold(acc1, w1[b * bb ..][0..bb], xb);
+                    }
+                    output[r * out_dim + o] = acc0;
+                    output[r * out_dim + o + 1] = acc1;
+                }
+                while (o < end) : (o += 1) {
                     const w_row = raw[o * row_bytes ..][0..row_bytes];
                     var acc: f32 = 0;
                     for (0..row_blocks) |b| acc = F.fold(acc, w_row[b * bb ..][0..bb], x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
