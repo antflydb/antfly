@@ -11404,8 +11404,9 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
         indexes.check.side_effect = ValueError("failed index read")
     reads = Mock()
     monkeypatch.setattr(voter.backup, "_assert_group_local_rows", reads)
+    migration = voter.Migration(None, None, controller=tmp_path / "controller")
     with outcome:
-        voter.Migration(None, None)._stop_for_rewrap(
+        migration._stop_for_rewrap(
             target, topology, rows, 1, indexes, controller, [b"private marker"]
         )
     original.kill.assert_called_once()

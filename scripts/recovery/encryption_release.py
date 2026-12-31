@@ -230,7 +230,7 @@ def _controller_takeover(report, pins):
         contract.TAKEOVER_NODES,
         "replica_takeovers",
     )
-    _require_volumes(report, contract.TAKEOVER_NODES)
+    _require_volumes(report, contract.TAKEOVER_NODES, remounted=True)
     contract.validate_takeovers(report["replica_takeovers"])
 
 

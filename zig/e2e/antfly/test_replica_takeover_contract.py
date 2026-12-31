@@ -16,10 +16,65 @@
 """Offline checks for the Raft and QuePaxa takeover observations."""
 
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 
 import replica_takeover as takeover
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_takeover_uses_one_independent_controller(tmp_path, monkeypatch, backend):
+    import test_replica_takeover as fixture
+
+    controller = tmp_path / "controller"
+    controller.mkdir()
+    inputs = tmp_path / "data" / "inputs"
+    inputs.mkdir(parents=True)
+    archive = inputs / "source.afe"
+    archive.write_bytes(b"offline fixture")
+    target = SimpleNamespace(
+        backend=backend,
+        data_node_ids=[4, 5, 6],
+        data_api_urls=["mock://data"],
+        fully_replicated_topology=lambda *a, **kw: (1, {10, 11, 12}),
+    )
+    operation = create_autospec(fixture.ReplicaOperation)
+    monkeypatch.setattr(fixture, "ReplicaOperation", operation)
+    monkeypatch.setattr(fixture, "take_over", lambda _: (None, None))
+    monkeypatch.setattr(fixture, "only_publication", lambda *_: {})
+    monkeypatch.setattr(
+        fixture.backup, "_assert_group_local_rows", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(fixture, "assert_index_rows", lambda *a, **kw: None)
+
+    # Stop before the live process shutdown. Both constructors above this
+    # boundary must bind to the same independently mounted operation slot.
+    class AtRelease(Exception):
+        pass
+
+    def observe(migration, cluster, topology):
+        assert cluster is target and migration.controller is controller
+        assert migration.cancelled_groups == {
+            node: set() for node in target.data_node_ids
+        }
+        raise AtRelease
+
+    monkeypatch.setattr(fixture.Migration, "wait_for_release", observe)
+    with pytest.raises(AtRelease):
+        fixture._recover(
+            target,
+            SimpleNamespace(post=None),
+            fixture.Workload("document"),
+            inputs,
+            None,
+            archive,
+            inputs / "ring",
+            None,
+            controller=controller,
+        )
+    operation.assert_called_once()
+    assert operation.call_args.kwargs["controller"] is controller
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])

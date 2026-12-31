@@ -324,6 +324,7 @@ def _migration_pins(row):
         if name != "retained-4":  # The detached copy shares the donor's IDs.
             yield "post-recovery stores", audit["store_ids_sha256"]
     if departure := row["post_recovery"].get("raft_departure"):
+        yield "cancelled owner plan", departure["cancelled_apply"]["plan_blake3"]
         for field in (
             "root_sha256",
             "data_sha256",
@@ -842,6 +843,7 @@ def _validate_recovered_voters(expect, row, backend):
             data_sha256=valid_nonempty_pin,
             wal_sha256=valid_nonempty_pin,
             session_sha256=valid_nonempty_pin,
+            cancelled_apply=lambda item: isinstance(item, dict),
         )
         groups = row["enrollment"]["groups"]
         _expect(
@@ -852,11 +854,34 @@ def _validate_recovered_voters(expect, row, backend):
             session_copies=lambda n: _positive(n) and n >= 2,
             session_inventory_sha256=valid_nonempty_pin,
         )
-        if canonical_json_sha256({key: departure[key] for key in binding}) != row[
-            "rewrap"
-        ]["raft_departure_sha256"] or departure["session_inventory_sha256"] in {
-            a["inventory_sha256"] for a in audits.values()
-        }:
+
+        def group_ids(values):
+            return (
+                type(values) is list
+                and all(_positive(group) and group < 1 << 63 for group in values)
+                and values == sorted(set(values))
+            )
+
+        _expect(
+            departure,
+            "cancelled_apply",
+            node=node,
+            plan_blake3=valid_nonempty_pin,
+            job_id=row["cancellation"]["job_id"],
+            revision=_positive,
+            groups=group_ids,
+            retained=group_ids,
+        )
+        private = departure["cancelled_apply"]
+        bound = canonical_json_sha256({key: departure[key] for key in binding})
+        if (
+            len(private["groups"]) != len(groups)
+            or set(private["groups"]).intersection(groups)
+            or not set(private["retained"]) <= set(private["groups"])
+            or bound != row["rewrap"]["raft_departure_sha256"]
+            or departure["session_inventory_sha256"]
+            in {a["inventory_sha256"] for a in audits.values()}
+        ):
             raise ValueError("mismatched post-recovery Raft departure")
 
 

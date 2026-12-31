@@ -606,6 +606,14 @@ def migration_evidence(name):
                 data_sha256=pin("data-6"),
                 wal_sha256=pin("wal-6"),
                 session_sha256=pin("session-6"),
+                cancelled_apply=dict(
+                    node=6,
+                    plan_blake3=pin("cancelled"),
+                    job_id=steps["cancellation"]["job_id"],
+                    revision=4,
+                    groups=[31, 32, 33],
+                    retained=[31, 33],
+                ),
             )
             steps["rewrap"]["raft_departure_sha256"] = canonical_json_sha256(departure)
             steps["post_recovery"]["raft_departure"] = dict(
@@ -835,7 +843,7 @@ def results(path, names, *, volume=False):
             )
         if volume:
             marker = "encrypted_checkpoint_volume"
-            if name in local.migration.NODES:
+            if name in local.migration.NODES or name in local.migration.TAKEOVER_NODES:
                 marker = "encrypted_migration_remount"
             elif name in local.ARCHIVE_REMOUNT_CASES:
                 marker = "encrypted_archive_destination_remount"
@@ -2256,6 +2264,7 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
     if focus in local.VOLUME_FOCUSES:
         assert report["volume_recovery"]["verified_cases"] == len(selection)
     if focus == local.migration.TAKEOVER_FOCUS:
+        assert report["volume_recovery"]["verified_remounts"] == len(selection)
         assert report["replica_takeovers"] == {
             node: takeover_evidence(node) for node in selection
         }
@@ -3394,6 +3403,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 if focus
                 in (
                     local.NATIVE_FOCUS,
+                    local.migration.TAKEOVER_FOCUS,
                     local.STANDBY_FOCUS,
                     local.PEER_DISK_FOCUS,
                     local.DATA_ACCOUNT_FOCUS,
@@ -3940,10 +3950,16 @@ def test_released_standby_subset_requires_its_own_verifier_remount(tmp_path, mod
         local.verify_results(path, matrix, selection=[name])
 
 
-@pytest.mark.parametrize("name", sorted(local.migration.NODES))
+@pytest.mark.parametrize(
+    "name", sorted(local.migration.NODES.keys() | local.migration.TAKEOVER_NODES.keys())
+)
 def test_selected_migration_requires_a_cold_remount(tmp_path, name):
     path = tmp_path / "migration.xml"
-    matrix = local.FOCUSED[local.migration.FOCUS]
+    matrix = local.FOCUSED[
+        local.migration.FOCUS
+        if name in local.migration.NODES
+        else local.migration.TAKEOVER_FOCUS
+    ]
     suite = results(path, [name], volume=True)
     passed, _ = local.verify_results(path, matrix, selection=[name])
     assert set(passed) == {name}
@@ -3968,6 +3984,7 @@ def test_selected_migration_requires_a_cold_remount(tmp_path, name):
         local.STANDBY_FOCUS,
         local.STANDBY_UPGRADE_FOCUS,
         local.migration.FOCUS,
+        local.migration.TAKEOVER_FOCUS,
     ],
 )
 def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
@@ -6630,6 +6647,8 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "takeover-echo",
         "takeover-backend",
         "takeover-volume",
+        "takeover-no-remount",
+        "takeover-partial-remount",
         "takeover-profile",
         "takeover-unchanged-worker",
         "takeover-wrong-scope",
@@ -6676,6 +6695,7 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
     assert takeover["replica_takeovers"] == {
         node: takeover_evidence(node) for node in local.migration.TAKEOVER_NODES
     }
+    assert takeover["volume_recovery"]["verified_remounts"] == len(takeover["passed"])
     assert set(remote["passed"]) == local.REMOTE_DOCUMENT_CASES
     assert set(standby["passed"]) == local.expected_cases(
         local.FOCUSED[local.STANDBY_FOCUS]
@@ -6816,8 +6836,12 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             package["volume_recovery"] = {
                 **local.volume_environment(),
                 "verified_cases": len(passed) - int(fault == "takeover-volume"),
+                "verified_remounts": len(passed)
+                - int(fault == "takeover-partial-remount"),
             }
-            if fault == "takeover-profile":
+            if fault == "takeover-no-remount":
+                del package["volume_recovery"]["verified_remounts"]
+            elif fault == "takeover-profile":
                 package["volume_recovery"]["profile"] = "other"
             elif fault == "takeover-kernel":
                 package["volume_recovery"]["kernel"] += "-other"

@@ -24,7 +24,7 @@ import requests
 
 import test_backup_restore as backup
 from e2e_scheduler import e2e_resource
-from encrypted_volumes import encrypted_disk, record_volume_evidence
+from encrypted_volumes import migration_disks, record_volume_evidence
 from encryption_qualification import (
     CASES,
     VOTER_TEXT_INDEX,
@@ -91,7 +91,7 @@ def _portable_input(binary, backend, session, work, case, inputs, cli):
     return archive, ring
 
 
-def _recover(target, session, case, inputs, cli, archive, ring, offline):
+def _recover(target, session, case, inputs, cli, archive, ring, offline, *, controller):
     repository = inputs / "staging"
     repository.mkdir(mode=0o700)
     operation = ReplicaOperation(
@@ -113,6 +113,7 @@ def _recover(target, session, case, inputs, cli, archive, ring, offline):
         file_sha256(archive).hex(),
         case.table,
         quepaxa_samples=backup._quepaxa_catalog_samples,
+        controller=controller,
     )
     before, successor = take_over(operation)
     published = only_publication(operation, successor)
@@ -144,7 +145,9 @@ def _recover(target, session, case, inputs, cli, archive, ring, offline):
     topology = read_cut()
     # The ordinary migration also checks cancelled generations. This target
     # has exactly one admitted job, so only its live generations can exist.
-    migration = Migration(case, Evidence(target.backend, case.mode))
+    migration = Migration(
+        case, Evidence(target.backend, case.mode), controller=controller
+    )
     migration.cancelled_groups = {node: set() for node in target.data_node_ids}
     migration.wait_for_release(target, topology)
     for process in (*target.data_procs, *target.metadata_procs):
@@ -208,7 +211,7 @@ def test_controller_migration_survives_metadata_takeover(
         os.environ.get("ANTFLY_BIN", str(backup.DEFAULT_ANTFLY_BIN))
     )
     with (
-        encrypted_disk("replica-takeover", size_gib=8) as (work, offline),
+        migration_disks("replica-takeover") as (controller, work, offline),
         requests.Session() as session,
     ):
         assert Path(binary).is_file() and work.is_mount()
@@ -240,11 +243,19 @@ def test_controller_migration_survives_metadata_takeover(
         try:
             assert target.backend == target.data_backend == backend
             evidence = _recover(
-                target, session, case, inputs, cli, archive, ring, offline
+                target,
+                session,
+                case,
+                inputs,
+                cli,
+                archive,
+                ring,
+                offline,
+                controller=controller,
             )
         finally:
             target.stop()
-    record_volume_evidence(request)
+    record_volume_evidence(request, migration_remount=True)
     request.node.user_properties.append(
         ("replica_takeover", json.dumps(evidence, sort_keys=True))
     )

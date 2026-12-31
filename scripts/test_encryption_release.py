@@ -603,6 +603,42 @@ def test_raft_departure_requires_the_original_disk_and_archive(node, fault):
 
 
 @pytest.mark.parametrize(
+    "field,value",
+    [
+        ("node", 4),
+        ("job_id", "8888"),
+        ("revision", 0),
+        ("groups", [31, 33]),
+        ("groups", [31, 33, 42]),
+        ("retained", [33, 34]),
+        ("retained", [31, 31]),
+        ("retained", [31.0]),
+        ("retained", []),
+        ("retained", [31, 32, 33]),
+    ],
+)
+def test_raft_cancelled_apply_is_limited_to_assigned_groups(field, value):
+    node = next(n for n in VOTERS if migration.NODES[n][0] == "raft")
+    report = migration_evidence(node)
+    facts = report["observations"]
+    disk = facts["post_recovery"]["raft_departure"]
+    disk["cancelled_apply"][field] = value
+    # Rebuild the commitment so only the authority and membership checks
+    # decide whether this cancelled private projection is admissible.
+    binding = {
+        name: item
+        for name, item in disk.items()
+        if name not in ("removed_groups", "session_copies", "session_inventory_sha256")
+    }
+    facts["rewrap"]["raft_departure_sha256"] = migration.canonical_json_sha256(binding)
+    if field == "retained" and value in ([], [31, 32, 33]):
+        assert migration.validate(node, report) == report
+    else:
+        with pytest.raises(ValueError, match="cancelled_apply|Raft departure"):
+            migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
     "node", [node for node in VOTERS if migration.NODES[node][0] == "quepaxa"]
 )
 def test_quepaxa_history_cannot_use_a_drained_raft_receipt(node):

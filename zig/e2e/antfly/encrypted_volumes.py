@@ -98,6 +98,44 @@ def encrypted_disk(name, *, size_gib=4):
 
 
 @contextmanager
+def migration_disks(name):
+    """Keep the operation slot mounted while the data volume goes offline."""
+    with (
+        encrypted_disk("migration-control", size_gib=1) as (controller, _),
+        encrypted_disk(name, size_gib=8) as (work, offline),
+    ):
+        assert controller.is_mount() and work.is_mount()
+        identity = controller.stat()
+        assert identity.st_dev != work.stat().st_dev
+        remounted = False
+
+        def check_controller():
+            assert controller.is_mount() and os.path.samestat(
+                identity, controller.stat()
+            )
+
+        @contextmanager
+        def cold_reopen():
+            nonlocal remounted
+            assert not remounted and work.is_mount()
+            check_controller()
+            with offline():
+                assert not work.is_mount()
+                check_controller()
+                yield
+                check_controller()
+            # The data device number may change on reattach. The controller's
+            # device and inode must remain stable through cold verification.
+            assert work.is_mount() and identity.st_dev != work.stat().st_dev
+            check_controller()
+            remounted = True
+
+        yield controller, work, cold_reopen
+        check_controller()
+        assert remounted, "migration did not recover across a volume remount"
+
+
+@contextmanager
 def encrypted_image(name, *, size_gib=4):
     with encrypted_disk(name, size_gib=size_gib) as (mount, _):
         yield mount

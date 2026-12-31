@@ -2714,7 +2714,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         expected_marker = (
             CHECKPOINT_MARKER if mounted or name in VOLUME_ONLY_CASES else None
         )
-        if name in migration.NODES:
+        if name in migration.NODES or name in migration.TAKEOVER_NODES:
             expected_marker = MIGRATION_MARKER
         elif name in ARCHIVE_REMOUNT_CASES:
             expected_marker = ARCHIVE_MARKER
@@ -3356,6 +3356,7 @@ def qualify_focused(
         }
         if focus in (
             migration.FOCUS,
+            migration.TAKEOVER_FOCUS,
             STANDBY_FOCUS,
             STANDBY_UPGRADE_FOCUS,
             PEER_DISK_FOCUS,

@@ -114,6 +114,108 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         current.audit(target, ring)
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "assignment",
+        "plan",
+        "voter",
+        "revision",
+        "projection",
+        "published",
+        "receipt",
+    ],
+)
+def test_cancelled_restore_requires_the_original_plan_and_each_voter_receipt(
+    tmp_path, monkeypatch, backend, fault
+):
+    import voter_qualification as voter
+
+    target = SimpleNamespace(
+        backend=backend,
+        data_node_ids=[4, 5, 6],
+        metadata_admin_urls=["first", "owner"],
+        wait_for_metadata_work_owner=lambda: 1,
+    )
+    case = voter.Migration(
+        migration.Workload("document"),
+        migration.Evidence(backend, "document"),
+        controller=tmp_path,
+    )
+    case.source_topology = (1, {11, 12, 13})
+    groups = {31, 32, 33}
+    plan = dict(id=list(struct.pack("<QQ", 7, 1)), cohort_digest=[4] * 32)
+    projection = hashlib.sha256(
+        json.dumps(plan, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    def assigned(cluster, owner, job_id, node):
+        assert cluster is target and (owner, job_id) == (2, "7")
+        return dict(
+            catalog=(2, "a" * 32),
+            staging=(7, 1),
+            plan_digest="05" * 32 if node == 6 and fault == "plan" else "03" * 32,
+            cohort_digest="04" * 32,
+            projection_sha256=projection,
+            targets={1: (2, groups, "a" * 64, None)},
+            assignments={
+                (3 if node == 6 and fault == "assignment" else 2, group)
+                for group in groups
+            },
+        )
+
+    calls = []
+
+    def observe(url, **kwargs):
+        assert url == "owner/internal/v1/catalog/restore-staging-authority"
+        request = kwargs["json"]
+        node, group = request["node_id"], request["receipt"]["owner_group"]
+        assert request["plan_id"] == plan["id"] and request["include_plan"]
+        calls.append((node, group))
+        change = fault if (node, group) == (6, 33) else None
+        current = dict(plan, altered=True) if change == "projection" else plan
+        response = dict(
+            node_id=5 if change == "voter" else node,
+            plan_id=plan["id"],
+            metadata_group_id=2,
+            metadata_incarnation="a" * 32,
+            progress=dict(
+                state="canceled",
+                revision=8 if change == "revision" else 7,
+                published_owners=int(change == "published"),
+            ),
+            job_json=json.dumps(dict(plan=current, plan_digest=[3] * 32)),
+            receipt=[34 if change == "receipt" else group] * 32,
+        )
+        return SimpleNamespace(status_code=200, json=lambda: response)
+
+    monkeypatch.setattr(voter.backup, "_wait_for_private_restore_plan", assigned)
+    monkeypatch.setattr(voter.backup, "internal_service_headers", dict)
+    monkeypatch.setattr(voter.backup, "wait_until", lambda probe, **_: probe())
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        case._pin_cancelled_groups(target, dict(job_id="7", attempt_id=2))
+        case._cancelled_receipts(target, SimpleNamespace(post=observe))
+    if fault in ("assignment", "plan"):
+        assert not calls
+        return
+    assert calls == [
+        (node, group) for node in target.data_node_ids for group in sorted(groups)
+    ]
+    if fault:
+        assert not hasattr(case, "raft_cancellation") and not case.evidence.observations
+    elif backend == "raft":
+        # A private apply projection cannot become a voting primary.
+        assert not case.cancelled_groups
+        assert case.raft_cancellation == dict(
+            plan_blake3="03" * 32, job_id="7", revision=7, groups=sorted(groups)
+        )
+    else:
+        assert case.cancelled_groups == dict.fromkeys(target.data_node_ids, groups)
+        assert case.evidence.observations["cancelled_owners"]["assignments"] == 9
+
+
 @pytest.mark.parametrize(
     "fault",
     (
@@ -128,6 +230,10 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         "changed-data",
         "changed-wal",
         "extra-archive",
+        "changed-cancelled",
+        "unknown-projection",
+        "unverified-projection",
+        "foreign-owner",
     ),
 )
 def test_raft_departure_reconciles_retained_image_and_drained_disk(
@@ -173,8 +279,39 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
     (session / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
     cut = voter._PrimaryCut(root, (42,), stores)
     destination = tmp_path / "departing-voter"
-    departure = voter._RaftDeparture.retain(6, cut, destination, files)
+    cancelled = data.parent / "group-37"
+    cancelled.mkdir()
+    old = cancelled / "directory.key"
+    old.write_bytes(b"cancelled")
+    files[old] = voter.file_sha256(old)
+    target.process_env = {"ANTFLY_RAFT_DATA_KEYRING": "apply-ring"}
+    authority = dict(
+        node=6,
+        plan_blake3="1" * 64,
+        job_id="101",
+        revision=4,
+        groups=[36, 37],
+    )
+
+    def verify(cli, path, owner, keyring, identifier):
+        assert cli == binary and path == cancelled
+        assert owner == f"antfly/data-raft/apply/v1/{identity[12:28].hex()}/group-37"
+        assert keyring == "apply-ring" and identifier == "test"
+        return dict(sha256="4" * 64 if fault == "foreign-owner" else files[old].hex())
+
+    monkeypatch.setattr(voter.backup, "_verify_directory_key", verify)
+    if fault == "unverified-projection":
+        del files[old]
+    if fault in ("foreign-owner", "unverified-projection"):
+        with pytest.raises(AssertionError):
+            voter._RaftDeparture.retain(target, 6, cut, destination, files, authority)
+        assert not destination.exists()
+        return
+    departure = voter._RaftDeparture.retain(
+        target, 6, cut, destination, files, authority
+    )
     assert departure.archive.digest == cut.digest
+    assert departure.binding["cancelled_apply"] == dict(authority, retained=[37])
     assert not voter._retirement_settled(root)
     trash = root / ".antfly-drop-trash"
     trash.mkdir()
@@ -205,6 +342,10 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
         (destination / wal.relative_to(root) / "directory.key").write_bytes(b"other")
     elif fault == "extra-archive":
         shutil.copytree(session, destination / "extra")
+    elif fault == "changed-cancelled":
+        old.write_bytes(b"changed")
+    elif fault == "unknown-projection":
+        shutil.copytree(cancelled, data.parent / "group-99")
 
     def audit(cluster, successor, copies):
         assert cluster is target and successor == ring
@@ -225,8 +366,14 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
 
     monkeypatch.setattr(voter, "_audit_successor", audit)
     if fault is not None:
-        with pytest.raises((ValueError, AssertionError)):
+        with pytest.raises((ValueError, AssertionError)) as rejected:
             departure.audit(target, ring)
+        if fault == "unknown-projection":
+            assert rejected.value.args == (
+                "unexpected Raft departure copy",
+                "drained",
+                {"missing": {}, "extra": {"group_apply": 1}, "unenrolled": {}},
+            )
         return
     result = departure.audit(target, ring)
     assert departure.binding.items() <= result.items()
