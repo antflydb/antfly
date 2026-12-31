@@ -62537,7 +62537,7 @@ pub const ApplyStore = struct {
         const cp = (try checkpointTxn(txn, group)) orelse return false;
         if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return false;
         const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.bound_session_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return null,
+            error.TableTopologyProtocolUpgradeRequired => return false,
             else => return err,
         };
         if (activation.version != topology_protocol.bound_session_version or activation.statement_decoder_v1) return false;
