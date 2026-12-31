@@ -263,6 +263,11 @@ fn score(a: Allocator, io: std.Io, dir: []const u8, path: []const u8, eval: data
     defer backend.deinit();
     const cb = backend.backendPtr();
     if (cb.kind() != .native) return error.UnexpectedQatBackend;
+    // The deployment simulation fake-quantizes weights only, so the reload
+    // check scores the exported weights with F32 activations; the automatic
+    // policy would also quantize activations (Q8_K for ARM Q4_K).
+    const native: *@import("../ops/native_compute.zig").NativeCompute = @ptrCast(@alignCast(cb.ptr));
+    native.quantized_activation_policy = .strict_f32;
     const cfg = try real.loadGraphConfig(a, dir);
     var g = ml.graph.Graph.init(a);
     defer g.deinit();

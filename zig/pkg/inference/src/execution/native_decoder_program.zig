@@ -2028,6 +2028,10 @@ fn prepareAuthoredSingleProjections(backend: *const ops.ComputeBackend, data: *N
 }
 
 test "native authored complete mixed Q4_K Q5_K single projections preserve original kernels pages reset and zero hot allocation" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
     try nativeAuthoredDecodeStorageSteps(cfg, 11, 6, true);
@@ -2052,6 +2056,8 @@ test "native authored mixed packed dense pair and unprepared source decline befo
 }
 
 test "native authored mixed KBlock post-entry cancellation poisons without replay and original reset recovers bitwise" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 1, false);
     try nativeAuthoredCancellationStorageCase(cfg, true);
 }
@@ -2092,20 +2098,30 @@ fn quantizedFormatProgramOomCase(a: std.mem.Allocator, paired: bool, packed_rows
     a.free(output);
 }
 test "native authored mixed KBlock retained source views route metadata and assigned Frame unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, quantizedSingleProgramOomCase, .{});
 }
 
 test "native authored all Q4_K Q5_K projection matrices retain original joint pair kernels pages reset and zero hot allocation" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
     try nativeAuthoredDecodeProjectionSteps(cfg, 11, 6, true, true);
 }
 test "native authored paired KBlock post-entry cancellation requires reset and recovers original bitwise output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 1, false);
     try nativeAuthoredCancellationProjectionCase(cfg, true, true);
 }
 test "native authored paired KBlock joint metadata both assigned slots and shared pack bank unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -2116,18 +2132,30 @@ test "native authored paired KBlock joint metadata both assigned slots and share
 }
 
 test "native authored natural Q4_K Q5_K shared activation pair and single pack banks preserve full original output without hot allocator" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaPackedConfig(std.testing.allocator, 2);
     try nativeAuthoredDecodeProjectionSteps(cfg, 7, 5, true, true);
 }
 
 test "native authored natural Q4_K Q5_K single activation pack Frame bank preserves full original output without hot allocator" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaPackedConfig(std.testing.allocator, 2);
     try nativeAuthoredDecodeStorageSteps(cfg, 7, 5, true);
 }
 
 test "native authored complete Q4_K Q5_K matrices including embedding and tied head retain original bytes pages reset and no hot allocation" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     inline for (.{ false, true }) |tied| {
         const cfg = try TestModel.parsedLlamaPackedConfigWithTying(std.testing.allocator, 2, tied);
@@ -2135,10 +2163,14 @@ test "native authored complete Q4_K Q5_K matrices including embedding and tied h
     }
 }
 test "native authored complete packed matrices cancellation poisons once and actual KV reset restores original output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedLlamaPackedConfigWithTying(std.testing.allocator, 1, true);
     try nativeAuthoredCancellationMatrixCase(cfg, true, true, true);
 }
 test "native authored packed row route retained source output bank and joint projection setup unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -2351,6 +2383,8 @@ test "Native actual Call bank cold preparation warm reuse and copied ledger surv
 }
 
 test "native authored Q6_K single and head original kernels cross pages and reset bitwise" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |tied| {
         const cfg = try TestModel.parsedQ8Config(a, .llama, tied, 2);
@@ -2359,6 +2393,8 @@ test "native authored Q6_K single and head original kernels cross pages and rese
 }
 
 test "native authored Q6_K packed row tied head and mixed original Q4 Q5 pairs preserve full output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |tied| {
         const cfg = try TestModel.parsedQ8Config(a, .qwen3, tied, 2);
@@ -2368,6 +2404,8 @@ test "native authored Q6_K packed row tied head and mixed original Q4 Q5 pairs p
 }
 
 test "native authored Q6_K cancellation poisons once and actual reset restores original output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedQ8Config(std.testing.allocator, .llama, true, 2);
     try nativeAuthoredCancellationFormatCase(cfg, true, false, true, .q6_rows);
 }
@@ -2394,11 +2432,15 @@ test "native authored actual Q6_K pair stays unsupported before normalization or
 }
 
 test "native authored Q6_K row source route and actual Frame unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     try quantizedFormatProgramOomCase(std.testing.allocator, false, true, .q6_rows);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, quantizedFormatProgramOomCase, .{ false, true, TestModel.MatrixFixture.q6_rows });
 }
 
 test "native authored natural Q6_K activation Frame workspace includes actual wide head and reuses original kernels" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedQ6ActivationConfig(std.testing.allocator);
     try nativeAuthoredDecodeFormatSteps(cfg, 10, 6, true, false, true, .q6_rows);
 }

@@ -46,6 +46,11 @@ const Options = struct {
     prefill_logits_path: ?[]const u8 = null,
     print_token_ids: bool = false,
     print_prompt_token_ids: bool = false,
+    /// `--f32-activations`: native quantized projections keep F32
+    /// activation rows (the reference arm for activation quantization).
+    f32_activations: bool = false,
+    /// `--cache-dtype NAME`: the KV cache storage type.
+    cache_dtype: ?[]const u8 = null,
     /// `--image`, `--audio` and `--video` flags with their paths, in order.
     media: [16][]const u8 = undefined,
     media_count: usize = 0,
@@ -68,6 +73,12 @@ const Options = struct {
                 result.ignore_eos = true;
             } else if (std.mem.eql(u8, arg, "--print-token-ids")) {
                 result.print_token_ids = true;
+            } else if (std.mem.eql(u8, arg, "--f32-activations")) {
+                result.f32_activations = true;
+            } else if (std.mem.eql(u8, arg, "--cache-dtype")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                result.cache_dtype = args[i];
             } else if (std.mem.eql(u8, arg, "--print-prompt-token-ids")) {
                 result.print_prompt_token_ids = true;
             } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--audio") or std.mem.eql(u8, arg, "--video")) {
@@ -158,6 +169,8 @@ fn servedArguments(
     if (opts.prefill_logits_path) |path| try argv.appendSlice(allocator, &.{ "--prefill-logits-f32le", path });
     if (opts.print_token_ids) try argv.append(allocator, "--print-token-ids");
     if (opts.print_prompt_token_ids) try argv.append(allocator, "--print-prompt-token-ids");
+    if (opts.f32_activations) try argv.append(allocator, "--native-f32-activations");
+    if (opts.cache_dtype) |name| try argv.appendSlice(allocator, &.{ "--cache-dtype", name });
     if (opts.draft_model) |draft| {
         try argv.appendSlice(allocator, &.{ "--draft-model", draft });
         try argv.appendSlice(allocator, &.{ "--speculative-k", try std.fmt.bufPrint(&number_buffers[1], "{d}", .{opts.speculative_k}) });
