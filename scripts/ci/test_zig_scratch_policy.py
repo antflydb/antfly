@@ -1514,8 +1514,10 @@ class HybridProofPolicy(unittest.TestCase):
                 ("exerciseNativeReturnCutover", "ReadyReceipt", 4, 2),
                 ("exerciseNativeReturnCutover", "Receipt", 4, 1),
                 ("exerciseNativeSettlement", "SignedBinding", 2, 1),
-                ("exerciseNativeSettlement", "Request", 2, 1),
-                ("exerciseNativeSettlement", "init", 1, 1),
+                # The settlement fixture now enrolls through the same
+                # hybrid request as the two native publication tests.
+                ("exerciseNativeSettlement", "enrollment", 3, 1),
+                ("signedImageInitializationForTest", "request", 1, 1),
                 ("exerciseNativeSettlement", ")", 1, 1),
                 ("exerciseNativeSettlement", "changed", 1, 1),
                 ("exerciseManagedCheckpointArchive", "]", 1, 1),
@@ -2908,6 +2910,24 @@ class HybridProofPolicy(unittest.TestCase):
                 flow.index("sqlRelationBootPreflightJson("),
             )
         store = (root / "storage/apply_store.zig").read_text()
+        boot = (root / "sql/relation_lifecycle/boot_wire.zig").read_text()
+        self.assertIn("returnparse(a,bytes);", function_flow(boot, "parseSubmission"))
+        parse = function_flow(boot, "parse")
+        for field in ("boot_mldsa87", "sql_binding_mldsa87"):
+            self.assertLess(
+                parse.index(
+                    f"trydetached.requireCanonicalSignature(&parsed.value.{field});"
+                ),
+                parse.index("tryparsed.value.verify();"),
+            )
+        self.assertIn("if(proof.version!=2)returnerror.Forbidden;", parse)
+        decoder = function_flow(
+            (root / "schema_reader_wire.zig").read_text(),
+            "sqlRelationBootDecoderVersion",
+        )
+        self.assertIn("protocol.lost_native_settlement_version", decoder)
+        self.assertIn("Policy.sql_binding.version()", decoder)
+        self.assertNotIn("sql_relation_persistence_version", decoder)
         replay = function_flow(store, "applySqlRelationBootTxn")
         self.assertIn("Request.parse(", replay)
         self.assertLess(
@@ -4190,16 +4210,53 @@ class HybridProofPolicy(unittest.TestCase):
             "requireNativeRestoreRootEvidenceTxn",
         )
         self.assertLess(
-            admission.index("self.nativeRestoreMldsa87ActiveTxn("),
+            admission.index("tryself.requireNativeRestoreMldsa87Txn("),
             admission.index("self.storeRootPqKeyTxn("),
         )
-
-    def test_native_restore_requires_hybrid_before_submission(self):
-        root = ROOT / "antfly/src"
-        parser = function_flow(
-            (root / "metadata/restore_staging.zig").read_text(), "parseSubmission"
+        self.assertLess(
+            admission.index("tryaccepted.verifyPq(public);"),
+            admission.index("trytxn.put("),
         )
-        self.assertIn("accepted.native_restore_mldsa87==null", parser)
+        metadata = root / "metadata"
+        for path, required in (
+            ("native_restore_acceptance.zig", "self.native_restore_mldsa87==null"),
+            ("sql/relation_lifecycle/attestation.zig", "self.version!=2"),
+        ):
+            with self.subTest(path=path):
+                retained = function_flow(
+                    (metadata / path).read_text(), "verifyRetainedPq"
+                )
+                self.assertLess(
+                    retained.index(required), retained.index(".lookupEnrollment(")
+                )
+                self.assertLess(
+                    retained.index(".lookupVerifier("),
+                    retained.index("tryself.verifyPq("),
+                )
+                self.assertNotIn("return;", retained)
+
+    def test_native_restore_requires_hybrid_on_submission_replay_and_reopen(self):
+        root = ROOT / "antfly/src"
+        staging = (root / "metadata/restore_staging.zig").read_text()
+        self.assertNotIn("max_legacy_native_receipt_bytes", staging)
+        self.assertIn("tryparseCommand(", function_flow(staging, "parseSubmission"))
+        self.assertIn(
+            "tryparsed.value.validateWithCatalog(",
+            function_flow(staging, "parseCommandWithCatalog"),
+        )
+        self.assertIn(
+            "tryreceipt.validateNative();",
+            function_flow(staging, "validateWithCatalog"),
+        )
+        receipt = staging.split("pub const OwnerReceipt = struct", 1)[1]
+        for method in ("encodeDurable", "decodeNative"):
+            with self.subTest(method=method):
+                self.assertIn(".validateNative();", function_flow(receipt, method))
+        check = function_flow(receipt, "validateNative")
+        self.assertLess(
+            check.index("accepted.native_restore_mldsa87==null"),
+            check.index("tryaccepted.completionDigest()"),
+        )
         for path, name, write in (
             (
                 "metadata/restore_coordinator_control.zig",
@@ -4361,7 +4418,6 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/apply_store.zig", "exerciseManagedCheckpointArchive"),
                 ("storage/apply_store.zig", "testIndexClaimActivation"),
                 ("storage/apply_store.zig", "expectReturnTargetPreflight"),
-                ("storage/apply_store.zig", "exerciseNativeSettlement"),
                 ("schema_validation/ledger.zig", "enrollPreparation"),
                 ("schema_validation/ledger.zig", "testBootstrapRootRecovery"),
             ],
@@ -5631,7 +5687,19 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("native.binding,native.sql_binding_mldsa87)", apply)
         self.assertIn("proof,command.native_child_adoption_mldsa87)", apply)
         stage = function_flow(store, "stageNativeChildBindingTxn")
-        self.assertIn("!ProofPolicy.sql_binding.active(activation.version)", stage)
+        self.assertNotIn("encoded==null", stage)
+        self.assertLess(
+            stage.index("tryself.requireTopologyActivationTxn("),
+            stage.index(
+                "trysql_relation_boot_wire.Request.decodeDetachedBindingSignature(&encoded)"
+            ),
+        )
+        self.assertLess(
+            stage.index(
+                "trysql_relation_boot_wire.Request.decodeDetachedBindingSignature(&encoded)"
+            ),
+            stage.index("tryself.requiredOwnerVerifierTxn("),
+        )
         self.assertLess(
             stage.index(
                 "requiredOwnerVerifierTxn(txn,group,proof.identity,.sql_binding)"
@@ -11217,8 +11285,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     ): 1,
                     ("table_writes.zig", "implementationTests"): 3,
                     # Includes hierarchy, vector routing, graph anchor grants
-                    # and the refused projection worker / lagging voter fixture.
-                    ("table_reads.zig", "consumerTests"): 38,
+                    # and role or grant loss at the group handoff.
+                    ("table_reads.zig", "consumerTests"): 39,
+                    ("internal_group_operations.zig", "consumerTests"): 1,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
                     ("local_search_cohort_test.zig", "checkOwnerPair"): 2,
@@ -13790,6 +13859,16 @@ class StorageKeyPolicy(unittest.TestCase):
             .split("const RoutedStatementSnapshot = struct", 1)[1]
         )
         check = function_flow(routed, "checkPosition")
+        self.assertIn("table_catalog.AdmissionCancellation", check)
+        self.assertIn("route.admission_cancellation=token;", check)
+        self.assertNotIn("returnself.owner.validateDelivery();", check)
+        self.assertEqual(4, check.count("returnfinishAuthority(self,token,until);"))
+        delivery = function_flow(routed, "finishAuthority")
+        self.assertLess(
+            delivery.index("trytoken.check();"),
+            delivery.index("tryself.owner.validateDelivery();"),
+        )
+        self.assertIn("returnerror.DeadlineExceeded", delivery)
         self.assertIn(
             "if(@TypeOf(self)==*RoutedStatementSnapshotandposition==.prefixand"
             "proof.quepaxa!=null)barrier.vtable.validate_retained_statementelsenull",
