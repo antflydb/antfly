@@ -2379,6 +2379,9 @@ const Parser = struct {
             const materialized = try self.alloc.create(ast.Select);
             materialized.* = .{
                 .source = try self.relationNode(.{ .table = .{ .name = .{ .table = "$record_output\x00" } } }),
+                // The required (name type, ...) declaration above fixes the
+                // output list. A caller's wildcard still binds outside it.
+                .forward_bound_outputs = true,
                 .ctes = try self.alloc.dupe(ast.Cte, &.{.{
                     .name = "$record_output\x00",
                     .query = query,

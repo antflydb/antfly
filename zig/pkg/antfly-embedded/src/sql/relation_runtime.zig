@@ -5397,6 +5397,27 @@ test "SQL managed hash join pagination forwards bound outputs without widening u
     }
 }
 
+test "SQL managed hash join preserves explicit private JSON record fields through materialization" {
+    const a = std.testing.allocator;
+    const fields = "SELECT x.v,r.k FROM reports x JOIN jsonb_to_record(jsonb_build_object('k',x.k)) AS r(k TEXT) ON x.k=r.k";
+    const Case = struct { sql: []const u8, width: usize };
+    for ([_]Case{
+        .{ .sql = fields ++ " ORDER BY x.v LIMIT 1", .width = 2 },
+        .{ .sql = "SELECT * FROM (" ++ fields ++ ") d ORDER BY v LIMIT 1", .width = 1 },
+    }) |case| {
+        var fixture: MixedJoinFixture = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 1 });
+        defer result.deinit();
+        try std.testing.expectEqual(case.width, result.output.columns.len);
+        try std.testing.expectEqual(1, result.output.rows.len);
+        try std.testing.expectEqual(case.width, result.output.rows[0].len);
+        try std.testing.expectEqualStrings("0", result.output.rows[0][0].string);
+        if (case.width == 2) try std.testing.expectEqualStrings("tie", result.output.rows[0][1].string);
+    }
+}
+
 test "SQL managed nested build costs distinguish physical bounds from residual estimates" {
     const a = std.testing.allocator;
     var fixture: MixedJoinFixture = .{};

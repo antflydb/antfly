@@ -185,7 +185,7 @@ pub const Select = struct {
     /// Internal sorted prefix includes OFFSET rows for post-sort projection.
     /// The enclosing consumer applies OFFSET only after those values exist.
     selection_prefix: bool = false,
-    /// Compiler-only pagination over a derived SELECT. Forward its bound
+    /// Compiler-only wrapper over an explicit result list. Forward bound
     /// outputs by ordinal after the inner query expands any user wildcards.
     forward_bound_outputs: bool = false,
     /// Compiler-only ordinal forwarding; its width is not a user projection

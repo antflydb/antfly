@@ -1353,7 +1353,7 @@ const Builder = struct {
     }
     fn lower(self: *Builder, source: *const Node, statement: ast.Select) !ast.Select {
         const requested = if (statement.columns.len == 0 and !statement.count_all) &[_]ast.Projection{.{ .wildcard = true }} else statement.columns;
-        // Set, VALUES and pagination envelopes forward already bound results.
+        // Set, VALUES and compiler wrappers forward already bound results.
         // Applying wildcard policy again would silently drop explicitly
         // selected private values. Keep ordinal references (including duplicate
         // labels) on the normal referenceColumn authorization path below.
