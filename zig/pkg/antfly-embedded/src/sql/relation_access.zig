@@ -1125,6 +1125,10 @@ test "SQL relation access authorizes each alias before projecting live managed f
         // count/non-null summary. Each reads the private balance column.
         .{ .sql = "SELECT visits FROM reports WHERE visits IN (SELECT balance FROM reports)", .grants = &.{ 0, 2, 2 } },
         .{ .sql = "SELECT visits FROM reports WHERE visits NOT IN (SELECT balance FROM reports)", .grants = &.{ 0, 2, 2 } },
+        // An implicit set output contains only the arm's projected column.
+        // Explicit outer values keep their original grant across the Apply.
+        .{ .sql = "SELECT r.visits FROM reports r WHERE r.visits IN (SELECT balance FROM reports UNION ALL SELECT 1)", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT r.visits FROM reports r WHERE r.visits IN (SELECT visits FROM reports EXCEPT SELECT r.balance)", .grants = &.{ 2, 0 } },
         .{ .sql = "SELECT CASE WHEN visits>0 THEN (SELECT max(balance) FROM reports) ELSE 0 END FROM reports", .grants = &.{ 0, 2 } },
     }) |case| {
         errdefer std.debug.print("failed SQL {s}\n", .{case.sql});

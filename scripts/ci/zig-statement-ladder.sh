@@ -109,6 +109,7 @@ if [[ "$stage" == release ]]; then
         "httpx SQL read release fences encoded pages and materialized results after regrant"
         "SQL relation access authorizes each alias before projecting live managed fields"
         "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages"
+        "SQL derived demand keeps set output separate from correlated lexical inputs"
         "protected owner-local statement pins reject retained read owner disconnect during page encoding"
         "retained read owner checks lease through graph and cursor reply encoding"
         "SQL relation access keeps only live ordered projections and every private sort input"

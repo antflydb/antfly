@@ -22,7 +22,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-67 engine regressions. They include separate 4,096-range proof recovery
+68 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -82,7 +82,8 @@ receipt.
   delta or base must release the new generation.
 - The storage owner must keep its borrow through final reply encoding.
   Evaluated pages and provider calls must respect cancellation during
-  revalidation. Nested DISTINCT keys need their original relation's grant.
+  revalidation. Nested DISTINCT keys and correlated set operations need
+  their original relation's grants.
 
 The earlier package from `533380703c` passed both remote revocation cases
 together in 167.86 s, five encrypted peer recovery cases in 431.86 s,

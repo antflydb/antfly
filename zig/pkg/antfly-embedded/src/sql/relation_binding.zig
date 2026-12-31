@@ -1336,9 +1336,18 @@ const Builder = struct {
         // Set and VALUES envelopes forward the explicit arm results. This
         // implicit projection is not an author-written star on a new scope.
         const expanded = if (statement.columns.len == 0 and (statement.set_operation != null or statement.values_arms.len != 0)) forward: {
+            // A lateral child can also see enclosing inputs. They are
+            // available to expressions in either arm, never implicit outputs
+            // of the set. Preserve the actual input ordinals, including
+            // protected values explicitly selected by an arm.
             const all = try self.alloc.alloc(ast.Projection, source.columns.len);
-            for (all, source.columns, 0..) |*item, column, index| item.* = .{ .bound_column = index, .alias = column.name };
-            break :forward all;
+            var count: usize = 0;
+            for (source.columns, 0..) |column, index| {
+                if (column.outer_level != 0) continue;
+                all[count] = .{ .bound_column = index, .alias = column.name };
+                count += 1;
+            }
+            break :forward all[0..count];
         } else try expandWildcards(self.alloc, source.columns, requested, null);
         var result = statement;
         result.source = null;
