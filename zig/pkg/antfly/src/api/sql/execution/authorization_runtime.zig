@@ -80,10 +80,10 @@ pub fn authorize(root: *Adapter, a: A, table: catalog.Table) !void {
 }
 
 pub fn policyProof(root: *Adapter, a: A, table: catalog.Table) !?[]u8 {
-    return policyProofForPurpose(root, a, table, table.row_policy_purpose);
+    return local.api_operation.RowPolicyProofProvider.Admission.bytes(try policyProofForPurpose(root, a, table, table.row_policy_purpose));
 }
 
-fn policyProofForPurpose(root: *Adapter, a: A, table: catalog.Table, purpose: @import("../../../usermgr/mod.zig").row_policy_authority.Purpose) !?[]u8 {
+fn policyProofForPurpose(root: *Adapter, a: A, table: catalog.Table, purpose: @import("../../../usermgr/mod.zig").row_policy_authority.Purpose) !?local.api_operation.RowPolicyProofProvider.Admission {
     try authorize(root, a, table);
     const bound = root.sql_authority orelse return error.InvalidSqlBackendResponse;
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;

@@ -113,10 +113,10 @@ pub const Access = struct {
     pub fn bindWriteProof(self: *const Access, a: A, target: *local.api_distributed_txn_contract.TableCommitRequest, purpose: @import("../../../usermgr/mod.zig").row_policy_authority.Purpose) !void {
         const database = "default";
         if (!std.mem.eql(u8, target.table_name, self.table.physical_name)) return error.Forbidden;
-        const proof = try self.server.rowPolicyWriteProofForPurpose(a, self.context, self.table.id, self.table.physical_name, database, self.table.schema_version, purpose) orelse return error.Forbidden;
-        target.row_policy_principal_proof = proof;
+        const admission = try self.server.rowPolicyWriteAdmission(a, self.context, self.table.id, self.table.physical_name, database, self.table.schema_version, purpose) orelse return error.Forbidden;
+        target.row_policy_principal_proof = admission.proof;
         target.row_policy_database = database;
-        target.row_policy_admitted_at_seconds = @intCast(@divFloor(self.server.internalAuthRealtimeNs(), std.time.ns_per_s));
+        target.row_policy_admitted_at_seconds = admission.admitted_at_seconds;
     }
 
     /// Temporary pages must be reclaimable between reads while sharing

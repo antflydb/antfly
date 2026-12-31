@@ -247,9 +247,10 @@ pub const Commit = struct {
                 _ = try docs.prepareParticipant(x, cuts, .{ .op = .transaction, .table = before.name }, batch, table.predicates, stream, &.{}, &control);
             }
         }
-        try self.block.validate(root, a);
-        try self.grant.recheck(try grants.capture(a, root.server, root.identity.*.?, root.context));
-        if (total == 0) return tables;
+        if (total == 0) {
+            try self.validateSeal(a);
+            return tables;
+        }
         try self.block.pinSources(a, &control, name, &seen);
         const result = try a.alloc(Request, tables.len + 1);
         @memcpy(result[0..tables.len], tables);
@@ -274,7 +275,16 @@ pub const Commit = struct {
             .deletes = control.deletes,
             .predicates = control.guards.items,
         };
+        // A follow-policy table can advance while a replacement proof
+        // is being signed. Validate the original cut after the last signer.
+        try self.validateSeal(a);
         return result;
+    }
+
+    fn validateSeal(self: *Commit, a: A) !void {
+        const root = self.root;
+        try self.block.validate(root, a);
+        try self.grant.recheck(try grants.capture(a, root.server, root.identity.*.?, root.context));
     }
 };
 

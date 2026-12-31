@@ -254,7 +254,7 @@ test "SQL privileges integrity proof caches remain bound to their admission auth
             try std.testing.expectEqual(if (self.bound) @as(?u32, 3) else null, version);
             try std.testing.expectEqual(.integrity, purpose);
             self.calls += 1;
-            return .{ .handled = try alloc.dupe(u8, self.label) };
+            return .{ .handled = .{ .proof = try alloc.dupe(u8, self.label), .admitted_at_seconds = 123 } };
         }
     };
     const Parent = struct {
