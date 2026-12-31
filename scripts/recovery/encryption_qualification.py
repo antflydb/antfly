@@ -84,6 +84,17 @@ PROOF_TESTS = {
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges",
+    "file snapshot admission preserves unowned staging files and their quota on failed opens",
+    "file snapshot store rejects replaced protected artifacts through chunk commit and retry",
+    "active chunked fetch lease fences committed artifact expiry",
+    "QuePaxa slot admission rejects replaced successor snapshots through replay and cleanup",
+    "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is canceled",
+    "lite rotations reopen the selected recipient before publication and preserve uncertain commits",
+    "managed checkpoint activation operator budgets input and rejects cancellation before journal mutation",
+    "managed checkpoint activation owner refuses expired requests without sending or retrying",
+    "db shared embedding enrichment serves both protected indexes after a cold open",
+    "db async replay truncation retains durable enrichment debt",
     "backup export deadline is restricted to local archive output",
     "restore input staging checkpoint preserves cancellation and deadline status across the private bridge",
     "encrypted backup stream transforms stop between frames and retry from immutable input",
@@ -125,6 +136,10 @@ STORAGE_TESTS = (
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "SQL prepared native retirement resumes a lost rollback only for the sealed command",
+    "SQL prepared transaction named lock participant survives bounded cold handoff and resolution without its source",
+    "api http mandatory row filters admit vector query text producers before dispatch",
+    "auth row filter search scopes bind the combined grouped reranker projection",
     "SQL prepared native retirement bounds release work to one confirmed unadmitted command",
     "SQL managed hash join costs live grouped ordering slots through shared CTE replay",
     "SQL managed ordered aggregates retain protected lateral fractions across pages",

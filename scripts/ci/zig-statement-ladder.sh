@@ -72,7 +72,22 @@ if [[ "$stage" == release ]]; then
     targets+=(antfly-api-table-read-test antfly-sql-command-producer-test
         antfly-backup-stream-test backup-preflight-test lite-cmd-test)
     targets+=(functions-test antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
+    targets+=(antfly-metadata-scope-retirement-test antfly-row-filter-test antfly-managed-raft-proof-test antfly-storage-db-enrichment-test)
     release_checks+=(
+        "file snapshot admission preserves unowned staging files and their quota on failed opens"
+        "file snapshot store rejects replaced protected artifacts through chunk commit and retry"
+        "active chunked fetch lease fences committed artifact expiry"
+        "QuePaxa slot admission rejects replaced successor snapshots through replay and cleanup"
+        "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is canceled"
+        "lite rotations reopen the selected recipient before publication and preserve uncertain commits"
+        "managed checkpoint activation operator budgets input and rejects cancellation before journal mutation"
+        "managed checkpoint activation owner refuses expired requests without sending or retrying"
+        "db shared embedding enrichment serves both protected indexes after a cold open"
+        "db async replay truncation retains durable enrichment debt"
+        "SQL prepared native retirement resumes a lost rollback only for the sealed command"
+        "SQL prepared transaction named lock participant survives bounded cold handoff and resolution without its source"
+        "api http mandatory row filters admit vector query text producers before dispatch"
+        "auth row filter search scopes bind the combined grouped reranker projection"
         "backup export deadline is restricted to local archive output"
         "restore input staging checkpoint preserves cancellation and deadline status across the private bridge"
         "encrypted backup stream transforms stop between frames and retry from immutable input"
