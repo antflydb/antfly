@@ -166930,19 +166930,30 @@ test "storage.db snapshot admission rechecks privacy before delivering profiled 
     try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
         \\{"field":"embedding","dims":2,"metric":"cosine","external":true}
     });
-    try db.batch(.{ .writes = &.{.{ .key = "record", .value =
+    // A standalone _embeddings write creates an artifact, not a primary
+    // document. Both entries are indexed but only one may be delivered.
+    try db.batch(.{ .writes = &.{
+        .{ .key = "record", .value =
+        \\{"body":"visible","_embeddings":{"vec":[1,0]}}
+        },
+        .{ .key = "artifact-only", .value =
         \\{"_embeddings":{"vec":[1,0]}}
-    }}, .sync_level = .full_index });
+        },
+    }, .sync_level = .full_index });
+    const record = try db.get(a, "record") orelse return error.MissingPrimaryDocument;
+    defer a.free(record);
+    try t.expect((try db.get(a, "artifact-only")) == null);
+    try t.expectEqual(@as(u64, 2), db.core.denseIndex("vec").?.index.stats().active_count);
     try TestAudiencePublication.record(&db, "vec", "t:1");
     // A recorded source requires the guarded path. The direct profile API
     // passes the scoring vector separately from the rest of the request.
     const req = types.SearchRequest{
         .index_name = "vec",
-        .dense = .{ .vector = &.{ 1, 0 }, .k = 1 },
+        .dense = .{ .vector = &.{ 1, 0 }, .k = 2 },
         .recorded_context_audience = .{ .artifacts = &.{"vec"}, .allowed_source_ids = &.{"t:1"} },
         .profile = true,
         .include_stored = false,
-        .limit = 1,
+        .limit = 2,
     };
     const Probe = struct {
         fn read(owner: *DB, input: types.SearchRequest, direct: bool) !void {
