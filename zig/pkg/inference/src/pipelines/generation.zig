@@ -6125,10 +6125,15 @@ pub const NativeGenerationPipeline = struct {
                 // A cooperative CUDA request uses the same canonical logits
                 // path while alone and shared. Admission/retirement of a peer
                 // must not switch its numerical policy mid-generation.
-                if (route_decode_through_scheduler and self.cb.kind() == .metal and
+                // Native requests sharing the model with peers batch their
+                // greedy steps into the scheduler's planned forward
+                // (`plannedBatch`), as on Metal; alone they take planned
+                // steps in their own turn.
+                if (route_decode_through_scheduler and (self.cb.kind() == .metal or self.cb.kind() == .native) and
                     isPureGreedyConfig(config) and token_table == null and json_grammar.* == null and gbnf_grammar == null and
                     !has_cached_prefill_logits)
                 {
+                    if (self.cb.kind() == .native) if (self.plain_kv) |plain| plain.drain(&self.cb);
                     const scheduled = try self.runScheduledDecodeBatch(self.scheduler.?, self.scheduler_lease.?, self.io.?, decode_state, token_ids[seq_len.* - 1], seq_len.*, true);
                     break :blk .{ .token = scheduled.token orelse return error.InvalidBatchDecodeState, .grammar_complete = false };
                 }
