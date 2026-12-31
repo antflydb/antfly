@@ -140,6 +140,34 @@ class _StatementFailure(AssertionError):
                 if isinstance(message, str) and message.startswith(text):
                     detail = f" ({label})"
                     break
+        if code == "40003":
+            # Distinguish ownership loss from a failed forward without
+            # echoing response data. No uncertain outcome permits a retry.
+            message = payload.get("message")
+            for text, hint, label in (
+                (
+                    "SQL session ownership changed; reconcile the original"
+                    " transaction before continuing.",
+                    "Reconnect through the active session owner; do not"
+                    " replay staged mutations.",
+                    "session_owner",
+                ),
+                (
+                    "The mutation outcome is unknown; it may already have committed.",
+                    "Do not replay the statement. Use its transaction receipt"
+                    " to reconcile the outcome.",
+                    "mutation_outcome",
+                ),
+                (
+                    "The peer may have executed the request; reconcile the"
+                    " transaction before retrying.",
+                    None,
+                    "peer_outcome",
+                ),
+            ):
+                if message == text or (hint and message == f"{text} {hint}"):
+                    detail = f" ({label})"
+                    break
         if code == "40001":
             message = payload.get("message")
             for prefix, label in (

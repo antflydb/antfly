@@ -395,6 +395,44 @@ def test_voter_sql_diagnostic_only_discloses_recognized_categories(message, cate
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 55000{detail}"
 
 
+@pytest.mark.parametrize(
+    "message,category",
+    [
+        (
+            "SQL session ownership changed; reconcile the original transaction"
+            " before continuing. Reconnect through the active session owner;"
+            " do not replay staged mutations.",
+            "session_owner",
+        ),
+        (
+            "The mutation outcome is unknown; it may already have committed.",
+            "mutation_outcome",
+        ),
+        (
+            "The peer may have executed the request; reconcile the transaction"
+            " before retrying.",
+            "peer_outcome",
+        ),
+        (
+            "The mutation outcome is unknown; it may already have committed. private",
+            None,
+        ),
+        (["private"], None),
+    ],
+)
+def test_voter_uncertain_outcome_is_terminal_and_sanitized(message, category):
+    from retained_statement_qualification import _StatementFailure
+
+    response = SimpleNamespace(
+        status_code=409,
+        json=lambda: {"code": "40003", "message": message, "retryable": True},
+    )
+    failure = _StatementFailure("document", "capture", response)
+    assert not failure.retry_capture
+    detail = f" ({category})" if category else ""
+    assert str(failure) == f"document capture HTTP 409 SQLSTATE 40003{detail}"
+
+
 _INITIAL_REFUSAL = {
     "code": "53300",
     "message": (
