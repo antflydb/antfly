@@ -25377,13 +25377,12 @@ fn consumerTests() type {
             var source = ProvisionedTableReadSource.init("must-not-open", SingleGroupReadTestCatalog.iface(), raft_mod.read_gate.alreadyReadSafeBarrier());
             _ = source.withGraphReadBarrier(.{ .ptr = &barrier, .wait_fn = Barrier.wait });
             var reads = source.source();
-            reads.route_fence = .{
-                .metadata_group_id = 1,
-                .catalog_revision = 1,
-                .table_id = 7,
-                .topology_epoch = 1,
-                .route = .{ .group_id = 7001, .range_id = 7001, .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 7001 } },
-            };
+            // Delivery revalidates the whole catalog route after the
+            // derived barrier. Use the catalog's actual topology so the
+            // promotion case below reaches the physical owner.
+            reads.route_fence = try catalogRouteFenceForGroup(std.testing.allocator, source.catalog, "docs", 7001, source.catalog.budget(null), null);
+            const epoch = reads.route_fence.?.topology_epoch;
+            const other_epoch: u64 = if (epoch == 1) 2 else 1;
             // Neither local fanout nor a complete group response may turn
             // an unavailable projection into a successful empty result.
             try std.testing.expectError(error.IndexRebuilding, reads.searchResultGroupLocal(std.testing.allocator, 7001, "docs", .{}, .read_index));
@@ -25401,19 +25400,19 @@ fn consumerTests() type {
                 .exclude_nodes = &.{},
                 .exclude_edges = &.{},
                 .params = .{},
-                .topology_epoch = 1,
+                .topology_epoch = epoch,
             };
             try std.testing.expectError(error.IndexRebuilding, reads.graphExpandGroupLocal(alloc, 7001, "docs", expand, .read_index));
-            try std.testing.expectError(error.IndexRebuilding, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{}, .topology_epoch = 1 }, .read_index));
+            try std.testing.expectError(error.IndexRebuilding, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{}, .topology_epoch = epoch }, .read_index));
             try std.testing.expectError(error.IndexRebuilding, reads.graphEdgesGroupLocal(alloc, 7001, "docs", .{
                 .index_name = @constCast("links"),
                 .key = @constCast("a"),
                 .direction = .out,
-                .topology_epoch = 1,
+                .topology_epoch = epoch,
             }, .read_index));
             try std.testing.expectEqual(@as(usize, 5), barrier.waits);
 
-            try std.testing.expectError(error.TopologyChanged, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{}, .topology_epoch = 2 }, .read_index));
+            try std.testing.expectError(error.TopologyChanged, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{}, .topology_epoch = other_epoch }, .read_index));
             try std.testing.expectError(error.TopologyChanged, reads.graphExpandGroupLocal(alloc, 7002, "docs", expand, .read_index));
             const Revoked = struct {
                 fn check(_: *const anyopaque) !void {
@@ -25455,6 +25454,10 @@ fn consumerTests() type {
             } });
             reads.route_fence.?.admission_cancellation = .none;
             source.graph_read_barrier = null;
+            // A mismatched route must still stop before the callback
+            // when there is no longer an index barrier.
+            try std.testing.expectError(error.TopologyChanged, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{}, .topology_epoch = other_epoch }, .read_index));
+            try std.testing.expectEqual(@as(usize, 0), promotion.calls);
             try std.testing.expectError(error.HAReadRequiresPrimary, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{} }, .read_index));
             try std.testing.expectEqual(@as(usize, 1), promotion.calls);
         }
