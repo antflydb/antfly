@@ -9047,7 +9047,16 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             selection.index("runtime.lockMetadataRoot("),
             selection.index("replica.lockReplica("),
         )
+        self.assertIn("held.requireCurrent(io)", function_flow(sealed, "check"))
+        self.assertIn("tryRebuild.acquire(", replay)
+        self.assertLess(stage.index("plan.requireCurrent(io)"), publication)
+        self.assertGreater(stage.rindex("plan.requireCurrent(io)"), publication)
         inspection = function_flow(sealed, "inspect")
+        swap = inspection.index("files.moveStaging(")
+        self.assertLess(inspection.rindex("selection.check(io,input,source)"), swap)
+        self.assertGreater(
+            inspection.index("selection.check(io,input,installed)"), swap
+        )
         self.assertIn("protected.verifyInspected(", inspection)
         self.assertLess(
             inspection.index("protected.rewrapInspected("),

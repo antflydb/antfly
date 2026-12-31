@@ -96,6 +96,33 @@ const Rebuild = struct {
     profile: Profile,
     prior: ?Generation,
     replacement: u64,
+    // Runtime owns the replacement lock for the full command. Keep both
+    // source locks across every host close, reopen and selector change.
+    destination: *const runtime.MetadataRootLock,
+    sources: [2]runtime.MetadataRootLock,
+
+    fn acquire(a: Allocator, io: std.Io, plan: Plan, profile: Profile, replacement: u64, destination: *const runtime.MetadataRootLock) !Rebuild {
+        try destination.requireCurrent(io);
+        const first = try runtime.lockMetadataRoot(a, io, plan.sources[0].root, .quepaxa);
+        errdefer first.close(io);
+        const second = try runtime.lockMetadataRoot(a, io, plan.sources[1].root, .quepaxa);
+        return .{
+            .profile = profile,
+            .prior = plan.prior,
+            .replacement = replacement,
+            .destination = destination,
+            .sources = .{ first, second },
+        };
+    }
+
+    fn release(self: Rebuild, io: std.Io) void {
+        for (self.sources) |lock| lock.close(io);
+    }
+
+    fn requireCurrent(self: Rebuild, io: std.Io) !void {
+        try self.destination.requireCurrent(io);
+        for (self.sources) |lock| try lock.requireCurrent(io);
+    }
 
     fn intent(self: Rebuild, buf: *[288]u8, node: u64, selected: voter_wal.Generation) ![]const u8 {
         const prior = self.prior orelse incarnation.zero;
@@ -150,17 +177,20 @@ const Rebuild = struct {
     }
 
     fn open(self: Rebuild, a: Allocator, io: std.Io, root: []const u8, node: u64, peers: anytype, key: [32]u8, context: ?*anyopaque) !*Host {
+        try self.requireCurrent(io);
         const profile = try self.recoverProfile(a, io, root, node);
         var scoped = try scopedKey(profile, key);
         defer std.crypto.secureZero(u8, &scoped);
         const host = try Host.open(a, io, profile, node, peers, root, scoped, context);
         errdefer host.deinit();
+        try self.requireCurrent(io);
         const locked = try self.recoverProfile(a, io, root, node);
         if (!std.meta.eql(locked.voter_generation, profile.voter_generation)) return error.WrongVoterGeneration;
         return host;
     }
 
     fn finish(self: Rebuild, io: std.Io, host: *Host, anchor: Anchor) !void {
+        try self.requireCurrent(io);
         const root = host.genesis.dir;
         if (try voter_wal.Generation.read(io, root)) |selected| {
             if (!std.meta.eql(host.profile.voter_generation, self.profile.voter_generation) or
@@ -171,6 +201,7 @@ const Rebuild = struct {
             if (try self.pending(io, dir, host.log.config.node, selected)) {
                 if (!std.meta.eql(selected.cut, anchor)) return error.WrongApplicationHistory;
                 try publish(io, root, self.profile.voter_generation.?);
+                try self.requireCurrent(io);
                 try dir.deleteFile(io, pending_name);
                 try fs.syncDirectoryHandlePortable(io, dir);
                 return;
@@ -290,8 +321,10 @@ fn stageGeneration(a: Allocator, io: std.Io, plan: Rebuild, root: []const u8, ge
         if (!try plan.pending(io, dir, cfg.node, selected)) return error.WrongVoterGeneration;
     }
     if (!std.meta.eql(previous, try voter_wal.Generation.read(io, root_dir))) return error.SourceFileChanged;
+    try plan.requireCurrent(io);
     try io.checkCancel();
     try selected.publishTracked(io, root_dir, &staged, &publishing);
+    try plan.requireCurrent(io);
 }
 
 fn seed(a: Allocator, io: std.Io, stage: []const u8, plan: Rebuild, donor: *Host, anchor: Anchor, successor: [32]u8, context: ?*anyopaque) !void {
@@ -346,34 +379,30 @@ fn seed(a: Allocator, io: std.Io, stage: []const u8, plan: Rebuild, donor: *Host
     _ = try verifyCandidate(a, io, path, dir, config, anchor, signing, &genesis);
 }
 
-pub fn rebuild(a: Allocator, io: std.Io, file: []const u8, profile: Profile, node: u64, peers: anytype, root: []const u8, key: [32]u8, context: ?*anyopaque) !void {
+pub fn rebuild(a: Allocator, io: std.Io, file: []const u8, profile: Profile, node: u64, peers: anytype, root: []const u8, destination: *const runtime.MetadataRootLock, key: [32]u8, context: ?*anyopaque) !void {
     const bytes = try Dir.cwd().readFileAlloc(io, file, a, .limited(16384));
     defer a.free(bytes);
     const parsed = try record_reader.parseFromSlice(Plan, a, bytes, .{});
     defer parsed.deinit();
     const plan = parsed.value;
-    return rebuildPlanned(a, io, plan, profile, node, peers, root, key, context);
+    return rebuildPlanned(a, io, plan, profile, node, peers, root, destination, key, context);
 }
 
-fn rebuildPlanned(a: Allocator, io: std.Io, plan: Plan, profile: Profile, node: u64, peers: anytype, root: []const u8, key: [32]u8, context: ?*anyopaque) !void {
+fn rebuildPlanned(a: Allocator, io: std.Io, plan: Plan, profile: Profile, node: u64, peers: anytype, root: []const u8, destination: *const runtime.MetadataRootLock, key: [32]u8, context: ?*anyopaque) !void {
     const next = profile.voter_generation orelse return error.InvalidArguments;
     if (profile.mode != .recover or !incarnation.isValid(next) or std.meta.eql(plan.prior, profile.voter_generation) or peers.len != 3) return error.InvalidArguments;
     if (plan.prior) |prior| if (!incarnation.isValid(prior)) return error.InvalidArguments;
     if (plan.sources[0].node >= plan.sources[1].node or node == plan.sources[0].node or node == plan.sources[1].node) return error.InvalidArguments;
-    const operation = Rebuild{ .profile = profile, .prior = plan.prior, .replacement = node };
+    const operation = try Rebuild.acquire(a, io, plan, profile, node, destination);
+    defer operation.release(io);
     const published = try present(io, root);
     if (published and !std.meta.eql(try generation(a, io, root), profile.voter_generation))
         return error.ExistingReplicaLog;
     var successor = try scopedKey(profile, key);
     defer std.crypto.secureZero(u8, &successor);
     var survivors: [2]?*Host = @splat(null);
-    var locks: [2]?std.Io.File = @splat(null);
-    defer for (survivors, locks) |host, lock| {
-        if (host) |live| live.deinit();
-        if (lock) |handle| handle.close(io);
-    };
+    defer for (survivors) |host| if (host) |live| live.deinit();
     for (plan.sources, 0..) |source, i| {
-        locks[i] = try runtime.lockMetadataRoot(a, io, source.root, .quepaxa);
         survivors[i] = try operation.open(a, io, source.root, source.node, peers, key, context);
     }
     try catchUpSurvivor(a, io, operation, plan, &survivors, peers, key, context);
@@ -395,6 +424,7 @@ fn rebuildPlanned(a: Allocator, io: std.Io, plan: Plan, profile: Profile, node: 
         try applyThrough(rebuilt, anchor);
         try operation.finish(io, rebuilt, anchor);
     }
+    try operation.requireCurrent(io);
     if (!published) try Dir.renamePreserve(Dir.cwd(), stage, Dir.cwd(), root, io);
     try fs.syncDirPortable(io, std.fs.path.dirname(root) orelse ".");
 
@@ -412,6 +442,7 @@ fn rebuildPlanned(a: Allocator, io: std.Io, plan: Plan, profile: Profile, node: 
         try applyThrough(slot.*.?, anchor);
         try operation.finish(io, slot.*.?, anchor);
     }
+    try operation.requireCurrent(io);
     std.log.info("rebuilt catalog voter {d} through verified slot {d}", .{ node, anchor.index });
 }
 
@@ -497,7 +528,8 @@ test "file checkpoint preserves metadata snapshot through interrupted compacted 
             .{ .node = 1, .root = first },
             .{ .node = 2, .root = second },
         } };
-        const operation = Rebuild{ .profile = requested, .prior = prior, .replacement = 3 };
+        const destination = try runtime.lockMetadataRoot(a, io, third, .quepaxa);
+        defer destination.close(io);
         var cut: Anchor = undefined;
         for (plan.sources) |source| {
             // No listeners run. A startup checkpoint can cover slots a stopped
@@ -545,35 +577,46 @@ test "file checkpoint preserves metadata snapshot through interrupted compacted 
             try selected.publish(io, host.genesis.dir, &staged);
             if (prior) |installed| try publish(io, host.genesis.dir, installed);
         }
-        if (lagging) {
-            const donor = try operation.open(a, io, first, 1, &peers, key, null);
-            defer donor.deinit();
-            try std.testing.expectError(error.SnapshotRequired, donor.log.next(a, 1));
-        } else {
-            {
-                const host = try operation.open(a, io, first, 1, &peers, key, null);
-                defer host.deinit();
-                try std.testing.expect(host.profile.compact_after_entries == null);
-                try std.testing.expectError(error.SnapshotRequired, host.log.next(a, 0));
-                try applyThrough(host, cut);
-                try stageGeneration(a, io, operation, first, &host.genesis, &host.log, host, cut, .{ .successor = successor });
-                // Lose the process here, before the separate transport marker.
+        {
+            const operation = try Rebuild.acquire(a, io, plan, requested, 3, &destination);
+            defer operation.release(io);
+            if (lagging) {
+                const donor = try operation.open(a, io, first, 1, &peers, key, null);
+                defer donor.deinit();
+                try std.testing.expectError(error.SnapshotRequired, donor.log.next(a, 1));
+            } else {
+                {
+                    const host = try operation.open(a, io, first, 1, &peers, key, null);
+                    defer host.deinit();
+                    try std.testing.expect(host.profile.compact_after_entries == null);
+                    try std.testing.expectError(error.SnapshotRequired, host.log.next(a, 0));
+                    try applyThrough(host, cut);
+                    try stageGeneration(a, io, operation, first, &host.genesis, &host.log, host, cut, .{ .successor = successor });
+                    // Lose the process here, before the separate transport marker.
+                }
+                try std.testing.expectError(error.CatalogRebuildPending, peerKey(a, io, first, old, key));
+                try std.testing.expectError(error.WrongVoterGeneration, peerKey(a, io, first, requested, key));
+                var unrelated = operation;
+                unrelated.profile.voter_generation = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".*;
+                try std.testing.expectError(error.WrongVoterGeneration, unrelated.recoverProfile(a, io, first, 1));
             }
-            try std.testing.expectError(error.CatalogRebuildPending, peerKey(a, io, first, old, key));
-            try std.testing.expectError(error.WrongVoterGeneration, peerKey(a, io, first, requested, key));
-            var unrelated = operation;
-            unrelated.profile.voter_generation = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".*;
-            try std.testing.expectError(error.WrongVoterGeneration, unrelated.recoverProfile(a, io, first, 1));
+            // Losing either survivor's sibling lock invalidates admission
+            // even if the other survivor still has an intact enrollment.
+            try Dir.renamePreserve(tmp.dir, "voter-2.metadata-runtime.lock", tmp.dir, "prior.lock", io);
+            const other_lock = try runtime.lockMetadataRoot(a, io, second, .quepaxa);
+            defer other_lock.close(io);
+            try std.testing.expectError(error.SourceFileChanged, operation.open(a, io, first, 1, &peers, key, null));
         }
-
+        var offline = requested;
+        offline.compact_after_entries = null;
         var selected_ids: [3][16]u8 = undefined;
         for (0..2) |attempt| {
-            try rebuildPlanned(a, io, plan, requested, 3, &peers, third, key, null);
+            try rebuildPlanned(a, io, plan, requested, 3, &peers, third, &destination, key, null);
             for ([_][]const u8{ first, second, third }, 0..) |root, i| {
                 try std.testing.expectError(error.WrongVoterGeneration, peerKey(a, io, root, old, key));
                 const active = try peerKey(a, io, root, requested, key);
                 try std.testing.expectEqual(successor, active);
-                const host = try Host.open(a, io, operation.offline(requested.voter_generation), i + 1, &peers, root, active, null);
+                const host = try Host.open(a, io, offline, i + 1, &peers, root, active, null);
                 defer host.deinit();
                 try applyThrough(host, cut);
                 const selected = (try voter_wal.Generation.read(io, host.genesis.dir)).?;

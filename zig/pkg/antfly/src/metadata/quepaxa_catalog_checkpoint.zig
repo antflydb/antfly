@@ -140,7 +140,7 @@ fn checkEnrollment(io: std.Io, root: Dir, claim: []const u8, rebuilt: bool) !voi
 
 const Selection = struct {
     root: Dir,
-    runtime_lock: ?File,
+    runtime_lock: ?runtime.MetadataRootLock,
     lock: ?File,
     marker: ?files.Published,
     selector: files.Published,
@@ -208,6 +208,7 @@ const Selection = struct {
         defer root.close(io);
         if ((try root.stat(io)).inode != (try self.root.stat(io)).inode) return error.SourceFileChanged;
         try checkEnrollment(io, root, self.claim, self.marker != null);
+        if (self.runtime_lock) |held| try held.requireCurrent(io);
         if (self.lock) |f| {
             const named = try root.statFile(io, replica.lock_name, .{ .follow_symlinks = false });
             if (named.kind != .file or named.inode != (try f.stat(io)).inode) return error.SourceFileChanged;
@@ -561,6 +562,17 @@ test "file checkpoint preserves metadata snapshot authority across compacted and
             const lock = try replica.lockReplica(io, root);
             defer lock.close(io);
             try std.testing.expectError(error.ReplicaAlreadyOpen, runWithKey(a, io, rotate, &shared));
+        }
+        {
+            const selection = try Selection.open(a, io, rotate, claim, input.max_bytes);
+            defer selection.close(io);
+            // The replica and selected snapshot are unchanged. A newly locked
+            // sibling cannot authorize publication with the previous handle.
+            try Dir.renamePreserve(tmp.dir, "voter.metadata-runtime.lock", tmp.dir, "retired.lock", io);
+            const replacement_lock = try runtime.lockMetadataRoot(a, io, path, .quepaxa);
+            defer replacement_lock.close(io);
+            try replacement_lock.requireCurrent(io);
+            try std.testing.expectError(error.SourceFileChanged, selection.check(io, rotate, selection.source));
         }
         wrong = rotate;
         wrong.operation.rewrap.id[0] ^= 1;
