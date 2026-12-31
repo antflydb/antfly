@@ -7204,7 +7204,8 @@ fn admittedCachedRoutes(authority: table_catalog.CatalogSource, names: []const [
 pub fn prepareFailureAfterAbort(err: anyerror) anyerror {
     // The decision authority established non-commit, even if delivery of
     // that abort to a participant still needs recovery.
-    if (write_outcome.isPeerConnectionFailure(err)) return error.TransactionPrepareAbortedUnavailable;
+    if (beginDefinitelyCreatedNoState(err) or write_outcome.isPeerConnectionFailure(err))
+        return error.TransactionPrepareAbortedUnavailable;
     return switch (err) {
         error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
         error.StorageReadTemporarilyUnavailable,
@@ -7237,6 +7238,13 @@ test "distributed txn routing failures need pre-dispatch or durable abort eviden
         try std.testing.expect(!write_outcome.batchFailure(err).mayResubmit());
         try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, preDispatchRoutingError(err, .{}));
         try std.testing.expect(!write_outcome.batchFailure(preDispatchRoutingError(err, .{ .retain_terminal = true })).mayResubmit());
+        try std.testing.expectEqual(error.TransactionPrepareAbortedUnavailable, prepareFailureAfterAbort(err));
+    }
+    // The failed participant created no state, but an earlier participant
+    // might have prepared. Only a confirmed abort permits a fresh attempt.
+    for ([_]anyerror{ error.PreDecisionNotProposed, error.UnknownGroup }) |err| {
+        try std.testing.expect(beginDefinitelyCreatedNoState(err));
+        try std.testing.expect(!write_outcome.batchFailure(err).mayResubmit());
         try std.testing.expectEqual(error.TransactionPrepareAbortedUnavailable, prepareFailureAfterAbort(err));
     }
     try std.testing.expectEqual(error.TransactionPrepareAbortedRowPolicyDenied, prepareFailureAfterAbort(error.RowPolicyDenied));
