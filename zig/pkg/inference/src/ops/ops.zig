@@ -1720,7 +1720,16 @@ pub const Bf16LinearRequest = struct {
     segment_second: ?CT = null,
     segment_third: ?CT = null,
     segment_ends: [2]u32 = .{ 0, 0 },
+    /// A wide `bf16_packed` call projects BF16 weight rows restored from
+    /// the packed ones. `.keep` keeps them for the next call over the same
+    /// rows, `.last` uses kept rows and then frees them (a layer the
+    /// caller projects several times in one forward restores it once).
+    /// Restored rows equal the weight's, so the outputs do not change. A
+    /// call of eight rows or fewer frees every kept restoration.
+    restored: RestoredRows = .none,
 };
+
+pub const RestoredRows = enum { none, keep, last };
 
 /// A BF16 `[rows, cols]` weight losslessly packed for
 /// `DenseWeightFormat.bf16_packed` projections, at load. Null where the
