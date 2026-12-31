@@ -339,13 +339,16 @@ def successor_evidence(restore):
 
 
 def migration_evidence(name):
+    def pin(role):
+        return hashlib.sha256(f"{role}/{name}".encode()).hexdigest()
+
     backend, mode = local.migration.NODES[name]
     standby = backend == "hot_standby"
     index = "recovery_text" if standby else "full_text_index_v0"
     if mode == "relational":
         index = "by_body"
     generation = f"restored-{mode}"
-    successor = hashlib.sha256(f"successor/{name}".encode()).hexdigest()
+    successor = pin("successor")
     steps = dict(
         backup=dict(
             sha256=successor,
@@ -355,7 +358,7 @@ def migration_evidence(name):
         archive_handoff=dict(
             operation="rotate" if mode == "relational" else "rewrap",
             data_key_rotated=mode == "relational",
-            source_sha256=hashlib.sha256(f"source/{name}".encode()).hexdigest(),
+            source_sha256=pin("source"),
             destination_sha256=successor,
             successor_only=True,
             source_retained=True,
@@ -379,7 +382,7 @@ def migration_evidence(name):
                 metadata_verified=True,
             ),
             journals=dict(files=5, encrypted_volume=True),
-            checkpoints=dict(generation=generation, sha256="a" * 64, size_bytes=821),
+            checkpoints=dict(generation=generation, sha256=pin("seed"), size_bytes=821),
             artifacts=dict(
                 authenticated=True,
                 metadata_key_id="metadata",
@@ -420,12 +423,12 @@ def migration_evidence(name):
                 standby_successor="metadata-standby",
             ),
             independent_keys=dict(
-                primary_scope_id="c" * 32,
-                standby_scope_id="d" * 32,
+                primary_scope_id=pin("primary")[:32],
+                standby_scope_id=pin("standby")[:32],
                 wrong_keys_rejected=True,
             ),
             retained=dict(dependencies=8, key_reference="metadata"),
-            archives=dict(generation=generation, sha256="a" * 64, copies=2),
+            archives=dict(generation=generation, sha256=pin("seed"), copies=2),
             retirement=dict(
                 status="retirement_dependency",
                 live_key_reference="metadata-primary-live",
@@ -443,7 +446,9 @@ def migration_evidence(name):
             ),
             journals=dict(groups=3, voters=3),
             checkpoints=dict(
-                groups=3, priming_rows=6 if backend == "raft" else 3, sha256="a" * 64
+                groups=3,
+                priming_rows=6 if backend == "raft" else 3,
+                sha256=pin("checkpoint"),
             ),
             artifacts=dict(
                 groups=3,
@@ -454,27 +459,29 @@ def migration_evidence(name):
             enrollment=dict(
                 method="fresh_restore",
                 scope="session_table_journal",
-                store_ids_sha256="b" * 64,
+                store_ids_sha256=pin("enrolled"),
                 voters=3,
                 stores=21,
             ),
             rewrap=dict(
                 scope="session_table_journal",
-                store_ids_sha256="b" * 64,
+                store_ids_sha256=pin("enrolled"),
                 stores=21,
                 cancelled_stores=18 if backend == "quepaxa" else 0,
                 predecessor="migration",
                 successor="successor",
             ),
             restart=dict(voters=3, rows=4),
-            retained=dict(dependencies=7, key_reference="migration", sha256="f" * 64),
+            retained=dict(
+                dependencies=7, key_reference="migration", sha256=pin("retained")
+            ),
             retirement=dict(blocked_before_rewrap=28, verified_copies=28),
             replacement=dict(
                 departing=6,
                 incoming=7,
                 groups=3,
                 stores=14,
-                sha256="a" * 64,
+                sha256=pin("replacement"),
                 index_name=index,
                 indexed_rows=5,
                 local_index_groups=3 if mode == "document" else 0,
@@ -483,7 +490,7 @@ def migration_evidence(name):
                 node=7,
                 rows=13 if backend == "raft" else 10,
                 missed=3,
-                sha256="a" * 64,
+                sha256=pin("replacement"),
                 index_name=index,
                 indexed_rows=8,
                 local_index_groups=3 if mode == "document" else 0,
@@ -515,7 +522,7 @@ def migration_evidence(name):
                 progress_removed=True,
             )
             steps["cancelled_owners"] = dict(
-                plan_blake3="d" * 64, revision=3, groups=3, assignments=9
+                plan_blake3=pin("cancelled"), revision=3, groups=3, assignments=9
             )
             steps["retained"]["dependencies"] = 13
 
@@ -531,14 +538,14 @@ def migration_evidence(name):
             reader(
                 step,
                 lsn=5,
-                page_sha256="1" * 64,
+                page_sha256=pin("token"),
                 resumed_rows=2,
-                expected_sha256="2" * 64,
-                resumed_sha256="2" * 64,
+                expected_sha256=pin("tail"),
+                resumed_sha256=pin("tail"),
             )
         reader(
             "reader_fencing",
-            page_sha256="1" * 64,
+            page_sha256=pin("token"),
             former_status=503,
             promoted_status=409,
             switch_lsn=6,
@@ -552,10 +559,10 @@ def migration_evidence(name):
             before_rows=4,
             fresh_rows=4,
             rewritten_rows=1,
-            before_sha256="1" * 64,
-            retained_sha256="1" * 64,
-            fresh_sha256="2" * 64,
-            released_sha256="2" * 64,
+            before_sha256=pin("before"),
+            retained_sha256=pin("before"),
+            fresh_sha256=pin("rewrapped"),
+            released_sha256=pin("rewrapped"),
         )
         reader(
             "reader_rejoin",
@@ -564,11 +571,11 @@ def migration_evidence(name):
             before_rows=5,
             fresh_rows=8,
             rewritten_rows=1,
-            before_sha256="3" * 64,
-            retained_sha256="3" * 64,
-            fresh_sha256="4" * 64,
-            released_sha256="4" * 64,
-            baseline_sha256="2" * 64,
+            before_sha256=pin("sentinel"),
+            retained_sha256=pin("sentinel"),
+            fresh_sha256=pin("rejoined"),
+            released_sha256=pin("rejoined"),
+            baseline_sha256=pin("rewrapped"),
         )
     return dict(version=4, backend=backend, mode=mode, observations=steps)
 
@@ -4831,7 +4838,7 @@ def test_encryption_contract_requires_every_matching_capability(node, tmp_path):
         ("acknowledgement", "inserted", 1),
         ("acknowledgement", "sync_mode", "local"),
         ("rewrap", "standby_successor", "metadata-primary"),
-        ("independent_keys", "standby_scope_id", "c" * 32),
+        ("independent_keys", "standby_scope_id", "0" * 32),
         ("fencing", "fence_sha256", "0" * 64),
         ("promotion", "epoch", 2),
         ("archives", "sha256", "e" * 64),

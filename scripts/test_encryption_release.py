@@ -142,17 +142,107 @@ def test_migration_receipt_requires_a_learner_data_group(mode):
         migration.validate(node, report)
 
 
-def test_migration_receipt_rejects_learner_reuse_across_workloads():
+@pytest.mark.parametrize("copied", ["receipt", "image_id", "cancelled_plan"])
+def test_migration_receipt_rejects_learner_reuse_across_workloads(copied):
     records = {
         name: migration_evidence(name)
         for name, (backend, _) in migration.NODES.items()
         if backend == "quepaxa"
     }
     assert migration.validate_migrations(records, selection=records) == records
-    left, right = (r["observations"]["learner_resume"] for r in records.values())
-    left.update(right, backup_sha256=left["backup_sha256"])
-    with pytest.raises(ValueError, match="reused learner confirmation"):
+    first, second = (r["observations"] for r in records.values())
+    left, right = first["learner_resume"], second["learner_resume"]
+    reason = "reused learner confirmation"
+    if copied == "receipt":
+        left.update(right, backup_sha256=left["backup_sha256"])
+    elif copied == "image_id":
+        left["image_id"] = right["image_id"]
+        marker = migration.confirmed_learner_progress(
+            bytes.fromhex(left["plan_blake3"]),
+            left["interrupted_index"],
+            bytes.fromhex(left["image_id"]),
+            left["confirmed_bytes"],
+        )
+        left["progress_sha256"] = hashlib.sha256(marker).hexdigest()
+    else:
+        first["cancelled_owners"] = second["cancelled_owners"]
+        reason = "reused cancelled owner plan"
+    for node, report in records.items():
+        migration.validate(node, report)
+    with pytest.raises(ValueError, match=reason):
         migration.validate_migrations(records, selection=records)
+
+
+@pytest.mark.parametrize(
+    "cohort,step,field,role",
+    [
+        (VOTERS, "checkpoints", "sha256", "checkpoint"),
+        (VOTERS, "enrollment", "store_ids_sha256", "enrollment"),
+        (VOTERS, "retained", "sha256", "retained inventory"),
+        (VOTERS, "replacement", "sha256", "replacement inventory"),
+        (VOTERS, "reader_rewrap", "before_sha256", "reader image"),
+        (VOTERS, "reader_rewrap", "fresh_sha256", "reader image"),
+        (VOTERS, "reader_rejoin", "before_sha256", "reader image"),
+        (VOTERS, "reader_rejoin", "fresh_sha256", "reader image"),
+        (STANDBY, "archives", "sha256", "checkpoint"),
+        (STANDBY, "independent_keys", "primary_scope_id", "standby envelope"),
+        (STANDBY, "independent_keys", "standby_scope_id", "standby envelope"),
+        (STANDBY, "reader_replay", "page_sha256", "reader token"),
+        (STANDBY, "reader_replay", "expected_sha256", "reader image"),
+    ],
+)
+def test_migration_matrix_rejects_copied_artifact_and_reader_pins(
+    cohort, step, field, role
+):
+    source, target = cohort[0], cohort[-1]
+    records = {node: migration_evidence(node) for node in migration.NODES}
+    original = records[source]["observations"][step][field]
+    observations = records[target]["observations"]
+    replaced = observations[step][field]
+    # Preserve every within-case equality, including the released SQL
+    # baseline, the two standby archive copies and the promotion check.
+    for facts in observations.values():
+        for name, value in facts.items():
+            if value == replaced:
+                facts[name] = original
+    migration.validate(target, records[target])
+    with pytest.raises(ValueError, match=f"reused {role}"):
+        migration.validate_migrations(records)
+    subset = {node: records[node] for node in (source, target)}
+    with pytest.raises(ValueError, match=f"reused {role}"):
+        migration.validate_migrations(subset, selection=subset)
+
+
+@pytest.mark.parametrize("node", migration.NODES)
+def test_migration_reader_image_cannot_stand_in_for_a_checkpoint(node):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    if node in STANDBY:
+        image = facts["reader_replay"]["resumed_sha256"]
+        facts["archives"]["sha256"] = image
+    else:
+        image = facts["reader_rejoin"]["released_sha256"]
+    facts["checkpoints"]["sha256"] = image
+    with pytest.raises(ValueError, match="reused reader image"):
+        migration.validate_migrations({node: report}, selection=[node])
+
+
+@pytest.mark.parametrize("node", STANDBY)
+def test_standby_requires_two_distinct_enrolled_scopes(node):
+    report = migration_evidence(node)
+    keys = report["observations"]["independent_keys"]
+    keys["standby_scope_id"] = keys["primary_scope_id"]
+    with pytest.raises(ValueError, match="standby reused"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("field", ["self", "step"])
+def test_migration_observation_fields_cannot_shadow_the_recorder(field):
+    node = VOTERS[0]
+    report = migration_evidence(node)
+    report["observations"]["retained"][field] = "retained"
+    with pytest.raises(ValueError, match="invalid encryption observation fields"):
+        migration.validate(node, report)
 
 
 @pytest.mark.parametrize("original", ["source_sha256", "destination_sha256"])

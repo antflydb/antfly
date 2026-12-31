@@ -171,7 +171,7 @@ class Evidence:
     def required(self):
         return COMMON | CAPABILITIES[self.backend]
 
-    def record(self, step, **observed):
+    def record(self, step, /, **observed):
         if step not in self.required or step in self.observations:
             raise ValueError(f"unexpected or duplicate encryption observation {step}")
         if not observed:
@@ -213,8 +213,50 @@ def validate(node, report):
     return report
 
 
+def _migration_pins(row):
+    """Emit each independently produced identity once, after checking continuity."""
+    # The workload draws fresh keys and bodies, directory enrollment creates
+    # random store IDs, and native page captures include a fresh nonce. Scope
+    # names, restore job IDs and fence receipts can repeat in private clusters.
+    handoff = row["archive_handoff"]
+    yield "migration archive", handoff["source_sha256"]
+    yield "migration archive", handoff["destination_sha256"]
+    yield "checkpoint", row["checkpoints"]["sha256"]
+    if "independent_keys" in row:
+        # The two archive copies intentionally pin the same seed. Both page
+        # resumes also have to match the original token and its expected rows.
+        yield "standby envelope", row["independent_keys"]["primary_scope_id"]
+        yield "standby envelope", row["independent_keys"]["standby_scope_id"]
+        yield "reader token", row["reader_replay"]["page_sha256"]
+        yield "reader image", row["reader_replay"]["expected_sha256"]
+        return
+
+    yield "enrollment", row["enrollment"]["store_ids_sha256"]
+    yield "retained inventory", row["retained"]["sha256"]
+    yield "replacement inventory", row["replacement"]["sha256"]
+    for step in ("reader_rewrap", "reader_rejoin"):
+        yield "reader image", row[step]["before_sha256"]
+        yield "reader image", row[step]["fresh_sha256"]
+    if cancelled := row.get("cancelled_owners"):
+        # The staging plan commits to this restore's source artifacts, even
+        # though cancellation prevented the target from being published.
+        yield "cancelled owner plan", cancelled["plan_blake3"]
+    if learner := row.get("learner_resume"):
+        # A retry can install the interrupted spool. Its authenticator, plan
+        # and progress marker still identify this specific transfer.
+        for name in (
+            "plan_blake3",
+            "image_id",
+            "progress_sha256",
+            "interrupted_sha256",
+        ):
+            yield "learner confirmation", learner[name]
+        if learner["interrupted_sha256"] != learner["installed_sha256"]:
+            yield "learner confirmation", learner["installed_sha256"]
+
+
 def validate_migrations(records, *, selection=None):
-    """Every workload creates its own encrypted source and successor archive."""
+    """Reconcile independent artifacts and reader images across the selected cases."""
     expected = NODES.keys() if selection is None else set(selection)
     if (
         not expected
@@ -226,23 +268,10 @@ def validate_migrations(records, *, selection=None):
     seen = set()
     for node, report in records.items():
         observations = validate(node, report)["observations"]
-        handoff = observations["archive_handoff"]
-        for name in ("source_sha256", "destination_sha256"):
-            if handoff[name] in seen:
-                raise ValueError(f"reused migration archive for {node}/{name}")
-            seen.add(handoff[name])
-        if learner := observations.get("learner_resume"):
-            # A retry can legitimately install the same file. No other
-            # workload may use either image or its confirmation marker.
-            receipts = {
-                learner["interrupted_sha256"],
-                learner["installed_sha256"],
-                learner["progress_sha256"],
-                learner["plan_blake3"],
-            }
-            if seen.intersection(receipts):
-                raise ValueError(f"reused learner confirmation for {node}")
-            seen.update(receipts)
+        for role, pin in _migration_pins(observations):
+            if pin in seen:
+                raise ValueError(f"reused {role} for {node}")
+            seen.add(pin)
     return records
 
 
