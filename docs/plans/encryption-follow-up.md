@@ -168,6 +168,51 @@ The QuePaxa learner and standby promotion paths retain their separate
 admission rules. Recheck the lost-volume and outage scenarios with a
 binary containing this change and the runtime changes from #2337.
 
+### Replacement and query follow-up
+
+The `811f56952294` CLI passed the three clustered managed SQL cases in
+1,033.78 seconds. All four QuePaxa drain and outage cases with generated
+and chunked indexes passed in 113.69 seconds. A separate twelve-case run
+recorded four passes and eight failures. The Raft mixed chain passed,
+as did the QuePaxa generated, chunked and LEANN volume losses. The other
+cases exposed gaps in visibility of the final voter report, setup after
+an uncertain batch, recovered LEANN publication and historical QuePaxa
+installation replay.
+
+Both stripped Debug packages at `6427cb43a9` and `e280884038` built in
+108 steps each. With the former CLI `bb4901754517`, Raft LEANN and
+generated-index volume loss passed. The single- and two-shard Raft
+tests that write after an outage stalled at membership admission.
+Five of thirteen previously failing QuePaxa grant cases passed. Profiled
+requests identified separate failures in grouped text reads on pristine
+owners, graph traversal from filtered embeddings and enumeration of
+MATCH anchors with a row grant.
+
+The Raft handoff must distinguish the installed route from the current
+write position. To replace a disconnected voter, the original report must
+cover the same installed statement route. Confirm the current applied
+head, catalog identity, protocol and original membership independently.
+Check all retained entries after the report through the committed head
+against the same statement stamp. A new installation, changed route,
+missing log interval, seal or unrecognized operation blocks this path.
+A new learner checkpoint may include newer writes. Keep the log after
+the report until promotion or removal so a new leader can repeat the
+check. A restart still requires renewed admission.
+
+On QuePaxa, a successor can replay a historical installation at a reused
+voter ordinal only while replaying the certified predecessor log. Check
+the installer, group, epoch, replacement identities and exact command at
+its original position. The live signer and ordinary mount continue to
+require their own placement. An encrypted LEANN transfer must verify
+the same source cut, full vector bindings and publication authority
+before sealing the receiver's private rebuilt index.
+
+For a setup batch with an uncertain response, verify the new document
+IDs and exact packed embeddings through read-index. Also wait for
+fresh index counts, boundary rankings and any generated skip coverage.
+Never resubmit the batch. The later majority-write step still requires
+its original acknowledgement.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -192,7 +237,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-216 engine regressions. They include separate 4,096-range proof recovery
+223 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan

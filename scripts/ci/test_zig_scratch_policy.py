@@ -5332,6 +5332,11 @@ class HybridProofPolicy(unittest.TestCase):
         limit = function_flow(group, "learnerCompactionLimit")
         self.assertIn("!self.snapshotTransferAdmitted()", limit)
         self.assertIn("@max(floor,peer.match_index)", limit)
+        self.assertIn("@min(acknowledged,retained)", limit)
+        grant = function_flow(group, "grantSnapshotTransfer")
+        self.assertIn("cut<self.pending_compact_index", grant)
+        self.assertIn("error.SnapshotRetentionConflict", grant)
+        self.assertIn("!conf.eql(current.conf_state)", grant)
         ready = function_flow(group, "learnerReadyForPromotion")
         for condition in (
             "state.applied_index!=through",
@@ -5489,7 +5494,12 @@ class HybridProofPolicy(unittest.TestCase):
         ):
             self.assertIn(binding, capture)
         installed = function_flow(receipt, "requireInstalled")
-        self.assertIn("!self.covers(observed)", installed)
+        self.assertIn("!self.covers(observed,route.installed)", installed)
+        cover = function_flow(receipt, "covers")
+        self.assertIn("installed.index<=self.applied", cover)
+        self.assertIn("installed.term<=self.term", cover)
+        self.assertIn("head.seal==null", cover)
+        self.assertIn("Stamp.Route.capture(&route.fence)", installed)
         self.assertIn("!protocol.isMountedStatementFloor(", installed)
         self.assertIn("route.target().admissionDigest(a)", installed)
         stable = function_flow(receipt, "current")
@@ -5500,6 +5510,12 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("head.term!=self.head_term", suffix)
         self.assertIn("self.head_index==baseandself.head_term!=base_term", suffix)
         self.assertIn("entry.entry_type==.normalandentry.data.len==0", suffix)
+        self.assertIn("entry.index<=self.head_index", suffix)
+        self.assertIn("continuesAppliedRoute(entry.data,route)", suffix)
+        entries = (ROOT / "antfly/src/data/statement_entry.zig").read_text()
+        continuation = function_flow(entries, "continuesAppliedRoute")
+        self.assertIn("Stamp.decodeBound(&stamp,route)", continuation)
+        self.assertIn(".seal,.topology,.owner_control,.merge_copy=>false", continuation)
         self.assertIn("Addition.canonicalEntry(", suffix)
         addition = runtime.split("const StatementAddition = struct", 1)[1]
         self.assertIn("!source.current(", function_flow(addition, "current"))
@@ -5514,6 +5530,12 @@ class HybridProofPolicy(unittest.TestCase):
             "conf.learners.len==1andprotocol.isMountedStatementFloor(marker)", compact
         )
         self.assertIn("self.dataRaftBatchProtocolPreflight(", compact)
+        self.assertLess(
+            compact.index("!source.current(group,applied,conf.learners[0])"),
+            compact.index(
+                "group.admitLearnerSnapshotTransfer(term,conf,source.receipt.applied)"
+            ),
+        )
         self.assertLess(
             compact.index("!source.current(group,applied,conf.learners[0])"),
             compact.index("group.admitSnapshotTransfer("),

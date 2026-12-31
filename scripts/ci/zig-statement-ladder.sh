@@ -104,6 +104,9 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort keeps the row and artifact grants on remote MATCH anchors"
         "retained read client search cohort binds graph identity and reachability to the primary owner without incidental text"
         "retained read client search cohort skips a reachable rebuilding worker only before fresh admission"
+        "storage.db snapshot admission proves a pristine grouped passage owner and rechecks its grants"
+        "statement repair pins exact graph MATCH anchors and their row grant on the primary cut"
+        "retained read client search cohort preserves filtered sparse graph seed grants on the owner wire"
         "retained read client search cohort only certifies exhausted single vector windows"
         "retained read client search cohort reserves one unambiguous text source beside a sparse list"
         "storage.db snapshot admission binds dense members and aggregation inputs to source grants"
@@ -153,6 +156,7 @@ if [[ "$stage" == release ]]; then
         "storage.hot_standby lost switch receipt fences adoption until progress recovers"
         "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion"
         "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain"
+        "raft model encrypted statement replacement validates missed writes against the original mounted route"
         "native backup origin releases the encoded protected manifest before restore"
         "native backup origin releases a repair name if growing the repair list fails"
         "restore materialization streams a pinned manifest and preserves the last verified copy on interruption"
@@ -600,6 +604,7 @@ if [[ "$stage" == release ]]; then
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     require_tests_passed "$reports/recovery.log" \
         "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion" \
+        "multi raft replacement retains the voter suffix through a newer checkpoint and restart" \
         "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail" \
         "multi raft pending snapshot keeps its payload through a leader change" \
         "leader defers a busy snapshot read without consuming a transfer attempt" \
