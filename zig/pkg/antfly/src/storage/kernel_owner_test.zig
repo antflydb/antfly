@@ -4502,6 +4502,18 @@ const RetainedDonorReads = struct {
     const native = @import("relational_read_provider.zig");
     const authority = @import("retained_read_registry.zig");
     const lifecycle = local.storage_db_generation_lifecycle;
+    const protection = @import("replica_protection.zig");
+    const envelope = local.common_directory_key;
+    const StoreIds = struct { primary: [16]u8, journal: [16]u8 };
+    const Recipient = struct {
+        backend: protection.Backend,
+        root: []const u8,
+        path: []const u8,
+        keyring: []const u8,
+        key_id: []const u8,
+        table: abi.OpenRequest,
+        body: []const u8,
+    };
 
     fn controlScope(mode: ReaderMode) authority.Scope {
         // A separate principal whose grant remains unchanged.
@@ -4595,27 +4607,49 @@ const RetainedDonorReads = struct {
         try t.expectError(error.GenerationTransitionActive, lifecycle.beginProcessExclusiveWithIo(path, t.io));
     }
 
-    fn drain(self: *RetainedDonorReads, backend: @import("replica_protection.zig").Backend, root: []const u8, path: []const u8, retained_key: []const u8) !void {
-        // Bind the old key dependency to the actual pinned physical store.
+    fn readStoreId(path: []const u8, name: []const u8, managed: envelope.Managed, key_id: []const u8) ![16]u8 {
+        const file = try std.fs.path.join(t.allocator, &.{ path, name });
+        defer t.allocator.free(file);
+        const encoded = try std.Io.Dir.cwd().readFileAlloc(t.io, file, t.allocator, .limited(envelope.max_envelope_bytes));
+        defer t.allocator.free(encoded);
+        var dependency: @FieldType(envelope.Inventory, "dependency") = undefined;
+        var material = try envelope.unlock(managed, encoded, &dependency);
+        defer material.deinit();
+        try t.expectEqualStrings(key_id, dependency.key_id);
+        return material.store_id;
+    }
+
+    fn inspect(backend: protection.Backend, root: []const u8, path: []const u8, keyring: []const u8, key_id: []const u8) !StoreIds {
         const identity = try local.storage_db_root_identity.load(t.allocator, t.io, root);
         var owner: [80]u8 = undefined;
         const mount = try local.common_directory_key_mount.Mount.init(t.allocator, .{
             .owner = try backend.tableRoot(&owner, identity.incarnation),
-            .keyring_path = retained_key,
+            .keyring_path = keyring,
             .index_format = local.common_directory_key.IndexFormat.current,
         });
         defer mount.deinit();
-        const envelope = local.common_directory_key;
-        const file = try std.fs.path.join(t.allocator, &.{ path, "directory.key" });
-        defer t.allocator.free(file);
-        const encoded = try std.Io.Dir.cwd().readFileAlloc(t.io, file, t.allocator, .limited(envelope.max_envelope_bytes));
-        defer t.allocator.free(encoded);
-        var primary_owner: [64]u8 = undefined;
-        var dependency: @FieldType(envelope.Inventory, "dependency") = undefined;
-        var material = try envelope.unlock(mount.table(8181, &primary_owner), encoded, &dependency);
-        defer material.deinit();
-        try t.expectEqualStrings("donor", dependency.key_id);
-        try t.expectEqualSlices(u8, &self.store_id, &material.store_id);
+        var options: struct {
+            primary_backend: struct { lsm: struct { directory_key: ?envelope.Managed = null } = .{} } = .{},
+            frozen_directory_key: ?envelope.Managed = null,
+            change_journal_directory_key: ?envelope.Managed = null,
+        } = .{};
+        var scope: protection.TableScope = undefined;
+        try scope.bind(backend, mount, 8181, false, &options);
+        const primary = try readStoreId(path, "directory.key", options.primary_backend.lsm.directory_key.?, key_id);
+        const journal = try readStoreId(path, "change_journal/directory.key", options.change_journal_directory_key.?, key_id);
+        try t.expect(!std.mem.eql(u8, &primary, &journal));
+        return .{ .primary = primary, .journal = journal };
+    }
+
+    fn drain(self: *RetainedDonorReads, backend: protection.Backend, root: []const u8, path: []const u8, retained_key: []const u8, replacement: StoreIds) !void {
+        // A rewrap preserves the underlying generation. This enrollment must
+        // instead publish independent primary and journal stores.
+        const original = try inspect(backend, root, path, retained_key, "donor");
+        try t.expectEqual(self.store_id, original.primary);
+        for ([_][16]u8{ original.primary, original.journal }) |id| {
+            try t.expect(!std.mem.eql(u8, &id, &replacement.primary));
+            try t.expect(!std.mem.eql(u8, &id, &replacement.journal));
+        }
 
         const scope = self.active.binding;
         var expired = try retained_fixture.expireCursor(&self.registry, self.expiring.token, scope, self.expiring.view);
@@ -4665,16 +4699,52 @@ const RetainedDonorReads = struct {
         try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(t.io, root, .{}));
     }
 
-    fn verifyReplacement(owner: *client.Owner, old: authority.Token, body: []const u8, mode: ReaderMode) !void {
+    fn observePublished(self: *RetainedDonorReads, source_path: []const u8, recipient: Recipient, mode: ReaderMode) !StoreIds {
+        try self.expectHeld(source_path, initial_pins);
+        const ids = try verifyReplacement(recipient, self.active.token, mode);
+        try self.expectHeld(source_path, initial_pins);
+        return ids;
+    }
+
+    fn verifyReplacement(recipient: Recipient, old: ?authority.Token, mode: ReaderMode) !StoreIds {
+        // Inspect before open: a missing journal must not be recreated by
+        // the fresh owner and then counted as a successful installation.
+        const ids = try inspect(recipient.backend, recipient.root, recipient.path, recipient.keyring, recipient.key_id);
+        var context: client.Context = .{};
+        try context.ensure();
+        defer context.deinit();
+        switch (recipient.backend) {
+            .raft => try client.Context.configureRaftTableDirectoryKeys(context.handle, recipient.root, recipient.keyring),
+            .quepaxa => try client.Context.configureTableDirectoryKeys(context.handle, recipient.root, recipient.keyring),
+        }
+        var request = recipient.table;
+        request.context = context.handle;
+        request.path = .fromSlice(recipient.path);
+        request.replicated_leann = @intFromBool(recipient.backend == .quepaxa);
+        var owner = try client.Owner.open(request);
+        defer owner.deinit();
+        var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
+        defer found.deinit();
+        try t.expect(std.mem.indexOf(u8, found.bytes(), recipient.body) != null);
+        const provider = try native.acquire(owner.handle);
+        const generation = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(ids.primary, generation.store_id);
+        try t.expectEqual(0, generation.retained_snapshots);
         const scope = controlScope(mode);
         var cursor: Cursor = .{};
         var registry = try authority.Registry.init(t.allocator, t.io, 18, 1, 1, 100);
         defer registry.deinit();
-        try cursor.open(&registry, try native.acquire(owner.handle), 1, mode, scope);
-        try t.expectEqual(old.slot, cursor.token.slot);
-        try t.expectEqual(old.sequence, cursor.token.sequence);
-        try t.expectError(error.RetainedReadNotFound, registry.borrow(old, scope, .cursor, 2));
-        try cursor.expectBody(&registry, body);
+        try cursor.open(&registry, provider, 1, mode, scope);
+        try t.expectEqual(1, (try provider.readStats()).?.retained_snapshots);
+        if (old) |token| {
+            try t.expectEqual(token.slot, cursor.token.slot);
+            try t.expectEqual(token.sequence, cursor.token.sequence);
+            try t.expectError(error.RetainedReadNotFound, registry.borrow(token, scope, .cursor, 2));
+        }
+        try cursor.expectBody(&registry, recipient.body);
+        try registry.close(cursor.token, scope);
+        try t.expectEqual(0, (try provider.readStats()).?.retained_snapshots);
+        return ids;
     }
 };
 
@@ -4855,29 +4925,26 @@ fn checkRaftEnrollment(mode: ReaderMode) !void {
         try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
     }
 
-    try reads.drain(.raft, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch));
+    try tmp.dir.deleteFile(io, "wire.json");
+    try tmp.dir.access(io, "recipient/group-8181/table-directory-key.enrolled", .{});
+    const recipient: RetainedDonorReads.Recipient = .{
+        .backend = .raft,
+        .root = destination,
+        .path = target_path,
+        .keyring = recipient_key,
+        .key_id = "recipient",
+        .table = table,
+        .body = marker,
+    };
+    const published = try reads.observePublished(source_path, recipient, mode);
+    try reads.drain(.raft, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch), published);
     donor.deinit();
     donor_open = false;
     try RetainedDonorReads.reclaim(source_root, source_path);
     try tmp.dir.deleteFile(io, "retained-donor.json");
 
-    // A fresh owner must recover with only the recipient's local wrapping key.
-    try tmp.dir.deleteFile(io, "wire.json");
-    try tmp.dir.access(io, "recipient/group-8181/table-directory-key.enrolled", .{});
-    try tmp.dir.access(io, "recipient/group-8181/table-db/change_journal/directory.key", .{});
-    var cold: client.Context = .{};
-    try cold.ensure();
-    defer cold.deinit();
-    try client.Context.configureRaftTableDirectoryKeys(cold.handle, destination, recipient_key);
-    var recipient = table;
-    recipient.context = cold.handle;
-    recipient.path = .fromSlice(target_path);
-    var owner = try client.Owner.open(recipient);
-    defer owner.deinit();
-    try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, marker, mode);
-    var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
-    defer found.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, found.bytes(), marker) != null);
+    const cold = try RetainedDonorReads.verifyReplacement(recipient, reads.active.token, mode);
+    try std.testing.expectEqualDeep(published, cold);
 }
 
 test "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys" {
@@ -4945,30 +5012,34 @@ fn checkQuePaxaEnrollment(encrypted: bool, mode: ReaderMode) !void {
     defer if (encrypted) reads.deinit();
     var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
     write.deinit();
-    try @import("quepaxa_enrollment_fixture.zig").installWithKeyring(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring, donor_key, table.schema_json);
-    try tmp.dir.deleteFile(io, "wire.json");
+    const enrollment = @import("quepaxa_enrollment_fixture.zig");
+    const image = try enrollment.checkpoint(scratch, &donor, donor_context.handle, source_projection, transfer, donor_key);
     if (encrypted) {
         try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
-        try reads.drain(.quepaxa, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch));
+        try reads.expectHeld(source_path, RetainedDonorReads.initial_pins);
+    }
+    try enrollment.installCheckpoint(scratch, image, transfer, destination, target_path, disk_keyring, table.schema_json);
+    try tmp.dir.deleteFile(io, "wire.json");
+    const recipient: RetainedDonorReads.Recipient = .{
+        .backend = .quepaxa,
+        .root = destination,
+        .path = target_path,
+        .keyring = disk_keyring,
+        .key_id = "disk",
+        .table = table,
+        .body = "protected fixture",
+    };
+    var published: ?RetainedDonorReads.StoreIds = null;
+    if (encrypted) {
+        published = try reads.observePublished(source_path, recipient, mode);
+        try reads.drain(.quepaxa, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch), published.?);
         donor.deinit();
         donor_open = false;
         try RetainedDonorReads.reclaim(source_root, source_path);
         try tmp.dir.deleteFile(io, "retained-donor.json");
     }
-    var target_context: client.Context = .{};
-    try target_context.ensure();
-    defer target_context.deinit();
-    try client.Context.configureTableDirectoryKeys(target_context.handle, destination, disk_keyring);
-    var recipient = table;
-    recipient.context = target_context.handle;
-    recipient.path = .fromSlice(target_path);
-    recipient.replicated_leann = 1;
-    var owner = try client.Owner.open(recipient);
-    defer owner.deinit();
-    if (encrypted) try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, "protected fixture", mode);
-    var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
-    defer found.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "protected fixture") != null);
+    const cold = try RetainedDonorReads.verifyReplacement(recipient, if (encrypted) reads.active.token else null, mode);
+    if (published) |ids| try std.testing.expectEqualDeep(ids, cold);
 }
 
 test "opaque data raft apply owner preserves batch snapshot and placement lifecycle" {
