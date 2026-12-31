@@ -251,6 +251,16 @@ pub const testing = if (builtin.is_test) struct {
         try std.testing.expectError(error.DuplicateField, encodeQueryResponses(a, "docs", request.req, .{}, .{ .alloc = a, .hits = &hits, .total_hits = 1 }));
     }
 
+    pub fn expectFieldCoverage() !void {
+        for (internal_shard_field_names) |name| {
+            const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"{s}\":null}}", .{name});
+            defer std.testing.allocator.free(body);
+            try std.testing.expect(isInternalShardFieldName(name));
+            try std.testing.expect(mentionsQueryField(body, .contract));
+            try std.testing.expect(mentionsQueryField(body, .forbidden));
+        }
+    }
+
     pub fn bodyHasInternalShardFields(alloc: std.mem.Allocator, body: []const u8) !bool {
         return queryBodyHasInternalShardFields(alloc, body);
     }
@@ -3115,33 +3125,7 @@ const query_body_contract_fields_empty: QueryBodyContractFields = .{
 };
 
 fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBodyContractFields {
-    // perf/lwa-search-overhead: this runs on every query admission (see
-    // `parseQueryRequestWithDeadlineCore`) and today always pays for a
-    // full `std.json.Value` parse plus a graph-query validation pass,
-    // even for the overwhelmingly common plain query that uses none of
-    // these extensions. If the body contains none of the literal key
-    // texts this function ever looks at or rejects on ("lake_read",
-    // "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries",
-    // "with", "hierarchy", "timeout_ms", "graph_metric", and everything
-    // `isInternalShardFieldName` matches, which already covers
-    // "_embedding_limits"), none of them can be present as an object
-    // member, so every flag is exactly `false` and there is nothing for
-    // `validateRawGraphQueriesValueAlloc` to validate. Same "substring
-    // absent => skip the parse" idiom as `parseQueryTimeoutMs` and
-    // `queryBodyHasForbiddenPublicDocIdentityControlFields` above; a
-    // false positive on the check just falls through to the real parse.
-    // A `\uXXXX`-escaped member name (any backslash at all) also always
-    // falls through, never concluding "absent" from a substring miss.
-    only_fast_path: {
-        if (std.mem.indexOfScalar(u8, body, '\\') != null) break :only_fast_path;
-        inline for (.{ "lake_read", "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries", "\"with\"", "\"hierarchy\"", "\"timeout_ms\"", "\"graph_metric\"" }) |needle| {
-            if (std.mem.indexOf(u8, body, needle) != null) break :only_fast_path;
-        }
-        inline for (internal_shard_field_names) |field| {
-            if (std.mem.indexOf(u8, body, field) != null) break :only_fast_path;
-        }
-        return query_body_contract_fields_empty;
-    }
+    if (!mentionsQueryField(body, .contract)) return query_body_contract_fields_empty;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
@@ -14378,22 +14362,39 @@ fn queryBodyHasForbiddenDocIdentityControlFields(alloc: std.mem.Allocator, body:
         parsed.value.object.get("allow_doc_identity_reassignment") != null;
 }
 
-/// Cheap substring pre-check for `objectHasForbiddenPublicQueryField`'s
-/// three named fields plus every name `isInternalShardFieldName` matches:
-/// true only if none of their literal key texts could possibly be an
-/// object member of `body` (none of the substrings occur at all). A false
-/// positive (a name appearing only inside unrelated string content) just
-/// falls through to the real parse below, same as every other guard of
-/// this shape in this file -- never a false negative.
-fn bodyCouldHaveForbiddenPublicQueryField(body: []const u8) bool {
-    // A `\uXXXX`-escaped member name defeats every substring check below,
-    // so any backslash at all must answer "could have", never "absent".
-    if (std.mem.indexOfScalar(u8, body, '\\') != null) return true;
-    inline for (.{ "\"source_projection\"", "\"identity_read_generation\"", "\"allow_doc_identity_reassignment\"" }) |needle| {
-        if (std.mem.indexOf(u8, body, needle) != null) return true;
+const QueryField = enum { internal, contract, forbidden };
+
+const query_fields = blk: {
+    const contract = [_][]const u8{ "lake_read", "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries", "with", "hierarchy", "timeout_ms", "graph_metric" };
+    const forbidden = [_][]const u8{ "source_projection", "identity_read_generation", "allow_doc_identity_reassignment" };
+    var pairs: [internal_shard_field_names.len + contract.len + forbidden.len]struct { []const u8, QueryField } = undefined;
+    var i: usize = 0;
+    for (internal_shard_field_names) |name| {
+        pairs[i] = .{ name, .internal };
+        i += 1;
     }
-    inline for (internal_shard_field_names) |field| {
-        if (std.mem.indexOfPos(u8, body, 0, field) != null) return true;
+    for (contract) |name| {
+        pairs[i] = .{ name, .contract };
+        i += 1;
+    }
+    for (forbidden) |name| {
+        pairs[i] = .{ name, .forbidden };
+        i += 1;
+    }
+    break :blk std.StaticStringMap(QueryField).initComptime(pairs);
+};
+
+// Negative prefilter only. Escapes or incomplete strings require the semantic
+// parser. A matching value or nested key can also conservatively request it.
+fn mentionsQueryField(body: []const u8, kind: QueryField) bool {
+    if (std.mem.indexOfScalar(u8, body, '\\') != null) return true;
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, body, pos, '"')) |start| {
+        const end = std.mem.indexOfScalarPos(u8, body, start + 1, '"') orelse return true;
+        if (query_fields.get(body[start + 1 .. end])) |found| {
+            if (found == .internal or found == kind) return true;
+        }
+        pos = end + 1;
     }
     return false;
 }
@@ -14403,7 +14404,7 @@ fn queryBodyHasForbiddenPublicDocIdentityControlFields(alloc: std.mem.Allocator,
     // internal-only or advanced control absent from an ordinary public
     // query; skip the full `std.json.Value` parse when none of their
     // literal key texts appear anywhere in the body at all.
-    if (!bodyCouldHaveForbiddenPublicQueryField(body)) return false;
+    if (!mentionsQueryField(body, .forbidden)) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
@@ -14491,10 +14492,7 @@ const internal_shard_field_names = [_][]const u8{
 };
 
 fn isInternalShardFieldName(name: []const u8) bool {
-    inline for (internal_shard_field_names) |field| {
-        if (std.mem.eql(u8, name, field)) return true;
-    }
-    return false;
+    return query_fields.get(name) == .internal;
 }
 
 fn objectHasInternalShardField(object: std.json.ObjectMap) bool {

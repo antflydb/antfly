@@ -182,6 +182,26 @@ test "decision functions graph evaluation preserves vector hit offset restrictio
     ));
 }
 
+test "api query contract prefilters preserve escaped controls and ignore values" {
+    const std = @import("std");
+    const query = @import("antfly_local_sources").api_query_contract;
+    const a = std.testing.allocator;
+    try query.testing.expectFieldCoverage();
+    const forbidden = query.testing.bodyHasForbiddenPublicDocIdentityControls;
+    try std.testing.expect(try forbidden(a,
+        \\{"\u005fidentity_read_generation":7}
+    ));
+    try std.testing.expect(try forbidden(a,
+        \\{"source_projection":null}
+    ));
+    try std.testing.expect(!try forbidden(a,
+        \\{"fields":["source_projection","_identity_read_generation"]}
+    ));
+    try std.testing.expectError(error.InvalidQueryRequest, query.parseQueryRequest(a, null, "docs",
+        \\{"lake\u005fread":false}
+    ));
+}
+
 test "api query contract conditional source projection preserves authorization-stage ownership" {
     try @import("antfly_local_sources").api_query_contract.testing.expectConditionalSourceProjection();
 }
