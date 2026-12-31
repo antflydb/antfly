@@ -26009,6 +26009,48 @@ pub const ApiHttpServer = struct {
         return backups_api.encodeBackupListResponse(alloc, &page) catch return error.InternalFailure;
     }
 
+    noinline fn rollbackClusterBackup(
+        self: *ApiHttpServer,
+        backup_io: std.Io,
+        location: *backups_api.BackupLocation,
+        attempt_marker: *const backups_api.ClusterBackupAttemptMarker,
+        operation_request: api_operation.RequestContext,
+        repository_identity: PriorBackupRepository,
+        cluster_cleanup_safe: bool,
+        err: anyerror,
+    ) void {
+        if (cluster_cleanup_safe and
+            err != error.Canceled and
+            err != error.Cancelled and
+            err != error.DeadlineExceeded and
+            err != error.Timeout)
+        {
+            self.cleanupClusterBackupAttempt(
+                backup_io,
+                location,
+                attempt_marker,
+                operation_request,
+                repository_identity,
+            ) catch |cleanup_err| {
+                std.log.err("cluster backup cleanup failed phase=rollback class={s}", .{@errorName(cleanup_err)});
+                // Rollback may have removed the marker before timing out
+                // on the cohort. Resume by attempt ID even in that case.
+                self.scheduleClusterBackupAttemptCleanup(repository_identity.location, repository_identity.connection, attempt_marker.attempt_id) catch |schedule_err| {
+                    std.log.warn("cluster backup rollback retry deferred class={s}", .{@errorName(schedule_err)});
+                };
+            };
+        } else if (!cluster_cleanup_safe) {
+            std.log.err("cluster backup publication outcome ambiguous phase=commit; retaining fenced attempt", .{});
+        } else {
+            self.scheduleClusterBackupMaintenance(repository_identity.location, repository_identity.connection) catch |schedule_err| {
+                std.log.warn("cluster backup interrupted rollback maintenance scheduling deferred class={s}", .{@errorName(schedule_err)});
+            };
+            self.scheduleClusterBackupAttemptCleanup(repository_identity.location, repository_identity.connection, attempt_marker.attempt_id) catch |schedule_err| {
+                std.log.warn("cluster backup interrupted rollback exact cleanup scheduling deferred class={s}", .{@errorName(schedule_err)});
+            };
+        }
+    }
+
     fn executePublicClusterBackup(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -26018,25 +26060,13 @@ pub const ApiHttpServer = struct {
     ) cluster_api_http.ClusterApi.ExecuteBackupError![]u8 {
         var zig017_return_error: ?anyerror = null;
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted()) return zig017_failure: {
-            zig017_return_error = error.NotLeader;
-            break :zig017_failure error.NotLeader;
-        };
+        if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted()) return error.NotLeader;
         var authority: BackupAuthorityControl = .{ .server = self, .term = self.restore_leadership_term.load(.acquire) };
         const operation_request = authority.bind(try self.boundedBackupRequest(request));
         operation_request.ensureActive() catch |err| switch (err) {
-            error.Canceled => return zig017_failure: {
-                zig017_return_error = error.Canceled;
-                break :zig017_failure error.Canceled;
-            },
-            error.DeadlineExceeded => return zig017_failure: {
-                zig017_return_error = error.DeadlineExceeded;
-                break :zig017_failure error.DeadlineExceeded;
-            },
-            else => return zig017_failure: {
-                zig017_return_error = error.InternalFailure;
-                break :zig017_failure error.InternalFailure;
-            },
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
+            else => return error.InternalFailure,
         };
         var operation_control: backups_api.BackupOperationControl = .{
             .deadline_ns = operation_request.deadline_ns.?,
@@ -26057,71 +26087,29 @@ pub const ApiHttpServer = struct {
         errdefer if (trace.cause != null) trace.logFailure(error.InternalFailure);
 
         var authoritative_snapshot = (self.source.linearizableSnapshot(operation_request) catch |err| {
-            if (err == error.Canceled or err == error.Cancelled) return zig017_failure: {
-                zig017_return_error = error.Canceled;
-                break :zig017_failure error.Canceled;
-            };
-            if (err == error.DeadlineExceeded) return zig017_failure: {
-                zig017_return_error = error.DeadlineExceeded;
-                break :zig017_failure error.DeadlineExceeded;
-            };
-            if (metadata_authority.isRetryableError(err)) return zig017_failure: {
-                zig017_return_error = error.NotLeader;
-                break :zig017_failure error.NotLeader;
-            };
+            if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
+            if (err == error.DeadlineExceeded) return error.DeadlineExceeded;
+            if (metadata_authority.isRetryableError(err)) return error.NotLeader;
             warnError("cluster backup metadata read barrier failed", err);
-            return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+            return trace.internal(err);
         }) orelse {
             std.log.warn("cluster backup metadata read barrier unsupported", .{});
-            return zig017_failure: {
-                zig017_return_error = error.MetadataCapabilityUnavailable;
-                break :zig017_failure error.MetadataCapabilityUnavailable;
-            };
+            return error.MetadataCapabilityUnavailable;
         };
         defer self.source.freeAdminSnapshot(&authoritative_snapshot);
         operation_request.ensureActive() catch |err| switch (err) {
-            error.Canceled => return zig017_failure: {
-                zig017_return_error = error.Canceled;
-                break :zig017_failure error.Canceled;
-            },
-            error.DeadlineExceeded => return zig017_failure: {
-                zig017_return_error = error.DeadlineExceeded;
-                break :zig017_failure error.DeadlineExceeded;
-            },
-            else => return zig017_failure: {
-                zig017_return_error = error.InternalFailure;
-                break :zig017_failure error.InternalFailure;
-            },
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
+            else => return error.InternalFailure,
         };
         trace.enter(.manifest_probe);
-        if (backups_api.clusterManifestExistsAtLocationWithIo(alloc, backup_io, location, req.backup_id) catch |err| return trace.internal(err) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        })
-            return zig017_failure: {
-                zig017_return_error = error.BackupAlreadyExists;
-                break :zig017_failure error.BackupAlreadyExists;
-            };
+        if (backups_api.clusterManifestExistsAtLocationWithIo(alloc, backup_io, location, req.backup_id) catch |err| return trace.internal(err))
+            return error.BackupAlreadyExists;
         if (req.single_table_manifest_id) |table_manifest_id| {
-            if (req.table_names == null or req.table_names.?.len != 1 or !std.mem.eql(u8, table_manifest_id, req.backup_id)) return zig017_failure: {
-                zig017_return_error = error.InvalidRequest;
-                break :zig017_failure error.InvalidRequest;
-            };
-            if (backups_api.manifestExistsAtLocationWithIo(alloc, backup_io, location, table_manifest_id) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            }) return zig017_failure: {
-                zig017_return_error = error.BackupAlreadyExists;
-                break :zig017_failure error.BackupAlreadyExists;
-            };
+            if (req.table_names == null or req.table_names.?.len != 1 or !std.mem.eql(u8, table_manifest_id, req.backup_id)) return error.InvalidRequest;
+            if (backups_api.manifestExistsAtLocationWithIo(alloc, backup_io, location, table_manifest_id) catch |err| return trace.internal(err)) return error.BackupAlreadyExists;
         }
-        const connection = req.connection orelse return zig017_failure: {
-            zig017_return_error = error.InvalidRequest;
-            break :zig017_failure error.InvalidRequest;
-        };
+        const connection = req.connection orelse return error.InvalidRequest;
 
         var catalog_arena = std.heap.ArenaAllocator.init(op_alloc);
         defer catalog_arena.deinit();
@@ -26133,60 +26121,30 @@ pub const ApiHttpServer = struct {
             // an immutable physical identity. Never resolve that identity as
             // a new public name (including literal names beginning "table:").
             if (req.single_table_manifest_id != null)
-                break :blk cloneTableNamesAlloc(op_alloc, values) catch |err| return trace.internal(err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                };
-            const physical_names = ca.alloc([]const u8, values.len) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+                break :blk cloneTableNamesAlloc(op_alloc, values) catch |err| return trace.internal(err);
+            const physical_names = ca.alloc([]const u8, values.len) catch |err| return trace.internal(err);
             var identity: ?AuthenticatedIdentity = null;
             for (values, physical_names) |logical, *physical| {
                 physical.* = self.resolveCatalogNameAlloc(ca, operation_request, logical, &identity) catch |err| switch (err) {
-                    error.TableNotFound => (system_catalog.Target.literal(logical) catch return zig017_failure: {
-                        zig017_return_error = error.InvalidRequest;
-                        break :zig017_failure error.InvalidRequest;
-                    }).resourceNameAlloc(ca) catch return zig017_failure: {
-                        zig017_return_error = error.InternalFailure;
-                        break :zig017_failure error.InternalFailure;
-                    },
-                    else => return trace.internal(err) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    },
+                    error.TableNotFound => (system_catalog.Target.literal(logical) catch return error.InvalidRequest).resourceNameAlloc(ca) catch return error.InternalFailure,
+                    else => return trace.internal(err),
                 };
             }
-            break :blk cloneTableNamesAlloc(op_alloc, physical_names) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
-        } else tableNamesFromAdminSnapshotAlloc(op_alloc, &authoritative_snapshot) catch |err| return trace.internal(err) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        };
+            break :blk cloneTableNamesAlloc(op_alloc, physical_names) catch |err| return trace.internal(err);
+        } else tableNamesFromAdminSnapshotAlloc(op_alloc, &authoritative_snapshot) catch |err| return trace.internal(err);
         defer freeOwnedTableNames(op_alloc, table_names);
         // Session-owned relations are never database-backup objects. Check
         // explicit selections before creating markers, fences or artifacts.
-        @import("sql/execution/relation_backup.zig").requireSelection(authoritative_snapshot.tables, table_names) catch |err| return trace.internal(err) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        };
+        @import("sql/execution/relation_backup.zig").requireSelection(authoritative_snapshot.tables, table_names) catch |err| return trace.internal(err);
         if (table_names.len > restore_jobs.max_cluster_tables_per_job or
             table_names.len > backups_api.max_cluster_backup_attempt_tables)
         {
-            return zig017_failure: {
-                zig017_return_error = error.InvalidRequest;
-                break :zig017_failure error.InvalidRequest;
-            };
+            return error.InvalidRequest;
         }
         // An aggregate manifest is a restorable commit record. An empty
         // selection has no commit to publish and is rejected before creating
         // any table artifact.
-        if (table_names.len == 0) return zig017_failure: {
-            zig017_return_error = error.NoTables;
-            break :zig017_failure error.NoTables;
-        };
+        if (table_names.len == 0) return error.NoTables;
         // Check the complete selection before any attempt marker or owner
         // freeze. Silently omitting a protected table would publish a partial
         // recovery point, including potentially stale private grant state.
@@ -26216,16 +26174,10 @@ pub const ApiHttpServer = struct {
             policy_pins.put(op_alloc, record.table_id, .{ .generation = stamp.value.generation, .catalog_epoch = stamp.value.catalog_epoch }) catch return error.InternalFailure;
         };
         const statuses = op_alloc.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
-            return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+            return trace.internal(err);
         const status_names = op_alloc.alloc([]u8, table_names.len) catch {
             op_alloc.free(statuses);
-            return trace.internal(error.OutOfMemory) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+            return trace.internal(error.OutOfMemory);
         };
         var status_name_count: usize = 0;
         defer {
@@ -26239,16 +26191,10 @@ pub const ApiHttpServer = struct {
             cluster_tables.deinit(op_alloc);
         }
         trace.enter(.attempt_prepare);
-        const attempt_id = self.backupGenerationIdAlloc() catch |err| return trace.internal(err) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        };
+        const attempt_id = self.backupGenerationIdAlloc() catch |err| return trace.internal(err);
         defer op_alloc.free(attempt_id);
         const attempt_tables = op_alloc.alloc(backups_api.ClusterBackupAttemptTable, table_names.len) catch |err|
-            return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+            return trace.internal(err);
         var initialized_attempt_tables: usize = 0;
         defer {
             for (attempt_tables[0..initialized_attempt_tables]) |table| {
@@ -26258,24 +26204,15 @@ pub const ApiHttpServer = struct {
             op_alloc.free(attempt_tables);
         }
         for (table_names, 0..) |table_name, i| {
-            const table_backup_id = if (req.single_table_manifest_id) |id| op_alloc.dupe(u8, id) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            } else std.fmt.allocPrint(op_alloc, "{s}-t-{d}", .{
+            const table_backup_id = if (req.single_table_manifest_id) |id| op_alloc.dupe(u8, id) catch |err| return trace.internal(err) else std.fmt.allocPrint(op_alloc, "{s}-t-{d}", .{
                 attempt_id,
                 i,
-            }) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+            }) catch |err| return trace.internal(err);
             errdefer op_alloc.free(table_backup_id);
             const artifact_backup_id = std.fmt.allocPrint(op_alloc, "{s}-a-{d}", .{
                 attempt_id,
                 i,
-            }) catch |err| return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+            }) catch |err| return trace.internal(err);
             errdefer op_alloc.free(artifact_backup_id);
             attempt_tables[i] = .{
                 .name = table_name,
@@ -26302,18 +26239,9 @@ pub const ApiHttpServer = struct {
         // state exists. Once the marker is published, preserve the existing
         // ambiguous-outcome invariant and let cleanup own failure handling.
         operation_request.ensureActive() catch |err| switch (err) {
-            error.Canceled => return zig017_failure: {
-                zig017_return_error = error.Canceled;
-                break :zig017_failure error.Canceled;
-            },
-            error.DeadlineExceeded => return zig017_failure: {
-                zig017_return_error = error.DeadlineExceeded;
-                break :zig017_failure error.DeadlineExceeded;
-            },
-            else => return zig017_failure: {
-                zig017_return_error = error.InternalFailure;
-                break :zig017_failure error.InternalFailure;
-            },
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
+            else => return error.InternalFailure,
         };
         trace.enter(.attempt_marker);
         backups_api.writeClusterBackupAttemptMarkerWithCancellation(
@@ -26335,18 +26263,9 @@ pub const ApiHttpServer = struct {
             self.scheduleClusterBackupAttemptCleanup(req.location, connection, attempt_id) catch |schedule_err| {
                 std.log.warn("cluster backup interrupted marker exact cleanup scheduling deferred class={s}", .{@errorName(schedule_err)});
             };
-            if (normalized_err == error.Canceled) return zig017_failure: {
-                zig017_return_error = error.Canceled;
-                break :zig017_failure error.Canceled;
-            };
-            if (normalized_err == error.Timeout) return zig017_failure: {
-                zig017_return_error = error.DeadlineExceeded;
-                break :zig017_failure error.DeadlineExceeded;
-            };
-            return trace.internal(normalized_err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            };
+            if (normalized_err == error.Canceled) return error.Canceled;
+            if (normalized_err == error.Timeout) return error.DeadlineExceeded;
+            return trace.internal(normalized_err);
         };
         // Admission must establish the durable journal before this repository
         // becomes visible to asynchronous maintenance. On a new filesystem
@@ -26367,24 +26286,12 @@ pub const ApiHttpServer = struct {
                     // The immutable journal is already durable. If the owner
                     // has stopped, bounded maintenance will reclaim it.
                     switch (operation_control.normalizeInterruption(cleanup_err)) {
-                        error.Canceled, error.Cancelled => return zig017_failure: {
-                            zig017_return_error = error.Canceled;
-                            break :zig017_failure error.Canceled;
-                        },
-                        error.Timeout, error.DeadlineExceeded => return zig017_failure: {
-                            zig017_return_error = error.DeadlineExceeded;
-                            break :zig017_failure error.DeadlineExceeded;
-                        },
-                        else => return trace.internal(cleanup_err) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        },
+                        error.Canceled, error.Cancelled => return error.Canceled,
+                        error.Timeout, error.DeadlineExceeded => return error.DeadlineExceeded,
+                        else => return trace.internal(cleanup_err),
                     }
                 };
-                return zig017_failure: {
-                    zig017_return_error = error.BackupRepositoryBusy;
-                    break :zig017_failure error.BackupRepositoryBusy;
-                };
+                return error.BackupRepositoryBusy;
             }
             // Exact same-ID lease recovery remains available if opportunistic
             // global cleanup cannot be queued.
@@ -26412,10 +26319,7 @@ pub const ApiHttpServer = struct {
                 ) catch |cleanup_err| {
                     std.log.warn("cluster backup duplicate marker cleanup deferred phase=admission class={s}", .{@errorName(cleanup_err)});
                 };
-                return zig017_failure: {
-                    zig017_return_error = error.BackupRepositoryBusy;
-                    break :zig017_failure error.BackupRepositoryBusy;
-                };
+                return error.BackupRepositoryBusy;
             },
             error.Canceled, error.Timeout => |interruption| {
                 // Conditional reservation writes are ambiguous when their
@@ -26428,57 +26332,19 @@ pub const ApiHttpServer = struct {
                 self.scheduleClusterBackupAttemptCleanup(req.location, connection, attempt_id) catch |schedule_err| {
                     std.log.warn("cluster backup interrupted admission exact cleanup scheduling deferred class={s}", .{@errorName(schedule_err)});
                 };
-                if (interruption == error.Canceled) return zig017_failure: {
-                    zig017_return_error = error.Canceled;
-                    break :zig017_failure error.Canceled;
-                };
-                return zig017_failure: {
-                    zig017_return_error = error.DeadlineExceeded;
-                    break :zig017_failure error.DeadlineExceeded;
-                };
+                if (interruption == error.Canceled) return error.Canceled;
+                return error.DeadlineExceeded;
             },
             // An unknown conditional-write outcome may have acquired the
             // reservation. Retain the marker so recovery can resolve it.
-            else => return trace.internal(err) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            },
+            else => return trace.internal(err),
         };
         const repository_identity: PriorBackupRepository = .{ .location = req.location, .connection = connection };
         var cluster_committed = false;
         var cluster_cleanup_safe = true;
         var table_outcome_ambiguous = false;
-        errdefer if (zig017_return_error) |err| if (!cluster_committed) {
-            if (cluster_cleanup_safe and
-                err != error.Canceled and
-                err != error.Cancelled and
-                err != error.DeadlineExceeded and
-                err != error.Timeout)
-            {
-                self.cleanupClusterBackupAttempt(
-                    backup_io,
-                    location,
-                    &attempt_marker,
-                    operation_request,
-                    repository_identity,
-                ) catch |cleanup_err| {
-                    std.log.err("cluster backup cleanup failed phase=rollback class={s}", .{@errorName(cleanup_err)});
-                    // Rollback may have removed the marker before timing out
-                    // on the cohort. Resume by attempt ID even in that case.
-                    self.scheduleClusterBackupAttemptCleanup(req.location, connection, attempt_id) catch |schedule_err| {
-                        std.log.warn("cluster backup rollback retry deferred class={s}", .{@errorName(schedule_err)});
-                    };
-                };
-            } else if (!cluster_cleanup_safe) {
-                std.log.err("cluster backup publication outcome ambiguous phase=commit; retaining fenced attempt", .{});
-            } else {
-                self.scheduleClusterBackupMaintenance(req.location, connection) catch |schedule_err| {
-                    std.log.warn("cluster backup interrupted rollback maintenance scheduling deferred class={s}", .{@errorName(schedule_err)});
-                };
-                self.scheduleClusterBackupAttemptCleanup(req.location, connection, attempt_id) catch |schedule_err| {
-                    std.log.warn("cluster backup interrupted rollback exact cleanup scheduling deferred class={s}", .{@errorName(schedule_err)});
-                };
-            }
+        errdefer if (zig017_return_error) |err| {
+            if (!cluster_committed) self.rollbackClusterBackup(backup_io, location, &attempt_marker, operation_request, repository_identity, cluster_cleanup_safe, err);
         };
         // Publishing the head is the attempt-start linearization point. It is
         // deliberately after exclusive admission but before table artifacts:
@@ -27420,13 +27286,8 @@ pub const ApiHttpServer = struct {
     };
 
     fn driveStagedRestore(self: *ApiHttpServer, restore: RestoreCancellation, staging_attempt: u64, initial: []const u8) anyerror![]u8 {
-        var zig017_return_error: ?anyerror = null;
         const stages = @import("../metadata/restore_staging.zig");
-        const owners = @import("restore_owner.zig");
-        var job = (record_json.parseFromSlice(stages.Job, self.alloc, initial, .{ .allocate = .alloc_always }) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
+        var job = (try record_json.parseFromSlice(stages.Job, self.alloc, initial, .{ .allocate = .alloc_always }));
         defer job.deinit();
         // Native empty/population targets carry exact private bootstraps and
         // initialize through their Data receiver. An unrelated public owner
@@ -27443,33 +27304,38 @@ pub const ApiHttpServer = struct {
             if (target.population != null) break true;
         } else false;
         var rewrite_diagnostic: ?restore_jobs.RewriteProgress = null;
-        errdefer if (zig017_return_error) |err| if ((permanentStagingFailure(err) or (is_population and err == error.CatalogGenerationChanged)) and job.value.state != .published) {
-            if (restore_staging_diagnostic_gate.admit(platform_time.monotonicNs()))
-                std.log.warn("restore staging permanent rejection phase={s} rewrite_phase={s} owner={d} class={s}", .{ @tagName(job.value.state), if (rewrite_diagnostic) |progress| @tagName(progress.phase) else "none", if (rewrite_diagnostic) |progress| progress.owner else 0, @errorName(err) });
-            if (self.restore_job_store.recordStagingFailure(self.alloc, restore.job_id, restore.attempt_id, @errorName(err))) |recorded| {
-                self.alloc.free(recorded);
-            } else |_| {}
+        return self.loadRestoreWorker(restore, staging_attempt, &job, is_rewrite, is_population, &rewrite_diagnostic) catch |err| {
+            if ((permanentStagingFailure(err) or (is_population and err == error.CatalogGenerationChanged)) and job.value.state != .published) {
+                if (restore_staging_diagnostic_gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("restore staging permanent rejection phase={s} rewrite_phase={s} owner={d} class={s}", .{ @tagName(job.value.state), if (rewrite_diagnostic) |progress| @tagName(progress.phase) else "none", if (rewrite_diagnostic) |progress| progress.owner else 0, @errorName(err) });
+                if (self.restore_job_store.recordStagingFailure(self.alloc, restore.job_id, restore.attempt_id, @errorName(err))) |recorded| {
+                    self.alloc.free(recorded);
+                } else |_| {}
+            }
+            return err;
         };
-        const worker_json = ((self.restore_job_store.load(self.alloc, restore.job_id) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        })) orelse return zig017_failure: {
-            zig017_return_error = error.RestoreJobFenced;
-            break :zig017_failure error.RestoreJobFenced;
-        };
+    }
+
+    fn loadRestoreWorker(self: *ApiHttpServer, restore: RestoreCancellation, staging_attempt: u64, job: *std.json.Parsed(@import("../metadata/restore_staging.zig").Job), is_rewrite: bool, is_population: bool, rewrite_diagnostic: *?restore_jobs.RewriteProgress) anyerror![]u8 {
+        const worker_json = ((try self.restore_job_store.load(self.alloc, restore.job_id))) orelse return error.RestoreJobFenced;
         defer self.alloc.free(worker_json);
-        var worker_state = (record_json.parseFromSlice(restore_jobs.JobState, self.alloc, worker_json, .{}) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
+        var worker_state = (try record_json.parseFromSlice(restore_jobs.JobState, self.alloc, worker_json, .{}));
         defer worker_state.deinit();
-        errdefer if (zig017_return_error) |err| if ((err == error.RestoreStagingYield or err == error.RestoreStagingWait or err == error.RestoreValidationPending) and restore_staging_diagnostic_gate.admit(platform_time.monotonicNs())) {
-            std.log.info("restore work slice job_id={d} attempt={d} phase={s} revision={d} completed={d} published={d} rewrite_phase={s} owner={d} round={d} class={s}", .{
-                restore.job_id,                                      staging_attempt,                           @tagName(job.value.state),                 job.value.revision, job.value.completed_owners, job.value.published_owners,
-                @tagName(worker_state.value.rewrite_progress.phase), worker_state.value.rewrite_progress.owner, worker_state.value.rewrite_progress.round, @errorName(err),
-            });
+        return self.driveRestoreSlice(restore, staging_attempt, job, is_rewrite, is_population, rewrite_diagnostic, &worker_state) catch |err| {
+            if ((err == error.RestoreStagingYield or err == error.RestoreStagingWait or err == error.RestoreValidationPending) and restore_staging_diagnostic_gate.admit(platform_time.monotonicNs())) {
+                std.log.info("restore work slice job_id={d} attempt={d} phase={s} revision={d} completed={d} published={d} rewrite_phase={s} owner={d} round={d} class={s}", .{
+                    restore.job_id,                                      staging_attempt,                           @tagName(job.value.state),                 job.value.revision, job.value.completed_owners, job.value.published_owners,
+                    @tagName(worker_state.value.rewrite_progress.phase), worker_state.value.rewrite_progress.owner, worker_state.value.rewrite_progress.round, @errorName(err),
+                });
+            }
+            return err;
         };
-        if (is_rewrite) rewrite_diagnostic = worker_state.value.rewrite_progress;
+    }
+
+    fn driveRestoreSlice(self: *ApiHttpServer, restore: RestoreCancellation, staging_attempt: u64, job: *std.json.Parsed(@import("../metadata/restore_staging.zig").Job), is_rewrite: bool, is_population: bool, rewrite_diagnostic: *?restore_jobs.RewriteProgress, worker_state: *std.json.Parsed(restore_jobs.JobState)) anyerror![]u8 {
+        const stages = @import("../metadata/restore_staging.zig");
+        const owners = @import("restore_owner.zig");
+        if (is_rewrite) rewrite_diagnostic.* = worker_state.value.rewrite_progress;
         const failed = worker_state.value.staging_failure.len != 0;
         const transform_rewrite = job.value.plan.type_retirement != null or for (job.value.plan.targets) |target| {
             if (target.rewrite) |rewrite| if (rewrite.column_transforms.len != 0) break true;
@@ -27481,11 +27347,9 @@ pub const ApiHttpServer = struct {
                     const capture = target.population orelse return error.RestoreStagingScopeChanged;
                     const current = manager.currentUserInstance(capture.principal_name) catch |err| {
                         if (err == error.OutOfMemory) return err;
-                        zig017_return_error = error.StoredDestinationAuthorizationRevoked;
                         return error.StoredDestinationAuthorizationRevoked;
                     };
                     if (!std.mem.eql(u8, &current, &capture.principal_instance)) {
-                        zig017_return_error = error.StoredDestinationAuthorizationRevoked;
                         return error.StoredDestinationAuthorizationRevoked;
                     }
                 }
@@ -27494,47 +27358,22 @@ pub const ApiHttpServer = struct {
                 var maintenance_control: StagedRestoreControl = .{ .server = self, .restore = restore };
                 try @import("sql/recovery/relation_recovery_authority.zig").requireAdmitted(self, self.alloc, job.value.plan, maintenance_control.context());
             } else if (worker_state.value.source_kind == .empty_generation or worker_state.value.source_kind == .query_population) {
-                (self.requireEmptyGenerationAuthority(worker_state.value.destination_authorization_principal, worker_state.value.table_names orelse return zig017_failure: {
-                    zig017_return_error = error.CorruptRestoreJobStore;
-                    break :zig017_failure error.CorruptRestoreJobStore;
-                }) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
-            } else if (is_rewrite) (self.requireGenerationAuthority(worker_state.value.destination_authorization_principal, worker_state.value.table_names orelse return zig017_failure: {
-                zig017_return_error = error.CorruptRestoreJobStore;
-                break :zig017_failure error.CorruptRestoreJobStore;
-            }, transform_rewrite) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
+                (try self.requireEmptyGenerationAuthority(worker_state.value.destination_authorization_principal, worker_state.value.table_names orelse return error.CorruptRestoreJobStore));
+            } else if (is_rewrite) (try self.requireGenerationAuthority(worker_state.value.destination_authorization_principal, worker_state.value.table_names orelse return error.CorruptRestoreJobStore, transform_rewrite));
             const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
             for (job.value.plan.targets) |target| {
-                (stored_destination_authorization.authorizeReplicationSourcesJson(self.alloc, target.table.replication_sources_json, target.table.name, authorizer) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
-                (stored_destination_authorization.authorizeIndexesJson(self.alloc, target.table.indexes_json, target.table.name, authorizer) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
+                (try stored_destination_authorization.authorizeReplicationSourcesJson(self.alloc, target.table.replication_sources_json, target.table.name, authorizer));
+                (try stored_destination_authorization.authorizeIndexesJson(self.alloc, target.table.indexes_json, target.table.name, authorizer));
             }
         }
-        const expected_id = (stages.idForAttempt(restore.job_id, staging_attempt) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
-        if (!std.mem.eql(u8, &expected_id, &job.value.plan.id)) return zig017_failure: {
-            zig017_return_error = error.RestoreJobFenced;
-            break :zig017_failure error.RestoreJobFenced;
-        };
+        const expected_id = (try stages.idForAttempt(restore.job_id, staging_attempt));
+        if (!std.mem.eql(u8, &expected_id, &job.value.plan.id)) return error.RestoreJobFenced;
         var control = StagedRestoreControl{ .server = self, .restore = restore };
         const context = control.context();
         if (!failed and !worker_state.value.cancel_requested) {
             var authorization = std.heap.ArenaAllocator.init(self.alloc);
             defer authorization.deinit();
             @import("sql/triggers/restore.zig").reauthorizeJob(authorization.allocator(), self, context, job.value) catch |failure| {
-                zig017_return_error = failure;
                 return failure;
             };
         }
@@ -27556,34 +27395,16 @@ pub const ApiHttpServer = struct {
             // a metadata commit after every independent owner operation.
             if (slices != 0 and platform_time.monotonicNs() >= work_slice_deadline) {
                 if (owner_cursor != saved_owner_cursor or phase != saved_owner_phase) {
-                    const checkpoint = (self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
+                    const checkpoint = (try self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)));
                     self.alloc.free(checkpoint);
                 }
-                return zig017_failure: {
-                    zig017_return_error = error.RestoreStagingYield;
-                    break :zig017_failure error.RestoreStagingYield;
-                };
+                return error.RestoreStagingYield;
             }
-            (context.ensureActive() catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
-            const attempt_state = (self.restore_job_store.attemptState(self.alloc, restore.job_id, restore.attempt_id) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
-            if (attempt_state == .fenced) return zig017_failure: {
-                zig017_return_error = error.RestoreJobFenced;
-                break :zig017_failure error.RestoreJobFenced;
-            };
+            (try context.ensureActive());
+            const attempt_state = (try self.restore_job_store.attemptState(self.alloc, restore.job_id, restore.attempt_id));
+            if (attempt_state == .fenced) return error.RestoreJobFenced;
             if ((attempt_state == .cancelled or failed) and job.value.state != .published and job.value.state != .activating and job.value.state != .canceling and job.value.state != .canceled) {
-                (self.stagingCommand(&job, .begin_cancel, null, context) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
+                (try self.stagingCommand(job, .begin_cancel, null, context));
             }
             if (job.value.state != phase) {
                 phase = job.value.state;
@@ -27592,18 +27413,14 @@ pub const ApiHttpServer = struct {
             if (is_rewrite and (phase == .preparing_sources or phase == .importing)) {
                 const driver = @import("relational_rewrite_driver.zig");
                 const before = worker_state.value.rewrite_progress;
-                driver.step(self, &job, &worker_state.value, context) catch |err| {
+                driver.step(self, job, &worker_state.value, context) catch |err| {
                     if (restore_staging_diagnostic_gate.admit(platform_time.monotonicNs())) std.log.warn("restore rewrite retry staging={s} phase={s} owner={d} err={s}", .{ @tagName(phase), @tagName(worker_state.value.rewrite_progress.phase), worker_state.value.rewrite_progress.owner, @errorName(err) });
-                    zig017_return_error = restoreRewriteStepError(err);
-                    return zig017_return_error.?;
+                    return restoreRewriteStepError(err);
                 };
-                rewrite_diagnostic = worker_state.value.rewrite_progress;
+                rewrite_diagnostic.* = worker_state.value.rewrite_progress;
                 // Bound CPU/IO work and yield on a pending full owner pass,
                 // not after every successful, durably checkpointed owner step.
-                if (driver.completedPendingPass(before, worker_state.value.rewrite_progress)) return zig017_failure: {
-                    zig017_return_error = error.RestoreStagingYield;
-                    break :zig017_failure error.RestoreStagingYield;
-                };
+                if (driver.completedPendingPass(before, worker_state.value.rewrite_progress)) return error.RestoreStagingYield;
                 continue;
             }
             if (phase == .importing and self.cfg.deployment_mode != .standalone and
@@ -27613,8 +27430,7 @@ pub const ApiHttpServer = struct {
                 if (target.ranges.len > 1 and target.source_artifacts.len == target.ranges.len and
                     !target.empty_generation and target.population == null and target.table.sql_persistence == null)
                 {
-                    self.importRestoreOwnerWindow(&job, &owner_cursor, context) catch |err| {
-                        zig017_return_error = err;
+                    self.importRestoreOwnerWindow(job, &owner_cursor, context) catch |err| {
                         return err;
                     };
                     continue;
@@ -27625,13 +27441,9 @@ pub const ApiHttpServer = struct {
                     // A later failed receipt must not discard the completed
                     // prefix of this slice. Replay only its unfinished window.
                     if (owner_cursor != saved_owner_cursor or phase != saved_owner_phase) {
-                        const checkpoint = (self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        const checkpoint = (try self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)));
                         self.alloc.free(checkpoint);
                     }
-                    zig017_return_error = err;
                     return err;
                 };
                 if (published) |advanced| {
@@ -27647,50 +27459,24 @@ pub const ApiHttpServer = struct {
                 owner_cursor = @max(owner_cursor, new_count);
             }
             if (phase == .canceled) {
-                const resolved = (self.restore_job_store.recordStagingResolution(self.alloc, restore.job_id, restore.attempt_id, staging_attempt, .canceled) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
+                const resolved = (try self.restore_job_store.recordStagingResolution(self.alloc, restore.job_id, restore.attempt_id, staging_attempt, .canceled));
                 self.alloc.free(resolved);
-                zig017_return_error = if (failed) error.RestoreStagingFailed else error.Cancelled;
-                return zig017_return_error.?;
+                return if (failed) error.RestoreStagingFailed else error.Cancelled;
             }
             if (phase == .validating) {
-                const encoded_state = ((self.restore_job_store.load(self.alloc, restore.job_id) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                })) orelse return zig017_failure: {
-                    zig017_return_error = error.RestoreJobFenced;
-                    break :zig017_failure error.RestoreJobFenced;
-                };
+                const encoded_state = ((try self.restore_job_store.load(self.alloc, restore.job_id))) orelse return error.RestoreJobFenced;
                 defer self.alloc.free(encoded_state);
-                const parsed_state = (record_json.parseFromSlice(restore_jobs.JobState, self.alloc, encoded_state, .{}) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
+                const parsed_state = (try record_json.parseFromSlice(restore_jobs.JobState, self.alloc, encoded_state, .{}));
                 defer parsed_state.deinit();
                 var cursor: @import("restore_catalog.zig").ValidationCursor = .{ .phase = @fromBackingInt(@intCast(parsed_state.value.staging_validation_phase)), .owner_index = parsed_state.value.staging_validation_owner };
-                if (validation_session == null) validation_session = ((self.cfg.restore_validation orelse return zig017_failure: {
-                    zig017_return_error = error.RestoreValidationPending;
-                    break :zig017_failure error.RestoreValidationPending;
-                }).prepare(self.alloc, job.value, context) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
-                const complete = (validation_session.?.step(self.alloc, &cursor, context) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
+                if (validation_session == null) validation_session = (try (self.cfg.restore_validation orelse return error.RestoreValidationPending).prepare(self.alloc, job.value, context));
+                const complete = (try validation_session.?.step(self.alloc, &cursor, context));
                 if (@backingInt(cursor.phase) != parsed_state.value.staging_validation_phase or cursor.owner_index != parsed_state.value.staging_validation_owner) {
-                    const checkpoint = (self.restore_job_store.recordStagingValidation(self.alloc, restore.job_id, restore.attempt_id, @backingInt(cursor.phase), cursor.owner_index) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
+                    const checkpoint = (try self.restore_job_store.recordStagingValidation(self.alloc, restore.job_id, restore.attempt_id, @backingInt(cursor.phase), cursor.owner_index));
                     self.alloc.free(checkpoint);
                 }
                 if (!complete) continue;
                 validation_owners.refresh(self.alloc, job.value) catch |err| {
-                    zig017_return_error = err;
                     return err;
                 };
                 const validation_owner_count = validation_owners.targets.items.len;
@@ -27712,21 +27498,12 @@ pub const ApiHttpServer = struct {
                     };
                 } else null;
                 if (pending_handoff) |selected| {
-                    if ((self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, .validating, selected.range.group_id, context) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    })) |receipt| {
+                    if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, .validating, selected.range.group_id, context))) |receipt| {
                         self.alloc.free(receipt);
                         owner_cursor += 1;
                         continue;
                     }
-                    (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
-                        zig017_return_error = error.UnsupportedOperation;
-                        break :zig017_failure error.UnsupportedOperation;
-                    }, selected.table_name, selected.range.start_key, selected.fence.namespace, null, null, null, context, false) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
+                    (try requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return error.UnsupportedOperation, selected.table_name, selected.range.start_key, selected.fence.namespace, null, null, null, context, false));
                     var topology = RewriteTopologyWrites{
                         .server = self,
                         .scope = selected.rewrite_source,
@@ -27735,32 +27512,16 @@ pub const ApiHttpServer = struct {
                         .context = context,
                         .native_predecessor = if (selected.native_owner) |owner| .{ .owner = owner, .plan = job.value.plan.id, .digest = job.value.plan_digest } else null,
                     };
-                    (waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return zig017_failure: {
-                        zig017_return_error = error.UnsupportedOperation;
-                        break :zig017_failure error.UnsupportedOperation;
-                    }, topology.source() catch |err| {
-                        zig017_return_error = err;
+                    (try waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return error.UnsupportedOperation, topology.source() catch |err| {
                         return err;
-                    }, selected.table_name, selected.range.start_key, selected.fence, selected.graph_scope, .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest }) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
-                    const proof = (readGenerationHandoffPreflight(self.alloc, self.table_reads orelse return zig017_failure: {
-                        zig017_return_error = error.UnsupportedOperation;
-                        break :zig017_failure error.UnsupportedOperation;
-                    }, selected.table_name, selected.range.start_key, selected.fence, job.value.plan.id, job.value.plan_digest, selected.handoff, context) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
-                    (self.stagingCommand(&job, .source_handoff_checked, .{
+                    }, selected.table_name, selected.range.start_key, selected.fence, selected.graph_scope, .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest }));
+                    const proof = (try readGenerationHandoffPreflight(self.alloc, self.table_reads orelse return error.UnsupportedOperation, selected.table_name, selected.range.start_key, selected.fence, job.value.plan.id, job.value.plan_digest, selected.handoff, context));
+                    (try self.stagingCommand(job, .source_handoff_checked, .{
                         .group_id = selected.range.group_id,
                         .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id,
                         .plan_digest = job.value.plan_digest,
                         .completion_digest = proof,
-                    }, context) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
+                    }, context));
                     owner_cursor += 1;
                     continue;
                 }
@@ -27773,24 +27534,15 @@ pub const ApiHttpServer = struct {
                         const entry = validation_owners.parents.items[parent_index];
                         const owner = job.value.plan.external_fk_parents[entry.parent];
                         const parent = .{ .name = owner.table.name, .range = owner.ranges[entry.range] };
-                        (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
-                            zig017_return_error = error.UnsupportedOperation;
-                            break :zig017_failure error.UnsupportedOperation;
-                        }, parent.name, parent.range.start_key, .{
+                        (try requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return error.UnsupportedOperation, parent.name, parent.range.start_key, .{
                             .table_id = parent.range.table_id,
                             .shard_id = metadata_table_manager.rangeDocIdentityShardId(parent.range),
                             .range_id = metadata_table_manager.rangeDocIdentityRangeId(parent.range),
-                        }, null, null, null, context, false) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        }, null, null, null, context, false));
                         owner_cursor += 1;
                         continue;
                     }
-                    if (parent_index != validation_owners.parents.items.len) return zig017_failure: {
-                        zig017_return_error = error.RestoreSourceProofMissing;
-                        break :zig017_failure error.RestoreSourceProofMissing;
-                    };
+                    if (parent_index != validation_owners.parents.items.len) return error.RestoreSourceProofMissing;
                 }
             }
             try validation_owners.refresh(self.alloc, job.value);
@@ -27805,17 +27557,13 @@ pub const ApiHttpServer = struct {
                         break :selected .{ .parent = parent, .range = parent.ranges[entry.range], .fence = entry.fence };
                     } else null;
                     if (selected_parent) |selected| {
-                        if ((self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        })) |receipt| {
+                        if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context))) |receipt| {
                             self.alloc.free(receipt);
                             owner_cursor += 1;
                             continue;
                         }
                         var topology = RewriteTopologyWrites{ .server = self, .scope = null, .replacement_fence = selected.fence, .generation = true, .context = context };
                         const writes = topology.source() catch |err| {
-                            zig017_return_error = err;
                             return err;
                         };
                         if (phase != .activating and selected.parent.table.sql_persistence != null) {
@@ -27826,64 +27574,28 @@ pub const ApiHttpServer = struct {
                                 .preparation = if (phase == .cutover) .stage else .cancel,
                             }, context);
                         } else if (phase == .cutover) {
-                            (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, selected.parent.table.name, selected.range.start_key, selected.fence.namespace, null, null, null, context, true) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            (try requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return error.UnsupportedOperation, selected.parent.table.name, selected.range.start_key, selected.fence.namespace, null, null, null, context, true));
                             // Parent admission closes before an old-child
                             // fence can be acknowledged by metadata. A lost
                             // begin or pending-stage reply is retried under
                             // the identical owner-local fence and plan digest.
-                            _ = ((writes.batch(self.alloc, selected.parent.table.name, .{ .relational_topology = .{ .fence = selected.fence, .action = .begin } }) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) orelse return zig017_failure: {
-                                zig017_return_error = error.RestoreValidationPending;
-                                break :zig017_failure error.RestoreValidationPending;
-                            };
+                            _ = ((try writes.batch(self.alloc, selected.parent.table.name, .{ .relational_topology = .{ .fence = selected.fence, .action = .begin } }))) orelse return error.RestoreValidationPending;
                             var entries: [128]@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.ParentRetirementEntry = undefined;
                             for (selected.parent.foreign_keys, 0..) |foreign, index| entries[index] = .{ .child_table_id = foreign.child_table_id, .child_table_name = foreign.child_table_name, .constraint_name = foreign.constraint_name, .generation = foreign.generation, .next_generation = foreign.next_generation };
-                            _ = ((writes.batch(self.alloc, selected.parent.table.name, .{ .relational_topology = .{ .fence = selected.fence, .action = .stage_parent_retirement, .parent_retirement = .{ .plan_digest = job.value.plan_digest, .entries = entries[0..selected.parent.foreign_keys.len] } } }) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) orelse return zig017_failure: {
-                                zig017_return_error = error.RestoreValidationPending;
-                                break :zig017_failure error.RestoreValidationPending;
-                            };
+                            _ = ((try writes.batch(self.alloc, selected.parent.table.name, .{ .relational_topology = .{ .fence = selected.fence, .action = .stage_parent_retirement, .parent_retirement = .{ .plan_digest = job.value.plan_digest, .entries = entries[0..selected.parent.foreign_keys.len] } } }))) orelse return error.RestoreValidationPending;
                         } else if (phase == .canceling) {
-                            _ = ((writes.batch(self.alloc, selected.parent.table.name, .{ .relational_topology = .{ .fence = selected.fence, .action = .cancel } }) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) orelse return zig017_failure: {
-                                zig017_return_error = error.RestoreValidationPending;
-                                break :zig017_failure error.RestoreValidationPending;
-                            };
+                            _ = ((try writes.batch(self.alloc, selected.parent.table.name, .{ .relational_topology = .{ .fence = selected.fence, .action = .cancel } }))) orelse return error.RestoreValidationPending;
                         } else {
-                            const activated = (self.executeRestoreParentActivation(self.alloc, selected.parent.table.name, selected.range.group_id, .{ .plan_id = job.value.plan.id, .fence = selected.fence, .native_owner = selected.parent.table.sql_persistence }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
-                            (self.truncateTestBoundary(.parent_activated) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
-                            (self.stagingCommand(&job, .parent_activated, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = activated.receipt }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            const activated = (try self.executeRestoreParentActivation(self.alloc, selected.parent.table.name, selected.range.group_id, .{ .plan_id = job.value.plan.id, .fence = selected.fence, .native_owner = selected.parent.table.sql_persistence }, context));
+                            (try self.truncateTestBoundary(.parent_activated));
+                            (try self.stagingCommand(job, .parent_activated, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = activated.receipt }, context));
                             owner_cursor += 1;
                             continue;
                         }
                         var digest: [32]u8 = undefined;
                         var hash = std.crypto.hash.Blake3.init(.{});
                         hash.update(if (phase == .cutover) "restore parent pending v1" else "restore parent canceled v1");
-                        hash.update(&(selected.fence.encode() catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        }));
+                        hash.update(&(try selected.fence.encode()));
                         hash.update(&job.value.plan_digest);
                         for (selected.parent.foreign_keys) |foreign| {
                             var child_id: [8]u8 = undefined;
@@ -27901,10 +27613,7 @@ pub const ApiHttpServer = struct {
                             hash.update(&foreign.next_generation);
                         }
                         hash.final(&digest);
-                        (self.stagingCommand(&job, if (phase == .cutover) .parent_fenced else .canceled, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = digest }, context) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        (try self.stagingCommand(job, if (phase == .cutover) .parent_fenced else .canceled, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = digest }, context));
                         owner_cursor += 1;
                         continue;
                     }
@@ -27916,42 +27625,23 @@ pub const ApiHttpServer = struct {
                             break :selected .{ .target = target, .range = target.ranges[entry.range], .handoff = target.generation_handoffs[entry.range] };
                         } else null;
                         if (handoff_owner) |selected| {
-                            if ((self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) |receipt| {
+                            if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context))) |receipt| {
                                 self.alloc.free(receipt);
                                 owner_cursor += 1;
                                 continue;
                             }
-                            const mapped = ((stages.mappedEmptyGenerationHandoffForGroup(self.alloc, job.value.plan, job.value.plan_digest, selected.range.group_id) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) orelse return zig017_failure: {
-                                zig017_return_error = error.RestoreSourceProofMissing;
-                                break :zig017_failure error.RestoreSourceProofMissing;
-                            };
-                            const scope = (stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, selected.target, selected.range) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
-                            const fence = (stages.emptyGenerationDestinationFence(job.value.plan, selected.target, selected.range, selected.handoff, scope) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            const mapped = ((try stages.mappedEmptyGenerationHandoffForGroup(self.alloc, job.value.plan, job.value.plan_digest, selected.range.group_id))) orelse return error.RestoreSourceProofMissing;
+                            const scope = (try stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, selected.target, selected.range));
+                            const fence = (try stages.emptyGenerationDestinationFence(job.value.plan, selected.target, selected.range, selected.handoff, scope));
                             const installed = self.installGenerationHandoff(selected.target, selected.range, job.value.plan.id, fence, mapped, context) catch |err| {
-                                zig017_return_error = err;
                                 return err;
                             };
-                            (self.stagingCommand(&job, .target_admissions_activated, .{
+                            (try self.stagingCommand(job, .target_admissions_activated, .{
                                 .group_id = selected.range.group_id,
                                 .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id,
                                 .plan_digest = job.value.plan_digest,
                                 .completion_digest = installed,
-                            }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            }, context));
                             owner_cursor += 1;
                             continue;
                         }
@@ -27985,7 +27675,7 @@ pub const ApiHttpServer = struct {
                             // An older owner may still return a classical receipt during rollout.
                             if (accepted.native_restore_mldsa87 == null) return error.RestoreSourceProofMissing;
                             try accepted.requireLogical(selected.range.group_id, job.value.plan_digest, (try stages.ownerScope(a, job.value.plan, job.value.plan_digest, selected.target, selected.range)).digest(), command, selected.target.table.sql_persistence orelse return error.InvalidSqlRelationPersistence, .{ .table_id = selected.target.table.table_id, .shard_id = metadata_table_manager.rangeDocIdentityShardId(selected.range), .range_id = metadata_table_manager.rangeDocIdentityRangeId(selected.range) });
-                            try self.stagingCommand(&job, .target_admissions_activated, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = try accepted.completionDigest(), .native_empty_acceptance = accepted }, context);
+                            try self.stagingCommand(job, .target_admissions_activated, .{ .group_id = selected.range.group_id, .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = try accepted.completionDigest(), .native_empty_acceptance = accepted }, context);
                             owner_cursor += 1;
                             continue;
                         }
@@ -27994,59 +27684,32 @@ pub const ApiHttpServer = struct {
                                 if (range_proof.entries.len == 0) continue;
                                 if (admission_index == 0) {
                                     for (target.ranges) |range| if (range.group_id == range_proof.target_group_id) break :outer .{ .target = target, .range = range };
-                                    return zig017_failure: {
-                                        zig017_return_error = error.RestoreSourceProofMissing;
-                                        break :zig017_failure error.RestoreSourceProofMissing;
-                                    };
+                                    return error.RestoreSourceProofMissing;
                                 }
                                 admission_index -= 1;
                             }
                         } else null;
                         if (admission_owner) |selected| {
-                            if ((self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) |receipt| {
+                            if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, selected.range.group_id, context))) |receipt| {
                                 self.alloc.free(receipt);
                                 owner_cursor += 1;
                                 continue;
                             }
-                            var mapped = ((stages.mappedGenerationAdmissionsForGroupAlloc(self.alloc, job.value.plan, job.value.plan_digest, selected.range.group_id) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) orelse return zig017_failure: {
-                                zig017_return_error = error.RestoreSourceProofMissing;
-                                break :zig017_failure error.RestoreSourceProofMissing;
-                            };
+                            var mapped = ((try stages.mappedGenerationAdmissionsForGroupAlloc(self.alloc, job.value.plan, job.value.plan_digest, selected.range.group_id))) orelse return error.RestoreSourceProofMissing;
                             defer mapped.deinit(self.alloc);
-                            const activated = (self.executeRestoreOwner(self.alloc, selected.target.table.name, selected.range.group_id, .{
-                                .scope = (stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, selected.target, selected.range) catch |zig017_err| {
-                                    zig017_return_error = zig017_err;
-                                    return zig017_err;
-                                }),
+                            const activated = (try self.executeRestoreOwner(self.alloc, selected.target.table.name, selected.range.group_id, .{
+                                .scope = (try stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, selected.target, selected.range)),
                                 .action = .install_generation_admissions,
                                 .generation_admissions = mapped.command,
-                            }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
-                            const receipt = activated.generation_admission_receipt orelse return zig017_failure: {
-                                zig017_return_error = error.RestoreValidationPending;
-                                break :zig017_failure error.RestoreValidationPending;
-                            };
-                            if (!std.mem.eql(u8, &receipt, &mapped.expected_receipt_digest)) return zig017_failure: {
-                                zig017_return_error = error.RestoreSourceProofMissing;
-                                break :zig017_failure error.RestoreSourceProofMissing;
-                            };
-                            (self.stagingCommand(&job, .target_admissions_activated, .{
+                            }, context));
+                            const receipt = activated.generation_admission_receipt orelse return error.RestoreValidationPending;
+                            if (!std.mem.eql(u8, &receipt, &mapped.expected_receipt_digest)) return error.RestoreSourceProofMissing;
+                            (try self.stagingCommand(job, .target_admissions_activated, .{
                                 .group_id = selected.range.group_id,
                                 .range_id = if (selected.range.range_id == 0) selected.range.group_id else selected.range.range_id,
                                 .plan_digest = job.value.plan_digest,
                                 .completion_digest = receipt,
-                            }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            }, context));
                             owner_cursor += 1;
                             continue;
                         }
@@ -28056,37 +27719,22 @@ pub const ApiHttpServer = struct {
                     const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?RewriteScope, generation: bool, predecessor_owner: ?NativeFkOwner, replacement_fence: ?RestoreDonorFence, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
                         if (target.native_reset != null) continue;
                         if (target.replace) |old| {
-                            if (old.fences.len != old.ranges.len) return zig017_failure: {
-                                zig017_return_error = error.RestoreSourceProofMissing;
-                                break :zig017_failure error.RestoreSourceProofMissing;
-                            };
+                            if (old.fences.len != old.ranges.len) return error.RestoreSourceProofMissing;
                             if (old_index < old.ranges.len) {
                                 const range = old.ranges[old_index];
                                 const fence = for (old.fences) |item| {
                                     if (item.owner_group_id == range.group_id) break item;
-                                } else return zig017_failure: {
-                                    zig017_return_error = error.RestoreSourceProofMissing;
-                                    break :zig017_failure error.RestoreSourceProofMissing;
-                                };
+                                } else return error.RestoreSourceProofMissing;
                                 const rewrite_source = for (target.rewrite_sources) |source_scope| {
                                     if (source_scope.fence.owner_group_id == range.group_id) break source_scope;
                                 } else null;
-                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .generation = target.empty_generation, .predecessor_owner = if ((target.schema_only_snapshot != null or target.empty_generation) and self.cfg.deployment_mode != .standalone) old.table.sql_persistence else null, .replacement_fence = if (target.empty_generation or (target.materialized_view != null and target.materialized_view.?.refresh_identity != null)) fence else null, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
-                                    zig017_return_error = zig017_err;
-                                    return zig017_err;
-                                }) else null, .handoff = (stages.generationHandoffForOldRange(target, range) catch |zig017_err| {
-                                    zig017_return_error = zig017_err;
-                                    return zig017_err;
-                                }) };
+                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .generation = target.empty_generation, .predecessor_owner = if ((target.schema_only_snapshot != null or target.empty_generation) and self.cfg.deployment_mode != .standalone) old.table.sql_persistence else null, .replacement_fence = if (target.empty_generation or (target.materialized_view != null and target.materialized_view.?.refresh_identity != null)) fence else null, .graph_scope = if (phase == .cutover) (try restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range)) else null, .handoff = (try stages.generationHandoffForOldRange(target, range)) };
                             }
                             old_index -= old.ranges.len;
                         }
                     } else null;
                     if (selected) |old| {
-                        if ((self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, old.range.group_id, context) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        })) |receipt| {
+                        if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, old.range.group_id, context))) |receipt| {
                             self.alloc.free(receipt);
                             owner_cursor += 1;
                             continue;
@@ -28100,32 +27748,13 @@ pub const ApiHttpServer = struct {
                             .context = context,
                         };
                         const topology_writes = topology.source() catch |err| {
-                            zig017_return_error = err;
                             return err;
                         };
                         if (phase == .cutover) {
-                            if (old.handoff != null) (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, old.table.name, old.range.start_key, old.fence.namespace, null, null, null, context, true) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
-                            (waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, topology_writes, old.table.name, old.range.start_key, old.fence, old.graph_scope, if (phase == .cutover and old.handoff != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            if (old.handoff != null) (try requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return error.UnsupportedOperation, old.table.name, old.range.start_key, old.fence.namespace, null, null, null, context, true));
+                            (try waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return error.UnsupportedOperation, topology_writes, old.table.name, old.range.start_key, old.fence, old.graph_scope, if (phase == .cutover and old.handoff != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null));
                         } else {
-                            _ = (((topology_writes).batch(self.alloc, old.table.name, .{ .relational_topology = .{ .fence = old.fence, .action = .cancel } }) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })) orelse return zig017_failure: {
-                                zig017_return_error = error.RestoreValidationPending;
-                                break :zig017_failure error.RestoreValidationPending;
-                            };
+                            _ = ((try (topology_writes).batch(self.alloc, old.table.name, .{ .relational_topology = .{ .fence = old.fence, .action = .cancel } }))) orelse return error.RestoreValidationPending;
                         }
                         if (old.rewrite_source) |source_scope| {
                             // Targets already applied final cuts before global
@@ -28133,92 +27762,51 @@ pub const ApiHttpServer = struct {
                             // but reclaim retained history/pins before dropping
                             // its metadata route. On cancel, the tombstone above
                             // fences even a delayed unacknowledged source admit.
-                            const encoded_status = (self.executeRewriteSource(self.alloc, old.table.name, .{ .scope = source_scope, .operation = .{ .status = .donor } }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            const encoded_status = (try self.executeRewriteSource(self.alloc, old.table.name, .{ .scope = source_scope, .operation = .{ .status = .donor } }, context));
                             defer self.alloc.free(encoded_status);
-                            var source_status = (record_json.parseFromSlice(@import("online_merge_io.zig").contract.SourceStatus, self.alloc, encoded_status, .{}) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            var source_status = (try record_json.parseFromSlice(@import("online_merge_io.zig").contract.SourceStatus, self.alloc, encoded_status, .{}));
                             defer source_status.deinit();
-                            if (source_status.value.progress != null) (self.submitRewriteSource(old.table.name, source_scope, .{ .online_source = .{ .release = source_scope } }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            if (source_status.value.progress != null) (try self.submitRewriteSource(old.table.name, source_scope, .{ .online_source = .{ .release = source_scope } }, context));
                         }
                         const handoff_seal: ?[32]u8 = if (phase == .cutover and old.handoff != null)
-                            (waitForGenerationHandoffSeal(self.alloc, self.table_reads orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, topology_writes, old.table.name, old.range.start_key, old.fence, job.value.plan.id, job.value.plan_digest, old.handoff.?) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })
+                            (try waitForGenerationHandoffSeal(self.alloc, self.table_reads orelse return error.UnsupportedOperation, topology_writes, old.table.name, old.range.start_key, old.fence, job.value.plan.id, job.value.plan_digest, old.handoff.?))
                         else
                             null;
                         const graph_seal: ?[32]u8 = if (phase == .cutover and old.graph_scope != null)
-                            (waitForGraphRetirementSeal(self.alloc, self.table_reads orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, topology_writes, old.table.name, old.range.start_key, old.graph_scope.?) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })
+                            (try waitForGraphRetirementSeal(self.alloc, self.table_reads orelse return error.UnsupportedOperation, topology_writes, old.table.name, old.range.start_key, old.graph_scope.?))
                         else
                             null;
                         if (phase == .cutover and (handoff_seal != null or graph_seal != null))
-                            (self.truncateTestBoundary(.source_sealed) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            (try self.truncateTestBoundary(.source_sealed));
                         const digest: [32]u8 = if (handoff_seal) |sealed|
-                            (stages.generationHandoffOldFenceDigest(old.fence, sealed, graph_seal) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            })
+                            (try stages.generationHandoffOldFenceDigest(old.fence, sealed, graph_seal))
                         else
                             graph_seal orelse digest: {
                                 var result: [32]u8 = undefined;
                                 var hash = std.crypto.hash.Blake3.init(.{});
                                 hash.update(if (phase == .cutover) "restore old owner frozen v1" else "restore old owner canceled v1");
-                                hash.update(&(old.fence.encode() catch |zig017_err| {
-                                    zig017_return_error = zig017_err;
-                                    return zig017_err;
-                                }));
+                                hash.update(&(try old.fence.encode()));
                                 hash.final(&result);
                                 break :digest result;
                             };
-                        (self.stagingCommand(&job, if (phase == .cutover) .old_fenced else .canceled, .{ .group_id = old.range.group_id, .range_id = if (old.range.range_id == 0) old.range.group_id else old.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = digest }, context) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        (try self.stagingCommand(job, if (phase == .cutover) .old_fenced else .canceled, .{ .group_id = old.range.group_id, .range_id = if (old.range.range_id == 0) old.range.group_id else old.range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = digest }, context));
                         owner_cursor += 1;
                         continue;
                     }
                 }
                 switch (phase) {
-                    .preparing_sources => return zig017_failure: {
-                        zig017_return_error = error.RestoreValidationPending;
-                        break :zig017_failure error.RestoreValidationPending;
-                    },
-                    .importing => return zig017_failure: {
-                        zig017_return_error = error.RestoreValidationPending;
-                        break :zig017_failure error.RestoreValidationPending;
-                    },
+                    .preparing_sources => return error.RestoreValidationPending,
+                    .importing => return error.RestoreValidationPending,
                     .validating, .cutover, .activating => {
                         // Use the same final phase as metadata admission,
                         // including the empty owner of a schema-only restore.
                         const counts = job.value.plan.ownerCounts(.require_activation);
                         const action = try counts.nextPublicationAction(phase);
                         const revision = job.value.revision;
-                        self.stagingCommand(&job, action, null, context) catch |err| {
-                            zig017_return_error = err;
+                        self.stagingCommand(job, action, null, context) catch |err| {
                             return err;
                         };
                         if (is_population and phase == .validating and action == .publish and job.value.state == .validating) {
-                            zig017_return_error = error.CatalogGenerationChanged;
                             return error.CatalogGenerationChanged;
                         }
                         // An unchanged response has admitted no transition.
@@ -28229,54 +27817,30 @@ pub const ApiHttpServer = struct {
                     .canceling => {
                         // Old-generation tombstones are required even when a
                         // cutover begin reply was never observed.
-                        (self.stagingCommand(&job, .finish_cancel, null, context) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        (try self.stagingCommand(job, .finish_cancel, null, context));
                     },
                     .published => {
-                        (self.truncateTestBoundary(.before_parent_ack) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        (try self.truncateTestBoundary(.before_parent_ack));
                         // Target owners are published before parent admission
                         // reopens. The metadata child generation is now
                         // visible, so a direct read-index authority proof can
                         // release each parent fence. A crash repeats only
                         // idempotent owner ACKs before reporting completion.
                         for (job.value.plan.external_fk_parents) |parent| for (parent.ranges) |range| {
-                            (context.ensureActive() catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            (try context.ensureActive());
                             const fence = for (parent.fences) |candidate| {
                                 if (candidate.owner_group_id == range.group_id) break candidate;
-                            } else return zig017_failure: {
-                                zig017_return_error = error.RestoreSourceProofMissing;
-                                break :zig017_failure error.RestoreSourceProofMissing;
-                            };
-                            _ = (self.executeRestoreParentActivation(self.alloc, parent.table.name, range.group_id, .{ .plan_id = job.value.plan.id, .fence = fence, .acknowledge = true, .native_owner = parent.table.sql_persistence }, context) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
-                            (self.truncateTestBoundary(.after_parent_ack) catch |zig017_err| {
-                                zig017_return_error = zig017_err;
-                                return zig017_err;
-                            });
+                            } else return error.RestoreSourceProofMissing;
+                            _ = (try self.executeRestoreParentActivation(self.alloc, parent.table.name, range.group_id, .{ .plan_id = job.value.plan.id, .fence = fence, .acknowledge = true, .native_owner = parent.table.sql_persistence }, context));
+                            (try self.truncateTestBoundary(.after_parent_ack));
                         };
-                        const resolved = (self.restore_job_store.recordStagingResolution(self.alloc, restore.job_id, restore.attempt_id, staging_attempt, .published) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        const resolved = (try self.restore_job_store.recordStagingResolution(self.alloc, restore.job_id, restore.attempt_id, staging_attempt, .published));
                         self.alloc.free(resolved);
                         // Use the durable plan after both initial execution and
                         // resume. The request may name a public catalog alias.
                         const targets = job.value.plan.targets;
                         const skipped = job.value.plan.skipped_tables;
-                        const statuses = (self.alloc.alloc(backups_api.ClusterTableRestoreStatus, targets.len + skipped.len) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        const statuses = (try self.alloc.alloc(backups_api.ClusterTableRestoreStatus, targets.len + skipped.len));
                         defer self.alloc.free(statuses);
                         for (targets, statuses[0..targets.len]) |target, *status| {
                             status.* = .{ .name = if (worker_state.value.source_kind == .query_population and target.catalog_binding != null) target.catalog_binding.?.name else target.table.name, .status = "committed", .@"error" = null };
@@ -28284,10 +27848,7 @@ pub const ApiHttpServer = struct {
                         for (skipped, statuses[targets.len..]) |name, *status| {
                             status.* = .{ .name = name, .status = "skipped", .@"error" = null };
                         }
-                        return backups_api.encodeClusterRestoreResponse(self.alloc, statuses) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        };
+                        return backups_api.encodeClusterRestoreResponse(self.alloc, statuses);
                     },
                     .canceled => unreachable,
                 }
@@ -28300,38 +27861,24 @@ pub const ApiHttpServer = struct {
                 continue;
             }
             if (phase != .published) {
-                if ((self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, range.group_id, context) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                })) |receipt| {
+                if ((try self.source.getRestoreStagingReceipt(self.alloc, job.value.plan.id, phase, range.group_id, context))) |receipt| {
                     self.alloc.free(receipt);
                     owner_cursor += 1;
                     continue;
                 }
             }
-            const scope = (stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
+            const scope = (try stages.ownerScope(self.alloc, job.value.plan, job.value.plan_digest, target, range));
             if (phase == .validating and target.empty_generation) {
                 if ((try stages.nativeEmptyOriginForTarget(job.value.plan, job.value.plan_digest, target)) != null) {
                     // This exact hidden native owner has no public route yet.
                     // Reuse its canonical status delivery and retained lease;
                     // ordinary table reads/privacy remain serving-fenced.
                     const observed = self.executeRestoreOwner(self.alloc, target.table.name, range.group_id, .{ .scope = scope, .action = .status, .native_execution = target.table.sql_persistence, .native_empty_identity = true }, context) catch |err| {
-                        zig017_return_error = err;
                         return err;
                     };
-                    const identity = observed.native_empty_identity orelse return zig017_failure: {
-                        zig017_return_error = error.UnsupportedEmptyGenerationAuthority;
-                        break :zig017_failure error.UnsupportedEmptyGenerationAuthority;
-                    };
-                    if (!identity.namespace.eql(scope.target_namespace)) return zig017_failure: {
-                        zig017_return_error = error.RestoreStagingScopeChanged;
-                        break :zig017_failure error.RestoreStagingScopeChanged;
-                    };
+                    const identity = observed.native_empty_identity orelse return error.UnsupportedEmptyGenerationAuthority;
+                    if (!identity.namespace.eql(scope.target_namespace)) return error.RestoreStagingScopeChanged;
                     identity.requireGenerationHandoffReceipts() catch |err| {
-                        zig017_return_error = err;
                         return err;
                     };
                 } else if (target.table.sql_persistence != null and self.cfg.deployment_mode != .standalone) {
@@ -28343,18 +27890,11 @@ pub const ApiHttpServer = struct {
                         .fence = fence,
                         .generation_control = .inspect,
                     }, context) catch |err| {
-                        zig017_return_error = err;
                         return err;
                     };
                     if (!std.meta.eql(observed.receipt, job.value.plan_digest)) return error.RestoreStagingScopeChanged;
                 } else {
-                    (requireEmptyGenerationReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
-                        zig017_return_error = error.UnsupportedOperation;
-                        break :zig017_failure error.UnsupportedOperation;
-                    }, target.table.name, range.start_key, scope.target_namespace, range.group_id, scope.digest(), job.value.plan.id, context, false, false) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    });
+                    (try requireEmptyGenerationReceiptAuthority(self.alloc, self.table_reads orelse return error.UnsupportedOperation, target.table.name, range.start_key, scope.target_namespace, range.group_id, scope.digest(), job.value.plan.id, context, false, false));
                 }
             }
             // Hidden native images have no serving route. Address the owner
@@ -28371,10 +27911,7 @@ pub const ApiHttpServer = struct {
             if (phase == .importing and !target.empty_generation and target.population == null) {
                 const artifact = for (target.source_artifacts) |item| {
                     if (item.target_group_id == range.group_id) break item;
-                } else return zig017_failure: {
-                    zig017_return_error = error.RestoreSourceProofMissing;
-                    break :zig017_failure error.RestoreSourceProofMissing;
-                };
+                } else return error.RestoreSourceProofMissing;
                 // The first import commits a reserved owner's admission before
                 // reading the source. Later imports resume its durable cursor.
                 request.source = .{ .location = job.value.plan.source_location, .connection = job.value.plan.source_connection, .artifact = artifact };
@@ -28383,22 +27920,14 @@ pub const ApiHttpServer = struct {
                 // A fixed fresh identity cannot become a valid empty owner by
                 // retrying after contradictory durable rows/indexes are found.
                 // Retire this attempt through the existing cancellation path.
-                if (target.empty_generation and err == error.RestoreStagingTargetNotEmpty) return zig017_failure: {
-                    zig017_return_error = error.BackupIntegrityFailure;
-                    break :zig017_failure error.BackupIntegrityFailure;
-                };
+                if (target.empty_generation and err == error.RestoreStagingTargetNotEmpty) return error.BackupIntegrityFailure;
                 const source_errors = @import("restore_source_errors.zig");
                 const classified = source_errors.normalizeForTarget(err, if (target.rewrite != null) .schema_rewrite else .restore);
-                if (source_errors.permanent(err) or classified != err) return zig017_failure: {
-                    zig017_return_error = classified;
-                    break :zig017_failure classified;
-                };
-                zig017_return_error = err;
+                if (source_errors.permanent(err) or classified != err) return classified;
                 return err;
             };
             if (phase == .importing and target.population != null) {
                 @import("sql/recovery/population_recovery.zig").requireSealed(target.population.?, scope.target_namespace.shard_id, result, platform_time.realtimeNs() / std.time.ns_per_ms) catch |err| {
-                    zig017_return_error = err;
                     return err;
                 };
             }
@@ -28413,34 +27942,22 @@ pub const ApiHttpServer = struct {
                 .canceling => .canceled,
                 else => unreachable,
             };
-            if (result.phase != expected_phase) return zig017_failure: {
-                zig017_return_error = error.RestoreStagingScopeChanged;
-                break :zig017_failure error.RestoreStagingScopeChanged;
-            };
+            if (result.phase != expected_phase) return error.RestoreStagingScopeChanged;
             if (phase != .published) {
-                (self.stagingCommand(&job, switch (phase) {
+                (try self.stagingCommand(job, switch (phase) {
                     .importing => .imported,
                     .validating => .validated,
                     .canceling => .canceled,
                     else => unreachable,
-                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .restored_document_version = if (phase == .validating) result.restored_document_version else 0, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
-                });
+                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .restored_document_version = if (phase == .validating) result.restored_document_version else 0, .population = if (phase == .importing) result.population else null }, context));
             }
             owner_cursor += 1;
         }
         if (owner_cursor != saved_owner_cursor or phase != saved_owner_phase) {
-            const checkpoint = (self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
+            const checkpoint = (try self.restore_job_store.recordStagingOwner(self.alloc, restore.job_id, restore.attempt_id, @backingInt(phase), @intCast(owner_cursor)));
             self.alloc.free(checkpoint);
         }
-        return zig017_failure: {
-            zig017_return_error = error.RestoreStagingYield;
-            break :zig017_failure error.RestoreStagingYield;
-        };
+        return error.RestoreStagingYield;
     }
 
     /// Advance one page per independent shard in this window. Each owner

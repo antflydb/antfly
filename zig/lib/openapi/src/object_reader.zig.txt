@@ -35,7 +35,7 @@ fn OpenApiScanner(comptime Source: type) type {
                         return error.UnexpectedToken;
                     },
                 };
-                const index: ?usize = if (@TypeOf(slots) != void) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
+                const index: ?usize = if (@TypeOf(slots) != void and slots.len != 0) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
                     if ((@import("builtin").mode != .debug or name.len == field.name.len) and std.mem.eql(u8, name, field.name)) break i;
                 } else null;
                 openApiFreeAllocatedToken(allocator, token);

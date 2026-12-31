@@ -39223,6 +39223,36 @@ pub const DB = struct {
     /// `writeReplicatedTransactionAtOrderedReceipt`) keeps its prior
     /// fully-synchronous behavior. See `writeTransactionInternal`'s own
     /// doc comment for why this cannot safely be staged further.
+    noinline fn preparePublicationCapture(
+        self: *DB,
+        preparation_alloc: Allocator,
+        txn_id: types.TxnId,
+        req: *const types.TransactionIntentRequest,
+        ordered_receipt: ?OrderedApplyReceipt,
+    ) !@import("logical_replication_outbox.zig").Preparation {
+        const demand = req.publication_capture.?;
+        const ordered = ordered_receipt orelse return error.LogicalPublicationTransactionRequired;
+        const owner = req.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+        if (!owner.eql(demand.owner) or !std.mem.eql(u8, &txn_id, &demand.transaction_id) or
+            req.external_activation or req.transforms.len != 0 or req.commit_requires != null or req.prepared_enrichments_json != null)
+            return error.InvalidLogicalCaptureControl;
+        const hashes = try @import("logical_replication_request.zig").digests(preparation_alloc, .{
+            .namespace = self.core.identity_namespace,
+            .owner_group_id = demand.owner_group_id,
+            .transaction_id = txn_id,
+            .member = demand.member,
+            .topology_epoch = demand.topology_epoch,
+        }, req.*);
+        return .{
+            .demand = demand,
+            .request_digest = hashes.request,
+            .pregrant_body_digest = hashes.body,
+            .namespace = self.core.identity_namespace,
+            .physical_root_incarnation = self.root_incarnation,
+            .ordered = .{ .term = ordered.term, .index = ordered.index },
+        };
+    }
+
     fn writeTransactionInternalOnce(
         self: *DB,
         txn_id: types.TxnId,
@@ -39241,28 +39271,10 @@ pub const DB = struct {
                 (external_vote and ordered_receipt == null)) return error.InvalidBatchRequest;
         }
         var req = incoming_req;
-        const capture_input: ?@import("logical_replication_outbox.zig").Preparation = if (req.publication_capture) |demand| capture: {
-            const ordered = ordered_receipt orelse return error.LogicalPublicationTransactionRequired;
-            const owner = req.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
-            if (!owner.eql(demand.owner) or !std.mem.eql(u8, &txn_id, &demand.transaction_id) or
-                req.external_activation or req.transforms.len != 0 or req.commit_requires != null or req.prepared_enrichments_json != null)
-                return error.InvalidLogicalCaptureControl;
-            const hashes = try @import("logical_replication_request.zig").digests(preparation_alloc, .{
-                .namespace = self.core.identity_namespace,
-                .owner_group_id = demand.owner_group_id,
-                .transaction_id = txn_id,
-                .member = demand.member,
-                .topology_epoch = demand.topology_epoch,
-            }, req);
-            break :capture .{
-                .demand = demand,
-                .request_digest = hashes.request,
-                .pregrant_body_digest = hashes.body,
-                .namespace = self.core.identity_namespace,
-                .physical_root_incarnation = self.root_incarnation,
-                .ordered = .{ .term = ordered.term, .index = ordered.index },
-            };
-        } else null;
+        const capture_input = if (req.publication_capture != null)
+            try self.preparePublicationCapture(preparation_alloc, txn_id, &req, ordered_receipt)
+        else
+            null;
         const dag_source_input_digest: ?[32]u8 = if (req.dag_source_provisional) digest: {
             // The retained-history owner independently binds the input.
             // Keep the graph source seal stable across protocol attachment.

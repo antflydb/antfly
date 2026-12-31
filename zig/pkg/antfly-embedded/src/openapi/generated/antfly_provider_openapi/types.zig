@@ -161,7 +161,7 @@ fn OpenApiScanner(comptime Source: type) type {
                         return error.UnexpectedToken;
                     },
                 };
-                const index: ?usize = if (@TypeOf(slots) != void) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
+                const index: ?usize = if (@TypeOf(slots) != void and slots.len != 0) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
                     if ((@import("builtin").mode != .debug or name.len == field.name.len) and std.mem.eql(u8, name, field.name)) break i;
                 } else null;
                 openApiFreeAllocatedToken(allocator, token);
@@ -215,11 +215,15 @@ fn openApiBucket(name: []const u8, mask: usize) usize {
 }
 
 fn OpenApiSlots(comptime count: usize) type {
+    // In Fast, use a single scanner for both sizes. An empty index
+    // selects the small-record path without specializing the token loop.
+    if (@import("builtin").mode == .fast) return []const u8;
     return if (count < 64 or count > 255) void else []const u8;
 }
 
 fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {
     if (OpenApiSlots(metadata.len) == void) return;
+    if (metadata.len < 64 or metadata.len > 255) return &.{};
     @setEvalBranchQuota(100_000);
     const count = std.math.ceilPowerOfTwoAssert(usize, metadata.len * 2);
     var slots: [count]u8 = @splat(0);
@@ -329,7 +333,7 @@ noinline fn openApiReadValueFields(fields: []const OpenApiValueField, slots: any
     if (source != .object) return error.UnexpectedToken;
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        if (@TypeOf(slots) == void) {
+        if (@TypeOf(slots) == void or slots.len == 0) {
             for (fields, 0..) |field, i| {
                 if ((@import("builtin").mode == .debug and field.name.len != entry.key_ptr.len) or !std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
                 if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;

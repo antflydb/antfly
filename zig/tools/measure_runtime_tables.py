@@ -17,6 +17,7 @@
 """Compare two five-unit stripped links using the current host's pinned Zig."""
 
 import argparse
+import json
 import math
 import shutil
 import statistics
@@ -65,6 +66,8 @@ def build(mode, shared, probe="table"):
     ]
     if probe != "table":
         command.append(f"-D{probe}=true")
+    if probe == "sql":
+        command.extend(["install", "archives"])
     start = time.monotonic()
     result = subprocess.run(
         command,
@@ -83,11 +86,27 @@ def build(mode, shared, probe="table"):
     print(
         f"{mode} {name}  {dest.stat().st_size:,} bytes  {elapsed:.2f}s wall  peak library compiler MB {peak}"
     )
-    return dest
+    metrics = {"file_bytes": dest.stat().st_size, "build_s": elapsed}
+    if probe == "sql":
+        sys.path.insert(0, str(ROOT.parent / "scripts"))
+        try:
+            from report_zig_archive_costs import measure as archive_costs
+        finally:
+            sys.path.pop(0)
+        paths = {
+            str(i): ROOT / "zig-out/lib" / f"libtable-user-{i}.a" for i in range(5)
+        }
+        report = archive_costs(paths, {})
+        metrics["archive_text_bytes"] = sum(
+            row["text_bytes"] for row in report["units"].values()
+        )
+        metrics["shared_names"] = report["shared_names"]
+        print(f"  five archives {metrics['archive_text_bytes']:,} code bytes")
+    return dest, metrics
 
 
 def measure(mode, rounds, probe="table"):
-    paths = [build(mode, flag, probe) for flag in (False, True)]
+    paths, metrics = zip(*(build(mode, flag, probe) for flag in (False, True)))
     samples = [[], []]
     checksums = set()
     for i in range(rounds + 1):
@@ -118,16 +137,31 @@ def measure(mode, rounds, probe="table"):
     print(
         f"{mode} median batch {a / 1e6:.3f} → {b / 1e6:.3f} ms, paired change {change:+.2f}%{interval}, checksums match"
     )
-    if paths[1].stat().st_size >= paths[0].stat().st_size:
-        sys.exit(f"{mode} shared link did not shrink")
+    # The small SQL probe can fit on the same Mach-O pages even when the
+    # compiler emits less code. Check its actual archive code size. Keep
+    # the linked-file checks for table, codec and native function probes.
+    field = "archive_text_bytes" if probe == "sql" else "file_bytes"
+    if metrics[1][field] >= metrics[0][field]:
+        sys.exit(f"{mode} shared {field} did not shrink")
+    return {
+        "mode": mode,
+        "probe": probe,
+        "local": metrics[0],
+        "shared": metrics[1],
+        "paired_elapsed_ns": list(zip(*samples)),
+        "median_percent": change,
+        "interval95_percent": [changes[rank], changes[-1 - rank]] if rounds >= 6 else None,
+    }
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=31)
+    parser.add_argument("--report", type=Path, help="Write machine-readable paired measurements")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--functions", dest="probe", action="store_const", const="functions")
     group.add_argument("--aacplus", dest="probe", action="store_const", const="aacplus")
+    group.add_argument("--sql", dest="probe", action="store_const", const="sql")
     group.add_argument("--mp3", dest="probe", action="store_const", const="mp3")
     parser.set_defaults(probe="table")
     args = parser.parse_args()
@@ -137,8 +171,10 @@ if __name__ == "__main__":
         "aacplus": "Shared AAC decoder",
         "functions": "Shared native functions",
         "mp3": "Shared MP3 synthesis",
+        "sql": "SQL function arity rules versus shared indexed metadata",
         "table": "Shared runtime tables",
     }
     print(titles[args.probe])
-    for mode in ("debug", "fast"):
-        measure(mode, args.rounds, args.probe)
+    results = [measure(mode, args.rounds, args.probe) for mode in ("debug", "fast")]
+    if args.report:
+        args.report.write_text(json.dumps(results, indent=2) + "\n")

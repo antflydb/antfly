@@ -332,6 +332,14 @@ pub const StdHttpExecutor = struct {
         try downstream.flush();
     }
 
+    // The direct client never owns TLS, even in builds where std.http
+    // includes it. Reject any accidental dispatch outside the HTTP scheme.
+    fn directUri(raw: []const u8) !std.Uri {
+        const uri = try std.Uri.parse(raw);
+        if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.UnsupportedUriScheme;
+        return uri;
+    }
+
     fn executeDirectStream(
         self: *StdHttpExecutor,
         alloc: std.mem.Allocator,
@@ -351,7 +359,7 @@ pub const StdHttpExecutor = struct {
         defer if (!self.cfg.keep_alive) local_client.deinit();
         const client = if (self.cfg.keep_alive) &self.client else &local_client;
 
-        const uri = try std.Uri.parse(req.uri);
+        const uri = try directUri(req.uri);
         const method = switch (req.method) {
             .GET => std.http.Method.GET,
             .POST => std.http.Method.POST,
@@ -672,7 +680,7 @@ pub const StdHttpExecutor = struct {
         defer if (!self.cfg.keep_alive) local_client.deinit();
         const client = if (self.cfg.keep_alive) &self.client else &local_client;
 
-        const uri = try std.Uri.parse(req.uri);
+        const uri = try directUri(req.uri);
         const method = switch (req.method) {
             .GET => std.http.Method.GET,
             .POST => std.http.Method.POST,
@@ -1046,6 +1054,10 @@ test "default HTTPS executor enforces hybrid exchange for buffered and streamed 
     try std.testing.expect(config.usesHttpx("https://localhost"));
     try std.testing.expect(config.usesHttpx("HTTPS://localhost"));
     try std.testing.expect(!config.usesHttpx("http://localhost"));
+    try std.testing.expect((StdHttpExecutorConfig{ .tls_ca_file = "ca.pem" }).usesHttpx("http://localhost"));
+    _ = try StdHttpExecutor.directUri("HTTP://localhost");
+    try std.testing.expectError(error.UnsupportedUriScheme, StdHttpExecutor.directUri("https://localhost"));
+    try std.testing.expectError(error.UnsupportedUriScheme, StdHttpExecutor.directUri("wss://localhost"));
 }
 
 test "std http executor module compiles" {

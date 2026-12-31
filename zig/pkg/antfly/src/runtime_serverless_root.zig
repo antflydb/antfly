@@ -16,6 +16,10 @@
 //! Compiled owner of the serverless runtime entry points.
 
 pub const antfly_tables = @import("antfly_runtime_tables").native;
+pub const antfly_shared_sql_metadata = @import("runtime_functions.zig").share_metadata;
+// StdHttpExecutor routes every HTTPS request through HTTPX. Its std.http
+// client is only used for plain HTTP with redirects disabled.
+pub const std_options: @import("std").Options = .{ .http_disable_tls = true };
 pub const antfly_shared_audio = @import("runtime_functions.zig").share_audio;
 pub const antfly_shared_functions = @import("runtime_functions.zig").enabled;
 pub const antfly_sources = @import("source_owner_common.zig");

@@ -201,6 +201,19 @@ test "api query contract decision options preserve JSON keys, ordering and optio
     }
 }
 
+test "api query contract SQL metadata preserves arity diagnostics for every function" {
+    const std = @import("std");
+    const sql = @import("antfly_local_sources").sql_scalar;
+    for (std.meta.tags(sql.Function)) |id| {
+        for (0..36) |n| {
+            const count = if (n >= 34) std.math.maxInt(usize) - (n - 34) else n;
+            if (sql.checkFunctionArity(id, count)) |_| {
+                try sql.validateFunctionArity(id, count);
+            } else |err| try std.testing.expectError(err, sql.validateFunctionArity(id, count));
+        }
+    }
+}
+
 test "api query contract SQL volatile slots validate bounds and retain the frame result" {
     const std = @import("std");
     const sql = @import("antfly_local_sources").sql_scalar;

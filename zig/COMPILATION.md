@@ -613,6 +613,19 @@ history. The same native units that share AAC also share MP3 synthesis
 except in Linux Fast builds, where local calls measured 3% faster.
 Callers check dimensions before passing fixed-size sample arrays.
 
+Run `python3 tools/measure_runtime_tables.py --sql --report .zig-cache/sql.json`
+to compare SQL arity rules and volatility lookup across five stripped units.
+The reference uses local rules. The candidate links a single immutable table
+from the provider and keeps the evaluator, callbacks and error identities
+local. The probe compares checksums and archive machine code, and reports
+linked file sizes separately because page alignment can hide small changes.
+All runtime probes accept `--report` for per-round paired elapsed times.
+
+The native server archives use HTTPX for HTTPS, including custom certificate
+authorities and negotiated key exchange policy. Only plain HTTP can reach
+the direct std.http path. Redirects are disabled there. Keep this invariant
+when adding transports because the server archive roots omit std.http TLS.
+
 The following measurements predate compile-time stripping of the server.
 The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
@@ -1163,6 +1176,14 @@ for mode in debug fast; do
     --summary "$log" --output ".zig-cache/tables-$mode.json"
 done
 ```
+
+The `shared_namespaces` totals include all repeated symbol families grouped
+by their first path component. `excess_bytes` counts bytes beyond the largest
+owner per family. `matching_bytes` additionally requires identical machine
+code before relocation. Calls and references can still resolve differently.
+Use `shared_namespace_delta` to compare candidates across the entire inventory.
+When both reports include `--memory`, compare `sampled_span_seconds` alongside
+the compiler summary, which rounds long compiles down to whole minutes.
 
 Save each baseline before rerunning. Add `--baseline path/to/before.json` to
 compare the same host, toolchain, features, mode and owner set. The report
