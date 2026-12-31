@@ -205,6 +205,9 @@ test "api query contract SQL volatile slots validate bounds and retain the frame
     const std = @import("std");
     const sql = @import("antfly_local_sources").sql_scalar;
     const a = std.testing.allocator;
+    for (std.meta.tags(sql.Function)) |id| {
+        if (id.advisoryEffect() != null) try std.testing.expect(id.volatility() == .@"volatile");
+    }
     const ty: sql.Type = .{ .kind = .boolean, .element_type = .boolean };
     var program = try sql.Program.fromTypedInstructions(a, &.{
         .{ .type = ty, .operation = .{ .call = .{ .function = .fips_mode, .args = &.{} } } },

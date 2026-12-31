@@ -20,8 +20,11 @@ pub fn build(b: *std.Build) void {
     const mode = b.standardOptimizeOption(.{});
     const functions = b.option(bool, "functions", "Measure shared native functions instead of tables") orelse false;
     const codec = b.option(bool, "aacplus", "Measure the shared AAC enhancement decoder") orelse false;
-    if (functions and codec) @panic("choose one runtime probe");
-    const source = if (codec)
+    const mp3 = b.option(bool, "mp3", "Measure shared MP3 synthesis") orelse false;
+    if ((functions and codec) or (mp3 and (functions or codec))) @panic("choose one runtime probe");
+    const source = if (mp3)
+        "../lib/runtime_mp3_probe.zig"
+    else if (codec)
         "../lib/runtime_aacplus_probe.zig"
     else if (functions)
         "../pkg/antfly-embedded/src/runtime_functions_probe.zig"
@@ -41,12 +44,12 @@ pub fn build(b: *std.Build) void {
         options.addOption(bool, "shared", shared);
         const unit = b.createModule(.{ .root_source_file = b.path(source), .target = target, .optimize = mode, .pic = true, .strip = true });
         unit.addOptions("options", options);
-        if (functions) unit.addImport("tls_prefix", tls) else if (!codec) unit.addImport("antfly_grapheme", grapheme);
+        if (functions) unit.addImport("tls_prefix", tls) else if (!codec and !mp3) unit.addImport("antfly_grapheme", grapheme);
         const library = b.addLibrary(.{ .name = b.fmt("table-user-{d}", .{id}), .linkage = .static, .use_llvm = llvm, .root_module = unit });
         root.linkLibrary(library);
         archives.dependOn(&b.addInstallArtifact(library, .{}).step);
     }
-    if (shared and !functions and !codec) {
+    if (shared and !functions and !codec and !mp3) {
         const owner = b.createModule(.{ .root_source_file = b.path("../lib/runtime_tables_owner.zig"), .target = target, .optimize = mode, .pic = true, .strip = true });
         const library = b.addLibrary(.{ .name = "table-owner", .linkage = .static, .use_llvm = llvm, .root_module = owner });
         root.linkLibrary(library);

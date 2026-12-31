@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const options = @import("options");
-pub const antfly_shared_aacplus = options.shared and options.id != 0;
+pub const antfly_shared_audio = options.shared and options.id != 0;
 const aacplus = @import("audio/src/aacplus/mod.zig");
 const mp4 = @import("media/src/mp4_audio.zig");
 

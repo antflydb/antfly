@@ -128,6 +128,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--functions", dest="probe", action="store_const", const="functions")
     group.add_argument("--aacplus", dest="probe", action="store_const", const="aacplus")
+    group.add_argument("--mp3", dest="probe", action="store_const", const="mp3")
     parser.set_defaults(probe="table")
     args = parser.parse_args()
     if not 1 <= args.rounds <= 1000:
@@ -135,6 +136,7 @@ if __name__ == "__main__":
     titles = {
         "aacplus": "Shared AAC decoder",
         "functions": "Shared native functions",
+        "mp3": "Shared MP3 synthesis",
         "table": "Shared runtime tables",
     }
     print(titles[args.probe])

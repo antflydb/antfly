@@ -600,6 +600,12 @@ The caller retains the decoder state, scratch memory, work checks and sink.
 The hidden interface uses the codec's C-layout state and integer results.
 Standalone audio builds and other targets keep their local implementation.
 
+Run `python3 tools/measure_runtime_tables.py --mp3` for the corresponding
+mono and stereo synthesis comparison. This probe feeds synthetic subband
+values through independent filter histories and checks both PCM and final
+history. The same native units that share AAC also share MP3 synthesis.
+Callers check dimensions before passing fixed-size sample arrays.
+
 The following measurements predate compile-time stripping of the server.
 The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)

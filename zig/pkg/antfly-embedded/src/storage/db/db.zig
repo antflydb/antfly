@@ -34466,15 +34466,59 @@ pub const DB = struct {
         }
     }
 
-    // The lookup borrows keys and values from one owned snapshot. Physical
-    // validation must use the same catalog that classified the projections.
+    // One name index validates uniqueness on both sides of the restore.
+    // Configs own catalog names. Manifest-only names live until validation ends.
     const NativeProjectionCatalog = struct {
+        const Entry = struct {
+            // A catalog has at most maxInt(u32) entries, so the last valid
+            // zero-based index is strictly below this sentinel.
+            const absent = std.math.maxInt(u32);
+            index: u32 = absent,
+            seen: bool = false,
+        };
         configs: []types.IndexConfig,
-        by_name: std.StringHashMapUnmanaged(*const types.IndexConfig),
+        // The physical pass walks the same immutable manifest in order.
+        // Keep the resolved indices and release the scratch map immediately.
+        indices: []u32 = &.{},
 
         fn deinit(self: *@This(), alloc: Allocator) void {
-            self.by_name.deinit(alloc);
+            alloc.free(self.indices);
             types.freeIndexConfigs(alloc, self.configs);
+        }
+
+        fn lookup(self: *const @This(), position: usize) ?*const types.IndexConfig {
+            const index = self.indices[position];
+            return if (index == Entry.absent) null else &self.configs[index];
+        }
+
+        fn indexNames(self: *@This(), alloc: Allocator, projections: []const native_backup.Projection, generation: *native_backup.LoadedManifest) !void {
+            var by_name: std.StringHashMapUnmanaged(Entry) = .empty;
+            defer by_name.deinit(alloc);
+            try by_name.ensureTotalCapacity(alloc, @intCast(@max(self.configs.len, projections.len)));
+            for (self.configs, 0..) |*cfg, i| {
+                const slot = by_name.getOrPutAssumeCapacity(cfg.name);
+                if (slot.found_existing) return error.InvalidIndexCatalog;
+                slot.value_ptr.* = .{ .index = @intCast(i) };
+            }
+            var missing = self.configs.len;
+            self.indices = try alloc.alloc(u32, projections.len);
+            for (projections, self.indices) |*projection, *index| {
+                const slot = try by_name.getOrPut(alloc, projection.name);
+                if (slot.found_existing) {
+                    if (slot.value_ptr.seen) return error.InvalidNativeBackupManifest;
+                    slot.value_ptr.seen = true;
+                    missing -= 1;
+                } else {
+                    // Keep absent names too, so duplicate stale entries fail closed.
+                    slot.value_ptr.* = .{ .seen = true };
+                }
+                index.* = slot.value_ptr.index;
+            }
+            // Omitted projections require repair in original catalog order.
+            if (missing != 0) for (self.configs) |*cfg| {
+                if (!by_name.get(cfg.name).?.seen)
+                    try generation.invalidateProjection(cfg.name, .missing_artifact);
+            };
         }
     };
 
@@ -34492,35 +34536,13 @@ pub const DB = struct {
             );
             return error.NativeBackupPrimaryCheckpointMismatch;
         }
-        const configs = try self.core.listIndexes(alloc);
-        errdefer types.freeIndexConfigs(alloc, configs);
-        var configs_by_name = std.StringHashMapUnmanaged(*const types.IndexConfig).empty;
-        errdefer configs_by_name.deinit(alloc);
-        try configs_by_name.ensureTotalCapacity(alloc, @intCast(configs.len));
-        for (configs) |*cfg| {
-            const entry = configs_by_name.getOrPutAssumeCapacity(cfg.name);
-            if (entry.found_existing) return error.InvalidIndexCatalog;
-            entry.value_ptr.* = cfg;
-        }
-        var manifest_projection_names = std.StringHashMapUnmanaged(void).empty;
-        defer manifest_projection_names.deinit(alloc);
-        try manifest_projection_names.ensureTotalCapacity(alloc, @intCast(manifest.projections.len));
-        for (manifest.projections) |projection| {
-            const entry = manifest_projection_names.getOrPutAssumeCapacity(projection.name);
-            if (entry.found_existing) return error.InvalidNativeBackupManifest;
-        }
+        var catalog: NativeProjectionCatalog = .{ .configs = try self.core.listIndexes(alloc) };
+        errdefer catalog.deinit(alloc);
+        try catalog.indexNames(alloc, manifest.projections, native_generation);
 
-        // A catalog projection omitted from the physical generation is local
-        // repair debt, not permission to reject an otherwise valid primary
-        // snapshot. It will receive a durable repair intent below.
-        for (configs) |cfg| {
-            if (!manifest_projection_names.contains(cfg.name))
-                try native_generation.invalidateProjection(cfg.name, .missing_artifact);
-        }
-
-        for (manifest.projections) |projection| {
+        for (manifest.projections, 0..) |projection, position| {
             if (native_generation.projectionInvalid(projection.name)) continue;
-            const cfg = configs_by_name.get(projection.name) orelse {
+            const cfg = catalog.lookup(position) orelse {
                 try native_generation.invalidateProjection(projection.name, .config_mismatch);
                 continue;
             };
@@ -34541,15 +34563,15 @@ pub const DB = struct {
                 continue;
             }
         }
-        return .{ .configs = configs, .by_name = configs_by_name };
+        return catalog;
     }
 
     fn validateNativeBackupGeneration(self: *DB, alloc: Allocator, native_generation: *native_backup.LoadedManifest) !void {
         var catalog = try self.classifyNativeProjectionCatalogCompatibility(alloc, native_generation);
         defer catalog.deinit(alloc);
-        for (native_generation.value().projections) |projection| {
+        for (native_generation.value().projections, 0..) |projection, position| {
             if (native_generation.projectionInvalid(projection.name)) continue;
-            const cfg = catalog.by_name.get(projection.name) orelse continue;
+            const cfg = catalog.lookup(position) orelse continue;
             if (self.core.index_manager.loadFailure(projection.name)) |err_name| {
                 if (nativeBackupProjectionLoadFailureIsRepairable(err_name)) {
                     try native_generation.invalidateProjection(projection.name, .unreadable);
@@ -227027,4 +227049,36 @@ test "replica local authored vector repair on an encrypted follower requires own
             try std.testing.expect(blocked.deferred and !blocked.attempted and !blocked.repaired);
         }
     }
+}
+
+test "native backup origin catalog distinguishes duplicates, stale and missing names" {
+    const a = std.testing.allocator;
+    var configs: [2]types.IndexConfig = undefined;
+    configs[0].name = "first";
+    configs[1].name = "second";
+    var projections: [2]native_backup.Projection = undefined;
+    projections[0].name = "second";
+    projections[1].name = "stale";
+    var generation: native_backup.LoadedManifest = .{ .alloc = a, .parsed = undefined };
+    defer {
+        for (generation.invalid_projections.items) |invalid| a.free(invalid.name);
+        generation.invalid_projections.deinit(a);
+    }
+    var catalog: DB.NativeProjectionCatalog = .{ .configs = &configs };
+    defer a.free(catalog.indices);
+    try catalog.indexNames(a, &projections, &generation);
+    try std.testing.expect(catalog.lookup(0).? == &configs[1]);
+    try std.testing.expect(generation.projectionInvalid("first"));
+    try std.testing.expect(catalog.lookup(1) == null);
+    for ([_][]const u8{ "stale", "second" }) |key| {
+        var duplicate: DB.NativeProjectionCatalog = .{ .configs = &configs };
+        defer a.free(duplicate.indices);
+        projections[0].name = key;
+        projections[1].name = key;
+        try std.testing.expectError(error.InvalidNativeBackupManifest, duplicate.indexNames(a, &projections, &generation));
+    }
+    configs[0].name = "second";
+    var duplicate: DB.NativeProjectionCatalog = .{ .configs = &configs };
+    defer a.free(duplicate.indices);
+    try std.testing.expectError(error.InvalidIndexCatalog, duplicate.indexNames(a, &.{}, &generation));
 }

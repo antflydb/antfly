@@ -107,6 +107,21 @@ pub fn synthesizeFrame(
     return synthesizeFrameMono(&state.qmf, subband_samples, pcm_out);
 }
 
+// Synthesis consumes one complete granule. Callers validate the dimensions
+// and retain all filter history. No allocation or Zig errors cross units.
+const root = @import("root");
+const shared = @hasDecl(root, "antfly_shared_audio") and root.antfly_shared_audio;
+const History = [15 * 64]f32;
+const frame_samples = 32 * 18;
+const Granule = [frame_samples]f32;
+const mono_symbol = "antfly_mp3_mono_v1";
+const stereo_symbol = "antfly_mp3_stereo_v1";
+
+pub fn provideNativeSynthesis() void {
+    @export(&mono, .{ .name = mono_symbol, .visibility = .hidden });
+    @export(&stereo, .{ .name = stereo_symbol, .visibility = .hidden });
+}
+
 pub fn synthesizeFrameMono(
     qmf_state: *QmfState,
     subband_samples: []const f32,
@@ -116,23 +131,25 @@ pub fn synthesizeFrameMono(
         return error.InvalidDimensions;
     }
 
+    const run = if (shared) @extern(*const @TypeOf(mono), .{ .name = mono_symbol, .visibility = .hidden }) else &mono;
+    run(&qmf_state.values, subband_samples[0..frame_samples], pcm_out[0..frame_samples]);
+}
+
+fn mono(history: *History, subband_samples: *const Granule, pcm_out: *Granule) callconv(.c) void {
     var left: [32 * 18]f32 = undefined;
     @memcpy(left[0..], subband_samples);
     dctIIMonoInPlace(left[0..], 18);
 
     var lins: [33 * 64]f32 = @as([(33 * 64)]f32, @splat(0));
-    @memcpy(lins[0 .. 15 * 64], qmf_state.values[0..]);
+    @memcpy(lins[0 .. 15 * 64], history[0..]);
 
     var slot: usize = 0;
     while (slot < 18) : (slot += 2) {
         synthesizePair(left[0..], left[0..], slot, 1, pcm_out[slot * 32 ..][0..64], lins[slot * 64 ..]);
     }
 
-    for (0..15 * 64) |index| {
-        if ((index & 1) == 0) {
-            qmf_state.values[index] = lins[18 * 64 + index];
-        }
-    }
+    var index: usize = 0;
+    while (index < history.len) : (index += 2) history[index] = lins[18 * 64 + index];
 }
 
 pub fn synthesizeFrameStereo(
@@ -145,6 +162,11 @@ pub fn synthesizeFrameStereo(
         return error.InvalidDimensions;
     }
 
+    const run = if (shared) @extern(*const @TypeOf(stereo), .{ .name = stereo_symbol, .visibility = .hidden }) else &stereo;
+    run(&qmf_state.values, left_subband_samples[0..frame_samples], right_subband_samples[0..frame_samples], pcm_out[0 .. 2 * frame_samples]);
+}
+
+fn stereo(history: *History, left_subband_samples: *const Granule, right_subband_samples: *const Granule, pcm_out: *[2 * frame_samples]f32) callconv(.c) void {
     var left: [32 * 18]f32 = undefined;
     var right: [32 * 18]f32 = undefined;
     @memcpy(left[0..], left_subband_samples);
@@ -153,14 +175,14 @@ pub fn synthesizeFrameStereo(
     dctIIMonoInPlace(right[0..], 18);
 
     var lins: [33 * 64]f32 = @as([(33 * 64)]f32, @splat(0));
-    @memcpy(lins[0 .. 15 * 64], qmf_state.values[0..]);
+    @memcpy(lins[0 .. 15 * 64], history[0..]);
 
     var slot: usize = 0;
     while (slot < 18) : (slot += 2) {
         synthesizePair(left[0..], right[0..], slot, 2, pcm_out[slot * 32 * 2 ..][0 .. 64 * 2], lins[slot * 64 ..]);
     }
 
-    @memcpy(qmf_state.values[0..], lins[18 * 64 ..][0 .. 15 * 64]);
+    @memcpy(history[0..], lins[18 * 64 ..][0 .. 15 * 64]);
 }
 
 fn dctIIMonoInPlace(grbuf: []f32, n: usize) void {

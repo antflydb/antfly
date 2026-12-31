@@ -20,7 +20,7 @@ const core = @import("core.zig");
 const State = core.tPVMP4AudioDecoderExternal;
 const Operation = *const fn (*State, *anyopaque) callconv(.c) c_int;
 const root = @import("root");
-const shared = @hasDecl(root, "antfly_shared_aacplus") and root.antfly_shared_aacplus;
+const shared = @hasDecl(root, "antfly_shared_audio") and root.antfly_shared_audio;
 
 fn initLocal(state: *State, memory: *anyopaque) callconv(.c) c_int {
     return core.PVMP4AudioDecoderInitLibrary(state, memory);

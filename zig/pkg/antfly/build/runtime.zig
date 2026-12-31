@@ -159,7 +159,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .pic = if (unit == .storage_kernel or unit == .local_query or unit == .enrichment_compute) true else null,
         });
         if (unit == .distributed or unit == .serverless or unit == .api_kernel or unit == .storage_kernel) role_mod.addImport("antfly_runtime_tables", b.modules.get("antfly_runtime_tables").?);
-        // The storage kernel provides the AAC decoder for the other server archives.
+        // The storage kernel provides audio kernels for the other server archives.
         if (unit == .storage_kernel) role_mod.addImport("inference_audio", production_antfly_imports.inference_audio);
         var role_imports = production_antfly_imports;
         role_imports.boundary_profile = switch (unit) {

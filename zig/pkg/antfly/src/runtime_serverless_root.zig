@@ -16,7 +16,7 @@
 //! Compiled owner of the serverless runtime entry points.
 
 pub const antfly_tables = @import("antfly_runtime_tables").native;
-pub const antfly_shared_aacplus = @import("runtime_functions.zig").share_aacplus;
+pub const antfly_shared_audio = @import("runtime_functions.zig").share_audio;
 pub const antfly_shared_functions = @import("runtime_functions.zig").enabled;
 pub const antfly_sources = @import("source_owner_common.zig");
 

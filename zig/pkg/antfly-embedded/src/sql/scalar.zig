@@ -924,7 +924,22 @@ pub const Function = enum {
     }
 
     pub fn volatility(self: Function) Volatility {
-        if (self.advisoryEffect() != null) return .@"volatile";
+        // Function is dense. Fold effect classification once, including
+        // advisory functions, without adding metadata to each instruction.
+        const classes = comptime blk: {
+            @setEvalBranchQuota(20_000);
+            var entries: [std.meta.tags(Function).len]Volatility = undefined;
+            for (std.meta.tags(Function)) |id| entries[@backingInt(id)] = id.classifyVolatility();
+            for (std.meta.tags(@import("advisory_effects.zig").Function)) |tag| {
+                const id = @field(Function, @tagName(tag));
+                entries[@backingInt(id)] = .@"volatile";
+            }
+            break :blk entries;
+        };
+        return classes[@backingInt(self)];
+    }
+
+    fn classifyVolatility(self: Function) Volatility {
         return switch (self) {
             .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .fips_mode, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,

@@ -138,3 +138,30 @@ test "generated readers preserve absent, null, duplicate and missing fields" {
         \\{"required_lsn":1,"required_lsn":null}
     , .{}));
 }
+
+test "wide generated object indexes preserve unknown keys, duplicates and null checks" {
+    const a = std.testing.allocator;
+    const T = public.VectorSourceStorageStatus;
+    const raw =
+        \\{"unresolved_primary_commits":8,"":{"unknown":true},"directory_publications":3,"wal_bytes_written":7}
+    ;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const parsed = try std.json.parseFromSlice(T, a, raw, opts);
+    defer parsed.deinit();
+    const tree = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer tree.deinit();
+    const from_tree = try std.json.parseFromValue(T, a, tree.value, opts);
+    defer from_tree.deinit();
+    try std.testing.expectEqualDeep(parsed.value, from_tree.value);
+    try std.testing.expectEqual(8, parsed.value.unresolved_primary_commits.?);
+    try std.testing.expectEqual(3, parsed.value.directory_publications.?);
+    try std.testing.expectEqual(7, parsed.value.wal_bytes_written.?);
+    try std.testing.expectError(error.UnknownField, std.json.parseFromValue(T, a, tree.value, .{}));
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(T, a, raw, .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(T, a,
+        \\{"directory_publications":null}
+    , .{}));
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(T, a,
+        \\{"wal_bytes_written":1,"wal_bytes_written":2}
+    , .{}));
+}
