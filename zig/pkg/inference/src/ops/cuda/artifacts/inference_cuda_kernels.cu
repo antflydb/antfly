@@ -7417,6 +7417,10 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_co
     }
 }
 // tile-codegen:end attention.decode_shared_cuda.1 family
+// tile-codegen:begin attention.decode_shared_grouped_cuda.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:end attention.decode_shared_grouped_cuda.0 family
+// tile-codegen:begin attention.decode_shared_grouped_cuda.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:end attention.decode_shared_grouped_cuda.1 family
 
 // tile-codegen:begin attention.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
