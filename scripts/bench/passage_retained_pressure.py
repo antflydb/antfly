@@ -240,12 +240,13 @@ TRAVERSAL_STAGES = (
     "identity",
     "projection",
 )
-DEVICE_STAGES = (
+POSTING_STAGES = (
     *TRAVERSAL_STAGES,
     "centroid_load",
     "scan_admission",
     "ordered_postings",
 )
+DEVICE_STAGES = (*POSTING_STAGES, "primary_scan")
 
 
 def stage_layout(row):
@@ -253,7 +254,7 @@ def stage_layout(row):
     if stages is None:
         return None
     if isinstance(stages, dict):
-        for layout in (DEVICE_STAGES, TRAVERSAL_STAGES, LEGACY_STAGES):
+        for layout in (DEVICE_STAGES, POSTING_STAGES, TRAVERSAL_STAGES, LEGACY_STAGES):
             if stages.keys() == set(layout):
                 return layout
     raise ValueError("incomplete stage counters")
@@ -288,6 +289,48 @@ def stage_totals(rows):
             if sum(stage[key] for stage in stages.values()) != row["io"][key]:
                 raise ValueError("stage and request counters disagree")
     return totals
+
+
+def check_filter_route(row, requested):
+    # The worker waits for an acknowledgement between requests. Reject a
+    # mismatched worker or an unindexed predicate before paying for another
+    # full scan. Historical receipts can still be read offline.
+    if not requested and row.get("stage_io") is None:
+        return
+    if stage_layout(row) != DEVICE_STAGES:
+        raise ValueError("worker lacks primary scan instrumentation")
+    if stage_totals([row])["primary_scan"]["spans"]:
+        raise ValueError("primary scan during filtered search")
+
+
+def posting_profile(requests, leaves, stages, windows):
+    """Compare generated and retained work over the same number of passes.
+
+    A fixed-tree worker reports ordered calls across both passes. Normalize
+    their sum by requests, never by the number of emitted frontiers.
+    Device spans are disjoint. Logical reads overlap those spans.
+    """
+    if (
+        type(requests) is not int
+        or requests <= 0
+        or type(leaves) not in (int, float)
+        or not math.isfinite(leaves)
+        or leaves <= 0
+    ):
+        raise ValueError("invalid posting population")
+    stages = list(stages)
+    windows = list(windows)
+    if not stages:
+        raise ValueError("inconsistent posting passes")
+    return dict(
+        leaves_per_query=leaves / requests,
+        ordered_calls_per_query=sum(w["calls"] for w in windows) / requests,
+        ordered_bytes_per_query=sum(w["bytes"] for w in windows) / requests,
+        reads_per_query={
+            name: sum(p[name]["reads"] for p in stages) / requests
+            for name in ("traversal", "ordered_postings", "rerank", "payload")
+        },
+    )
 
 
 class PostingActivity:
@@ -560,6 +603,9 @@ def measure(args):
                     if not opened or len(passes) >= args.passes:
                         raise ValueError("unexpected query marker")
                     row = json.loads(line.split("retained_query ", 1)[1])
+                    check_filter_route(
+                        row, os.environ.get("ANTFLY_BENCH_RETAINED_STAGE_IO") == "1"
+                    )
                     if (row.get("lookup_stats") is not None) != (
                         os.environ.get("ANTFLY_BENCH_LEAF_LOOKUPS") == "1"
                     ):

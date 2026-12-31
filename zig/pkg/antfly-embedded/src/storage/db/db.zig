@@ -50151,6 +50151,9 @@ pub const DB = struct {
         }
         const lower = [_]u8{internal_keys.user_namespace};
         const upper = [_]u8{internal_keys.user_namespace + 1};
+        const DeviceIo = @import("../benchmark_device_io.zig").SearchIo;
+        const before_scan = DeviceIo.enter(.primary_scan);
+        defer DeviceIo.restore(before_scan);
         try self.core.store.scanStoredDocumentRowsReadTxnWithContext(&read, &lower, &upper, false, &stream, Scan.checkpoint, Scan.collect);
         try stream.flush();
         if (duration == 0 and stream.complete_forward) {
@@ -51869,6 +51872,9 @@ pub const DB = struct {
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer if (!transferred) scope.deinit();
         if (structured_scope) {
+            const DeviceIo = @import("../benchmark_device_io.zig").SearchIo;
+            const before_filter = DeviceIo.enter(.filter);
+            defer DeviceIo.restore(before_filter);
             if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
                 if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return DetachedSearchRead.decline("filter_lifecycle");
                 scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return DetachedSearchRead.decline("filter_residual");
@@ -128892,6 +128898,55 @@ test "append snapshot frees admission for writes while dense replay lags" {
     try std.testing.expectEqual(@as(u64, 0), manager.dense_append_window.through);
     try db.batch(.{ .deletes = &.{"ready"}, .sync_level = .write });
     if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeDeletion;
+}
+
+test "dense search route resolves indexed tenant membership after readonly reopen" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("passage-filter-reopen");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    {
+        var writer = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+        defer writer.close();
+        try writer.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"properties":{"tenant":{"type":"string","x-antfly-field":{"type":"keyword"}},"band":{"type":"integer","x-antfly-field":{"type":"number","sortable":true}}}}}}}
+        );
+        try writer.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try writer.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+        try writer.batch(.{
+            .writes = &.{
+                .{ .key = "visible", .value = "{\"page\":\"1\",\"tenant\":\"a\",\"band\":7,\"_embeddings\":{\"vec\":[1,0]}}" },
+                .{ .key = "foreign", .value = "{\"page\":\"2\",\"tenant\":\"b\",\"band\":7,\"_embeddings\":{\"vec\":[0,1]}}" },
+                .{ .key = "excluded", .value = "{\"page\":\"3\",\"tenant\":\"a\",\"band\":2,\"_embeddings\":{\"vec\":[0,1]}}" },
+            },
+            .sync_level = .full_index,
+        });
+    }
+    var db = try DB.openOwned(a, tmp.path(), .{
+        .resource_manager = &resources,
+        .open_mode = .query_readonly,
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .prefer_existing_identity_namespace = true,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.closeOwned();
+    var result = try db.searchWithDenseProfile(a, .{
+        .index_name = "vec",
+        .primary_text_index_name = "text",
+        .filter_query_json =
+        \\{"conjuncts":[{"term":{"tenant":"a"}},{"numeric_range":{"field":"band","min":7,"max":7,"inclusive_min":true,"inclusive_max":true}}]}
+        ,
+        .fields = &.{"page"},
+        .include_all_fields = false,
+        .profile = true,
+        .dense = .{ .vector = &.{ 0, 1 }, .k = 3 },
+        .limit = 3,
+    });
+    defer result.result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.result.hits.len);
+    try std.testing.expectEqualStrings("visible", result.result.hits[0].id);
 }
 
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {

@@ -129,8 +129,17 @@ class FixedTree(unittest.TestCase):
         self.lines.append("passage_ordered_reads calls=2 bytes=400000 span=1048576")
         row = self.row()
         self.assertEqual(fixture.rejection_reasons(row), [])
+        profile = row["posting_profile"]
+        self.assertEqual(profile["leaves_per_query"], 0.5)
+        self.assertEqual(profile["ordered_calls_per_query"], 0.05)
+        self.assertEqual(profile["ordered_bytes_per_query"], 10000)
+        self.assertEqual(profile["reads_per_query"]["ordered_postings"], 2400)
         row["stage_io"]["repeat"]["scan_admission"]["spans"] = 0
         self.assertIn("repeat_missing_flat_path", fixture.rejection_reasons(row))
+        row["stage_io"]["repeat"]["scan_admission"]["spans"] = 20
+        row["stage_io"]["indexed"]["primary_scan"]["spans"] = 1
+        self.assertEqual(["indexed_primary_scan"], fixture.rejection_reasons(row))
+        self.assertFalse(fixture.exercised(row))
         self.lines[-2] = self.lines[-2].replace("48000", "48001")
         with self.assertRaisesRegex(ValueError, "disagree"):
             self.row()
