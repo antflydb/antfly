@@ -73,7 +73,20 @@ if [[ "$stage" == release ]]; then
         antfly-backup-stream-test backup-preflight-test lite-cmd-test)
     targets+=(functions-test antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
     targets+=(antfly-metadata-scope-retirement-test antfly-row-filter-test antfly-managed-raft-proof-test antfly-storage-db-enrichment-test)
+    targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
+        "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery"
+        "metadata raft apply store statement frontier caches only an exact pinned preparation"
+        "native reporter enrollment requires an independent physical binding and survives a crash before registration"
+        "relational index publication native reporter CAS is durable atomic and cannot enroll its key"
+        "relational index publication native reporter registration binds identity and CAS preimage"
+        "relational index publication native reporter retirement bounds every commit and resumes partial inventories through snapshot and cold reopen"
+        "relational index publication native restart observation is read only and isolates report namespaces"
+        "standalone native startup activates actual root and fresh reporter after interrupted predecessor without adopting it"
+        "storage.db snapshot admission rechecks privacy before delivering a cold dense result"
+        "storage.db snapshot admission rechecks privacy before delivering ranked text and highlights"
+        "storage.db snapshot admission rechecks privacy before delivering profiled fallback pages"
+        "storage.db snapshot admission replays an ordered cursor from a retained timeline"
         "file snapshot admission preserves unowned staging files and their quota on failed opens"
         "file snapshot store rejects replaced protected artifacts through chunk commit and retry"
         "active chunked fetch lease fences committed artifact expiry"

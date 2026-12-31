@@ -137,6 +137,18 @@ STORAGE_TESTS = (
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
     "SQL prepared native retirement resumes a lost rollback only for the sealed command",
+    "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery",
+    "metadata raft apply store statement frontier caches only an exact pinned preparation",
+    "native reporter enrollment requires an independent physical binding and survives a crash before registration",
+    "relational index publication native reporter CAS is durable atomic and cannot enroll its key",
+    "relational index publication native reporter registration binds identity and CAS preimage",
+    "relational index publication native reporter retirement bounds every commit and resumes partial inventories through snapshot and cold reopen",
+    "relational index publication native restart observation is read only and isolates report namespaces",
+    "standalone native startup activates actual root and fresh reporter after interrupted predecessor without adopting it",
+    "storage.db snapshot admission rechecks privacy before delivering a cold dense result",
+    "storage.db snapshot admission rechecks privacy before delivering ranked text and highlights",
+    "storage.db snapshot admission rechecks privacy before delivering profiled fallback pages",
+    "storage.db snapshot admission replays an ordered cursor from a retained timeline",
     "SQL prepared transaction named lock participant survives bounded cold handoff and resolution without its source",
     "api http mandatory row filters admit vector query text producers before dispatch",
     "auth row filter search scopes bind the combined grouped reranker projection",

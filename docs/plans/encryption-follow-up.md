@@ -22,7 +22,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-104 engine regressions. They include separate 4,096-range proof recovery
+116 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -79,6 +79,26 @@ must all appear in the cold inventory. Both voter profiles must account
 for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
+
+### December 31 UTC reporter recovery and retained authority
+
+- A restart cursor, snapshot, and final retry now require the same
+  enrollment as a new native reporter. The tagged v0.3.12 physical owner
+  binding remains readable. It predates signed restart cursors. See
+  [the upgrade boundary](../../zig/ENCRYPTION.md#standalone-reporter-recovery) for unfinished
+  development builds.
+- A snapshot cannot roll back the preparation of a surviving table.
+  The new regression requires a refusal, then installs a snapshot with
+  the exact preparation and requires a cache miss on the first new read.
+- The earlier stripped macOS CLI `ebdee542127b` passed both v0.3.12
+  indexed Raft upgrades with two verified APFS remounts. It and library
+  `9882cbb4d701` passed 56 local packaged recovery and inventory tests
+  after adding the Raft transport checks. Those runs use offline cloud
+  fixtures. They do not qualify a hosted deployment or the new Zig code.
+- The 3,441 offline architecture tests passed before these changes.
+  The expanded release contract includes tests for admission across
+  interruption, loss of a native close reply, protected result delivery
+  and changing the redaction policy during scoring.
 
 ### December 31 UTC admission, paging and query coverage
 
