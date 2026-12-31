@@ -989,6 +989,7 @@ fn restoreResultJsonAlloc(
 
 const PromoteOptions = struct {
     staging_dir: ?[]const u8 = null,
+    deadline_ms: ?u64 = null,
     target: []const u8,
     table: []const u8,
     backup_id: []const u8,
@@ -1024,18 +1025,20 @@ fn promote(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
 
-    {
-        var lite = try LiteDb.openWithOptions(allocator, path, .status_only, .{ .file_key_provider = file_key });
-        defer lite.close();
-        try ensureOfflineRootOnlyOperationSupported(&lite);
-    }
-
     const opts = parsePromoteOptions(allocator, path, args) catch cli.fatal("invalid promote arguments", .{});
     defer {
         var owned_opts = opts;
         owned_opts.deinit(allocator);
     }
 
+    const staging = try backup_files.LocalBudget.init(io, opts.deadline_ms);
+    try staging.check();
+    {
+        var lite = try LiteDb.openWithOptions(allocator, path, .status_only, .{ .file_key_provider = file_key });
+        defer lite.close();
+        try ensureOfflineRootOnlyOperationSupported(&lite);
+    }
+    try staging.check();
     const global_config = cli.parseGlobalFlags();
     const tls_policy = try cli.apiTlsKeyExchange();
     if (tls_policy.requiresTls() and !(try httpx.Uri.parse(opts.target)).isTls()) return error.TlsKeyExchangePolicyMismatch;
@@ -1051,7 +1054,7 @@ fn promote(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *
     const original_format = cli.policy.format;
     defer cli.policy.format = original_format;
     try cli.selectFormat(.compact);
-    var submission = try promoteWithRestore(file_key, allocator, path, opts, &client, promoteRestoreWithClient);
+    var submission = try promoteWithRestore(file_key, allocator, path, opts, &staging, &client, promoteRestoreWithClient);
     defer submission.deinit(allocator);
 
     // Lite commands emit standalone JSON. A retained admission must also
@@ -1065,12 +1068,19 @@ fn promoteWithRestore(
     allocator: Allocator,
     path: []const u8,
     opts: PromoteOptions,
+    staging: *const backup_files.LocalBudget,
     restore_ctx: *anyopaque,
     restore_fn: PromoteRestoreFn,
 ) !PromoteSubmission {
-    var staged = try lite_restore_staging.stageAfliteRestoreBackupWithOptions(allocator, path, opts.table, opts.backup_id, opts.location, .{ .file_key_provider = file_key, .staging_dir = opts.staging_dir });
+    var staged = try lite_restore_staging.stageAfliteRestoreBackupWithOptions(allocator, path, opts.table, opts.backup_id, opts.location, .{
+        .file_key_provider = file_key,
+        .staging_dir = opts.staging_dir,
+        .cancellation = staging.token(),
+    });
     errdefer staged.deinit(allocator);
 
+    // Manifest publication ends the local deadline. Always use its exact pin
+    // when asking the server to admit the restore.
     const pin = std.fmt.bytesToHex(staged.table_manifest_sha256, .lower);
     const accepted = try restore_fn(restore_ctx, allocator, opts.table, .{
         .backup_id = staged.backup_id,
@@ -1088,6 +1098,7 @@ fn promoteRestoreWithClient(ctx: *anyopaque, _: Allocator, table: []const u8, re
 
 fn parsePromoteOptions(allocator: Allocator, path: []const u8, args: *std.process.Args.Iterator) !PromoteOptions {
     var staging_dir: ?[]const u8 = null;
+    var deadline_ms: ?u64 = null;
     var target: ?[]const u8 = null;
     var table: ?[]const u8 = null;
     var backup_id: ?[]const u8 = null;
@@ -1101,6 +1112,8 @@ fn parsePromoteOptions(allocator: Allocator, path: []const u8, args: *std.proces
             target = try nextRequiredArg(args);
         } else if (std.mem.eql(u8, arg, "--staging-dir")) {
             staging_dir = try nextRequiredArg(args);
+        } else if (std.mem.eql(u8, arg, "--deadline-ms")) {
+            try parseLocalDeadline(args, &deadline_ms);
         } else if (std.mem.eql(u8, arg, "--table") or std.mem.eql(u8, arg, "-t")) {
             table = try nextRequiredArg(args);
         } else if (std.mem.eql(u8, arg, "--backup-id")) {
@@ -1128,6 +1141,7 @@ fn parsePromoteOptions(allocator: Allocator, path: []const u8, args: *std.proces
     const resolved_location = try allocator.dupe(u8, location orelse return error.MissingArgument);
     return .{
         .staging_dir = staging_dir,
+        .deadline_ms = deadline_ms,
         .target = resolved_target,
         .table = resolved_table,
         .backup_id = resolved_backup_id,
@@ -1684,7 +1698,9 @@ fn printUsage(argv0: []const u8) void {
         \\  restore <source.aflite> --out <db.aflite> [--replace] [--deadline-ms N]
         \\  import <db.aflite> --from <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE] [--source-sha256 HEX] [--replace] [--deadline-ms N]
         \\  import <db.aflite> --from <source.aflite> [--replace] [--deadline-ms N]
-        \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--staging-dir DIR] [--no-wait] [--wait-timeout <seconds>]
+        \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--staging-dir DIR] [--deadline-ms MS] [--no-wait] [--wait-timeout <seconds>]
+        \\    --deadline-ms limits local staging through manifest publication.
+        \\    --wait-timeout separately limits polling the admitted restore job.
         \\  check <db.aflite>
         \\  compact <db.aflite>
         \\  vacuum <db.aflite>
@@ -1737,6 +1753,15 @@ test "lite restore source validation accepts afb and aflite" {
 
 test "lite promote parser requires values and derives default backup id" {
     const allocator = std.testing.allocator;
+
+    {
+        const duplicate = [_][*:0]const u8{ "--deadline-ms", "1", "--deadline-ms", "2" };
+        var args = std.process.Args.Iterator.init(.{ .vector = &duplicate });
+        try std.testing.expectError(error.DuplicateArgument, parsePromoteOptions(allocator, "app.aflite", &args));
+        const invalid = [_][*:0]const u8{ "--deadline-ms", "0" };
+        var zero = std.process.Args.Iterator.init(.{ .vector = &invalid });
+        try std.testing.expectError(error.InvalidArguments, parsePromoteOptions(allocator, "app.aflite", &zero));
+    }
 
     {
         const argv = [_][*:0]const u8{ "--target", "http://localhost:8080", "--table", "docs", "--connection", "local-reader", "--location", "file:///tmp/backups" };
@@ -3509,10 +3534,12 @@ test "lite promote helper stages backup then submits normal restore request" {
 
     const location_z = try allocator.dupeSentinel(u8, location, 0);
     defer allocator.free(location_z);
-    const argv = [_][*:0]const u8{ "--target", "http://restore.test", "--table", "docs", "--connection", "local-reader", "--backup-id", "lite-promote-command", "--location", location_z.ptr };
+    const argv = [_][*:0]const u8{ "--target", "http://restore.test", "--table", "docs", "--connection", "local-reader", "--backup-id", "lite-promote-command", "--location", location_z.ptr, "--deadline-ms", "1", "--wait-timeout", "17" };
     var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
     var opts = try parsePromoteOptions(allocator, src_path, &args);
     defer opts.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), opts.deadline_ms.?);
+    try std.testing.expectEqual(@as(u64, 17000), opts.wait_timeout_ms);
 
     const Capture = struct {
         called: bool = false,
@@ -3554,8 +3581,43 @@ test "lite promote helper stages backup then submits normal restore request" {
     };
 
     var capture = Capture{};
-    var submission = try promoteWithRestore(null, allocator, src_path, opts, &capture, Capture.restore);
+    const Probe = struct {
+        threadlocal var expire_at: []const u8 = "";
+        threadlocal var canceled: bool = false;
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .awake) return clock.now(std.testing.io);
+            return .{ .nanoseconds = if (pathExists(std.testing.io, expire_at)) std.time.ns_per_ms else 0 };
+        }
+        fn stop(_: ?*anyopaque) std.Io.Cancelable!void {
+            if (canceled) return error.Canceled;
+        }
+    };
+    const manifest_path = try antfly.public_api.backups.metadataPath(allocator, backup_root, opts.backup_id);
+    defer allocator.free(manifest_path);
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}.publish.lock", .{manifest_path});
+    defer allocator.free(lock_path);
+    var controlled = io;
+    var vtable = io.vtable.*;
+    vtable.now = Probe.now;
+    vtable.checkCancel = Probe.stop;
+    controlled.vtable = &vtable;
+    Probe.expire_at = lock_path;
+    const pending = try backup_files.LocalBudget.init(controlled, opts.deadline_ms);
+    Probe.canceled = true;
+    try std.testing.expectError(error.Canceled, promoteWithRestore(null, allocator, src_path, opts, &pending, &capture, Capture.restore));
+    Probe.canceled = false;
+    try std.testing.expect(!capture.called);
+    try std.testing.expectError(error.DeadlineExceeded, promoteWithRestore(null, allocator, src_path, opts, &pending, &capture, Capture.restore));
+    try std.testing.expect(!capture.called);
+    try std.testing.expect(!pathExists(io, manifest_path));
+
+    // Retry with an expiry at the first observable instant after commit.
+    // The admitted request must still include the committed manifest pin.
+    Probe.expire_at = manifest_path;
+    const retry = try backup_files.LocalBudget.init(controlled, opts.deadline_ms);
+    var submission = try promoteWithRestore(null, allocator, src_path, opts, &retry, &capture, Capture.restore);
     defer submission.deinit(allocator);
+    try std.testing.expectError(error.DeadlineExceeded, retry.check());
     const staged = submission.staged;
 
     try std.testing.expect(capture.called);
