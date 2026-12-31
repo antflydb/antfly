@@ -23047,3 +23047,161 @@ spent in the 151,936-row tied head.
   reranker planned defaults: not started.
 - The prepared Q4_K/Q6_K programs are now x86-only; the x86 route was not
   re-measured.
+
+## Native CPU kernels, round 5, 2026-12-31
+
+wolfspider M4 Max CPU (10 performance and 4 efficiency cores), ReleaseFast
+pruned dev CLI (`-Ddev-architectures=gpt`). Arms were interleaved under
+wolf-fifo and the timing slot: 64 generated tokens, second warm pass, two
+rounds. llama.cpp is `llama-server -ngl 0 --device none -c 20000` (10
+threads) in the same session. Every row of ours is the planned route.
+Base is plan-2106 c20865ab58. hA is this branch without the pool change.
+hB is this branch's head.
+
+### Where Qwen3 0.6B decode time and memory went
+
+A `sample` profile of decode at ~3k tokens (non-stripped ReleaseFast)
+attributed about 85% of busy samples to decode attention
+(`PagedAttentionHeads.run`, `hostReadToken`, `bytesPerKeyTokenRow`,
+`exp`) and about 12% to projections. Qwen3's geometry (16 query heads, 8
+KV heads, width 128) never reached `gqaPagedDecodeHeads`, which admitted
+only 8/2/256. It took the general per-key online softmax instead: one page
+lookup per key and head, each query head rereading its KV rows, and heads
+split statically.
+
+`heap` and `malloc_history` on a live decode put 2.5 GB in
+`host_weights.prepare` -> `ggufGetTensor`. Qwen3 was kept quantized-only
+only for Q8_0, so a Q4_K_M load also widened every matrix and the
+embedding table to F32, and nothing read those copies. The native
+projections use the GGUF blocks and embedding lookup dequantizes rows. On
+top of that, the dev CLI (`native_generate`, `native_chat`) built a
+`KvStorageRuntime` pool beside the KvManager pool, and that pool cleared
+its host blocks: a second full KV cache that native never reads. Together
+these account for the RSS growth with depth (4.3 -> 5.7 GiB at 1k -> 3k).
+
+Fixes:
+
+- Native host sessions (`HostPreparation.native_execution`) keep the
+  quantized matrices of dense GPT decoders (llama, mistral, qwen2, qwen3,
+  qwen3_vl) quantized-only: embedding, LM head and the seven projections,
+  in any block format native reads. Device uploads keep the shared policy.
+- `decoder_storage.requestStoragePool`: on native the request's storage
+  pool maps its host blocks on demand and leaves them untouched.
+- `gqaPagedDecodeSplit` replaces both one-row routes for F32 and F16 pages,
+  any head geometry (group of up to 16, width up to 512):
+  - a task is one KV head and one chunk of the cache, and each key row is
+    read (and widened from F16) once for every query head of the group;
+  - within a chunk, 128-key blocks give scores and a block maximum; the
+    running maximum rescales the record at most once per block; then the
+    exponentials, their sum and the weighted values are added in key order;
+  - chunks are multiples of 128 keys at fixed cache positions, and chunk
+    records live on the stack (128 KiB), so a long cache takes longer
+    chunks;
+  - the merge folds each head's chunks in order;
+  - workers claim tasks from a shared counter.
+  The result does not depend on the worker count: test "Native chunked
+  paged decode matches the serial softmax and any worker count" checks 1,
+  4, 8 and 16 workers bit for bit, at three geometries, F16 and F32 pages,
+  windows and partial pages. Its error against an F64 softmax is no worse
+  than the serial online softmax's. The authored program's one-row
+  attention (`gqaPagedAttentionDirectInto`) takes the same kernel, so
+  authored and planned decode still agree bit for bit (the authored
+  parity tests pass).
+
+### Q4_0 projections: one expression at every row count
+
+`q4_0RawActivationRowsMatmul` and `Q4_0RawForms` copied the prepared
+program's even column or row split for bit identity, so slower cores
+finished last and each row chunk widened the whole matrix again. `Q4_0Raw`
+replaces the one-row kernel, the several-row tiles and the grouped triple
+for Q4_0. Every element is `acc = fma(input_scale * weight_scale, dot,
+acc)` over the blocks in order, plus the bias. One row uses dotprod; on
+i8mm hosts row pairs use SMMLA on four-column panels, widened once per
+64-row tile. An unpaired last row and tail columns take the one-row form.
+Workers claim (row tile, 16-column group) tasks from a counter. Pairs and
+triples share one quantized activation, and activation rows quantize in
+parallel. Test "Q4_0 GGUF-block rows match their one-row form at every
+tiling and the dequantized product". The dead prepared-split kernels and
+the `LegacyWeightBlocks.q4_0_raw` variant are deleted.
+
+Outputs change, so they were qualified on first-token distributions over
+30 raw prompts (`n3prompts`, `n4prompts`, 250 to 5,100 tokens), with the
+top-100 TVD method of round 4. The F32 reference is base with
+`--f32-activations` (weights exact, no int8 activations).
+
+| E2B Q4_0 | mean TVD to llama.cpp | mean TVD to F32 reference |
+|---|---|---|
+| base (prepared split) | 0.0168 | 0.0173 |
+| `Q4_0Raw` | 0.0215 | 0.0187 |
+| llama.cpp | | 0.0196 |
+
+`Q4_0Raw` against llama.cpp's distance to the F32 reference: paired
+-0.0009 ± 0.0021, closer on 15 of 30. Top-1 agrees across all three on
+29 of 30 prompts.
+
+### Decode attention qualification
+
+Every position went through one-row decode attention
+(`--prefill-chunk-size 1`, last-position logits). Prompts were
+`n3prompts` (323 to 4,287 tokens), with base against hB.
+
+| Arm | Qwen3: full-vocabulary TVD to PyTorch F32 forward (n4ref.py), F32 activations | E2B: new vs old, F32 activations |
+|---|---|---|
+| old serial online softmax | 5.5e-6 to 2.7e-5 | |
+| chunked (hB) | 6.4e-6 to 2.8e-5 | 5.6e-7 to 2.1e-6 |
+
+Per prompt, the chunked kernel's distance to the reference is within 2.5e-6
+of the old kernel's, against a new-to-old distance of 1.2e-6 to 1.0e-5. At
+4 decimals both are 0.0000 from PyTorch. E2B with F32 activations: both
+are 0.0185 from llama.cpp, the new one closer on 5 of 6. With int8 or Q8_K
+activations, the token ids change past a near tie (Qwen3 at decode token
+20-39, E2B short at token 7). Q8_K rounding flips amplify that change to
+0.05-0.13 first-token TVD, the same size as any perturbation in round 4.
+
+### Kernel pool sized from the performance cores
+
+`linalg.pool.max_workers` was 8, so every native kernel ran on at most 8
+threads; llama.cpp runs 10 on this 10P+4E host. On Apple hosts the pool
+now sizes from `hw.perflevel0.physicalcpu`, with up to 16 workers. Linux
+keeps 8. The hA arm leaves the pool at 8 workers.
+
+### Timings (two interleaved rounds, same session)
+
+Qwen3 0.6B Q4_K_M:
+
+| Prompt | Prefill ms base / hA / hB / llama.cpp | Decode tok/s base / hA / hB / llama.cpp | Peak RSS GiB base / hA / hB / llama-server |
+|---|---|---|---|
+| short (23) | 25 / 29 / 34-35 / 17 | 254-255 / 261-262 / 262 / 338 | 3.35 / 0.52-0.83 / 0.53 / 3.1 |
+| ~1k | 954 / 925-927 / 800-805 / 800-805 | 102.6-102.9 / 135.3-135.6 / 146.5-146.8 / 138.5-140.2 | 3.88 / 1.02 / 0.83-1.02 |
+| ~3k | 3,625-3,630 / 3,429-3,430 / 2,887-2,888 / 3,168-3,174 | 40.5 / 54.9-55.0 / 63.1-63.3 / 59.1-59.3 | 5.27-5.72 / 1.40 / 1.58-1.61 |
+
+Gemma 4 E2B Q4_0:
+
+| Prompt | Prefill ms base / hA / hB / llama.cpp | Decode tok/s base / hA / hB / llama.cpp | Peak RSS GiB base / hB |
+|---|---|---|---|
+| short (31) | 102 / 58 / 53-54 / 29 | 92.2-92.4 / 89.4 / 98.0-98.8 / 128 | 1.63 / 1.61-1.62 |
+| ~1k | 1,057-1,058 / 859-863 / 716-718 / 598-611 | 77.6-78.0 / 73.3-73.4 / 78.2-78.5 / 112 | 2.08 / 1.93-1.94 |
+| ~3k | 3,121-3,123 / 2,497 / 2,107-2,120 / 1,931-1,937 | 66.9-67.3 / 65.4-65.5 / 69.3 / 98.6 | 2.98-3.14 / 2.63 |
+
+llama-server's 3.1 GiB includes its 20k-token F16 KV cache.
+
+Filtered tests on the hB tree (Debug, `-Dtest-architectures=gpt`, filters
+"paged decode", "Q4_0", "legacy", "native dense decoders", "K-quant
+GGUF-block", "pool", "decoder storage", "authored", "Qwen3", "paged"): 553
+selected, 479 passed, 74 skipped, 0 failed. `zig build check -Dstrip=true`
+passed with and without `-Dcuda=true`, and `scripts/check_pruned_builds.sh
+--jobs 2` passed (68 builds, 0 failed).
+
+### Not done
+
+- hA's `Q4_0Raw` one-row decode is 3-6% slower than base on 8 workers.
+  hB recovers it, and every E2B row of hB beats base. Not profiled.
+- Qwen3 short prefill: 25 ms (base) -> 29 (hA) -> 35 (hB), against
+  llama.cpp's 17. The pool change costs about 6 ms here; it is the only
+  row where hB is slower than hA.
+- Qwen3 short decode is 262 against 338 tok/s (fixed per-token overhead, not
+  profiled). E2B decode is still 1.3-1.4x behind llama.cpp and its prefill
+  1.1-1.8x.
+- Tasks 3-5 of the brief (the authored native decoder program, Whisper
+  F16/BF16 weights, Gemma 4 vision tower and Qwen3 reranker planned
+  defaults) were not started.
