@@ -15460,7 +15460,7 @@ pub const DataServer = struct {
         prior: *const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot,
         table: []const u8,
         budget: antfly.public_api.table_catalog.RoutingBudget,
-        comptime work: enum { close, recovery },
+        comptime work: enum { close, recovery, discovery },
     ) !enum { confirmed, unavailable, invalid } {
         const remote = self.remote_metadata orelse return .invalid;
         const catalog = self.write_source.catalog;
@@ -15471,9 +15471,9 @@ pub const DataServer = struct {
         if (token.metadata_group_id == 0 or token.metadata_incarnation == null or token.revision == 0 or
             !token.eql(antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(point.*))) return .invalid;
 
-        const started = self.dataRaftMonotonicNs();
-        defer self.statement_stats.add(if (work == .close) .close_projection_check_ns else .recovery_projection_check_ns, self.dataRaftMonotonicNs() -| started);
-        self.statement_stats.add(if (work == .close) .close_projection_checks else .recovery_projection_checks, 1);
+        const started = if (work == .discovery) 0 else self.dataRaftMonotonicNs();
+        defer if (work != .discovery) self.statement_stats.add(if (work == .close) .close_projection_check_ns else .recovery_projection_check_ns, self.dataRaftMonotonicNs() -| started);
+        if (work != .discovery) self.statement_stats.add(if (work == .close) .close_projection_checks else .recovery_projection_checks, 1);
         const current = try remote.probeAuthoritativeRoutingToken(budget) orelse return .unavailable;
         return if (token.eql(current)) .confirmed else .invalid;
     }
@@ -27952,6 +27952,71 @@ pub const DataServer = struct {
         return accepted;
     }
 
+    // A wide CREATE probes one voter at a time. Keep at most one full,
+    // uninstalled table definition per remote catalog. Each new inspection
+    // must confirm its exact authority and revision with a linearizable read.
+    // No owner, mounted prefix, signer or descriptor survives the call.
+    const StatementInspection = struct {
+        alloc: std.mem.Allocator,
+        remote: ?*RemoteMetadataSource,
+        cut: StatementCloseProjection.Cut,
+
+        fn acquire(server: *DataServer, scratch: std.mem.Allocator, table: []const u8, table_id: u64, budget: StatementBudget, cache: bool) !@This() {
+            try checkStatementInstall(budget);
+            const remote = if (cache) server.remote_metadata else null;
+            const alloc = if (remote) |source| source.alloc else scratch;
+            if (remote) |source| {
+                // Transfer ownership under the lock. Concurrent requests can
+                // make progress without waiting on a sibling's network I/O.
+                const prior: ?StatementCloseProjection.Cut = if (source.cache_mutex.tryLock()) take: {
+                    defer source.cache_mutex.unlock();
+                    const point = source.statement_inspection orelse break :take null;
+                    if (point.table_id != table_id) break :take null;
+                    source.statement_inspection = null;
+                    break :take point;
+                } else null;
+                if (prior) |point| {
+                    var held = point;
+                    errdefer held.deinit(alloc);
+                    const clock = server.write_source.catalog.translateBudget(budget);
+                    if ((try server.confirmStatementProjection(&held, table, clock, .discovery)) == .confirmed)
+                        return .{ .alloc = alloc, .remote = source, .cut = held };
+                    held.deinit(alloc);
+                }
+            }
+            var cut = try server.statementRouting(alloc, table, budget);
+            errdefer cut.deinit(alloc);
+            if (cut.table_id != table_id) return error.InvalidTimelineOwner;
+            return .{ .alloc = alloc, .remote = remote, .cut = cut };
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.remote) |source| {
+                if (self.cut.requires_statement_timeline and self.cut.statement_timeline == null and
+                    self.cut.ranges.len > 1 and self.cut.ranges.len <= ActivationControl.evidence_pages.max_ranges and
+                    self.cut.authoritativePoint(source.catalogSource()) != null and source.cache_mutex.tryLock())
+                {
+                    var retired = source.statement_inspection;
+                    source.statement_inspection = self.cut;
+                    source.cache_mutex.unlock();
+                    if (retired) |*old| old.deinit(self.alloc);
+                    return;
+                }
+            }
+            self.cut.deinit(self.alloc);
+        }
+
+        fn descriptor(self: *const @This(), owner: *antfly.public_api.ProvisionedKernelOwnerSource, a: std.mem.Allocator, group: u64, table: []const u8, budget: StatementBudget) !antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor {
+            try checkStatementInstall(budget);
+            const point = self.cut.authoritativePoint(owner.catalog) orelse
+                return owner.loadDescriptorWithContext(a, group, table, statementInstallRequest(budget));
+            var desc = try owner.loadDescriptorFromRoutingSnapshot(a, group, table, point.*);
+            errdefer desc.deinit(a);
+            try checkStatementInstall(budget);
+            return desc;
+        }
+    };
+
     fn inspectStatementOwner(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, budget: StatementBudget, drain: bool) anyerror!ActivationControl.OwnerProof {
         return inspectStatementPhase(ptr, group, table, table_id, digest, budget, drain, false) catch |err| {
             if (trace_statement_rounds) {
@@ -27989,7 +28054,9 @@ pub const DataServer = struct {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const fence = try self.projectStatementGroupFence(a, table, group, budget, null);
+        var inspection = try StatementInspection.acquire(self, a, table, table_id, budget, self.quepaxa_shards != null and !barrier);
+        defer inspection.deinit();
+        const fence = try statementGroupFenceFromSnapshot(&inspection.cut, table, group, budget, null);
         // A signed discovery on an activated route is read-only. Never
         // permit a legacy drain or protocol raise through this path.
         if ((!fence.requires_statement_timeline and fence.statement_timeline == null) or
@@ -28001,7 +28068,7 @@ pub const DataServer = struct {
             .mounted => |mounted| {
                 // Split barriers use a different challenge and cannot
                 // authorize a baseline transition.
-                var desc = try owner.loadDescriptorWithContext(a, group, table, statementInstallRequest(budget));
+                var desc = try inspection.descriptor(owner, a, group, table, budget);
                 defer desc.deinit(a);
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
                 var identity = try ActivationControl.StatementSigner.load(a, runtime_io, self.write_source.replica_root_dir);
@@ -28013,6 +28080,7 @@ pub const DataServer = struct {
                     .fence = fence,
                     .participant = null,
                     .deadline_ns = StatementBudget.init(null).deadlineFrom(budget).?,
+                    .cancellation = budget.cancellation,
                 };
                 const stage = try mounted.baselinePhase(group);
                 const result = if (fence.statement_timeline != null) ordered: {
@@ -28453,12 +28521,15 @@ pub const DataServer = struct {
             .mounted => |mounted| {
                 if (range.quepaxa == null) return error.InvalidTimelineOwner;
                 phase = .route;
-                var snapshot = try self.statementRouting(alloc, table, budget);
-                defer snapshot.deinit(alloc);
-                const prepared = try statementGroupFenceFromSnapshot(&snapshot, table, group, budget, try intent.timeline());
+                var inspection = try StatementInspection.acquire(self, alloc, table, table_id, budget, true);
+                defer inspection.deinit();
+                const prepared = try statementGroupFenceFromSnapshot(&inspection.cut, table, group, budget, try intent.timeline());
+                if (prepared.metadata_group_id != intent.metadata_group or
+                    !std.meta.eql(prepared.metadata_incarnation orelse return error.InvalidTimelineOwner, intent.incarnation))
+                    return error.InvalidTimelineOwner;
                 const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
                 phase = .descriptor;
-                var descriptor = try source.loadDescriptorWithContext(alloc, group, table, statementInstallRequest(budget));
+                var descriptor = try inspection.descriptor(source, alloc, group, table, budget);
                 defer descriptor.deinit(alloc);
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
                 var identity = try ActivationControl.StatementSigner.load(alloc, runtime_io, self.write_source.replica_root_dir);
@@ -28472,11 +28543,12 @@ pub const DataServer = struct {
                     .participant = null,
                     // The mounted host still accepts a native deadline.
                     .deadline_ns = StatementBudget.init(null).deadlineFrom(budget).?,
+                    .cancellation = budget.cancellation,
                 };
                 // Hand off work-token authority to the durable ordered prefix
                 // at this voter. A retry resumes from the prefix or receipt.
                 if (try mounted.baselinePhase(group) == .uninstalled) {
-                    read.fence = try statementGroupFenceFromSnapshot(&snapshot, table, group, budget, null);
+                    read.fence = try statementGroupFenceFromSnapshot(&inspection.cut, table, group, budget, null);
                     const proof = try mounted.prepareDrain(read, intent, digest, &identity);
                     if (!proof.drained or proof.replacement or !std.meta.eql(proof.placement, range.placement) or
                         proof.primary_root != range.primary_root) return error.InvalidTimelineOwner;
@@ -58794,6 +58866,7 @@ const RemoteMetadataSource = struct {
     // for catalog publication. Validate each response under its own budget.
     preferred_read_uri_index: std.atomic.Value(usize) = .init(0),
     statement_plan: ?*StatementPlan = null,
+    statement_inspection: ?DataServer.StatementCloseProjection.Cut = null,
     // Bounded, table-keyed immutable wire projections. Stripe admission
     // coalesces same-table misses without serializing unrelated tables.
     validation_slots: [128]ValidationSlot = @splat(.{}),
@@ -58994,6 +59067,7 @@ const RemoteMetadataSource = struct {
 
     pub fn deinit(self: *RemoteMetadataSource) void {
         if (self.statement_plan) |plan| plan.release();
+        if (self.statement_inspection) |*point| point.deinit(self.alloc);
         for (&self.validation_slots) |*slot| slot.clear(self.alloc);
         for (&self.table_routing_slots) |*slot| {
             if (slot.entry) |*entry| entry.deinit(self.alloc);
@@ -89647,6 +89721,125 @@ fn consumerTests() type {
             clock.monotonic_ns += 200 * std.time.ns_per_ms;
             try std.testing.expectError(error.DeadlineExceeded, port.authority(a, request));
             try std.testing.expectEqual(@as(usize, 3), probe.reads);
+        }
+
+        test "remote metadata source statement discovery confirms the full pending table and reloads the local root" {
+            const t = std.testing;
+            const a = t.allocator;
+            const Stub = struct {
+                source: *RemoteMetadataSource = undefined,
+                downloads: usize = 0,
+                checks: usize = 0,
+                revision: u64 = 9,
+                generation: u64 = 1,
+                unsupported: bool = false,
+                fail_download: bool = false,
+
+                fn visible(raw: *anyopaque, _: u64) u64 {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.generation;
+                }
+
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try t.expect(self.source.cache_mutex.tryLock());
+                    self.source.cache_mutex.unlock();
+                    const token = antfly.metadata_api.CatalogRoutingChangeToken{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .revision = self.revision };
+                    if (std.mem.endsWith(u8, req.uri, "/routing-token")) {
+                        self.checks += 1;
+                        if (self.unsupported) return .{ .status = 404, .body = try alloc.dupe(u8, "unsupported") };
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, token, .{}) };
+                    }
+                    if (std.mem.endsWith(u8, req.uri, "/capabilities"))
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataCapabilities{}, .{}) };
+                    try t.expect(std.mem.endsWith(u8, req.uri, "/linearizable-table-routing-snapshot"));
+                    self.downloads += 1;
+                    if (self.fail_download) return error.CatalogRoutingSnapshotTimeout;
+                    var tables = [_]antfly.metadata.table_manager.TableRecord{.{
+                        .table_id = 7,
+                        .name = "docs",
+                        .schema_json = "{}",
+                        .indexes_json = if (self.revision == 9) "{}" else "{\"new\":{}}",
+                        .requires_statement_timeline = true,
+                    }};
+                    var boundaries: [64]u8 = undefined;
+                    for (&boundaries, 1..) |*byte, i| byte.* = @intCast(i);
+                    var ranges: [65]antfly.metadata.table_manager.RangeRecord = undefined;
+                    for (&ranges, 0..) |*range, i| range.* = .{
+                        .table_id = 7,
+                        .group_id = 100 + i,
+                        .range_id = 200 + i,
+                        .doc_identity_shard_id = 300 + i,
+                        .start_key = if (i == 0) "" else boundaries[i - 1 .. i],
+                        .end_key = if (i == boundaries.len) null else boundaries[i .. i + 1],
+                    };
+                    const snapshot = antfly.metadata_api.CatalogRoutingSnapshot{
+                        .metadata_group_id = token.metadata_group_id,
+                        .metadata_incarnation = token.metadata_incarnation,
+                        .catalog_revision = self.revision,
+                        .change_token = token,
+                        .tables = &tables,
+                        .ranges = &ranges,
+                    };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, snapshot, .{}) };
+                }
+
+                fn inspect(self: *@This(), server: *DataServer, owner: *antfly.public_api.ProvisionedKernelOwnerSource, group: u64) !void {
+                    const clock = StatementBudget.init(platform_time.monotonicNs() +| std.time.ns_per_s);
+                    var inspection = try DataServer.StatementInspection.acquire(server, a, "docs", 7, clock, true);
+                    defer inspection.deinit();
+                    const fence = try DataServer.statementGroupFenceFromSnapshot(&inspection.cut, "docs", group, clock, null);
+                    try t.expect(fence.requires_statement_timeline and fence.statement_timeline == null);
+                    try t.expectEqual(self.revision, fence.catalog_revision);
+                    try t.expectEqual(group + 100, fence.route.range_id);
+                    var desc = try inspection.descriptor(owner, a, group, "docs", clock);
+                    defer desc.deinit(a);
+                    try t.expectEqual(self.generation, desc.generation);
+                    try t.expectEqualStrings(if (self.revision == 9) "{}" else "{\"new\":{}}", desc.indexes_json);
+                }
+            };
+            var stub: Stub = .{};
+            var remote = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.test"}, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, std.testing.io);
+            defer remote.deinit();
+            stub.source = &remote;
+            var server: DataServer = undefined;
+            server.remote_metadata = &remote;
+            server.write_source.catalog = remote.catalogSource();
+            var owner = antfly.public_api.ProvisionedKernelOwnerSource.init(a, "/unused", remote.catalogSource(), antfly.raft.read_gate.unavailableReadSafetyBarrier());
+            defer owner.deinit();
+            _ = owner.withGroupVisibleRootGeneration(.{ .ptr = &stub, .visible_root_generation_for_group = Stub.visible });
+
+            try stub.inspect(&server, &owner, 100);
+            stub.generation += 1;
+            try stub.inspect(&server, &owner, 164);
+            try t.expectEqual(1, stub.downloads);
+            try t.expectEqual(1, stub.checks);
+            stub.revision += 1;
+            try stub.inspect(&server, &owner, 101);
+            try t.expectEqual(2, stub.downloads);
+            try t.expectEqual(2, stub.checks);
+            try t.expectError(error.Timeout, DataServer.StatementInspection.acquire(&server, a, "docs", 7, .init(0), true));
+            var stop = std.atomic.Value(bool).init(true);
+            try t.expectError(error.Canceled, DataServer.StatementInspection.acquire(&server, a, "docs", 7, .{
+                .deadline_ns = std.math.maxInt(u64),
+                .cancellation = antfly.db.types.CancellationToken.fromAtomic(&stop),
+            }, true));
+            try t.expectEqual(2, stub.checks);
+            stub.unsupported = true;
+            stub.fail_download = true;
+            try t.expectError(error.CatalogRoutingSnapshotTimeout, stub.inspect(&server, &owner, 102));
+            try t.expectEqual(3, stub.downloads);
+            try t.expect(remote.statement_inspection == null);
+            stub.unsupported = false;
+            stub.fail_download = false;
+            try stub.inspect(&server, &owner, 164);
+            stub.generation += 1;
+            try stub.inspect(&server, &owner, 164);
+            try t.expectEqual(4, stub.downloads);
+            const mismatch_budget = StatementBudget.init(platform_time.monotonicNs() +| std.time.ns_per_s);
+            try t.expectError(error.TopologyChanged, DataServer.StatementInspection.acquire(&server, a, "other", 7, mismatch_budget, true));
+            try t.expectError(error.InvalidTimelineOwner, DataServer.StatementInspection.acquire(&server, a, "docs", 8, mismatch_budget, true));
+            try t.expect(remote.statement_inspection == null);
         }
 
         test "remote metadata source statement preparation downloads one full plan and rechecks every read" {
