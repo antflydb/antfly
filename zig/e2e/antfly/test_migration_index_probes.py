@@ -727,6 +727,35 @@ def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
     )
 
 
+def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
+    tmp_path,
+):
+    from retained_statement_qualification import _StatementFailure, _log_positions
+
+    response = SimpleNamespace(
+        status_code=409,
+        json=lambda: {"code": "40003", "retryable": True},
+    )
+    marker = b"scoped SQL admission failure stage="
+    path = tmp_path / "log"
+    path.write_bytes(marker + b"admit err=TooOld\n")
+    start = tuple(_log_positions([path]))
+    with path.open("ab") as stream:
+        stream.write(marker + b"session err=DeadlineExceeded\r\n")
+        stream.write(marker + b"session err=DeadlineExceeded\n")
+        stream.write(marker + b"session_scope err=LockOwnerBusy\n")
+        stream.write(marker + b"arbitrary err=Private\n")
+        stream.write(marker + b"admit err=Private sql=secret\n")
+        stream.write(b"prefix=" + marker + b"admit err=Private\n")
+        stream.write(marker + b"admit err=Incomplete")
+    failure = _StatementFailure("document", "released", response, start)
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "document released HTTP 409 SQLSTATE 40003 "
+        "(observed=scoped/session/DeadlineExceeded, observed=scoped/session_scope/LockOwnerBusy)"
+    )
+
+
 def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
     from retained_statement_qualification import _StatementFailure, _log_positions
 

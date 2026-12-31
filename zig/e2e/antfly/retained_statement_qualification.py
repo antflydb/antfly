@@ -129,12 +129,21 @@ def _unconfirmed_errors(positions):
         rb"phase=(active|deciding|done|owned) mutation=(true|false) "
         rb"err=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
     )
+    scoped = re.compile(
+        rb"(?m)^scoped SQL admission failure stage="
+        rb"(payload|cohort|lock_cohort|admit|prepare|recover|session|session_receipt|"
+        rb"session_scope|session_outbox_ack|session_native_recover|session_index_scope|"
+        rb"predecessor_resolve|predecessor_lock_release|command|seal) "
+        rb"err=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
+    )
     observations = set()
     for block in _recent_log_blocks(positions):
         for stage, phase, mutation, error in implicit.findall(block):
             observations.add(
                 b"observed=implicit/" + b"/".join((stage, phase, mutation, error))
             )
+        for stage, error in scoped.findall(block):
+            observations.add(b"observed=scoped/" + stage + b"/" + error)
         for cause, cleanup in marker.findall(block):
             observations.add(b"statement=" + cause + b" cleanup=" + cleanup)
         for cause, finish, entered in command.findall(block):
