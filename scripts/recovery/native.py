@@ -66,6 +66,7 @@ def _bounded_report(
     check=False,
     read_check=None,
     before_spawn=None,
+    cooperative_deadline=False,
     report_limit=None,
     **options,
 ):
@@ -108,6 +109,7 @@ def _bounded_report(
     # output early, is waiting for stdin, or has a continuously readable
     # pipe. Only disposable readers can be stopped at this boundary. A
     # writer keeps its lease through completion or the hard deadline.
+    poll_ms = 250
     next_check = None
 
     def poll_timeout():
@@ -119,7 +121,7 @@ def _bounded_report(
             remaining()
             read_check()
             now = time.monotonic()
-            next_check = now + 0.25
+            next_check = now + poll_ms / 1000
         return min(remaining(), next_check - now)
 
     def dispatch():
@@ -131,7 +133,18 @@ def _bounded_report(
             before_spawn()
             operation_control.check_interrupted()
             remaining()
-        return subprocess.Popen(command, bufsize=0, **options)
+        argv = command
+        if cooperative_deadline:
+            # Local archive writers start a relative timer after CLI startup.
+            # Compute it after scratch and authority checks. Leave at most
+            # one poll interval (10% on short turns) for startup and cleanup.
+            # The parent still enforces the original absolute cutoff.
+            millis = int(remaining() * 1000)
+            if millis < 1:
+                raise subprocess.TimeoutExpired(command, timeout)
+            millis -= min(poll_ms, millis // 10)
+            argv = [*command, "--deadline-ms", str(millis)]
+        return subprocess.Popen(argv, bufsize=0, **options)
 
     with (
         selectors.DefaultSelector() as pipes,
@@ -194,6 +207,7 @@ def run_command(
     memory_bytes=None,
     read_check=None,
     before_spawn=None,
+    cooperative_deadline=False,
     report_limit=None,
     **options,
 ):
@@ -230,6 +244,7 @@ def run_command(
             if (
                 read_check is not None
                 or before_spawn is not None
+                or cooperative_deadline
                 or report_limit is not None
             ):
                 raise ValueError("controlled native reports require a memory budget")
@@ -239,6 +254,8 @@ def run_command(
                 options["read_check"] = read_check
             if before_spawn is not None:
                 options["before_spawn"] = before_spawn
+            if cooperative_deadline:
+                options["cooperative_deadline"] = True
             if report_limit is not None:
                 options["report_limit"] = report_limit
             result = _bounded_report(
@@ -274,6 +291,7 @@ def native_report(
     memory_bytes=None,
     read_check=None,
     before_spawn=None,
+    cooperative_deadline=False,
 ):
     env = None
     if scratch is not None and (timeout is None or timeout > 0):
@@ -294,6 +312,7 @@ def native_report(
         memory_bytes=memory_bytes,
         read_check=read_check,
         before_spawn=before_spawn,
+        cooperative_deadline=cooperative_deadline,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
         env=env,

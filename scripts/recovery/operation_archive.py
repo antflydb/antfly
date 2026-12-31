@@ -61,7 +61,7 @@ _FIELDS = {
 _AES = {"cipher": "aes256-gcm", "envelope_cipher": "aes256-gcm"}
 
 
-def _native(ctx, command, scratch, *, lock=None):
+def _native(ctx, command, scratch, *, lock=None, before_writer=None):
     """The writer retains only its destination lock, even after parent exit."""
     ctx.check()
     env = scratch_environment(scratch)
@@ -73,6 +73,8 @@ def _native(ctx, command, scratch, *, lock=None):
         memory_bytes=ctx.memory_bytes,
         report_limit=1 << 20,
         read_check=ctx.check if lock is None else None,
+        before_spawn=before_writer,
+        cooperative_deadline=before_writer is not None,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -310,6 +312,7 @@ class ArchiveAdapter:
             ],
             self.parent,
             lock=lock,
+            before_writer=check if action in ("rewrap", "rekey") else None,
         )
         check()
         return result

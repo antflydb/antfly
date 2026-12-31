@@ -154,7 +154,7 @@ def case(tmp_path, monkeypatch, request):
         successor="22" * 16 if request.param == "rotate" else "11" * 16,
     )
 
-    def native(ctx, args, scratch, *, lock=None):
+    def native(ctx, args, scratch, *, lock=None, before_writer=None):
         assert ctx.deadline > time.monotonic() and scratch == out
         assert args[:5] == [str(h.antfly), "--no-agent", "--output", "json", "backup"]
 
@@ -169,6 +169,7 @@ def case(tmp_path, monkeypatch, request):
         name = args[5]
         h.calls.append((ctx.phase, name, role))
         if name in ("rewrap", "rekey"):
+            before_writer()
             assert os.fstat(lock).st_ino == out.stat().st_ino
             assert ctx.phase == "execute" and source == h.archive
             assert name == ("rekey" if request.param == "rotate" else "rewrap")
@@ -184,7 +185,7 @@ def case(tmp_path, monkeypatch, request):
             _write(stage, h.output)
             h.fault(ctx.phase, name, stage)
             return
-        assert lock is None and name in ("verify", "inspect")
+        assert before_writer is None and lock is None and name in ("verify", "inspect")
         assert int(flag("--max-input-bytes")) == source.stat().st_size
         assert int(flag("--max-expanded-bytes")) == ctx.max_bytes
         assert source.read_bytes() == (
@@ -867,6 +868,53 @@ def test_runbook_uses_explicit_controller_scope(tmp_path):
         adapter = encryption_operation.implementation(plan, slot)
         assert isinstance(adapter, archive.ArchiveAdapter)
         assert operations.describe(plan, adapter)["operation"] == action
+
+
+@pytest.mark.parametrize("action", ["rewrap", "rekey"])
+def test_archive_writer_deadline_charges_mount_and_final_admission(
+    action, monkeypatch, tmp_path
+):
+    now = 10.0
+    adapter = SimpleNamespace(spec={"antfly": "fixture"}, parent=tmp_path)
+    ctx = SimpleNamespace(check=lambda: None, memory_bytes=4 << 20, deadline=20.0)
+
+    def mount(path):
+        nonlocal now
+        assert path == tmp_path
+        now = 15.0
+        return {}
+
+    def check():
+        nonlocal now
+        if now == 15.0:
+            now = 16.0
+
+    def spawn(command, **kwargs):
+        assert command[4:] == ["backup", action, "--deadline-ms", "3750"]
+        assert kwargs["pass_fds"] == (123,)
+        raise InterruptedError("observed native writer")
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(archive, "scratch_environment", mount)
+    monkeypatch.setattr(archive.subprocess, "Popen", spawn)
+    with pytest.raises(InterruptedError, match="observed native writer"):
+        archive.ArchiveAdapter._cli(adapter, ctx, check, action, lock=123)
+
+
+def test_archive_writer_cannot_outlive_parent_deadline(tmp_path):
+    # A child that ignores its cooperative timer is still bounded by the
+    # parent. The helper must not append flags to a shared retry command.
+    lease = os.open(tmp_path, os.O_DIRECTORY | os.O_RDONLY)
+    command = [sys.executable, "-I", "-c", "import time; time.sleep(5)"]
+    try:
+        ctx = SimpleNamespace(
+            check=lambda: None, memory_bytes=4 << 20, deadline=time.monotonic() + 0.2
+        )
+        with pytest.raises(TimeoutError, match="native command expired"):
+            archive._native(ctx, command, tmp_path, lock=lease, before_writer=ctx.check)
+        assert "--deadline-ms" not in command
+    finally:
+        os.close(lease)
 
 
 def test_expired_mount_probe_cannot_dispatch(monkeypatch, tmp_path):

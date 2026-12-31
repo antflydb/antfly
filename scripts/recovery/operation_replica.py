@@ -623,6 +623,11 @@ class StagedTableRestoreAdapter(ABC):
             isinstance(row, dict) and row["destination_sha256"] == digest(self.dest),
             "wrong replica destination",
         )
+        if ctx.phase not in ("publish", "retire"):
+            require(
+                row.get("job") is None and row.get("ready") is None,
+                "premature native job or placement",
+            )
         self._check_authority(ctx, data, row)
         ctx.check()
         return row
@@ -698,7 +703,9 @@ class StagedTableRestoreAdapter(ABC):
             self.seen = None
             self.guard = None
 
-    def _cli(self, ctx, *args, read_only, before_spawn=None):
+    def _cli(
+        self, ctx, *args, read_only, before_spawn=None, cooperative_deadline=False
+    ):
         ctx.check()
         try:
             value = native_report(
@@ -715,6 +722,7 @@ class StagedTableRestoreAdapter(ABC):
                 deadline=ctx.deadline,
                 read_check=ctx.check if read_only else None,
                 before_spawn=before_spawn,
+                cooperative_deadline=cooperative_deadline,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("replica command expired") from None
@@ -936,6 +944,10 @@ class StagedTableRestoreAdapter(ABC):
             "--location",
             self.repository.as_uri(),
             read_only=False,
+            # Only local --input supports this timer. Submission by
+            # manifest has its own freshness and idempotency checks.
+            before_spawn=ctx.check,
+            cooperative_deadline=True,
         )
         pin = receipt["table_manifest_sha256"]
         require(
@@ -1019,9 +1031,17 @@ class StagedTableRestoreAdapter(ABC):
             # cursor. Restart at the head after a possible lost submission.
             # A failed read alone still retries its exact bounded page.
             data.pop("cursor", None)
+            # Committing an intermediate page consumes the turn's dispatch
+            # intent. Carry its authority in authenticated progress until we
+            # find the original job or reach the end of that same scan.
+            data["reconciling_dispatch"] = True
         cutoff = min(int(ctx.deadline * 1e9), time.monotonic_ns() + SAMPLE_NS)
         row = self._sample(ctx, data, deadline=cutoff)
         job = row["job"]
+        require(
+            job is None or identified or data.get("reconciling_dispatch") is True,
+            "native job predates restore dispatch",
+        )
         data.update(catalog=row["catalog"], polls=data.get("polls", 0) + 1)
         if job is None:
             require("job_id" not in data, "admitted job unavailable")
@@ -1075,6 +1095,7 @@ class StagedTableRestoreAdapter(ABC):
             row["ready"] = None
         self._job(job, data)
         data.pop("cursor", None)
+        data.pop("reconciling_dispatch", None)
         data.update(
             job_id=job["job_id"],
             created_at_ms=job["created_at_ms"],
