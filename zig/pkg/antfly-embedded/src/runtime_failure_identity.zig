@@ -412,6 +412,7 @@ const mappings = [_]Mapping{
     .{ .status = .integrity_record_too_large, .err = error.IntegrityRecordTooLarge },
     .{ .status = .invalid_range, .err = error.InvalidRange },
     .{ .status = .backup_seal_backend_unsupported, .err = error.BackupSealBackendUnsupported },
+    .{ .status = .backup_seal_wal_budget_exceeded, .err = error.BackupSealWalBudgetExceeded },
     .{ .status = .relational_topology_migration_unsupported, .err = error.RelationalTopologyMigrationUnsupported },
     .{ .status = .foreign_key_coordination_required, .err = error.ForeignKeyCoordinationRequired },
     .{ .status = .constraint_not_found, .err = error.ConstraintNotFound },
@@ -1545,13 +1546,17 @@ test "registered storage-kernel errors are unique and round trip without losing 
     const superseded = failureFromError(error.NativeSnapshotSuperseded, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(superseded.status, &superseded, abi.abi_version);
     try std.testing.expectError(error.InvalidBoundaryFailureIdentity, validateFailureEnvelope(superseded.status, &superseded, 101));
-    try std.testing.expectEqual(@as(u32, 1244), @backingInt(superseded.status));
+    try std.testing.expectEqual(@as(u32, 1254), @backingInt(superseded.status));
     try std.testing.expectError(error.NativeSnapshotSuperseded, statusToError(superseded.status));
     const fenced = failureFromError(error.PrimaryFenced, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(fenced.status, &fenced, abi.abi_version);
     try std.testing.expectEqual(@as(u32, 1245), @backingInt(fenced.status));
     try std.testing.expectError(error.PrimaryFenced, statusToError(fenced.status));
     try std.testing.expectError(error.HAFencedPrimary, statusToError(.ha_fenced_primary));
+    const budget = failureFromError(error.BackupSealWalBudgetExceeded, .storage_owner, abi.abi_version, 0);
+    try validateFailureEnvelope(budget.status, &budget, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1244), @backingInt(budget.status));
+    try std.testing.expectError(error.BackupSealWalBudgetExceeded, statusToError(budget.status));
     const capacity = failureFromError(error.CapacityUnavailable, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(capacity.status, &capacity, abi.abi_version);
     try std.testing.expectEqual(@as(u32, 1179), @backingInt(abi.Status.checkpoint_policy_already_activated));

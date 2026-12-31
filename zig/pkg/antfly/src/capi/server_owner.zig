@@ -7502,6 +7502,7 @@ pub fn storageOwnerReconcile(
         const blocked = handle.db.ownerReconcileMustDefer(request.schema_json.slice()) catch |err| return storageOwnerStatusFromError(err);
         const restore = handle.db.restoreRuntimeRepairNeeded() catch |err| return storageOwnerStatusFromError(err);
         if (blocked or restore) {
+            out_result.restore_repair_pending = @intFromBool(restore);
             out_result.state = .busy;
             return .ok;
         }

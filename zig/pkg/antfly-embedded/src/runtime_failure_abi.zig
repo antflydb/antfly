@@ -1197,7 +1197,7 @@ pub const Status = enum(u32) {
     identified_receipt_absent = 1241,
     sync_policy_unsatisfied = 1242,
     identified_batch_unsupported = 1243,
-    native_snapshot_superseded = 1244,
+    backup_seal_wal_budget_exceeded = 1244,
     primary_fenced = 1245,
     timeline_row_policy_denied = 1246,
     timeline_row_policy_authentication_required = 1247,
@@ -1207,6 +1207,7 @@ pub const Status = enum(u32) {
     timeline_row_policy_unsupported = 1251,
     timeline_topology_busy = 1252,
     timeline_unique_constraint_violation = 1253,
+    native_snapshot_superseded = 1254,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

@@ -6315,6 +6315,9 @@ pub const ArtifactRepairRunOptions = struct {
     startup_publication: ?struct {
         ptr: *anyopaque,
         try_begin: *const fn (*anyopaque) bool,
+        /// A proven unchanged owner can share admission with document batches.
+        /// It must still fence restore and structural transitions through status publication.
+        try_inspect: ?*const fn (*anyopaque) bool = null,
         /// Release any acquired publication admission before retiring an unpublished owner.
         abandon: ?*const fn (*anyopaque) void = null,
         cold_open: ?struct {
