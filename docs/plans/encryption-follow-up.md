@@ -69,6 +69,43 @@ for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
 
+### December 31 UTC statement ownership and upgrades
+
+The stripped Debug build of `8bf7f506de` used CLI `796d07a7f1ba` and
+embedded library `6277e1b368d0`. Both 4,096-range metadata tests
+passed with 64 pages per backend. Each largest page used 462,083 wire
+bytes. The final activation used 1,278,074 bytes. The Raft and QuePaxa
+fixtures both resumed from checkpoint index 66 and reopened at 75.
+Three other component tests failed on that build, so it cannot issue a
+release receipt.
+
+The [live first-read check](../../zig/ENCRYPTION.md#verify-statement-proof-paging)
+covers 65 ranges. On CLI `cad6fa613c04` Raft passed in 145 seconds.
+QuePaxa returned a committed creation and then timed out before readiness
+on both of these CLIs. The metadata worker reported
+`InvalidTimelineOwner` during capture. Recheck the full fixture against
+the bounded discovery and publication retries in `eb95357b27`.
+Neither the 4,096-range storage test nor the successful Raft read
+establishes live QuePaxa readiness.
+
+The [released Raft fixture](../../zig/e2e/antfly/test_backup_restore.py)
+now waits for all six target ranges on all three voters before stopping
+the released metadata process. Placements can grow while the worker
+provisions the targets. Once observed, no assignment may disappear and
+the plan must remain identical. With the revised fixture and CLI
+`796d07a7f1ba`, both portable and native recovery passed from v0.3.10
+and v0.3.12. The separate Raft document migration passed its 20 checks
+including replacement, rejoin, cold remount, retained reads and key
+retirement in 394 seconds.
+
+The same library matched 574 mixed-storage SQL comparisons with explicit
+null ordering. The earlier managed projection behavior remains a release
+blocker for this library. Of 288 authorized queries, 260 matched, 18
+rejected a correlated subquery and 10 returned a different order.
+The 288 stale grants and 288 requests without a decrypt role were
+denied. Recheck all three modes with the
+[projection and revocation matrix](../../py/packages/embedded/tests/test_protected_tables.py).
+
 ### December 31 UTC release checks after #2336
 
 The branch includes main through `ab85cadee4`. The candidate must

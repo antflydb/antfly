@@ -77,6 +77,30 @@ A mounted volume alone cannot establish recovery. The [release check](../scripts
 also requires migration, controller takeover and standby checks to use
 the same filesystem profile, kernel and architecture.
 
+### Verify statement proof paging
+
+Run the [page boundary fixture](e2e/antfly/test_encrypted_statement_pages.py)
+separately against a packaged CLI. It starts disposable Raft and QuePaxa
+clusters, one backend per case.
+
+```sh
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus encrypted-statement-pages --binary zig/zig-out/bin/antfly
+```
+
+Each case creates 65 ranges on three encrypted voters. All metadata
+voters must agree on the physical order. The first query after table
+readiness must return a published read time and one proof for every
+range. The fixture checks all 195 directory enrollments and verifies
+the keys of ranges 64 and 65 on each voter. Its report records the
+ordered roster and six distinct store identities. It never retries
+that first query.
+
+The separate `antfly-statement-proof-scale-test` verifies both backends
+at 4,096 ranges with partial staging, cold checkpoint recovery and
+bounded command sizes. The live CREATE endpoint accepts up to 1,024
+ranges. The scale test exercises the metadata state machine directly.
+
 ### Recheck an existing local release report
 
 Keep the CLI, component log, recovery driver and complete
