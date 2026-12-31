@@ -1062,6 +1062,7 @@ pub fn residentTrainingInstruction(ctx: *anyopaque, instruction: *const program.
         .sqrt => try api.primSqrtOp(ctx, inputs[0]),
         .rsqrt => try api.primRsqrtOp(ctx, inputs[0]),
         .exp => try api.primExpOp(ctx, inputs[0]),
+        .tanh => try api.primTanhOp(ctx, inputs[0]),
         .abs => try api.primAbsOp(ctx, inputs[0]),
         .frozen_span_features_v1 => |attrs| blk: {
             const math = if (self.training_math) |*module| module else return error.CudaKernelUnavailable;

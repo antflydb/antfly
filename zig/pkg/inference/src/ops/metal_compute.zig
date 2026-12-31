@@ -11002,11 +11002,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             tensors[i] = expanded[i].?;
         };
         var result: MetalTensor = switch (instruction.op) {
-            .neg, .sqrt, .rsqrt, .exp, .abs, .fused_gelu_exact => (try metal_runtime.decoderRuntimeApplyPrimitiveUnary(self.provider_impl, tensors[0], switch (instruction.op) {
+            .neg, .sqrt, .rsqrt, .exp, .tanh, .abs, .fused_gelu_exact => (try metal_runtime.decoderRuntimeApplyPrimitiveUnary(self.provider_impl, tensors[0], switch (instruction.op) {
                 .neg => 6,
                 .sqrt => 7,
                 .rsqrt => 8,
                 .exp => 9,
+                .tanh => primitiveUnaryActivationKind(.tanh),
                 .abs => 15,
                 .fused_gelu_exact => 17,
                 else => unreachable,

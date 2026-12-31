@@ -18,6 +18,7 @@
 const std = @import("std");
 const a = std.heap.c_allocator;
 const copy = @import("../pipelines/gemmarilla_span.zig");
+const Pool = @import("../pipelines/gemmarilla_candidates.zig").Pool;
 const module = @import("../pipelines/gemmarilla.zig");
 const native = @import("../ops/native_compute.zig");
 const file = @import("../util/c_file.zig");
@@ -31,6 +32,8 @@ const common = @import("memorilla_service.zig");
 const Cuda = if (@import("build_options").enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute else void;
 pub const Policy = copy.Policy;
 
+const checkpoint = @import("../models/gemmarilla_checkpoint.zig");
+const projection = @import("../models/gemmarilla_projection.zig");
 const plans = @import("../plan/root.zig");
 pub const Weights = struct {
     plan_cache: plans.Cache,
@@ -42,6 +45,11 @@ pub const Weights = struct {
     cb: ops.ComputeBackend,
 
     pub fn create(io: std.Io, path: []const u8, cuda: bool) !*Weights {
+        return createWithAdapter(io, path, cuda, null, null);
+    }
+
+    pub fn createWithAdapter(io: std.Io, path: []const u8, cuda: bool, adapter_path: ?[]const u8, reader_path: ?[]const u8) !*Weights {
+        if (adapter_path != null and reader_path != null) return error.InvalidMemorillaConfig;
         const self = try a.create(Weights);
         errdefer a.destroy(self);
         self.cuda = cuda;
@@ -51,7 +59,14 @@ pub const Weights = struct {
         self.reader = blk: {
             const bytes = try file.readFileMax(a, path, 400 * 1024 * 1024);
             defer a.free(bytes);
-            break :blk try module.load(a, bytes, module.NativeSink{ .store = &self.store });
+            if (reader_path) |p| {
+                const data = try file.readFileMax(a, p, checkpoint.max_size);
+                defer a.free(data);
+                break :blk try module.loadWithCheckpoint(a, bytes, data, module.NativeSink{ .store = &self.store });
+            }
+            const adapter = if (adapter_path) |p| try file.readFileMax(a, p, projection.size) else null;
+            defer if (adapter) |data| a.free(data);
+            break :blk try module.load(a, bytes, module.NativeSink{ .store = &self.store, .projection = if (adapter) |data| try projection.Adapter.parse(data, @import("../models/memorilla.zig").digest(bytes)) else null });
         };
         self.compute = native.NativeCompute.initWithIo(a, &self.store, null, io);
         errdefer self.compute.deinit();
@@ -83,9 +98,68 @@ pub const Weights = struct {
     pub fn decodeRows(self: *Weights, decoder: []const u8, ids: []const i64, memory: []const f32, limit: usize) ![]i64 {
         var dec = try Backend.init(decoder, self.cuda);
         defer dec.deinit();
-        return decode(&dec, ids, memory, limit, .{ .native_call_policy = .in_process });
+        return decode(&dec, ids, memory, limit, .{ .native_call_policy = .in_process }, null);
     }
 };
+
+/// Keep the same decoder and tokenizer across evaluation examples. Each
+/// call uses the serving decoder with a new KV pool and no reference tokens.
+pub const PooledDecoder = struct {
+    backend: Backend,
+    tok: tokenizer.Tokenizer,
+
+    pub fn init(path: []const u8, cuda: bool) !PooledDecoder {
+        const hf = try @import("../models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromDir(a, path);
+        const tok = hf.tokenizer();
+        errdefer tok.deinitTokenizer();
+        return .{ .tok = tok, .backend = try Backend.init(path, cuda) };
+    }
+
+    pub fn deinit(self: *PooledDecoder) void {
+        self.backend.deinit();
+        self.tok.deinitTokenizer();
+    }
+
+    /// Measure two logits without constraining the generated answer. With a
+    /// nonempty shared prefix, use a separate prefill with independent KV.
+    pub const Comparison = struct {
+        prefix: []const i64,
+        expected: i64,
+        alternative: i64,
+        margin: f32 = 0,
+    };
+
+    pub fn generate(self: *PooledDecoder, tmp: std.mem.Allocator, ids: []const i64, memory: []const f32, limit: usize, comparison: ?*Comparison) ![]const u8 {
+        if (limit == 0 or limit > 512) return error.InvalidMaxTokens;
+        const control = Control{ .native_call_policy = .in_process };
+        var first = comparison;
+        if (comparison) |probe| {
+            if (probe.prefix.len != 0) {
+                const prefixed = try std.mem.concat(tmp, i64, &.{ ids, probe.prefix });
+                defer tmp.free(prefixed);
+                const ignored = try decode(&self.backend, prefixed, memory, 1, control, probe);
+                a.free(ignored);
+                first = null;
+            }
+        }
+        const generated = try decode(&self.backend, ids, memory, limit, control, first);
+        defer a.free(generated);
+        return decodeAnswer(tmp, self.tok, generated);
+    }
+};
+
+pub fn decodeAnswer(tmp: std.mem.Allocator, tok: tokenizer.Tokenizer, generated: []const i64) ![]const u8 {
+    var answer_ids: [512]i32 = undefined;
+    var n: usize = 0;
+    for (generated) |id| {
+        if (id == 1 or id == 50 or id == 106) break;
+        if (n == answer_ids.len or id < 0 or id >= 262144) return error.InvalidAnswerToken;
+        answer_ids[n] = @intCast(id);
+        n += 1;
+    }
+    const result = try tok.decodeText(tmp, answer_ids[0..n]);
+    return std.mem.trim(u8, result, " \t\r\n");
+}
 
 const factory = @import("../architectures/session_factory.zig");
 const Backend = struct {
@@ -109,7 +183,7 @@ const Backend = struct {
     }
 };
 
-fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize, control: Control) ![]i64 {
+fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize, control: Control, first: ?*PooledDecoder.Comparison) ![]i64 {
     const gen = @import("../pipelines/generation.zig");
     const kv = @import("../runtime/root.zig").kv;
     const cfg = factory.getGptConfig(dec.session) orelse return error.NotGptModel;
@@ -135,6 +209,11 @@ fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize, co
     decoder.plan.begin(plans.key("gemma-memory-prefill", &.{ids.len}));
     var logits = try decoder.finish(try module.prefill(&decoder.backend, a, cfg, ids, memory, &ctx));
     defer a.free(logits);
+    if (first) |probe| {
+        if (probe.expected < 0 or probe.expected >= logits.len or probe.alternative < 0 or probe.alternative >= logits.len) return error.InvalidAnswerToken;
+        probe.margin = logits[@intCast(probe.expected)] - logits[@intCast(probe.alternative)];
+        if (!std.math.isFinite(probe.margin)) return error.InvalidLogits;
+    }
     var tokens = std.ArrayList(i64).empty;
     errdefer tokens.deinit(a);
     while (true) {
@@ -200,6 +279,8 @@ pub const Config = struct {
     policy: Policy = .learned,
     generation: ?struct {
         weights: []const u8,
+        adapter: ?[]const u8 = null,
+        reader_checkpoint: ?[]const u8 = null,
         decoder: []const u8,
         prompts: []const u8,
         task: []const u8,
@@ -232,7 +313,7 @@ pub fn loadPlan(config: Config) !plan.ModelLoadAdmissionPlan {
     const expanded: usize = @intCast(2 * (bytes + head_bytes));
     const retained = run_memory.AdmissionAmounts{ .host_weight_bytes = expanded, .backend_weight_bytes = if (config.cuda) expanded else 0 };
     total.resident = try total.resident.merge(retained);
-    total.peak = try (try total.peak.merge(retained)).merge(.{ .host_scratch_bytes = @intCast(bytes + head_bytes) });
+    total.peak = try (try total.peak.merge(retained)).merge(.{ .host_scratch_bytes = @intCast(bytes + head_bytes + @as(usize, if (generation.reader_checkpoint != null) checkpoint.max_size else if (generation.adapter != null) projection.size else 0)) });
     return total;
 }
 
@@ -267,6 +348,22 @@ pub const Service = struct {
     qa: ?struct { weights: *Weights, tok: tokenizer.Tokenizer, prompt: Prompt, dec: Backend } = null,
 
     pub fn create(io: std.Io, config: Config) !*Service {
+        if (config.generation == null and (config.head == null or config.policy != .verified)) return error.MissingSpanHead;
+        return init(io, config);
+    }
+
+    /// Dev-only extraction without a decoder or a previously fitted verifier.
+    pub fn createSpanTrainer(io: std.Io, encoder: []const u8, head: []const u8) !*Service {
+        return init(io, .{ .encoder = encoder, .cuda = true, .head = head });
+    }
+
+    pub fn trainingVectors(self: *Service, tmp: std.mem.Allocator, texts: []const []const u8) ![]f32 {
+        const vectors = try encode(&self.sp, &self.enc, texts, .{}, .{ .native_call_policy = .in_process }, null);
+        defer a.free(vectors);
+        return tmp.dupe(f32, vectors);
+    }
+
+    fn init(io: std.Io, config: Config) !*Service {
         const self = try a.create(Service);
         errdefer a.destroy(self);
         self.arena = std.heap.ArenaAllocator.init(a);
@@ -282,15 +379,15 @@ pub const Service = struct {
             if (tasks != .object) return error.InvalidPrompts;
             const prompt = try std.json.parseFromValueLeaky(Prompt, alloc, tasks.object.get(opts.task) orelse return error.UnknownTask, .{});
             if (prompt.max_new_tokens == 0 or prompt.max_new_tokens > 512 or prompt.max_length > 8192) return error.InvalidPrompts;
-            const weights = try Weights.create(io, opts.weights, config.cuda);
+            const weights = try Weights.createWithAdapter(io, opts.weights, config.cuda, opts.adapter, opts.reader_checkpoint);
             errdefer weights.destroy();
             if (weights.reader == .qwen) return error.ExpectedGemmarilla;
-            if (config.policy == .gain and weights.reader != .general) return error.GainRequiresGeneralReader;
+            if (config.policy == .gain and (weights.reader != .general or opts.adapter != null or opts.reader_checkpoint != null)) return error.GainRequiresGeneralReader;
             const hf = try @import("model_manager.zig").loadHuggingFaceTokenizerFromDir(a, opts.decoder);
             const tok = hf.tokenizer();
             errdefer tok.deinitTokenizer();
             self.qa = .{ .weights = weights, .tok = tok, .prompt = prompt, .dec = try Backend.init(opts.decoder, config.cuda) };
-        } else if (config.head == null or config.policy != .verified) return error.MissingSpanHead;
+        }
         errdefer self.releaseDecoder();
         const sp_path = try std.fs.path.join(a, &.{ config.encoder, "tokenizer.model" });
         defer a.free(sp_path);
@@ -328,6 +425,23 @@ pub const Service = struct {
 
     /// Result slices borrow the request arena. Detach all cancellation state before reuse.
     pub fn infer(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission) !Result {
+        return self.inferImpl(io, tmp, request, max_tokens, limits, control, admission, if (self.loaded) |*h| h else null, null, null);
+    }
+
+    /// Run one arm of the dev evaluator without swapping service-owned state.
+    /// Both readers share the frozen encoder, span head and decoder, never KV.
+    pub fn inferForEvaluation(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, limit: usize, weights: *Weights, hybrid: bool) !Result {
+        if (self.qa == null or self.loaded == null or self.policy != .learned or weights.reader != self.qa.?.weights.reader) return error.InvalidMemorillaConfig;
+        return self.inferImpl(io, tmp, request, limit, .{}, .{ .io = io, .native_call_policy = .in_process }, null, if (hybrid) &self.loaded.? else null, weights, null);
+    }
+
+    /// Capture proposals from the same forward pass used for extraction.
+    pub fn evaluateSpan(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, pool: ?*Pool) !Result {
+        if (self.qa != null or self.loaded == null) return error.InvalidMemorillaConfig;
+        return self.inferImpl(io, tmp, request, null, .{}, .{ .io = io, .native_call_policy = .in_process }, null, &self.loaded.?, null, pool);
+    }
+
+    fn inferImpl(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission, span_head: ?*const copy.Loaded, reader_override: ?*Weights, pool: ?*Pool) !Result {
         try control.check();
         const limit = if (self.qa) |qa| @min(max_tokens orelse qa.prompt.max_new_tokens, qa.prompt.max_new_tokens) else 1;
         if (limit == 0) return error.InvalidMaxTokens;
@@ -347,9 +461,12 @@ pub const Service = struct {
         const vector_bytes = texts.len * 768 * @sizeOf(f32);
         var retained = if (admission) |owner| try owner.scratch(cuda, 0, 16 * 1024 * 1024 + vector_bytes) else null;
         defer if (retained) |*held| held.release();
+        const timing = if (pool) |p| p.timing else null;
+        var last: std.Io.Timestamp = if (timing != null) std.Io.Clock.awake.now(io) else undefined;
         const vectors = try encode(&self.sp, &self.enc, texts, limits, control, admission);
+        if (timing) |t| t.encoding_ms = @import("../pipelines/gemmarilla_candidates.zig").Timing.lap(io, &last);
         defer a.free(vectors);
-        const evidence = if (self.loaded) |*h| blk: {
+        const evidence = if (span_head) |h| blk: {
             // Selection sees at most two 512-token passages. Re-encoding
             // adds up to 256 question tokens and the two framing tokens.
             const rows = @as(usize, 512) * @min(2, request.documents.len);
@@ -358,13 +475,14 @@ pub const Service = struct {
             var span_lease = if (admission) |owner| try owner.scratch(cuda, @max(head, try text_admission.textEncoderWorkspace(770)), features) else null;
             defer if (span_lease) |*held| held.release();
             const cfg = factory.getEmbeddingGemma2Config(self.enc.session).?;
-            break :blk try copy.select(tmp, &self.enc.plan_cache, h, &self.sp, &self.enc.cb, cfg, texts, vectors);
+            break :blk try copy.select(tmp, io, &self.enc.plan_cache, h, &self.sp, &self.enc.cb, cfg, texts, vectors, pool);
         } else null;
         const qa = if (self.qa) |*q| q else {
             const ev = evidence.?;
             return .{ .answer = if (ev.open) ev.span_text else "UNKNOWN", .evidence = ev };
         };
-        const reader = @tagName(qa.weights.reader);
+        const weights = reader_override orelse qa.weights;
+        const reader = @tagName(weights.reader);
         const tok = qa.tok;
         const prompt = qa.prompt;
         if (policy == .required and !evidence.?.open) {
@@ -391,10 +509,10 @@ pub const Service = struct {
         } else try tok.encode(tmp, try std.mem.concat(tmp, u8, &.{ system, user }));
         if (encoded.len > prompt.max_length) return error.PromptTooLong;
         try common.validateInputTokenLimit(limits, encoded.len);
-        qa.weights.compute.io = io;
-        defer qa.weights.compute.io = null;
-        qa.weights.cb.execution_control = control;
-        defer qa.weights.cb.execution_control = null;
+        weights.compute.io = io;
+        defer weights.compute.io = null;
+        weights.cb.execution_control = control;
+        defer weights.cb.execution_control = null;
         qa.dec.cb.execution_control = control;
         defer qa.dec.cb.execution_control = null;
         const ids = try tmp.alloc(i64, encoded.len);
@@ -405,23 +523,38 @@ pub const Service = struct {
             const workspace = 128 * 1024 * 1024 + request.documents.len * 768 * 16 * @sizeOf(f32);
             var pooled = if (admission) |owner| try owner.scratch(cuda, workspace, 0) else null;
             defer if (pooled) |*held| held.release();
-            break :blk try qa.weights.reader.read(&qa.weights.plan_cache, &qa.weights.cb, a, vectors[768..], vectors[0..768]);
+            break :blk try weights.reader.read(&weights.plan_cache, &weights.cb, a, vectors[768..], vectors[0..768]);
         };
         defer a.free(memory);
         var lease = if (admission) |owner| try owner.acquire(&qa.dec, encoded.len, limit) else null;
         defer if (lease) |*held| held.release();
-        const generated = try decode(&qa.dec, ids, memory, limit, control);
+        const generated = try decode(&qa.dec, ids, memory, limit, control, null);
         defer a.free(generated);
-        var answer_ids: [512]i32 = undefined;
-        var n: usize = 0;
-        for (generated) |id| {
-            if (id == 1 or id == 50 or id == 106) break;
-            answer_ids[n] = @intCast(id);
-            n += 1;
-        }
-        const result = try tok.decodeText(tmp, answer_ids[0..n]);
-        const trimmed = std.mem.trim(u8, result, " \t\r\n");
+        const trimmed = try decodeAnswer(tmp, tok, generated);
         const reject = policy == .required and !copy.supported(evidence.?.window_text, trimmed);
         return .{ .reader = reader, .prompt_ids = ids, .generated_ids = try tmp.dupe(i64, generated), .answer = if (reject) "UNKNOWN" else trimmed, .evidence = evidence };
     }
 };
+
+test "Gemmarilla CUDA extraction runs pooled and token attention on successive passages" {
+    const built = @import("../architectures/built.zig");
+    try built.skipUnless(.gpt);
+    try built.skipUnless(.embedding_gemma2);
+    if (!@import("build_options").enable_cuda) return error.SkipZigTest;
+    const env = @import("antfly_platform").env;
+    const encoder = env.getenv("ANTFLY_TEST_GEMMARILLA_ENCODER") orelse return error.SkipZigTest;
+    const head = env.getenv("ANTFLY_TEST_GEMMARILLA_SPAN") orelse return error.SkipZigTest;
+    const svc = try Service.createSpanTrainer(std.testing.io, encoder, head);
+    defer svc.destroy();
+    for ([_][]const u8{ "The city is Paris.", "The city is London." }) |passage| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const result = try svc.evaluateSpan(std.testing.io, arena.allocator(), .{
+            .question = "What is the city?",
+            .documents = &.{passage},
+        }, null);
+        const ev = result.evidence.?;
+        try std.testing.expectEqualStrings(passage, ev.window_text);
+        try std.testing.expect(std.math.isFinite(ev.margin));
+    }
+}

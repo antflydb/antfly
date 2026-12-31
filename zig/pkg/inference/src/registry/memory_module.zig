@@ -18,6 +18,18 @@
 const std = @import("std");
 
 pub const manifest = "{\"type\":\"memory_module\"}\n";
+pub const ReaderTuning = enum {
+    projection,
+    full,
+
+    pub fn path(self: ReaderTuning) []const u8 {
+        return switch (self) {
+            .projection => "module/reader.projection",
+            .full => "module/reader.safetensors",
+        };
+    }
+};
+
 pub const Config = struct {
     memory_module_version: u32,
     architecture: enum { memorilla, memorilla_copy, memorilla_hybrid, gemmarilla },
@@ -25,6 +37,7 @@ pub const Config = struct {
     generator: []const u8,
     task: ?[]const u8 = null,
     span_head: bool = false,
+    reader_tuning: ?ReaderTuning = null,
 
     pub fn checkPair(self: Config, embedder: []const u8, generator: []const u8) !void {
         if (!std.mem.eql(u8, self.embedder, embedder) or !std.mem.eql(u8, self.generator, generator))
@@ -36,6 +49,7 @@ pub const Config = struct {
 /// before starting a transaction. Hub repository names are unrestricted.
 pub fn artifact(path: []const u8) bool {
     if (std.mem.eql(u8, path, "config.json")) return true;
+    for (std.enums.values(ReaderTuning)) |tuning| if (std.mem.eql(u8, path, tuning.path())) return true;
     const sep = std.mem.indexOfScalar(u8, path, '/') orelse return false;
     const dir = path[0..sep];
     if (!std.mem.eql(u8, dir, "module") and !std.mem.eql(u8, dir, "released") and !std.mem.eql(u8, dir, "span")) return false;
@@ -68,12 +82,13 @@ pub fn load(a: std.mem.Allocator, io: std.Io, root: []const u8) !Config {
         if (config.task == null or config.task.?.len == 0) return error.InvalidMemoryModule;
         try require(dir, io, "module/model.safetensors");
         try require(dir, io, "module/prompts.json");
+        if (config.reader_tuning) |tuning| try require(dir, io, tuning.path());
         if (config.span_head) {
             try require(dir, io, "span/span.json");
             try require(dir, io, "span/span-head.safetensors");
         }
     } else {
-        if (config.task != null or config.span_head) return error.InvalidMemoryModule;
+        if (config.task != null or config.span_head or config.reader_tuning != null) return error.InvalidMemoryModule;
         try require(dir, io, "module/manifest.json");
         if (config.architecture == .memorilla_hybrid) {
             try require(dir, io, "released/manifest.json");
@@ -120,4 +135,33 @@ test "memory module checkpoint metadata accepts a custom pair and refuses incomp
     try std.testing.expectError(error.IncompatibleMemoryModule, config.checkPair("lab/e", "lab/g2"));
     try std.testing.expect(!artifact("module/../config.json"));
     try std.testing.expect(!artifact("other/model.safetensors"));
+}
+
+test "Gemmarilla installed reader tuning selects a fixed artifact and requires the base" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "module");
+    try tmp.dir.writeFile(io, .{ .sub_path = "module/prompts.json", .data = "fixture" });
+    const base =
+        \\{"memory_module_version":1,"architecture":"gemmarilla","embedder":"e","generator":"g","task":"qa"
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = base ++ "}" });
+    try std.testing.expectError(error.InvalidMemoryModule, load(a, io, root));
+    try tmp.dir.writeFile(io, .{ .sub_path = "module/model.safetensors", .data = "base" });
+    try std.testing.expect((try load(a, io, root)).reader_tuning == null);
+    inline for (std.enums.values(ReaderTuning)) |tuning| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = base ++ ",\"reader_tuning\":\"" ++ @tagName(tuning) ++ "\"}" });
+        try std.testing.expect(artifact(tuning.path()));
+        try std.testing.expectError(error.InvalidMemoryModule, load(a, io, root));
+        try tmp.dir.writeFile(io, .{ .sub_path = tuning.path(), .data = "trained" });
+        try std.testing.expectEqual(tuning, (try load(a, io, root)).reader_tuning.?);
+    }
+    try std.testing.expect(!artifact("span/reader.safetensors"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = base ++ ",\"reader_tuning\":\"../other\"}" });
+    try std.testing.expectError(error.InvalidMemoryModule, load(a, io, root));
 }

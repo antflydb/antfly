@@ -40929,7 +40929,9 @@ fn primGatherOp(ctx: *anyopaque, input: CT, indices: CT, axis: u8, input_shape: 
 
     if (resolved_indices_shape) |idx_shape| {
         const axis_index = @as(usize, axis);
-        const gather_nd_style = axis == 0 and idx_shape.len >= 1 and idx_shape[idx_shape.len - 1] > 1 and idx_shape[idx_shape.len - 1] <= effective_input_shape.len;
+        // A rank-one list always selects rows. In particular [i, j] on
+        // a matrix selects two rows even when the table has one column.
+        const gather_nd_style = axis == 0 and idx_shape.len >= 2 and idx_shape[idx_shape.len - 1] > 1 and idx_shape[idx_shape.len - 1] <= effective_input_shape.len;
         if (axis_index < resolved_input_shape.len and source_tensor == null and idx_shape.len > 0 and !gather_nd_style) {
             const in_data = getData(input);
 
@@ -40970,7 +40972,7 @@ fn primGatherOp(ctx: *anyopaque, input: CT, indices: CT, axis: u8, input_shape: 
 
     if (axis == 0) {
         if (resolved_indices_shape) |idx_shape| {
-            if (idx_shape.len >= 1) {
+            if (idx_shape.len >= 2) {
                 const index_depth = idx_shape[idx_shape.len - 1];
                 if (index_depth > 1 and index_depth <= effective_input_shape.len) {
                     const in_data = getData(input);

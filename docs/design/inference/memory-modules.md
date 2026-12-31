@@ -98,6 +98,15 @@ to the corresponding native layout before publication.
 | `memorilla_hybrid` | Pooled bundle in `released/`. In `module/` supply a copy or span bundle and `encoder-lora.safetensors`. A span bundle contains `manifest.json`, `candidate.json`, `protocol.json`, `span-head.safetensors` and optional `span-gate-routes.safetensors`. | Text on CUDA. Span bundles also support stored rows and Metal |
 | `gemmarilla` | `module/model.safetensors` and `module/prompts.json`. Set `task` in the descriptor, for example `"triviaqa"`. With `"span_head": true` also supply `span/span.json` and `span/span-head.safetensors`. | Text on CUDA or native CPU |
 
+For a [fine-tuned Gemmarilla reader](../../../zig/pkg/inference/scripts/memorilla/GEMMARILLA.md#fine-tune-the-reader-on-cuda),
+keep the matching released weights at `module/model.safetensors`. Add
+`"reader_tuning": "projection"` to the descriptor and package
+`module/reader.projection`, or use `"reader_tuning": "full"` with
+`module/reader.safetensors`. Omitting `reader_tuning` selects the released
+reader. The loader validates the selected file against the base weights.
+The optional span head supplies an excerpt for generation. The standalone
+verified extraction policy is evaluated separately.
+
 Install the generator and embedder on the same worker. Pull the module with
 `antfly inference pull hf:acme/my-trained-memorilla --type memory_module`.
 The [managed store](model-store.md) validates the file layout before publication

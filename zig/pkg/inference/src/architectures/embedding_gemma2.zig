@@ -1395,7 +1395,10 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
             for (vis.gather, ids) |id, *dest| dest.* = @intCast(id);
             vis.device_gather = (try cb.fromInt32Shape(ids, &.{@intCast(ids.len)})) orelse return error.EmbeddingGemma2OperationUnavailable;
         }
-        if (cb.kind() == .metal) {
+        // Token-state forwards keep every row. CUDA's ranged attention
+        // needs the same device ranges here as on the compact pooled path.
+        if (cb.kind() == .metal or cb.kind() == .cuda) {
+            errdefer if (vis.device_gather) |tensor| cb.free(tensor);
             vis.global_metadata = try visibilityMetadata(cb, allocator, vis, vis.ranges);
             vis.window_metadata = visibilityMetadata(cb, allocator, vis, vis.windowed.?) catch |err| {
                 if (vis.global_metadata) |tensor| cb.free(tensor);
