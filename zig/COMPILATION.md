@@ -575,6 +575,17 @@ local and shared Unicode and AAC data, checks equal results and reports
 median paired timings. Build times include cache hits. The maximum compiler
 RSS is for library steps only. The full server is unnecessary for this check.
 
+Run `python3 tools/measure_runtime_tables.py --functions` for the corresponding
+five-unit comparison of runtime-length ID sorts, bytewise string ordering,
+SQL builtin lookup and public ClientHello framing. The first consumer also
+provides the shared functions. A separate archive added another copy of Debug
+support code. Keep fixed-size integer sorts local so LLVM can specialize them.
+The native storage kernel provides the hidden symbols in server links. The
+maintenance fixture supplies them when linking the API archive independently.
+Only units built together with the same Zig toolchain and target may use these
+interfaces. This includes the borrowed array of Zig string slices. SQL ordinals
+are internal to the linked build. The caller retains TLS keys and session state.
+
 The following measurements predate compile-time stripping of the server.
 The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)

@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build(mode, shared):
+def build(mode, shared, functions=False):
     name = "shared" if shared else "local"
     command = [
         sys.executable,
@@ -48,6 +48,8 @@ def build(mode, shared):
         "all",
         "-j3",
     ]
+    if functions:
+        command.append("-Dfunctions=true")
     start = time.monotonic()
     result = subprocess.run(
         command,
@@ -62,7 +64,8 @@ def build(mode, shared):
     elapsed = time.monotonic() - start
     peaks = re.findall(r"compile lib table-.*?success .*?MaxRSS:([0-9]+)M", result.stdout)
     peak = max(map(int, peaks)) if peaks else "cached"
-    dest = ROOT / ".zig-cache" / f"table-probe-{mode}-{name}"
+    probe = "functions" if functions else "table"
+    dest = ROOT / ".zig-cache" / f"{probe}-probe-{mode}-{name}"
     shutil.copy2(ROOT / "zig-out/bin/table-probe", dest)
     print(
         f"{mode} {name}  {dest.stat().st_size:,} bytes  {elapsed:.2f}s wall  peak library compiler MB {peak}"
@@ -70,8 +73,8 @@ def build(mode, shared):
     return dest
 
 
-def measure(mode, rounds):
-    paths = [build(mode, flag) for flag in (False, True)]
+def measure(mode, rounds, functions=False):
+    paths = [build(mode, flag, functions) for flag in (False, True)]
     samples = [[], []]
     checksums = set()
     for i in range(rounds + 1):
@@ -109,8 +112,10 @@ def measure(mode, rounds):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=31)
+    parser.add_argument("--functions", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.rounds <= 1000:
         parser.error("rounds must be in 1..1000")
+    print("Shared native functions" if args.functions else "Shared runtime tables")
     for mode in ("debug", "fast"):
-        measure(mode, args.rounds)
+        measure(mode, args.rounds, args.functions)

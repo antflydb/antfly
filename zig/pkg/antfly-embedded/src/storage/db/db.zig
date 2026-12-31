@@ -13,6 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Group index lifecycle diagnostics with the same argument layout.
+noinline fn logIndexError(prefix: []const u8, subject: []const u8, reason: []const u8) void {
+    std.log.err("{s}{s} err={s}", .{ prefix, subject, reason });
+}
+
 const storage_engine = @import("../engine_dispatch.zig").implementation;
 const write_stage_profile = @import("../write_stage_profile.zig");
 const snapshot_staging = @import("snapshot_staging.zig");
@@ -35766,7 +35771,7 @@ pub const DB = struct {
         }
         const schema_version = self.core.schema.?.version;
         self.core.persistCatalogIndexState(.building) catch |err| {
-            std.log.err("failed to persist schema index building state path={s} err={s}", .{ self.core.path, @errorName(err) });
+            logIndexError("failed to persist schema index building state path=", self.core.path, @errorName(err));
         };
         self.core.unlockApply();
 
@@ -35775,7 +35780,7 @@ pub const DB = struct {
             defer self.core.unlockApply();
             if (self.core.schema != null and self.core.schema.?.version == schema_version) {
                 self.core.persistCatalogIndexState(.failed) catch |state_err| {
-                    std.log.err("failed to persist schema index failure path={s} err={s}", .{ self.core.path, @errorName(state_err) });
+                    logIndexError("failed to persist schema index failure path=", self.core.path, @errorName(state_err));
                 };
             }
             // The schema is durable and reads remain available. Treat the
@@ -35788,7 +35793,7 @@ pub const DB = struct {
         defer self.core.unlockApply();
         if (self.core.schema != null and self.core.schema.?.version == schema_version) {
             self.core.persistCatalogIndexState(.ready) catch |err| {
-                std.log.err("schema indexes ready but catalog state persistence failed path={s} err={s}", .{ self.core.path, @errorName(err) });
+                logIndexError("schema indexes ready but catalog state persistence failed path=", self.core.path, @errorName(err));
             };
         }
     }
@@ -47193,11 +47198,11 @@ pub const DB = struct {
         self.drainManagedIndexAdmissionsUnderStructuralGuard(self.alloc) catch |materialize_err| {
             // The primary-store marker remains authoritative and startup will
             // retry projection into the repair scheduler.
-            std.log.err("committed index activation marker remains pending index={s} err={s}", .{ cfg.name, @errorName(materialize_err) });
+            logIndexError("committed index activation marker remains pending index=", cfg.name, @errorName(materialize_err));
             return null;
         };
         const repair_id = self.indexRepairIdForIndex(self.alloc, cfg.name) catch |lookup_err| {
-            std.log.err("committed index activation repair lookup failed index={s} err={s}", .{ cfg.name, @errorName(lookup_err) });
+            logIndexError("committed index activation repair lookup failed index=", cfg.name, @errorName(lookup_err));
             return null;
         };
         return repair_id;
@@ -47325,7 +47330,7 @@ pub const DB = struct {
         var enrichment_restarted = false;
         errdefer if (restart_enrichment and !enrichment_restarted) {
             self.restartEnrichmentAfterStructuralMutation("failed index creation", cfg.name) catch |restart_err| {
-                std.log.err("failed to restore enrichment runtime after index creation error index={s} err={s}", .{ cfg.name, @errorName(restart_err) });
+                logIndexError("failed to restore enrichment runtime after index creation error index=", cfg.name, @errorName(restart_err));
             };
         };
         if (replaces == null and cfg.kind == .graph and admission_mode == .managed) {
@@ -50132,7 +50137,7 @@ pub const DB = struct {
         const restart_enrichment = self.quiesceEnrichmentForStructuralMutation();
         const removed = self.deleteIndexWhileQuiescedForReconciliation(name, context) catch |delete_err| {
             if (restart_enrichment) self.restartEnrichmentAfterStructuralMutation("failed index deletion", name) catch |restart_err| {
-                std.log.err("failed to restore enrichment runtime after index deletion error index={s} err={s}", .{ name, @errorName(restart_err) });
+                logIndexError("failed to restore enrichment runtime after index deletion error index=", name, @errorName(restart_err));
             };
             return delete_err;
         };
@@ -50150,7 +50155,7 @@ pub const DB = struct {
         // supervised availability fault, not a reason to report that the
         // durable deletion failed.
         if (restart_enrichment) self.restartEnrichmentAfterStructuralMutation("index deletion", name) catch |restart_err| {
-            std.log.err("failed to restart enrichment runtime after committed index deletion index={s} err={s}", .{ name, @errorName(restart_err) });
+            logIndexError("failed to restart enrichment runtime after committed index deletion index=", name, @errorName(restart_err));
         };
         return removed;
     }
@@ -72094,7 +72099,7 @@ pub const DB = struct {
             for (reader.peers) |*peer| {
                 const other = peer.source.?.selected_field orelse break;
                 if (!std.mem.eql(u8, field, other)) break;
-            } else result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+            } else result.read_projection = try @import("../../common/full_text_projection.zig").encode(result.alloc, field);
         }
         try externalizeSearchResultArtifactIds(a, &result);
         try statement.validateCurrent();

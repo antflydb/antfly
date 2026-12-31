@@ -6595,7 +6595,7 @@ pub const SparseIndex = struct {
 
         const sorted = try alloc.dupe(u32, ordinals);
         defer alloc.free(sorted);
-        stable_sort.sort(u32, sorted, {}, std.sort.asc(u32));
+        stable_sort.ids(u32, sorted);
 
         var previous: ?u32 = null;
         for (sorted) |ordinal| {

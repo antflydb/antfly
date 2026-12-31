@@ -369,7 +369,7 @@ pub const PublishedText = struct {
         try checkSearchRequestDeadline(req);
         try reader.pin.validate();
         if (reader.pin.view().source.selected_field) |field| {
-            result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+            result.read_projection = try @import("../../../common/full_text_projection.zig").encode(result.alloc, field);
         }
         result.read_revision = reader.pin.observation.read_revision;
         result.target_revision = reader.pin.observation.target_revision;
@@ -8598,6 +8598,26 @@ test "sort collector window uses bounded heap replacement for next and previous 
     try std.testing.expectEqual(@as(u64, 1), previous_profile.discarded_count);
 }
 
+test "api query contract stored sort documents preserve scanner semantics across the SIMD threshold" {
+    const a = std.testing.allocator;
+    const threshold = comptime @import("antfly-json").defaultSliceConfig(std.json.Value).simd_min_input_len;
+    const raw =
+        \\{"rank":-7,"label":"a\\b","big":18446744073709551617}
+    ;
+    var storage: [threshold + 64]u8 = @splat(' ');
+    @memcpy(storage[0..raw.len], raw);
+    for ([_]usize{ raw.len, threshold - 1, threshold, storage.len }) |len| {
+        var parsed = try parseStoredSortDocument(a, storage[0..len]);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(-7, obj.get("rank").?.integer);
+        try std.testing.expectEqualStrings("a\\b", obj.get("label").?.string);
+        try std.testing.expectEqualStrings("18446744073709551617", obj.get("big").?.number_string);
+    }
+    storage[threshold] = '!';
+    try std.testing.expectError(error.SyntaxError, parseStoredSortDocument(a, &storage));
+}
+
 fn searchHitSortStoredJsonAlloc(
     alloc: Allocator,
     hit: *types.SearchHit,
@@ -8607,7 +8627,15 @@ fn searchHitSortStoredJsonAlloc(
     if (hit.stored_data == null) {
         hit.stored_data = (try load_stored(load_ctx, alloc, hit.id)) orelse return error.StoredDocMissing;
     }
-    return try std.json.parseFromSlice(std.json.Value, alloc, hit.stored_data.?, .{});
+    return parseStoredSortDocument(alloc, hit.stored_data.?);
+}
+
+inline fn parseStoredSortDocument(alloc: Allocator, data: []const u8) !std.json.Parsed(std.json.Value) {
+    const json = @import("antfly-json");
+    // Keep the short-document path direct in this per-hit loop.
+    if (data.len < comptime json.defaultSliceConfig(json.Value).simd_min_input_len)
+        return std.json.parseFromSlice(json.Value, alloc, data, .{});
+    return json.parseFromSlice(json.Value, alloc, data, .{});
 }
 
 const TextDocValueSortContext = struct {
@@ -11208,7 +11236,7 @@ const IndexedPredicateEvaluator = struct {
             for (self.batches.items[start..]) |batch| try copyBatch(batch, &merged, &used, control);
             try copyBatch(incoming, &merged, &used, control);
             if (used != total) merged.pairs = try alloc.realloc(merged.pairs, used);
-            stable_sort.sort(u64, merged.pairs, {}, std.sort.asc(u64));
+            stable_sort.ids(u64, merged.pairs);
             try control.check();
             for (self.batches.items[start..]) |*batch| batch.deinit(alloc);
             var owned = incoming;
@@ -11272,7 +11300,7 @@ const IndexedPredicateEvaluator = struct {
             try self.control.check();
             pairs[n] = (@as(u64, entry.value_ptr.*) << 32) | entry.key_ptr.*;
         }
-        stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+        stable_sort.ids(u64, pairs);
         try self.control.check();
 
         var combined: ?roaring.RoaringBitmap = null;
@@ -14362,7 +14390,7 @@ fn unionDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32) ![
     errdefer alloc.free(out);
     @memcpy(out[0..left.len], left);
     @memcpy(out[left.len..], right);
-    stable_sort.sort(u32, out, {}, u32LessThan);
+    stable_sort.ids(u32, out);
     const unique_len = uniqueSortedU32(out);
     return try alloc.realloc(out, unique_len);
 }
@@ -14371,12 +14399,12 @@ fn intersectDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32
     if (left.len == 0 or right.len == 0) return try alloc.alloc(u32, 0);
     var sorted_right = try alloc.dupe(u32, right);
     defer alloc.free(sorted_right);
-    stable_sort.sort(u32, sorted_right, {}, u32LessThan);
+    stable_sort.ids(u32, sorted_right);
     const unique_right = sorted_right[0..uniqueSortedU32(sorted_right)];
 
     var sorted_left = try alloc.dupe(u32, left);
     defer alloc.free(sorted_left);
-    stable_sort.sort(u32, sorted_left, {}, u32LessThan);
+    stable_sort.ids(u32, sorted_left);
     const unique_left = sorted_left[0..uniqueSortedU32(sorted_left)];
 
     var out = std.ArrayListUnmanaged(u32).empty;
@@ -14385,10 +14413,6 @@ fn intersectDocNumsAlloc(alloc: Allocator, left: []const u32, right: []const u32
         if (containsSortedU32(unique_right, doc_num)) try out.append(alloc, doc_num);
     }
     return try out.toOwnedSlice(alloc);
-}
-
-fn u32LessThan(_: void, left: u32, right: u32) bool {
-    return left < right;
 }
 
 fn uniqueSortedU32(values: []u32) usize {
@@ -16558,12 +16582,12 @@ fn intersectVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u
     if (left.len == 0 or right.len == 0) return try alloc.alloc(u64, 0);
     var sorted_right = try alloc.dupe(u64, right);
     defer alloc.free(sorted_right);
-    stable_sort.sort(u64, sorted_right, {}, u64LessThan);
+    stable_sort.ids(u64, sorted_right);
     const unique_right = sorted_right[0..uniqueSortedU64(sorted_right)];
 
     var sorted_left = try alloc.dupe(u64, left);
     defer alloc.free(sorted_left);
-    stable_sort.sort(u64, sorted_left, {}, u64LessThan);
+    stable_sort.ids(u64, sorted_left);
     const unique_left = sorted_left[0..uniqueSortedU64(sorted_left)];
 
     var out = std.ArrayListUnmanaged(u64).empty;
@@ -16579,7 +16603,7 @@ fn unionVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u64) 
     errdefer alloc.free(out);
     @memcpy(out[0..left.len], left);
     @memcpy(out[left.len..], right);
-    stable_sort.sort(u64, out, {}, u64LessThan);
+    stable_sort.ids(u64, out);
     const unique_len = uniqueSortedU64(out);
     return try alloc.realloc(out, unique_len);
 }
@@ -16587,10 +16611,6 @@ fn unionVectorIdsAlloc(alloc: Allocator, left: []const u64, right: []const u64) 
 fn containsVectorId(items: []const u64, id: u64) bool {
     for (items) |item| if (item == id) return true;
     return false;
-}
-
-fn u64LessThan(_: void, left: u64, right: u64) bool {
-    return left < right;
 }
 
 fn uniqueSortedU64(values: []u64) usize {
@@ -17813,7 +17833,7 @@ const ProvenTextPage = struct {
         for (result.hits, docs) |hit, *doc| {
             doc.* = hit.native_text_doc_id orelse return error.InvalidData;
         }
-        stable_sort.sort(u32, docs, {}, std.sort.asc(u32));
+        stable_sort.ids(u32, docs);
         for (docs, 0..) |doc, i| if (i != 0 and docs[i - 1] == doc) return error.InvalidData;
         return .{ .snapshot = snapshot, .score_query = score_query, .docs = docs, .result = result };
     }
@@ -19139,7 +19159,7 @@ fn normalizeNativeDocNumSliceAlloc(
         owned.* = true;
         break :blk copy;
     };
-    stable_sort.sort(u32, mutable, {}, u32LessThan);
+    stable_sort.ids(u32, mutable);
     const unique_len = uniqueSortedU32(mutable);
     if (unique_len != mutable.len) {
         items.* = try alloc.realloc(mutable, unique_len);
@@ -22680,7 +22700,7 @@ fn countActiveDenseVectorIdsAlloc(
 
     var sorted = try alloc.dupe(u64, vector_ids);
     defer alloc.free(sorted);
-    stable_sort.sort(u64, sorted, {}, u64LessThan);
+    stable_sort.ids(u64, sorted);
     const unique = sorted[0..uniqueSortedU64(sorted)];
 
     const metadata = try alloc.alloc(?[]const u8, unique.len);

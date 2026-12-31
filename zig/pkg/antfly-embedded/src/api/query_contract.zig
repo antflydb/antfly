@@ -2384,7 +2384,7 @@ pub fn encodeNativeDocIdConstraintEnvelopeAlloc(
 /// Compact borrowed strings in place, subtracting a sorted exclusion
 /// set. Compare with the last retained ID even across long duplicate runs.
 fn normalizeDocIds(values: [][]const u8, excluded: []const []const u8) [][]const u8 {
-    stable_sort.sort([]const u8, values, {}, stringLessThan);
+    stable_sort.strings(values);
     var write: usize = 0;
     var skip: usize = 0;
     for (values) |value| {
@@ -2395,10 +2395,6 @@ fn normalizeDocIds(values: [][]const u8, excluded: []const []const u8) [][]const
         write += 1;
     }
     return values[0..write];
-}
-
-fn stringLessThan(_: void, left: []const u8, right: []const u8) bool {
-    return std.mem.lessThan(u8, left, right);
 }
 
 fn appendJsonFieldStringArray(
@@ -2481,7 +2477,7 @@ fn parseNativeDocIdConstraintEnvelopeValueAlloc(
             if (!@import("../storage/internal_keys.zig").isDocumentUnitArtifactRecordKey(key)) return error.InvalidQueryRequest;
         }
         // The member lookup binary-searches storage keys, not their wire encoding.
-        stable_sort.sort([]const u8, units, {}, stringLessThan);
+        stable_sort.strings(units);
         out.constraints.unit_keys = units;
     }
     return out;

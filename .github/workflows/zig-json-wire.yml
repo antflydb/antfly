@@ -7,6 +7,10 @@ on:
       - 'zig/build_support/json_wire.build.zig'
       - 'zig/build_support/runtime_tables.build.zig'
       - 'zig/lib/runtime_tables*.zig'
+      - 'zig/pkg/antfly-embedded/src/runtime_functions_probe.zig'
+      - 'zig/pkg/antfly-embedded/src/common/full_text_projection.zig'
+      - 'zig/lib/httpx/src/tls_prefix_root.zig'
+      - 'zig/lib/httpx/src/tls/client_compat.zig'
       - 'zig/tools/*analyze_server_size.py'
       - 'zig/tools/measure_runtime_tables.py'
       - 'zig/build_support/openapi.zig'
@@ -73,6 +77,7 @@ jobs:
         run: |
           python3 tools/test_analyze_server_size.py
           python3 tools/measure_runtime_tables.py | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/measure_runtime_tables.py --functions | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Test native JSON readers
         working-directory: zig
         run: python3 tools/run_bounded_zig_build.py -- build --build-file build_support/json_wire.build.zig --cache-dir "$PWD/.zig-cache" --prefix "$PWD/zig-out" test --summary all

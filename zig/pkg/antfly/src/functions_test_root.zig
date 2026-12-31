@@ -182,6 +182,22 @@ test "decision functions graph evaluation preserves vector hit offset restrictio
     ));
 }
 
+test "api query contract SQL builtin lookup preserves exact names and catalog rules" {
+    const std = @import("std");
+    const sql = @import("antfly_local_sources").sql_scalar;
+    for (std.meta.tags(sql.Function)) |tag| {
+        try std.testing.expectEqual(tag, sql.exactFunction(@tagName(tag)).?);
+        const sources = @import("antfly_local_sources");
+        try std.testing.expectEqual(sources.sql_advisory_effects.function(@tagName(tag)), tag.advisoryEffect());
+        try std.testing.expectEqual(sources.sql_sequence_effects.function(@tagName(tag)), tag.sequenceEffect());
+    }
+    try std.testing.expect(sql.exactFunction("ABS") == null);
+    try std.testing.expect(sql.exactFunction("char_length") == null);
+    try std.testing.expect(sql.builtinFunction("char_length"));
+    try std.testing.expect(sql.builtinFunction("pg_catalog\x00length"));
+    try std.testing.expect(!sql.builtinFunction("ends_with"));
+}
+
 test "api query contract prefilters preserve escaped controls and ignore values" {
     const std = @import("std");
     const query = @import("antfly_local_sources").api_query_contract;
