@@ -24,9 +24,8 @@ const Input = @import("../graph/interpreter.zig").RuntimeInput;
 const span = @import("../pipelines/memorilla_span.zig");
 const DeviceHead = @import("../pipelines/gemmarilla_span_device.zig").DeviceHead;
 const train = @import("gemmarilla.zig");
-const resident = @import("gemmarilla_full.zig");
 const boundary = @import("gemmarilla_span.zig");
-const ReductionDevice = @import("../ops/resident_program_ops.zig").CudaReduction.Device;
+const ReductionDevice = train.ReductionDevice;
 const A = std.mem.Allocator;
 const CB = ops.ComputeBackend;
 const CT = ops.CT;
@@ -103,13 +102,7 @@ const Plan = struct {
         const segments = try tc.bindRuntimeInputShape("__segments", f.segments());
         const output = try tc.captureTraining(f.rows, null, f, .forward);
         const graph = tc.getGraphMut();
-        var builder = ml.Builder.init(graph);
-        const seed = try builder.parameter("__boundary_gradient", graph.node(output).output_shape);
-        const session = try seeded.Session.init(f.a, graph, &.{.{ .output = output, .cotangent = seed }}, &wrt, .{
-            .execution = .resident_cuda,
-            .gradient = .{ .require_all_gradients = true },
-            .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = reduction, .cuda_row_warp_order = .descending } } },
-        });
+        const session = try train.compile(f.a, graph, output, &wrt, reduction);
         return .{ .rows = f.rows, .features = features, .segments = segments, .wrt = wrt, .session = session };
     }
 };
@@ -132,17 +125,14 @@ pub const Full = struct {
         const key = try self.a.dupe(u8, name);
         errdefer self.a.free(key);
         self.parts[self.used] = .{ .name = key, .start = start, .source = values, .shape = shape };
-        self.params[self.used] = try resident.parameterState(self.a, self.cb, values, sizes);
+        self.params[self.used] = try train.parameterState(self.a, self.cb, values, sizes);
         self.used += 1;
     }
 
     pub fn init(a: A, cb: *const CB, head: *const span.Head) !Full {
         if (cb.kind() != .cuda) return error.CudaRequired;
         if (head.blocks.len != 2 or head.max_documents != 2) return error.UnsupportedGemmarillaSpanProfile;
-        const gpu: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        try gpu.enableResidentTrainingBlas();
-        try gpu.enableResidentTrainingMath();
-        var self = Full{ .a = a, .cb = cb, .head = head, .reduction = gpu.training_math.?.reductionDevice() };
+        var self = Full{ .a = a, .cb = cb, .head = head, .reduction = try train.prepare(cb) };
         errdefer self.deinit();
         const h = head.hidden;
         try self.add("project.0.weight", head.project_w, head.width, 0);
@@ -205,9 +195,9 @@ pub const Full = struct {
             for (pos..pos + n) |r| assignment[2 * r + i] = 1;
             pos += n;
         }
-        const x = try resident.upload(self.cb, features, &.{ @intCast(rows), @intCast(self.head.width) });
+        const x = try train.upload(self.cb, features, &.{ @intCast(rows), @intCast(self.head.width) });
         defer self.cb.free(x);
-        const segments = try resident.upload(self.cb, assignment[0 .. 2 * pos], &.{ @intCast(pos), 2 });
+        const segments = try train.upload(self.cb, assignment[0 .. 2 * pos], &.{ @intCast(pos), 2 });
         defer self.cb.free(segments);
         var inputs: [count + 2]Input = undefined;
         inputs[count] = .{ .node_id = plan.features, .value = x };
@@ -230,16 +220,9 @@ pub const Full = struct {
         const grad = try self.a.alloc(f32, rows * 2);
         defer self.a.free(grad);
         const loss = try boundary.lossGradient(scores, target, grad);
-        const dy = try resident.upload(self.cb, grad, &.{ @intCast(rows), 2 });
+        const dy = try train.upload(self.cb, grad, &.{ @intCast(rows), 2 });
         defer self.cb.free(dy);
-        var decisions: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&target), &decisions, .{});
-        try tape.sealDecisions(decisions);
-        var back = try tape.backward(tape.identity, decisions, @floatCast(loss), &.{dy}, null);
-        defer back.deinit(self.cb);
-        if (!std.mem.eql(ml.NodeId, back.parameter_ids, &self.plan.?.wrt)) return error.InvalidGradientOrder;
-        _ = try train.updateParams(self.cb, &self.params, back.gradients.outputs, &self.step, 1, lr);
-        try self.plan.?.session.advanceParameterEpoch();
+        _ = try train.backward(&tape, std.mem.asBytes(&target), &self.plan.?.wrt, &self.params, &self.step, .{ .dy = dy, .loss = @floatCast(loss), .scale = 1 }, lr);
         return loss;
     }
 

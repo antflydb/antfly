@@ -30,7 +30,7 @@ const count = train.tensor_count;
 const A = std.mem.Allocator;
 const CB = ops.ComputeBackend;
 const CT = ops.CT;
-const ReductionDevice = @import("../ops/resident_program_ops.zig").CudaReduction.Device;
+const ReductionDevice = train.ReductionDevice;
 const Tracer = tracing.TracingCompute;
 const question = ml.Shape.init(.f32, &.{ 1, p.input });
 
@@ -78,31 +78,10 @@ const Plan = struct {
                 }
             } else return error.UnusedReaderWeight;
         }
-        var b = ml.Builder.init(graph);
-        const seed = try b.parameter("__memory_gradient", graph.node(output).output_shape);
-        const session = try seeded.Session.init(f.a, graph, &.{.{ .output = output, .cotangent = seed }}, &wrt, .{
-            .execution = .resident_cuda,
-            .gradient = .{ .require_all_gradients = true },
-            .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = reduction, .cuda_row_warp_order = .descending } } },
-        });
+        const session = try train.compile(f.a, graph, output, &wrt, reduction);
         return .{ .q = q, .docs = docs, .wrt = wrt, .n = f.n, .session = session };
     }
 };
-
-pub fn upload(cb: *const CB, values: []const f32, shape: []const i32) !CT {
-    return cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = values, .shape = shape } }, .{});
-}
-
-pub fn parameterState(a: A, cb: *const CB, data: []const f32, shape: []const i32) !train.Param {
-    const value = try upload(cb, data, shape);
-    errdefer cb.free(value);
-    const zeros = try a.alloc(f32, data.len);
-    defer a.free(zeros);
-    @memset(zeros, 0);
-    const m = try upload(cb, zeros, shape);
-    errdefer cb.free(m);
-    return .{ .value = value, .m = m, .v = try upload(cb, zeros, shape), .count = data.len };
-}
 
 pub const Full = struct {
     cotangent: CT,
@@ -117,14 +96,13 @@ pub const Full = struct {
 
     pub fn init(a: A, base: *@import("../server/gemmarilla_service.zig").Weights) !Full {
         if (base.cb.kind() != .cuda or base.reader == .qwen or base.store.resident_weights.count() != count) return error.ExpectedGemmarilla;
-        try base.gpu.enableResidentTrainingBlas();
-        try base.gpu.enableResidentTrainingMath();
+        const reduction = try train.prepare(&base.cb);
         const zeros = try a.alloc(f32, p.slots * p.output);
         defer a.free(zeros);
         @memset(zeros, 0);
-        const cotangent = try upload(&base.cb, zeros, &.{ p.slots, p.output });
+        const cotangent = try train.upload(&base.cb, zeros, &.{ p.slots, p.output });
         errdefer base.cb.free(cotangent);
-        var self = Full{ .cotangent = cotangent, .a = a, .cb = &base.cb, .variant = base.reader, .reduction = base.gpu.training_math.?.reductionDevice(), .weights = undefined, .params = undefined };
+        var self = Full{ .cotangent = cotangent, .a = a, .cb = &base.cb, .variant = base.reader, .reduction = reduction, .weights = undefined, .params = undefined };
         var initialized: usize = 0;
         errdefer for (self.params[0..initialized]) |param| param.deinit(self.cb);
         var it = base.store.resident_weights.iterator();
@@ -139,7 +117,7 @@ pub const Full = struct {
             for (dims, 0..) |dim, i| {
                 sizes[i] = @intCast(dim);
             }
-            self.params[initialized] = try parameterState(a, self.cb, entry.value_ptr.tensor.asFloat32(), sizes[0..dims.len]);
+            self.params[initialized] = try train.parameterState(a, self.cb, entry.value_ptr.tensor.asFloat32(), sizes[0..dims.len]);
             initialized += 1;
         }
         return self;
@@ -203,9 +181,9 @@ pub const Full = struct {
         }
         if (self.plan == null) self.plan = try Plan.init(.{ .a = self.a, .variant = self.variant, .n = n }, &self.weights, self.reduction);
         const plan = &self.plan.?;
-        const q = try upload(self.cb, rows[0..p.input], &.{ 1, p.input });
+        const q = try train.upload(self.cb, rows[0..p.input], &.{ 1, p.input });
         defer self.cb.free(q);
-        const docs = try upload(self.cb, rows[p.input..], &.{ @intCast(n), p.input });
+        const docs = try train.upload(self.cb, rows[p.input..], &.{ @intCast(n), p.input });
         defer self.cb.free(docs);
         var inputs: [count + 2]Input = undefined;
         inputs[count] = .{ .node_id = plan.q, .value = q };
@@ -217,19 +195,10 @@ pub const Full = struct {
     }
 
     pub fn update(self: *Full, tape: *seeded.Tape, line: []const u8, g: train.Gradient, lr: f32) !f32 {
-        var decisions: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(line, &decisions, .{});
-        try tape.sealDecisions(decisions);
         // Losses return ordinary device tensors. Bind a private resident
         // seed and apply the loss reduction once before reverse mode.
         try self.cb.trainingAccumulateF32(self.cotangent, g.dy, p.slots * p.output, g.scale, true);
-        var back = try tape.backward(tape.identity, decisions, g.loss, &.{self.cotangent}, null);
-        defer back.deinit(self.cb);
-        const plan = &self.plan.?;
-        if (!std.mem.eql(ml.NodeId, back.parameter_ids, &plan.wrt)) return error.InvalidGradientOrder;
-        const norm = try train.updateParams(self.cb, &self.params, back.gradients.outputs, &self.step, 1, lr);
-        try plan.session.advanceParameterEpoch();
-        return norm;
+        return train.backward(tape, line, &self.plan.?.wrt, &self.params, &self.step, .{ .dy = self.cotangent, .scale = 1, .loss = g.loss }, lr);
     }
 };
 

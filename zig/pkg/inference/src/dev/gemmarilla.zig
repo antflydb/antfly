@@ -107,8 +107,8 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
     const cb = &base.cb;
     var full = if (full_reader) try @import("../finetune/gemmarilla_full.zig").Full.init(a, base) else null;
     defer if (full) |*m| m.deinit();
-    var head = if (full_reader) null else try trainer.Projection.init(cb);
-    defer if (head) |m| m.deinit();
+    var head = if (full_reader) null else try trainer.Projection.init(a, cb);
+    defer if (head) |*m| m.deinit();
     const template = if (full_reader) try file.readFileMax(a, args.model, checkpoint.max_size) else null;
     defer if (template) |data_| a.free(data_);
     if (resume_path) |path| {
@@ -121,6 +121,8 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
     defer if (dec) |session| session.close();
     const backend = if (dec) |session| try factory.getComputeBackend(session, a) else null;
     defer if (backend) |d| d.deinit();
+    var objective = if (backend) |*d| try supervision.Objective.init(a, d, factory.getGptConfig(dec.?) orelse return error.ExpectedGemma) else null;
+    defer if (objective) |*o| o.deinit();
     for (0..epochs) |epoch| {
         var lines = std.mem.tokenizeScalar(u8, data, '\n');
         var loss: f64 = 0;
@@ -137,22 +139,21 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
                 const line = sample.line;
                 const item = sample.item;
                 const rows = sample.rows;
-                var tape = if (full) |*m| try m.forward(rows) else null;
-                defer if (tape) |*t| t.deinit();
                 const x = if (head != null) try trainer.features(temp, &base.plan_cache, cb, base.reader, rows) else null;
                 defer if (x) |v| cb.free(v);
-                const y = if (tape) |*t| try t.logits(0) else try head.?.project(x.?);
-                defer if (tape == null) cb.free(y);
-                const g = if (backend) |*d| blk: {
-                    if (item.evidence.len != 0 or d.kind() != .cuda) return error.InvalidTrainingExample;
-                    break :blk try supervision.gradient(a, d, factory.getGptConfig(dec.?) orelse return error.ExpectedGemma, cb, y, item.prompt_ids, item.answer_ids, sample.rival);
+                var tape = if (full) |*m| try m.forward(rows) else try head.?.forward(x.?, rows);
+                defer tape.deinit();
+                const y = try tape.logits(0);
+                const g = if (objective) |*o| blk: {
+                    if (item.evidence.len != 0) return error.InvalidTrainingExample;
+                    break :blk try o.gradient(cb, y, item.prompt_ids, item.answer_ids, sample.rival);
                 } else blk: {
                     if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) return error.UnexpectedAnswer;
                     break :blk try trainer.distill(temp, &base.plan_cache, cb, base.reader, rows, item.evidence, y);
                 };
                 defer cb.free(g.dy);
                 if (!std.math.isFinite(g.loss)) return error.NonfiniteLoss;
-                const norm = if (full) |*m| try m.update(&tape.?, line, g, lr) else try head.?.update(x.?, g.dy, g.scale, lr);
+                const norm = if (full) |*m| try m.update(&tape, line, g, lr) else try head.?.update(&tape, line, g, lr);
                 loss += g.loss;
                 examples += 1;
                 std.debug.print("step={d} loss={d:.8} grad_norm={d:.8}\n", .{ if (full) |*m| m.step else head.?.step, g.loss, norm });

@@ -113,20 +113,13 @@ pub const Network = struct {
         self.cb.free(self.output);
     }
 
-    pub fn activate(self: Network, x: CT, rows: usize) !CT {
+    /// Inference plans and differentiable capture share the same operations.
+    pub fn logits(self: Network, x: CT, rows: usize) !CT {
         const z = try self.cb.linear(x, self.input, self.bias, rows, self.width, units);
         defer self.cb.free(z);
-        return self.cb.tanh_act(z);
-    }
-
-    pub fn predict(self: Network, a: A, activation: CT, rows: usize) ![]f32 {
-        const logits = try self.cb.linearNoBias(activation, self.output, rows, units, 1);
-        defer self.cb.free(logits);
-        const data = try self.cb.toFloat32(logits, a);
-        errdefer a.free(data);
-        if (data.len != rows) return error.InvalidSpanReranker;
-        for (data) |v| if (!std.math.isFinite(v)) return error.InvalidSpanReranker;
-        return data;
+        const activation = try self.cb.primTanh(z);
+        defer self.cb.free(activation);
+        return self.cb.linearNoBias(activation, self.output, rows, units, 1);
     }
 
     /// Return a request-owned pool. Preserve original order, ranks and raw
@@ -173,9 +166,13 @@ pub const Network = struct {
                 const rows = f.features.len / net.width;
                 const x = try cb.fromFloat32Shape(f.features, &.{ @intCast(rows), @intCast(net.width) });
                 defer cb.free(x);
-                const act = try net.activate(x, rows);
-                defer cb.free(act);
-                return net.predict(f.allocator, act, rows);
+                const scores = try net.logits(x, rows);
+                defer cb.free(scores);
+                const data = try cb.toFloat32(scores, f.allocator);
+                errdefer f.allocator.free(data);
+                if (data.len != rows) return error.InvalidSpanReranker;
+                for (data) |v| if (!std.math.isFinite(v)) return error.InvalidSpanReranker;
+                return data;
             }
 
             pub fn discard(f: @This(), result: []f32) void {

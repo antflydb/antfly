@@ -18,6 +18,8 @@
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const train = @import("gemmarilla.zig");
+const Recorded = @import("gemmarilla_readout.zig").Readout;
+const Tape = @import("../graph/seeded_training.zig").Tape;
 const span = @import("../pipelines/memorilla_span.zig");
 const copy = @import("../pipelines/gemmarilla_span.zig");
 const A = std.mem.Allocator;
@@ -103,43 +105,40 @@ pub const Readout = struct {
     cb: *const ops.ComputeBackend,
     weight: train.Param,
     bias: ops.CT,
-    hidden: usize,
+    readout: Recorded,
     step: u32 = 0,
 
-    pub fn init(cb: *const ops.ComputeBackend, head: *const span.Head) !Readout {
-        if (cb.kind() != .cuda) return error.CudaRequired;
-        const shape = [_]i32{ 2, @intCast(head.hidden) };
-        const w = try train.zeroParam(cb, head.out_w.len, &shape);
-        errdefer w.deinit(cb);
-        const initial = try cb.fromFloat32Shape(head.out_w, &shape);
-        defer cb.free(initial);
-        try cb.trainingAccumulateF32(w.value, initial, w.count, 1, true);
-        return .{ .cb = cb, .weight = w, .bias = try cb.fromFloat32Shape(head.out_b, &.{2}), .hidden = head.hidden };
+    pub fn init(a: A, cb: *const ops.ComputeBackend, head: *const span.Head) !Readout {
+        const readout = try Recorded.init(a, cb, .boundary, head.hidden, 2);
+        const weight = try train.parameterState(a, cb, head.out_w, &.{ 2, @intCast(head.hidden) });
+        errdefer weight.deinit(cb);
+        return .{ .cb = cb, .weight = weight, .bias = try train.upload(cb, head.out_b, &.{2}), .readout = readout };
     }
 
-    pub fn deinit(self: Readout) void {
+    pub fn deinit(self: *Readout) void {
+        self.readout.deinit();
         self.weight.deinit(self.cb);
         self.cb.free(self.bias);
     }
 
-    pub fn predict(self: Readout, a: A, states: ops.CT, rows: usize) !span.Logits {
-        const scores = try self.cb.linear(states, self.weight.value, self.bias, rows, self.hidden, 2);
-        defer self.cb.free(scores);
-        const host = try self.cb.toFloat32(scores, a);
+    pub fn forward(self: *Readout, states: ops.CT, rows: usize, features: []const f32) !Tape {
+        return self.readout.forward(rows, states, self.weight.value, self.bias, null, features, self.step);
+    }
+
+    pub fn predict(self: *const Readout, a: A, tape: *const Tape, rows: usize) !span.Logits {
+        const host = try self.cb.toFloat32(try tape.logits(0), a);
         defer a.free(host);
         return span.Logits.fromInterleaved(a, host, rows);
     }
 
-    pub fn update(self: *Readout, a: A, x: ops.CT, scores: span.Logits, target: [2]usize, lr: f32) !f64 {
+    pub fn update(self: *Readout, a: A, tape: *Tape, scores: span.Logits, target: [2]usize, lr: f32) !f64 {
         const rows = scores.start.len;
         const grad = try a.alloc(f32, rows * 2);
         defer a.free(grad);
         const loss = try lossGradient(scores, target, grad);
-        const dy = try self.cb.fromFloat32Shape(grad, &.{ @intCast(rows), 2 });
+        const dy = try train.upload(self.cb, grad, &.{ @intCast(rows), 2 });
         defer self.cb.free(dy);
-        const dw = try self.cb.primDotGeneral(dy, x, &.{ @intCast(rows), 2 }, &.{ @intCast(rows), @intCast(self.hidden) }, &.{0}, &.{0}, &.{}, &.{});
-        defer self.cb.free(dw);
-        _ = try train.updateParams(self.cb, &.{self.weight}, &.{dw}, &self.step, 1, lr);
+        _ = try self.readout.update(tape, std.mem.asBytes(&target), &.{self.weight}, &self.step, .{ .dy = dy, .loss = @floatCast(loss), .scale = 1 }, lr);
         return loss;
     }
 };
@@ -148,7 +147,7 @@ pub const Sample = struct { x: [9]f64, positive: bool };
 
 /// Standardized, L2-regularized logistic regression. Fold the feature
 /// normalization into the serving coefficients, with zero log-odds cutoff.
-pub fn fit(samples: []const Sample, hash: []const u8) !copy.Verifier {
+pub fn fit(a: A, samples: []const Sample, hash: []const u8) !copy.Verifier {
     var means: [9]f64 = @splat(0);
     var scales: [9]f64 = @splat(0);
     var positive: usize = 0;
@@ -163,19 +162,26 @@ pub fn fit(samples: []const Sample, hash: []const u8) !copy.Verifier {
     }
     for (&scales) |*v| v.* = 1 / @sqrt(@max(1e-6, v.*));
     var model = copy.Verifier{ .schema = "antfly.gemmarilla.evidence.v1", .head_sha256 = hash, .weights = @splat(0), .intercept = 0, .threshold = 0 };
-    for (0..300) |_| {
-        var dw: [9]f64 = @splat(0);
-        var db: f64 = 0;
-        for (samples) |s| {
-            var z = model.intercept;
-            for (s.x, means, scales, model.weights) |x, m, scale, w| z += (x - m) * scale * w;
-            const delta = 1 / (1 + @exp(-z)) - @as(f64, @floatFromInt(@intFromBool(s.positive)));
-            db += delta;
-            for (&dw, s.x, means, scales) |*g, x, m, scale| g.* += delta * (x - m) * scale;
-        }
-        model.intercept -= 0.25 * db / n;
-        for (&model.weights, dw) |*w, g| w.* -= 0.25 * (g / n + 0.01 * w.*);
+    const labels = try a.alloc(bool, samples.len);
+    defer a.free(labels);
+    const features = try a.alloc(f32, samples.len * means.len);
+    defer a.free(features);
+    for (samples, labels, 0..) |sample, *label, i| {
+        label.* = sample.positive;
+        for (sample.x, means, scales, features[i * means.len ..][0..means.len]) |x, m, scale, *v| v.* = @floatCast((x - m) * scale);
     }
+    const Binary = struct {
+        labels: []const bool,
+        pub fn gradient(self: @This(), scores: []f32) !f64 {
+            return @import("gemmarilla_reranker.zig").binaryGradient(scores, self.labels);
+        }
+    };
+    try @import("gemmarilla_readout.zig").calibrate(a, features, &model.weights, &model.intercept, Binary{ .labels = labels }, .{
+        .steps = 300,
+        .rate = 0.25,
+        .regularization = 0.01,
+        .examples = samples.len,
+    });
     for (&model.weights, means, scales) |*w, m, scale| {
         w.* *= scale;
         model.intercept -= m * w.*;
@@ -254,8 +260,8 @@ test "Gemmarilla verifier learns supported candidates and rejects single class c
     var positive = Sample{ .x = @splat(1), .positive = true };
     positive.x[1] = 0.95;
     const negative = Sample{ .x = @splat(1), .positive = false };
-    try std.testing.expectError(error.VerifierNeedsBothClasses, fit(&.{positive}, "head"));
-    const model = try fit(&.{ negative, positive }, "head");
+    try std.testing.expectError(error.VerifierNeedsBothClasses, fit(std.testing.allocator, &.{positive}, "head"));
+    const model = try fit(std.testing.allocator, &.{ negative, positive }, "head");
     try std.testing.expect((try model.score(positive.x)) > model.threshold);
     try std.testing.expect((try model.score(negative.x)) < model.threshold);
 }
@@ -269,19 +275,36 @@ test "Gemmarilla span CUDA readout learns a document row over null" {
     const cb = gpu.computeBackend();
     const x = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
     defer cb.free(x);
-    const weight = try train.zeroParam(&cb, 4, &.{ 2, 2 });
-    defer weight.deinit(&cb);
-    const bias = try cb.fromFloat32Shape(&.{ 0, 0 }, &.{2});
-    defer cb.free(bias);
-    var model = Readout{ .cb = &cb, .weight = weight, .bias = bias, .hidden = 2 };
-    var scores = try model.predict(a, x, 2);
+    const weight = try train.zeroParam(a, &cb, 4, &.{ 2, 2 });
+    const bias = try train.upload(&cb, &.{ 0, 0 }, &.{2});
+    var model = Readout{ .cb = &cb, .weight = weight, .bias = bias, .readout = try Recorded.init(a, &cb, .boundary, 2, 2) };
+    defer model.deinit();
+    const features = [_]f32{ 1, 0, 0, 1 };
+    var tape = try model.forward(x, 2, &features);
+    defer tape.deinit();
+    try std.testing.expectError(error.TrainingTapeStillLive, model.forward(x, 3, &features));
+    var scores = try model.predict(a, &tape, 2);
     defer scores.deinit();
-    const initial = try model.update(a, x, scores, .{ 1, 1 }, 0.01);
-    var updated = try model.predict(a, x, 2);
+    const initial = try model.update(a, &tape, scores, .{ 1, 1 }, 0.01);
+    var next = try model.forward(x, 2, &features);
+    defer next.deinit();
+    try std.testing.expectEqual(1, next.epoch);
+    var updated = try model.predict(a, &next, 2);
     defer updated.deinit();
     var dy: [4]f32 = undefined;
     try std.testing.expect((try lossGradient(updated, .{ 1, 1 }, &dy)) < initial);
     try std.testing.expect(updated.start[1] > updated.start[0] and updated.end[1] > updated.end[0]);
+    next.deinit();
+    const longer = [_]f32{ 0, 1, 1, 0, 0, 1 };
+    const y = try cb.fromFloat32Shape(&longer, &.{ 3, 2 });
+    defer cb.free(y);
+    var longer_tape = try model.forward(y, 3, &longer);
+    defer longer_tape.deinit();
+    var rebound = try model.predict(a, &longer_tape, 3);
+    defer rebound.deinit();
+    try std.testing.expectApproxEqAbs(updated.start[1], rebound.start[0], 1e-6);
+    try std.testing.expectApproxEqAbs(updated.start[0], rebound.start[1], 1e-6);
+    try std.testing.expectEqual(1, model.step);
 }
 
 test "Gemmarilla span labels preserve UTF-8 byte fallback and abstention counts" {
@@ -350,7 +373,7 @@ pub const RankTraining = struct {
 
     /// Listwise cross-entropy. Centering cancels inside each query softmax.
     /// Fold the inverse standard deviations into the exported weights.
-    pub fn fitRanker(self: *RankTraining) !candidates.Reranker {
+    pub fn fitRanker(self: *RankTraining, a: A) !candidates.Reranker {
         if (self.groups.items.len == 0) return error.NoRankableSpanLabels;
         const n: f64 = @floatFromInt(self.rows.items.len);
         var means: Features = @splat(0);
@@ -363,31 +386,29 @@ pub const RankTraining = struct {
         }
         for (&scale) |*s| s.* = 1 / @sqrt(@max(1e-6, s.*));
         var weights: Features = @splat(0);
-        const queries: f64 = @floatFromInt(self.groups.items.len);
-        for (0..200) |_| {
-            var grad: Features = @splat(0);
-            for (self.groups.items) |group| {
-                var buffer: [2 * candidates.limit]f64 = undefined;
-                const logits = buffer[0 .. group.end - group.first];
-                const rows = self.rows.items[group.first..group.end];
-                var peak = -std.math.inf(f64);
-                for (rows, logits) |row, *z| {
-                    z.* = 0;
-                    for (row, weights, scale) |x, w, s| z.* += x * w * s;
-                    peak = @max(peak, z.*);
-                }
-                var total: f64 = 0;
-                for (logits) |*z| {
-                    z.* = @exp(z.* - peak);
-                    total += z.*;
-                }
-                for (rows, logits, group.first..) |row, z, i| {
-                    const d = z / total - @as(f64, @floatFromInt(@intFromBool(i == group.gold)));
-                    for (&grad, row, scale) |*g, x, s| g.* += d * x * s;
-                }
-            }
-            for (&weights, grad) |*w, g| w.* -= 0.1 * (g / queries + 0.03 * w.*);
+        const features = try a.alloc(f32, self.rows.items.len * weights.len);
+        defer a.free(features);
+        for (self.rows.items, 0..) |row, i| {
+            for (row, scale, features[i * weights.len ..][0..weights.len]) |x, s, *v| v.* = @floatCast(x * s);
         }
+        const Listwise = struct {
+            groups: []const Group,
+            pub fn gradient(objective: @This(), scores: []f32) !f64 {
+                const prior: [2 * candidates.limit]f64 = @splat(0);
+                var loss: f64 = 0;
+                for (objective.groups) |g| {
+                    const list = scores[g.first..g.end];
+                    loss += try @import("gemmarilla_reranker.zig").gradient(prior[0..list.len], list, g.gold - g.first);
+                }
+                return loss;
+            }
+        };
+        try @import("gemmarilla_readout.zig").calibrate(a, features, &weights, null, Listwise{ .groups = self.groups.items }, .{
+            .steps = 200,
+            .rate = 0.1,
+            .regularization = 0.03,
+            .examples = self.groups.items.len,
+        });
         for (&weights, scale) |*w, s| w.* *= s;
         const ranker = candidates.Reranker{ .top_k = self.top_k, .weights = weights };
         try ranker.validate();
@@ -486,10 +507,10 @@ test "Gemmarilla listwise reranking learns second choice and checks conflicts ac
     var pool = candidates.Pool{ .top_k = 2, .docs = .{ &doc, &.{} } };
     var example = Example{ .question = "Who?", .documents = &.{"Ada Bob Zoe"}, .gold = .{ .document = 0, .start = 8, .end = 11 } };
     try set.add(a, example, pool, null);
-    try std.testing.expectError(error.NoRankableSpanLabels, set.fitRanker());
+    try std.testing.expectError(error.NoRankableSpanLabels, set.fitRanker(std.testing.allocator));
     example.gold = .{ .document = 0, .start = 4, .end = 7 };
     try set.add(a, example, pool, null);
-    const ranker = try set.fitRanker();
+    const ranker = try set.fitRanker(std.testing.allocator);
     for (&doc) |*p| p.rerank_score = try ranker.score(p.features);
     const verifier = copy.Verifier{ .schema = "antfly.gemmarilla.evidence.v2", .head_sha256 = "head", .weights = @splat(0), .intercept = 1, .threshold = 0, .reranker = ranker };
     const choice = (try copy.verifyPool(verifier, pool)).?;

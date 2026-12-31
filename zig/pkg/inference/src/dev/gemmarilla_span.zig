@@ -178,9 +178,11 @@ fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example
                 const target = try train.targets(tmp, &svc.sp, example, input, bounds);
                 const states = try loaded.device.?.states(&svc.enc.plan_cache, tmp, &loaded.head, input.features, input.counts);
                 defer svc.enc.cb.free(states);
-                var scores = try model.predict(tmp, states, input.ids.len + 1);
+                var tape = try model.forward(states, input.ids.len + 1, input.features);
+                defer tape.deinit();
+                var scores = try model.predict(tmp, &tape, input.ids.len + 1);
                 defer scores.deinit();
-                loss += try model.update(tmp, states, scores, target, lr);
+                loss += try model.update(tmp, &tape, scores, target, lr);
             },
         }
     }
@@ -217,9 +219,9 @@ fn pack(a: A, loaded: *const copy.Loaded, mode: Mode) ![]u8 {
     return bytes;
 }
 
-fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes: []const u8, samples: []const train.Sample, model: ?candidates.Reranker, contextual: ?neural.Weights) !void {
+fn save(scratch: A, a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes: []const u8, samples: []const train.Sample, model: ?candidates.Reranker, contextual: ?neural.Weights) !void {
     const hash = digest(bytes);
-    var verifier = try train.fit(samples, &hash);
+    var verifier = try train.fit(scratch, samples, &hash);
     if (model) |m| {
         verifier.schema = "antfly.gemmarilla.evidence.v2";
         verifier.reranker = m;
@@ -274,8 +276,8 @@ pub fn tune(a: A, io: std.Io, args: direct.Args) !void {
     const bytes = blk: {
         var full = if (opts.full) try Full.init(a, &svc.enc.cb, &loaded.head) else null;
         defer if (full) |*m| m.deinit();
-        var readout = if (!opts.full) try train.Readout.init(&svc.enc.cb, &loaded.head) else null;
-        defer if (readout) |m| m.deinit();
+        var readout = if (!opts.full) try train.Readout.init(a, &svc.enc.cb, &loaded.head) else null;
+        defer if (readout) |*m| m.deinit();
         const mode = if (full) |*m| Mode{ .full = m } else Mode{ .readout = &readout.? };
         for (0..opts.epochs) |epoch| {
             const loss = try pass(a, svc, mode, training, opts.lr);
@@ -297,7 +299,7 @@ pub fn tune(a: A, io: std.Io, args: direct.Args) !void {
         defer set.deinit(a);
         _ = try pass(a, svc, .{ .rank = &set }, training, opts.lr);
         std.debug.print("rank_queries={d} rank_candidates={d} top_k={d}\n", .{ set.groups.items.len, set.rows.items.len, k });
-        const linear = try set.fitRanker();
+        const linear = try set.fitRanker(a);
         if (opts.neural_ranker) contextual = try trainer.fit(a, tmp, &svc.enc.cb, &set, linear, opts.rank_epochs orelse 12, opts.rank_lr orelse 0.001);
         break :blk linear;
     } else null;
@@ -306,7 +308,7 @@ pub fn tune(a: A, io: std.Io, args: direct.Args) !void {
     var samples: std.ArrayList(train.Sample) = .empty;
     defer samples.deinit(a);
     _ = try pass(a, svc, .{ .calibrate = .{ .samples = &samples, .model = model, .network = network } }, calibration, opts.lr);
-    try save(tmp, io, args.rest[2], loaded, bytes, samples.items, model, contextual);
+    try save(a, tmp, io, args.rest[2], loaded, bytes, samples.items, model, contextual);
     std.debug.print("verifier_candidates={d} output={s}\n", .{ samples.items.len, args.rest[2] });
 }
 

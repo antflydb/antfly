@@ -16,6 +16,9 @@
 //! Both tuning modes own copies of the trainable parameters. The released
 //! reader remains immutable for evidence distillation.
 const std = @import("std");
+const ml = @import("ml").graph;
+const seeded = @import("../graph/seeded_training.zig");
+const Readout = @import("gemmarilla_readout.zig").Readout;
 const p = @import("../models/gemmarilla_projection.zig");
 const ops = @import("../ops/ops.zig");
 const CB = ops.ComputeBackend;
@@ -42,16 +45,73 @@ pub fn features(a: A, cache: *@import("../plan/root.zig").Cache, cb: *const CB, 
     return reader.readSlots(cache, cb, a, variant.config(), .{ .question = q, .documents = docs, .padding_mask = mask, .batch = 1, .num_documents = n });
 }
 
+pub fn upload(cb: *const CB, values: []const f32, shape: []const i32) !CT {
+    return cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = values, .shape = shape } }, .{});
+}
+
+pub fn parameterState(a: A, cb: *const CB, data: []const f32, shape: []const i32) !Param {
+    const value = try upload(cb, data, shape);
+    errdefer cb.free(value);
+    const zeros = try a.alloc(f32, data.len);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    const m = try upload(cb, zeros, shape);
+    errdefer cb.free(m);
+    return .{ .value = value, .m = m, .v = try upload(cb, zeros, shape), .count = data.len };
+}
+
+pub const ReductionDevice = @import("../ops/resident_program_ops.zig").CudaReduction.Device;
+
+pub fn prepare(cb: *const CB) !ReductionDevice {
+    if (cb.kind() != .cuda or cb.vtable.wraps) return error.CudaRequired;
+    const gpu: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    try gpu.enableResidentTrainingBlas();
+    try gpu.enableResidentTrainingMath();
+    return gpu.training_math.?.reductionDevice();
+}
+
+/// The objective supplies one cotangent after seeing the predictions. Only
+/// the explicitly bound trainable leaves get optimizer slots.
+pub fn compile(a: A, graph: *ml.Graph, output: ml.NodeId, wrt: []const ml.NodeId, reduction: ?ReductionDevice) !seeded.Session {
+    var builder = ml.Builder.init(graph);
+    const seed = try builder.parameter("__output_gradient", graph.node(output).output_shape);
+    return seeded.Session.init(a, graph, &.{.{ .output = output, .cotangent = seed }}, wrt, .{
+        .execution = if (reduction == null) .native else .resident_cuda,
+        .gradient = .{ .require_all_gradients = true },
+        .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = reduction, .cuda_row_warp_order = .descending } } },
+    });
+}
+
+pub fn differentiate(tape: *seeded.Tape, labels: []const u8, wrt: []const ml.NodeId, g: Gradient) !seeded.BackwardResult {
+    var decisions: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(labels, &decisions, .{});
+    try tape.sealDecisions(decisions);
+    var back = try tape.backward(tape.identity, decisions, g.loss, &.{g.dy}, null);
+    errdefer back.deinit(tape.cb);
+    if (!std.mem.eql(ml.NodeId, back.parameter_ids, wrt)) return error.InvalidGradientOrder;
+    return back;
+}
+
+pub fn backward(tape: *seeded.Tape, labels: []const u8, wrt: []const ml.NodeId, params: []const Param, step: *u32, g: Gradient, lr: f32) !f32 {
+    const cb = tape.cb;
+    const session = tape.session;
+    var back = try differentiate(tape, labels, wrt, g);
+    defer back.deinit(cb);
+    const norm = try updateParams(cb, params, back.gradients.outputs, step, g.scale, lr);
+    try session.advanceParameterEpoch();
+    return norm;
+}
+
 pub const Param = struct {
     value: CT,
     m: CT,
     v: CT,
     count: usize,
 
-    pub fn init(cb: *const CB, name: []const u8, count: usize, shape: []const i32) !Param {
+    pub fn init(a: A, cb: *const CB, name: []const u8, count: usize, shape: []const i32) !Param {
         const frozen = try cb.getWeight(name);
         defer cb.free(frozen);
-        const param = try zeroParam(cb, count, shape);
+        const param = try zeroParam(a, cb, count, shape);
         errdefer param.deinit(cb);
         try cb.trainingAccumulateF32(param.value, frozen, count, 1, true);
         return param;
@@ -75,14 +135,17 @@ pub const Projection = struct {
     cb: *const CB,
     step: u32 = 0,
 
-    pub fn init(cb: *const CB) !Projection {
-        if (cb.kind() != .cuda) return error.CudaRequired;
-        const w = try Param.init(cb, p.weight_name, p.weights, &.{ p.output, p.input });
+    readout: Readout,
+
+    pub fn init(a: A, cb: *const CB) !Projection {
+        const readout = try Readout.init(a, cb, .projection, p.input, p.output);
+        const w = try Param.init(a, cb, p.weight_name, p.weights, &.{ p.output, p.input });
         errdefer w.deinit(cb);
-        return .{ .cb = cb, .weight = w, .bias = try Param.init(cb, p.bias_name, p.output, &.{p.output}) };
+        return .{ .cb = cb, .weight = w, .readout = readout, .bias = try Param.init(a, cb, p.bias_name, p.output, &.{p.output}) };
     }
 
-    pub fn deinit(self: Projection) void {
+    pub fn deinit(self: *Projection) void {
+        self.readout.deinit();
         self.weight.deinit(self.cb);
         self.bias.deinit(self.cb);
     }
@@ -98,18 +161,12 @@ pub const Projection = struct {
         }
     }
 
-    pub fn project(self: Projection, x: CT) !CT {
-        return self.cb.linear(x, self.weight.value, self.bias.value, p.slots, p.input, p.output);
+    pub fn forward(self: *Projection, x: CT, rows: []const f32) !seeded.Tape {
+        return self.readout.forward(p.slots, x, self.weight.value, self.bias.value, null, rows, self.step);
     }
 
-    pub fn update(self: *Projection, x: CT, dy: CT, scale: f32, lr: f32) !f32 {
-        const cb = self.cb;
-        // Y = X W^T + b. Sum over slots for both gradients.
-        const dw = try cb.primDotGeneral(dy, x, &.{ p.slots, p.output }, &.{ p.slots, p.input }, &.{0}, &.{0}, &.{}, &.{});
-        defer cb.free(dw);
-        const db = try cb.primReduceSum(dy, &.{0}, &.{ p.slots, p.output });
-        defer cb.free(db);
-        return updateParams(cb, &.{ self.weight, self.bias }, &.{ dw, db }, &self.step, scale, lr);
+    pub fn update(self: *Projection, tape: *seeded.Tape, line: []const u8, g: Gradient, lr: f32) !f32 {
+        return self.readout.update(tape, line, &.{ self.weight, self.bias }, &self.step, g, lr);
     }
 
     pub fn encode(self: Projection, a: A, base: [64]u8) ![]u8 {
@@ -175,11 +232,12 @@ test "Gemmarilla projection CUDA backward and Adam match sparse analytic update"
     var gpu = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a);
     defer gpu.deinit();
     const cb = gpu.computeBackend();
-    const w = try zeroParam(&cb, p.weights, &.{ p.output, p.input });
+    const w = try zeroParam(a, &cb, p.weights, &.{ p.output, p.input });
     defer w.deinit(&cb);
-    const b = try zeroParam(&cb, p.output, &.{p.output});
+    const b = try zeroParam(a, &cb, p.output, &.{p.output});
     defer b.deinit(&cb);
-    var model = Projection{ .cb = &cb, .weight = w, .bias = b };
+    var model = Projection{ .cb = &cb, .weight = w, .bias = b, .readout = try Readout.init(a, &cb, .projection, p.input, p.output) };
+    defer model.readout.deinit();
     const rows = try a.alloc(f32, p.slots * p.input);
     defer a.free(rows);
     @memset(rows, 0);
@@ -194,7 +252,9 @@ test "Gemmarilla projection CUDA backward and Adam match sparse analytic update"
     defer cb.free(x);
     const dy = try cb.fromFloat32Shape(grads, &.{ p.slots, p.output });
     defer cb.free(dy);
-    const norm = try model.update(x, dy, 0.125, 0.001);
+    var tape = try model.forward(x, rows);
+    defer tape.deinit();
+    const norm = try model.update(&tape, "sparse", .{ .loss = 1, .dy = dy, .scale = 0.125 }, 0.001);
     try std.testing.expectApproxEqAbs(@sqrt(@as(f32, 41)) / 8, norm, 1e-5);
     const updated = try cb.toFloat32(w.value, a);
     defer a.free(updated);
@@ -206,10 +266,16 @@ test "Gemmarilla projection CUDA backward and Adam match sparse analytic update"
     try std.testing.expectApproxEqAbs(0.001, biases[7], 1e-6);
 }
 
-pub fn zeroParam(cb: *const CB, count: usize, shape: []const i32) !Param {
-    const value = try cb.trainingZeroF32(count, shape);
-    errdefer cb.free(value);
-    const m = try cb.trainingZeroF32(count, shape);
-    errdefer cb.free(m);
-    return .{ .value = value, .m = m, .v = try cb.trainingZeroF32(count, shape), .count = count };
+pub fn residentZeros(a: A, cb: *const CB, count: usize, shape: []const i32) !CT {
+    const data = try a.alloc(f32, count);
+    defer a.free(data);
+    @memset(data, 0);
+    return upload(cb, data, shape);
+}
+
+pub fn zeroParam(a: A, cb: *const CB, count: usize, shape: []const i32) !Param {
+    const data = try a.alloc(f32, count);
+    defer a.free(data);
+    @memset(data, 0);
+    return parameterState(a, cb, data, shape);
 }

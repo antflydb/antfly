@@ -23,7 +23,8 @@ const net = @import("../pipelines/gemmarilla_reranker.zig");
 const candidates = @import("../pipelines/gemmarilla_candidates.zig");
 const units = net.units;
 const CB = ops.ComputeBackend;
-const CT = ops.CT;
+const Readout = @import("gemmarilla_readout.zig").Readout;
+const Tape = @import("../graph/seeded_training.zig").Tape;
 const A = std.mem.Allocator;
 
 fn initialize(a: A, cb: *const CB, width: usize) !train.Param {
@@ -33,17 +34,12 @@ fn initialize(a: A, cb: *const CB, width: usize) !train.Param {
     const scale = @sqrt(3 / @as(f32, @floatFromInt(width)));
     for (values) |*x| x.* = (prng.random().float(f32) * 2 - 1) * scale;
     const dims = [_]i32{ units, @intCast(width) };
-    const param = try train.zeroParam(cb, values.len, &dims);
-    errdefer param.deinit(cb);
-    const initial = try cb.fromFloat32Shape(values, &dims);
-    defer cb.free(initial);
-    try cb.trainingAccumulateF32(param.value, initial, values.len, 1, true);
-    return param;
+    return train.parameterState(a, cb, values, &dims);
 }
 
 /// The fixed linear ranker supplies a logit prior. Overwrite the neural
 /// corrections with d(loss)/d(correction), one softmax per question.
-fn gradient(prior: []const f64, deltas: []f32, gold: usize) !f64 {
+pub fn gradient(prior: []const f64, deltas: []f32, gold: usize) !f64 {
     if (gold >= prior.len or prior.len != deltas.len) return error.InvalidSpanLabel;
     var peak = -std.math.inf(f64);
     for (prior, deltas) |z, d| peak = @max(peak, z + d);
@@ -61,66 +57,68 @@ fn gradient(prior: []const f64, deltas: []f32, gold: usize) !f64 {
 const Trainer = struct {
     network: net.Network,
     params: [3]train.Param,
+    readout: Readout,
     step: u32 = 0,
 
     fn init(a: A, cb: *const CB, width: usize) !Trainer {
-        if (cb.kind() != .cuda) return error.CudaRequired;
+        const readout = try Readout.init(a, cb, .scorer, width, units);
         const input = try initialize(a, cb, width);
         errdefer input.deinit(cb);
-        const bias = try train.zeroParam(cb, units, &.{units});
+        const bias = try train.zeroParam(a, cb, units, &.{units});
         errdefer bias.deinit(cb);
         // Start exactly at the linear baseline.
-        const output = try train.zeroParam(cb, units, &.{ 1, units });
+        const output = try train.zeroParam(a, cb, units, &.{ 1, units });
         return .{
             .network = .{ .cb = cb, .width = width, .input = input.value, .bias = bias.value, .output = output.value },
+            .readout = readout,
             .params = .{ input, bias, output },
         };
     }
 
-    fn deinit(self: Trainer) void {
+    fn deinit(self: *Trainer) void {
+        self.readout.deinit();
         for (self.params) |p| p.deinit(self.network.cb);
     }
 
-    fn update(self: *Trainer, x: CT, activation: CT, grad: []const f32, queries: usize, lr: f32) !void {
+    fn forward(self: *Trainer, features: []const f32, rows: usize) !Tape {
+        const m = self.network;
+        return self.readout.forward(rows, null, m.input, m.bias, m.output, features, self.step);
+    }
+
+    fn logits(self: *const Trainer, a: A, tape: *const Tape, rows: usize) ![]f32 {
+        const scores = try self.network.cb.toFloat32(try tape.logits(0), a);
+        errdefer a.free(scores);
+        if (scores.len != rows) return error.InvalidSpanReranker;
+        for (scores) |score| if (!std.math.isFinite(score)) return error.NonfiniteGradient;
+        return scores;
+    }
+
+    fn update(self: *Trainer, tape: *Tape, grad: []const f32, loss: f64, queries: usize, lr: f32) !void {
         const cb = self.network.cb;
-        const n: i64 = @intCast(grad.len);
-        const dy = try cb.fromFloat32Shape(grad, &.{ @intCast(n), 1 });
+        const dy = try train.upload(cb, grad, &.{ @intCast(grad.len), 1 });
         defer cb.free(dy);
-        const dw2 = try cb.primDotGeneral(dy, activation, &.{ n, 1 }, &.{ n, units }, &.{0}, &.{0}, &.{}, &.{});
-        defer cb.free(dw2);
-        const dh = try cb.primDotGeneral(dy, self.network.output, &.{ n, 1 }, &.{ 1, units }, &.{1}, &.{0}, &.{}, &.{});
-        defer cb.free(dh);
-        // d tanh(z) = 1 - tanh(z)^2.
-        const square = try cb.multiply(activation, activation);
-        defer cb.free(square);
-        const product = try cb.multiply(dh, square);
-        defer cb.free(product);
-        const dz = try cb.primSubtract(dh, product);
-        defer cb.free(dz);
-        const dw1 = try cb.primDotGeneral(dz, x, &.{ n, units }, &.{ n, @intCast(self.network.width) }, &.{0}, &.{0}, &.{}, &.{});
-        defer cb.free(dw1);
-        const db = try cb.primReduceSum(dz, &.{0}, &.{ n, units });
-        defer cb.free(db);
-        _ = try train.updateParams(cb, &self.params, &.{ dw1, db, dw2 }, &self.step, 1 / @as(f32, @floatFromInt(queries)), lr);
+        const scale = 1 / @as(f32, @floatFromInt(queries));
+        _ = try self.readout.update(tape, std.mem.sliceAsBytes(grad), &self.params, &self.step, .{
+            .loss = @floatCast(loss * scale),
+            .dy = dy,
+            .scale = scale,
+        }, lr);
     }
 
     fn batch(self: *Trainer, a: A, inputs: []const f32, prior: []const f64, groups: []const RankTraining.Group, lr: f32) !f64 {
-        const cb = self.network.cb;
         const width = self.network.width;
         const first = groups[0].first;
         const end = groups[groups.len - 1].end;
         const rows = end - first;
-        const x = try cb.fromFloat32Shape(inputs[first * width .. end * width], &.{ @intCast(rows), @intCast(width) });
-        defer cb.free(x);
-        const activation = try self.network.activate(x, rows);
-        defer cb.free(activation);
-        const grad = try self.network.predict(a, activation, rows);
+        var tape = try self.forward(inputs[first * width .. end * width], rows);
+        defer tape.deinit();
+        const grad = try self.logits(a, &tape, rows);
         defer a.free(grad);
         var loss: f64 = 0;
         for (groups) |g| {
             loss += try gradient(prior[g.first..g.end], grad[g.first - first .. g.end - first], g.gold - g.first);
         }
-        try self.update(x, activation, grad, groups.len, lr);
+        try self.update(&tape, grad, loss, groups.len, lr);
         return loss;
     }
 
@@ -255,14 +253,13 @@ pub const EvidenceSet = struct {
             while (batches.next()) |labels| {
                 const rows = self.rows.items[start * width ..][0 .. labels.len * width];
                 start += labels.len;
-                const x = try cb.fromFloat32Shape(rows, &.{ @intCast(labels.len), @intCast(width) });
-                defer cb.free(x);
-                const act = try trainer.network.activate(x, labels.len);
-                defer cb.free(act);
-                const grad = try trainer.network.predict(a, act, labels.len);
+                var tape = try trainer.forward(rows, labels.len);
+                defer tape.deinit();
+                const grad = try trainer.logits(a, &tape, labels.len);
                 defer a.free(grad);
-                loss += try binaryGradient(grad, labels);
-                try trainer.update(x, act, grad, labels.len, 0.002);
+                const objective = try binaryGradient(grad, labels);
+                loss += objective;
+                try trainer.update(&tape, grad, objective, labels.len, 0.002);
             }
             if (epoch == 0 or epoch == 23) std.debug.print("verification_epoch={d} loss={d:.6}\n", .{ epoch + 1, loss / @as(f64, @floatFromInt(self.labels.items.len)) });
         }
@@ -270,7 +267,7 @@ pub const EvidenceSet = struct {
     }
 };
 
-fn binaryGradient(logits: []f32, labels: []const bool) !f64 {
+pub fn binaryGradient(logits: []f32, labels: []const bool) !f64 {
     if (logits.len != labels.len) return error.InvalidSpanLabel;
     var loss: f64 = 0;
     for (logits, labels) |*v, positive| {

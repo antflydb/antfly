@@ -52,6 +52,32 @@ For pooled generation use `--ask` and omit the head. For literal extraction with
 
 The CUDA path uses the EmbeddingGemma 2 BF16 encoder, the FP32 pooled reader, the FP32 span transformer when enabled, and the Gemma 4 decoder with F16 KV. The encoder uses separate cached plans for pooled vectors and token states. The span head reads back token states for normalization and rounding. Tokenization, retrieval ranking, span selection, the final acceptance decision and greedy token choice run on the host. Optional neural reranking and verification use the compute backend.
 
+### How training uses shared plans
+
+Gemmarilla uses the [inference plan](../../../../../docs/design/inference/plan-execution.md)
+for frozen features and serving. For trainable operations, the
+[training recorder](../../../../../docs/design/inference/training-graph.md)
+captures a differentiable forward through the same op interface. A
+`seeded.Session` compiles the forward and backward programs, retains the
+activations for one step and accepts the loss gradient at the output.
+
+| Training mode | Recorded operations | Objective |
+|---|---|---|
+| Reader projection | Final affine layer, including bias | Evidence or answer |
+| Full reader | Both blocks, slots, norms and projection | Evidence or answer |
+| Span readout | Boundary weights with frozen bias | Start and end positions |
+| Full span head | Contextualization and boundary readout | Start and end positions |
+| Neural ranker and verifier | Same two linear layers and tanh as serving | Listwise or binary |
+| Linear ranker and verifier | Native CPU affine layer | Listwise or binary |
+
+Each trainer keeps the current shape's session. A new document count,
+token count or candidate batch size can require a new graph. The projection
+always sees 16 slots. Inputs and weights are rebound on each step. The
+neural paths keep optimizer state on CUDA. The linear fits use FP32
+operations with FP64 normalization and coefficient updates. The trainer
+owns labels, loss reductions, clipping and update policy. Plan reuse
+does not imply CUDA graph replay.
+
 ### Fine-tune span extraction and fit an evidence verifier
 
 Use a local span bundle as `HEAD` and its matching EmbeddingGemma 2
@@ -390,11 +416,13 @@ prompt position. It uses the decoder's scaled text embeddings, replaces
 the placeholders with the 16 memory rows and uses pad IDs for their
 per-layer token lookup.
 
-The Gemma autodiff graph propagates the answer loss to the input embeddings.
-Only the gradients of the memory rows update the reader. The development
-path rebuilds the graph per example and transfers embeddings and input
-gradients through host memory. Budget for the decoder and its activation
-gradients. Check held-out answers before using an adapter in production.
+The frozen Gemma decoder uses a separate `CompiledTrainSession` with the
+CUDA graph executor. The trainer reuses the session while sequence length,
+answer length and counterfactual weight match. It binds prompt IDs, answer
+targets and optional rival indices at runtime. Only the 16 memory rows
+and their gradients cross between the reader and decoder through host
+memory. Budget for the decoder and its activation gradients. Check held-out
+answers before using an adapter in production.
 
 ### Train on counterfactual question pairs
 
