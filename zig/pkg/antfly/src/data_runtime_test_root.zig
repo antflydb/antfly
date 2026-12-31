@@ -8044,7 +8044,12 @@ const QuePaxaWorkHandoff = struct {
             defer journal.close();
             var log = try Log.create(a, &journal, cfg);
             defer log.deinit();
-            try candidate.publish(io, claim.dir);
+            const wal_dir = try stage.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+            defer wal_dir.close(io);
+            try candidate.publish(io, claim.dir, &.{
+                .journal = try voter_wal.JournalPin.capture(io, wal_dir, true),
+                .snapshot = try stage.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }),
+            });
             break :blk candidate;
         };
         try std.testing.expectError(error.ReplicaAlreadyParticipated, Replica.stageRaftImport(a, io, target.node, &target.machine, bundle));

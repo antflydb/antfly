@@ -17,13 +17,35 @@
 const std = @import("std");
 const protection = @import("../storage/replica_protection.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const voter_wal = @import("voter_wal.zig");
+
+fn journalKeyring() !?[]const u8 {
+    return wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING");
+}
 
 pub fn open(io: std.Io, path: [*:0]const u8, config: anytype, pending: bool) !wal.WAL {
-    return openWithPolicy(io, path, config, .wal, if (pending) .provision else .recover);
+    return openWithPolicy(io, path, config, .wal, if (pending) .provision else .recover, try journalKeyring());
+}
+
+/// A new selector candidate always has a fresh private WAL. Keep the
+/// directory open across provisioning, including when the storage owner
+/// accepts only a path, and pin exactly the enrollment it installed.
+pub fn openStaged(io: std.Io, dir: std.Io.Dir, path: [*:0]const u8, config: anytype, pin: *voter_wal.JournalPin) !wal.WAL {
+    const keyring = try journalKeyring();
+    try dir.createDir(io, voter_wal.wal_name, .default_dir);
+    const journal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+    defer journal.close(io);
+    const named = try std.Io.Dir.cwd().statFile(io, std.mem.span(path), .{ .follow_symlinks = false });
+    if (named.kind != .directory or named.inode != (try journal.stat(io)).inode) return error.SourceFileChanged;
+    var writer = try openWithPolicy(io, path, config, .wal, .provision, keyring);
+    errdefer writer.close();
+    pin.* = try voter_wal.JournalPin.capture(io, journal, keyring != null);
+    try pin.requireCurrent(io, dir);
+    return writer;
 }
 
 pub fn createArchive(io: std.Io, path: [*:0]const u8, config: anytype) !wal.WAL {
-    return openWithPolicy(io, path, config, .history, .provision);
+    return openWithPolicy(io, path, config, .history, .provision, try journalKeyring());
 }
 
 pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role) !wal.WAL {
@@ -31,7 +53,7 @@ pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime p
     // immutable legacy roots. A protected WAL is opened with its own scope.
     if (!try protection.Journal.isEnrolled(io, std.mem.span(path), .retained))
         return wal.WAL.open(path, journalOptions(purpose, .retained));
-    return openWithPolicy(io, path, config, purpose, .retained);
+    return openWithPolicy(io, path, config, purpose, .retained, try journalKeyring());
 }
 
 pub fn bindJournal(options: anytype, buffer: *protection.OwnerBuffer, config: anytype, comptime purpose: protection.QuePaxa.Role, keyring: []const u8, access: protection.Access) !void {
@@ -50,10 +72,10 @@ fn journalOptions(comptime purpose: protection.QuePaxa.Role, access: protection.
     return options;
 }
 
-fn openWithPolicy(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role, access: protection.Access) !wal.WAL {
+fn openWithPolicy(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role, access: protection.Access, keyring: ?[]const u8) !wal.WAL {
     var buffer: protection.OwnerBuffer = undefined;
     var options = journalOptions(purpose, access);
-    if (try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) |keyring_path| {
+    if (keyring) |keyring_path| {
         try bindJournal(&options, &buffer, config, purpose, keyring_path, access);
     } else if (access == .retained) return error.LsmDirectoryKeyRequired;
     if (access != .retained) _ = try protection.Journal.inspectWriter(io, std.mem.span(path), &options);

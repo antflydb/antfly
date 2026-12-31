@@ -674,22 +674,24 @@ pub fn Replica(comptime voters: usize) type {
             const path = try generation.walPath(a, options.root);
             defer a.free(path);
             const compaction = Peer.archiveCompaction(anchor, key);
+            var files: voter_wal.StagedFiles = undefined;
             {
-                var journal = try replica_wal.open(io, path.ptr, self.log.config, true);
+                var journal = try replica_wal.openStaged(io, dir, path.ptr, self.log.config, &files.journal);
                 defer journal.close();
                 const written = try self.log.writeCompactedVoter(a, &journal, compaction);
                 if (!std.meta.eql(written, cut)) return error.WrongPredecessorHistory;
                 try journal.sync(true);
             }
             {
+                try files.journal.requireCurrent(io, dir);
                 var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, .wal);
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
-                _ = try self.stageCompactionSnapshot(dir, &log, generation, key);
+                files.snapshot = try self.stageCompactionSnapshot(dir, &log, generation, key);
                 try self.verifyCompactedCheckpoint(dir, &log, generation);
             }
-            try generation.publishTracked(io, root, &publishing);
+            try generation.publishTracked(io, root, &files, &publishing);
         }
 
         fn verifyCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !void {
@@ -712,7 +714,7 @@ pub fn Replica(comptime voters: usize) type {
             generation: voter_wal.Generation,
             journal: wal.WAL,
             rewrite: Log.PreparedVoterRewrite,
-            snapshot_stat: std.Io.File.Stat,
+            files: voter_wal.StagedFiles,
             publishing: bool = false,
 
             pub fn deinit(self: *MountedCompaction) void {
@@ -725,7 +727,7 @@ pub fn Replica(comptime voters: usize) type {
             }
 
             pub fn requireSnapshotUnchanged(self: *const MountedCompaction) !void {
-                try self.source.requireStagedSnapshot(self.generation, self.snapshot_stat);
+                try self.source.requireStagedFiles(self.generation, &self.files);
             }
 
             /// Both routes have drained. Keep the already verified WAL and
@@ -737,12 +739,12 @@ pub fn Replica(comptime voters: usize) type {
                 const root = source.genesis.dir;
                 const dir = try self.generation.openDir(io, root);
                 errdefer dir.close(io);
-                try requireSnapshotIn(io, dir, self.snapshot_stat);
+                try self.files.requireCurrent(io, dir);
                 try self.rewrite.finish(&source.log);
                 var replacement = try source.openCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
                 defer if (replacement) |*cursor| cursor.deinit();
                 try self.journal.sync(true);
-                try self.generation.publishTracked(io, root, &self.publishing);
+                try self.generation.publishTracked(io, root, &self.files, &self.publishing);
 
                 std.mem.swap(wal.WAL, &source.journal, &self.journal);
                 source.log.exchangeVoterHistory(&self.rewrite.log);
@@ -972,10 +974,11 @@ pub fn Replica(comptime voters: usize) type {
             stage.* = .{
                 .source = self,
                 .generation = generation,
-                .journal = try replica_wal.open(io, path.ptr, self.log.config, true),
+                .journal = undefined,
                 .rewrite = undefined,
-                .snapshot_stat = undefined,
+                .files = undefined,
             };
+            stage.journal = try replica_wal.openStaged(io, dir, path.ptr, self.log.config, &stage.files.journal);
             errdefer stage.journal.close();
             stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
             errdefer stage.rewrite.deinit();
@@ -988,34 +991,22 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 try file.sync(io);
             }
-            stage.snapshot_stat = try self.stageCompactionSnapshot(dir, &stage.rewrite.log, generation, key);
+            stage.files.snapshot = try self.stageCompactionSnapshot(dir, &stage.rewrite.log, generation, key);
             return stage;
         }
 
-        fn requireSnapshotStat(expected: std.Io.File.Stat, actual: std.Io.File.Stat) !void {
-            if (actual.kind != .file or !snapshot_files.sameVersion(expected, actual)) return error.InvalidApplicationSnapshot;
-        }
-
-        fn requireSnapshotIn(io: std.Io, dir: std.Io.Dir, expected: std.Io.File.Stat) !void {
-            const actual = dir.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return error.InvalidApplicationSnapshot,
-                else => return err,
-            };
-            try requireSnapshotStat(expected, actual);
-        }
-
-        fn requireStagedSnapshot(self: *const Self, generation: voter_wal.Generation, expected: std.Io.File.Stat) !void {
+        fn requireStagedFiles(self: *const Self, generation: voter_wal.Generation, files: *const voter_wal.StagedFiles) !void {
             const io = self.genesis.io;
             const dir = try generation.openDir(io, self.genesis.dir);
             defer dir.close(io);
-            try requireSnapshotIn(io, dir, expected);
+            try files.requireCurrent(io, dir);
         }
 
         fn stageCompactionSnapshot(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !std.Io.File.Stat {
             const io = self.genesis.io;
-            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+            const published = try snapshot_files.Published.openFile(io, dir, voter_wal.snapshot_name, null, error.InvalidApplicationSnapshot);
+            const file = published.file;
             defer file.close(io);
-            const verified = try file.stat(io);
             const image = try self.checkedVoterSnapshot(io, file, log, generation, key);
             const Results = @import("../quepaxa/results.zig").Results;
             const results = self.checkpoint.results.?;
@@ -1027,8 +1018,8 @@ pub fn Replica(comptime voters: usize) type {
                     try Results.stageArchive(log, image.cut.index, io, dir, file, image.results_offset, image.results_len, image.results_encoding, self.results.observer());
                 }
             }
-            try requireSnapshotStat(verified, try file.stat(io));
-            return verified;
+            try published.requireCurrent(io, dir);
+            return published.before;
         }
 
         fn discardGeneration(self: *Self, generation: voter_wal.Generation) void {
@@ -1044,7 +1035,7 @@ pub fn Replica(comptime voters: usize) type {
             pinned: Log.VoterRewrite,
             journal: wal.WAL,
             log: Log,
-            snapshot_stat: std.Io.File.Stat,
+            files: voter_wal.StagedFiles,
             publishing: bool = false,
 
             pub fn deinit(self: *MountedSnapshotCatchUp) void {
@@ -1065,7 +1056,7 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 // The checked package can wait for a later reconcile pass.
                 // Keep a working voter mounted if the stage changed meanwhile.
-                try source.requireStagedSnapshot(self.generation, self.snapshot_stat);
+                try source.requireStagedFiles(self.generation, &self.files);
                 return true;
             }
 
@@ -1075,8 +1066,7 @@ pub fn Replica(comptime voters: usize) type {
                 const source = self.source;
                 if (source.registration != null) return error.ReplicaStillServing;
                 if (!try self.pinned.finishCatchUp(&source.log, &self.log)) return;
-                try source.requireStagedSnapshot(self.generation, self.snapshot_stat);
-                try self.generation.publishTracked(source.genesis.io, source.genesis.dir, &self.publishing);
+                try self.generation.publishTracked(source.genesis.io, source.genesis.dir, &self.files, &self.publishing);
             }
         };
 
@@ -1124,7 +1114,7 @@ pub fn Replica(comptime voters: usize) type {
             candidate.generation = generation;
             candidate.pinned = pinned;
             candidate.publishing = false;
-            candidate.journal = try replica_wal.open(io, path.ptr, self.log.config, true);
+            candidate.journal = try replica_wal.openStaged(io, dir, path.ptr, self.log.config, &candidate.files.journal);
             errdefer candidate.journal.close();
             var history = donor.history.stream();
             defer history.deinit(a);
@@ -1138,7 +1128,7 @@ pub fn Replica(comptime voters: usize) type {
             const Results = @import("../quepaxa/results.zig").Results;
             try Results.verifySnapshotFile(&candidate.log, image.cut.index, io, package.file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
             try package.requireCurrent(io, dir);
-            candidate.snapshot_stat = package.before;
+            candidate.files.snapshot = package.before;
             // Provision only the private cursor. Startup installs the native
             // projection after the generation selector is durable.
             var checkpoint = try Checkpoint.openWithResults(io, dir, &candidate.log, self.machine.stateMachine(), .create, self.results.observer());

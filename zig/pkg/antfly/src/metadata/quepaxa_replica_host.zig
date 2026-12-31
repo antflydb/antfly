@@ -442,15 +442,17 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             }
             // Verify the staged file before it can replace the recovery root.
             var verified = try self.loadCatalogCheckpoint(dir, generation, key);
+            var files: voter_wal.StagedFiles = .{ .snapshot = verified.verified_stat, .journal = undefined };
             const source = verified.source.retain();
             defer source.release();
             verified.deinit();
             const path = try generation.walPath(self.a, root);
             defer if (!installed) self.a.free(path);
-            var candidate = try replica_wal.open(io, path.ptr, cfg, true);
+            var candidate = try replica_wal.openStaged(io, dir, path.ptr, cfg, &files.journal);
             defer candidate.close();
             var rewrite = try pinned.prepare(self.a, &candidate, .{ .snapshot = anchor, .key = signing_key });
             defer rewrite.deinit();
+            try files.requireCurrent(io, dir);
             try peer.beginMaintenanceDrain();
             defer peer.endMaintenanceDrain();
 
@@ -460,17 +462,17 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
             try candidate.sync(true);
-            try self.publishLiveGenerationLocked(&publishing, generation, dir, source, path, &candidate, &rewrite.log, null);
+            try self.publishLiveGenerationLocked(&publishing, generation, &files, dir, source, path, &candidate, &rewrite.log, null);
             installed = true;
             return true;
         }
 
         const ProjectionInstall = struct { bytes: []const u8, prior: ?[32]u8 };
 
-        fn publishLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, dir: std.Io.Dir, source: *metadata_snapshot.SnapshotFile, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
+        fn publishLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, files: *const voter_wal.StagedFiles, dir: std.Io.Dir, source: *metadata_snapshot.SnapshotFile, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
             // Rename or projection application may already be durable when
             // an operation fails. Keep both generations and stop voting.
-            self.selectLiveGenerationLocked(publishing, generation, projection, replacement) catch |err| {
+            self.selectLiveGenerationLocked(publishing, generation, files, projection, replacement) catch |err| {
                 // No selector replacement or projection change was attempted.
                 // The worker can release the private stage and retry later.
                 if (!publishing.*) return err;
@@ -488,8 +490,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.selectCatalogSnapshot(dir, source);
         }
 
-        fn selectLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, projection: ?ProjectionInstall, replacement: *Log) !void {
-            try generation.publishTracked(self.genesis.io, self.genesis.dir, publishing);
+        fn selectLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, files: *const voter_wal.StagedFiles, projection: ?ProjectionInstall, replacement: *Log) !void {
+            try generation.publishTracked(self.genesis.io, self.genesis.dir, files, publishing);
             if (projection) |input| {
                 const cfg = self.log.config;
                 try self.store.installQuePaxaSnapshot(self.a, cfg.group, generation.snapshot.index, input.bytes, input.prior, generation.snapshot.hash);
@@ -574,7 +576,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             };
             const path = try generation.walPath(self.a, root);
             defer if (!installed) self.a.free(path);
-            var candidate = try replica_wal.open(io, path.ptr, cfg, true);
+            var files: voter_wal.StagedFiles = .{ .snapshot = image.verified_stat, .journal = undefined };
+            var candidate = try replica_wal.openStaged(io, dir, path.ptr, cfg, &files.journal);
             defer candidate.close();
             var history = donor.history.stream();
             defer history.deinit(self.a);
@@ -588,7 +591,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (!try pinned.finishCatchUp(&self.log, &replacement)) return false;
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
-            try self.publishLiveGenerationLocked(&publishing, generation, dir, image.source, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
+            try self.publishLiveGenerationLocked(&publishing, generation, &files, dir, image.source, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
             installed = true;
             return true;
         }
@@ -654,8 +657,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const path = try generation.walPath(self.a, root);
             defer self.a.free(path);
             const compaction: Log.Compaction = .{ .snapshot = anchor, .key = cfg.peerKey(key) };
+            var files: voter_wal.StagedFiles = .{ .snapshot = snapshot.verified_stat, .journal = undefined };
             {
-                var candidate = try replica_wal.open(io, path.ptr, cfg, true);
+                var candidate = try replica_wal.openStaged(io, dir, path.ptr, cfg, &files.journal);
                 defer candidate.close();
                 if (donor) |source| {
                     var history = source.history.stream();
@@ -668,13 +672,14 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 try candidate.sync(true);
             }
             {
+                try files.requireCurrent(io, dir);
                 var candidate = try replica_wal.readRetained(io, path.ptr, cfg, .wal);
                 defer candidate.close();
                 var recovered = try Log.recoverCompactedVoter(self.a, &candidate, cfg, cut, compaction);
                 defer recovered.deinit();
                 try recovered.confirmCompactedApplication(anchor);
             }
-            try generation.publishTracked(io, root_dir, &publishing);
+            try generation.publishTracked(io, root_dir, &files, &publishing);
             return generation;
         }
 

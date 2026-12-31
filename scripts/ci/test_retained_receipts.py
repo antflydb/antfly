@@ -330,8 +330,19 @@ class RetainedReceipts(unittest.TestCase):
             compact.index("verified.source.retain()"),
             compact.index("verified.deinit()"),
         )
+        donor = function_flow(host, "installLiveDonor")
+        self.assertLess(
+            donor.index(".snapshot=image.verified_stat"),
+            donor.index("generation,&files,dir,image.source,"),
+        )
+        self.assertIn("generation,&files,dir,source,", compact)
+        self.assertLess(
+            publish.index("selectLiveGenerationLocked(publishing,generation,files,"),
+            publish.index("exchangeVoterHistory("),
+        )
+        select = function_flow(host, "selectLiveGenerationLocked")
         self.assertIn(
-            "generation,dir,image.source,", function_flow(host, "installLiveDonor")
+            "generation.publishTracked(self.genesis.io,self.genesis.dir,files,", select
         )
         inventory = function_flow(host, "catalogSnapshotEnvelopes")
         self.assertIn("receipts[0]=file.envelope", inventory)
@@ -347,6 +358,32 @@ class RetainedReceipts(unittest.TestCase):
         self.assertIn(
             "transfer.close(", function_flow(peer, "pruneVoterSnapshotTransfers")
         )
+
+    def test_quepaxa_publication_rechecks_the_original_wal_and_snapshot_pair(self):
+        data = (SERVER / "data/quepaxa_replica.zig").read_text()
+        host = (SERVER / "metadata/quepaxa_replica_host.zig").read_text()
+        for source, method, pin in (
+            (data, "compactOfflineWithImage", "files"),
+            (data, "stageMountedCompaction", "stage.files"),
+            (data, "prepareSnapshotCatchUp", "candidate.files"),
+            (host, "compactLiveCatalog", "files"),
+            (host, "installLiveDonor", "files"),
+            (host, "writeCatalogGeneration", "files"),
+        ):
+            with self.subTest(method=method):
+                stage = function_flow(source, method)
+                self.assertIn("replica_wal.openStaged(", stage)
+                self.assertIn(f"&{pin}.journal)", stage)
+                if source is data:
+                    self.assertIn(f"{pin}.snapshot=", stage)
+                else:
+                    self.assertIn(".verified_stat", stage)
+        wal = (SERVER / "quepaxa/voter_wal.zig").read_text()
+        publish = function_flow(wal, "publishTracked")
+        recheck = publish.index("tryfiles.requireCurrent(io,selected)")
+        self.assertLess(publish.rindex("syncDirectoryHandlePortable("), recheck)
+        self.assertLess(recheck, publish.index("snapshot_files.replaceControl("))
+        self.assertNotIn("JournalPin.capture(", publish)
 
     def test_native_repository_registers_only_authenticated_streams(self):
         codec = (ROOT / "antfly-embedded/src/storage/encrypted_backup.zig").read_text()

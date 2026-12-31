@@ -19,6 +19,7 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const protected = @import("../raft/storage/snapshot_payload_encryption.zig");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 pub const SnapshotFile = @import("../storage/retained_receipt.zig").SnapshotFile;
 pub const FileReceipt = protected.FileReceipt;
 
@@ -96,6 +97,7 @@ pub const Snapshot = struct {
 
     pub const FileImage = struct {
         source: *SnapshotFile,
+        verified_stat: std.Io.File.Stat,
         storage: union(enum) {
             mapped: std.Io.File.MemoryMap,
             decrypted: []u8,
@@ -124,9 +126,10 @@ pub const Snapshot = struct {
 
     pub fn openGeneration(a: A, io: std.Io, dir: std.Io.Dir, name: []const u8, group: u64, index: u64, epoch: u64, key: [32]u8, limit: u64, policy: ?protected.Config) !FileImage {
         const config = policy orelse return openFile(a, io, dir, name, group, key, limit);
-        const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+        const published = try snapshot_files.Published.openFile(io, dir, name, null, error.InvalidMetadataSnapshot);
+        const file = published.file;
         errdefer file.close(io);
-        if (try file.length(io) > limit) return error.SnapshotTooLarge;
+        if (published.before.size > limit) return error.SnapshotTooLarge;
         var opened = try protected.Open.init(a, file, io, index, epoch, config);
         defer opened.deinit();
         const receipt = opened.h.receipt;
@@ -141,8 +144,10 @@ pub const Snapshot = struct {
         defer a.free(app);
         const snapshot = try open(bytes, group, key);
         if (snapshot.index != index) return error.InvalidMetadataSnapshot;
+        try published.requireCurrent(io, dir);
         return .{
             .source = try SnapshotFile.verified(a, io, file, opened.envelope),
+            .verified_stat = published.before,
             .storage = .{ .decrypted = bytes },
             .snapshot = snapshot,
         };
@@ -151,9 +156,10 @@ pub const Snapshot = struct {
     /// The generation owns the immutable checkpoint file. Borrow the bytes
     /// for authentication and application without a second heap image.
     pub fn openFile(a: A, io: std.Io, dir: std.Io.Dir, name: []const u8, group: u64, key: [32]u8, limit: u64) !FileImage {
-        const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+        const published = try snapshot_files.Published.openFile(io, dir, name, null, error.InvalidMetadataSnapshot);
+        const file = published.file;
         errdefer file.close(io);
-        const len = try file.length(io);
+        const len = published.before.size;
         if (len > limit) return error.SnapshotTooLarge;
         if (len <= footer_size) return error.InvalidMetadataSnapshot;
         var mapping = try file.createMemoryMap(io, .{
@@ -163,8 +169,10 @@ pub const Snapshot = struct {
         });
         errdefer mapping.destroy(io);
         const snapshot = try open(mapping.memory, group, key);
+        try published.requireCurrent(io, dir);
         return .{
             .source = try SnapshotFile.verified(a, io, file, null),
+            .verified_stat = published.before,
             .storage = .{ .mapped = mapping },
             .snapshot = snapshot,
         };
