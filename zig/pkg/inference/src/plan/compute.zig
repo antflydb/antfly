@@ -3691,6 +3691,16 @@ fn hashSlice(hasher: *std.hash.Wyhash, slice: anytype) void {
 }
 
 /// Replace wrapped tensors in a backend result with plan handles.
+/// A backend that returns one of an entry's tensor operands as its result
+/// consumed that operand (`subtractConsumeLeft` and the other consume
+/// entries on native): the result now owns the tensor, so the operand's
+/// handle must not free it when the caller frees the operand.
+fn donated(inputs: []const *Handle, result: CT) void {
+    for (inputs) |handle| {
+        if (handle.inner == result and !handle.persistent) handle.external = true;
+    }
+}
+
 fn wrapResult(self: *PlanCompute, comptime T: type, value: T) !T {
     if (T == CT) {
         const handle = try self.newHandle();
@@ -3819,6 +3829,15 @@ fn Wrapper(comptime op: Op) type {
             if (!settled) self.eager_by_op[@backingInt(op)] += 1;
             const raw = @call(.auto, innerFn(self), call_args);
             const value = if (fallible) try raw else raw;
+            if (comptime Payload(R) == CT or Payload(R) == ?CT) {
+                const tensor: ?CT = value;
+                if (tensor) |result| inline for (1..info.param_types.len) |i| {
+                    if (comptime P(i) == CT) {
+                        const operand = PlanCompute.handleOf(args[i]) catch null;
+                        if (operand) |handle| donated(&.{handle}, result);
+                    }
+                };
+            }
             const wrapped = wrapResult(self, Payload(R), value) catch |err| {
                 if (fallible) return err;
                 self.deferred_error = err;
@@ -3860,6 +3879,7 @@ fn Wrapper(comptime op: Op) type {
                 return error.PlanDiverged;
             } else result;
             if (comptime @TypeOf(value) == CT) {
+                donated(node.inputs, value);
                 node.out.inner = value;
                 return;
             }
