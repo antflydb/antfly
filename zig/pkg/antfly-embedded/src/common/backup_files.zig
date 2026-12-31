@@ -1595,7 +1595,11 @@ pub const IndexedUse = union(enum) {
         cancellation: Publication.CancellationToken = .none,
     },
     /// The caller holds the shared lock through deinit.
-    restore_locked: struct { path: []const u8, expected: ?codec.IndexedFile.CiphertextIdentity },
+    restore_locked: struct {
+        path: []const u8,
+        expected: ?codec.IndexedFile.CiphertextIdentity,
+        cancellation: Publication.CancellationToken,
+    },
     inspect_locked: struct { path: []const u8, cancellation: @import("antfly_cancellation").CancellationToken },
 };
 
@@ -1612,11 +1616,12 @@ pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key };
     var view = switch (use) {
         .portable_import => |options| try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain, options.expected, options.cancellation),
-        .restore_locked => |options| try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, .none, options.expected),
+        .restore_locked => |options| try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation, options.expected),
         .inspect_locked => |options| try codec.IndexedFile.initForKeyInspection(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation),
     };
     errdefer view.deinit();
     view.binding = binding;
+    if (use == .restore_locked) view.import_cancellation = use.restore_locked.cancellation;
     try view.checkUnchanged();
     return view;
 }

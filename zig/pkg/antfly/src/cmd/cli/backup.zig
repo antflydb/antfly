@@ -355,6 +355,7 @@ fn validateInspectArgs(opts: InspectArgs) !void {
 
 const RestoreArgs = struct {
     stage_only: bool = false,
+    deadline_ms: ?u64 = null,
     table_manifest_sha256: ?[]const u8 = null,
     source_sha256: ?[32]u8 = null,
     job_id: ?[]const u8 = null,
@@ -635,6 +636,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     if (opts.job_id == null and opts.connection == null) cli.argumentError("--connection is required", .{});
     validateRestoreArgs(opts) catch |err| switch (err) {
         error.InvalidRestoreStage => cli.argumentError("--stage-only requires --input and cannot submit or wait for a restore job", .{}),
+        error.RestoreInputDeadlineRequiresInput => cli.argumentError("--deadline-ms bounds staging for --input only", .{}),
         error.InvalidTableManifestDigest => cli.argumentError("--table-manifest-sha256 requires a single independent --backup-id and 64 lowercase hexadecimal characters", .{}),
         error.ArchiveInputRequired => cli.argumentError("--source-sha256 requires an AFB or AFE archive with --input", .{}),
         error.RestoreJobLookupConflict => cli.argumentError("--job-id cannot be combined with restore submission options", .{}),
@@ -660,6 +662,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     if (opts.input_path) |input| {
         if (opts.tables_str != null) cli.argumentError("--input restore supports exactly one --table", .{});
         const tbl = opts.table_name orelse cli.argumentError("--table is required with --input", .{});
+        const budget = try encrypted.LocalBudget.init(io, opts.deadline_ms);
         const location = try restoreInputLocationAlloc(allocator, input, opts);
         defer allocator.free(location);
         var plan = try prepareInputRestorePlanWithOptions(allocator, input, tbl, opts.backup_id, location, connection, .{
@@ -667,8 +670,11 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
             .archive_keyring = opts.keyring,
             .source_sha256 = opts.source_sha256,
             .replay_manifest = opts.stage_only and opts.source_sha256 != null,
+            .cancellation = budget.token(),
         });
         defer plan.deinit(allocator);
+        // Publication is durable. From here the receipt and any submitted job
+        // must remain observable even if the staging budget has expired.
         const pin = std.fmt.bytesToHex(plan.staged.table_manifest_sha256, .lower);
         if (opts.stage_only) {
             const receipt = try std.json.Stringify.valueAlloc(allocator, .{
@@ -844,6 +850,9 @@ fn parseRestoreArgs(args: *std.process.Args.Iterator) !RestoreArgs {
         } else if (std.mem.eql(u8, arg, "--stage-only")) {
             if (out.stage_only) return error.DuplicateArgument;
             out.stage_only = true;
+        } else if (std.mem.eql(u8, arg, "--deadline-ms")) {
+            if (out.deadline_ms != null) return error.DuplicateArgument;
+            out.deadline_ms = try encrypted.LocalBudget.parseMillis(try nextRequired(args));
         } else if (std.mem.eql(u8, arg, "--table-manifest-sha256")) {
             if (out.table_manifest_sha256 != null) return error.DuplicateArgument;
             out.table_manifest_sha256 = try nextRequired(args);
@@ -906,6 +915,7 @@ fn validateBackupCursor(cursor: []const u8) !void {
 }
 
 fn validateRestoreArgs(opts: RestoreArgs) !void {
+    if (opts.deadline_ms != null and opts.input_path == null) return error.RestoreInputDeadlineRequiresInput;
     if (opts.stage_only and (opts.input_path == null or opts.job_id != null or opts.wait or
         opts.idempotency_key != null or opts.destination_primary_key_policy_id != null))
         return error.InvalidRestoreStage;
@@ -1013,12 +1023,14 @@ pub const restore_usage =
     \\  antfly restore --job-id <id> [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --table <name> --backup-id <id> --connection <id> --location <uri> [--destination-primary-key-policy-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--mode <mode>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
-    \\  antfly restore --input FILE --table NAME --connection ID --location URI --stage-only [--keyring FILE] [--source-sha256 HEX]
+    \\  antfly restore --input FILE --table NAME --connection ID --location URI --stage-only [--keyring FILE] [--source-sha256 HEX] [--deadline-ms MS]
     \\  antfly restore --backup-id ID --table NAME --connection ID --location URI --table-manifest-sha256 HEX [--idempotency-key KEY]
-    \\  antfly restore --input <db.aflite|backup.afb|backup.afb2|backup.afe> [--source-sha256 HEX] [--keyring FILE] [--staging-dir DIR] --table <name> --connection <id> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
+    \\  antfly restore --input <db.aflite|backup.afb|backup.afb2|backup.afe> [--source-sha256 HEX] [--keyring FILE] [--staging-dir DIR] [--deadline-ms MS] --table <name> --connection <id> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\
     \\notes:
     \\  --job-id reads an existing restore without submitting a new request.
+    \\  --deadline-ms limits client-side input staging through manifest publication.
+    \\  --wait-timeout separately limits job lookup and polling in seconds.
     \\  If waiting fails after admission, the known job is printed before exit.
     \\  `--input` auto-detects AFB1 portable, AFB2 portable, or AFB2 native.
     \\  Native input must be a self-contained full bundle.
@@ -1165,6 +1177,44 @@ test "restore afb2 input is accepted and requires explicit shared staging" {
     try std.testing.expectError(error.RestoreLocationRequired, validateRestoreArgs(opts));
 
     try std.testing.expectError(error.RestoreInputLocationRequired, restoreInputLocationAlloc(allocator, opts.input_path.?, opts));
+}
+
+test "restore input deadline is positive and independent of job polling" {
+    const argv = [_][*:0]const u8{ "--input", "input.afe", "--keyring", "keys", "--table", "docs", "--connection", "shared", "--location", "file:///repo", "--deadline-ms", "250", "--wait", "--wait-timeout", "3" };
+    var args = std.process.Args.Iterator.init(.{ .vector = &argv });
+    const opts = try parseRestoreArgs(&args);
+    try validateRestoreArgs(opts);
+    try std.testing.expectEqual(@as(u64, 250), opts.deadline_ms.?);
+    try std.testing.expectEqual(@as(u64, 3000), opts.wait_timeout_ms);
+    try std.testing.expectError(error.RestoreInputDeadlineRequiresInput, validateRestoreArgs(.{ .deadline_ms = 250, .job_id = "123" }));
+    try std.testing.expectError(error.RestoreInputDeadlineRequiresInput, validateRestoreArgs(.{ .deadline_ms = 250, .backup_id = "snapshot" }));
+    const duplicate = [_][*:0]const u8{ "--deadline-ms", "1", "--deadline-ms", "2" };
+    var repeated = std.process.Args.Iterator.init(.{ .vector = &duplicate });
+    try std.testing.expectError(error.DuplicateArgument, parseRestoreArgs(&repeated));
+    const zero = [_][*:0]const u8{ "--deadline-ms", "0" };
+    var invalid = std.process.Args.Iterator.init(.{ .vector = &zero });
+    try std.testing.expectError(error.InvalidArguments, parseRestoreArgs(&invalid));
+    try validateRestoreArgs(.{ .stage_only = true, .input_path = "input.aflite", .table_name = "docs", .location_explicit = true, .deadline_ms = 1 });
+}
+
+test "restore input staging checkpoint preserves cancellation and deadline status across the private bridge" {
+    const Probe = struct {
+        failure: ?anyerror = null,
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.failure) |err| return err;
+        }
+    };
+    var probe: Probe = .{};
+    const options: lite_restore_staging.StageOptions = .{ .cancellation = .{ .ptr = &probe, .check_fn = Probe.check } };
+    const bridge = lite_restore_staging.StageCheckpoint.fromToken(&options.cancellation);
+    const token = bridge.token();
+    try token.check();
+    probe.failure = error.DeadlineExceeded;
+    try std.testing.expectError(error.DeadlineExceeded, token.check());
+    probe.failure = error.Canceled;
+    try std.testing.expectError(error.Canceled, token.check());
+    try std.testing.expectError(error.Canceled, prepareInputRestorePlanWithOptions(std.testing.allocator, "absent.afe", "docs", null, "file:///unused", "shared", options));
 }
 
 test "restore cli parser accepts help flag" {

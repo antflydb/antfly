@@ -17579,8 +17579,8 @@ class DatabaseFilePolicy(unittest.TestCase):
                 ("writePublicationMarker", "createFilePortable"): 1,
                 ("writeCleanupIntent", "createFilePortable"): 1,
                 ("deleteRetiredGenerationPaths", "createFile"): 1,
-                ("syncTreePortable", "openFileAbsolute"): 1,
-                ("syncTreePortable", "openFile"): 1,
+                ("syncTreePortableWithCancellation", "openFileAbsolute"): 1,
+                ("syncTreePortableWithCancellation", "openFile"): 1,
             },
             "managed_primary_transfer.zig": {
                 ("readControl", "openFile"): 1,

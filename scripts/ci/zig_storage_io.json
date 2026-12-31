@@ -245,7 +245,7 @@
     ["writePublicationMarker", "createFilePortable", "writer", "rename"],
     ["writeCleanupIntent", "createFilePortable", "writer", "rename"],
     ["deleteRetiredGenerationPaths", "createFile"],
-    ["syncTreePortable", "openFileAbsolute", "openFile"],
+    ["syncTreePortableWithCancellation", "openFileAbsolute", "openFile"],
     ["publishPreparedWithIo", "renamePreserve", "rename"],
     ["rollbackPublicationWithIo", "rename"],
     ["rollbackPreparedPublishedGeneration", "rename"],
