@@ -12200,37 +12200,38 @@ test "Gemma resident embeddings retain CUDA-supported quantized formats" {
     try std.testing.expect(!shouldKeepResidentGptEmbeddingQuantizedOnly(llama_cfg, .{ .known = .Q6_K }));
 }
 
-test "Qwen3 resident quantized-only policy covers Q8 embedding projections and reranker head" {
-    const config: gpt_mod.Config = .{ .family = .qwen3 };
-    const q8: gguf_mod.tensor_types.TensorType = .{ .known = .Q8_0 };
-    try std.testing.expect(shouldKeepResidentGptEmbeddingQuantizedOnly(config, q8));
-    try std.testing.expect(!shouldKeepResidentGptEmbeddingQuantizedOnly(config, .{ .known = .Q4_K }));
-    for ([_][]const u8{
-        "model.embed_tokens.weight",
-        "lm_head.weight",
-        "cls.output.weight",
-        "model.layers.0.self_attn.q_proj.weight",
-        "model.layers.0.self_attn.k_proj.weight",
-        "model.layers.0.self_attn.v_proj.weight",
-        "model.layers.27.self_attn.o_proj.weight",
-        "model.layers.27.mlp.gate_proj.weight",
-        "model.layers.27.mlp.up_proj.weight",
-        "model.layers.27.mlp.down_proj.weight",
-    }) |key| {
-        try std.testing.expect(shouldKeepResidentGptWeightQuantizedOnly(config, key, q8));
-        try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, .{ .known = .Q4_K }));
-        try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, .{ .known = .BF16 }));
-        try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, null));
+test "Qwen3 and Qwen3-VL resident quantized-only policy covers Q8 embedding projections and reranker head" {
+    for ([_]gpt_mod.Config{ .{ .family = .qwen3 }, .{ .family = .qwen3_vl } }) |config| {
+        const q8: gguf_mod.tensor_types.TensorType = .{ .known = .Q8_0 };
+        try std.testing.expect(shouldKeepResidentGptEmbeddingQuantizedOnly(config, q8));
+        try std.testing.expect(!shouldKeepResidentGptEmbeddingQuantizedOnly(config, .{ .known = .Q4_K }));
+        for ([_][]const u8{
+            "model.embed_tokens.weight",
+            "lm_head.weight",
+            "cls.output.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.27.self_attn.o_proj.weight",
+            "model.layers.27.mlp.gate_proj.weight",
+            "model.layers.27.mlp.up_proj.weight",
+            "model.layers.27.mlp.down_proj.weight",
+        }) |key| {
+            try std.testing.expect(shouldKeepResidentGptWeightQuantizedOnly(config, key, q8));
+            try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, .{ .known = .Q4_K }));
+            try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, .{ .known = .BF16 }));
+            try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, null));
+        }
+        for ([_][]const u8{
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+            "model.layers.0.block_sparse_moe.gate.weight",
+            "model.per_layer_input.per_layer_token_embd.weight",
+            "visual.blocks.0.self_attn.q_proj.weight",
+        }) |key| try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, q8));
     }
-    for ([_][]const u8{
-        "model.layers.0.input_layernorm.weight",
-        "model.layers.0.self_attn.q_norm.weight",
-        "model.layers.0.self_attn.q_proj.bias",
-        "model.layers.0.block_sparse_moe.experts.0.w1.weight",
-        "model.layers.0.block_sparse_moe.gate.weight",
-        "model.per_layer_input.per_layer_token_embd.weight",
-        "visual.blocks.0.self_attn.q_proj.weight",
-    }) |key| try std.testing.expect(!shouldKeepResidentGptWeightQuantizedOnly(config, key, q8));
 }
 
 test "serving policy does not disable existing gguf weight mappings" {
