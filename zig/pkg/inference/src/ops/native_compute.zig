@@ -39148,7 +39148,9 @@ fn gqaPagedAttentionDirect(
     // the gathered pages: the per-key online softmax below reads every key
     // once per query row (Qwen3 0.6B Q4_K_M prefill spent 35% of its
     // main-thread time there at 1k tokens, M4 Max).
-    const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 64 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
+    // Every prompt chunk of two rows or more takes it, so a prompt row's
+    // attention does not depend on its chunk (`tryGqaTiledPagedPrefill`).
+    const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 2 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
     if (!tiled and pagedDecodeSplitAdmits(pool, attention, bias, sink_scores, num_heads, num_kv_heads, head_dim)) {
@@ -39171,16 +39173,33 @@ fn tryGqaTiledPagedPrefill(
     head_dim: usize,
     output: []f32,
 ) !bool {
-    const queries = attention.query_sequence_len;
+    const live_queries = attention.query_sequence_len;
     const live_keys = attention.kv_sequence_len;
-    if (attention.mode != .paged_prefill or queries < 16 or queries > attention.total_sequence_len or live_keys == 0 or
+    if (attention.mode != .paged_prefill or live_queries < 2 or live_queries > attention.total_sequence_len or live_keys == 0 or
         attention.kv_position_offset > attention.total_sequence_len or live_keys > attention.total_sequence_len - attention.kv_position_offset or
         (pool.config.dtype != .f16 and pool.config.dtype != .f32)) return false;
-    const query_offset = attention.total_sequence_len - queries;
-    const span = CausalWindow.keySpan(query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
+    const live_query_offset = attention.total_sequence_len - live_queries;
+    const span = CausalWindow.keySpan(live_query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
     if (span.begin == span.end) return false;
-    const keys = span.end - span.begin;
-    const key_offset = attention.kv_position_offset + span.begin;
+    // Fixed tiles at fixed positions: a prompt row's attention is the same
+    // whichever chunk computes it. Its query block starts at a multiple of
+    // the flash query block and holds that many rows, its key blocks start
+    // at multiples of the key block and hold that many keys (zero rows past
+    // the cache, which causality masks), so every GEMM of the row has one
+    // shape and the row one place in it. Rows of the block outside this
+    // chunk run on zero queries and their outputs are dropped. A 1,080-row
+    // prompt otherwise took one schedule cold and another as a 24-row
+    // suffix after a prompt-cache hit, or as 64- or 128-row chunks beside
+    // other requests, and the text changed (plan-execution.md, "Native CPU
+    // kernels, round 8"). A visibility override keeps its live extents.
+    const aligned = attention.attn_or_mask == null;
+    const query_offset = if (aligned) live_query_offset - live_query_offset % linalg.attention.flash_block_queries else live_query_offset;
+    const queries = if (aligned) std.mem.alignForward(usize, attention.total_sequence_len, linalg.attention.flash_block_queries) - query_offset else live_queries;
+    const lead_rows = live_query_offset - query_offset;
+    const key_begin = if (aligned) span.begin - span.begin % linalg.attention.flash_block_keys else span.begin;
+    const key_end = if (aligned) std.mem.alignForward(usize, @max(span.end, attention.total_sequence_len -| attention.kv_position_offset), linalg.attention.flash_block_keys) else span.end;
+    const keys = key_end - key_begin;
+    const key_offset = attention.kv_position_offset + key_begin;
 
     const width = try std.math.mul(usize, kv_heads, head_dim);
     const key_values = try std.math.mul(usize, keys, width);
@@ -39190,10 +39209,12 @@ fn tryGqaTiledPagedPrefill(
     // the tiled schedule (16 MiB sent both to the per-key loop).
     const max_scratch = 64 * 1024 * 1024;
     if (packed_elements > max_scratch / @sizeOf(f32)) return false;
-    const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
+    const padded_query_elements = if (aligned) try std.math.mul(usize, queries, heads * head_dim) else 0;
+    const padded_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
+    const workspace_offset = std.mem.alignForward(usize, padded_offset + 2 * padded_query_elements, 64 / @sizeOf(f32));
     // The BF16 schedule admits only the full causal prefix. Offsets,
     // visibility overrides and clipped windows retain their F32 semantics.
-    const bf16_elements = if (self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
+    const bf16_elements = if (!aligned and self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
         queries == keys and query_offset == 0 and key_offset == 0 and attention.attn_or_mask == null and
         (attention.sliding_window == 0 or attention.sliding_window >= keys) and
         self.quantized_activation_policy != .strict_f32 and linalg.attention_bf16.supported())
@@ -39231,8 +39252,12 @@ fn tryGqaTiledPagedPrefill(
 
     // Read each compressed KV row once. The storage view is valid only
     // until the next read, so copy both slices before advancing the page.
-    for (0..keys) |index| {
-        const source_index = span.begin + index;
+    // Key rows past the cache stay zero.
+    const stored_keys = @min(keys, live_keys - key_begin);
+    @memset(k[stored_keys * width ..], 0);
+    @memset(v[stored_keys * width ..], 0);
+    for (0..stored_keys) |index| {
+        const source_index = key_begin + index;
         const page = source_index / pool.config.page_size_tokens;
         if (page >= block_ids.len) return error.InvalidPagedKvState;
         const row = try pool.readToken(block_ids[page], layer_index, source_index % pool.config.page_size_tokens);
@@ -39248,7 +39273,18 @@ fn tryGqaTiledPagedPrefill(
     }
     var workspaces: [linalg.attention.flash_causal_max_lanes][]align(64) f32 = undefined;
     for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[workspace_offset + lane * lane_stride ..][0..lane_plan.floats]);
-    try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
+    if (!aligned) {
+        try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
+        return true;
+    }
+    const row_width = heads * head_dim;
+    const padded_query = scratch[padded_offset..][0..padded_query_elements];
+    const padded_output = scratch[padded_offset + padded_query_elements ..][0..padded_query_elements];
+    @memset(padded_query[0 .. lead_rows * row_width], 0);
+    @memcpy(padded_query[lead_rows * row_width ..][0 .. live_queries * row_width], query);
+    @memset(padded_query[(lead_rows + live_queries) * row_width ..], 0);
+    try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, padded_query, k, v, null, null, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, padded_output, workspaces[0..lanes]);
+    @memcpy(output, padded_output[lead_rows * row_width ..][0 .. live_queries * row_width]);
     return true;
 }
 

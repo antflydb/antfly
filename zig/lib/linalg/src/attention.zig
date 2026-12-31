@@ -139,6 +139,9 @@ const vec_len = primitives.vec_len;
 const F32xN = @Vector(vec_len, f32);
 const BLOCK_Q: usize = 64;
 const BLOCK_KV: usize = 256;
+/// The flash schedule's query and key block sizes.
+pub const flash_block_queries = BLOCK_Q;
+pub const flash_block_keys = BLOCK_KV;
 
 /// One aligned owner for the score tile and two disjoint row-stat planes.
 /// Both flash schedules retain their arithmetic and per-lane slice extents.
