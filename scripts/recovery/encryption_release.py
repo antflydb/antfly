@@ -21,6 +21,7 @@ release-specific fixtures. A selected-case report cannot satisfy this gate.
 
 import argparse
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -30,8 +31,41 @@ from . import quepaxa_enrollment as rolling
 from .zig_evidence import require_passes
 
 
+_SCALE = re.compile(
+    r"paged activation ranges=(?P<ranges>[1-9][0-9]*) pages=(?P<pages>[1-9][0-9]*) "
+    r"largest_page_bytes=(?P<largest_page_bytes>[1-9][0-9]*) "
+    r"compact_bytes=(?P<compact_bytes>[1-9][0-9]*) "
+    r"partial_snapshot_bytes=(?P<partial_snapshot_bytes>[1-9][0-9]*) "
+    r"issuers=(?P<issuers>[1-9][0-9]*) "
+    r"prepare_wire_bytes=(?P<prepare_wire_bytes>[1-9][0-9]*) "
+    r"page_wire_bytes=(?P<page_wire_bytes>[1-9][0-9]*) "
+    r"activation_wire_bytes=(?P<activation_wire_bytes>[1-9][0-9]*)"
+)
+
+
+def _activation_scale(line):
+    match = _SCALE.fullmatch(line)
+    if not match:
+        raise ValueError("malformed activation scale evidence")
+    sizes = {key: int(value) for key, value in match.groupdict().items()}
+    # A checkpoint contains many pages. The frame cap applies separately
+    # to PREPARE, each page and ACTIVATE, never to the whole checkpoint.
+    limit = 4 << 20
+    if not (
+        sizes["ranges"] == 4096
+        and sizes["pages"] == 64
+        and 3 <= sizes["issuers"] <= sizes["ranges"]
+        and sizes["largest_page_bytes"] <= 512 << 10
+        and sizes["prepare_wire_bytes"] <= limit
+        and sizes["largest_page_bytes"] < sizes["page_wire_bytes"] <= limit
+        and sizes["compact_bytes"] < sizes["activation_wire_bytes"] <= limit
+    ):
+        raise ValueError("invalid activation scale evidence")
+    return sizes
+
+
 def engine_checks(lines):
-    """Only actual Zig runner results count, including warnings before OK."""
+    """Read the bounds and result from the same completed Zig test."""
     if contract.READER_TESTS.keys() != contract.CAPABILITIES.keys():
         raise ValueError("missing retained-reader backend")
     required = (
@@ -40,7 +74,23 @@ def engine_checks(lines):
         *contract.STORAGE_TESTS,
         *contract.AUTHORIZATION_TESTS,
     )
-    return require_passes(lines, required)
+    scale = pending = None
+
+    def observe(name, line):
+        nonlocal scale, pending
+        if name != contract.PROOF_TEST:
+            return
+        if line.startswith("paged activation "):
+            if pending is not None:
+                raise ValueError("duplicate activation scale evidence")
+            pending = _activation_scale(line)
+        elif line == "OK":
+            if pending is None:
+                raise ValueError("missing activation scale evidence")
+            scale, pending = pending, None
+
+    checks = require_passes(lines, required, observe=observe)
+    return {"engine_checks": checks, "activation_scale": scale}
 
 
 def require_matrix(report, scope, pins, cases, key=None):
@@ -205,7 +255,7 @@ def qualify(binary, component_log):
     }
     pins = {key: local.fingerprint(path) for key, path in inputs.items()}
     with inputs["components"].open(errors="replace") as log:
-        checks = engine_checks(log)
+        engine = engine_checks(log)
     started = datetime.now(UTC)
     migration = local.qualify_focused(inputs["antfly"], contract.FOCUS)
     require_matrix(
@@ -242,7 +292,7 @@ def qualify(binary, component_log):
             *standby["passed"],
         ],
         {
-            "engine_checks": checks,
+            **engine,
             "migration": migration,
             "controller_takeover": takeover,
             "rolling_enrollment": enrollment,

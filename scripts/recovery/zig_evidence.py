@@ -33,7 +33,7 @@ _FAILED = re.compile(
 )
 
 
-def require_passes(lines, names):
+def require_passes(lines, names, *, observe=None):
     """Return exact, completed declarations, including tests with warnings."""
     required = tuple(names)
     expected = set(required)
@@ -67,6 +67,8 @@ def require_passes(lines, names):
                 continue
             current = name
         if current is not None:
+            if observe is not None:
+                observe(current, line)
             if line == "OK":
                 missing.discard(current)
                 current = None

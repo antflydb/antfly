@@ -832,7 +832,11 @@ the wire limits, recovery and worker paths from `zig/`, run
 For the full 4,096-range signing and checkpoint retry test, run
 `zig build antfly-statement-proof-scale-test -Dstrip=true -Dlocal-inference=false -j1`.
 The [statement release qualification](../scripts/ci/zig-statement-ladder.sh)
-also requires that test to pass.
+also requires that test to pass. Its `activation_scale` report records the
+complete prepare, witness page and activation command sizes. The 4 MiB
+limit applies to each command separately. `partial_snapshot_bytes`
+measures the recovery snapshot before the final page arrives. That
+snapshot contains multiple pages and has a separate storage budget.
 
 For optional detached signatures, `Family.admit` pairs the verifier and
 signature only when both are present. It rejects a missing signature for an

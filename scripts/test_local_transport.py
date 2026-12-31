@@ -5714,11 +5714,31 @@ def test_separate_client_cannot_qualify_other_channels(tools, monkeypatch):
         local.qualify_focused(tools[0], local.PEER_FOCUS, client_binary=tools[1])
 
 
+_ACTIVATION_SCALE = {
+    "ranges": 4096,
+    "pages": 64,
+    "largest_page_bytes": 462073,
+    "compact_bytes": 1278064,
+    "partial_snapshot_bytes": 32014455,
+    "issuers": 3,
+    "prepare_wire_bytes": 1170000,
+    "page_wire_bytes": 462089,
+    "activation_wire_bytes": 1278080,
+}
+_SCALE_LINE = "paged activation " + " ".join(
+    f"{key}={value}" for key, value in _ACTIVATION_SCALE.items()
+)
+
+
 def _engine_results():
     from recovery import encryption_qualification as gate
 
     return {
-        name: f"1/1 fixture.test.{name}...\nwarning: owner shutting down\nOK\n"
+        name: (
+            f"1/1 fixture.test.{name}..."
+            + (_SCALE_LINE if name == gate.PROOF_TEST else "")
+            + "\nwarning: owner shutting down\nOK\n"
+        )
         for name in (
             *gate.READER_TESTS.values(),
             gate.PROOF_TEST,
@@ -5792,22 +5812,75 @@ def test_release_ladder_matches_inline_and_delayed_outcomes_in_one_pass(tmp_path
             assert str(log) in result.stderr
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "absent",
+        "other-test",
+        "duplicate",
+        "stale",
+        "ranges",
+        "pages",
+        "issuers",
+        "prepare_wire_bytes",
+        "page_wire_bytes",
+        "activation_wire_bytes",
+        "compact_bytes",
+        "largest_page_bytes",
+    ],
+)
+def test_encryption_release_requires_bounded_frames_in_the_proof_case(change):
+    from recovery import encryption_release as gate
+
+    checks = _engine_results()
+    original = checks[local.migration.PROOF_TEST]
+    if change == "other-test":
+        key = local.migration.READER_TESTS["raft"]
+        checks[key] = checks[key].replace("...", "..." + _SCALE_LINE)
+        replacement = ""
+    elif change == "absent":
+        replacement = ""
+    elif change == "duplicate":
+        replacement = _SCALE_LINE + "\n" + _SCALE_LINE
+    elif change == "stale":
+        replacement = _SCALE_LINE.split(" prepare_wire_bytes=")[0]
+    else:
+        wrong = {
+            "ranges": 4095,
+            "pages": 63,
+            "issuers": 1,
+            "largest_page_bytes": 524289,
+            "compact_bytes": _ACTIVATION_SCALE["activation_wire_bytes"],
+        }.get(change, (4 << 20) + 1)
+        replacement = _SCALE_LINE.replace(
+            f"{change}={_ACTIVATION_SCALE[change]}", f"{change}={wrong}"
+        )
+    checks[local.migration.PROOF_TEST] = original.replace(_SCALE_LINE, replacement)
+    complete = "".join(checks.values()) + "Build Summary: 15/15 steps succeeded\n"
+    with pytest.raises(ValueError, match="activation scale"):
+        gate.engine_checks(iter(complete.splitlines()))
+
+
 def test_encryption_release_requires_executed_readers_and_scale():
     from recovery import encryption_release as gate
 
     checks = _engine_results()
     clean = "Build Summary: 367/367 steps succeeded\n"
     tests = "".join(checks.values())
-    assert gate.engine_checks((tests + clean).splitlines()) == sorted(checks)
-    assert gate.engine_checks(
-        (
-            tests
-            + "failed command: ./test --suite-filter warnings\n"
-            + clean
-            + tests
-            + clean
-        ).splitlines()
-    ) == sorted(checks)
+    expected = {"engine_checks": sorted(checks), "activation_scale": _ACTIVATION_SCALE}
+    assert gate.engine_checks((tests + clean).splitlines()) == expected
+    assert (
+        gate.engine_checks(
+            (
+                tests
+                + "failed command: ./test --suite-filter warnings\n"
+                + clean
+                + tests
+                + clean
+            ).splitlines()
+        )
+        == expected
+    )
     for bad in (
         "",
         "Build Summary: 359/367 steps succeeded (1 failed)\n",
@@ -6097,3 +6170,4 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         assert standby["volume_recovery"]["verified_remounts"] == len(standby["passed"])
         assert report["sha256"]["antfly"] == digest
         assert set(report["engine_checks"]) == _engine_results().keys()
+        assert report["activation_scale"] == _ACTIVATION_SCALE
