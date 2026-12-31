@@ -111,6 +111,18 @@ AUTHORIZATION_TESTS = (
     "metadata raft apply store statement frontier requires both enrolled keys and the exact witness",
     "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term",
     "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction",
+    # The grants check covers every referenced input. Projection and join
+    # costing can change physical reads only after that admission succeeds.
+    "SQL relation access authorizes each alias before projecting live managed fields",
+    "SQL relation access keeps only live ordered projections and every private sort input",
+    "SQL relation access resolves protected grouping keys before authorizing aggregate consumers",
+    "SQL relation access retains managed input provenance across expression and operator boundaries",
+    "SQL relation access narrows a nullable managed leaf from a preserved mixed join",
+    "SQL managed hash join skips decryption on public misses without exporting build keys",
+    "SQL managed hash join weighs physical bounds, private frames and authenticated spill",
+    "SQL managed hash join explains structural cost without private field names or policy material",
+    "SQL derived demand prunes unused expressions and preserves shared positional domains",
+    "SQL derived demand reaches physical scan planning before opening readers",
 )
 CAPABILITIES = {"raft": VOTERS, "quepaxa": PRIVATE_VOTERS, "hot_standby": STANDBY}
 CASES = {

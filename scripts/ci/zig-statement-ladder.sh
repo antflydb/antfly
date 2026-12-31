@@ -95,6 +95,16 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort requires a bound ordered statement envelope"
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
         "httpx SQL read release fences encoded pages and materialized results after regrant"
+        "SQL relation access authorizes each alias before projecting live managed fields"
+        "SQL relation access keeps only live ordered projections and every private sort input"
+        "SQL relation access resolves protected grouping keys before authorizing aggregate consumers"
+        "SQL relation access retains managed input provenance across expression and operator boundaries"
+        "SQL relation access narrows a nullable managed leaf from a preserved mixed join"
+        "SQL managed hash join skips decryption on public misses without exporting build keys"
+        "SQL managed hash join weighs physical bounds, private frames and authenticated spill"
+        "SQL managed hash join explains structural cost without private field names or policy material"
+        "SQL derived demand prunes unused expressions and preserves shared positional domains"
+        "SQL derived demand reaches physical scan planning before opening readers"
         "SQL relation access filters managed joins before decryption and preserves per-alias grants"
         "SQL relation access narrows managed joins from explicit public prefix functions"
         "SQL relation access cancels public prefix planning before publishing either bound"
@@ -490,7 +500,9 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
-    "${build[@]}" sql-test "${flags[@]}" -- "SQL relation access" 2>&1 | tee -a "$reports/component.log"
+    # Run the same separately filtered planner and pgwire suites as CI.
+    # The engine receipt below requires individual outcomes from this run.
+    "${build[@]}" sql-protected-plan-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     cat "$reports/maintenance.log" >> "$reports/component.log"
 fi
 # Some test owners permit empty filters. A renamed or moved regression

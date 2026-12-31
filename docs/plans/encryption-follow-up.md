@@ -23,9 +23,12 @@ identify the builds tested. Earlier results stay attached to those builds.
 
 Merge `60f12d25ad` includes main through `7c57786b03`. The
 [release runner](../../scripts/recovery/encryption_release.py) requires
-30 engine regressions, including bounded proof recovery for 4,096 ranges
-and independent tests of storage ownership, revocation and expiry. A
-successful compile or a skipped case cannot supply a passing receipt.
+40 engine regressions. They include bounded proof recovery for 4,096
+ranges, storage ownership, revocation, expiry and ten managed SQL checks.
+The release runner and CI both use `sql-protected-plan-test`. The SQL
+checks cover per-alias admission, mixed joins, ordering and grouping,
+public filters before decryption, and memory costs for encrypted spill.
+A successful compile or a skipped case cannot supply a passing receipt.
 The [declaration check](../../scripts/ci/test_zig_scratch_policy.py)
 checks the full statement ladder for stale, partial and duplicate names
 before a release build.
@@ -43,8 +46,9 @@ released connection must match the new rows. On standby, resume the exact
 page token across replay and rewrap, then require both sides to reject the
 old token after promotion.
 
-The combined architecture, fixture and release checks passed 2,866
-cases at `2b39699b40`. The fixture also passed on the earlier stripped
+The combined architecture, fixture and release checks passed 2,905
+cases at `f0ec910f57`. After adding the SQL requirements, all 73 focused
+release checks passed. The reader fixture also passed on the earlier stripped
 Debug CLI `70d0909bfa58` for Raft relational storage. The retained
 reader returned the original four rows through rewrap. Across replacement
 and rejoin it kept five rows while the new reader saw eight. Rollback
