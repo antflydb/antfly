@@ -1872,14 +1872,20 @@ after cutover, leaving the worker that held the original donor-release token
 offline. A different worker takes over with a fresh token and durably releases
 the donor. The test drops that successful reply and verifies that the donor
 is retired and the merged rows remain readable.
-With upgraded metadata, worker discovery asks for the five-voter merge
-capability. The rolling data test verifies that a pending merge remains in
-prepare while one previous data executable is still serving. After all voters
-upgrade, the merge copies the write acknowledged during the upgrade.
-Set `ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN` to a stripped five-voter data binary
-from before merge support and select
-`test_five_voter_merge_waits_for_rolling_data_upgrade` in
-[the online merge recovery suite](../../e2e/antfly/test_online_merge_recovery.py).
+Worker discovery checks the five-voter merge capability for online transfers.
+For tables with a statement timeline, metadata authorizes a merge barrier
+against the pending transition. Before ordering the barrier, each parent
+checks the statement decoder profile of its entire voter set. A missing
+profile leaves the merge in prepare so the live table can still accept
+writes. Installation checks the successor roster again. Ordinary split
+barriers and read-only inspections retain quorum availability.
+
+The [rolling data test](../../e2e/antfly/test_online_merge_recovery.py)
+uses one build because this is the first QuePaxa release. It withholds
+statement capability replies while restarting the five voters in turn.
+With one voter still pending, the test observes a fresh refusal and writes
+to the donor. After the last restart it verifies cutover and the contents
+of the merged table, including the write acknowledged during the upgrade.
 Five-voter live replacement requires three signed readiness receipts from the
 successor roster. The process test verifies that the drained voter loses work
 authority, checks the sealed predecessor archive, and recovers the activated

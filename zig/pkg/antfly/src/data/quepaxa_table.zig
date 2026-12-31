@@ -2984,6 +2984,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(grant.incarnation, fence.metadata_incarnation orelse return error.InvalidTimelineOwner) or
                 !std.meta.eql(grant.round, barrier.round)) return error.InvalidTableTransitionFence;
             if (!std.meta.eql(grant.activation, installed.value.logical_digest)) return error.InvalidTableTransitionFence;
+            // A merge freezes the table as soon as every parent reports
+            // drainage. Check all current voters before signing that proof
+            // so a rolling upgrade cannot strand a frozen table. Successor
+            // installation checks the actual roster again at proposal time.
+            if (grant.merge) try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
             const binding = current.observed.progress.binding;
             const verifier = read.verifierFor(group);
             const head = try verifier.rollbackHead(timeline.lineage, installed.value.bounds, binding);
