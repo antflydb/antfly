@@ -911,6 +911,17 @@ pub const Registry = struct {
         return result;
     }
 
+    // A lost native CLOSE reply says nothing about retirement. End this
+    // rejection pass and let the bounded sealed-session driver recheck the
+    // original rejection, metadata directory and native owner. Never redeliver
+    // a lock effect here or turn an owner change into an acknowledgement.
+    fn unadmittedNativeFailure(err: anyerror) anyerror {
+        return switch (err) {
+            error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown => error.MetadataMutationOutcomeUnknown,
+            else => err,
+        };
+    }
+
     /// Unadmitted SQL may already hold transaction locks. Native cleanup must
     /// prove the original purpose was rejected or permanently fenced, in the
     /// same writer transaction that releases a quantum of those locks.
@@ -934,7 +945,7 @@ pub const Registry = struct {
         const request: types.Request = .{ .admission = .{ .head = before.head, .nonce = nonce }, .incarnation = before.incarnation, .standalone = before.standalone, .actor = query.actor, .database = query.database, .backend = ref.backend, .operation = .{ .release_unadmitted = try seal.admissionRequest() } };
         const released = @import("data_locks.zig").beforeScopeRelease(self.server, a, context, request, &before) catch |err| {
             diagnoseScopedFailure(.session_reject_native, err, @errorReturnTrace());
-            return err;
+            return unadmittedNativeFailure(err);
         };
         if (!released) return false;
         const bytes = try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
@@ -1294,6 +1305,7 @@ test "SQL prepared native retirement bounds release work to one confirmed unadmi
         complete_at: usize = 3,
         missing: bool = false,
         lose: bool = false,
+        native_failure: ?anyerror = null,
         stop: ?*std.atomic.Value(bool) = null,
 
         fn cancelUnadmitted(self: *@This(), a: A, txn: u64) !?[]const u8 {
@@ -1310,6 +1322,10 @@ test "SQL prepared native retirement bounds release work to one confirmed unadmi
             self.steps += 1;
             if (self.lose) return error.MetadataMutationOutcomeUnknown;
             if (self.stop) |signal| signal.store(true, .release);
+            if (self.native_failure) |err| {
+                self.native_failure = null;
+                return Registry.unadmittedNativeFailure(err);
+            }
             if (last) try t.expect(self.steps == 1 or self.steps == 8);
             return self.steps == self.complete_at;
         }
@@ -1335,7 +1351,43 @@ test "SQL prepared native retirement bounds release work to one confirmed unadmi
     lost.lose = false;
     try t.expect(try drainUnadmitted(&lost, t.allocator, 7, .foreground));
     try t.expectEqual(2, lost.calls);
+
+    const Driver = struct {
+        probe: Probe,
+        pub fn check(self: *@This()) !void {
+            try self.probe.context.ensureActive();
+        }
+        pub fn step(self: *@This()) !bool {
+            return drainUnadmitted(&self.probe, t.allocator, 7, .foreground);
+        }
+        pub fn pause(_: *@This()) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown }) |err| {
+        // The second observation sees the retired owner. It must run in a
+        // fresh proof pass even though the first had unused release quanta.
+        var driver: Driver = .{ .probe = .{ .native_failure = err, .complete_at = 2 } };
+        try session_completion.drainSealedSession(&driver);
+        try t.expectEqual(2, driver.probe.calls);
+        try t.expectEqual(2, driver.probe.steps);
+    }
+    for ([_]anyerror{ error.LockOwnerChanged, error.ExternalTransactionDecisionChanged, error.Canceled, error.DeadlineExceeded }) |err| {
+        var driver: Driver = .{ .probe = .{ .native_failure = err } };
+        try t.expectError(err, session_completion.drainSealedSession(&driver));
+        try t.expectEqual(1, driver.probe.calls);
+        try t.expectEqual(1, driver.probe.steps);
+    }
     var stop = std.atomic.Value(bool).init(false);
+    var interrupted: Driver = .{ .probe = .{
+        .native_failure = error.RaftBatchWriteOutcomeUnknown,
+        .context = .{ .cancellation = .fromAtomic(&stop) },
+        .stop = &stop,
+    } };
+    try t.expectError(error.Canceled, session_completion.drainSealedSession(&interrupted));
+    try t.expectEqual(1, interrupted.probe.calls);
+    try t.expectEqual(1, interrupted.probe.steps);
+    stop.store(false, .release);
     var canceled: Probe = .{ .context = .{ .cancellation = .fromAtomic(&stop) }, .stop = &stop };
     try t.expectError(error.Canceled, drainUnadmitted(&canceled, t.allocator, 7, .foreground));
     try t.expectEqual(1, canceled.steps);
