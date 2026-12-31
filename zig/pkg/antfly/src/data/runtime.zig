@@ -11999,6 +11999,7 @@ pub const DataServer = struct {
     statement_activation_busy: std.atomic.Value(bool) = .init(false),
     statement_activation_retry_ns: std.atomic.Value(u64) = .init(0),
     statement_discovery_warn_after_ns: std.atomic.Value(u64) = .init(0),
+    statement_install_warn_after_ns: std.atomic.Value(u64) = .init(0),
     statement_activation_after: antfly.metadata_service.MetadataHttpService.ActivationCursor = .{},
     statement_parent_after: u64 = 0,
     statement_split_after: u64 = 0,
@@ -28017,6 +28018,11 @@ pub const DataServer = struct {
         }
     };
 
+    fn claimStatementWarning(after_ns: *std.atomic.Value(u64), now: u64) bool {
+        const next = after_ns.load(.monotonic);
+        return now >= next and after_ns.cmpxchgStrong(next, now +| 10 * std.time.ns_per_s, .monotonic, .monotonic) == null;
+    }
+
     fn inspectStatementOwner(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, budget: StatementBudget, drain: bool) anyerror!ActivationControl.OwnerProof {
         return inspectStatementPhase(ptr, group, table, table_id, digest, budget, drain, false) catch |err| {
             if (trace_statement_rounds) {
@@ -28026,9 +28032,7 @@ pub const DataServer = struct {
                 // Sample the local cause once per server, even during a
                 // wide cold start. A healthy non-holder is expected.
                 const self: *DataServer = @ptrCast(@alignCast(ptr));
-                const now = platform_time.monotonicNs();
-                const next = self.statement_discovery_warn_after_ns.load(.monotonic);
-                if (now >= next and self.statement_discovery_warn_after_ns.cmpxchgStrong(next, now +| 10 * std.time.ns_per_s, .monotonic, .monotonic) == null) {
+                if (claimStatementWarning(&self.statement_discovery_warn_after_ns, platform_time.monotonicNs())) {
                     std.log.warn("statement owner discovery deferred group={d} drain={} err={s}", .{ group, drain, @errorName(err) });
                 }
             }
@@ -28495,12 +28499,24 @@ pub const DataServer = struct {
         load: *const fn (*anyopaque, std.mem.Allocator, u64, StatementBudget, ?*const Preparation) anyerror!Preparation,
     };
 
+    const InstallationPhase = enum { preparation, route, descriptor, drain, deliver, encode, propose, apply, recover };
+
     pub fn installPreparedStatement(self: *DataServer, reader: PreparationReader, table: []const u8, table_id: u64, group: u64, budget: StatementBudget) !ActivationControl.Ack {
-        var phase: enum { preparation, route, descriptor, encode, propose, apply, recover } = .preparation;
-        errdefer {
-            if (trace_statement_rounds)
-                std.log.warn("statement owner installation phase={s}", .{@tagName(phase)});
-        }
+        var phase: InstallationPhase = .preparation;
+        return self.installPreparedStatementAtPhase(reader, table, table_id, group, budget, &phase) catch |err| {
+            // Discovery can be noisy during a cold start. Keep its sampler
+            // independent so the installation cause behind a 503 is visible.
+            if (trace_statement_rounds or (err != error.Canceled and err != error.Cancelled and
+                claimStatementWarning(&self.statement_install_warn_after_ns, platform_time.monotonicNs())))
+            {
+                const remaining_ms = if (budget.deadline_ns) |until| (until -| budget.nowNs()) / std.time.ns_per_ms else null;
+                std.log.warn("statement owner installation deferred group={d} phase={s} remaining_ms={?d} err={s}", .{ group, @tagName(phase), remaining_ms, @errorName(err) });
+            }
+            return err;
+        };
+    }
+
+    fn installPreparedStatementAtPhase(self: *DataServer, reader: PreparationReader, table: []const u8, table_id: u64, group: u64, budget: StatementBudget, phase: *InstallationPhase) !ActivationControl.Ack {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -28515,12 +28531,12 @@ pub const DataServer = struct {
         } else return error.InvalidTimelineOwner;
         // Route by the current storage owner as well as the replicated
         // intent. A protocol change must never fall through to Raft.
+        phase.* = .route;
         if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
             .unavailable => return error.ReadUnavailable,
             .raft => {},
             .mounted => |mounted| {
                 if (range.quepaxa == null) return error.InvalidTimelineOwner;
-                phase = .route;
                 var inspection = try StatementInspection.acquire(self, alloc, table, table_id, budget, true);
                 defer inspection.deinit();
                 const prepared = try statementGroupFenceFromSnapshot(&inspection.cut, table, group, budget, try intent.timeline());
@@ -28528,13 +28544,13 @@ pub const DataServer = struct {
                     !std.meta.eql(prepared.metadata_incarnation orelse return error.InvalidTimelineOwner, intent.incarnation))
                     return error.InvalidTimelineOwner;
                 const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-                phase = .descriptor;
+                phase.* = .descriptor;
                 var descriptor = try inspection.descriptor(source, alloc, group, table, budget);
                 defer descriptor.deinit(alloc);
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
                 var identity = try ActivationControl.StatementSigner.load(alloc, runtime_io, self.write_source.replica_root_dir);
                 defer identity.deinit();
-                phase = .apply;
+                phase.* = .drain;
                 var read = @import("quepaxa_table.zig").TableHost.StatementRead{
                     .owner = source,
                     .table = table,
@@ -28555,6 +28571,7 @@ pub const DataServer = struct {
                     read.fence = prepared;
                 }
                 try checkStatementInstall(budget);
+                phase.* = .deliver;
                 const receipt = try mounted.deliverBaseline(read, intent, digest, &identity);
                 switch (shards.route(group)) {
                     .mounted => |current| if (current != mounted) return error.ReadUnavailable,
@@ -28565,7 +28582,6 @@ pub const DataServer = struct {
             },
         };
         if (range.quepaxa != null) return error.InvalidTimelineOwner;
-        phase = .route;
         const fence = try self.projectStatementGroupFence(alloc, table, group, budget, try intent.timeline());
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         var before = try self.captureStatementProof(group, budget);
@@ -28588,7 +28604,7 @@ pub const DataServer = struct {
         }
         const placement = try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner;
         if (!std.meta.eql(placement, range.placement)) return error.InvalidTimelineOwner;
-        phase = .descriptor;
+        phase.* = .descriptor;
         var desc = try owner.loadDescriptorWithContext(alloc, group, table, statementInstallRequest(budget));
         defer desc.deinit(alloc);
         const target = @import("statement_entry.zig").Target.fromMount(table, &fence, desc.view());
@@ -28604,7 +28620,7 @@ pub const DataServer = struct {
         // the mounted native receipt. Never infer absence from an RPC error.
         const record = store.installedStatementRoute(alloc, group) catch |err| blk: {
             if (err != error.MissingTimelineBaseline) return err;
-            phase = .encode;
+            phase.* = .encode;
             const predecessor = try verifier.predecessor();
             if (before.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
             try checkStatementInstall(budget);
@@ -28619,7 +28635,7 @@ pub const DataServer = struct {
             var current = try reader.load(reader.ptr, alloc, table_id, budget, &preparation);
             defer current.release();
             try current.require(table_id, digest);
-            phase = .propose;
+            phase.* = .propose;
             const token = proposed: {
                 if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
                 defer self.data_raft_mutex.unlock();
@@ -28628,11 +28644,11 @@ pub const DataServer = struct {
                 break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
             };
             defer apply.cancelRegisteredApplyOutcome(token);
-            phase = .apply;
+            phase.* = .apply;
             try self.finishStatementApply(apply, token, budget);
             break :blk try store.installedStatementRoute(alloc, group);
         };
-        phase = .recover;
+        phase.* = .recover;
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc)))
             return error.InvalidTimelineOwner;
@@ -84683,6 +84699,16 @@ fn consumerTests() type {
             try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
         }
 
+        test "remote metadata source statement discovery and installation warnings are sampled independently" {
+            var discovery = std.atomic.Value(u64).init(0);
+            var install = std.atomic.Value(u64).init(0);
+            try std.testing.expect(DataServer.claimStatementWarning(&discovery, 0));
+            try std.testing.expect(DataServer.claimStatementWarning(&install, 0));
+            try std.testing.expect(!DataServer.claimStatementWarning(&install, 0));
+            try std.testing.expect(!DataServer.claimStatementWarning(&discovery, 10 * std.time.ns_per_s - 1));
+            try std.testing.expect(DataServer.claimStatementWarning(&install, 10 * std.time.ns_per_s));
+        }
+
         test "statement handoff requires the same approved physical root and PQ authority across decoder probes" {
             const before: DataServer.DirectoryHandoff = .{
                 .change = .{ .incoming = 7, .incoming_store = 17, .outgoing = 6, .outgoing_store = 16, .generation = 4, .voters_digest = @splat(1), .barrier = @splat(9) },
@@ -84883,6 +84909,7 @@ fn consumerTests() type {
                     return error.MissingStatementPreparation;
                 }
             }.load };
+            server.statement_install_warn_after_ns = .init(std.math.maxInt(u64));
             try std.testing.expectError(error.Timeout, server.installPreparedStatement(authority, "docs", 1, 21, .init(0)));
             {
                 var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
