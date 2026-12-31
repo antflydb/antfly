@@ -43405,6 +43405,7 @@ fn consumerTests() type {
             const Router = RemoteCoordinatorFixture.Router;
             const Executor = struct {
                 requests: usize = 0,
+                lineage: ?[16]u8 = null,
 
                 fn rejectLocal(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.BatchRequest) !void {
                     return error.CoordinatorNotMounted;
@@ -43413,13 +43414,26 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://data-node/"));
-                    try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge"));
-                    var ack = try distributed_txn.parseTxnAcknowledgeRequest(allocator, req.body);
-                    defer distributed_txn.freeTxnAcknowledgeRequest(allocator, &ack);
-                    try std.testing.expectEqual(try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff"), ack.txn_id);
-                    const participant = try distributed_txn.participantIdForGroup(allocator, "docs", 7001);
-                    defer allocator.free(participant);
-                    try std.testing.expectEqualStrings(participant, ack.participant);
+                    const txn_id = try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff");
+                    if (self.lineage) |lineage| {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge-many"));
+                        var ack = try distributed_txn.parseTxnAcknowledgeManyRequest(allocator, req.body);
+                        defer distributed_txn.freeTxnAcknowledgeManyRequest(allocator, &ack);
+                        try std.testing.expectEqual(txn_id, ack.txn_id);
+                        try std.testing.expectEqual(@as(usize, 1), ack.participants.len);
+                        const Member = @import("antfly_local_sources").api_local_transaction_contract.StatementMember;
+                        const expected = try (Member{ .group_id = 7001, .lineage = lineage }).allocId(allocator);
+                        defer allocator.free(expected);
+                        try std.testing.expectEqualStrings(expected, ack.participants[0]);
+                    } else {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge"));
+                        var ack = try distributed_txn.parseTxnAcknowledgeRequest(allocator, req.body);
+                        defer distributed_txn.freeTxnAcknowledgeRequest(allocator, &ack);
+                        try std.testing.expectEqual(txn_id, ack.txn_id);
+                        const participant = try distributed_txn.participantIdForGroup(allocator, "docs", 7001);
+                        defer allocator.free(participant);
+                        try std.testing.expectEqualStrings(participant, ack.participant);
+                    }
                     self.requests += 1;
                     return .{ .status = if (self.requests == 1) 404 else 200, .body = try allocator.dupe(u8, "{}") };
                 }
@@ -43441,6 +43455,16 @@ fn consumerTests() type {
             // maintenance pass retries the same participant and transaction.
             try std.testing.expectError(error.UnknownGroup, source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs"));
             _ = (try source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs")) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 2), executor.requests);
+
+            // A retained cross-table decision needs the original member
+            // even when we replay the acknowledgement from a new gateway.
+            executor = .{ .lineage = @splat(7) };
+            // A grouped route's 404 means its capability is unavailable. Do
+            // not downgrade to the single-ACK route or report success.
+            try std.testing.expectError(error.UnsupportedOperation, source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage));
+            try std.testing.expectEqual(@as(usize, 1), executor.requests);
+            _ = (try source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage)) orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(@as(usize, 2), executor.requests);
         }
 

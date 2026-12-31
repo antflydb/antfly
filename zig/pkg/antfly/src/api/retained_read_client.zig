@@ -129,14 +129,15 @@ pub const Client = struct {
     }
 
     pub fn admit(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !void {
-        return admitTraced(alloc, executor, base_uri, table, route, schema_version, deadline_ns, 0);
+        return admitInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, 0, .ordinary);
     }
 
-    pub fn admitTraced(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, statement_id: u128) !void {
+    pub fn admitInPhase(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, statement_id: u128, phase: CallPhase) !void {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         defer self.destroy();
         self.telemetry_statement_id = statement_id;
-        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .admit, .schema_version = schema_version }, route.admission_cancellation);
+        const request = rpc.Request{ .operation = .admit, .schema_version = schema_version };
+        var response = try self.callInPhase(alloc, request, route.admission_cancellation, self.rpcDeadline(request), null, phase);
         defer response.deinit(alloc);
     }
 
@@ -685,6 +686,14 @@ pub const Client = struct {
             self.poisoned.store(true, .release);
             if (delivery.load() == .not_sent) {
                 if (dispatched) |sent| sent.* = false;
+                // Only a refused connection before sending a ranked admission
+                // request can invalidate this endpoint hint. A lost reply,
+                // an issued fence or a cursor is never replayed here.
+                if (err == error.ConnectionRefused) switch (request.operation) {
+                    .admit, .capture => if (phase == .ranked_admission) return error.RankedOwnerNotContacted,
+                    .ranked_prepare, .ranked_fence => return error.RankedOwnerNotContacted,
+                    else => {},
+                };
                 if (err == error.ConcurrencyUnavailable) switch (request.operation) {
                     .admit, .ranked_prepare, .ranked_fence, .ranked_pin => return error.Backpressured,
                     else => {},
@@ -1974,9 +1983,10 @@ fn consumerTests() type {
             }
         }
 
-        test "retained read client search cohort retries only proven unsent scheduler refusals during admission" {
+        test "retained read client search cohort uses delivery evidence only for unpublished admission" {
             const Fixture = struct {
                 state: http.RequestDeliveryTracker.State,
+                failure: anyerror,
                 calls: usize = 0,
 
                 fn execute(raw: *anyopaque, _: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
@@ -1988,21 +1998,40 @@ fn consumerTests() type {
                         .may_have_been_sent => tracker.markMayHaveBeenSent(),
                         .unknown => {},
                     }
-                    return error.ConcurrencyUnavailable;
+                    return self.failure;
                 }
             };
             const alloc = std.testing.allocator;
             for ([_]http.RequestDeliveryTracker.State{ .not_sent, .unknown, .may_have_been_sent }) |state| {
-                for ([_]@FieldType(rpc.Request, "operation"){ .ranked_prepare, .ranked_pin, .ranked_search, .next }) |operation| {
-                    var fixture: Fixture = .{ .state = state };
-                    const client = try Client.create(alloc, .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
-                    defer client.destroy();
-                    const request = rpc.Request{ .operation = operation, .connection = client.connection, .schema_version = 5, .lease_ms = 1000 };
-                    var dispatched = false;
-                    const retryable = state == .not_sent and (operation == .ranked_prepare or operation == .ranked_pin);
-                    try std.testing.expectError(if (retryable) error.Backpressured else error.ConcurrencyUnavailable, client.callInPhase(alloc, request, null, client.rpcDeadline(request), &dispatched, .ordinary));
-                    try std.testing.expectEqual(state != .not_sent, dispatched);
-                    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+                for ([_]anyerror{ error.ConcurrencyUnavailable, error.ConnectionRefused, error.ConnectionResetByPeer, error.Timeout }) |failure| {
+                    for ([_]@FieldType(rpc.Request, "operation"){ .admit, .capture, .ranked_prepare, .ranked_fence, .ranked_pin, .validate, .ranked_search, .next }) |operation| {
+                        for ([_]Client.CallPhase{ .ordinary, .ranked_admission }) |phase| {
+                            var fixture: Fixture = .{ .state = state, .failure = failure };
+                            const client = try Client.create(alloc, .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
+                            defer client.destroy();
+                            const request = rpc.Request{ .operation = operation, .connection = client.connection, .schema_version = 5, .lease_ms = 1000 };
+                            var dispatched = false;
+                            const before_fence = switch (operation) {
+                                .admit, .capture => phase == .ranked_admission,
+                                .ranked_prepare, .ranked_fence => true,
+                                else => false,
+                            };
+                            const scheduler = switch (operation) {
+                                .admit, .ranked_prepare, .ranked_fence, .ranked_pin => true,
+                                else => false,
+                            };
+                            const expected = if (state != .not_sent) failure else if (scheduler and failure == error.ConcurrencyUnavailable)
+                                error.Backpressured
+                            else if (before_fence and failure == error.ConnectionRefused)
+                                error.RankedOwnerNotContacted
+                            else
+                                failure;
+                            try std.testing.expectError(expected, client.callInPhase(alloc, request, null, client.rpcDeadline(request), &dispatched, phase));
+                            try std.testing.expect(client.poisoned.load(.acquire));
+                            try std.testing.expectEqual(state != .not_sent, dispatched);
+                            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+                        }
+                    }
                 }
             }
         }

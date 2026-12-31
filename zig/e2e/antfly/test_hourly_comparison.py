@@ -5063,6 +5063,12 @@ def comparison_coverage_fixture():
             ],
             requested=1,
             batches=1,
+            initial="ok",
+            final=["ok", "ok"],
+            sentinel=["ok", "ok"],
+            sentinel_receipts=[
+                dict(batch=2, rows=1, status="committed", ack_ns=1, confirmed_ns=2)
+            ],
             write_p99_ms=300,
         )
         metrics["p99_observations"] = p99_observations(metrics)
@@ -5865,6 +5871,47 @@ def test_balanced_comparison_detects_every_torn_rotation():
         assert Counter(doc["at"] for doc in docs.values()) == expected
 
 
+def comparison_submitter(api, table_name, *, rounds, sync):
+    """Bind the destination before reader diagnostics and the final sentinel."""
+    assert sync in ("write", "full_index")
+
+    def submit(docs, shift, on_ack=None):
+        # Only timed replacements vary their acknowledgement level. Setup and
+        # the one-row sentinel must be visible to the indexed verification.
+        confirm_batch(
+            api,
+            table_name,
+            docs,
+            indexed=True,
+            wait_for_index=sync == "full_index" or shift == 0 or shift > rounds,
+            on_ack=on_ack,
+        )
+
+    return submit
+
+
+@pytest.mark.parametrize("sync", ["write", "full_index"])
+def test_comparison_sentinel_uses_original_table_and_index_barrier(sync):
+    writes = []
+
+    class API:
+        def batch_write(self, table, *, inserts, sync_level):
+            writes.append((table, len(inserts), sync_level))
+            return {"status": "committed", "inserted": len(inserts)}
+
+    table = "hourly_activation"
+    submit = comparison_submitter(API(), table, rounds=20, sync=sync)
+    hours, prefixes = comparison_fields("skewed")
+    submit(comparison_documents(hours, prefixes, range(960), 0), 0)
+    submit(comparison_documents(hours, prefixes, range(120), 20), 20)
+    submit(comparison_documents(hours, prefixes, [0], 21), 21)
+    assert writes == [
+        (table, 960, "full_index"),
+        (table, 120, sync),
+        (table, 1, "full_index"),
+    ]
+
+
 def sentinel_counts(expected, hours, rounds):
     # All profiles finish with an even round replacing the first 120 rows.
     # Moving just row zero one hour makes stale seed/final histograms detectable.
@@ -6557,8 +6604,8 @@ def test_hourly_comparison(stateful_api):
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
-    name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
-    assert name == "hourly_activation"
+    table_name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
+    assert table_name == "hourly_activation"
     rows, shards, rounds = comparison_runner()["SIZES"][
         os.environ["ANTFLY_COMPARISON_SIZE"]
     ]
@@ -6576,12 +6623,12 @@ def test_hourly_comparison(stateful_api):
     enrollment_ns = api._server.root_enrollment_ns
     assert enrollment_ns is not None
     config, _ = hourly_config(shards, "distributed")
-    table = f"/tables/{name}"
+    table = f"/tables/{table_name}"
     comparison_progress("activation")
     create_start = time.monotonic_ns()
     create_response = api._request("POST", table, config)
     received = time.monotonic_ns()
-    finish_create_table(api, name, create_response)
+    finish_create_table(api, table_name, create_response)
     resolved = time.monotonic_ns()
     # All arms must see the new catalog entry before the first query.
     # Never repeat creation, a failed query, or an ambiguous mutation.
@@ -6591,7 +6638,7 @@ def test_hourly_comparison(stateful_api):
         observed = api._request("GET", table)
         if observed.status_code != 404:
             info = api._check(observed)
-            assert (info.get("name") or info.get("table_name")) == name
+            assert (info.get("name") or info.get("table_name")) == table_name
             if arm == "fresh":
                 assert info.get("statement_ready") is True, info
             break
@@ -6624,24 +6671,15 @@ def test_hourly_comparison(stateful_api):
     print(f"startup_ns={startup} absent_observations={missing}", flush=True)
 
     sync = os.getenv("ANTFLY_COMPARISON_SYNC", "full_index")
-    assert sync in ("write", "full_index")
+    submit = comparison_submitter(api, table_name, rounds=rounds, sync=sync)
     seed_keys = None
 
     def write(ids, shift, on_ack=None):
         nonlocal seed_keys
-        # Keep setup and the final visibility sentinel fully indexed.
-        # Only the timed replacement loop varies the acknowledgment level.
         docs = comparison_documents(
             hours, prefixes, ids, shift, unique_documents=unique_documents
         )
-        confirm_batch(
-            api,
-            name,
-            docs,
-            indexed=True,
-            wait_for_index=sync == "full_index" or shift == 0 or shift > rounds,
-            on_ack=on_ack,
-        )
+        submit(docs, shift, on_ack)
         if shift == 0:
             seed_keys = docs.keys()
 

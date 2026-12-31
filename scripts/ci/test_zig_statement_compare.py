@@ -77,6 +77,12 @@ def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
         ],
         requested=rounds,
         batches=rounds,
+        initial="ok",
+        final=["ok", "ok"],
+        sentinel=["ok", "ok"],
+        sentinel_receipts=[
+            dict(batch=rounds + 1, rows=1, status="committed", ack_ns=1, confirmed_ns=2)
+        ],
         completed=400,
         seconds=10,
         reader_drain_seconds=0,
@@ -382,6 +388,48 @@ class ComparisonTests(unittest.TestCase):
                 "-Dstatement-terminal-trace=false",
             ):
                 self.assertIn(flag, command)
+
+    def test_native_main_rechecks_tracking_ref_with_clean_detached_checkouts(self):
+        self.report = lambda arm: release_report(arm, rounds=1200, paced=True)
+        for trials, actual in ((0, "moved"), (1, "moved"), (4, "moved"), (4, None)):
+            self.builds.clear()
+            self.launches.clear()
+
+            def tracking_ref(ref):
+                self.assertEqual(ref, "origin/main")
+                if not self.builds or len(self.launches) < trials:
+                    return "base"
+                if actual is None:
+                    raise subprocess.CalledProcessError(128, ["git", "rev-parse"])
+                return actual
+
+            with (
+                self.subTest(trials=trials, actual=actual),
+                patch.object(compare, "remote_commit", tracking_ref),
+            ):
+                result = self.invoke(
+                    f"tracking-{trials}-{actual}",
+                    "--native-main",
+                    "--size",
+                    "release",
+                    "--reader-period-ms",
+                    "100",
+                    disabled=None,
+                )
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["base_commit"], "base")
+                self.assertEqual(len(self.launches), trials)
+                self.assertEqual(len(result["runs"]), trials)
+                self.assertEqual(
+                    result["baseline_mismatch"],
+                    dict(
+                        ref="origin/main",
+                        expected="base",
+                        actual=actual,
+                        index=trials - 1 if trials else 0,
+                        phase="after" if trials else "before",
+                    ),
+                )
 
     def test_engineering_misses_are_visible_below_strict_release_limits(self):
         metrics = release_report("fresh", paced=True)
@@ -1436,6 +1484,40 @@ class ComparisonTests(unittest.TestCase):
             self.assertIn(
                 "seed_rows_by_range", compare.workload_mismatches(request, arm, metrics)
             )
+
+    def test_release_replays_the_last_changed_row_before_crediting_coverage(self):
+        metrics = release_report("fresh", rounds=1200)
+        receipt = metrics["sentinel_receipts"][0]
+        request = dict(metrics, reader_period_ms=0)
+        run = dict(arm="fresh", exit_code=0, compiler_overlap=False, metrics=metrics)
+        self.assertTrue(compare.covered_metrics(run))
+        for change in (
+            dict(initial="failed"),
+            dict(final=["ok"]),
+            dict(sentinel=[dict(batch=1201, status=400)]),
+            dict(sentinel_receipts=[]),
+            dict(sentinel_receipts=[receipt, receipt]),
+            dict(sentinel_receipts=[None]),
+            *(
+                dict(sentinel_receipts=[dict(receipt, **invalid)])
+                for invalid in (
+                    dict(rows=True),
+                    dict(batch=1200),
+                    dict(status="aborted"),
+                    dict(ack_ns=0),
+                    dict(confirmed_ns=None),
+                    dict(confirmed_ns=0),
+                )
+            ),
+        ):
+            with self.subTest(change=change):
+                bad = dict(metrics, **change)
+                self.assertIn(
+                    "read_probes", compare.workload_mismatches(request, "fresh", bad)
+                )
+                self.assertEqual(compare.covered_metrics(dict(run, metrics=bad)), set())
+        receipt["status"] = "committed_pending"
+        self.assertTrue(compare.covered_metrics(run))
 
     def test_workload_provenance_checks_each_replacement_and_reader(self):
         report = release_report("fresh", rounds=1200, paced=True)

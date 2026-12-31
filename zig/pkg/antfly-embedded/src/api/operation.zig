@@ -419,7 +419,17 @@ pub const RequestContext = struct {
 };
 
 pub const RowPolicyProofProvider = struct {
-    pub const Result = union(enum) { unhandled, handled: ?[]u8 };
+    /// A durable request must replay authorization at the exact instant
+    /// used to sign it, even if the wall clock moves before submission.
+    pub const Admission = struct {
+        proof: []u8,
+        admitted_at_seconds: i64,
+
+        pub fn bytes(value: ?Admission) ?[]u8 {
+            return if (value) |signed| signed.proof else null;
+        }
+    };
+    pub const Result = union(enum) { unhandled, handled: ?Admission };
     ptr: *const anyopaque,
     sign: *const fn (*const anyopaque, std.mem.Allocator, u64, []const u8, []const u8, ?u32, @import("../usermgr/row_policy_authority.zig").Purpose) anyerror!Result,
 };
