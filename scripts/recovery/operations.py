@@ -49,7 +49,9 @@ from .evidence import (
 
 PHASES = ("plan", "validate", "prepare", "execute", "verify", "publish", "retire")
 TERMINAL = ("complete", "cancelled")
-GATES = ("resume", "retirement_approval", "stopped_recovery", "cold_rejoin")
+_RECOVERY_GATES = ("stopped_recovery", "cold_rejoin")
+_RECOVERY_FIELDS = tuple(f"requires_{gate}" for gate in _RECOVERY_GATES)
+GATES = ("resume", "retirement_approval", *_RECOVERY_GATES)
 ACTIONS = ("plan", "status", "advance", "pause", "resume", "cancel")
 KINDS = ("migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "retire")
 BACKENDS = ("local", "raft", "quepaxa", "hot_standby")
@@ -328,7 +330,48 @@ def _writer_phase(state):
     )
 
 
-def _validate(state, initial):
+def _validate_receipts(state, recovery_gate):
+    # These fields control whether a multi-turn invocation may continue.
+    # Validate both newly issued and replayed receipts before interpreting them.
+    evidence = state["evidence"]
+    gates = _RECOVERY_FIELDS
+    for receipt in evidence.values():
+        require(
+            type(receipt) is dict
+            and receipt
+            and all(_text(key) for key in receipt)
+            and all(type(receipt.get(key, False)) is bool for key in gates),
+            "invalid operation receipt",
+        )
+    if "publish" not in evidence:
+        return
+    published = evidence["publish"]
+    if recovery_gate is not None:
+        require(
+            published.get(f"requires_{recovery_gate}") is True,
+            "missing required recovery gate",
+        )
+    require(
+        all(not evidence["verify"].get(key) or published.get(key) for key in gates)
+        and not any(evidence.get("retire", {}).get(key) for key in gates),
+        "unresolved recovery requirement",
+    )
+    if state["plan"]["operation"] == "retire":
+        require(
+            not published.get("requires_cold_rejoin"),
+            "rejoin pending at retirement approval",
+        )
+    if published.get("requires_stopped_recovery"):
+        stopped = state["data"].get("stopped_verified", False)
+        require(
+            published.get("requires_cold_rejoin")
+            and type(stopped) is bool
+            and (state["phase"] != "complete" or stopped),
+            "invalid stopped recovery progress",
+        )
+
+
+def _validate(state, initial, recovery_gate=None):
     require(
         type(state) is dict
         and state.keys() == initial.keys()
@@ -370,10 +413,10 @@ def _validate(state, initial):
         "cancelled": {"cancel"},
     }.get(phase, set())
     require(
-        set(state["evidence"]) == required
-        and all(type(v) is dict and v for v in state["evidence"].values()),
+        set(state["evidence"]) == required,
         "missing recovery or publication evidence",
     )
+    _validate_receipts(state, recovery_gate)
     require(
         phase not in TERMINAL
         or not (state["claimed"] or state["paused"] or state["error"]),
@@ -473,8 +516,11 @@ def _checkpoint_bytes(state, secret):
 class Cursor:
     """Atomic intent and receipt in a single authenticated slot."""
 
-    def __init__(self, directory, path, resolve_plan, secret, check_invocation):
+    def __init__(
+        self, directory, path, resolve_plan, secret, check_invocation, recovery_gate
+    ):
         self.check_invocation = check_invocation
+        self.recovery_gate = recovery_gate
         self.directory = directory
         self.path = path
         self.secret = secret
@@ -500,7 +546,7 @@ class Cursor:
             error=None,
         )
         self.state = self.initial if loaded is None else loaded
-        _validate(self.state, self.initial)
+        _validate(self.state, self.initial, self.recovery_gate)
         if loaded is not None:
             os.fsync(directory)
         else:
@@ -518,7 +564,7 @@ class Cursor:
     def save(self, *, before_replace=None, **fields):
         state = dict(self.state, **fields)
         state["revision"] += 1
-        _validate(state, self.initial)
+        _validate(state, self.initial, self.recovery_gate)
         envelope, state = _checkpoint_bytes(state, self.secret)
 
         # File sync may outlast the deadline or a mounted control generation.
@@ -584,6 +630,7 @@ class Cursor:
                     and state["plan"]["operation"] in ("restore", "migrate")
                     and type(v) is str
                     and re.fullmatch("[1-9][0-9]{0,18}", v)
+                    and _number(int(v))
                 )
             },
             finished=state["phase"] in TERMINAL,
@@ -714,6 +761,17 @@ def _dispatch(cursor, adapter, deadline, check_current):
             evidence[phase] = step.evidence
         else:
             require(step.evidence is None, "premature operation evidence")
+        # The stopped-store inspection and the cold restart are distinct
+        # admissions. Neither publication nor a single final turn proves both.
+        if evidence.get("publish", {}).get("requires_stopped_recovery"):
+            if phase == "publish":
+                require(
+                    not step.data.get("stopped_verified"), "premature stopped recovery"
+                )
+            elif phase == "retire" and step.done:
+                require(
+                    original.get("stopped_verified") is True, "missing stopped recovery"
+                )
         ctx.check()
         cursor.save(
             before_replace=admission_check,
@@ -776,6 +834,7 @@ def run(
     operator_secret,
     adapter=None,
     adapter_factory=None,
+    recovery_gate=None,
     action="advance",
     deadline=None,
     expected=None,
@@ -784,6 +843,10 @@ def run(
 ):
     """Inspect or advance at most one turn under a bounded invocation budget."""
     require(action in ACTIONS, "invalid operation action")
+    require(
+        recovery_gate is None or recovery_gate in _RECOVERY_GATES,
+        "invalid recovery gate",
+    )
     require(
         type(operator_secret) is bytes and len(operator_secret) == 32,
         "invalid operation secret",
@@ -865,7 +928,12 @@ def run(
         _locked(path, action not in ("plan", "status")) as directory,
     ):
         cursor = Cursor(
-            directory, path, resolve_plan, operator_secret, check_invocation
+            directory,
+            path,
+            resolve_plan,
+            operator_secret,
+            check_invocation,
+            recovery_gate,
         )
         state = cursor.state
         plan = state["plan"]

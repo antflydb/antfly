@@ -96,6 +96,7 @@ class Owner:
         self.serving = True
         self.started = []
         self.committed = set()
+        self.publication = {"verified": True}
         self.interrupt = None
         self.block = False
 
@@ -121,7 +122,7 @@ class Owner:
     def _step(self, ctx, data):
         self.started.append((ctx.phase, ctx.retry))
         ctx.check()
-        receipt = (ctx.phase, data.get("rows", 0))
+        receipt = (ctx.phase, data.get("rows", 0), data.get("stopped_verified"))
         self.committed.add(receipt)
         if ctx.phase == self.interrupt:
             self.interrupt = None
@@ -136,12 +137,15 @@ class Owner:
             )
         if ctx.phase == "publish":
             assert ctx.evidence["verify"] == {"verified": True}
+            return ops.Step(data, evidence=self.publication)
         if ctx.phase == "retire":
-            assert ctx.evidence["publish"] == {"verified": True}
+            assert ctx.evidence["publish"] == self.publication
+            if self.publication.get("requires_stopped_recovery") and not data.get(
+                "stopped_verified"
+            ):
+                return ops.Step(dict(data, stopped_verified=True), done=False)
         evidence = (
-            {"verified": True}
-            if ctx.phase in ("verify", "publish", "retire", "cancel")
-            else None
+            {"verified": True} if ctx.phase in ("verify", "retire", "cancel") else None
         )
         return ops.Step(data, evidence=evidence)
 
@@ -181,6 +185,10 @@ def cli_turn(case, monkeypatch, capsys, request):
     if scope:
         plan["spec"]["scope"] = scope
     capability = replace(cli.ROUTES[route], factory=lambda *_: owner)
+    if capability.cold_rejoin:
+        owner.publication["requires_cold_rejoin"] = True
+        if plan["operation"] == "rotate":
+            owner.publication["requires_stopped_recovery"] = True
     monkeypatch.setitem(cli.ROUTES, route, capability)
     path = pin.parent / "plan.json"
     path.write_text(json.dumps(plan))
@@ -212,11 +220,13 @@ def cli_turn(case, monkeypatch, capsys, request):
     return invoke
 
 
-def _registered_routes():
+def _registered_routes(*, rejoin_only=False):
     import encryption_operation as cli
 
     return [
-        pytest.param(key, id="-".join(filter(None, key))) for key in sorted(cli.ROUTES)
+        pytest.param(key, id="-".join(filter(None, key)))
+        for key in sorted(cli.ROUTES)
+        if not rejoin_only or cli.ROUTES[key].cold_rejoin
     ]
 
 
@@ -271,11 +281,52 @@ def test_registered_route_reacquires_budget_and_authority_at_every_turn(
         result = cli_turn(
             "advance", "--retirement-approval", result["required_approval"]
         )
+    stopped = owner.publication.get("requires_stopped_recovery", False)
+    if stopped:
+        assert result["wait_for"] == "stopped_recovery"
+        result = cli_turn("advance", "--max-turns", "6")
+    if owner.publication.get("requires_cold_rejoin"):
+        assert result["wait_for"] == "cold_rejoin"
+        result = cli_turn("advance")
     assert result["finished"] and result["phase"] == "complete"
-    assert result["turns"] == 7 and len(owner.committed) == 7
+    assert result["turns"] == len(owner.committed) == 7 + int(stopped)
     assert [row[:2] for row in admissions] == owner.started
     assert cli_turn("status") == result
     assert operation_control.current() is None
+
+
+@pytest.mark.parametrize(
+    "cli_turn", _registered_routes(rejoin_only=True), indirect=True
+)
+def test_registered_route_requires_recovery_on_publication_and_replay(case, cli_turn):
+    owner, plan, pin, turn = case
+    required = (
+        "requires_stopped_recovery"
+        if plan["operation"] == "rotate"
+        else "requires_cold_rejoin"
+    )
+    del owner.publication[required]
+    rejected = cli_turn("advance", "--max-turns", "10", code=1)
+    assert rejected["phase"] == "publish" and rejected["error"] == "rejected"
+    assert rejected["claimed"] and "publish" not in rejected["evidence"]
+    owner.publication[required] = True
+    assert cli_turn("advance", "--max-turns", "10")["phase"] == "retire"
+    assert owner.started[-1] == ("publish", True)
+
+    # Even an authenticated checkpoint must satisfy the registered contract
+    # before controls replay it or a new admission can run.
+    state = json.loads(pin.read_bytes())["state"]
+    del state["evidence"]["publish"][required]
+    raw, _ = ops._checkpoint_bytes(state, turn.keywords["operator_secret"])
+    pin.write_bytes(raw)
+    owner.serving = False
+    for action in ("status", "pause", "advance"):
+        assert cli_turn(action, code=1) == {
+            "version": 1,
+            "finished": False,
+            "error": "rejected",
+        }
+    assert pin.read_bytes() == raw
 
 
 @pytest.mark.parametrize("cli_turn", _registered_routes(), indirect=True)
@@ -630,6 +681,90 @@ def test_mandatory_recovery_before_publication(case):
         ops.run(dict(plan, backend="raft"), pin, **turn.keywords)
 
 
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {"": True},
+        {"rejoin\n": True},
+        {"requires_cold_rejoin": 1},
+        {"requires_cold_rejoin": "true"},
+        {"requires_cold_rejoin": True, "requires_stopped_recovery": 1},
+        {"requires_stopped_recovery": True},
+    ],
+)
+def test_invalid_publication_cannot_suppress_operator_gates(case, cli_turn, receipt):
+    owner, _, _, _ = case
+    owner.publish = lambda ctx, data: ops.Step(data, evidence=receipt)
+    report = cli_turn("advance", "--max-turns", "10", code=1)
+    assert report["phase"] == "publish" and report["error"] == "rejected"
+    assert report["claimed"] and report["publication_started"]
+    assert report["evidence"] == {"verify": {"verified": True}}
+    assert cli_turn("status") == report
+    owner.publish = owner._step
+    assert cli_turn("advance", "--max-turns", "2")["finished"]
+    assert owner.started[-2:] == [("publish", True), ("retire", False)]
+
+
+def test_verified_rejoin_requirement_survives_publication_and_resume(case, cli_turn):
+    owner, _, _, _ = case
+    gate = {"requires_cold_rejoin": True}
+    owner.verify = lambda ctx, data: ops.Step(data, evidence=gate)
+    owner.publish = lambda ctx, data: ops.Step(data, evidence={"published": True})
+    failed = cli_turn("advance", "--max-turns", "10", code=1)
+    assert failed["phase"] == "publish" and failed["error"] == "rejected"
+    owner.publish = owner.verify
+    pending = cli_turn("advance", "--max-turns", "10")
+    assert pending["wait_for"] == "cold_rejoin"
+    assert cli_turn("pause")["wait_for"] == "resume"
+    assert cli_turn("resume")["wait_for"] == "cold_rejoin"
+    owner.retire = owner.verify
+    failed = cli_turn("advance", code=1)
+    assert failed["error"] == "rejected" and failed["wait_for"] == "cold_rejoin"
+    owner.retire = lambda ctx, data: ops.Step(data, evidence={"cold_recovery": True})
+    assert cli_turn("advance")["finished"]
+
+
+@pytest.mark.parametrize("cli_turn", [("raft", "rotate", "")], indirect=True)
+def test_stopped_recovery_must_be_checkpointed_before_cold_rejoin(case, cli_turn):
+    owner, _, _, _ = case
+    gates = {"requires_cold_rejoin": True, "requires_stopped_recovery": True}
+    owner.publish = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=True), evidence=gates
+    )
+    failed = cli_turn("advance", "--max-turns", "10", code=1)
+    assert failed["phase"] == "publish" and failed["error"] == "rejected"
+    owner.publish = lambda ctx, data: ops.Step(data, evidence=gates)
+    assert cli_turn("advance", "--max-turns", "10")["wait_for"] == "stopped_recovery"
+    owner.retire = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=True), evidence={"cold_recovery": True}
+    )
+    failed = cli_turn("advance", code=1)
+    assert failed["error"] == "rejected" and failed["wait_for"] == "stopped_recovery"
+    owner.retire = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=1), done=False
+    )
+    assert cli_turn("advance", code=1)["error"] == "rejected"
+    owner.retire = lambda ctx, data: ops.Step(
+        dict(data, stopped_verified=True), done=False
+    )
+    stopped = cli_turn("advance", "--max-turns", "10")
+    assert (
+        stopped["wait_for"] == "cold_rejoin" and stopped["progress"]["stopped_verified"]
+    )
+    assert cli_turn("status") == stopped
+    owner.retire = lambda ctx, data: ops.Step(data, evidence={"cold_recovery": True})
+    assert cli_turn("advance")["finished"]
+
+
+@pytest.mark.parametrize("cli_turn", [("raft", "retire", "")], indirect=True)
+def test_retirement_approval_cannot_mask_an_outstanding_rejoin(case, cli_turn):
+    owner, _, _, _ = case
+    owner.publication["requires_cold_rejoin"] = True
+    failed = cli_turn("advance", "--max-turns", "10", code=1)
+    assert failed["phase"] == "publish" and failed["error"] == "rejected"
+    assert "required_approval" not in failed
+
+
 def test_retirement_requires_checkpoint_bound_evidence(case):
     owner, plan, pin, turn = case
     plan["operation"] = "retire"
@@ -931,6 +1066,7 @@ def test_invalid_evidence_is_not_a_timeout(case, error, code):
         ("quepaxa", "rewrap", "1", False),
         ("raft", "restore", 1, False),
         ("raft", "restore", "007", False),
+        ("raft", "restore", "9223372036854775808", False),
         ("quepaxa", "migrate", "9" * 20, False),
         ("raft", "restore", "/private/input", False),
     ],

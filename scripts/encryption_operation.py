@@ -126,12 +126,17 @@ def _standby_recovery(plan, _checkpoint):
 class Capability:
     scope: str
     factory: Callable
-    cold_rejoin: bool = False
+    recovery_gate: str | None = None
     cohort: bool = False
     # A scope which changes the physical ownership boundary must be
     # explicitly selected in the authenticated spec. Never infer it from
     # paths, optional fields or the outcome of opening another adapter.
     explicit: bool = False
+
+    @property
+    def cold_rejoin(self):
+        # A stopped-store inspection is an additional gate before rejoin.
+        return self.recovery_gate is not None
 
     @property
     def selector(self):
@@ -158,19 +163,31 @@ def _capabilities():
             Capability("detached_voter", _detached_recovery, explicit=True),
         )
         for operation in ("migrate", "restore"):
-            yield backend, operation, Capability("portable_table", _replica, True)
-        yield backend, "rewrap", Capability("stopped_voter", _voter, True)
-        yield backend, "rotate", Capability("managed_replica", _rotation, True)
+            yield (
+                backend,
+                operation,
+                Capability("portable_table", _replica, "cold_rejoin"),
+            )
+        yield backend, "rewrap", Capability("stopped_voter", _voter, "cold_rejoin")
+        yield (
+            backend,
+            "rotate",
+            Capability("managed_replica", _rotation, "stopped_recovery"),
+        )
     for backend in ("raft", "quepaxa", "hot_standby"):
         yield backend, "retire", Capability("retained_dependencies", _retirement)
     for operation in ("migrate", "restore"):
         yield (
             "hot_standby",
             operation,
-            Capability("pre_seed_table", _standby_restore, True),
+            Capability("pre_seed_table", _standby_restore, "cold_rejoin"),
         )
     yield "hot_standby", "recover", Capability("retained_seed", _standby_recovery)
-    yield "hot_standby", "rewrap", Capability("stopped_node", _standby_rewrap, True)
+    yield (
+        "hot_standby",
+        "rewrap",
+        Capability("stopped_node", _standby_rewrap, "cold_rejoin"),
+    )
 
 
 def _routes():
@@ -342,6 +359,7 @@ def _dispatch(args, plan, plan_pin, operator_pin, deadline, check_interrupted):
             path,
             operator_secret=operator,
             adapter_factory=load_adapter,
+            recovery_gate=capability.recovery_gate,
             action=args.action,
             deadline=deadline,
             check_current=current,
