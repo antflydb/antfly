@@ -370,6 +370,7 @@ pub const RetentionTarget = struct {
         const expected = self.expected orelse return error.SnapshotNotPublished;
         if (self.copy_required) try self.publishCopy(expected, context);
         const file = self.file orelse return error.SnapshotNotPublished;
+        const before = try file.stat(self.io);
         var envelope = try OpenEnvelope.init(alloc, file, self.io, expected.identity, self.keyring);
         defer envelope.deinit();
         if (!std.meta.eql(expected, envelope.receipt())) return error.SnapshotPayloadIdentityConflict;
@@ -379,6 +380,12 @@ pub const RetentionTarget = struct {
         // may have completed linking but lost the directory-sync response.
         try fs_paths.syncDirPortable(self.io, self.directory);
         try context.ensureActive();
+        // Retiring the donor link can change ctime while we read. Its
+        // contents must stay fixed, and the *retained* name must still
+        // select this descriptor before we report a durable reference.
+        const selected: Published = .{ .file = file, .before = try file.stat(self.io), .path = self.path };
+        if (before.size != selected.before.size or !std.meta.eql(before.mtime, selected.before.mtime)) return error.SourceFileChanged;
+        try selected.requireCurrent(self.io, .cwd());
         if (envelope == .managed) try self.retained.enroll(&envelope.managed.envelope);
         return .{ .reference = self.reference, .identity = expected.identity, .payload_len = expected.payload_len, .digest = expected.digest, .application_manifest = manifest };
     }

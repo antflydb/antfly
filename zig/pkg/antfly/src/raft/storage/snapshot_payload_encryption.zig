@@ -720,6 +720,9 @@ test "raft snapshot rewrap preserves another stage on cancellation and pins reta
         try t.expectEqualStrings("b", parsed.value.object.get("key_dependency").?.object.get("key_reference").?.string);
     }
     try t.expectEqualDeep(receipt, try store.validateReceipt(a, io, snapshots, 72, 4, old));
+    // A reader may finish on its original generation. A publisher must
+    // not claim the retained name still selects that generation.
+    try t.expectError(error.SourceFileChanged, target.finish(a));
     var current = try store.openRetainedWithKeyring(a, io, snapshots, reference, receipt.identity, next);
     defer current.deinit();
     var original = try reader.read(a);
