@@ -2364,9 +2364,11 @@ pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Con
     if (!draft_config.gemma4_mtp_assistant or (backend != .metal and backend != .cuda)) return false;
     if (!isPureGreedyConfig(config) or config.grammar != null or config.kv_cache_mode == .select_v1 or config.prompt_cache_enabled) return false;
     if (draft_config.sliding_window > target.sliding_window) return false;
-    // A CUDA target with a draft keeps its drafted decode unless planned
-    // steps are asked for: planned rounds there are unmeasured.
-    if (backend == .cuda and !std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1")) return false;
+    // On CUDA, as on Metal, drafting trails planned greedy decode: E2B
+    // (GB10, 256 tokens) drafted through the gated decoder at 23-32 tok/s
+    // and as planned rounds at 34-46 against 110-128 greedy, and neither
+    // kept greedy's tokens at every depth (plan-execution.md, "Gemma 4
+    // 26B-A4B planned decode on CUDA").
     return gpt_arch.plainKvServes(&target) and plannedStepsRequested(backend, &target);
 }
 
