@@ -1956,6 +1956,64 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 31 UTC catalog admission and listener shutdown
+
+Replaying the three metadata WALs from an interrupted create showed that
+the preferred voter had already bound a different value to the next slot.
+All three voters chose that value. A fresh caller now helps the incumbent
+without storing or sending its own payload. It must recheck admission at
+the next cut. If its own proposal may have started, it still reports an
+unknown outcome. This applies to both fresh catalog IDs and fresh journal
+nonces. Retrying an existing identity still uses its original receipt path.
+
+The [HTTP catalog test](../../bench/consensus/metadata_replication_test.zig)
+reproduced the incorrect unknown outcome for both forms of fresh request.
+All 53 checks passed after the fix. An independent
+[listener regression](../../pkg/antfly-embedded/src/common/http/std_http_listener.zig)
+reproduced a timeout when the stop path could not connect to its own
+listening address. The listener now cancels the accept task and joins it
+before releasing the socket. All 33 focused checks passed.
+
+Stripped Debug build
+`41bf14affb334948b08c563e8678db69c4fec9b692b96f71f33b4e60704a4917`
+passed the six generated DAG recovery cases. Three repetitions of the
+[remote transaction test](../../e2e/antfly/test_transactions.py)
+lost the first owner reply independently for each participant. Each table
+retried on a different voter, including when the responses interleaved.
+
+### December 31 UTC encrypted managed SQL recovery
+
+All three [relational checkpoint scenarios](../../e2e/antfly/test_managed_enrollment.py)
+passed on stripped Debug build
+`c5318e55f136482f18381d82899fd29a67b81bf36bf6bf39a5b926f6fd3dae5a`
+with AES file encryption and strict PQ enabled. The catalog and ordinary
+shard hosts ran Raft/Raft, QuePaxa/Raft and QuePaxa/QuePaxa. The managed
+file cohort replicates independently. Each run issued 4,160 writes, restored
+a lagging voter, elected a cold majority, transferred the checkpoint and
+checked both later writes and reopen.
+
+### December 31 UTC splitting a table with an active DAG
+
+The ordered split checkpoint carries the destination's producer bindings.
+Admission checks the table incarnation, index definitions and generations,
+source and destination groups, transition attempt and sequence. The private
+child keeps the roster with its bootstrap marker. The ordered successor
+installs it before the new range becomes public. The parent and child use
+different producer identities and retain a common cycle authority.
+
+Both [active split cases](../../e2e/antfly/test_graph.py) initially stalled
+while the child tried to acquire the catalog mutex a second time. The
+successor now retires the parent cuts under the lock it already holds.
+Stripped Debug binary
+`e7b134dc94d701518d191fcb492788039ced749826fa3a958fa8fb5bf968d030`
+passed both cases with a withheld write reply, a cold quorum restart,
+receipt replay, cycle rejection and a legal edge reversal. The same binary
+passed ten Raft and QuePaxa cases covering authority loss, blocked delivery
+and missing prepare, commit and cleanup replies across replica sets.
+The retry tests require explicit precommit rejection and limit backoff
+to the original deadline. An unknown result or a lost connection stops
+automatic replay.
+
 ### December 31 UTC split siblings and owner changes
 
 A split preserves document ordinals, so the document namespace alone cannot
@@ -1989,6 +2047,15 @@ The first QuePaxa run timed out waiting for a copy, reading an index and
 submitting a split. The fixture now observes the exact transition on an
 unmarked gateway timeout and retries read-only traversal within its existing
 convergence period. These passes do not establish a failover latency bound.
+
+The six sibling cases passed together on the updated base with stripped
+Debug binary
+`c5318e55f136482f18381d82899fd29a67b81bf36bf6bf39a5b926f6fd3dae5a`.
+Both engines also passed the [reallocation checks](../../e2e/antfly/test_scaling.py)
+for a single request and for a queued request across cold restart. Eight
+additional cases on this build covered the replication spool listener,
+provisioned catalog identity and [tenant writes](../../e2e/antfly/test_tenant_failover.py)
+after a writer barrier, including mixed pgwire transactions.
 
 ### December 31 UTC changefeed recovery
 
