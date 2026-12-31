@@ -40,6 +40,18 @@ def test_queries_have_independent_results_and_disclosure_limits():
     assert cases["ranked"].expected[:2] == [["r000127", "512"], ["r000255", "512"]]
 
 
+@pytest.mark.parametrize("rows,twos,fours", [(129, 2, 2), (130, 4, 2), (257, 4, 4)])
+def test_lateral_producer_retains_both_consumers_without_reading_private_cells(
+    rows, twos, fours
+):
+    case = next(
+        item for item in bench.cases(rows, 128) if item.name == "lateral_public"
+    )
+    assert "CROSS JOIN LATERAL" in case.sql and "notes" in case.sql
+    assert case.opened == 0
+    assert case.expected == [["2"]] * twos + [["4"]] * fours
+
+
 def profile():
     return {
         "result_rows": 1,
@@ -82,6 +94,29 @@ def test_union_pair_has_equal_bounded_outputs_and_opposite_disclosure(count, wid
     assert len(public.expected) == 128
     assert sum(int(row[1]) for row in public.expected) == 2 * count
     assert sum(int(row[2]) for row in public.expected) == 2 * count * width
+
+
+@pytest.mark.parametrize("name,opened", [("shared_private", 257), ("shared_public", 0)])
+def test_shared_producer_charges_one_physical_scan_and_all_references(name, opened):
+    cases = {case.name: case for case in bench.cases(257, 1024)}
+    case = cases[name]
+    assert case.expected == cases["union_all_public"].expected
+    assert case.sql.count("FROM cached") == 2 and case.sql.count("FROM reports") == 1
+    assert case.parameters == (1024,) and case.opened == opened
+    runtime = profile()
+    runtime["result_rows"] = len(case.expected)
+    scan = runtime["nodes"][-1]
+    scan["rows"] = 257
+    scan["managed_work"].update(records_examined=258, decrypted_cells=opened)
+    result = bench.counters(json.dumps({"runtime": runtime}), case)
+    assert result["decrypted_cells"] == opened
+    # A second physical scan is wrong even if it opened no cells.
+    other = profile()["nodes"][-1]
+    other["managed_work"].update(records_examined=257, decrypted_cells=0)
+    other["rows"] = 257
+    runtime["nodes"].append(other)
+    with pytest.raises(ValueError, match="per-arm"):
+        bench.counters(json.dumps({"runtime": runtime}), case)
 
 
 def union_profile(case):

@@ -4795,6 +4795,9 @@ test "SQL derived demand prunes unused expressions and preserves shared position
         .{ .sql = "SELECT a FROM (SELECT x AS a,1/0 AS unused FROM (VALUES(1),(2)) t(x)) d", .expected = &.{ 1, 2 } },
         .{ .sql = "SELECT a FROM (SELECT x AS a,1/(x-1) AS unused FROM (VALUES(1),(2)) t(x) UNION ALL SELECT x AS b,1/(x-3) AS other FROM (VALUES(3),(4)) u(x)) d", .expected = &.{ 1, 2, 3, 4 } },
         .{ .sql = "WITH d AS MATERIALIZED (SELECT x AS a,x+2 AS b FROM (VALUES(1),(2)) t(x)) SELECT a FROM d UNION ALL SELECT b FROM d", .expected = &.{ 1, 2, 3, 4 } },
+        .{ .sql = "WITH d AS MATERIALIZED (SELECT x AS a,x+2 AS b,1/(x-1) AS unused FROM (VALUES(1),(2)) t(x)),e AS MATERIALIZED (SELECT a,b FROM d) SELECT a FROM d UNION ALL SELECT b FROM e", .expected = &.{ 1, 2, 3, 4 } },
+        .{ .sql = "WITH d AS (SELECT x AS a,x+2 AS b,1/(x-1) AS unused FROM (VALUES(1),(2)) t(x)) SELECT b FROM d UNION ALL SELECT a FROM d", .expected = &.{ 3, 4, 1, 2 } },
+        .{ .sql = "SELECT q.a FROM (SELECT x+2 AS n FROM (VALUES(1),(2)) t(x)) p CROSS JOIN LATERAL (WITH d AS MATERIALIZED (SELECT p.n AS a,p.n+2 AS b,1/(p.n-3) AS unused) SELECT a FROM d UNION ALL SELECT b FROM d) q ORDER BY q.a", .expected = &.{ 3, 4, 5, 6 } },
         .{ .sql = "SELECT a FROM (SELECT x AS a,x+2 AS b FROM (VALUES(1),(2)) t(x) UNION SELECT x AS a,x+3 AS b FROM (VALUES(1),(2)) t(x)) d ORDER BY a", .expected = &.{ 1, 1, 2, 2 } },
     };
     for (cases) |case| {

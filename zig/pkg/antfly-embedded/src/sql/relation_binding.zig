@@ -568,6 +568,9 @@ const Builder = struct {
     // correlation sites. Share a producer only within its binding authority
     // and defining outer frame, never by AST address alone.
     materialized_nodes: std.AutoHashMapUnmanaged(MaterializedIdentity, *const Node) = .empty,
+    // Producers are inserted after binding their dependencies. Track
+    // reachability separately from the requested columns for COUNT(*).
+    materialized_demand: std.AutoArrayHashMapUnmanaged(*const Node, MaterializedDemand) = .empty,
     auto_materialized: std.AutoHashMapUnmanaged(*const ast.Select, void) = .empty,
     recursive_active: ?*const RecursiveFrame = null,
     recursive_next: usize = 0,
@@ -575,7 +578,8 @@ const Builder = struct {
     outer_next: usize = 0,
     outer_used: [32]bool = @splat(false),
     assignment_expected: []const scalar.Type = &.{},
-    const OuterScope = struct { id: usize, columns: []const Column, parent: ?*const OuterScope, cte_boundary: usize };
+    const MaterializedDemand = struct { before_apply: ?usize, reachable: bool = false };
+    const OuterScope = struct { id: usize, columns: []const Column, parent: ?*const OuterScope, cte_boundary: usize, before_apply: ?usize = null };
     const RecursiveFrame = struct { id: usize, query: *const ast.Select, columns: []const Column, parent: ?*const RecursiveFrame };
     const Constraint = struct { expression: *const ast.Scalar, expected: ?ast.ColumnType = null, expected_type: ?scalar.Type = null, type_mismatch: ?anyerror = null };
 
@@ -2019,6 +2023,9 @@ const Builder = struct {
                                 const materialized = self.materialized_nodes.get(materialized_identity) orelse source: {
                                     const source = try self.derived(cte.query, cte.name, cte.columns, scope[0..i], depth + 1);
                                     try self.materialized_nodes.put(self.alloc, materialized_identity, source);
+                                    try self.materialized_demand.putNoClobber(self.alloc, source, .{
+                                        .before_apply = if (self.outer_scope) |frame| frame.before_apply else null,
+                                    });
                                     break :source source;
                                 };
                                 const columns = try self.alloc.dupe(Column, materialized.columns);
@@ -2304,12 +2311,22 @@ const Builder = struct {
                     if (self.outer_next == 32) return error.SqlProgramLimitExceeded;
                     const id = self.outer_next;
                     self.outer_next += 1;
-                    const frame: OuterScope = .{ .id = id, .columns = left.columns, .parent = self.outer_scope, .cte_boundary = scope.len };
+                    // RIGHT/FULL reject references to their left input and
+                    // run as ordinary joins. Any producer inside them still
+                    // belongs to the enclosing Apply, if there is one.
+                    const independent = join.kind == .right or join.kind == .full;
+                    const frame: OuterScope = .{
+                        .id = id,
+                        .columns = left.columns,
+                        .parent = self.outer_scope,
+                        .cte_boundary = scope.len,
+                        .before_apply = if (!independent) id else if (self.outer_scope) |parent| parent.before_apply else null,
+                    };
                     const saved_scope = self.outer_scope;
                     defer self.outer_scope = saved_scope;
                     self.outer_scope = &frame;
                     const source = try self.relation(join.right, scope, depth + 1);
-                    if (join.kind == .right or join.kind == .full) {
+                    if (independent) {
                         if (self.outer_used[id]) return error.InvalidLateralReference;
                         try self.uncorrelated(source, id);
                     } else {
@@ -3123,6 +3140,20 @@ fn projectOrderedPrograms(alloc: Allocator, source: []const ?scalar.Program, liv
     return source;
 }
 
+// Project each shared producer once, in reverse binding order within its
+// lexical scope. A dependent CTE contributes all references to its inputs
+// first. Re-projecting the producer could discard a live aggregate argument.
+fn projectMaterializations(builder: *Builder, needed: *std.StringHashMapUnmanaged(void), before_apply: ?usize) anyerror!void {
+    const producers = builder.materialized_demand.keys();
+    const demand = builder.materialized_demand.values();
+    var cursor = producers.len;
+    while (cursor != 0) {
+        cursor -= 1;
+        if (demand[cursor].before_apply == before_apply and demand[cursor].reachable)
+            try projectScans(builder, producers[cursor], needed);
+    }
+}
+
 fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMapUnmanaged(void)) anyerror!void {
     // Authorization consumes the complete declared view row before caller
     // projection. Cold-column pruning must not replace policy inputs by NULL.
@@ -3139,11 +3170,17 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             };
         },
         .materialized_ref => |source| {
-            // A materialized CTE stores its complete declared output once;
-            // references can project different columns without changing its
-            // producer's physical scan contract.
-            for (source.columns) |column| try needed.put(builder.alloc, column.internal, {});
-            try projectScans(builder, source, needed);
+            // The cache has a fixed row layout, but aliases can read
+            // disjoint subsets of it. Combine their needs by ordinal.
+            // All lexical dependencies remain bound for authorization.
+            if (source.columns.len != node.columns.len) return error.InvalidSqlBackendResponse;
+            const demand = builder.materialized_demand.getPtr(source) orelse return error.InvalidSqlBackendResponse;
+            demand.reachable = true;
+            const full = node.restrictsPushdown() or source.restrictsPushdown();
+            for (node.columns, source.columns) |ref, field| {
+                if (full or needed.contains(ref.internal) or field.type == .void or field.read_type_guard or field.domain_view != null)
+                    try needed.put(builder.alloc, field.internal, {});
+            }
         },
         .recursive => |recursive| {
             for (recursive.seed.columns) |column| try needed.put(builder.alloc, column.internal, {});
@@ -3201,6 +3238,9 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             if (apply.condition) |program| for (program.required_columns) |ordinal| try needed.put(builder.alloc, node.columns[ordinal].internal, {});
             if (apply.demand) |program| for (program.required_columns) |ordinal| try needed.put(builder.alloc, apply.left.columns[ordinal].internal, {});
             try projectScans(builder, apply.right, needed);
+            // A shared producer can reference an outer column which no
+            // consumer reads directly. Mark it before pruning the left.
+            try projectMaterializations(builder, needed, apply.id);
             try projectScans(builder, apply.left, needed);
         },
         .query => |query| {
@@ -3412,6 +3452,7 @@ fn bindWithPurpose(alloc: Allocator, backend: catalog.Backend, statement: ast.Se
         root = source;
     }
     try projectScans(&builder, root, &needed);
+    try projectMaterializations(&builder, &needed, null);
     const prepared_fields = try alloc.alloc([]const u8, builder.prepared_demands.count());
     var iterator = builder.prepared_demands.keyIterator();
     for (prepared_fields) |*field| field.* = iterator.next().?.*;

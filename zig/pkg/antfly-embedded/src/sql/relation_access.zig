@@ -1078,6 +1078,12 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "SELECT a.notes,b.visits FROM reports a JOIN reports b ON a.visits=b.visits WHERE b.balance>0", .grants = &.{ 1, 2 } },
         .{ .sql = "SELECT a.balance FROM reports a JOIN restricted_reports b ON a.visits=b.visits", .grants = &.{ 2, 0 } },
         .{ .sql = "WITH q AS MATERIALIZED (SELECT visits,notes FROM reports) SELECT a.notes,b.visits FROM q a JOIN q b ON a.visits=b.visits", .grants = &.{1} },
+        // Physical demand is the union of all references, including nested
+        // materializations. Every referenced source field still needs a grant.
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT visits,notes FROM reports) SELECT a.visits FROM q a JOIN q b ON a.visits=b.visits", .grants = &.{1}, .pruned = true },
+        .{ .sql = "WITH q AS (SELECT visits,octet_length(notes) AS size FROM reports) SELECT visits FROM q UNION ALL SELECT visits FROM q", .grants = &.{1}, .pruned = true },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT visits,notes FROM reports),d AS MATERIALIZED (SELECT visits,octet_length(notes) AS size FROM q) SELECT visits FROM d UNION ALL SELECT visits FROM q", .grants = &.{1}, .pruned = true },
+        .{ .sql = "SELECT d.v FROM (VALUES(1),(2)) p(n) JOIN LATERAL (WITH q AS MATERIALIZED (SELECT visits+p.n AS v,visits,notes FROM reports) SELECT v,visits FROM q UNION ALL SELECT v,visits FROM q) d ON d.visits=p.n", .grants = &.{1}, .pruned = true },
         .{ .sql = "SELECT q.visits FROM (SELECT visits,notes FROM reports) q", .grants = &.{1}, .pruned = true },
         .{ .sql = "SELECT q.visits FROM (SELECT visits,notes FROM reports ORDER BY visits LIMIT 2) q", .grants = &.{1}, .pruned = true },
         .{ .sql = "WITH q AS (SELECT visits,octet_length(notes) AS bytes FROM reports ORDER BY 1 LIMIT 2) SELECT q.visits FROM q", .grants = &.{1}, .pruned = true },
@@ -1195,6 +1201,13 @@ test "SQL relation access authorizes each alias before projecting live managed f
         try std.testing.expectError(error.UnsupportedSqlExecution, describe.bind(owned, backend, &rejected, &.{}));
         try std.testing.expectEqual(0, fixture.calls);
     }
+    // A correlated arithmetic expression alone cannot authorize a
+    // multiplying lateral join under the managed owner's equality policy.
+    var lateral = try compiler.compile(a, "SELECT d.v FROM (VALUES(1),(2)) p(n) CROSS JOIN LATERAL (WITH q AS MATERIALIZED (SELECT visits+p.n AS v,notes FROM reports) SELECT v FROM q UNION ALL SELECT v FROM q) d", .{});
+    defer lateral.deinit();
+    fixture = .{};
+    try std.testing.expectError(error.UnsupportedSqlExecution, describe.bind(owned, backend, &lateral, &.{}));
+    try std.testing.expectEqual(0, fixture.calls);
     var cross = try compiler.compile(a, "SELECT a.visits FROM reports a CROSS JOIN (SELECT max(balance) AS n FROM reports) b", .{});
     defer cross.deinit();
     fixture = .{};

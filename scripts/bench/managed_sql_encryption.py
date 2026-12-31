@@ -51,6 +51,7 @@ class Case:
     parameters: tuple = ()
     indexed: bool = False
     rows_per_arm: int | None = None
+    shared_input: bool = False
 
 
 def cases(count, width):
@@ -141,6 +142,39 @@ def cases(count, width):
             (width,),
             rows_per_arm=count,
         )
+    # Both references read one materialized producer. Only the second
+    # reference can require the private input. The first reference must
+    # neither suppress its sibling's demand nor force unused decryption.
+    for name, column, opened in (
+        ("shared_private", "note_bytes", count),
+        ("shared_public", "declared_bytes", 0),
+    ):
+        yield Case(
+            name,
+            "WITH cached AS MATERIALIZED (SELECT visits AS bucket, "
+            "CAST($1 AS INTEGER) AS declared_bytes, octet_length(notes) AS note_bytes "
+            "FROM reports) SELECT q.bucket, COUNT(*), SUM(q.n) "
+            "FROM (SELECT bucket,declared_bytes AS n FROM cached UNION ALL "
+            f"SELECT bucket,{column} AS bytes FROM cached) q "
+            "GROUP BY q.bucket ORDER BY q.bucket",
+            totals,
+            opened,
+            (width,),
+            rows_per_arm=count,
+            shared_input=True,
+        )
+
+    # Correlation is per outer row. Both references need the computed
+    # public value. The producer's private column stays out of the scan.
+    yield Case(
+        "lateral_public",
+        "SELECT d.v FROM (VALUES(1),(2)) p(n) CROSS JOIN LATERAL "
+        "(WITH q AS MATERIALIZED (SELECT visits+p.n AS v,notes FROM reports "
+        "WHERE visits=p.n) SELECT v FROM q UNION ALL SELECT v FROM q) d "
+        "ORDER BY d.v",
+        [[str(2 * i)] for i in (1, 2) for _ in range(2 * len(range(i, count, 128)))],
+        0,
+    )
 
 
 def counters(plan, case):
@@ -175,8 +209,9 @@ def counters(plan, case):
         # Use delivered scan rows to detect missing or duplicated arms. A
         # byte-limited native page can examine one row that does not fit,
         # then re-examine it on the next page without opening its cells.
-        if len(scans) != 2:
-            raise ValueError(f"{case.name} has unexpected per-arm work")
+        inputs = 1 if case.shared_input else 2
+        if len(scans) != inputs:
+            raise ValueError(f"{case.name} has unexpected per-arm work {len(scans)}")
         for node in scans:
             arm = node["managed_work"]
             rows = node.get("rows")
@@ -184,7 +219,7 @@ def counters(plan, case):
                 type(rows) is not int
                 or rows != case.rows_per_arm
                 or not rows <= arm["records_examined"] < rows + arm["owner_pages"]
-                or 2 * arm["decrypted_cells"] != case.opened
+                or inputs * arm["decrypted_cells"] != case.opened
             ):
                 raise ValueError(f"{case.name} has unexpected per-arm work")
         work["rows_per_arm"] = case.rows_per_arm
