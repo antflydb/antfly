@@ -1962,6 +1962,42 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### Statement audience after a cold Raft election
+
+A hosted statement stores its batch as a JSON string in `statement_rows`.
+After a cold election, the new leader looked only for the unescaped
+audience flag in a plain batch. With one voter down, each retry reached
+a majority and then missed the committed intent. Both surviving gateways
+kept serving the original enrichment after the source changed.
+
+After an active majority answers, the leader can check the prior intent
+against the retained log. It pins the group incarnation, voter set, term,
+index and digest, then opens the committed bytes outside the Raft lock.
+Stamped entries must decode under the projected route for that exact
+entry. An entry covered by a predecessor cut cannot establish support
+on the successor.
+A later publication can carry the same flag. The search skips it and
+continues back to the intent, sharing one byte budget and deadline.
+The leader rechecks the pin before use. A reachable voter that
+reports an incompatible reader still stops admission.
+
+The [context tests](../../e2e/antfly/test_context_sources.py) ran on
+stripped Debug binary `ccf96af21294` on macOS arm64. Both engines passed
+the live and cold majority cases. Four more cold Raft runs passed.
+Each cold run checked that both surviving gateways returned the new
+enrichment without the previous source value. Eight more cases passed
+across both engines, covering worker handoff, ownership returning to the
+same node and request deadlines.
+
+### Released Raft and hot standby upgrades
+
+A stripped macOS arm64 ReleaseFast build of `2bfc171cba`
+(binary SHA-256 prefix `c7c77bd96258`) passed 38 cases from v0.3.9 and 38 from v0.3.12.
+For each pinned release, the [Raft upgrade suite](../../e2e/antfly/test_backup_restore.py)
+ran 32 rolling upgrades and four verifier upgrades. The [standby suite](../../e2e/antfly/test_standby.py)
+ran two verifier upgrades. These checks cover the released storage and
+verifier formats. The first QuePaxa release will establish its own baseline.
+
 ### SQL owner recovery across generation changes
 
 When a private foreign-key parent loses its image, another relation in
