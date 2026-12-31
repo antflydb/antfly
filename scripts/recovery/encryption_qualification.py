@@ -84,6 +84,13 @@ PROOF_TESTS = {
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "backup export deadline is restricted to local archive output",
+    "restore input staging checkpoint preserves cancellation and deadline status across the private bridge",
+    "encrypted backup stream transforms stop between frames and retry from immutable input",
+    "AFB2 native and portable exports stop between blob chunks and retry the same source",
+    "lite portable import cancellation and encrypted restore deadlines discard staging and allow retry",
+    "lite promote helper stages backup then submits normal restore request",
+    "lite restore staging stops before manifest publication and keeps committed receipts",
     "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion",
     "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail",
     "multi raft pending snapshot keeps its payload through a leader change",
@@ -118,6 +125,10 @@ STORAGE_TESTS = (
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "SQL prepared native retirement bounds release work to one confirmed unadmitted command",
+    "SQL managed hash join costs live grouped ordering slots through shared CTE replay",
+    "SQL managed ordered aggregates retain protected lateral fractions across pages",
+    "retained read client search cohort drains a statement owner after standby graph ranked and cursor handoffs",
     "decision provider cancellation during post-quota revalidation prevents dispatch and retry",
     "decision functions candidate filtering sorting and aggregates reuse a named binding",
     "relational statement retries unavailable capture with fresh remote ownership before evaluation",

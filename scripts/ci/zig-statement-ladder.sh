@@ -69,8 +69,21 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply"
         "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
+    targets+=(antfly-api-table-read-test antfly-sql-command-producer-test
+        antfly-backup-stream-test backup-preflight-test lite-cmd-test)
     targets+=(functions-test antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
     release_checks+=(
+        "backup export deadline is restricted to local archive output"
+        "restore input staging checkpoint preserves cancellation and deadline status across the private bridge"
+        "encrypted backup stream transforms stop between frames and retry from immutable input"
+        "AFB2 native and portable exports stop between blob chunks and retry the same source"
+        "lite portable import cancellation and encrypted restore deadlines discard staging and allow retry"
+        "lite promote helper stages backup then submits normal restore request"
+        "lite restore staging stops before manifest publication and keeps committed receipts"
+        "SQL prepared native retirement bounds release work to one confirmed unadmitted command"
+        "SQL managed hash join costs live grouped ordering slots through shared CTE replay"
+        "SQL managed ordered aggregates retain protected lateral fractions across pages"
+        "retained read client search cohort drains a statement owner after standby graph ranked and cursor handoffs"
         "decision provider cancellation during post-quota revalidation prevents dispatch and retry"
         "decision functions candidate filtering sorting and aggregates reuse a named binding"
         "db ordered timeline SQL range activation is a durable control without row time"
@@ -511,6 +524,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
     -Dtest-filter="remote metadata source statement preparation" \
+    -Dtest-filter="remote metadata source statement discovery" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="statement proof decoder cannot be inferred" \
@@ -546,7 +560,7 @@ if [[ "$stage" == release ]]; then
     # Run the same separately filtered planner and pgwire suites as CI.
     # The engine receipt below requires individual outcomes from this run.
     "${build[@]}" sql-protected-plan-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
-    cat "$reports/maintenance.log" "$reports/recovery.log" >> "$reports/component.log"
+    cat "$reports/cli.log" "$reports/maintenance.log" "$reports/recovery.log" >> "$reports/component.log"
 fi
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.

@@ -1457,6 +1457,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native closure survives a delayed renewal after its outbox was superseded",
         "SQL command producer native retired sources preserve independent connection begin and terminal reconciliation",
         "SQL prepared native retirement resumes a lost rollback only for the sealed command",
+        "SQL prepared native retirement bounds release work to one confirmed unadmitted command",
         "SQL command producer native scoped COMMIT survives every metadata delivery boundary and cold adoption",
         "SQL command producer native scoped rollback retains its durable abort and releases only transaction locks",
         "SQL command producer native scoped rollback checks the routed connection before releasing the command",
