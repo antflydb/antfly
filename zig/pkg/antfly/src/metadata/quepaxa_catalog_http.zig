@@ -1845,7 +1845,7 @@ fn AdapterFor(comptime Group: type) type {
             try planner.replaceTopology(admin_view.tables, admin_view.ranges);
             const reassign = try planner.mergeRequiresDocIdentityReassignment(req.donor_group_id, req.receiver_group_id);
             const normalized = try @import("table_workflow.zig").normalizeMergeIntentDocIdentity(
-                .{ .merged_group_statuses = admin_view.merged_group_statuses },
+                .{ .ranges = admin_view.ranges, .merged_group_statuses = admin_view.merged_group_statuses },
                 merge.intent,
                 reassign,
             );
