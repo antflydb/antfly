@@ -11467,20 +11467,19 @@ fn gatedDeltaRuleHost(
         .tiled_heads = tiled_heads,
     };
     const pool = @import("inference_linalg").pool;
-    if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .aarch64 and
-        seq_len >= 64 and key_head_dim == 128 and value_head_dim == 128)
-    {
-        if (io) |handle| {
-            const workers = @min(value_heads, pool.cachedCpuCount(), pool.max_workers);
-            if (workers > 1) {
-                var ranges: [pool.max_workers]DeltaHeadStream.Range = undefined;
-                var jobs: [pool.max_workers]pool.Job = undefined;
-                for (0..workers) |i| {
-                    ranges[i] = .{ .stream = &work, .begin = i * value_heads / workers, .end = (i + 1) * value_heads / workers };
-                    jobs[i] = .{ .fn_ptr = DeltaHeadStream.Range.run, .ctx = &ranges[i] };
-                }
-                return pool.dispatchJobsIo(handle, jobs[0..workers]);
+    // Value heads are independent streams, so splitting them over the
+    // kernel pool keeps every value. A long native prefix on any host
+    // (LightOnOCR-3 pages on macOS ran their recurrence on one core).
+    if (seq_len >= 64 and key_head_dim == 128 and value_head_dim == 128) {
+        const workers = @min(value_heads, pool.cachedCpuCount(), pool.max_workers);
+        if (workers > 1) {
+            var ranges: [pool.max_workers]DeltaHeadStream.Range = undefined;
+            var jobs: [pool.max_workers]pool.Job = undefined;
+            for (0..workers) |i| {
+                ranges[i] = .{ .stream = &work, .begin = i * value_heads / workers, .end = (i + 1) * value_heads / workers };
+                jobs[i] = .{ .fn_ptr = DeltaHeadStream.Range.run, .ctx = &ranges[i] };
             }
+            return pool.dispatchKernelJobs(io, jobs[0..workers]);
         }
     }
     work.run(0, value_heads);
