@@ -1991,17 +1991,18 @@ pub fn commitScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdenti
     return completeScoped(server, user, context, guard.id, tables, abort, false, guard);
 }
 
-/// Retire an effect-free producer's unused admission, not its parent command.
+/// Retire the private admission of a SELECT or population source. Its
+/// enclosing SQL command keeps the output and completion authority.
 /// Canonical cancellation fences the original sealed purpose permanently;
 /// release_unadmitted drains its native locks with decision=null and therefore
-/// retains the enclosing command fence until the DDL owner actually finishes.
-pub fn retirePopulationRead(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id) !sql_session.CommitResult {
+/// retains the enclosing command fence until the owner finishes.
+pub fn retireReadLocks(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id) !sql_session.CommitResult {
     const lease = server.txn_sessions.tryAcquireCommitExecution(id) orelse return error.SqlWriteCapacityUnavailable;
     defer lease.release();
     const durable = server.txn_sessions.durable orelse return error.SqlPreparedDurabilityUnavailable;
     var state = (try durable.loadIntoControlled(server.alloc, id, context)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
-    if (!try execution.Adapter.populationReadOnly(server.alloc, state)) return error.UnsupportedSqlExecution;
+    if (!try execution.Adapter.hasOnlyReadLocks(server.alloc, state)) return error.UnsupportedSqlExecution;
     return completeScoped(server, user, context, id, &.{}, false, true, null);
 }
 

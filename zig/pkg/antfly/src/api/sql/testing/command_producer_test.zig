@@ -4375,7 +4375,7 @@ test "SQL command producer native population read cancellation retains the paren
                 native.block_cancel = true;
                 native.cancel_on_block = &canceled;
             }
-            const result = try prepared.retirePopulationRead(&server, user, coordinator.context, transaction_id);
+            const result = try prepared.retireReadLocks(&server, user, coordinator.context, transaction_id);
             try std.testing.expectEqual(@as(usize, 0), native.original_admissions);
             if (mode == 2) {
                 try std.testing.expectEqual(local.sql_session.CommitOutcome.unknown, result.outcome);
