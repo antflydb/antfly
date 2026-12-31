@@ -22031,3 +22031,95 @@ relaunch, so it never records a replay program.
   (above), on the shared block.
 - Replay programs are per forward key and host hash; a forward whose host
   data changes every request (variable span tables) records none.
+
+## Gemma 4 E2B and E4B planned prompt chunks on CUDA, 2026-12-31
+
+E2B and E4B decode through planned steps on CUDA by default (6b206848d2).
+Their prompt chunks now run planned too: CUDA offers
+`BackendTraits.planned_prefill`, and `generation.plannedPrefillRequested`
+takes it on CUDA for Gemma 4 E2B and E4B text only. Other models on CUDA and
+media prompts keep their CUDA prefill until they are measured.
+`ANTFLY_GPT_PLAIN_KV=0` still selects the gated decoder and its prefill.
+
+**What failed first: every new sequence diverged.** On the measurement arm
+(trait on), about 40% of served chunk forwards logged `plan: diverged at
+trace[14]: op=cacheAppendAttention`, and every new request re-recorded its
+chunks. The plan named the sequence's paged KV views by address
+(`adopt_foreign`), but every sequence of a model shares one guide set, so a
+new sequence's views never matched the recorded ones. Fix
+(`PlanCompute.nameForeign`): the planned-step state names each view by layer
+and plane. Served divergences went from 29 to 0 on E4B. Metal takes the same
+naming; its texts are identical across requests (E2B, 4k, three requests).
+
+**What that exposed: a wrong query row in guided last chunks.** Once
+guided, requests after the first gave E2B a different first token at 4k
+(`2094` "This" against `818` "The"; the first request and the gated
+decoder agreed). The bisect, on the CLI with three requests a process:
+
+| Variant | Requests 2 and 3 |
+|---|---|
+| Base | differ |
+| CUDA graphs off | differ |
+| Relaunch limit 0 | differ |
+| Reserved-block KV cover off for chunk steps | differ |
+| Rotary step words off for chunk steps | differ |
+| Cover and rotary words off | differ |
+| No step words for chunk steps at all | match |
+| `stepAttentionScalars` fix (below) | match |
+
+Verified cause: `plan_frame.stepAttentionScalars` gave the step's words to
+any one-query attention over the step's whole length. In a prompt chunk the
+shared-KV layers attend from the last row only. The decode kernels read the
+query's row from the words' position, which in a chunk's step is the
+chunk's first row (3072 at 4k, not 4024). Only guided or rehearsed chunks
+carry a step, so the first request's unguided last chunk was right. Before
+`nameForeign` every new sequence re-recorded, which hid the error. Fix: a
+multi-row step keeps its last row's words in the last lane's place, and a
+chunk's last-row attention reads those. The frame stays relaunchable.
+
+GB10, ReleaseFast full install f7c77ce76b, warm servers interleaved
+(`ab2.sh`: ours planned, ours with `ANTFLY_GPT_PLAIN_KV=0`, llama.cpp
+v1.2.0), `depth_bench.py`, 65 greedy tokens, median of 2. Planned rows are
+the plan path; gated rows are the non-plan gated decoder and its prefill.
+Prefill in ms, decode in ms a token, device MiB is the request's peak.
+
+| Model | Tokens | Arm | Prefill | Decode | Device MiB |
+|---|---|---|---|---|---|
+| E2B | 4,030 | planned (median of 6) | 154 | 8.02 | 1,896 |
+| E2B | 4,030 | gated (median of 6) | 164 | 8.05 | 1,982 |
+| E2B | 4,030 | llama.cpp (median of 6) | 209 | 8.77 | 2,623 |
+| E2B | 18,428 | planned | 760 | 8.96 | 2,133 |
+| E2B | 18,428 | gated | 881 | 9.08 | 2,069 |
+| E2B | 18,428 | llama.cpp | 1,011 | 9.83 | 2,623 |
+| E4B | 4,030 | planned | 431 | 14.52 | 3,564 |
+| E4B | 4,030 | gated | 441 | 14.56 | 4,005 |
+| E4B | 4,030 | llama.cpp | 541 | 15.27 | 5,345 |
+| E4B | 18,428 | planned | 2,022 | 16.41 | 3,849 |
+| E4B | 18,428 | gated | 2,192 | 16.50 | 4,186 |
+| E4B | 18,428 | llama.cpp | 2,520 | 17.13 | 5,345 |
+
+The first E2B 4k run (median of 2) gave 175 against 171 ms; six repetitions
+give 154 against 164. Before the last-row fix the chunk's last frame could
+not relaunch: 191 against 176. Planned texts equal gated texts on every
+E4B request (4 of 4) and on E2B except the one 18k prompt below (9 of 10).
+Served divergences: 0; served chunk frames relaunch ("4 of 4 relaunchable
+frames hold one" on E2B).
+
+Token identity (CLI, the same build, 24 greedy tokens, three requests a
+process): planned and gated give the same tokens on every request, E2B and
+E4B, at 4k and 18k (24 of 24 sequences).
+
+Still not done:
+
+- The one E2B 18k depth-bench prompt that has differed from gated at about
+  token 4 on every planned build still differs ("is a highly repetitive
+  statement" against "repeatedly states"). Its first-token logits match;
+  both differ from llama.cpp at near-ties. A served logits dump and a TVD
+  against llama.cpp would settle which is closer.
+- 19 served `CudaGraphCaptureUnsafeTempAlloc at cacheAppendAttention`
+  frame declines remain per run. The CLI no longer has any; served chunk
+  frames hit a temporary allocation inside capture that the CLI's do not.
+- MTP-drafted CUDA requests still take the drafted gated decoder and its
+  prefill; speculative CUDA timing is deferred under the GPU triage.
+- A4B on CUDA, the KV checkpoint port onto the planned route, and deleting
+  the gated decoder are not started.
