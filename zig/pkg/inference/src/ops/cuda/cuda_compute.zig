@@ -32609,6 +32609,11 @@ fn runEmbeddingGemma2SourceVisionTowerOp(ctx: *anyopaque, input_ct: CT, sequence
 
 /// Shared reduced BSHD encoder schedule: optional cuDNN then the existing
 /// tiled F16 attention family. All refusals precede the first numerical launch.
+/// The flash kernel runs inside a recorded plan frame (one launch into an
+/// output the arena places), so a planned encoder relaunches whole. cuDNN
+/// (its plans and workspace) and the shared-score tiles (their mask upload)
+/// still refuse a capture; the route never changes with capture, so a
+/// recording and its guided runs take the same arithmetic.
 pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: usize, sequence: usize, heads: usize, dim: usize) !CT {
     if (batch == 0 or sequence == 0 or sequence > 1500 or heads == 0 or dim != 64) return error.InvalidShape;
     const count = try checkedMul(try checkedMul(batch, sequence), try checkedMul(heads, dim));
@@ -32621,10 +32626,10 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
     }
     if (!sameShape(qt.shape, kt.shape) or !sameShape(qt.shape, vt.shape)) return error.InvalidShape;
     if (self.kernels.attention_window_tiles_f16_d64 == null) return error.CudaKernelUnavailable;
-    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeMatmulPlan;
-    if (self.ctx.driver.fns.cuStreamIsCapturing == null) return error.CudaGraphCaptureUnsafeMatmulPlan;
-    if (try self.ctx.streamCaptureActive()) return error.CudaGraphCaptureUnsafeMatmulPlan;
+    const capturing = self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+        self.ctx.driver.fns.cuStreamIsCapturing == null or try self.ctx.streamCaptureActive();
     if (self.runtime_policy.seq2seq.vendor_attention) {
+        if (capturing) return error.CudaGraphCaptureUnsafeMatmulPlan;
         if (try tryReducedVisionCudnn(self, qt, kt, vt, batch, sequence, heads, dim)) |output| return output;
     }
     if (self.runtime_policy.seq2seq.flash_attention and self.ctx.info.compute_major >= 8 and
@@ -32638,6 +32643,7 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
         self.stats.flash_attention_unmasked_calls += 1;
         return output.intoTensor();
     }
+    if (capturing) return error.CudaGraphCaptureUnsafeMatmulPlan;
     const mask = try uploadAllOnesAttentionMask(self, try checkedMul(batch, sequence));
     var output = try OwnedF32Output.alloc(self, qt.shape, count);
     defer output.deinit();
@@ -65853,6 +65859,76 @@ test "CUDA forward replay relaunches a verified forward's frames bit for bit and
     const wide = try T.request(&cb, &cache, wide_w, 5, 3, .{ .x = undefined, .w = undefined });
     defer a.free(wide.values);
     try std.testing.expectEqual(@as(u64, 0), wide.stats.replays);
+}
+
+test "CUDA dense seq2seq F16 encoder attention replays in a planned forward with the eager flash kernel's bits" {
+    // A planned Whisper encoder relaunches only when its attention runs
+    // inside the recorded frame: the flash route takes the capture, and
+    // every request (guided or replayed) gives the eager kernel's bits.
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    owned.capability_profile = .transformer_seq2seq;
+    owned.configureSeq2seqPolicy(.{ .encoder_attention = .f16, .vendor_attention = false }) catch |err| switch (err) {
+        error.CudaKernelUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    if (owned.kernels.attention_flash_rows_f16_d64_w4 == null or owned.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const cb = owned.computeBackend();
+    // The 1,500-row encoder at six heads (tiny, base): its 2.3 MB result
+    // fits this small arena's escape storage.
+    const sequence = 1500;
+    const heads = 6;
+    const width = heads * 64;
+    const Forward = struct {
+        x: CT,
+        pub fn run(f: @This(), b: *ops.ComputeBackend) !CT {
+            const k = try b.relu(f.x);
+            defer b.free(k);
+            return b.scaledDotProductAttentionQwen3VlVision(f.x, k, f.x, 1, sequence, heads, 64);
+        }
+    };
+    const values = try a.alloc(f32, sequence * width);
+    defer a.free(values);
+    var cache = T.plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    var replays: u64 = 0;
+    for (0..14) |request| {
+        for (values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((index * 7 + request * 3) % 29)) - 14)) / 16;
+        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ sequence, width }));
+        defer cb.free(x);
+        var eager_cb = cb;
+        const eager = try Forward.run(.{ .x = x }, &eager_cb);
+        defer cb.free(eager);
+        const want = try cb.toFloat32(eager, a);
+        defer a.free(want);
+        var options = T.plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        options.foreign_by_order = true;
+        const inputs = [_]CT{x};
+        const result = (try T.plan_mod.runDetachedReplayable(cb, &cache, T.plan_mod.key("seq2seq-attention-replay", &.{sequence}), options, Forward, Forward{ .x = x }, .{ .inputs = &inputs, .host = 0 })) orelse return error.PlanDeclinedForward;
+        defer cb.free(result);
+        const got = try cb.toFloat32(result, a);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got));
+        const stats = cache.idle.items[cache.idle.items.len - 1].plan.stats;
+        try std.testing.expectEqual(@as(u64, 0), stats.replay_misses);
+        replays += stats.replays;
+    }
+    if (replays < 3) {
+        std.debug.print("seq2seq attention replays: {d}\n", .{replays});
+        return error.TooFewReplays;
+    }
+    // The shared-score tiles upload their mask, so they still refuse a
+    // capture before any allocation.
+    const x = try cb.fromFloat32Shape(values[0 .. 7 * width], &.{ 7, width });
+    defer cb.free(x);
+    owned.runtime_policy.seq2seq.flash_attention = false;
+    defer owned.runtime_policy.seq2seq.flash_attention = true;
+    owned.debug_cuda_graph_capture_active = true;
+    defer owned.debug_cuda_graph_capture_active = false;
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, cb.scaledDotProductAttentionQwen3VlVision(x, x, x, 1, 7, heads, 64));
 }
 
 test "CUDA forward replay keeps no program for a forward with an eager call, and a declined optional entry falls back to the same rows" {
