@@ -116502,7 +116502,7 @@ test "storage.db snapshot admission rechecks sparse source grants in mixed state
     });
     try TestAudiencePublication.record(&db, "terms", "t:1");
     try db.batch(.{ .writes = &.{.{ .key = "parent", .value =
-        \\{"body":"topaz","embedding":[1,0]}
+        \\{"body":"topaz","_embeddings":{"public_vectors":[1,0]}}
     }}, .sync_level = .write });
     try db.runUntilIdle();
     try waitForPublishedEmbeddings(&db, 1);
@@ -116539,19 +116539,27 @@ test "storage.db snapshot admission rechecks sparse source grants in mixed state
         var page = try pin.searchShard(a, if (pin == &text) &.{&.{}} else &.{});
         defer page.result.deinit();
         try t.expectEqual(@as(usize, if (pin == &single) 1 else 2), page.result.hits.len);
-        var found = false;
+        var found_chunk = false;
+        var found_parent = false;
         for (page.result.hits) |hit| {
-            if (!std.mem.startsWith(u8, hit.id, "af1:chunk:")) continue;
+            if (!std.mem.startsWith(u8, hit.id, "af1:chunk:")) {
+                try t.expectEqualStrings("parent", hit.id);
+                try t.expect(hit.artifact_ref == null);
+                found_parent = true;
+                continue;
+            }
             const ref = hit.artifact_ref orelse return error.MissingArtifactRef;
             try t.expectEqualStrings("parent", ref.document_id);
+            try t.expectEqualStrings("chunks", ref.name);
             try t.expect(hit.stored_data != null);
             if (pin != &single) {
                 try t.expectEqual(1, hit.index_scores.len);
                 try t.expectEqualStrings("lexical", hit.index_scores[0].index_name);
             }
-            found = true;
+            found_chunk = true;
         }
-        try t.expect(found);
+        try t.expect(found_chunk);
+        try t.expectEqual(pin != &single, found_parent);
         try pin.validateDelivery(a);
     }
     try TestAudiencePublication.record(&db, "terms", "t:2");
