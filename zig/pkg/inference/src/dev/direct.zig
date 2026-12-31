@@ -133,6 +133,9 @@ pub const Model = struct {
         self.tokenizers = try tokenizer_loader.loadSelected(allocator, dir, &self.manifest, kind, .{});
         errdefer self.tokenizers.deinit(allocator);
         self.session = if (create) |make| try make(allocator, dir) else try session_factory.createSessionFromManifest(allocator, dir, &self.manifest, backend, .{}, .dynamic, null, null, false);
+        // The server's session manager attaches its runtime Io, which gives
+        // native compute its worker pool; measure the same configuration.
+        session_factory.attachIo(self.session, io);
         self.load_ns = @intCast(started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
         return self;
     }
