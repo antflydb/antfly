@@ -25468,8 +25468,8 @@ def test_encrypted_replica_handoff(request, monkeypatch, backend, storage_mode):
             offline,
             indexed_handoff=storage_mode == "document",
             protect_raft_replica=backend == "raft",
+            remount_request=request,
         )
-    record_volume_evidence(request)
 
 
 @e2e_resource("antfly_process")
@@ -25495,8 +25495,8 @@ def test_encrypted_lost_volume_recovery(request, monkeypatch, backend, storage_m
             protect_raft_replica=backend == "raft",
             indexed_handoff=storage_mode == "document",
             lose_source_volume=True,
+            remount_request=request,
         )
-    record_volume_evidence(request)
 
 
 @pytest.mark.parametrize(
@@ -26451,8 +26451,8 @@ def test_released_plaintext_raft_indexed_recovery(
             protect_raft_replica=True,
             indexed_handoff=storage_mode == "document",
             rejoin_relational_index=storage_mode == "relational",
+            remount_request=request,
         )
-    record_volume_evidence(request)
 
 
 @e2e_resource("antfly_process")
@@ -27281,6 +27281,7 @@ def _same_backend_table_recovery(
     roll_order=None,
     lose_source_volume=False,
     transfer_request=None,
+    remount_request=None,
     qualification=None,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
@@ -27292,6 +27293,11 @@ def _same_backend_table_recovery(
         assert raft_recipient and not source_encrypted
     if source_encrypted:
         assert backup_format == "encrypted-portable"
+    if transfer_request is not None:
+        assert remount_request is None
+        remount_request = transfer_request
+    if remount_request is not None:
+        assert volume_offline is not None and work.is_mount()
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
@@ -28006,8 +28012,13 @@ def _same_backend_table_recovery(
                     expected += 3 * (1 + 2 * shard_count)
                 assert len(store_ids) == expected
 
+            remounted = False
             if volume_offline is not None:
                 target.remount_stopped_volume(volume_offline)
+                assert (
+                    work.is_mount() and target.root.stat().st_dev == work.stat().st_dev
+                )
+                remounted = True
 
             if source_encrypted:
                 target_ids = store_ids if raft_recipient else set(stores.values())
@@ -28137,14 +28148,19 @@ def _same_backend_table_recovery(
                     indexes,
                     schema_version if storage_mode == "relational" else None,
                 )
-            if transfer_request is not None:
-                assert released_raft_binary and not source_encrypted
-                assert volume_offline is not None and raft_recipient
+            if remount_request is not None:
+                # A mounted workspace alone cannot attest a cold destination.
+                # Require the handles to have closed for an actual unmount,
+                # followed by successful reads on all new voter processes.
+                assert remounted
                 target.assert_processes_alive()
                 restarted = {*target.metadata_procs, *target.data_procs}
                 assert len(restarted) == len(stopping) and restarted.isdisjoint(
                     stopping
                 )
+                record_volume_evidence(remount_request, archive_remount=True)
+            if transfer_request is not None:
+                assert released_raft_binary and not source_encrypted and raft_recipient
                 verified_stores = len(store_ids)
                 assert len(recovery_envelopes) >= verified_stores
                 observed = {
@@ -28164,7 +28180,6 @@ def _same_backend_table_recovery(
                 transfer_request.node.user_properties.append(
                     ("released_transfer", json.dumps(observed, sort_keys=True))
                 )
-                record_volume_evidence(transfer_request, archive_remount=True)
             if rejoin_relational_index:
                 _rejoin_migrated_relational_index(
                     target,

@@ -2155,6 +2155,12 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         selection = sorted(local.MIXED_INDEX_CASES, reverse=True)[:2]
         selection.extend(local.MAINTENANCE_JOB_CASES)
         selection.extend(quepaxa_qualification.CASES)
+        selection.extend(
+            (
+                "test_backup_restore.py::test_encrypted_replica_handoff[document-raft]",
+                "test_backup_restore.py::test_encrypted_lost_volume_recovery[quepaxa-restore-relational]",
+            )
+        )
     commands = []
 
     def run(command, *, cwd, env, **kwargs):
@@ -2195,6 +2201,7 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         assert set(report["managed_checkpoint_replacement"]) == {"raft", "quepaxa"}
         assert set(report["managed_checkpoint_supersession"]) == {"raft", "quepaxa"}
     elif focus == local.REPLICA_FOCUS:
+        assert report["volume_recovery"]["verified_remounts"] == 2
         assert report["quepaxa_compaction_recovery"] == {
             name: compaction_evidence(name) for name in quepaxa_qualification.CASES
         }
@@ -3258,6 +3265,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     verified_archive_remounts=2 * count,
                 )
                 if focus == local.TENANT_VOLUME_FOCUS
+                else {"verified_remounts": 8}
+                if focus == local.REPLICA_FOCUS
                 else {"verified_remounts": count}
                 if focus
                 in (
@@ -3832,6 +3841,7 @@ def test_selected_migration_requires_a_cold_remount(tmp_path, name):
     [
         local.NATIVE_FOCUS,
         local.TRANSFER_UPGRADE_FOCUS,
+        local.INDEX_UPGRADE_FOCUS,
         local.STANDBY_FOCUS,
         local.STANDBY_UPGRADE_FOCUS,
         local.migration.FOCUS,
@@ -3848,7 +3858,7 @@ def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
         marker.set(
             "name",
             "encrypted_archive_destination_remount"
-            if focus not in (local.NATIVE_FOCUS, local.TRANSFER_UPGRADE_FOCUS)
+            if marker.get("name") != "encrypted_archive_destination_remount"
             else "encrypted_standby_verifier_remount",
         )
     elif change == "unverified":
@@ -4768,7 +4778,7 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         }[focus]
     )
     assert report["volume_recovery"].get("verified_remounts", 0) == (
-        2 if focus == local.STANDBY_UPGRADE_FOCUS else 0
+        2 if focus in (local.STANDBY_UPGRADE_FOCUS, local.INDEX_UPGRADE_FOCUS) else 0
     )
 
 
@@ -5243,6 +5253,18 @@ def test_recovery_qualification_keeps_the_original_consensus_backend():
         f"test_backup_restore.py::test_released_plaintext_raft_indexed_recovery[raft-{kind}]"
         for kind in ("document", "relational")
     }
+    assert indexed <= local.ARCHIVE_REMOUNT_CASES
+    replica = local.expected_cases(local.FOCUSED[local.REPLICA_FOCUS])
+    assert replica & local.ARCHIVE_REMOUNT_CASES == {
+        f"test_backup_restore.py::test_encrypted_{case}"
+        for kind in ("document", "relational")
+        for case in (
+            f"replica_handoff[{kind}-raft]",
+            f"replica_handoff[{kind}-quepaxa]",
+            f"lost_volume_recovery[raft-{kind}]",
+            f"lost_volume_recovery[quepaxa-restore-{kind}]",
+        )
+    }
     for focus, stale in [
         (
             local.TRANSFER_UPGRADE_FOCUS,
@@ -5263,6 +5285,31 @@ def test_recovery_qualification_keeps_the_original_consensus_backend():
     ]:
         with pytest.raises(ValueError):
             local.selected_cases(local.FOCUSED[focus], [stale])
+
+
+@pytest.mark.parametrize("focus", (local.INDEX_UPGRADE_FOCUS, local.REPLICA_FOCUS))
+def test_selected_same_backend_restore_requires_destination_remount(tmp_path, focus):
+    matrix = local.FOCUSED[focus]
+    path = tmp_path / "results.xml"
+    for name in sorted(local.expected_cases(matrix) & local.ARCHIVE_REMOUNT_CASES):
+        suite = results(path, [name], volume=True)
+        local.verify_results(path, matrix, selection=[name])
+        properties, marker = volume_evidence(suite[0])
+        assert marker.get("name") == "encrypted_archive_destination_remount"
+        # A generic encrypted volume, or a receipt from another fixture,
+        # cannot qualify a cold destination on a one-case rerun.
+        for replacement in (
+            "encrypted_checkpoint_volume",
+            "encrypted_migration_remount",
+        ):
+            marker.set("name", replacement)
+            ET.ElementTree(suite).write(path)
+            with pytest.raises(ValueError, match="encrypted volume evidence"):
+                local.verify_results(path, matrix, selection=[name])
+        properties.remove(marker)
+        ET.ElementTree(suite).write(path)
+        with pytest.raises(ValueError, match="encrypted volume evidence"):
+            local.verify_results(path, matrix, selection=[name])
 
 
 def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):

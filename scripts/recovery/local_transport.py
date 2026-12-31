@@ -698,6 +698,20 @@ RELEASE_TRANSFERS = {
         for kind in ("document", "relational")
     },
 }
+REPLICA_ARCHIVE_TESTS = {
+    "test_encrypted_lost_volume_recovery": (
+        "raft-document",
+        "raft-relational",
+        "quepaxa-restore-document",
+        "quepaxa-restore-relational",
+    ),
+    "test_encrypted_replica_handoff": (
+        "document-raft",
+        "document-quepaxa",
+        "relational-raft",
+        "relational-quepaxa",
+    ),
+}
 TENANT_STORAGE_ROUTES = {
     "raft-protected": ("raft", "raft"),
     "quepaxa-protected": ("quepaxa", "quepaxa"),
@@ -1013,12 +1027,7 @@ FOCUSED = {
             "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
             "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),
             "test_raft_encrypted_directory_checkpoint_with_clear_wal": (None,),
-            "test_encrypted_lost_volume_recovery": (
-                "raft-document",
-                "raft-relational",
-                "quepaxa-restore-document",
-                "quepaxa-restore-relational",
-            ),
+            **REPLICA_ARCHIVE_TESTS,
             "test_encrypted_chained_replacement": (
                 "raft",
                 "raft-mixed",
@@ -1055,12 +1064,6 @@ FOCUSED = {
                 "drain-chunked",
                 "outage-generated",
                 "outage-chunked",
-            ),
-            "test_encrypted_replica_handoff": (
-                "document-raft",
-                "document-quepaxa",
-                "relational-raft",
-                "relational-quepaxa",
             ),
         },
     },
@@ -1272,7 +1275,10 @@ RELEASE_TRANSFER_CASES = {
     for variant, profile in variants.items()
 }
 ARCHIVE_REMOUNT_CASES = (
-    expected_cases(FOCUSED[NATIVE_FOCUS]) | RELEASE_TRANSFER_CASES.keys()
+    expected_cases(FOCUSED[NATIVE_FOCUS])
+    | RELEASE_TRANSFER_CASES.keys()
+    | expected_cases(FOCUSED[INDEX_UPGRADE_FOCUS])
+    | expected_cases({"test_backup_restore": REPLICA_ARCHIVE_TESTS})
 )
 STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
     FOCUSED[STANDBY_UPGRADE_FOCUS]
@@ -3325,14 +3331,16 @@ def qualify_focused(
         }
         if focus in (
             migration.FOCUS,
-            NATIVE_FOCUS,
-            TRANSFER_UPGRADE_FOCUS,
             STANDBY_FOCUS,
             STANDBY_UPGRADE_FOCUS,
             PEER_DISK_FOCUS,
             DATA_ACCOUNT_FOCUS,
         ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
+        elif remounts := len(ARCHIVE_REMOUNT_CASES.intersection(cases)):
+            # Replica recovery also includes mounted-only cases. Count only
+            # the selected cases that supplied a destination remount receipt.
+            report["volume_recovery"]["verified_remounts"] = remounts
         elif focus == TENANT_VOLUME_FOCUS:
             observations = [
                 report[f"{source}_to_{target}_tenant_recovery"]

@@ -14858,6 +14858,15 @@ Use `--list-cases` with either focus to inspect its current cases without
 starting voters. The runner fingerprints the binary and checks the volume
 evidence recorded by each case.
 
+Eight cases in `encrypted-replica-recovery` require a cold destination
+remount. Handoff and lost-volume recovery each cover document and relational
+tables under Raft and QuePaxa, always using the original backend. The two
+`released-indexed-upgrade` cases require the same evidence for their
+released Raft writers. Each case stops the target processes, remounts the
+encrypted disk, checks that the target root is on that disk and verifies
+the recovered data through new processes. A partial run reports only the
+remounts required by its selected cases.
+
 The [index source test](e2e/antfly/test_index_source_proof.py) delays
 claim delivery until all six Raft or QuePaxa processes have restarted.
 It checks the same source rows against the enrolled keys before and after
