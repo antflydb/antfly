@@ -54,9 +54,8 @@ func writeAppendState(t *testing.T, state string, records []corpusRecord, config
 const imageFixtureModel = "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a"
 const imageFixtureGrounding = "![text](0,0,1000,300)\nNative GCS extraction evidence. This sign contains ordinary readable evidence text.\n\n![image](0,300,1000,1000)\nA red vehicle parked outside a large building with windows and trees."
 
-func nativeAppendReaderFixture(t *testing.T, calls *atomic.Int64, images ...bool) *httptest.Server {
+func nativeAppendReaderFixture(t *testing.T, calls *atomic.Int64, grounded bool) *httptest.Server {
 	t.Helper()
-	grounded := len(images) > 0 && images[0]
 	model := "e2e-reader"
 	if grounded {
 		model = imageFixtureModel
@@ -305,5 +304,113 @@ func TestAppendLosslesslyComparesSourceLocatorTimestamp(t *testing.T) {
 	original.Document["metadata"].(map[string]any)["source_locator"] = map[string]any{"modified": json.Number("1794400000000000001")}
 	if _, err := corpusAppendExisting(server.Client(), server.URL, row.ID, original.Document); err == nil {
 		t.Fatal("accepted changed timestamp")
+	}
+}
+
+func TestGroundedLoadRecipeAndResume(t *testing.T) {
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "")
+	state := t.TempDir()
+	writeAppendState(t, state, []corpusRecord{appendTestRecord("a", "sample")}, corpusConfig{Profile: "pdf", PagesPerRecord: 25})
+	const reader = "migration-reader.example.json"
+	const recovery = "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a"
+	const detector = "test/detector@1111111111111111111111111111111111111111"
+	var batches, creates atomic.Int32
+	var desc atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/tables/fresh"):
+			creates.Add(1)
+			var body struct {
+				Description string
+				Indexes     map[string]any
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			expected, err := corpusIndexes("", "", "", reader, false, false, corpusIndexOptions{Grounding: true, RecoveryDetail: true, RecoveryModel: recovery, DetectorModel: detector})
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			got, _ := json.Marshal(body.Indexes)
+			want, _ := json.Marshal(expected)
+			if string(got) != string(want) || body.Description != corpusDescription(expected, 25) {
+				t.Errorf("wrong grounded recipe: %s %s", body.Description, got)
+			}
+			for _, bad := range []string{"preserve_from", "compare_with", "v3_preserved"} {
+				if strings.Contains(string(got), bad) {
+					t.Errorf("unexpected historical dependency %q", bad)
+				}
+			}
+			desc.Store(body.Description)
+			fmt.Fprint(w, "{}")
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/tables/fresh"):
+			json.NewEncoder(w).Encode(map[string]any{"table_id": "fresh", "description": desc.Load()})
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/batch"):
+			batches.Add(1)
+			fmt.Fprint(w, "{}")
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	run := func(args ...string) error {
+		return corpusLoadCmd(append([]string{"--state", state, "--url", server.URL, "--table", "fresh", "--reader-config", reader}, args...))
+	}
+	args := []string{"--grounding", "--recovery-model", recovery, "--detector-model", detector}
+	if err := run(append(args, "--create-table", "--create-only")...); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range [][]string{nil, args[:3], {"--recovery-model", recovery, "--detector-model", detector}, {"--grounding", "--recovery-model", "test/other@" + strings.Repeat("a", 40), "--detector-model", detector}} {
+		if err := run(changed...); err == nil || !strings.Contains(err.Error(), "configuration differs") {
+			t.Fatalf("recipe drift %v: %v", changed, err)
+		}
+	}
+	if batches.Load() != 0 {
+		t.Fatal("recipe mismatch wrote a batch")
+	}
+	for range 2 {
+		if err := run(args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if creates.Load() != 1 || batches.Load() != 1 {
+		t.Fatalf("creates %d batches %d", creates.Load(), batches.Load())
+	}
+}
+
+func TestInvalidPDFRoutingRejectedBeforeCreate(t *testing.T) {
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "")
+	const reader = "migration-reader.example.json"
+	pinned := "test/reader@" + strings.Repeat("a", 40)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(500)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		profile string
+		flags   []string
+	}{
+		{"pdf", []string{"--reader-config", reader, "--grounding"}},
+		{"pdf", []string{"--reader-config", reader, "--content-aware"}},
+		{"pdf", []string{"--recovery-model", pinned}},
+		{"pdf", []string{"--reader-config", reader, "--recovery-model", "alias"}},
+		{"pdf", []string{"--reader-config", reader, "--recovery-model", pinned, "--detector-model", "alias"}},
+		{"pdf", []string{"--reader-config", reader, "--recovery-model", pinned, "--detector-model="}},
+		{"pdf", []string{"--reader-config", reader, "--grounding", "true", "--recovery-model", pinned}},
+		{"images", []string{"--reader-config", reader, "--recovery-model", pinned}},
+		{"transcription", []string{"--grounding", "--recovery-model", pinned}},
+	} {
+		state := t.TempDir()
+		writeAppendState(t, state, []corpusRecord{appendTestRecord("a", "sample")}, corpusConfig{Profile: tc.profile, PagesPerRecord: 25})
+		if err := corpusLoadCmd(append([]string{"--state", state, "--url", server.URL, "--create-table"}, tc.flags...)); err == nil || calls.Load() != 0 {
+			t.Fatalf("accepted %v: %v", tc, err)
+		}
 	}
 }

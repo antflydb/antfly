@@ -310,6 +310,7 @@ type extractionQualification struct {
 	SecondaryCompared   int                `json:"v2_compared_pages,omitempty"`
 	Compared            int                `json:"compared_pages,omitempty"`
 	AdvisoryPages       int                `json:"advisory_literal_pages,omitempty"`
+	AIVerifiedPages     int                `json:"ai_verified_literal_pages,omitempty"`
 	VerifiedPages       int                `json:"verified_literal_pages,omitempty"`
 	BaselineFailures    int                `json:"baseline_failed_pages,omitempty"`
 	RetainedFailures    int                `json:"still_failed_pages,omitempty"`
@@ -399,6 +400,8 @@ func qualifyCmd(args []string) error {
 			end := map[string]any{"end": true, "coverage": *coverage, "advisory_pages": q.AdvisoryPages, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline, "review": q.queueCounts, "unverified_records": q.Unverified}
 			if pipeline.units == correctedUnits {
 				end["secondary_baseline"] = secondaryUnits
+				end["verified_literal_pages"] = q.VerifiedPages
+				end["ai_verified_literal_pages"] = q.AIVerifiedPages
 			}
 			err = issues.Encode(end)
 		}
@@ -438,6 +441,17 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 	return scanPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, available, baseline, nil)
 }
 
+// All workers and both journal scans share one credential. Continuing after
+// a 401 cannot verify more records and can lock out the operator. A 403 may
+// be record-specific, so leave it on the normal diagnostic path.
+func qualificationUnauthorized(err error) bool {
+	if err == nil {
+		return false
+	}
+	var response *corpusHTTPError
+	return errors.As(err, &response) && response.StatusCode == http.StatusUnauthorized
+}
+
 func scanPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool, available bool, baseline string, queue *json.Encoder) (q extractionQualification, resultErr error) {
 	started := time.Now()
 	if pipeline.units == correctedUnits {
@@ -450,7 +464,12 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 		baseline = corpusUnits
 	}
 	q = extractionQualification{Baseline: baseline, UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
-	defer func() { q.Seconds = time.Since(started).Seconds() }()
+	defer func() {
+		q.Seconds = time.Since(started).Seconds()
+		if qualificationUnauthorized(resultErr) {
+			resultErr = errors.New("qualification stopped on HTTP 401. Refresh the Antfly credential and rerun the scan. Discard any incomplete review queue")
+		}
+	}()
 	if concurrency < 1 || concurrency > 32 {
 		return q, fmt.Errorf("concurrency must be between 1 and 32")
 	}
@@ -547,6 +566,9 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 				issues = &window
 			}
 			result, err := scanRecordWithHeads(workerCtx, client, tableURL, record, profile, pipeline.units, available, baseline, issues, heads)
+			if qualificationUnauthorized(err) {
+				return err // errgroup cancels the other in-flight reads.
+			}
 			counts.Lock()
 			if queue != nil || collect {
 				if err != nil {
@@ -592,6 +614,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			q.Compared += result.Compared
 			q.SecondaryCompared += result.SecondaryCompared
 			q.VerifiedPages += result.VerifiedPages
+			q.AIVerifiedPages += result.AIVerifiedPages
 			q.AdvisoryPages += result.AdvisoryPages
 			q.RedactedPages += result.RedactedPages
 			q.ObscuredPages += result.ObscuredPages
@@ -901,7 +924,14 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if issues != nil {
 		check := review
 		review = func(n int, text, reason string, proof reviewProof) error {
-			if check == nil || check(n, text, reason, proof) != nil {
+			var checkErr error
+			if check != nil {
+				checkErr = check(n, text, reason, proof)
+				if qualificationUnauthorized(checkErr) {
+					return checkErr
+				}
+			}
+			if check == nil || checkErr != nil {
 				pendingVerification++
 				if reason == "" {
 					reason = "review_state"
@@ -1012,6 +1042,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		return q, err
 	}
 	q.VerifiedPages = receipts.pages
+	q.AIVerifiedPages = receipts.aiPages
 	q.AdvisoryPages = receipts.advisory
 	q.PendingVerification, q.SolidPanelFailures = pendingVerification, panelFailures
 	q.ConfirmedPages = receipts.confirmed

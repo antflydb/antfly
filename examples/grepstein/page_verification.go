@@ -140,6 +140,24 @@ func (e reviewEvent) correctionState(b *pageVerification) (pending, displaced bo
 	return false, true
 }
 
+func (e reviewEvent) aiDecision() bool {
+	return (e.Action == "verify_ai" || e.Action == "revoke_ai") && e.Verification != nil && e.Verification.Artifact == correctedUnits &&
+		e.Row != "" && e.Row != "0" && e.At != "" && validReviewerName(e.Reviewer) && len(e.Fragments) == 0 && e.Transcript == "" && e.Disposition == "" && e.Advisor == "" && e.AdvisorPage == "" && !e.AcknowledgeDisplaced
+}
+
+// AI can attest only to an untouched head or an actually published edit.
+// Revoked or stale human decisions always need human reconciliation.
+func aiEligible(head reviewEvent, b *pageVerification) bool {
+	if b == nil || b.Artifact != correctedUnits || b.Reason == "failed_ocr" || !reviewDigest.MatchString(b.PDF) || !reviewDigest.MatchString(b.Comparison) {
+		return false
+	}
+	return head.Event == "" && b.Correction == "" || head.Action == "correct" && head.Event != "" && head.Event == b.Correction
+}
+
+func (e reviewEvent) aiMatches(b *pageVerification, head reviewEvent) bool {
+	return e.Action == "verify_ai" && e.aiDecision() && aiEligible(head, b) && e.Previous == head.Event && *e.Verification == *b && e.Acknowledge == (b.Change != "")
+}
+
 func (e reviewEvent) matches(candidate *pageVerification) bool {
 	return e.Action == "verify" && e.Verification != nil && candidate != nil && *e.Verification == *candidate && e.Acknowledge == (candidate.Change != "")
 }
@@ -363,7 +381,7 @@ type verificationChecks struct {
 	readError                                error
 	snapshot                                 ocrSnapshot
 	versions                                 map[string]string
-	pages, advisory                          int
+	pages, aiPages, advisory                 int
 	redacted, obscured, corrected, confirmed int
 }
 
@@ -468,8 +486,37 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	if v != "0" && valid(head) && head.Action == "correct" && head.Verification != nil && head.Verification.Generation == binding.Generation {
 		return errors.New("transcript correction awaiting publication")
 	}
+	machine := false
 	if v == "0" || !valid(head) || !head.verificationFor(c.snapshot.Name) || !head.matches(binding) {
-		return errors.New("missing, stale or revoked whole-page verification")
+		missing := errors.New("missing, stale or revoked whole-page verification")
+		if !aiEligible(head, binding) || v != "0" && (!valid(head) || !head.verificationFor(correctedUnits)) {
+			return missing
+		}
+		var trusted map[string]bool
+		if c.heads != nil {
+			trusted = c.heads.trustedAI
+		} else {
+			trusted, err = trustedAIReviewers()
+			if err != nil {
+				return err
+			}
+		}
+		aiKey := aiVerificationKey(scope, key)
+		if len(trusted) == 0 || c.heads.absent(aiKey) {
+			return missing
+		}
+		var ai reviewEvent
+		av, err := lookup(ledger, aiKey, &ai)
+		if err != nil {
+			return err
+		}
+		if c.heads != nil && c.heads.keys != nil && c.heads.keys[aiKey] != ai.Event {
+			return errors.New("AI decision changed during qualification")
+		}
+		if av == "0" || !valid(ai) || !trusted[ai.Reviewer] || !ai.aiMatches(binding, head) {
+			return missing
+		}
+		head, machine = ai, true
 	}
 	v, err = lookup(ledger, scope+"event:"+head.Event, &event)
 	if err != nil {
@@ -477,6 +524,10 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	}
 	if v == "0" || !valid(event) || event.Event != head.Event || event.At != head.At {
 		return errors.New("unverified journal event")
+	}
+	if machine {
+		c.aiPages++
+		return nil
 	}
 	switch disposition {
 	case "redacted":
@@ -502,6 +553,9 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 		var upstream *corpusHTTPError
 		if errors.As(err, &upstream) && upstream.StatusCode == 404 && version == "0" {
 			continue
+		}
+		if qualificationUnauthorized(err) {
+			return err
 		}
 		if err != nil || version == "0" || h.Get("X-Antfly-Version") != version {
 			return fmt.Errorf("%s: review state changed during qualification", c.snapshot.ID)

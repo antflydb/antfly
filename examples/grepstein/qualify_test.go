@@ -456,6 +456,56 @@ func TestV3QualificationCollectsEveryIndependentRecordBeforeRefusingCutover(t *t
 	}
 }
 
+func TestQualificationStopsOnSharedCredentialExpiry(t *testing.T) {
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
+	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
+	t.Setenv("ANTFLY_API_KEY", "reader")
+	state := t.TempDir()
+	hash := strings.Repeat("a", 64)
+	var records []corpusRecord
+	for i := range 24 {
+		records = append(records, corpusRecord{ID: fmt.Sprintf("source-%d", i), Document: map[string]any{
+			"url":     "gs://originals/objects/sha256/" + hash + ".pdf?generation=123",
+			"version": hash + ":123", "metadata": map[string]any{"page_start": 1, "page_end": 1},
+		}})
+	}
+	writeAppendState(t, state, records, corpusConfig{Profile: "pdf"})
+	for _, tc := range []struct {
+		name                string
+		concurrency, status int
+	}{
+		{"expired", 1, http.StatusUnauthorized},
+		{"parallel", 4, http.StatusUnauthorized},
+		{"record denied", 1, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/tables/decisions/documents" {
+					return
+				}
+				reads.Add(1)
+				http.Error(w, "private diagnostic", tc.status)
+			}))
+			defer server.Close()
+			queue := filepath.Join(t.TempDir(), "queue.jsonl")
+			err := qualifyCmd([]string{"--url", server.URL, "--state", state, "--table", "pdf_table", "--pipeline", "v3_preserved", "--compare-to", "v1", "--coverage", "available", "--concurrency", fmt.Sprint(tc.concurrency), "--review-queue", queue})
+			raw, readErr := os.ReadFile(queue)
+			if err == nil || readErr != nil || strings.Contains(err.Error(), "private diagnostic") || strings.Contains(string(raw), "private diagnostic") {
+				t.Fatalf("unexpected diagnostic: %v %v %s", err, readErr, raw)
+			}
+			n := int(reads.Load())
+			if tc.status == http.StatusUnauthorized {
+				if n < 1 || n > tc.concurrency || len(raw) != 0 || !strings.Contains(err.Error(), "401") {
+					t.Fatalf("expired credential: %d reads, queue %q, error %v", n, raw, err)
+				}
+			} else if n != len(records) || strings.Count(string(raw), "unverified_record\"") != n || !strings.Contains(string(raw), "\"end\":true") {
+				t.Fatalf("record-specific denial: %d reads, queue %q, error %v", n, raw, err)
+			}
+		})
+	}
+}
+
 func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
 	t.Setenv("ANTFLY_API_KEY", "reader")
@@ -695,7 +745,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
 	record := corpusRecord{ID: "pdf", Document: map[string]any{"mime_type": "application/pdf", "url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0, "original_pages": 48.0}}}
 	profile, _ := processingProfile("pdf")
-	for _, problem := range []string{"", "solid_panel", "hybrid", "rejected", "rejected_complete", "inherited_rejected", "moving_rejection", "two_bad_pages", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
+	for _, problem := range []string{"", "expired_review", "solid_panel", "hybrid", "rejected", "rejected_complete", "inherited_rejected", "moving_rejection", "two_bad_pages", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
 		t.Run(problem, func(t *testing.T) {
 			loads := 0
 			inherited := strings.HasPrefix(problem, "inherited")
@@ -704,6 +754,13 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				failed, selected = 2, 1
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if problem == "expired_review" {
+					r.URL.Path = strings.TrimPrefix(r.URL.Path, "/tables/pdf_table")
+				}
+				if problem == "expired_review" && r.URL.Query().Get("fields") == "version,metadata,mime_type,url" {
+					http.Error(w, "expired", http.StatusUnauthorized)
+					return
+				}
 				switch {
 				case r.URL.Path == "/documents/pdf":
 					json.NewEncoder(w).Encode(record.Document)
@@ -789,7 +846,18 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 			}))
 			defer srv.Close()
 			var issues []literalIssue
-			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, false, corpusUnits, &issues)
+			tableURL := srv.URL
+			if problem == "expired_review" {
+				t.Setenv("GREPSTEIN_REVIEW_TABLE", "journal")
+				tableURL += "/tables/pdf_table"
+			}
+			q, err := scanRecord(t.Context(), srv.Client(), tableURL, record, profile, correctedUnits, false, corpusUnits, &issues)
+			if problem == "expired_review" {
+				if !qualificationUnauthorized(err) || loads != 1 {
+					t.Fatalf("continued past expired journal access: %d artifact reads, %v", loads, err)
+				}
+				return
+			}
 			if problem == "rejected" || problem == "moving_rejection" || problem == "rejected_complete" || problem == "inherited_rejected" {
 				doc := reviewSource{URL: source, Version: digest + ":123", Mime: "application/pdf"}
 				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48

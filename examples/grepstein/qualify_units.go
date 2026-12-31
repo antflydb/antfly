@@ -514,7 +514,8 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							p.Status == "completed" && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed {
 							ref, n := comparisons[0].primary, units+1
 							if issue == "literal_regression" && p.Method == "ocr_text" && expectedPDF != "" && p.Digest == expectedPDF &&
-								((p.Tasks.OCR == "completed" && ref.ledgers[n] && hybridWarning(p.Warning) && ledgerPreserved(ref.pages[units], text)) ||
+								((ref.ledgers[n] && ledgerTaskEligible(p.Tasks.OCR, p.Tasks.Native, p.Warning, p.Quality.Status, p.Quality.Reasons, p.Native) &&
+									ledgerPreserved(ref.pages[units], text)) ||
 									(ref.sheets[n] && p.Rotation != nil && *p.Rotation == 0 && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial" && ref.hybrids[n]) &&
 										positionedSheet(ref.pages[units], text, p.Regions, p.PageBox, ref.hybrids[n]))) {
 								issue = ""
