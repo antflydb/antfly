@@ -45,6 +45,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_data_runtime_default_filters = [_][]const u8{
         "OCR recovery catalog",
         "QuePaxa slot admission distinguishes guarded vectors",
+        "QuePaxa voter WAL flushes raw blocks",
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
         "raft DAG",
