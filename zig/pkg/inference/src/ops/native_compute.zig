@@ -39184,9 +39184,10 @@ fn tryGqaTiledPagedPrefill(
     // Fixed tiles at fixed positions: a prompt row's attention is the same
     // whichever chunk computes it. Its query block starts at a multiple of
     // the flash query block and holds that many rows, its key blocks start
-    // at multiples of the key block and hold that many keys (zero rows past
-    // the cache, which causality masks), so every GEMM of the row has one
-    // shape and the row one place in it. Rows of the block outside this
+    // at multiples of the key block, and the last one ends at the query
+    // block's last position (zero rows past the cache, which causality
+    // masks), so every GEMM of the row has one shape and the row one place
+    // in it. Rows of the block outside this
     // chunk run on zero queries and their outputs are dropped. A 1,080-row
     // prompt otherwise took one schedule cold and another as a 24-row
     // suffix after a prompt-cache hit, or as 64- or 128-row chunks beside
@@ -39197,7 +39198,7 @@ fn tryGqaTiledPagedPrefill(
     const queries = if (aligned) std.mem.alignForward(usize, attention.total_sequence_len, linalg.attention.flash_block_queries) - query_offset else live_queries;
     const lead_rows = live_query_offset - query_offset;
     const key_begin = if (aligned) span.begin - span.begin % linalg.attention.flash_block_keys else span.begin;
-    const key_end = if (aligned) std.mem.alignForward(usize, @max(span.end, attention.total_sequence_len -| attention.kv_position_offset), linalg.attention.flash_block_keys) else span.end;
+    const key_end = if (aligned) std.mem.alignForward(usize, @max(span.end, attention.total_sequence_len -| attention.kv_position_offset), linalg.attention.flash_block_queries) else span.end;
     const keys = key_end - key_begin;
     const key_offset = attention.kv_position_offset + key_begin;
 
@@ -39283,7 +39284,7 @@ fn tryGqaTiledPagedPrefill(
     @memset(padded_query[0 .. lead_rows * row_width], 0);
     @memcpy(padded_query[lead_rows * row_width ..][0 .. live_queries * row_width], query);
     @memset(padded_query[(lead_rows + live_queries) * row_width ..], 0);
-    try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, padded_query, k, v, null, null, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, padded_output, workspaces[0..lanes]);
+    try linalg.attention.flashCausalAttentionAlignedParallelWithGemm(native.SegmentAttentionGemm, self.io, padded_query, k, v, attention.sliding_window, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, padded_output, workspaces[0..lanes]);
     @memcpy(output, padded_output[lead_rows * row_width ..][0 .. live_queries * row_width]);
     return true;
 }

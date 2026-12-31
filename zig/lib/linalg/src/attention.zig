@@ -541,8 +541,60 @@ pub fn flashCausalAttentionHostIntoParallelWithGemm(
     output: []f32,
     workspaces: []const []align(64) f32,
 ) !void {
+    return flashCausalParallel(Gemm, false, io, Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+}
+
+/// `flashCausalAttentionHostIntoParallelWithGemm` for queries and keys laid
+/// out on fixed blocks (`flash_block_queries` rows from a multiple of it,
+/// keys from a multiple of `flash_block_keys`): each query block's last key
+/// block ends at the block's own last position, so every tile's shape is a
+/// function of the block's place in the sequence alone, and a short prompt
+/// does not run a whole key block of masked keys.
+pub fn flashCausalAttentionAlignedParallelWithGemm(
+    comptime Gemm: type,
+    io: ?std.Io,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    sliding_window: usize,
+    q_seq_len: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+    workspaces: []const []align(64) f32,
+) !void {
+    if (q_seq_len % BLOCK_Q != 0 or query_position_offset % BLOCK_Q != 0 or query_position_offset < kv_position_offset) return error.InvalidAttentionShape;
+    return flashCausalParallel(Gemm, true, io, Q, K, V, null, null, sliding_window, 1, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+}
+
+fn flashCausalParallel(
+    comptime Gemm: type,
+    comptime aligned: bool,
+    io: ?std.Io,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    bias: ?[]const f32,
+    attn_or_mask: ?[]const u8,
+    sliding_window: usize,
+    batch: usize,
+    q_seq_len: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+    workspaces: []const []align(64) f32,
+) !void {
     if (workspaces.len == 0 or workspaces.len > flash_causal_max_lanes) return error.InvalidAttentionWorkspace;
-    const problem = try FlashCausalProblem.init(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+    var problem = try FlashCausalProblem.init(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+    problem.aligned = aligned;
     const items = problem.items();
     const lanes = @min(workspaces.len, items);
     if (lanes <= 1) {
@@ -600,6 +652,9 @@ const FlashCausalProblem = struct {
     plan: FlashCausalWorkspace,
     scale: f32,
     output: []f32,
+    /// Key blocks end at the query block's last position
+    /// (`flashCausalAttentionAlignedParallelWithGemm`).
+    aligned: bool = false,
 
     /// Validates every operand and alias, then zeroes `output`.
     fn init(Q: []const f32, K: []const f32, V: []const f32, bias: ?[]const f32, attn_or_mask: ?[]const u8, sliding_window: usize, batch: usize, q_seq_len: usize, kv_seq_len: usize, query_position_offset: usize, kv_position_offset: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, output: []f32, workspaces: []const []align(64) f32) !FlashCausalProblem {
@@ -702,7 +757,10 @@ const FlashCausalProblem = struct {
         var kv_start: usize = 0;
         while (kv_start < kv_seq_len) {
             if (attn_or_mask == null and kv_position_offset + kv_start > last_query) break;
-            const kv_end = kv_start + @min(BLOCK_KV, kv_seq_len - kv_start);
+            const kv_end = if (self.aligned)
+                @min(kv_start + BLOCK_KV, kv_seq_len, last_query + 1 - kv_position_offset)
+            else
+                kv_start + @min(BLOCK_KV, kv_seq_len - kv_start);
             if (!allowsPastAttention(sliding_window, first_query, kv_position_offset + kv_end - 1)) {
                 kv_start = kv_end;
                 continue;
