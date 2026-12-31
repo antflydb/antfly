@@ -4115,6 +4115,10 @@ fn tensorF32View(self: *NativeCompute, tensor: *const tensor_mod.Tensor) !Weight
 /// Row count from which f16 source-tensor linears convert weight blocks to
 /// f32 and use system BLAS instead of the direct f16 kernel.
 const f16_direct_gemm_max_rows_with_blas: usize = 32;
+/// BF16 rows below this many read the BF16 words directly; from it, with
+/// system BLAS, the blocked F32 conversion and BLAS are faster (LightOnOCR-3
+/// 0.8B, a 23-row prompt chunk: 473 against 374 ms prefill, M4 Max CPU).
+const bf16_direct_gemm_max_rows_with_blas: usize = 8;
 
 const SourceLinearFamily = enum { aligned_f16, direct_bf16, borrowed_f32, converted_f32, packed_bf16 };
 const SourceLinearGeometry = struct { rows: usize, in_dim: usize, out_dim: usize };
@@ -4152,7 +4156,7 @@ const SourceLinearWorkspacePlan = struct {
         };
         const family: SourceLinearFamily = if (tensor.dtype == .f16 and (geometry.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and tensor.asFloat16IfAligned() != null)
             .aligned_f16
-        else if (tensor.dtype == .bf16 and (geometry.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and bf16WordsIfAligned(tensor) != null)
+        else if (tensor.dtype == .bf16 and (geometry.rows < bf16_direct_gemm_max_rows_with_blas or !use_blas) and bf16WordsIfAligned(tensor) != null)
             .direct_bf16
         else if (borrowTensorF32IfAligned(tensor) != null)
             .borrowed_f32
@@ -4274,7 +4278,7 @@ fn linearNoBiasSourceTensorWithWorkspace(
     // BF16 weights below the BLAS row bound widen on chip, as F16 weights
     // do: a decode step read every BF16 matrix through a per-call F32
     // conversion slab (LightOnOCR-3 0.8B: 4.5 tok/s on an M4 Max CPU).
-    if (tensor.dtype == .bf16 and (rows < f16_direct_gemm_max_rows_with_blas or !native.useBlas())) {
+    if (tensor.dtype == .bf16 and (rows < bf16_direct_gemm_max_rows_with_blas or !native.useBlas())) {
         if (bf16WordsIfAligned(tensor)) |words| {
             if (prepared) |plan| if (plan.family != .direct_bf16) return error.PreparedKernelBindingChanged;
             try self.dispatchSgemmTransBBf16Weights(rows, out_dim, in_dim, 1.0, input, words, 0.0, output);
