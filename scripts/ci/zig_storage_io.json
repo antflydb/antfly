@@ -1330,6 +1330,9 @@
   "antfly/src/replication/file_snapshot_artifact.zig": [
     ["createWithApplicationManifest", "openFile"]
   ],
+  "antfly/src/replication/hot_standby/promoted_restart_test.zig": [
+    ["exerciseRestart", "writeFile", "writeFile"]
+  ],
   "antfly/src/replication/hot_standby/replay_floor.zig": [
     ["load", "openFile"],
     ["advance", "createFile", "writeStreamingAll", "rename"]
