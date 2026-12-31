@@ -578,7 +578,6 @@ pub const Participant = struct {
             },
             .begin => |b| {
                 if (b.timestamp == 0 or b.created == 0) return error.InvalidTimelineVote;
-                if (b.retention != null and self.lineages != null) return error.InvalidTimelineDecision;
             },
             .prepare => |p| {
                 const proposed = std.mem.readInt(u128, &p.proposed, .big);
@@ -3418,6 +3417,28 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         const changed = try downgraded.encodeBodyAlloc(a);
         defer a.free(changed);
         try std.testing.expectError(error.InvalidTimelineRecord, Participant.parse(a, &fence, hash, changed));
+        {
+            const contract = local.api_local_transaction_contract;
+            const other = try local.common_topology_records.TableRecord.StatementTimeline.derive(fence.metadata_incarnation.?, 3, 5);
+            const home: contract.StatementMember = .{ .group_id = fence.route.group_id, .lineage = timeline.lineage };
+            const control: contract.StatementMember = .{ .group_id = 9, .lineage = other.lineage };
+            const first = try home.allocId(a);
+            defer a.free(first);
+            const last = try control.allocId(a);
+            defer a.free(last);
+            var multi = request;
+            multi.transaction.?.begin.participants = &.{ first, last };
+            try std.testing.expectError(error.InvalidSourceAdmission, proposeMutation(a, routed, proof, probe, ready, 7, clock, multi, .{}, null));
+            const prepared = try attempt.proposal(a, at, multi);
+            defer a.free(prepared.command);
+            var admitted = try decode(a, routed, prepared.command);
+            defer admitted.deinit(a);
+            const signature = (try Stamp.decode(&admitted.stamp, &fence)).participant;
+            const mixed = try Participant.parse(a, &fence, signature, admitted.participant_body.?);
+            defer mixed.deinit();
+            try std.testing.expectEqualSlices([16]u8, &.{ timeline.lineage, other.lineage }, mixed.value.lineages.?);
+            try std.testing.expect(mixed.value.operation.begin.retention == .session);
+        }
         var unbound = at;
         unbound.target = target;
         try std.testing.expectError(error.InvalidSourceAdmission, attempt.proposal(a, unbound, request));
@@ -4123,7 +4144,26 @@ fn checkRoster(a: std.mem.Allocator, target: Target) !void {
     }
     packet.lineages = rosterLineages(&state);
     packet.operation.begin.retention = .session;
-    try std.testing.expectError(error.InvalidTimelineDecision, packet.validateAt(a, target.fence));
+    {
+        // A retained BEGIN can span the document and private control tables.
+        // Admission still requires the routed session attempt, never raw input.
+        try std.testing.expectError(error.InvalidSourceAdmission, encodeParticipant(a, target, packet));
+        const bytes = try packet.encodeBodyAlloc(a);
+        defer a.free(bytes);
+        const hash = Participant.digest(bytes);
+        const retained = try Participant.parse(a, target.fence, hash, bytes);
+        defer retained.deinit();
+        try std.testing.expect(retained.value.operation.begin.retention == .session);
+        try std.testing.expectEqualSlices([16]u8, state.lineages[0..2], retained.value.lineages.?);
+        var wrong_owner = target.fence.*;
+        wrong_owner.statement_timeline = other;
+        try std.testing.expectError(error.InvalidTimelineOwner, Participant.parse(a, &wrong_owner, hash, bytes));
+        var no_retention = packet;
+        no_retention.operation.begin.retention = null;
+        const altered = try no_retention.encodeBodyAlloc(a);
+        defer a.free(altered);
+        try std.testing.expectError(error.InvalidTimelineRecord, Participant.parse(a, target.fence, hash, altered));
+    }
     packet.operation.begin.retention = null;
     const body = try packet.encodeBodyAlloc(a);
     defer a.free(body);

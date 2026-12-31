@@ -151,12 +151,6 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         const part = parts.getPtr(plan.route.table).?;
         var guard: docs.Predicate = undefined;
         const one = (try docs.pointMutation(part.x, plan.route, plan.body, &guard)) orelse return error.VersionConflict;
-        guard.row_policy_requirement = switch (plan.route.op) {
-            .insert => .insert_select,
-            .update => .update_select,
-            .delete => .delete_select,
-            else => unreachable,
-        };
         try part.guards.append(a, guard);
         if (plan.route.op == .delete) {
             try part.deletes.append(a, plan.route.key);

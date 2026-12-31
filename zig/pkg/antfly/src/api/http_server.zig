@@ -5297,7 +5297,7 @@ pub const ApiHttpServer = struct {
                 try PublicReadHandoff.check(&guard);
                 if (self.server.source.vtable.system_catalog == null) continue;
                 var scope: usermgr.row_policy_authority.Scope = undefined;
-                const current = try self.server.rowPolicyProof(a, if (self.identity) |*identity| identity else null, self.request, prior.table_id, table, prior.database, prior.schema_version, .read, null, .ordinary, null, &scope);
+                const current = PolicyAdmission.bytes(try self.server.rowPolicyProof(a, if (self.identity) |*identity| identity else null, self.request, prior.table_id, table, prior.database, prior.schema_version, .read, null, .ordinary, null, &scope));
                 defer if (current) |proof| a.free(proof);
                 if ((prior.proof == null) != (current == null)) return error.RowPolicyCatalogChanged;
                 const admitted = prior.proof orelse continue;
@@ -6988,17 +6988,17 @@ pub const ApiHttpServer = struct {
                 .acknowledge => |acknowledgement| {
                     const acknowledged = source.acknowledgeTransactionCommitWithLineage(
                         self.alloc,
-                        acknowledgement.txn_id,
+                        acknowledgement.guard.id,
                         acknowledgement.coordinator_group_id,
                         acknowledgement.coordinator_table_name,
                         acknowledgement.coordinator_lineage,
                     ) catch |err| {
-                        std.log.warn("stable transaction coordinator acknowledgement maintenance deferred txn_id={x} err={s}", .{ acknowledgement.txn_id, @errorName(err) });
+                        std.log.warn("stable transaction coordinator acknowledgement maintenance deferred txn_id={x} err={s}", .{ acknowledgement.guard.id, @errorName(err) });
                         continue;
                     };
                     if (acknowledged == null) continue;
-                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledged(self.alloc, acknowledgement.txn_id) catch |err| {
-                        std.log.warn("stable transaction acknowledgement receipt persistence deferred txn_id={x} err={s}", .{ acknowledgement.txn_id, @errorName(err) });
+                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledgedForMutation(self.alloc, acknowledgement.guard) catch |err| {
+                        std.log.warn("stable transaction acknowledgement receipt persistence deferred txn_id={x} err={s}", .{ acknowledgement.guard.id, @errorName(err) });
                         continue;
                     }) orelse continue;
                 },
@@ -7039,7 +7039,7 @@ pub const ApiHttpServer = struct {
                             commit.sync_level,
                     ) catch |err| switch (err) {
                         error.TransactionPrepareAbortedRowPolicyDenied, error.TransactionPrepareAbortedUnavailable => {
-                            self.txn_sessions.publishAbortAndRetire(self.alloc, txn_id, null) catch |persist_err| {
+                            self.txn_sessions.publishAbortAndRetireForMutation(self.alloc, commit.guard, null) catch |persist_err| {
                                 std.log.warn("stable transaction abort persistence deferred txn_id={x} err={s}", .{ txn_id, @errorName(persist_err) });
                             };
                             continue;
@@ -7050,9 +7050,9 @@ pub const ApiHttpServer = struct {
                             // that fact now; the next claim uses write durability
                             // to recover coordinator metadata without calling the
                             // failed provider again.
-                            _ = (self.txn_sessions.recordTerminalCommitWithRepair(
+                            _ = (self.txn_sessions.recordTerminalCommitForMutation(
                                 self.alloc,
-                                txn_id,
+                                commit.guard,
                                 .committed,
                                 true,
                                 null,
@@ -7078,7 +7078,7 @@ pub const ApiHttpServer = struct {
                         .conflict => {
                             // A replayed transaction ID can only conflict when
                             // the coordinator durably chose abort.
-                            self.txn_sessions.publishAbortAndRetire(self.alloc, txn_id, null) catch continue;
+                            self.txn_sessions.publishAbortAndRetireForMutation(self.alloc, commit.guard, null) catch continue;
                         },
                         .committed => |committed| {
                             const repair_required = commit.repair_required or committed.visibility_repair_required;
@@ -7094,7 +7094,7 @@ pub const ApiHttpServer = struct {
                                 status,
                                 repair_required,
                                 committed,
-                                null,
+                                commit.guard,
                             ) catch |err| {
                                 std.log.warn("stable transaction terminal handoff persistence deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                                 continue;
@@ -7111,7 +7111,7 @@ pub const ApiHttpServer = struct {
                                         continue;
                                     };
                                     if (acknowledged == null) continue;
-                                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledged(self.alloc, txn_id) catch |err| {
+                                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledgedForMutation(self.alloc, commit.guard) catch |err| {
                                         std.log.warn("stable transaction recovered acknowledgement receipt persistence deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                                         continue;
                                     }) orelse continue;
@@ -9407,6 +9407,16 @@ pub const ApiHttpServer = struct {
         scope: usermgr.row_policy_authority.Scope,
         permission: usermgr.PermissionType,
     ) ![]u8 {
+        return self.signRowPolicyPrincipalAt(identity, scope, permission, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    }
+
+    fn signRowPolicyPrincipalAt(
+        self: *ApiHttpServer,
+        identity: *const AuthenticatedIdentity,
+        scope: usermgr.row_policy_authority.Scope,
+        permission: usermgr.PermissionType,
+        admitted_at: i64,
+    ) ![]u8 {
         if (identity.oauth_policy) |mapped| {
             // Only local role mappings can select read policies. Never delegate
             // view ownership, SQL role instances, tenant routing or writes.
@@ -9415,7 +9425,7 @@ pub const ApiHttpServer = struct {
                 scope.purpose != .ordinary or scope.access != .read or permission != .read or
                 !std.mem.startsWith(u8, identity.credential_principal, "oauth-token:")) return error.RowPolicyAuthenticationRequired;
             if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read)) return error.Forbidden;
-            return usermgr.row_policy_authority.sign(self.alloc, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, .{ .principal = identity.username, .roles = identity.roles, .auth_revision = mapped.revision, .expires_before = mapped.expires }, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+            return usermgr.row_policy_authority.sign(self.alloc, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, .{ .principal = identity.username, .roles = identity.roles, .auth_revision = mapped.revision, .expires_before = mapped.expires }, scope, admitted_at);
         }
         if (identity.gateway_policy) |gateway| {
             const read = permission == .read and scope.purpose == .ordinary and scope.access == .read;
@@ -9446,7 +9456,7 @@ pub const ApiHttpServer = struct {
                 .tenant_id = tenant,
                 .expires_before = gateway.expires,
                 .auth_revision = gateway.revision,
-            }, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+            }, scope, admitted_at);
         }
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
         if (identity.is_internal_service or
@@ -9495,7 +9505,7 @@ pub const ApiHttpServer = struct {
             secret,
             issuer,
             bound_scope,
-            @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)),
+            admitted_at,
             identity.bound_policy_roles,
         );
     }
@@ -9514,13 +9524,15 @@ pub const ApiHttpServer = struct {
         database: []const u8,
         schema_version: ?u32,
     ) !?[]u8 {
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, null, .ordinary, null, null);
+        return PolicyAdmission.bytes(try self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, null, .ordinary, null, null));
     }
 
     pub fn rowPolicyMutationReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: ?*const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose) !?[]u8 {
         if (purpose == .ordinary or purpose.sqlMutation()) return error.RowPolicyAuthenticationRequired;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null, null);
+        return PolicyAdmission.bytes(try self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null, null));
     }
+
+    const PolicyAdmission = api_operation.RowPolicyProofProvider.Admission;
 
     pub const ViewPolicyDelegation = struct {
         grant: usermgr.UserManager.ViewDelegation,
@@ -9528,14 +9540,14 @@ pub const ApiHttpServer = struct {
     };
     pub fn rowPolicyViewReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, delegation: ViewPolicyDelegation) !?[]u8 {
         if (!try tablePermissionCurrentlyAllowed(identity.*, delegation.grant.logical_view, .read)) return error.Forbidden;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, delegation, .ordinary, null, null);
+        return PolicyAdmission.bytes(try self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, delegation, .ordinary, null, null));
     }
 
     pub const SqlPolicyDelegation = struct {
         logical_table: []const u8,
         grant: usermgr.UserManager.SqlDelegation,
     };
-    pub fn rowPolicySqlProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose, delegation: SqlPolicyDelegation) !?[]u8 {
+    pub fn rowPolicySqlProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose, delegation: SqlPolicyDelegation) !?PolicyAdmission {
         return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, if (purpose == .ordinary) .read else .write, null, purpose, delegation, null);
     }
 
@@ -9553,7 +9565,7 @@ pub const ApiHttpServer = struct {
         purpose: usermgr.row_policy_authority.Purpose,
         sql_delegation: ?SqlPolicyDelegation,
         scope_out: ?*usermgr.row_policy_authority.Scope,
-    ) !?[]u8 {
+    ) !?PolicyAdmission {
         if (table_id == 0 or physical_table.len == 0 or database.len == 0) return error.RowPolicyCatalogChanged;
         var internal_context = context;
         internal_context.row_policy_install_authority = true;
@@ -9596,10 +9608,11 @@ pub const ApiHttpServer = struct {
                 (authenticated.gateway_policy != null and purpose.sqlMutation()))) .write else .read,
         };
         if (scope_out) |out| out.* = scope;
+        const admitted_at: i64 = @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s));
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;
             const manager = authenticated.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
-            break :delegated try manager.signRowPolicySqlRolesAuthorized(self.alloc, authenticated.username, authenticated.credential_principal, value.logical_table, value.grant, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+            break :delegated try manager.signRowPolicySqlRolesAuthorized(self.alloc, authenticated.username, authenticated.credential_principal, value.logical_table, value.grant, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, scope, admitted_at);
         } else if (delegation) |value| delegated: {
             if (permission != .read or authenticated.is_internal_service) return error.Forbidden;
             const manager = authenticated.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
@@ -9612,11 +9625,11 @@ pub const ApiHttpServer = struct {
                 self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired,
                 self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired,
                 scope,
-                @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)),
+                admitted_at,
             );
-        } else try self.signRowPolicyPrincipal(authenticated, scope, permission);
+        } else try self.signRowPolicyPrincipalAt(authenticated, scope, permission, admitted_at);
         defer self.alloc.free(signed);
-        return try alloc.dupe(u8, signed);
+        return .{ .proof = try alloc.dupe(u8, signed), .admitted_at_seconds = admitted_at };
     }
 
     pub fn rowPolicyWriteProof(
@@ -9632,6 +9645,10 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn rowPolicyWriteProofForPurpose(self: *ApiHttpServer, alloc: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: ?u32, purpose: usermgr.row_policy_authority.Purpose) !?[]u8 {
+        return PolicyAdmission.bytes(try self.rowPolicyWriteAdmission(alloc, context, table_id, physical_table, database, schema_version, purpose));
+    }
+
+    pub fn rowPolicyWriteAdmission(self: *ApiHttpServer, alloc: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: ?u32, purpose: usermgr.row_policy_authority.Purpose) !?PolicyAdmission {
         if (context.row_policy_proof_provider) |provider| switch (try provider.sign(provider.ptr, alloc, table_id, physical_table, database, schema_version, purpose)) {
             .handled => |proof| return proof,
             .unhandled => {},
@@ -17615,10 +17632,10 @@ pub const ApiHttpServer = struct {
             revision = resolved.revision;
             for (names, resolved.owners, participants.values()[start..end]) |physical, owner, *participant| {
                 const id = try owner.requireId(participant.table_id);
-                if (try self.rowPolicyWriteProofForPurpose(alloc, request, id, physical, owner.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |proof| {
-                    participant.proof = proof;
+                if (try self.rowPolicyWriteAdmission(alloc, request, id, physical, owner.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |admission| {
+                    participant.proof = admission.proof;
                     participant.database = try alloc.dupe(u8, owner.database);
-                    participant.admitted_at = @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s));
+                    participant.admitted_at = admission.admitted_at_seconds;
                 }
             }
             start = end;
@@ -47958,6 +47975,64 @@ test "distributed txn public commit preparation signs physical participants and 
     var verified = try usermgr.row_policy_authority.verify(a, secret, issuer, .{ .access = .write, .table_id = 7, .table = "docs", .database = system_catalog.default_database_name, .policy_generation = 2, .catalog_epoch = 3 }, @intCast(signed.row_policy_admitted_at_seconds), signed.row_policy_principal_proof);
     defer verified.deinit();
     try std.testing.expectEqualStrings("writer", verified.value.principal);
+    {
+        // Tenant COMMIT replaces the original admission after the clock ticks.
+        const authority = usermgr.row_policy_authority;
+        const Clock = struct {
+            fn now(ptr: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                const seconds: *i64 = @ptrCast(@alignCast(ptr.?));
+                defer seconds.* += authority.ttl_seconds + 1;
+                return .{ .nanoseconds = @intCast(@as(i128, seconds.*) * std.time.ns_per_s) };
+            }
+        };
+        const admitted = signed.row_policy_admitted_at_seconds + 1;
+        var clock = admitted;
+        var vtable = std.Io.failing.vtable.*;
+        vtable.now = Clock.now;
+        const previous = server.cfg.imported_runtime_io;
+        defer server.cfg.imported_runtime_io = previous;
+        server.cfg.imported_runtime_io = .{ .durable = .{ .userdata = &clock, .vtable = &vtable } };
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const access: @import("sql/execution/tenant_documents.zig").Access = .{
+            .a = arena.allocator(),
+            .server = &server,
+            .caller = &identity.?,
+            .context = context,
+            .tenant = "north",
+            .bounds = try authority.tenant_scope.Range.init(arena.allocator(), "north", null),
+            .table = .{ .id = 7, .physical_name = "docs", .schema_version = 1, .storage_mode = .document, .columns = &.{} },
+            .entry = .{ .table_id = 7, .policy_generation = 2, .catalog_epoch = 3 },
+            .proof = "",
+            .grant = .{ .version = 1, .revision = 1, .audience_id = issuer },
+            .filter = null,
+        };
+        var target = signed;
+        target.table_name = "other";
+        try std.testing.expectError(error.Forbidden, access.bindWriteProof(arena.allocator(), &target, .tenant_sql_v1));
+        try std.testing.expectEqualStrings(signed.row_policy_principal_proof, target.row_policy_principal_proof);
+        target.table_name = signed.table_name;
+        target.row_policy_database = "stale";
+        try access.bindWriteProof(arena.allocator(), &target, .tenant_sql_v1);
+        const queued = try transactions_api.encodeExecutionPlan(a, &.{target});
+        defer a.free(queued);
+
+        // The sealed plan must remain verifiable after the live proof expires.
+        try std.testing.expectEqual(admitted + authority.ttl_seconds + 1, clock);
+        const plan = try transactions_api.parseExecutionPlan(a, queued);
+        defer plan.deinit();
+        const replay = plan.value[0];
+        try std.testing.expectEqualStrings(target.row_policy_principal_proof, replay.row_policy_principal_proof);
+        try std.testing.expectEqualStrings("default", replay.row_policy_database);
+        try std.testing.expectEqual(admitted, replay.row_policy_admitted_at_seconds);
+        const scope: authority.Scope = .{ .access = .write, .purpose = .tenant_sql_v1, .table_id = 7, .table = "docs", .database = replay.row_policy_database, .policy_generation = 2, .catalog_epoch = 3 };
+        try std.testing.expectError(error.Forbidden, authority.verify(a, secret, issuer, scope, signed.row_policy_admitted_at_seconds, replay.row_policy_principal_proof));
+        try std.testing.expectError(error.Forbidden, authority.verify(a, secret, issuer, scope, clock, replay.row_policy_principal_proof));
+        var accepted = try authority.verify(a, secret, issuer, scope, replay.row_policy_admitted_at_seconds, replay.row_policy_principal_proof);
+        defer accepted.deinit();
+        try std.testing.expectEqualStrings("writer", accepted.value.principal);
+    }
     identity.?.user_instance_id.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, server.preparePublicCommitWithIntegrity(a, &tables, context));
     identity.?.user_instance_id = user.instance_id;

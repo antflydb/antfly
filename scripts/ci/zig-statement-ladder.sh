@@ -800,6 +800,8 @@ require_tests_passed "$reports/component.log" \
     "retained read client search cohort participant binds the post-quorum prefix" \
     "retained read client search cohort bounds cold admission without retrying ambiguous writes" \
     "retained read client admission retries require an exact unpublished owner rejection" \
+    "retained read client search cohort uses delivery evidence only for unpublished admission" \
+    "retained read client search cohort walks past a refused projection worker and a lagging voter" \
     "retained read client preserves canonical admission, normalization and graph failures without replay" \
     "data raft read safety barrier frozen proof never waits for apply owner" \
     "statement protocol preflight parks and times out on the request clock" \
