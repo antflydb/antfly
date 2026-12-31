@@ -6928,12 +6928,12 @@ pub const ApiHttpServer = struct {
         const response = self.source.systemCatalog(alloc, trusted, .{ .fk_initial_create_begin = plan }) catch |err| switch (err) {
             error.MetadataAdmissionMemoryUnavailable => return error.OutOfMemory,
             error.GenerationPublicationChanged => return error.CatalogGenerationChanged,
-            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest),
+            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, self.hotStandbyMutationPolicy(), trusted, result, expected_digest),
             else => return err,
         };
         defer alloc.free(response);
         if (!catalog_create.matchesInitialAdmission(alloc, response, result, expected_digest))
-            return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest);
+            return catalog_create.observeInitialAdmission(self.source, alloc, self.hotStandbyMutationPolicy(), trusted, result, expected_digest);
         return result;
     }
 
@@ -31212,7 +31212,7 @@ pub const ApiHttpServer = struct {
             error.MetadataMutationOutcomeUnknown => {
                 // Provision the control row only after a fresh catalog read
                 // identifies the service-owned binding for this attempt.
-                if (!catalog_create.observeCreatedBinding(self.source, alloc, context, target, physical, .memory)) return err;
+                if (!catalog_create.observeCreatedBinding(self.source, alloc, self.hotStandbyMutationPolicy(), context, target, physical, .memory)) return err;
                 return;
             },
             else => return err,
