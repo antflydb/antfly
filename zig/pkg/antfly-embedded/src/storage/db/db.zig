@@ -46094,10 +46094,6 @@ pub const DB = struct {
             if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
             defer entry.apply_mutex.unlock();
             if (!self.published) {
-                // Pin both sides of replay together even before a statement
-                // baseline exists. Never wait for replay while holding apply.
-                if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
-                defer entry.apply_mutex.unlock();
                 return if (partial) entry.index.beginEdgeReadContextWithProof(direction) else entry.index.beginEdgeReadContext(direction);
             }
             const source = try GraphSourceCut.capture(database, &self.primary);
@@ -105465,7 +105461,7 @@ test "db portable restore graph repair publishes a paired statement read" {
     var cut = blk: {
         var fence = (try db.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
         defer fence.release();
-        break :blk try db.captureRelationalStatementSnapshotWithGraphs(&.{"links"});
+        break :blk try db.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = &.{"links"} });
     };
     defer cut.deinit();
     var page = try db.relationalGraphSnapshotPage(&cut, a, .{ .index = "links", .key = "a", .edge_types = &.{"cites"} });
@@ -221254,6 +221250,16 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     const reverse_identity = db.core.index_manager.coverageIdentityForIndex("derived_edges").?;
     try std.testing.expectError(error.Forbidden, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, scoped.recorded_context_audience));
     edge_request.artifact_scope.?.audience.allowed_source_ids = recorded_tables.value;
+    {
+        // Simulate a replay in progress. Only authorized reads may observe
+        // contention, and both directions must recover once replay releases.
+        const graph_entry = db.core.graphIndex("derived_edges").?;
+        try std.testing.expect(graph_entry.apply_mutex.tryLock());
+        defer graph_entry.apply_mutex.unlock();
+        try std.testing.expectError(error.ReadUnavailable, db.graphEdgesForInternalRead(alloc, edge_request));
+        try std.testing.expectError(error.ReadUnavailable, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, edge_request.artifact_scope.?.audience));
+        try std.testing.expectError(error.Forbidden, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, scoped.recorded_context_audience));
+    }
     const reverse = try db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, edge_request.artifact_scope.?.audience);
     defer reverse.deinit(alloc);
     try std.testing.expectEqualSlices(bool, &.{false}, reverse.has_incoming);

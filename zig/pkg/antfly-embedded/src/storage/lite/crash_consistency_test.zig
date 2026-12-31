@@ -2158,7 +2158,7 @@ test "statement repair native graph cut certifies unrelated replay and refuses p
         fn capture(database: *db_mod.DB) !db_mod.DB.RelationalStatementSnapshot {
             var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
             defer fence.release();
-            return database.captureRelationalStatementSnapshotWithGraphs(&.{"gr_idx"});
+            return database.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = &.{"gr_idx"} });
         }
     };
     try db.addIndex(.{ .name = "gr_idx", .kind = .graph, .config_json = "{}" });
