@@ -22626,3 +22626,122 @@ token 280.3 / 278.2 / 385.6, 64 tokens 1,143 / 1,158 / 1,204. Same text in
 plan and resident. The image's visible spans reach the sliding layers
 through CUDA's new `cacheAppendAttentionSpans`. A4B media now takes planned
 chunks on CUDA too.
+
+## Whisper encoder replay on CUDA, A4B tower constants, BF16 clipped projections, 2026-12-31
+
+Branch `plan-2106-whisper-replay` (plan-2106 d51eb05eea plus the
+served-replay branch's three Whisper commits: features and position ids
+uploaded before the forward, im2col inside a frame). Timings: glowworm
+GB10, ReleaseFast pruned dev CLIs (`-Ddev-architectures=whisper|gpt`),
+exclusive priority lane, quiet GPU and idle gate before every arm, arms
+interleaved in one session.
+
+### What failed, and the fixes
+
+- **Metal regression in the carried commits.** The replayable call
+  replaced `runDetached(.hidden)` with `runDetachedReplayable(optionsFor)`
+  and dropped the converted-architecture options (hidden regions, converted
+  rewrites): Metal's planned encoder took 189 against 52 ms (small) and 373
+  against 247 ms (large-v3-turbo). `plan.convertedOptionsFor` gives the
+  replayable call `runDetached(.hidden)`'s options. Stinkbug, base plan-2106
+  against head: Metal encoder 52.3 / 52.3 ms (small), 247.2 / 247.1
+  (turbo); native 393 / 393, 2,081 / 2,083; transcripts identical on 10 s
+  and 60 s clips for both checkpoints.
+- **Encoder attention refused any capture.** `denseSeq2seqF16Attention`
+  checked capture before both routes. Only cuDNN and the shared-score
+  tiles (mask upload) refuse now; the flash kernel (lib/tile
+  `flash_attention_hd64`) runs inside the frame. The route never depends on
+  capture, so recordings and guided runs take the same arithmetic. Eager
+  cuDNN against eager flash (ms, two rounds): small 10 s 107.3 / 107.7
+  against 108.3 / 107.6; turbo 10 s 153.6 / 153.3 against 151.7 / 153.4;
+  small 60 s 209.7 / 209.0 against 208.9 / 209.6; turbo 60 s 343.3 /
+  344.8 against 341.4 / 348.2; identical transcripts. cuDNN stays the
+  default.
+- **Escape storage.** The encoder result (1,500 x d_model F32: 4.6 MB
+  small, 7.7 MB turbo) exceeded the per-slot cap max(4 MiB, arena/16)
+  ("arena place missed ... in addLayerNormSum"). The cap is now arena/4
+  with the total unchanged (reviewed by the CUDA plan memory owner);
+  turbo's arena is 61,440,000 bytes. The frame relaunches.
+- **Replay pins.** 187 of 189 encoder frame inputs are the backend's
+  resident weights, not model constants. `plan_pins` now holds resident
+  weights by address (no views); `resident_weights_generation`, bumped by
+  every change to the map (`putResidentWeight`, evictions, a replaced map),
+  enters the constant generation; a token is checked against its pin-time
+  generation before its entry is read, then against the entry's storage,
+  type and size. Backends with lazily evicted weights pin none. Small and
+  turbo now replay every request ("plan replay: 1 replays, 0 misses"); the
+  E2B/E4B towers replay as before.
+
+### Whisper on CUDA: planned against eager
+
+`--encoder eager|planned` in one binary, flash in both arms, 4 alternating
+rounds, medians of passes 2 to 9, ms (total / prefill), transcripts
+identical:
+
+| Case | eager (non-plan) | planned with replay |
+|---|---|---|
+| small 10 s | 107.9–108.3 / 15.0–15.4 | 107.9–109.0 / 15.5–15.7 |
+| turbo 10 s | 153.2–154.5 / 73.3–73.4 | 155.6–157.4 / 76.3–77.7 |
+
+whisper.cpp v1.9.6 CUDA (`-fa`, total minus load, same session): small
+10 s 279–282, 60 s 1,003–1,011; turbo 10 s 325–327, 60 s 1,194–1,209
+(encode 67 and 141–144 ms). Both our arms are 2.5–4x faster. Peak RSS
+0.6 GB.
+
+**Turbo is 2% slower planned: CUDA stays eager and the eager encoder is
+not deleted.** The +3 to 3.5 ms is encoder GPU time (in prefill_ms; the
+planned encoder's host time is 0.2 ms). Ruled out: replay (same before and
+after), CUDA graphs (an unframed guided forward is as slow), the plan
+arena (`ANTFLY_INFERENCE_PLAN_CUDA_ARENA=0`), the temporary-cache budget
+(`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=512`), the converted options.
+Inferred, not measured: the eager encoder projects Q/K/V through
+`decoderRuntimeApplyLinearQkv` (one F16 staging, three GEMMs); the plan
+hides regions, and its `resident-linear-triple` rewrite matches only a
+`linearTriple` node, while Whisper's K projection has no bias, so the
+planned forward runs three projections. nsys has no kernel data on
+glowworm (CUPTI restricted). Next: a fused Q/K/V op the plan records
+(optional biases) or a sibling-linear rewrite; then flip and delete.
+
+### A4B vision tower: one resident copy
+
+The projector model-constant cap was a flat 1 GiB; A4B's 27-layer tower is
+about 1.09 GB, so its last layer's MLP matrices and the F32 input
+projection were re-uploaded each request (44.8 MB) and the tower kept no
+replay program. The cap is 2 GiB (`projector_constant_max_bytes`); the
+planned tower now records a program and replays, no pin refusals. Source
+(non-plan) against planned, medians of passes 5 to 13, two rounds, ms,
+rows identical: 280 tokens 128.4 / 127.8 against 127.4 / 126.6; 1,120
+tokens 697.7 / 691.2 against 690.1 / 710.3. GPU-bound: parity. Peak RSS
+1.07 GB.
+
+### BF16 clipped projections (the 280-token gap)
+
+`clippedLinear` took only F16 weights; the compact towers' matrices are
+BF16, so every clipped projection ran clamp, linear, clamp. It now takes
+BF16 weights where `linearNoBiasInto` reaches `tryCublasLtBf16Linear` with
+one physical row per row: the input clamp folds into the BF16 narrowing
+(new lib/tile `antfly_clamp_narrow_bf16` in `precision_boundary_f32`, the
+rounding of `antfly_f32_to_bf16`; standalone PTX regenerated with NVCC
+13.0.88, check passes), the output clamp runs once in place (cuBLASLt has
+no clamp epilogue). Test "CUDA clipped linear gives the bits of clamp, F16-
+or BF16-weight linear, clamp": both weight types, every bound combination,
+bit for bit. Medians of passes 5 to 13, two rounds, ms; before = planned
+without the fold, source = the non-plan tower (takes the same op); rows
+identical across the three arms:
+
+| Case | before | after (planned) | source | llama.cpp (served-replay session) |
+|---|---|---|---|---|
+| E2B 280 | 78.9 / 78.2 | 69.6 / 68.6 | 71.1 / 70.1 | 72 / 73 |
+| E4B 280 | 78.8 / 78.9 | 69.6 / 69.8 | 70.3 / 70.4 | 76 / 77 |
+| E2B 1,120 | 390.4 / 385.3 | 346.0 / 346.7 | 347.3 / 344.7 | 574 / 576 |
+| E4B 1,120 | 384.5 / 378.0 | 346.2 / 355.6 | 350.9 / 349.2 | 571 / 573 |
+
+The planned tower is now ahead of llama.cpp at 280 tokens (llama.cpp not
+re-run here). Peak RSS unchanged (E2B 2.7 GB, E4B 3.2 GB).
+
+### Not done
+
+- Whisper CUDA flip and eager encoder deletion (turbo +2%, above).
+- Flash as Whisper's default encoder attention (equal speed, identical
+  transcripts; held with the flip).
+- O(1) pin membership (pinning scans the weight map at record time).
