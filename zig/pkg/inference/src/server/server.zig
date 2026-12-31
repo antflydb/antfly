@@ -56026,16 +56026,15 @@ test "LightOnOCR3 pooled reader rejects invalid cohorts before touching payloads
     try std.testing.expectError(error.InvalidBatchDecodeState, node.runLightOnReadCohortPooled(&oversized));
 }
 
-test "LightOnOCR3 CUDA bounded vision charges full shared peaks without widening byte limits" {
-    var memory = Node.LightOnCohortMemory{ .backend = .cuda, .vision_backend_peak = 100, .vision_host_peak = 80 };
-    try std.testing.expectEqual(@as(usize, 800), try memory.visionBatchPeak(8));
-    try std.testing.expectEqual(@as(usize, 640), try memory.visionFrameHostPeak(2, 8));
-    const capacity = qwen3vl_projector.maxResidentVisionBatchItems(.cuda);
+// The CUDA cohort route is deleted (3582695593): cohort memory charges the
+// Metal vision envelope whatever backend a cohort names.
+test "LightOnOCR3 bounded vision charges full shared peaks without widening byte limits" {
+    var memory = Node.LightOnCohortMemory{ .backend = .metal, .vision_backend_peak = 100, .vision_host_peak = 80 };
+    const capacity = qwen3vl_projector.maxResidentVisionBatchItems(.metal);
     try std.testing.expectEqual(@as(usize, capacity * 100), try memory.visionBatchPeak(capacity));
     try std.testing.expectEqual(@as(usize, capacity * 80), try memory.visionFrameHostPeak(2, capacity));
     try std.testing.expectError(error.ResourceLimitExceeded, memory.visionBatchPeak(capacity + 1));
     try std.testing.expectError(error.ResourceLimitExceeded, memory.visionFrameHostPeak(2, capacity + 1));
-    memory.backend = .metal;
     try std.testing.expectEqual(@as(usize, 400), try memory.visionBatchPeak(4));
     try std.testing.expectError(error.ResourceLimitExceeded, memory.visionBatchPeak(5));
 }
