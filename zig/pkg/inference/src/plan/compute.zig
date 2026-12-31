@@ -3745,7 +3745,26 @@ fn Wrapper(comptime op: Op) type {
         }
 
         /// The call's signature: operator, plain operands, tensor identities.
+        /// Scalars that equal a step value hash as its slot, the slot a
+        /// guide recorded for them while the forward follows one. A call
+        /// that parts from its guide is hashed again without it: hashed
+        /// through the guide, an operand whose recorded slot no longer
+        /// holds its value hashes by value, and the forward recorded that,
+        /// so the next forward under the key parted at the same call (each
+        /// Inkling 2 append after the first, whose local first page and
+        /// position were both zero).
         fn signature(self: *PlanCompute, args: *const Args) Error!u64 {
+            const sig = try signatureOnce(self, args);
+            const guide = self.guide orelse return sig;
+            if (!self.guide_ok) return sig;
+            const at = self.trace.items.len;
+            if (at < guide.len and guide[at].sig == sig) return sig;
+            self.guide_ok = false;
+            defer self.guide_ok = true;
+            return signatureOnce(self, args);
+        }
+
+        fn signatureOnce(self: *PlanCompute, args: *const Args) Error!u64 {
             self.sig_steps = false;
             self.sig_opaque = false;
             self.sig_host = 0;
