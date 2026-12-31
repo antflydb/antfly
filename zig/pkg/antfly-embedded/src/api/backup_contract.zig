@@ -39,7 +39,7 @@ pub const backup_fence_topology_count_header = "X-Antfly-Backup-Topology-Count";
 pub const backup_fence_topology_header = "X-Antfly-Backup-Topology-SHA256";
 pub const backup_cohort_fence_header = "X-Antfly-Backup-Cohort-Fence";
 pub const backup_wal_budget_body =
-    \\{"code":"backup_seal_wal_budget_exceeded","error":"backup WAL limit exceeded","message":"The active index WAL exceeds the 16 MiB backup copy limit and has no free immutable extents. Check index checkpoint progress before retrying.","retryable":false}
+    \\{"code":"backup_seal_wal_budget_exceeded","error":"backup WAL limit exceeded","message":"The active WALs cannot be sealed within the 16 MiB backup copy limit. Check index checkpoint progress before retrying.","retryable":false}
 ;
 pub const backup_pin_control_header = "X-Antfly-Backup-Pin-Control";
 pub const backup_sealed_handle_header = "X-Antfly-Backup-Sealed-Handle";
