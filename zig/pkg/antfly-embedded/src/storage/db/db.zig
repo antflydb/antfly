@@ -140003,13 +140003,7 @@ fn checkSharedEmbedding(options: OpenOptions, reopen: bool) !void {
             .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"shared embedding text\"}" }},
             .sync_level = .write,
         });
-        try db.enrichment_runtime.?.waitForApplied(1);
-        try waitForDerivedReplayTarget(&db);
-        // A durable replay cursor can precede the immutable ANN publication.
-        // Join the publisher once at the observed cut, without retrying reads.
-        try db.waitForVectorPublication(db.core.nextDerivedSequence(), .{}, .{
-            .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s,
-        });
+        try waitForPublishedEmbeddings(&db, 1);
         try expectSharedEmbedding(&db, query_vec);
     }
     if (reopen) {
@@ -140023,6 +140017,17 @@ fn checkSharedEmbedding(options: OpenOptions, reopen: bool) !void {
         try std.testing.expect(reader.core.primary_store_owner.storageMount().indexes().owner() != null);
         try expectSharedEmbedding(&reader, query_vec);
     }
+}
+
+fn waitForPublishedEmbeddings(db: *DB, source_sequence: u64) !void {
+    try db.enrichment_runtime.?.waitForApplied(source_sequence);
+    // A durable replay cursor can precede immutable ANN publication. Join
+    // both at one observed cut, without chasing the tip or retrying reads.
+    const through = db.core.nextDerivedSequence();
+    if (through != 0) try db.executor.waitForAll(through);
+    try db.waitForVectorPublication(through, .{}, .{
+        .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s,
+    });
 }
 
 fn expectSharedEmbedding(db: *DB, query_vec: []const f32) !void {
@@ -144226,8 +144231,7 @@ test "db dense index can reference existing whole-doc embedding enrichment" {
         .sync_level = .write,
     });
 
-    try db.enrichment_runtime.?.waitForApplied(1);
-    try waitForDerivedReplayTarget(&db);
+    try waitForPublishedEmbeddings(&db, 1);
 
     const query_vec = try deterministic.interface().embedDense(alloc, "", "reference embedding text", 3);
     defer alloc.free(query_vec);
