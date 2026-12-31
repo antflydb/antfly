@@ -1324,8 +1324,7 @@ pub const Runtime = struct {
         // forward (graph-replay capable, fused kernels, paged attention).
         // This is what keeps sampled (non-greedy) decoding near greedy
         // throughput; the interpreter below runs one op at a time with heavy
-        // per-op host overhead. Escape hatch:
-        // ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS=0.
+        // per-op host overhead.
         if (self.context.cb.kind() == .cuda and cudaReplayLastLogitsEnabled()) {
             if (gpt_arch.forwardLastLogitsFromTokens(
                 self.context.cb,
