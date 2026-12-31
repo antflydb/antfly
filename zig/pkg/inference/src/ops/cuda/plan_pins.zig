@@ -38,7 +38,12 @@
 //! inserts, evictions, the map replaced), which drops every program that
 //! named an entry; and a token answers only while its entry still holds the
 //! storage, type and size it was pinned with, so a change that missed the
-//! counter costs a re-record, not a wrong replay.
+//! counter costs a re-record, not a wrong replay. Quantized weights pin
+//! too: a pin is taken after the recorded forward ran its calls, so the
+//! derived copies its kernels read (the packed tensor-core copy made at
+//! upload, a BF16 mirror built on first use) exist by then, and the token
+//! also checks each of their addresses; building or replacing a mirror on
+//! a resident weight bumps the generation.
 
 const std = @import("std");
 const platform = @import("antfly_platform");
@@ -59,13 +64,50 @@ const Resident = struct {
     /// freed the storage `entry` points into, so it is compared first.
     generation: u64,
     entry: *CudaTensor,
-    ptr: u64,
+    /// Every device address a recorded kernel can read for the weight:
+    /// its storage, its packed tensor-core copy and its BF16 and Q8_1
+    /// mirrors (zero where it has none), with their lengths.
+    storage: Storage,
     dtype: @TypeOf(@as(CudaTensor, undefined).dtype),
     elem_count: usize,
+    /// What kernel choice keys on besides the addresses: the quantization
+    /// and the packed copy's layout.
+    quant_type: @TypeOf(@as(CudaTensor, undefined).quant_type),
+    tc_layout: ?TcLayout,
 
     fn holds(self: Resident, generation: u64) bool {
+        // The generation first: a changed map may have freed `entry`.
         if (self.generation != generation) return false;
-        return self.entry.buffer.ptr == self.ptr and self.entry.dtype == self.dtype and self.entry.elem_count == self.elem_count;
+        return std.meta.eql(Storage.of(self.entry), self.storage) and self.entry.dtype == self.dtype and self.entry.elem_count == self.elem_count and
+            std.meta.eql(self.entry.quant_type, self.quant_type) and std.meta.eql(TcLayout.of(self.entry), self.tc_layout);
+    }
+};
+
+const TcLayout = struct {
+    layout: @TypeOf(@as(cuda_compute.CudaTensorCoreQuantBuffer, undefined).layout),
+    row_blocks: usize,
+    bytes: usize,
+
+    fn of(tensor: *const CudaTensor) ?TcLayout {
+        const packed_copy = tensor.tc_quant orelse return null;
+        return .{ .layout = packed_copy.layout, .row_blocks = packed_copy.row_blocks, .bytes = packed_copy.bytes };
+    }
+};
+
+const Storage = struct {
+    buffer: [2]u64,
+    tc_quant: [2]u64,
+    bf16_mirror: [2]u64,
+    q8_1_mirror: [2]u64,
+
+    fn of(tensor: *const CudaTensor) Storage {
+        const tc: [2]u64 = if (tensor.tc_quant) |packed_copy| .{ packed_copy.buffer.ptr, packed_copy.buffer.len } else .{ 0, 0 };
+        return .{
+            .buffer = .{ tensor.buffer.ptr, tensor.buffer.len },
+            .tc_quant = tc,
+            .bf16_mirror = .{ tensor.bf16_mirror.ptr, tensor.bf16_mirror.len },
+            .q8_1_mirror = if (tensor.q8_1_mirror_valid) .{ tensor.q8_1_mirror.ptr, tensor.q8_1_mirror.len } else .{ 0, 0 },
+        };
     }
 };
 
@@ -73,7 +115,10 @@ const Resident = struct {
 /// stays put until the backend goes, else null.
 fn residentWeight(self: *CudaCompute, tensor: *CudaTensor) ?*CudaTensor {
     if (self.lazy_device_epochs.count() != 0) return null;
-    if (tensor.resident_parent != null or tensor.quant_type != null or tensor.tc_quant != null or tensor.buffer.ptr == 0 or
+    // A packed-only projection (`insertQ8PackedProjection`) keeps no raw
+    // bytes: its packed tensor-core copy is its storage.
+    const stored = tensor.buffer.ptr != 0 or (if (tensor.tc_quant) |packed_copy| packed_copy.buffer.ptr != 0 else false);
+    if (tensor.resident_parent != null or !stored or
         tensor.storage_retirement != null or tensor.cache_retirement_slot != null or tensor.physical_lease != null or tensor.paged_kv != null) return null;
     var it = self.resident_weights.valueIterator();
     while (it.next()) |entry| if (entry == tensor) return tensor;
@@ -120,7 +165,7 @@ pub fn pinInput(ctx: *anyopaque, tensor: CT) ?u64 {
     if (!source.model_constant and source.resident_parent == null) if (residentWeight(self, source)) |weight| {
         self.plan_pins.resident.ensureUnusedCapacity(self.allocator, 1) catch return null;
         const token = next_token.fetchAdd(1, .monotonic);
-        self.plan_pins.resident.putAssumeCapacity(token, .{ .generation = self.resident_weights_generation, .entry = weight, .ptr = weight.buffer.ptr, .dtype = weight.dtype, .elem_count = weight.elem_count });
+        self.plan_pins.resident.putAssumeCapacity(token, .{ .generation = self.resident_weights_generation, .entry = weight, .storage = Storage.of(weight), .dtype = weight.dtype, .elem_count = weight.elem_count, .quant_type = weight.quant_type, .tc_layout = TcLayout.of(weight) });
         return token;
     };
     const root = residentRoot(source) orelse return null;

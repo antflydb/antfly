@@ -3561,6 +3561,10 @@ pub const CudaCompute = struct {
     /// fusion; a slot's generation advances with each producer.
     rms_q8_ring: buffer_mod.DeviceBuffer = .{},
     /// F32 copies of `gatedDeltaStep`'s 16-bit side weights, by source.
+    /// Keyed by weight address and outside the forward replay pin token
+    /// (`plan_pins`): safe only while entries are built before a pin (on
+    /// first use) and freed at deinit. Any eviction added later must bump
+    /// `resident_weights_generation`.
     gated_delta_step_weights: std.AutoHashMapUnmanaged(driver_mod.CUdeviceptr, buffer_mod.DeviceBuffer) = .{},
     rms_q8_ring_unavailable: bool = false,
     rms_q8_ring_next: usize = 0,
@@ -3920,6 +3924,9 @@ pub const CudaCompute = struct {
         if (tensor.storage_retirement) |owner| try owner.adoptBuffers(&self.ctx, &.{mirror});
         tensor.bf16_mirror = mirror;
         tensor.owns_bf16_mirror = true;
+        // A replay program that pinned this weight read it without the
+        // mirror (`plan_pins`).
+        self.resident_weights_generation +%= 1;
         if (lookup != tensor) {
             lookup.bf16_mirror = mirror;
             lookup.owns_bf16_mirror = false;
@@ -62851,6 +62858,104 @@ test "CUDA dense seq2seq F16 encoder attention replays in a planned forward with
     try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, cb.scaledDotProductAttentionQwen3VlVision(x, x, x, 1, 7, heads, 64));
 }
 
+test "CUDA forward replay pins a packed-only Q8_0 projection, and a moved packed copy costs one miss" {
+    // A Qwen3 reranker projection keeps only its packed tensor-core copy
+    // (`insertQ8PackedProjection`): that copy is what a pin checks.
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    if (!cudaTensorCoreQuantAvailable(owned)) return error.SkipZigTest;
+    const cb = owned.computeBackend();
+    const in_dim = 256;
+    const out_dim = 128;
+    const rows = 32;
+    const blocks = in_dim / 32;
+    var raw: [out_dim * blocks * 34]u8 = undefined;
+    for (0..out_dim * blocks) |block| {
+        const scale: f16 = @floatCast(0.01 + 0.001 * @as(f32, @floatFromInt(block % 7)));
+        std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+        for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 31 + i * 17) % 255)) - 127)));
+    }
+    const name = "model.layers.0.mlp.gate_proj.weight";
+    owned.q8_packed_projections = true;
+    const loaded = weight_source_mod.LoadedWeight{
+        .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+        .quantized = true,
+        .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &raw, .shape = &.{ out_dim, in_dim }, .allocator = a },
+    };
+    try owned.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
+    owned.q8_packed_projections = false;
+    const entry = owned.resident_weights.getPtr(name).?;
+    try std.testing.expect(q8PackedOnly(entry));
+    const Forward = struct {
+        x: CT,
+        w: CT,
+        // A projection between two elementwise ops: a segment of one
+        // node is not offered a frame.
+        pub fn run(f: @This(), b: *ops.ComputeBackend) !CT {
+            const doubled = try b.add(f.x, f.x);
+            defer b.free(doubled);
+            const projected = try b.linearNoBias(doubled, f.w, rows, in_dim, out_dim);
+            defer b.free(projected);
+            return b.add(projected, projected);
+        }
+    };
+    const w = try cb.getWeight(name);
+    var values: [rows * in_dim]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 23)) - 11)) * 0.05;
+    var cache = T.plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    const Run = struct {
+        fn once(backend: *const ops.ComputeBackend, plans: *T.plan_mod.Cache, weight: CT, input_values: []const f32) !T.plan_mod.Stats {
+            const x = try backend.ensureDeviceResidentOwned(try backend.fromFloat32Shape(input_values, &.{ rows, in_dim }));
+            defer backend.free(x);
+            var direct = backend.*;
+            const eager = try Forward.run(.{ .x = x, .w = weight }, &direct);
+            defer backend.free(eager);
+            const want = try backend.toFloat32(eager, std.testing.allocator);
+            defer std.testing.allocator.free(want);
+            var options = T.plan_mod.optionsFor(backend);
+            options.adopt_foreign = true;
+            options.foreign_by_order = true;
+            const inputs = [_]CT{x};
+            const result = (try T.plan_mod.runDetachedReplayable(backend.*, plans, T.plan_mod.key("packed-q8-replay", &.{rows}), options, Forward, Forward{ .x = x, .w = weight }, .{ .inputs = &inputs, .host = 0 })) orelse return error.TestUnexpectedResult;
+            defer backend.free(result);
+            const got = try backend.toFloat32(result, std.testing.allocator);
+            defer std.testing.allocator.free(got);
+            for (want, got) |expected, actual| try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+            return plans.idle.items[plans.idle.items.len - 1].plan.stats;
+        }
+    };
+    var replays: u64 = 0;
+    for (0..10) |_| {
+        const stats = try Run.once(&cb, &cache, w, &values);
+        try std.testing.expectEqual(@as(u64, 0), stats.replay_misses);
+        replays += stats.replays;
+    }
+    try std.testing.expect(replays >= 3);
+    // The packed copy moves without the generation changing (a writer that
+    // missed the counter): the token's address check refuses, once.
+    const original = entry.tc_quant.?.buffer;
+    var moved = try buffer_mod.DeviceBuffer.alloc(&owned.ctx, original.len);
+    try copyFromDeviceTracked(owned, moved, original, original.len);
+    try owned.ctx.synchronize();
+    entry.tc_quant.?.buffer = moved;
+    defer {
+        entry.tc_quant.?.buffer = original;
+        moved.free(&owned.ctx);
+    }
+    var misses: u64 = 0;
+    replays = 0;
+    for (0..6) |_| {
+        const stats = try Run.once(&cb, &cache, w, &values);
+        misses += stats.replay_misses;
+        replays += stats.replays;
+    }
+    try std.testing.expectEqual(@as(u64, 1), misses);
+    try std.testing.expect(replays >= 1);
+}
+
 test "CUDA forward replay pins the backend's resident weights, and a re-put or a grown weight map drops the program" {
     // Whisper's checkpoint matrices are resident weights, not model
     // constants: a forward that reads them still replays, bit for bit.
@@ -62909,6 +63014,26 @@ test "CUDA forward replay pins the backend's resident weights, and a re-put or a
     }
     // The one program that named the old address is dropped, once.
     try std.testing.expectEqual(@as(u64, 1), misses);
+    // A BF16 mirror built on the pinned weight after its program was
+    // recorded changes the generation, and the token checks the mirror's
+    // address besides: one miss, then replays again over the new layout.
+    for (0..4) |_| {
+        const outcome = try T.request(&cb, &cache, moved, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+    }
+    const unmirrored = pins.constantGeneration(owned);
+    _ = try owned.embeddingGemma2Bf16WeightStorage(owned.resident_weights.getPtr("replay.w").?);
+    try std.testing.expect(unmirrored != pins.constantGeneration(owned));
+    var mirror_misses: u64 = 0;
+    var mirror_replays: u64 = 0;
+    for (0..6) |_| {
+        const outcome = try T.request(&cb, &cache, moved, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+        mirror_misses += outcome.stats.replay_misses;
+        mirror_replays += outcome.stats.replays;
+    }
+    try std.testing.expectEqual(@as(u64, 1), mirror_misses);
+    try std.testing.expect(mirror_replays >= 1);
 }
 
 test "CUDA forward replay keeps no program for a forward with an eager call, and a declined optional entry falls back to the same rows" {
