@@ -567,7 +567,8 @@ cleanup merges. Partial selections, failed reads and failed writes never
 reconcile missing rows. No-op results include verified rows in `Skipped`, with
 no mutation cursor or range acknowledgement.
 
-Read-only data-plane GETs and POST queries retry transient transport failures
+Published queries get one attempt within the read deadline. Other read-only
+data-plane GETs and POST queries retry transient transport failures
 and HTTP 408/425/429/500/502/503/504 up to three total attempts, within a shared
 30-second budget or the caller's earlier deadline. Backoff is cancellable and
 honors a supported `Retry-After`; a cooldown longer than the remaining budget

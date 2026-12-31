@@ -91,7 +91,8 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		return nil, err
 	}
 	request.Header.Set("Content-Type", contentType)
-	if scope, ok := ctx.Value(searchScopeKey{}).(*searchScope); ok {
+	scope, _ := ctx.Value(searchScopeKey{}).(*searchScope)
+	if scope != nil {
 		scope.headers(request.Header)
 	}
 	if p.Token != "" {
@@ -110,8 +111,8 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	// Reject partial query results before losing the transport status.
 	query := method == http.MethodPost && strings.HasSuffix(path, "/query")
 	if response.StatusCode < 200 || response.StatusCode >= 300 || (query && response.StatusCode != http.StatusOK) {
-		failure := &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
-		if query && publishedRead(ctx) && (failure.Status == http.StatusTooManyRequests || failure.Status == http.StatusServiceUnavailable) {
+		failure := &PublishHTTPError{Status: response.StatusCode}
+		if (query || scope != nil) && (failure.Status == http.StatusTooManyRequests || failure.Status == http.StatusServiceUnavailable) {
 			failure.RetryAt = httpRetryAt(response.Header.Values("Retry-After"), time.Now())
 			// A negative retry decision takes precedence over a generic
 			// proxy cooldown. Do not retain the error body or its message.
@@ -124,6 +125,8 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 				failure.RetryAt = time.Time{}
 				return nil, &permanentQueryError{failure}
 			}
+		} else {
+			failure.RetryAt = providerRetryAt(response.Header.Get("Retry-After"), time.Now())
 		}
 		if response.StatusCode == http.StatusUnprocessableEntity && query {
 			var payload struct {
@@ -159,7 +162,7 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	if len(data) > limit {
 		return nil, &ResponseBudgetError{LimitBytes: int64(limit)}
 	}
-	if scope, ok := ctx.Value(searchScopeKey{}).(*searchScope); ok {
+	if scope != nil {
 		if err := scope.observe(response.Header); err != nil {
 			return nil, err
 		}
