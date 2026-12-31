@@ -22768,6 +22768,13 @@ default route:
 | grouped (r2, 3ede2c9f85) | 112.82 | 283.2 | 170.4 | 22.9 | identical to r1 |
 | vLLM 0.35, FlashInfer, bf16, prefix caching off | 8.1 / 8.7 | 210.5 | about 202 | 19.3 | |
 
+Final tree (r4, 9a875176e9: separate grouped entry, planned prompt chunks
+on by default): first token 107.29 s, full read 279.4 s, decode 172.1 s
+(22.6 tok/s). The text is identical to r1's and the device peak is
+12,856 MiB. After the entry split, Qwen3-0.6B and E2B decode match the base
+(Qwen3 71.6 / 71.7 tok/s base against 71.7 / 71.6; E2B 124.6 / 124.6
+against 124.9 / 124.3), with the same token ids.
+
 Grouping saves 2.2% of the decode at depth, less than the attention traffic
 model predicted, so attention was not most of the step. Our decode at depth
 is already 16% faster than vLLM's. The 1,024 page reads in the same time
