@@ -44,7 +44,9 @@ fi
 # The client enforces the configured RFC 10024 groups and uses constant-time
 # multiplication for private ECDHE scalars.
 # ClientHello writes public key shares directly into the record buffer.
-expected_compat=569049abfacf96dcbab675282f5b10387405c232362659da2149e9c76a713e10
+# The shared native prefix writes the policy-specific public capabilities.
+# The caller owns the key shares, SNI, record lengths and peer verification.
+expected_compat=850dc23ca8a2175fb508a394bd659e079298e6ef5322dcb62ca80cce37681ee6
 actual_compat=$(hash_file "$compat")
 if [ "$actual_compat" != "$expected_compat" ]; then
     echo "Zig TLS compatibility patch drift: expected compatibility source $expected_compat, found $actual_compat" >&2
