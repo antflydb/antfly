@@ -1146,13 +1146,20 @@ pub const PlanCompute = struct {
     /// dynamic array's remaining room are dropped (and so hashed as plain
     /// values, which still works as long as they are constant once a step
     /// stops changing them, e.g. a saturated tap-history count).
+    /// Up to `max_step_extras` further step values beside the position and
+    /// length (a caller's longer list is a programming error: values past
+    /// the old two-value buffer were dropped, and Inkling 2's planned
+    /// appends, whose local-layer page range lives in the third and fourth,
+    /// re-recorded every time).
+    pub const max_step_extras = 4;
+
     pub fn beginStepWithExtra(self: *PlanCompute, key: u64, position: usize, length: usize, extra: []const u64) void {
-        var buf: [4]u64 = undefined;
+        std.debug.assert(extra.len <= max_step_extras);
+        var buf: [2 + max_step_extras]u64 = undefined;
         buf[0] = position;
         buf[1] = length;
         var n: usize = 2;
-        for (extra) |value| {
-            if (n >= buf.len) break;
+        for (extra[0..@min(extra.len, max_step_extras)]) |value| {
             buf[n] = value;
             n += 1;
         }

@@ -3625,3 +3625,18 @@ test "plan compute CUDA projects rounded inputs with physical FP16 and BF16 weig
         try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "fused_linear_no_bias") != null);
     }
 }
+
+test "plan step values keep every extra a caller declares" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    // Position, length and four extras (Inkling 2's local-layer window
+    // start, full page count, local first page and local page count): the
+    // last two were dropped once, so appends re-recorded at every position.
+    plan.beginStepWithExtra(key("step-extras", &.{}), 2304, 4608, &.{ 1280, 288, 80, 208 });
+    defer plan.abandon();
+    try std.testing.expectEqual(@as(u8, 2 + PlanCompute.max_step_extras), plan.dynamic_len);
+    try std.testing.expectEqualSlices(u64, &.{ 2304, 4608, 1280, 288, 80, 208 }, plan.dynamic[0..plan.dynamic_len]);
+}
