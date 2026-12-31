@@ -2035,15 +2035,20 @@ const TestProofs = struct {
     }
 
     fn enrollPreparation(store: anytype, head: barriers.Head) !void {
+        _ = try enrollRoot(store, head, try identity(head), &try publicKey());
+    }
+
+    fn enrollRoot(store: anytype, head: barriers.Head, claim: @import("../store_root_enrollment.zig").Identity, public: *const signing.PqPublicKey) ![32]u8 {
         const enrollment = @import("../store_root_enrollment.zig");
-        const public = try publicKey();
-        var enrolled = try identity(head);
-        enrolled.pq_key_id = signing.pqKeyId(&public);
+        const pin = signing.pqKeyId(public);
+        var enrolled = claim;
+        enrolled.pq_key_id = pin;
         const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, enrolled, .{});
         defer std.testing.allocator.free(encoded);
         var address: [192]u8 = undefined;
         try store.put(try enrollment.key(&address, head.metadata_group_id, enrolled.store_id, enrolled.root_incarnation), encoded);
-        try store.put(try enrollment.pqKey(&address, head.metadata_group_id, enrolled.store_id, enrolled.root_incarnation), &public);
+        try store.put(try enrollment.pqKey(&address, head.metadata_group_id, enrolled.store_id, enrolled.root_incarnation), public);
+        return pin;
     }
 
     fn provision(store: *local.storage_docstore.DocStore, head: barriers.Head, schema: []const u8) !void {
@@ -3395,6 +3400,18 @@ pub const ManagedSourceWorkerLedger = if (@import("builtin").is_test) struct {
         try begin(a, &write, &prepared, &preps, &.{input}, &context);
         try write.commit();
         return .{ .a = a, .path = path, .control = .{ .head = prepared.head, .owner = prepared.owners[1] } };
+    }
+
+    /// The source worker owns a different physical root from the preparation
+    /// fixture. Retain both verifiers for historical reads after removal.
+    pub fn enrollSource(self: @This(), claim: @import("../store_root_enrollment.zig").Identity, public: *const local.storage_db_root_signing_identity.PqPublicKey) ![32]u8 {
+        var store = try local.storage_docstore.DocStore.open(self.a, self.path, .{});
+        defer store.close();
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        const pin = try TestProofs.enrollRoot(&write, self.control.head, claim, public);
+        try write.commit();
+        return pin;
     }
 
     pub fn submit(self: @This(), bytes: []const u8) !void {

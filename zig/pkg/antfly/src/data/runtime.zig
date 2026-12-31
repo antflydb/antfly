@@ -57463,6 +57463,7 @@ pub const DataServer = struct {
 fn checkManagedSourceWorkerGrant() !void {
     const outbox = @import("../metadata/schema_validation/source_outbox.zig");
     const MetadataLedger = @import("../metadata/schema_validation/ledger.zig").ManagedSourceWorkerLedger;
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
     const permissions = @import("../system_catalog/setting_authority.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -57473,12 +57474,13 @@ fn checkManagedSourceWorkerGrant() !void {
     const ledger_path = try std.fmt.allocPrintSentinel(a, "{s}/metadata", .{root}, 0);
     defer a.free(ledger_path);
     const ledger = try MetadataLedger.init(a, ledger_path);
-    const fixture = try outbox.ManagedWorkerFixture.init(a, io, root, ledger.control);
+    var fixture = try outbox.ManagedWorkerFixture.init(a, io, root, ledger.control);
     defer a.free(fixture.retained_dir);
     const MetadataTransport = struct {
         ledger: MetadataLedger,
         location: outbox.Location,
         enrollment: DataServer.Retention.Enrollment,
+        pq_key_id: ?[32]u8 = null,
         calls: usize = 0,
         reads: usize = 0,
         fn send(raw: *anyopaque, _: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
@@ -57501,9 +57503,18 @@ fn checkManagedSourceWorkerGrant() !void {
         fn read(raw: *anyopaque, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expect(request.setting_admin);
+            if (call == .sql_publication_capture_work) {
+                const work = call.sql_publication_capture_work;
+                try std.testing.expect(request.schema_validation_authority);
+                try std.testing.expect(work.signing == null and work.schema_signing != null);
+                try std.testing.expectEqualDeep(self.enrollment, work.schema_signing.?);
+                return std.json.Stringify.valueAlloc(alloc, self.pq_key_id, .{});
+            }
             if (call == .store_root_enrollment_status) {
                 try std.testing.expectEqualDeep(self.enrollment, call.store_root_enrollment_status);
-                return std.json.Stringify.valueAlloc(alloc, self.enrollment, .{});
+                var confirmed = self.enrollment;
+                confirmed.pq_key_id = self.pq_key_id;
+                return std.json.Stringify.valueAlloc(alloc, confirmed, .{});
             }
             if (call != .schema_validation_receipt_read) return error.InvalidArgument;
             const expected = call.schema_validation_receipt_read;
@@ -57517,7 +57528,6 @@ fn checkManagedSourceWorkerGrant() !void {
         }
     };
     var metadata = MetadataTransport{ .ledger = ledger, .location = fixture.location, .enrollment = fixture.intent.scope.identity };
-    var server: DataServer = undefined;
     var remote: RemoteMetadataSource = undefined;
     var executors = [_]antfly.common.http.RequestExecutor{.{ .ptr = &metadata, .vtable = &.{ .execute = MetadataTransport.send } }};
     var uris = [_][]u8{@constCast("http://metadata.invalid")};
@@ -57533,7 +57543,38 @@ fn checkManagedSourceWorkerGrant() !void {
     remote.metadata_group_id = fixture.intent.lookup.group;
     remote.metadata_incarnation = fixture.intent.lookup.metadata_incarnation;
     remote.io = io;
+    var runtime = try backend_runtime_mod.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
+    defer runtime.deinit();
+    var server = DataServer.initFromLocalMetadataSources(
+        a,
+        .{
+            .replica_root_dir = root,
+            .backend_runtime = &runtime,
+            .primary_key_registry = fixture.location.registry,
+            .store_registration = .{ .node_id = metadata.enrollment.node_id, .store_id = metadata.enrollment.store_id },
+        },
+        antfly.public_api.table_catalog.emptyCatalogSource(),
+        .{ .ptr = &metadata, .vtable = &.{ .status = MetadataTransport.status, .system_catalog = MetadataTransport.read } },
+    );
+    defer server.deinit();
     server.remote_metadata = &remote;
+    defer server.remote_metadata = null;
+
+    // Mirror maintainManagedSourceGrant between physical capture and
+    // dispatch. A local signer alone cannot authorize a new source proof.
+    var signer = try signing.load(a, io, root);
+    defer std.crypto.secureZero(u8, &signer.seed);
+    const authority = antfly.public_api.operation.RequestContext{ .schema_validation_authority = true };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, server.countersignSchemaReceipt(a, &fixture.request.signed, signer, authority));
+    try std.testing.expect(fixture.request.signed.schema_validation_mldsa87 == null);
+    const public = blk: {
+        var pq = (try signing.loadPqIdentity(a, io, root, signer.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        break :blk try pq.verifier();
+    };
+    metadata.pq_key_id = try ledger.enrollSource(metadata.enrollment, &public);
+    try server.countersignSchemaReceipt(a, &fixture.request.signed, signer, authority);
+    try fixture.request.signed.verifyCountersignature(a, &public);
     try std.testing.expectError(error.Forbidden, server.dispatchManagedSourceGrant(fixture.location, fixture.request));
     try std.testing.expectEqual(@as(usize, 0), metadata.calls);
     remote.setting_authority_secret = "test-node-admin";
@@ -57544,22 +57585,11 @@ fn checkManagedSourceWorkerGrant() !void {
     try ledger.cancelCohort();
     // Cold maintenance has the original admin registration and signed debt.
     // A live source leader, active WAL provider and metadata submit are absent.
-    var runtime = try backend_runtime_mod.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
-    defer runtime.deinit();
-    server.alloc = a;
-    server.backend_runtime = &runtime;
-    server.write_source.replica_root_dir = root;
-    server.primary_key_registry = fixture.location.registry;
-    server.snapshot_key_registry = .{};
-    server.store_registration = .{ .node_id = metadata.enrollment.node_id, .store_id = metadata.enrollment.store_id };
-    server.data_raft = null;
-    server.status_source = .{ .ptr = &metadata, .vtable = &.{ .status = MetadataTransport.status, .system_catalog = MetadataTransport.read } };
-    server.schema_source_recovery_cursor = null;
-    defer if (server.schema_source_recovery_cursor) |*cursor| cursor.deinit();
     var source: antfly.public_api.ProvisionedKernelOwnerSource = undefined;
     source.replica_root_dir = root;
     source.schema_snapshot_retention = .{ .ptr = &server, .retain = DataServer.retainSchemaSnapshot, .reopen = DataServer.reopenSchemaSnapshot, .release = DataServer.releaseSchemaSnapshot };
     server.kernel_owner_source = &source;
+    defer server.kernel_owner_source = null;
     try std.testing.expect(try server.recoverSchemaSourceWork(io, .{ .schema_validation_authority = true }));
     try std.testing.expectEqual(@as(usize, 1), metadata.reads);
     try std.testing.expectEqual(@as(usize, 1), metadata.calls);
@@ -57573,9 +57603,6 @@ fn checkManagedSourceWorkerGrant() !void {
     const physical = fixture.intent.scope.physical_root_incarnation;
     const discovered = antfly.public_api.ProvisionedKernelOwnerSource.RootedSchemaOwnerState{ .state = .{ .namespace = binding.fence.namespace, .physical_root_incarnation = physical, .header = fixture.request.source_header }, .root_generation = fixture.intent.scope.root_generation };
     server.snapshot_key_registry.directory = root;
-    server.data_raft_mutex = .unlocked;
-    var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, root);
-    defer std.crypto.secureZero(u8, &signer.seed);
     try server.maintainManagedSourceGrant(a, io, "items", ledger.control, discovered, signer, .{});
     try std.testing.expectEqual(@as(usize, 1), metadata.calls);
 }

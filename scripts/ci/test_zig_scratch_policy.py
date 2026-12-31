@@ -4418,7 +4418,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/apply_store.zig", "exerciseManagedCheckpointArchive"),
                 ("storage/apply_store.zig", "testIndexClaimActivation"),
                 ("storage/apply_store.zig", "expectReturnTargetPreflight"),
-                ("schema_validation/ledger.zig", "enrollPreparation"),
+                ("schema_validation/ledger.zig", "enrollRoot"),
                 ("schema_validation/ledger.zig", "testBootstrapRootRecovery"),
             ],
         )
