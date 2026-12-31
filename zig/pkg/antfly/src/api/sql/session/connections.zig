@@ -1856,8 +1856,9 @@ test "HTTP connection recovers only an exact committed pgwire startup after a lo
     }
     host.lose_before_apply = false;
     host.lose_reply = false;
+    const before_renewal = host.proposals;
     try keepWireAliveControlled(&store, a, value.id, value.principal, 7, value.wire_epoch.?, now + record.ttl_ms / 2, null, context);
-    try std.testing.expectEqual(@as(usize, 3), host.proposals);
+    try std.testing.expectEqual(before_renewal + 1, host.proposals);
     try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
     try std.testing.expectEqual(context.deadline_ns, host.proposal_deadline);
 }
