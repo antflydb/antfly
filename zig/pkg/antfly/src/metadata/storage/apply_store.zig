@@ -23152,6 +23152,14 @@ test "relational integrity restore staging cancellation survives snapshots witho
 }
 
 test "relational integrity restore staging enrolls only a complete released cohort under the current catalog" {
+    try testReleasedRestorePublication(.retained);
+}
+
+test "relational integrity restore staging replays the sealed reservation on a lagging released Raft voter" {
+    try testReleasedRestorePublication(.replayed);
+}
+
+fn testReleasedRestorePublication(source: enum { retained, replayed }) !void {
     const alloc = std.testing.allocator;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -23188,15 +23196,13 @@ test "relational integrity restore staging enrolls only a complete released coho
         }},
     };
     const plan: restore_staging.Plan = .{
-        .id = @splat(4),
+        .id = try restore_staging.idForAttempt(7, 1),
         .cohort_digest = @splat(9),
         .targets = &.{target},
         .source_location = "file:///archive",
         .source_connection = "released_fixture",
     };
     const digest = try plan.digest(alloc);
-    var txn = try store.store.beginWriteTxn();
-    defer txn.abort();
     var buf: [256]u8 = undefined;
     // Possession of a valid plan digest alone cannot change publication
     // policy for an unsealed archive, active source or current reservation.
@@ -23224,13 +23230,99 @@ test "relational integrity restore staging enrolls only a complete released coho
     const table_key = try a.dupe(u8, try tableKeyForGroup(&buf, group, 11));
     const job_key = try a.dupe(u8, try restore_staging.jobKey(&buf, group, plan.id));
     const incarnation_key = try a.dupe(u8, try metadataIncarnationKeyForGroup(&buf, group));
-    // A new distributed reservation cannot omit its timeline marker.
-    store.active_resolver_apply_position = .{ .term = 1, .index = 1 };
-    try applyRestoreStagingForTest(&store, &txn, group, .{ .id = plan.id, .action = .reserve, .plan = plan });
-    try std.testing.expectError(error.NotFound, txn.get(job_key));
-    // Reproduce the pre-timeline reservation and its durable owner work.
-    store.active_resolver_apply_position = .{};
-    try applyRestoreStagingForTest(&store, &txn, group, .{ .id = plan.id, .action = .reserve, .plan = plan });
+    const reserve: restore_staging.Command = .{ .id = plan.id, .action = .reserve, .plan = plan };
+    if (source == .replayed) {
+        var activation: topology_protocol.Activation = .{
+            .version = topology_protocol.bound_session_version,
+            .incarnation = incarnation,
+            .member_count = 3,
+            .membership_fingerprint = @splat(7),
+        };
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+        const logical = restore_job_logical_prefix ++ "0000000000000007";
+        const owner = .{
+            .format_version = restore_inputs.version,
+            .job_id = @as(u64, 7),
+            .attempt_id = @as(u64, 2),
+            .staging_attempt_id = @as(u64, 1),
+            .cluster_binding = .{ .manifest_sha256 = &std.fmt.bytesToHex(digest, .lower) },
+            .scope = "cluster",
+            .source_kind = "table_snapshot",
+            .location = plan.source_location,
+            .connection = plan.source_connection,
+            .phase = "running",
+            .cancel_requested = false,
+        };
+        const owner_record = try std.json.Stringify.valueAlloc(a, owner, .{});
+        const owner_key = try a.dupe(u8, try ApplyStore.restoreJobKeyById(&buf, group, 7));
+        const input_key = try std.fmt.allocPrint(a, "{s}{s}", .{ owner_key, restore_inputs.suffix });
+        const cp_key = try a.dupe(u8, try ApplyStore.keyForGroup(&buf, group));
+        const decoder_key = try a.dupe(u8, try ApplyStore.topologyActivationKeyForGroup(&buf, group));
+        // A syntactically valid reservation alone cannot bypass the marker.
+        for (0..10) |fault| {
+            var tx = try store.store.beginWriteTxn();
+            defer tx.abort();
+            store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
+            defer store.active_resolver_apply_position = .{};
+            const cp: AppliedMetadataCheckpoint = .{ .commit_index = 2, .input_kind = .committed_entries, .input_bytes = 100 };
+            if (fault != 0) try tx.put(cp_key, &encodeMetadataCheckpoint(cp));
+            if (fault != 1) try store.putRestoreJobTxn(&tx, owner_key, owner_record);
+            switch (fault) {
+                0, 1 => {},
+                2 => try tx.put(cp_key, &encodeMetadataCheckpoint(.{ .commit_index = 1, .input_kind = .committed_entries, .input_bytes = 100 })),
+                3 => try tx.put(cp_key, &encodeBoundMetadataCheckpoint(.{ .commit_index = 2, .input_kind = .committed_entries, .input_bytes = 100, .quepaxa_prefix = @splat(1) })),
+                4 => try tx.put(cp_key, &encodeMetadataCheckpoint(.{ .commit_index = 2, .input_kind = .snapshot, .input_bytes = 100 })),
+                5 => try tx.put(input_key, "changed"),
+                6 => try tx.delete(input_key),
+                7 => {
+                    var stale = activation;
+                    stale.version = topology_protocol.current_version;
+                    stale.statement_decoder_v1 = true;
+                    try tx.put(decoder_key, try std.json.Stringify.valueAlloc(a, stale, .{}));
+                },
+                8 => _ = try ApplyStore.requireStatementFormatTxn(&tx, group),
+                9 => {
+                    var other = plan;
+                    other.id = try restore_staging.idForAttempt(7, 2);
+                    const stale: restore_staging.Command = .{ .id = other.id, .action = .reserve, .plan = other };
+                    try applyRestoreStagingForTest(&store, &tx, group, stale);
+                    try std.testing.expectError(error.NotFound, tx.get(try restore_staging.jobKey(&buf, group, other.id)));
+                    continue;
+                },
+                else => unreachable,
+            }
+            try applyRestoreStagingForTest(&store, &tx, group, reserve);
+            try std.testing.expectError(error.NotFound, tx.get(job_key));
+            try std.testing.expectError(error.NotFound, tx.get(table_key));
+        }
+
+        // One upgraded follower first sees both the durable owner and released
+        // reserve in the same committed batch. Replaying it must be idempotent.
+        const admission = try encodeTransitionCommand(a, .{ .create_restore_job = .{ .key = logical, .value = owner_record } });
+        const reservation = try encodeTransitionCommand(a, .{ .apply_restore_staging = try std.json.Stringify.valueAlloc(a, reserve, .{}) });
+        const entries = try replication_apply.encodeCommittedEntries(a, &.{
+            .{ .term = 1, .index = 1, .entry_type = .normal, .data = admission },
+            .{ .term = 1, .index = 2, .entry_type = .normal, .data = reservation },
+        });
+        for (0..2) |_| try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 2, .entries_bytes = entries });
+        activation.version = topology_protocol.current_version;
+        activation.statement_decoder_v1 = true;
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    } else {
+        var seed = try store.store.beginWriteTxn();
+        errdefer seed.abort();
+        // A current distributed reservation cannot omit its timeline.
+        store.active_resolver_apply_position = .{ .term = 1, .index = 1 };
+        try applyRestoreStagingForTest(&store, &seed, group, reserve);
+        try std.testing.expectError(error.NotFound, seed.get(job_key));
+        // Reproduce a voter that persisted the reservation before upgrading.
+        store.active_resolver_apply_position = .{};
+        try applyRestoreStagingForTest(&store, &seed, group, reserve);
+        try seed.commit();
+    }
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    try std.testing.expectError(error.NotFound, txn.get(table_key));
     const original = try a.dupe(u8, try txn.get(job_key));
     store.active_resolver_apply_position = .{ .term = 1, .index = 7 };
     defer store.active_resolver_apply_position = .{};
@@ -24005,7 +24097,7 @@ test "native restore manifest requirement survives snapshot recovery and standby
         try std.testing.expectError(error.MetadataCommandMutationScope, journal.capture.touch("metadata:800000000000000g:native-restore-manifest-required"));
         try journal.capture.touch(policy_key);
         var key_buf: [256]u8 = undefined;
-        try journal.capture.touch(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3));
+        try journal.capture.touch(try ApplyStore.restoreJobKeyById(&key_buf, group, 3));
         try journal.accept();
         break :effect try marker.encode(a, &journal.capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
     };
@@ -24020,9 +24112,9 @@ test "native restore manifest requirement survives snapshot recovery and standby
         var key_buf: [256]u8 = undefined;
         switch (scenario) {
             0 => try txn.delete(policy_key),
-            1 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 4), invalid_record),
-            2 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3), try jobs.encode(a, 3, invalid, "running")),
-            else => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3), try jobs.encode(a, 3, signed, "running")),
+            1 => try txn.put(try ApplyStore.restoreJobKeyById(&key_buf, group, 4), invalid_record),
+            2 => try txn.put(try ApplyStore.restoreJobKeyById(&key_buf, group, 3), try jobs.encode(a, 3, invalid, "running")),
+            else => try txn.put(try ApplyStore.restoreJobKeyById(&key_buf, group, 3), try jobs.encode(a, 3, signed, "running")),
         }
         txn.mutation_capture = null;
         const payload = try marker.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 2, .group_id = group, .count = 0 });
@@ -34470,7 +34562,7 @@ pub const ApplyStore = struct {
         return self.nativePrimaryReservationPlanJson(alloc, group, request.table, request.source);
     }
 
-    fn nativeRestoreJobKey(buf: []u8, group: u64, job_id: u64) ![]const u8 {
+    fn restoreJobKeyById(buf: []u8, group: u64, job_id: u64) ![]const u8 {
         var logical: [96]u8 = undefined;
         const job_key = try std.fmt.bufPrint(&logical, "{s}{x:0>16}", .{ restore_job_logical_prefix, job_id });
         return restoreJobKeyForGroup(buf, group, job_key);
@@ -34507,7 +34599,7 @@ pub const ApplyStore = struct {
         const job_id = source.job_id orelse return;
         source.job_id = null;
         var physical: [256]u8 = undefined;
-        const raw = (try stagingGet(txn, try nativeRestoreJobKey(&physical, group, job_id))) orelse return error.RestoreJobFenced;
+        const raw = (try stagingGet(txn, try restoreJobKeyById(&physical, group, job_id))) orelse return error.RestoreJobFenced;
         const Header = struct {
             format_version: u32,
             scope: []const u8,
@@ -36135,7 +36227,7 @@ pub const ApplyStore = struct {
             var key: [256]u8 = undefined;
             if (header.restore_source) |archive_source| {
                 if (archive_source.job_id) |job_id| {
-                    const job_key = try nativeRestoreJobKey(&key, group, job_id);
+                    const job_key = try restoreJobKeyById(&key, group, job_id);
                     const job = (try stagingGet(txn, job_key)) orelse return error.RestoreJobFenced;
                     const completed = try @import("../../api/restore_jobs.zig").completeNativeBackupAlloc(a, job, completed_at_ms orelse return error.InvalidNativePrimaryReadiness);
                     try self.putRestoreJobTxn(txn, job_key, completed);
@@ -61083,7 +61175,10 @@ pub const ApplyStore = struct {
             if (current != null) return; // Immutable identity; callers verify plan digest after apply.
             if (try stagingGet(txn, progress_key) != null) return; // Canceled before admission.
             const plan = command.plan.?;
-            if (try self.invalidRestoreTimelines(&plan)) return;
+            if (try self.invalidRestoreTimelines(&plan)) {
+                if (catalog_progress or replacement_owner != null or
+                    !try self.releasedReservationReplayTxn(catalog_arena.allocator(), txn, group_id, command)) return;
+            }
             const requires_timeline = markedRestoreTargets(plan.targets);
             if (!try metadataIncarnationMatchesTxn(txn, group_id, plan.expected_incarnation)) return;
             self.requireTruncatePreparationTxn(txn, group_id, plan, false) catch |err| switch (err) {
@@ -61996,6 +62091,68 @@ pub const ApplyStore = struct {
         }
         self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = job_key });
         self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
+    }
+
+    // A Raft follower may first apply the original reservation after the
+    // coordinator has upgraded. The checkpoint and activation here belong
+    // to the ordered transaction, never to the local binary or peer roster.
+    // Reconstruct only private staging. Publication still requires a new
+    // marked command, the original plan digest and every owner receipt.
+    fn releasedReservationReplayTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, command: restore_staging.Command) !bool {
+        const position = self.active_resolver_apply_position;
+        if (position.index == 0 or position.term == 0) return false;
+        const cp = (try checkpointTxn(txn, group)) orelse return false;
+        if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return false;
+
+        // v0.3.10 and v0.3.12 both activated the bound session decoder.
+        const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.bound_session_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return false,
+            else => return err,
+        };
+        if (activation.version != topology_protocol.bound_session_version or activation.statement_decoder_v1) return false;
+        var buf: [256]u8 = undefined;
+        const identity = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&buf, group)));
+        if (identity.statement_format != .none) return false;
+
+        // The released coordinator durably pinned both the manifest and
+        // staging attempt before appending reserve. The worker's current
+        // attempt may have advanced without changing that stable identity.
+        const plan = command.plan orelse return false;
+        const id = std.mem.readInt(u64, plan.id[0..8], .little);
+        const attempt = std.mem.readInt(u64, plan.id[8..16], .little);
+        if (id == 0 or attempt == 0) return false;
+        const key = try restoreJobKeyById(&buf, group, id);
+        const raw = (try stagingGet(txn, key)) orelse return false;
+        const Header = struct {
+            format_version: u32,
+            cluster_binding_sha256: []const u8,
+            job_id: u64,
+            attempt_id: u64,
+            staging_attempt_id: u64,
+            staging_resolution: []const u8 = "active",
+            scope: []const u8,
+            source_kind: []const u8 = "table_snapshot",
+            location: []const u8,
+            connection: []const u8,
+            phase: []const u8,
+            cancel_requested: bool = false,
+        };
+        const parsed = record_json.parseFromSlice(Header, a, raw, .{ .ignore_unknown_fields = true }) catch |err|
+            return if (err == error.OutOfMemory) err else false;
+        defer parsed.deinit();
+        const owner = parsed.value;
+        if (owner.format_version != restore_inputs.version or owner.job_id != id or owner.staging_attempt_id != attempt or
+            owner.attempt_id < attempt or owner.cancel_requested or !std.mem.eql(u8, owner.phase, "running") or
+            !std.mem.eql(u8, owner.staging_resolution, "active") or !std.mem.eql(u8, owner.scope, "cluster") or
+            !std.mem.eql(u8, owner.source_kind, "table_snapshot") or !std.mem.eql(u8, owner.location, plan.source_location) or
+            !std.mem.eql(u8, owner.connection, plan.source_connection)) return false;
+        const input_key = try std.fmt.allocPrint(a, "{s}{s}", .{ key, restore_inputs.suffix });
+        const inputs = (try stagingGet(txn, input_key)) orelse return false;
+        if (!restore_inputs.matchesBinding(owner.cluster_binding_sha256, inputs)) return false;
+        return command.isReleasedReservation(a) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
     }
 
     // A retained job can predate distributed reservation checks. Require the
@@ -87030,7 +87187,7 @@ fn verifyRetainedNativePublication(alloc: std.mem.Allocator, reader: anytype, gr
         if (try ApplyStore.relationOptional(reader, try native_birth.CanceledRestore.key(&key, group, publication.table_id)) != null)
             return error.InvalidMetadataSnapshot;
         if (archive.job_id) |job_id| {
-            if (try ApplyStore.relationOptional(reader, try ApplyStore.nativeRestoreJobKey(&key, group, job_id))) |job| {
+            if (try ApplyStore.relationOptional(reader, try ApplyStore.restoreJobKeyById(&key, group, job_id))) |job| {
                 if (!try restore_inputs.isCompletedNativeBackup(alloc, job)) return error.InvalidMetadataSnapshot;
             } else if (fresh) return error.InvalidMetadataSnapshot;
         }
