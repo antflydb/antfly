@@ -96,6 +96,29 @@ replacement and rejoin comparisons, then returned SQLSTATE 57014 after
 rollback. Its original connection must still complete the fresh read.
 Separate checks on those builds cannot clear the combined release gate.
 
+### December 31 UTC managed reads and interrupted restores
+
+The stripped Debug CLI from `a716bcf6b8` has SHA-256
+`cad6fa613c04b758c91cc57885a8e6688437e8197009f3dcd6c5cbf90ad67c08`.
+Its embedded library has SHA-256
+`2fc332d02f2cfee6e03e6a4a2e43432918972a99c2c22157c1e8912432619dd2`.
+The [clustered managed range test](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed in 1,156.92 s. It recorded all nine checks, including the
+256-key sparse plan, leader failover, joint grants, revocation with a
+surviving public read and spill cleanup.
+
+Six packaged restore tests passed in 10.05 s. They exercised recovery
+after lost publication and grant renewal, archive restore and cold
+reads of projected documents and columns. Four two-directory rotation
+and rewrap cases passed in 265.57 s. Two packaged kind control tests
+passed separately. These checks do not start Kubernetes.
+
+A separate embedded query ordered by public ID returned `b` before `a`
+on this build. Its correlated count used a protected comparison key.
+The runtime chose the selected input for the hash build. The
+[ordering regression](../../py/packages/embedded/tests/test_protected_tables.py)
+checks the fix on a new build, including page boundaries and revocation.
+
 ### December 31 UTC ordered proof recovery and standby upgrades
 
 Merge `56c00ca33e` includes #2334. Its stripped Debug build, with local

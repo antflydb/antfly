@@ -9420,6 +9420,16 @@ Security barriers, row policies and non-repeatable
 expressions keep their evaluation requirements. Every private reference
 still participates in admission and revocation checks.
 
+The embedded planner can select and order rows before evaluating scalar
+subqueries in the output. The selected rows stay on the probe side of
+subsequent joins. A planner cannot use a cheaper build that reorders
+them or spill the probe into independent partitions. This matters with
+`OFFSET`, since a changed sequence could return a different page.
+`EXISTS` keeps set comparisons, grouping and pagination inside its child.
+When one range bound cannot express a correlated predicate, the planner
+can test the predicate in the child's scope and stop at the first match.
+That early stop preserves the grants required for the predicate.
+
 An ungrouped aggregate over a managed table can check a public condition
 before opening private inputs. Every aggregate must require the same
 bound condition, including parameter positions. For example, both
@@ -20823,8 +20833,24 @@ duplicates across the catalog and data inventory. At cold reopen the drill
 derives each data root from its on-disk checkpoint and compares the owner
 and envelope hash with the rotation receipt. The live drill checks the root
 format version and CRC and rejects replacement or duplication of a root.
-The data and volume drills save the settled QuePaxa application
-checkpoints for each shard before, during and after each data restart.
+The data and volume drills use epoch-one QuePaxa voters with the
+original WAL. They pin the settled checkpoint for each shard before,
+during and after each data restart. The stopped rotation steps compare
+the original checkpoint and root identity before changing an envelope.
+Volume replacement repeats the check on each copy before deleting the
+source claims and again on the restored claims before restart. A selected
+or staged generation, restored snapshot cursor, handoff archive or
+interrupted transfer stops this drill. These layouts require the separate
+[consensus rotation procedure](../scripts/recovery/consensus_rotation.py)
+and its full retained inventory.
+
+The local recovery fixtures use the
+[WAL selector](../scripts/recovery/quepaxa_journals.py) when checking
+compacted voters. They reread the file identities after a live
+observation and use one pinned physical inventory for a stopped voter.
+A bad selector cannot fall back to the initial WAL.
+
+In the kind data and volume drills, each restart must preserve progress.
 During the outage, both surviving voters must read the new rows locally
 and advance beyond the highest pre-restart index. The returning voter
 must read those rows locally and reach the highest survivor index before
