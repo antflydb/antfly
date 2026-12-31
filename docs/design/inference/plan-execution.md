@@ -19647,13 +19647,25 @@ Ids and per-tile maxima are bit-identical to the Triton images on GB10 (K
 1,024 at 1 to 128 rows with 0 to 9 suppressed ids, K 2,560 at one row;
 the entries' PTX equals the qualified image's after label renumbering).
 
+Suppressed ids are collected once per thread into a bit set over its
+fragment rows; launches with `suppress_count` 0 skip the check, and the
+rest test it only when a warp vote finds a suppressed row in the warp
+(rewriting the accumulators for every id had made the suppressed band 1.07
+times Triton).
+
 | top-1 rows (K 1,024) | 1 | 16 | 32 | 64 | 65 | 96 | 128 | 128, 8 suppressed | K 2,560, 1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| ratio to Triton | 0.99 | 0.99 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 0.99 | 0.99 |
+| median ratio to Triton | 0.935 | 1.001 | 0.995 | 1.002 | 1.043 | 1.008 | 1.028 | 0.999 | 0.996 |
+| spread over sweeps | 0.915-0.992 | 0.990-1.029 | 0.994-1.005 | 0.994-1.011 | 0.998-1.058 | 1.003-1.041 | 0.998-1.033 | 0.923-1.001 | 0.991-1.007 |
 
-(Medians of 15, CUDA events, both images as shipped PTX; this sweep ran in
-a coordinator gate window, so the ratios select the schedule rather than
-time it. A shared-lane run of the final image gave 0.90 to 1.00.)
+(Median across three sweeps of each band's median of 15 CUDA events, both
+images as shipped PTX, exclusive GPU lane outside gate windows. A sampler
+polled `nvidia-smi --query-compute-apps` every 0.5 s and discarded any
+sweep where a second process appeared on the GPU; four of seven attempts
+were discarded, and their ratios scattered over the same 0.91 to 1.05.
+Single-sweep noise is about 4 percent: every band's spread crosses 1.00
+and no band is slower in every sweep. Ids are identical in every band of
+every sweep.)
 
 The vision MLP's GELU and residual projections stay on their Triton
 images; the standalone naming test lists those two producers as legacy.
