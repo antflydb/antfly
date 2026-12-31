@@ -3845,6 +3845,22 @@ pub const ColumnTable = opaque {
         const Scan = @import("../../sql/catalog.zig").Scan;
         pub const Condition = ReaderValues.Condition;
         pub const max_public_keys = Scan.max_managed_primary_keys;
+
+        /// The managed range wire and compiled storage owner admit one
+        /// bounded request. All predicates share its byte allowance.
+        pub const max_request_bytes = 2 * 1024 * 1024;
+        pub const max_conditions = 256;
+
+        pub const PredicateBudget = struct {
+            remaining: u64 = max_request_bytes,
+
+            pub fn charge(self: *@This(), column: u64, collation: u64, text: u64) bool {
+                const cost = column +| collation +| text;
+                if (cost > self.remaining) return false;
+                self.remaining -= cost;
+                return true;
+            }
+        };
         pub const max_public_columns = ColumnSchema.max_columns;
         pub const Candidates = Scan.ManagedCandidates;
 

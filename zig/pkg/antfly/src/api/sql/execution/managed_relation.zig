@@ -1659,12 +1659,13 @@ fn takeShardKeys(remaining: *[]const []const u8, start: []const u8, end: ?[]cons
 }
 
 fn checkRangeConditionBytes(conditions: []const range_wire.Request.Condition) !void {
-    var bytes: usize = 0;
+    var budget: protected.ColumnTable.RangeOptions.PredicateBudget = .{};
     for (conditions) |condition| {
-        bytes +|= condition.column.len;
-        if (condition.value == .string) bytes +|= condition.value.string.len;
-        if (bytes > range_wire.max_request_bytes) return error.SqlProgramLimitExceeded;
+        const text = if (condition.value == .string) condition.value.string.len else 0;
+        const collation = if (condition.collation) |name| name.len else 0;
+        if (!budget.charge(condition.column.len, collation, text)) return error.SqlProgramLimitExceeded;
     }
+    const bytes = range_wire.max_request_bytes - budget.remaining;
     // Large plain strings may fit despite the conservative escaping bound.
     // Reject oversized conditions before allocating a serialized request.
     // Client.exchange checks the full envelope, including each shard's grant.
@@ -1715,7 +1716,7 @@ fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_serve
     if (expected_revision) |revision| {
         if (range.admitted.plan().catalog_revision != revision) return error.CatalogGenerationChanged;
     }
-    if (entry.request.conditions.len > 256) return error.SqlProgramLimitExceeded;
+    if (entry.request.conditions.len > range_wire.max_conditions) return error.SqlProgramLimitExceeded;
     const conditions = try alloc.alloc(range_wire.Request.Condition, entry.request.conditions.len);
     defer alloc.free(conditions);
     for (entry.request.conditions, conditions) |condition, *slot| {
@@ -1892,10 +1893,10 @@ fn requiresRange(entry: catalog.StatementScan, mutation_preimage: bool) bool {
 }
 
 // Reserve space for JSON escaping, route, grant and typed condition metadata.
-const public_request_hint_bytes = range_wire.max_request_bytes / 12;
+const public_request_hint_bytes = range_wire.public_request_hint_bytes;
 
 fn fitsPublicRequest(conditions: []const catalog.Condition, keys: []const []const u8) bool {
-    if (conditions.len > 256) return false;
+    if (conditions.len > range_wire.max_conditions) return false;
     var bytes: usize = 0;
     for (keys) |key| bytes +|= key.len;
     for (conditions) |condition| {

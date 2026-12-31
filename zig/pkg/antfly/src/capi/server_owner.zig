@@ -5340,7 +5340,7 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
             request.public_primary_key_count != 0 or request.private_count == 0)) or
         request.public_primary_key_count > ManagedRangeTable.RangeOptions.max_public_keys or
         (request.public_primary_key_count != 0 and request.public_primary_keys == null) or
-        request.condition_count > 256 or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
+        request.condition_count > ManagedRangeTable.RangeOptions.max_conditions or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
     const parent: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
     var columns: [max_fields][]const u8 = undefined;
     const requested = columns[0..request.private_count];
@@ -5362,11 +5362,13 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     };
     if (!ManagedRangeTable.RangeOptions.validPublicKeys(public_keys)) return .invalid_argument;
     const Condition = ManagedRangeTable.RangeOptions.Condition;
-    var conditions: [256]Condition = undefined;
+    var budget: ManagedRangeTable.RangeOptions.PredicateBudget = .{};
+    var conditions: [ManagedRangeTable.RangeOptions.max_conditions]Condition = undefined;
     const filters = conditions[0..request.condition_count];
     if (request.conditions) |input| for (input[0..filters.len], filters) |condition, *out| {
         if (condition.column.len == 0 or !validRangeBytes(condition.column, 1024) or
-            !validRangeBytes(condition.collation, 1024) or !validRangeBytes(condition.text, 256 * 1024)) return .invalid_argument;
+            !validRangeBytes(condition.collation, 1024) or !validRangeBytes(condition.text, budget.remaining) or
+            !budget.charge(condition.column.len, condition.collation.len, condition.text.len)) return .invalid_argument;
         out.* = .{
             .column = condition.column.slice(),
             .collation = if (condition.collation.len != 0) condition.collation.slice() else null,
