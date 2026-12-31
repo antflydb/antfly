@@ -116,6 +116,7 @@ def test_publication_profile_splits_file_handoff_and_activation(monkeypatch, tmp
             lambda *args, **kw: subprocess.CompletedProcess([], 0, "{}", trace),
         )
         result = bench.profiled_restore(tmp_path)
+        assert result["worker_retry_warnings"] == 0
         assert result["publication_ns"] == elapsed
         assert result["publication_rss_change_bytes"] == 9
         assert result["publication_new_peak_bytes"] == 5
@@ -488,6 +489,10 @@ def test_export_identifies_its_writer_and_separates_seed_work(
     bench.prepare(root, 66, 8, **args)
     report = json.loads(capsys.readouterr().out)
     assert report["library_sha256"] == hashlib.sha256(b"library").hexdigest()
+    assert (
+        report["fixture_sha256"]
+        == hashlib.sha256((root / "fixture.json").read_bytes()).hexdigest()
+    )
     assert report["archive_sha256"] == hashlib.sha256(b"export").hexdigest()
     assert report["seed_input_ns"] == 660
     assert report["seed_batch_json_ns"] == (200 if graph else 400)
@@ -793,6 +798,7 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
     import embedded_archive_restore as bench
 
     key = tmp_path / "recovery.json"
+    retry = "warning: derived worker retrying recoverable failure\n"
     calls = []
 
     def worker(command, *, env, timeout, **kwargs):
@@ -817,7 +823,7 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
                 command,
                 0,
                 json.dumps(dict(peak_rss_bytes=12, restored_generation=generation)),
-                profile(),
+                retry + profile(),
             )
         copy = Path(command[3])
         assert list(copy.parent.iterdir()) == [copy]
@@ -829,7 +835,7 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
             copy.write_bytes(b"encrypted")
             return subprocess.CompletedProcess(command, 0, "{}", "")
         return subprocess.CompletedProcess(
-            command, int(failure), json.dumps({"peak_rss_bytes": 21}), ""
+            command, int(failure), json.dumps({"peak_rss_bytes": 21}), retry * 2
         )
 
     monkeypatch.setattr(subprocess, "run", worker)
@@ -856,6 +862,9 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
         result = run()
         assert result["peak_rss_bytes"] == 12
         assert result["cold_reopen"]["peak_rss_bytes"] == 21
+        assert result["worker_retry_warnings"] == 3
+        assert result["cold_reopen"]["worker_retry_warnings"] == 2
+        assert not result["native_errors"]
     assert calls == (
         ["restore"]
         if failure in ("before", "duplicate_restore")
@@ -1854,6 +1863,10 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
     assert report["raw_value_restore_bytes_per_second"] == 16
     assert report["cold_peak_rss_bytes"] == 128
     assert report["archive_sha256"] == digest
+    assert (
+        report["fixture_sha256"]
+        == hashlib.sha256((tmp_path / "fixture.json").read_bytes()).hexdigest()
+    )
     assert report["library_sha256"] == hashlib.sha256(b"libantfly").hexdigest()
     assert report["archive_size_check"] == {
         "min_archive_bytes": len("backup.afe"),

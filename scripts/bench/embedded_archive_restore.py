@@ -28,7 +28,10 @@ These are wall times. Indexing may overlap input generation. Schema setup,
 source validation and writer close fall outside the seed timers.
 
 Use --min-archive-bytes to require a measured archive size. Standalone
-restore --profile records archive and SDK digests outside the timed worker.
+restore --profile records archive, fixture and SDK digests outside the timed
+worker. Match fixture_sha256 and archive_sha256 against the prepare report.
+The trial retry count includes the independent cold reader. Its contribution
+is recorded separately in cold_reopen.worker_retry_warnings.
 The candidate limits apply independently through close (--max-peak-rss-bytes),
 through the integrity walk (--max-verification-rss-bytes), and to the separate
 reader (--cold-reopen --max-cold-reopen-rss-bytes). These are high-water marks
@@ -171,6 +174,35 @@ def verify_term_projection(table):
         or json.loads(indexes[0]["config_json"]) != {"field": "term"}
     ):
         raise ValueError("missing or changed term-only text projection")
+
+
+def validate_preparation(info):
+    """Use the same supported workload shapes when issuing or rechecking reports."""
+    rows = info["rows"]
+    searches = info.get("index_searches", 0)
+    dimensions = info.get("vector_dimensions", 0)
+    if rows < 2 or info["value_bytes"] < 1:
+        raise ValueError("prepare requires at least two rows and one byte per value")
+    if not 0 <= searches <= rows or (
+        searches and info["without_text"] and not dimensions
+    ):
+        raise ValueError(
+            "index searches require text or vector indexing and a count between zero and rows"
+        )
+    if info.get("term_only") and (info["without_text"] or not searches):
+        raise ValueError("--term-only requires --index-searches and text indexing")
+    if info.get("graph") and not searches:
+        raise ValueError("--graph requires --index-searches")
+    if info.get("primary_sparse") and not dimensions:
+        raise ValueError("--primary-sparse requires --vector-dimensions")
+    if info.get("primary_dense") and not dimensions:
+        raise ValueError("--primary-dense requires --vector-dimensions")
+    if dimensions and (
+        not searches or not 8 <= dimensions <= 65535 or rows > 0xFFFFFFFF
+    ):
+        raise ValueError(
+            "vectors require --index-searches, 8 to 65535 dimensions and 32-bit row IDs"
+        )
 
 
 def prepare(
@@ -337,23 +369,23 @@ def prepare(
             check_library()
             digest = _digest(library)
             check_library()
-            print(
-                json.dumps(
-                    {
-                        **info,
-                        **cost,
-                        "library_sha256": digest,
-                        "seed_input_ns": input_ns,
-                        "seed_batch_json_ns": submit_ns,
-                        "seed_run_until_idle_ns": drain_ns,
-                        "export_rows_per_second": rows / cost["export_seconds"],
-                        "raw_value_export_bytes_per_second": rows
-                        * size
-                        / cost["export_seconds"],
-                    }
-                )
+    fixture = root / "fixture.json"
+    fixture.write_text(json.dumps(info))
+    if encrypted_source:
+        print(
+            json.dumps(
+                {
+                    **info,
+                    **cost,
+                    "library_sha256": digest,
+                    "fixture_sha256": _digest(fixture),
+                    "seed_input_ns": input_ns,
+                    "seed_batch_json_ns": submit_ns,
+                    "seed_run_until_idle_ns": drain_ns,
+                    **input_rates(info, cost["export_seconds"], "export"),
+                }
             )
-    (root / "fixture.json").write_text(json.dumps(info))
+        )
 
 
 def verify_index(table, expected):
@@ -594,10 +626,10 @@ def read_workload(path):
     return info
 
 
-def input_rates(info, seconds):
+def input_rates(info, seconds, operation="restore"):
     return {
-        "restore_rows_per_second": info["rows"] / seconds,
-        "raw_value_restore_bytes_per_second": info["rows"]
+        f"{operation}_rows_per_second": info["rows"] / seconds,
+        f"raw_value_{operation}_bytes_per_second": info["rows"]
         * info["value_bytes"]
         / seconds,
     }
@@ -764,6 +796,11 @@ def parse_profile(stderr):
                 event[key] = int(fields[key])
         events.append(event)
 
+    return validate_profile(events)
+
+
+def validate_profile(events):
+    """Check the ordered phase evidence shared by fresh and saved profiles."""
     labels = [event["phase"] for event in events]
     # The current library splits file adoption from live runtime activation.
     # Compare their sum with the single publication phase on older builds.
@@ -832,6 +869,26 @@ def activation_memory(phases):
         "activation_new_peak_bytes": new_peak,
         "activation_rss_change_bytes": rss_change,
     }
+
+
+def profile_metrics(phases):
+    report = activation_memory(phases)
+    primary = phases[1]  # parse_profile requires stage_primary here.
+    report["stage_primary_ns"] = primary["ns"]
+    for key, label in RESTORE_TIMINGS.items():
+        report[key] = sum(event["ns"] for event in phases if event["phase"] == label)
+    report["peak_through_primary_bytes"] = primary["peak_rss_bytes"]
+    report["staged_primary_file_bytes"] = primary["file_bytes"]
+    publication = phases[-2:] if phases[-2]["phase"] == "adopt_file" else phases[-1:]
+    closed = phases[-1 - len(publication)]
+    report["publication_ns"] = sum(event["ns"] for event in publication)
+    report["publication_rss_change_bytes"] = (
+        phases[-1]["rss_bytes"] - closed["rss_bytes"]
+    )
+    report["publication_new_peak_bytes"] = max(
+        0, phases[-1]["peak_rss_bytes"] - closed["peak_rss_bytes"]
+    )
+    return report
 
 
 def copy_for_cold_reader(source, destination, report):
@@ -938,22 +995,9 @@ def profiled_restore(
         if not modes or any(mode is not low_memory for mode in modes):
             raise ValueError("restore allocator mode missing or unexpected")
     report["restore_phases"] = phases
-    report.update(activation_memory(phases))
-    primary = phases[1]  # parse_profile requires stage_primary here.
-    report["stage_primary_ns"] = primary["ns"]
-    for key, label in RESTORE_TIMINGS.items():
-        report[key] = sum(event["ns"] for event in phases if event["phase"] == label)
-    report["peak_through_primary_bytes"] = primary["peak_rss_bytes"]
-    report["staged_primary_file_bytes"] = primary["file_bytes"]
-    publication = phases[-2:] if phases[-2]["phase"] == "adopt_file" else phases[-1:]
-    closed = phases[-1 - len(publication)]
-    report["publication_ns"] = sum(event["ns"] for event in publication)
-    report["publication_rss_change_bytes"] = (
-        phases[-1]["rss_bytes"] - closed["rss_bytes"]
-    )
-    report["publication_new_peak_bytes"] = max(
-        0, phases[-1]["peak_rss_bytes"] - closed["peak_rss_bytes"]
-    )
+    report.update(profile_metrics(phases))
+    retry_message = "derived worker retrying recoverable failure"
+    report["worker_retry_warnings"] = result.stderr.count(retry_message)
     report["native_errors"] = native_errors(result.stderr)
     if cold is not None:
         if cold.stderr:
@@ -961,9 +1005,9 @@ def profiled_restore(
         cold.check_returncode()
         report["cold_reopen"] = json.loads(cold.stdout, object_pairs_hook=unique_fields)
         report["native_errors"].extend(native_errors(cold.stderr))
-    report["worker_retry_warnings"] = result.stderr.count(
-        "derived worker retrying recoverable failure"
-    )
+        cold_retries = cold.stderr.count(retry_message)
+        report["cold_reopen"]["worker_retry_warnings"] = cold_retries
+        report["worker_retry_warnings"] += cold_retries
     return report
 
 
@@ -1073,34 +1117,36 @@ class RestoreInputs:
             if file_generation(path.lstat()) != generation:
                 kind = "restore fixture" if path in self.files else "library"
                 raise ValueError(f"{kind} changed during comparison")
-        if report is None:
-            return
-        size = report.get("archive_bytes")
-        if type(size) is not int or size <= 0 or size != self.archive_bytes:
-            raise ValueError("unexpected restore archive size")
-        if report.get("integrity_verified") is not True or (
-            cold_reopen
-            and report.get("cold_reopen", {}).get("integrity_verified") is not True
-        ):
-            raise ValueError("missing restore or reader integrity verification")
-        if report.get("destination_denials") != DESTINATION_DENIALS:
-            raise ValueError("missing or invalid destination key denials")
-        expected = {
-            name: len(keys)
-            for name, keys in fixture_table_keys(self.workload()).items()
-        }
-        readers = (report, report["cold_reopen"]) if cold_reopen else (report,)
-        for reader in readers:
-            counts = reader.get("verified_table_rows")
-            if counts != expected or any(type(n) is not int for n in counts.values()):
-                raise ValueError("missing or inconsistent restored table inventory")
-        growth = report.get("restore_new_peak_bytes")
-        if type(growth) is not int or growth != restore_peak_growth(
-            report.get("peak_before_restore_bytes"),
-            report.get("peak_through_import_bytes"),
-            report.get("peak_rss_bytes"),
-        ):
-            raise ValueError("missing or inconsistent restore peak growth")
+        if report is not None:
+            check_restore_measurements(
+                self.workload(), report, self.archive_bytes, cold_reopen=cold_reopen
+            )
+
+
+def check_restore_measurements(info, report, archive_bytes, *, cold_reopen):
+    size = report.get("archive_bytes")
+    if type(size) is not int or size <= 0 or size != archive_bytes:
+        raise ValueError("unexpected restore archive size")
+    if report.get("integrity_verified") is not True or (
+        cold_reopen
+        and report.get("cold_reopen", {}).get("integrity_verified") is not True
+    ):
+        raise ValueError("missing restore or reader integrity verification")
+    if report.get("destination_denials") != DESTINATION_DENIALS:
+        raise ValueError("missing or invalid destination key denials")
+    expected = {name: len(keys) for name, keys in fixture_table_keys(info).items()}
+    readers = (report, report["cold_reopen"]) if cold_reopen else (report,)
+    for reader in readers:
+        counts = reader.get("verified_table_rows")
+        if counts != expected or any(type(n) is not int for n in counts.values()):
+            raise ValueError("missing or inconsistent restored table inventory")
+    growth = report.get("restore_new_peak_bytes")
+    if type(growth) is not int or growth != restore_peak_growth(
+        report.get("peak_before_restore_bytes"),
+        report.get("peak_through_import_bytes"),
+        report.get("peak_rss_bytes"),
+    ):
+        raise ValueError("missing or inconsistent restore peak growth")
 
 
 def measure_profile(root, destination, file_keyring, **options):
@@ -1132,6 +1178,7 @@ def measure_profile(root, destination, file_keyring, **options):
     return report | {
         **metrics,
         "archive_sha256": files[0],
+        "fixture_sha256": files[1],
         "library_sha256": libraries["candidate"],
     }
 
@@ -1409,7 +1456,7 @@ def merge_sample(row):
     return work, peak
 
 
-def emit_report(
+def measurement_checks(
     report,
     limit,
     *,
@@ -1420,21 +1467,22 @@ def emit_report(
     verification_limit=None,
 ):
     """Check restore through close and isolated reader processes independently."""
+    checks = {}
     trials = report["trials"]["candidate"] if paired else [report]
     if minimum is not None:
-        report["archive_size_check"] = archive_size_check(
+        checks["archive_size_check"] = archive_size_check(
             [trial.get("archive_bytes") for trial in trials], minimum
         )
     if limit is not None:
-        report["memory_check"] = _memory_check(
+        checks["memory_check"] = _memory_check(
             [trial.get("peak_rss_bytes") for trial in trials], limit
         )
     if verification_limit is not None:
-        report["verification_memory_check"] = _memory_check(
+        checks["verification_memory_check"] = _memory_check(
             [verified_peak(trial) for trial in trials], verification_limit
         )
     if cold_limit is not None:
-        report["cold_reopen_memory_check"] = _memory_check(
+        checks["cold_reopen_memory_check"] = _memory_check(
             [
                 verified_peak(
                     trial.get("cold_reopen", {}),
@@ -1455,11 +1503,36 @@ def emit_report(
             if any(work != reference for work, _ in samples_to_check):
                 raise ValueError("text merge work differs between trials")
         peak = max(value for _, value in samples)
-        report["merge_memory_check"] = {
+        checks["merge_memory_check"] = {
             "limit_bytes": merge_limit,
             "max_peak_task_alloc_bytes": peak,
             "passed": peak <= merge_limit,
         }
+    return checks
+
+
+def emit_report(
+    report,
+    limit,
+    *,
+    paired=False,
+    minimum=None,
+    cold_limit=None,
+    merge_limit=None,
+    verification_limit=None,
+):
+    """Check restore through close and isolated reader processes independently."""
+    report.update(
+        measurement_checks(
+            report,
+            limit,
+            paired=paired,
+            minimum=minimum,
+            cold_limit=cold_limit,
+            merge_limit=merge_limit,
+            verification_limit=verification_limit,
+        )
+    )
     print(json.dumps(report))
     measured = (
         (row for rows in report["trials"].values() for row in rows)
@@ -1640,30 +1713,10 @@ def main():
     reopen.add_argument("--file-keyring", required=True, type=Path)
     args = parser.parse_args()
     if args.command == "prepare":
-        if args.rows < 2 or args.value_bytes < 1:
-            parser.error("prepare requires at least two rows and one byte per value")
-        if not 0 <= args.index_searches <= args.rows or (
-            args.index_searches and args.without_text and not args.vector_dimensions
-        ):
-            parser.error(
-                "index searches require text or vector indexing and a count between zero and rows"
-            )
-        if args.term_only and (args.without_text or not args.index_searches):
-            parser.error("--term-only requires --index-searches and text indexing")
-        if args.graph and not args.index_searches:
-            parser.error("--graph requires --index-searches")
-        if args.primary_sparse and not args.vector_dimensions:
-            parser.error("--primary-sparse requires --vector-dimensions")
-        if args.primary_dense and not args.vector_dimensions:
-            parser.error("--primary-dense requires --vector-dimensions")
-        if args.vector_dimensions and (
-            not args.index_searches
-            or not 8 <= args.vector_dimensions <= 65535
-            or args.rows > 0xFFFFFFFF
-        ):
-            parser.error(
-                "vectors require --index-searches, 8 to 65535 dimensions and 32-bit row IDs"
-            )
+        try:
+            validate_preparation(vars(args))
+        except ValueError as exc:
+            parser.error(str(exc))
         prepare(
             args.directory,
             args.rows,

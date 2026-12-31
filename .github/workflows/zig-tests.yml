@@ -460,6 +460,7 @@ jobs:
             scripts/bench/embedded_archive_export.py \
             scripts/bench/test_embedded_archive_export.py \
             scripts/bench/embedded_archive_restore.py \
+            scripts/bench/verify_embedded_archive_restore.py \
             scripts/bench/lite_backup_encryption.py \
             scripts/bench/test_lite_backup_encryption.py \
             scripts/bench/managed_sql_encryption.py \
@@ -467,6 +468,7 @@ jobs:
             scripts/bench/leann_storage_encryption.py \
             scripts/bench/test_leann_storage_encryption.py \
             scripts/bench/test_embedded_archive_restore.py \
+            scripts/bench/test_verify_embedded_archive_restore.py \
             scripts/bench/test_embedded_volume_recovery.py \
             scripts/bench/vector_fixture.py \
             scripts/bench/test_directory_primary_encryption.py \
@@ -2661,6 +2663,7 @@ jobs:
           scripts/bench/test_leann_storage_encryption.py
           scripts/bench/test_directory_primary_encryption.py
           scripts/bench/test_embedded_archive_restore.py
+          scripts/bench/test_verify_embedded_archive_restore.py
           scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py
           scripts/test_managed_generations.py
