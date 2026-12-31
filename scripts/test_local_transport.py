@@ -339,13 +339,16 @@ def successor_evidence(restore):
 
 
 def migration_evidence(name):
+    def pin(role):
+        return hashlib.sha256(f"{role}/{name}".encode()).hexdigest()
+
     backend, mode = local.migration.NODES[name]
     standby = backend == "hot_standby"
     index = "recovery_text" if standby else "full_text_index_v0"
     if mode == "relational":
         index = "by_body"
     generation = f"restored-{mode}"
-    successor = hashlib.sha256(f"successor/{name}".encode()).hexdigest()
+    successor = pin("successor")
     steps = dict(
         backup=dict(
             sha256=successor,
@@ -355,7 +358,7 @@ def migration_evidence(name):
         archive_handoff=dict(
             operation="rotate" if mode == "relational" else "rewrap",
             data_key_rotated=mode == "relational",
-            source_sha256=hashlib.sha256(f"source/{name}".encode()).hexdigest(),
+            source_sha256=pin("source"),
             destination_sha256=successor,
             successor_only=True,
             source_retained=True,
@@ -379,7 +382,7 @@ def migration_evidence(name):
                 metadata_verified=True,
             ),
             journals=dict(files=5, encrypted_volume=True),
-            checkpoints=dict(generation=generation, sha256="a" * 64, size_bytes=821),
+            checkpoints=dict(generation=generation, sha256=pin("seed"), size_bytes=821),
             artifacts=dict(
                 authenticated=True,
                 metadata_key_id="metadata",
@@ -420,12 +423,12 @@ def migration_evidence(name):
                 standby_successor="metadata-standby",
             ),
             independent_keys=dict(
-                primary_scope_id="c" * 32,
-                standby_scope_id="d" * 32,
+                primary_scope_id=pin("primary")[:32],
+                standby_scope_id=pin("standby")[:32],
                 wrong_keys_rejected=True,
             ),
             retained=dict(dependencies=8, key_reference="metadata"),
-            archives=dict(generation=generation, sha256="a" * 64, copies=2),
+            archives=dict(generation=generation, sha256=pin("seed"), copies=2),
             retirement=dict(
                 status="retirement_dependency",
                 live_key_reference="metadata-primary-live",
@@ -443,7 +446,9 @@ def migration_evidence(name):
             ),
             journals=dict(groups=3, voters=3),
             checkpoints=dict(
-                groups=3, priming_rows=6 if backend == "raft" else 3, sha256="a" * 64
+                groups=3,
+                priming_rows=6 if backend == "raft" else 3,
+                sha256=pin("checkpoint"),
             ),
             artifacts=dict(
                 groups=3,
@@ -454,27 +459,29 @@ def migration_evidence(name):
             enrollment=dict(
                 method="fresh_restore",
                 scope="session_table_journal",
-                store_ids_sha256="b" * 64,
+                store_ids_sha256=pin("enrolled"),
                 voters=3,
                 stores=21,
             ),
             rewrap=dict(
                 scope="session_table_journal",
-                store_ids_sha256="b" * 64,
+                store_ids_sha256=pin("enrolled"),
                 stores=21,
                 cancelled_stores=18 if backend == "quepaxa" else 0,
                 predecessor="migration",
                 successor="successor",
             ),
             restart=dict(voters=3, rows=4),
-            retained=dict(dependencies=7, key_reference="migration", sha256="f" * 64),
+            retained=dict(
+                dependencies=7, key_reference="migration", sha256=pin("retained")
+            ),
             retirement=dict(blocked_before_rewrap=28, verified_copies=28),
             replacement=dict(
                 departing=6,
                 incoming=7,
                 groups=3,
                 stores=14,
-                sha256="a" * 64,
+                sha256=pin("replacement"),
                 index_name=index,
                 indexed_rows=5,
                 local_index_groups=3 if mode == "document" else 0,
@@ -483,7 +490,7 @@ def migration_evidence(name):
                 node=7,
                 rows=13 if backend == "raft" else 10,
                 missed=3,
-                sha256="a" * 64,
+                sha256=pin("replacement"),
                 index_name=index,
                 indexed_rows=8,
                 local_index_groups=3 if mode == "document" else 0,
@@ -492,8 +499,30 @@ def migration_evidence(name):
             ),
         )
         if backend == "quepaxa":
+            plan = hashlib.sha256(f"plan/{name}".encode()).digest()
+            image = hashlib.sha256(f"image/{name}".encode()).digest()
+            snapshot = hashlib.sha256(f"learner/{name}".encode()).hexdigest()
+            marker = local.migration.confirmed_learner_progress(plan, 41, image, 4096)
+            steps["learner_resume"] = dict(
+                receiver=7,
+                group=42,
+                backup_sha256=successor,
+                plan_blake3=plan.hex(),
+                interrupted_index=41,
+                installed_index=41,
+                republished_after_busy_index=None,
+                activation_index=43,
+                confirmed_bytes=4096,
+                image_id=image.hex(),
+                progress_sha256=hashlib.sha256(marker).hexdigest(),
+                interrupted_sha256=snapshot,
+                resumed_sha256=snapshot,
+                installed_sha256=snapshot,
+                same_file=True,
+                progress_removed=True,
+            )
             steps["cancelled_owners"] = dict(
-                plan_blake3="d" * 64, revision=3, groups=3, assignments=9
+                plan_blake3=pin("cancelled"), revision=3, groups=3, assignments=9
             )
             steps["retained"]["dependencies"] = 13
 
@@ -509,14 +538,14 @@ def migration_evidence(name):
             reader(
                 step,
                 lsn=5,
-                page_sha256="1" * 64,
+                page_sha256=pin("token"),
                 resumed_rows=2,
-                expected_sha256="2" * 64,
-                resumed_sha256="2" * 64,
+                expected_sha256=pin("tail"),
+                resumed_sha256=pin("tail"),
             )
         reader(
             "reader_fencing",
-            page_sha256="1" * 64,
+            page_sha256=pin("token"),
             former_status=503,
             promoted_status=409,
             switch_lsn=6,
@@ -530,10 +559,10 @@ def migration_evidence(name):
             before_rows=4,
             fresh_rows=4,
             rewritten_rows=1,
-            before_sha256="1" * 64,
-            retained_sha256="1" * 64,
-            fresh_sha256="2" * 64,
-            released_sha256="2" * 64,
+            before_sha256=pin("before"),
+            retained_sha256=pin("before"),
+            fresh_sha256=pin("rewrapped"),
+            released_sha256=pin("rewrapped"),
         )
         reader(
             "reader_rejoin",
@@ -542,13 +571,13 @@ def migration_evidence(name):
             before_rows=5,
             fresh_rows=8,
             rewritten_rows=1,
-            before_sha256="3" * 64,
-            retained_sha256="3" * 64,
-            fresh_sha256="4" * 64,
-            released_sha256="4" * 64,
-            baseline_sha256="2" * 64,
+            before_sha256=pin("sentinel"),
+            retained_sha256=pin("sentinel"),
+            fresh_sha256=pin("rejoined"),
+            released_sha256=pin("rejoined"),
+            baseline_sha256=pin("rewrapped"),
         )
-    return dict(version=3, backend=backend, mode=mode, observations=steps)
+    return dict(version=4, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):
@@ -3626,6 +3655,21 @@ def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
         local.verify_results(path, matrix, require_volume=True)
 
 
+@pytest.mark.parametrize("mode", ["document", "relational"])
+def test_released_standby_subset_requires_its_own_verifier_remount(tmp_path, mode):
+    matrix = local.FOCUSED[local.STANDBY_UPGRADE_FOCUS]
+    name = f"test_standby.py::test_released_plaintext_standby_verifier_upgrade[{mode}]"
+    path = tmp_path / "results.xml"
+    suite = results(path, [name], volume=True)
+    passed, _ = local.verify_results(path, matrix, selection=[name])
+    assert passed == [name]
+    _, marker = volume_evidence(suite[0])
+    marker.set("name", "encrypted_standby_metadata_key_remount")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, selection=[name])
+
+
 @pytest.mark.parametrize("name", sorted(local.migration.NODES))
 def test_selected_migration_requires_a_cold_remount(tmp_path, name):
     path = tmp_path / "migration.xml"
@@ -4336,25 +4380,30 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
+    monkeypatch.setenv("ANTFLY_E2E_QUEPAXA", "1")
 
-    def run(directory, matrix, env):
+    def run(command, *, cwd, env, **kwargs):
         assert change in ("none", "replaced")
-        assert directory == local.E2E
+        assert cwd == local.E2E
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
         assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
         assert "ANTFLY_QUALIFY_MIXED_FORWARDING" not in env
-        if focus in (local.INDEX_UPGRADE_FOCUS, local.TRANSFER_UPGRADE_FOCUS):
-            assert env["ANTFLY_E2E_QUEPAXA"] == "1"
-        if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
-            assert "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES" not in env
-        else:
-            assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
+        assert "ANTFLY_E2E_QUEPAXA" not in env
+        volume = focus not in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS)
+        assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if volume else None)
+        matrix = local.FOCUSED[focus]
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        assert command[command.index(junit) + 1 :] == [
+            f"{module}.py::{name}" for module, tests in matrix.items() for name in tests
+        ]
+        results(
+            Path(junit.split("=", 1)[1]), local.expected_cases(matrix), volume=volume
+        )
         if change == "replaced":
             old.write_bytes(b"different")
-        return sorted(local.expected_cases(matrix)), {}
 
-    monkeypatch.setattr(local, "run_suite", run)
+    monkeypatch.setattr(local.subprocess, "run", run)
     if change == "candidate":
         old.write_bytes(binary.read_bytes())
         pin = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -4389,13 +4438,13 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     assert (
         report["volume_recovery"]["verified_cases"]
         == {
-            local.STANDBY_UPGRADE_FOCUS: 1,
+            local.STANDBY_UPGRADE_FOCUS: 2,
             local.INDEX_UPGRADE_FOCUS: 2,
             local.RAFT_UPGRADE_FOCUS: 4,
         }[focus]
     )
-    assert report["volume_recovery"].get("verified_remounts", 0) == int(
-        focus == local.STANDBY_UPGRADE_FOCUS
+    assert report["volume_recovery"].get("verified_remounts", 0) == (
+        2 if focus == local.STANDBY_UPGRADE_FOCUS else 0
     )
 
 
@@ -4620,9 +4669,10 @@ def test_encryption_contract_matches_current_writers_and_released_backends():
             "plaintext_raft" in node
             for node in local.expected_cases(local.FOCUSED[focus])
         )
-    assert local.expected_cases(local.FOCUSED[local.STANDBY_UPGRADE_FOCUS]) == {
-        "test_standby.py::test_released_plaintext_standby_verifier_upgrade"
-    }
+    standby = "test_standby.py::test_released_plaintext_standby_verifier_upgrade"
+    enrolled = local.expected_cases(local.FOCUSED[local.STANDBY_UPGRADE_FOCUS])
+    assert enrolled == {f"{standby}[{mode}]" for mode in ("document", "relational")}
+    assert collected_ids(standby) == sorted(enrolled)
 
 
 @pytest.mark.parametrize("node", sorted(local.migration.NODES))
@@ -4809,7 +4859,7 @@ def test_encryption_contract_requires_every_matching_capability(node, tmp_path):
         ("acknowledgement", "inserted", 1),
         ("acknowledgement", "sync_mode", "local"),
         ("rewrap", "standby_successor", "metadata-primary"),
-        ("independent_keys", "standby_scope_id", "c" * 32),
+        ("independent_keys", "standby_scope_id", "0" * 32),
         ("fencing", "fence_sha256", "0" * 64),
         ("promotion", "epoch", 2),
         ("archives", "sha256", "e" * 64),
@@ -5782,6 +5832,8 @@ _RAFT_SCALE = {
     "prepare_wire_bytes": 1041867,
     "page_wire_bytes": 462083,
     "activation_wire_bytes": 1278074,
+    "checkpoint_index": 66,
+    "reopened_index": 75,
 }
 _ACTIVATION_SCALE = {
     "raft": _RAFT_SCALE,
@@ -5901,6 +5953,9 @@ def test_release_ladder_matches_inline_and_delayed_outcomes_in_one_pass(tmp_path
         "undersized_page",
         "lost_page_framing",
         "lost_activation_framing",
+        "standalone_apply",
+        "checkpoint_index",
+        "reopened_index",
         "truncated_cover",
         "missing_prepare_ranges",
         "unexpected_issuer",
@@ -5928,6 +5983,8 @@ def test_encryption_release_requires_bounded_frames_in_the_proof_case(change, ba
         replacement = scale_line + "\n" + scale_line
     elif change == "stale":
         replacement = scale_line.split(" prepare_wire_bytes=")[0]
+    elif change == "standalone_apply":
+        replacement = scale_line.split(" checkpoint_index=")[0]
     elif change == "undersized_page":
         replacement = scale_line.replace(
             "largest_page_bytes=462073", "largest_page_bytes=462072"
@@ -5965,6 +6022,8 @@ def test_encryption_release_requires_bounded_frames_in_the_proof_case(change, ba
             - 1,
             "ranges": 4095,
             "pages": 63,
+            "checkpoint_index": 7,
+            "reopened_index": 66,
             "issuers": 1,
             "largest_page_bytes": 524289,
             "compact_bytes": _ACTIVATION_SCALE[backend]["activation_wire_bytes"],
@@ -5986,6 +6045,11 @@ def test_encryption_release_requires_executed_readers_and_scale():
     tests = "".join(checks.values())
     expected = {"engine_checks": sorted(checks), "activation_scale": _ACTIVATION_SCALE}
     assert gate.engine_checks((tests + clean).splitlines()) == expected
+    # Old standalone fixtures measured page sizes but bypassed both
+    # replicated apply paths and used a fixed Raft install position.
+    legacy = tests.replace(" checkpoint_index=66 reopened_index=75", "")
+    with pytest.raises(ValueError, match="malformed activation scale"):
+        gate.engine_checks((legacy + clean).splitlines())
     assert (
         gate.engine_checks(
             (

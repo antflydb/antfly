@@ -24,6 +24,7 @@ import shlex
 import tempfile
 import unittest
 from collections import Counter
+from functools import cached_property
 from pathlib import Path
 
 from check_zig_checksum_usage import SKIP_DIRS, Token, delimiter_pairs, tokens
@@ -180,6 +181,28 @@ REVIEWED = [
 ]
 
 
+class PolicySource:
+    """Share one Zig file within its I/O audit, never across files or runs."""
+
+    def __init__(self, text):
+        self.text = text
+
+    @cached_property
+    def raw(self):
+        ts = tokens(self.text)
+        return ts, delimiter_pairs(ts)
+
+    @cached_property
+    def selectors(self):
+        if "@field" not in self.text:
+            return self.raw
+        ts, pairs = self.raw
+        # Operations must still observe the literal @field form. Only the
+        # module alias scanner wants the equivalent dotted selector.
+        normalized = normalize_selectors(ts.copy(), pairs)
+        return normalized, delimiter_pairs(normalized)
+
+
 def operations(
     source,
     methods=WRITERS,
@@ -194,10 +217,10 @@ def operations(
     names = methods | set(bare)
     if check_binding:
         names.add("storage_binding")
-    if not any(name in source for name in names):
+    syntax = source if isinstance(source, PolicySource) else PolicySource(source)
+    if not any(name in syntax.text for name in names):
         return
-    ts = tokens(source)
-    pairs = delimiter_pairs(ts)
+    ts, pairs = syntax.raw
     skip_until = -1
     functions = []
     function = None
@@ -361,7 +384,10 @@ def policy_tokens(source):
     ts = tokens(source)
     if "@field" not in source:
         return ts
-    pairs = delimiter_pairs(ts)
+    return normalize_selectors(ts, delimiter_pairs(ts))
+
+
+def normalize_selectors(ts, pairs):
     skip = set()
     for i, token in enumerate(ts):
         if token.value != "@field" or i + 1 not in pairs:
@@ -381,10 +407,13 @@ def policy_tokens(source):
 
 def module_references(source, module, modules, methods):
     """Find uses of module operations through imports and simple Zig aliases."""
-    if module is not None and module not in source:
+    syntax = source if isinstance(source, PolicySource) else PolicySource(source)
+    if module is not None and module not in syntax.text:
         return
-    ts = policy_tokens(source)
-    pairs = delimiter_pairs(ts)
+    if not any(method in syntax.text for method in methods):
+        return
+    ts, pairs = syntax.selectors
+    modules = set(modules)
     imports = {
         pairs[i + 1]
         for i, t in enumerate(ts)
@@ -1122,6 +1151,28 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("inlineelse=>|receipt|tryreceipt.requireLiveEncoding(),", control)
         self.assertIn(".outbox_page=>{},", control)
 
+    def test_remote_subscription_proof_checks_current_assignment_and_hybrid_key(self):
+        fixture = (
+            ROOT
+            / "antfly/src/api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig"
+        )
+        verify = function_flow(fixture.read_text(), "verifyRemoteSubscriptionSigner")
+        # The two extra calls in the signer inventory are refusal tests.
+        # Only the assigned operation may issue the positive proof.
+        cursor = 0
+        for step in (
+            "expectError(error.Forbidden,signer.proof(ctx.alloc,expected,.{.setting_admin=true}))",
+            "varassigned=trypublicationWork(ctx)",
+            "varstale=assigned;stale.metadata_work.?.generation+=1",
+            "expectError(error.Forbidden,signer.proof(ctx.alloc,expected,stale))",
+            "constproof=signer.proof(ctx.alloc,expected,assigned)",
+            "tryproof.verify(expected)",
+            "tryproof.verifyPq(&public)",
+            "tryhybrid.verify(expected);tryhybrid.verifyPq(&public)",
+            "expectEqualDeep(proof.identity,hybrid.identity)",
+        ):
+            cursor = verify.index(step, cursor) + len(step)
+
     def test_loaded_root_signer_inventory(self):
         # Counting primitive KeyPair references alone misses new proof issuance
         # via an existing signing identity. Pin the calling adapter as well
@@ -1438,6 +1489,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("issue", "ConsensusProof", 4, 1),
             ],
             meta + "storage/apply_store.zig": [
+                # Cold reissue across the last restored and first resumed page.
+                ("qualifyPagedActivation", "Ack", 5, 1),
                 ("checkStatementColdOpen", "OwnerProof", 7, 1),
                 ("checkStatementColdOpen", "Ack", 5, 3),
                 ("checkStatementColdOpen", "Frozen", 7, 2),
@@ -1536,9 +1589,10 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signRowPolicySqlRolesAuthorized", "authority", 6, 1),
             ],
             server + "api/http_server.zig": [
-                ("rowPolicyWriteProofForPurpose", "provider", 7, 1),
-                ("signRowPolicyPrincipal", "authority", 6, 1),
-                ("signRowPolicyPrincipal", "row_policy_authority", 6, 1),
+                # Write admissions keep the original signing time with each proof.
+                ("rowPolicyWriteAdmission", "provider", 7, 1),
+                ("signRowPolicyPrincipalAt", "authority", 6, 1),
+                ("signRowPolicyPrincipalAt", "row_policy_authority", 6, 1),
             ],
             server + "api/httpx_handler.zig": [
                 ("internalReplicationSnapshotAttestation", "driver.proof", 3, 1),
@@ -1564,7 +1618,8 @@ class HybridProofPolicy(unittest.TestCase):
             ],
             server
             + "api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig": [
-                ("verifyRemoteSubscriptionSigner", "signer.proof", 3, 1),
+                # Reject unassigned and stale work before signing the assigned cut.
+                ("verifyRemoteSubscriptionSigner", "signer.proof", 3, 3),
             ],
             server + "data/fk_retirement_worker.zig": [
                 ("fetch", "SignedPageRequest", 6, 1),
@@ -3126,6 +3181,47 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(seal, "requireWitness"),
         )
 
+    def test_paged_statement_recovery_uses_ordered_encrypted_catalogs(self):
+        root = ROOT / "antfly/src/metadata/storage"
+        source = (root / "apply_store.zig").read_text()
+        fixture = (root / "statement_cover_fixture.zig").read_text()
+        # Both the 65- and 4,096-range workloads exercise the same adapter.
+        for backend in ("raft", "quepaxa"):
+            for size in ("max_ranges", "per_page + 1"):
+                self.assertIn(
+                    f"try qualifyPagedActivation(.{backend}, statement_evidence.{size});",
+                    source,
+                )
+        run = function_flow(source, "qualifyPagedActivation")
+        self.assertNotIn("applyStandaloneCommand(", run)
+        self.assertNotIn(".installSnapshot(", run)
+        self.assertEqual(run.count("statement_cover.protectedStore("), 2)
+        self.assertIn("statement_cover.Log{.backend=backend,.group=group}", run)
+        self.assertLess(run.index("log.checkpoint(&leader)"), run.index("log.recover("))
+        self.assertLess(
+            run.index("log.recover("),
+            run.index("replica.getStatementPreparationWithBudget("),
+        )
+        self.assertLess(
+            run.index("log.verify(&completed)"), run.index('"paged activation backend=')
+        )
+        self.assertIn("create_if_missing=false;", function_flow(fixture, "reopen"))
+        self.assertIn("store.enrollQuePaxaGroup(", function_flow(fixture, "start"))
+        append = function_flow(fixture, "append")
+        self.assertIn("store.applyCommittedBatch(", append)
+        self.assertIn(
+            "qp.membership.extend(self.prefix,epoch,qp.commandDigest(", append
+        )
+        self.assertIn("store.applyQuePaxaEntry(", append)
+        self.assertIn("expectError(error.WrongApplicationHistory,", append)
+        install = function_flow(fixture, "install")
+        self.assertIn(
+            ".raft=>tryt.expect(trystore.snapshotBuilder().installSnapshot(", install
+        )
+        self.assertIn("constcut=trySnapshot.open(", install)
+        self.assertIn("store.installQuePaxaSnapshot(", install)
+        self.assertIn("expectError(error.InvalidMetadataSnapshot,", install)
+
     def test_statement_pages_bind_the_exact_command_and_witness_slots(self):
         source = (
             ROOT / "antfly/src/metadata/storage/statement_evidence.zig"
@@ -3352,14 +3448,29 @@ class HybridProofPolicy(unittest.TestCase):
             "intent.trigger!=.catalog_admission",
             ".dense_vector,.sparse_vector=>{if(intent.source_replay_state!=.pending)returnfalse",
             "cfg.kind!=intent.kind",
-            "graph.ttl_duration_ns!=0",
-            "edge.topology!=.graphoredge.field_name!=null",
+            ".graph=>if(intent.trigger!=.catalog_admissionandintent.trigger!=.replay_artifact_unavailable)returnfalse",
+            "intent.work_class!=.initial_build",
+            "graph.artifact_sources.len==0or!ordinaryReplicaAdjacency(&graph)",
+            "authority(&read))orelsereturnfalse",
+            "cfg.coverage_generation==0",
+            "activeSourceGraphGeneration(alloc,&read,authority,intent.index_name)",
+            "generation!=cfg.coverage_generationor!tryorderedIndexRepairSummaryClean(alloc,&read,intent.index_name)",
             "types.indexConfigHash(cfg.*)!=intent.config_hash",
             ".authority(&read)==null",
             ".replicaSourcesComplete(alloc,&read,plan.plan(),self.root_incarnation,sources)",
             "plan.generation()==self.core.index_manager.writePlanGeneration()",
         ):
             self.assertIn(guard, proof)
+        # Field adjacency can be projected when the same committed source
+        # ledger proves its generation. TTL and special topologies still need
+        # the owner, as does an invalid field binding.
+        ordinary = function_flow(source, "ordinaryReplicaAdjacency")
+        for guard in (
+            "if(graph.ttl_duration_ns!=0)returnfalse",
+            "if(edge.topology!=.graph)returnfalse",
+            "if(edge.field_name)|field|if(field.len==0)returnfalse",
+        ):
+            self.assertIn(guard, ordinary)
         repair = function_flow(source, "advanceIndexRepairIntentOwned")
         replica = repair.split("if(effective_options.replica_local_only){", 1)[1]
         self.assertLess(
@@ -4932,6 +5043,110 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("group_incarnations.get(group_id)", admission[check:grant])
         self.assertIn("group.admitSnapshotTransfer(term,conf)", admission)
 
+    def test_backup_reader_evidence_only_admits_existing_installs(self):
+        data = ROOT / "antfly/src/data"
+        runtime = (data / "runtime.zig").read_text()
+        preflight = function_flow(runtime, "preflightBackupControl")
+        for check in (
+            "protocol.supportsStatementDecoder(",
+            "caps.artifact_effect_protocol<protocol.statement_audience_protocol",
+            "affirmative<scope.voters/2",
+            "store.installedStatementRoute(",
+            "store.committedNormalEntry(",
+        ):
+            self.assertLess(
+                preflight.index(check), preflight.index("BackupControl.verify(")
+            )
+        attempt = function_flow(runtime, "proposeRaftBatchGroupAttempt")
+        self.assertIn(
+            "if(control.fence.role==.backup_snapshot)tryself.preflightBackupControl(",
+            attempt,
+        )
+        self.assertIn(
+            "req.relational_topology.?.fence.role!=.backup_snapshotor"
+            "!pin.current(raft.host.http_host.host)",
+            attempt,
+        )
+        self.assertLess(
+            attempt.index("switch(proof){.unanimous"),
+            attempt.index("proposeWithReceipt(group_id,barrier,"),
+        )
+        install = function_flow(runtime, "preflightStatementInstall")
+        self.assertNotIn("BackupControl", install)
+        self.assertIn("self.dataRaftBatchProtocolPreflight(", install)
+        source = (data / "context_reader_admission.zig").read_text()
+        control = source.split("pub const BackupControl = struct", 1)[1]
+        verify = function_flow(control, "verify")
+        for check in (
+            "!protocol.isMountedStatementFloor(",
+            "installed.replacement!=null",
+            "installed.intent.usesQuePaxa()",
+            "!std.mem.eql(u8,expected,actual)",
+        ):
+            self.assertIn(check, verify)
+        current = function_flow(control, "matches")
+        for check in (
+            "!self.install.matches(history)",
+            "protocol.changesStatementRoute(",
+            "entry.index<self.install.index",
+            "self.barrier_digest",
+        ):
+            self.assertIn(check, current)
+
+    def test_learner_compaction_keeps_the_suffix_until_promotion(self):
+        sources = ROOT.parent / "lib/raft/src/runtime"
+        group = (sources / "group.zig").read_text()
+        limit = function_flow(group, "learnerCompactionLimit")
+        self.assertIn("!self.snapshotTransferAdmitted()", limit)
+        self.assertIn("@max(floor,peer.match_index)", limit)
+        ready = function_flow(group, "learnerReadyForPromotion")
+        for condition in (
+            "state.applied_index!=through",
+            "state.conf_state.learners[0]!=node",
+            "peer.recent_active",
+            "peer.pending_snapshot_attempt==null",
+            "peer.match_index>=through",
+        ):
+            self.assertIn(condition, ready)
+        host = (sources / "multi_raft.zig").read_text()
+        dispatch = function_flow(host, "dispatchNextSnapshotCompaction")
+        self.assertIn("grp.learnerCompactionLimit(),selected.learner_refresh", dispatch)
+        publish = function_flow(host, "publishCompletedSnapshotCompaction")
+        # The worker may discard an unsubmitted image. After submission,
+        # storage borrows the same image until completion or teardown.
+        submitted = publish.split(".success=>|*completed|{", 1)[1]
+        self.assertLess(
+            submitted.index("if(pending.kind==.snapshot)return"),
+            submitted.index("self.clearSnapshotPublish("),
+        )
+        self.assertLess(
+            publish.index("grp.learnerCompactionLimit()"),
+            publish.index("completed.compact_index>limit"),
+        )
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        prepare = function_flow(runtime, "prepareStatementAddition")
+        self.assertLess(
+            prepare.index(
+                "live.learnerReadyForPromotion(incoming,observed.applied_index)"
+            ),
+            prepare.index("self.dataRaftBatchProtocolPreflight("),
+        )
+        addition = runtime.split("const StatementAddition = struct", 1)[1]
+        self.assertIn(
+            "self.permit.promotionand!group.learnerReadyForPromotion("
+            "self.permit.incoming,self.permit.applied)",
+            function_flow(addition, "current"),
+        )
+        ladder = (ROOT.parents[1] / "scripts/ci/zig-statement-ladder.sh").read_text()
+        self.assertIn(
+            "multi raft pending snapshot keeps its payload through a leader change",
+            ladder,
+        )
+        self.assertIn(
+            "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion",
+            ladder,
+        )
+
     def test_statement_replacement_rechecks_directory_authority_around_decoders(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
@@ -4955,10 +5170,31 @@ class HybridProofPolicy(unittest.TestCase):
         membership = function_flow(runtime, "admitMembership")
         self.assertLess(
             membership.index("!item.current(server)"),
-            membership.index("admission.checkWithAddition("),
+            membership.index("admission.checkMembership("),
         )
         policy = (root / "data/merge_membership_admission.zig").read_text()
-        self.assertIn("!allowed.admits(", function_flow(policy, "checkWithAddition"))
+        self.assertIn("self.incoming_members,addition)", membership)
+        check = function_flow(policy, "checkMembership")
+        self.assertIn(
+            "if(incoming.len!=0orlower!=context.retained_entries.lenor"
+            "!allowed.admits(observed,context))returnerror.MembershipChangeFenced;",
+            check,
+        )
+        self.assertIn(
+            "for(incoming)|proof|{if(proof.matches(observed,context,entry.data))break;"
+            "}elsereturnerror.MembershipChangeFenced;",
+            check,
+        )
+        incoming = function_flow(policy, "matches")
+        for binding in (
+            "context.origin==.localandcontext.proposed_entries.len==1",
+            "context.request_id==null",
+            "self.group==context.group_id",
+            "self.previous.eql(context.conf_state)",
+            "std.mem.eql(u8,&self.target,&(observed.statement_targetorelsereturnfalse))",
+            "std.mem.eql(u8,self.change,proposal)",
+        ):
+            self.assertIn(binding, incoming)
         exact = function_flow(policy, "admits")
         self.assertIn("context.origin!=.local", exact)
         self.assertIn("!self.conf.eql(conf)", exact)
@@ -6178,6 +6414,10 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "antfly-common-secrets-test",
             "vector-migration-test",
             "antfly-graph-metric-contract-test",
+            "antfly-storage-protection-test",
+            "antfly-metadata-relational-topology-test",
+            "db context sources evaluate antfly filter trees with storage row filters",
+            "metadata raft apply store atomically fences table replacement during a range transition",
             "graph read ownership fences detached encrypted roots through final storage close",
             "graph read ownership drains before the manager and its resource budget disappear",
             "core close retires cached text readers before draining a recovery-fenced store",
@@ -10549,9 +10789,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                         "testPerShardSnapshotsAcrossGraphPhases",
                     ): 1,
                     ("table_writes.zig", "implementationTests"): 3,
-                    # Includes the four mainline hierarchy and vector
-                    # routing fixtures in consumerTests, not live callers.
-                    ("table_reads.zig", "consumerTests"): 36,
+                    # Includes hierarchy, vector routing, graph anchor grants
+                    # and the refused projection worker / lagging voter fixture.
+                    ("table_reads.zig", "consumerTests"): 38,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
                     ("local_search_cohort_test.zig", "checkOwnerPair"): 2,
@@ -10906,7 +11146,9 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "tryself.apply.requireProposalJournalReaders(req);",
             ".work_token=work_token,",
             ".control=private_control,",
-            "tryself.submitQueuedRows(",
+            "if(!tryself.write_queue.acquire(&waiter))return;",
+            "deferself.write_queue.release(self.peer.io);",
+            "tryself.write_queue.submit(a,table,waiter.work,self.max_local_batch,self,submitRows);",
         )
         peer = (self.server / "quepaxa/peer.zig").read_text()
         self.assertIn(
@@ -12861,6 +13103,12 @@ class StorageKeyPolicy(unittest.TestCase):
         close = function_flow(cut, "deinit")
         self.assertIn("self.primary.abort()", close)
         edges = function_flow(cut, "edges")
+        self.assertEqual(1, edges.count("entry.apply_mutex.tryLock()"))
+        self.assertEqual(1, edges.count("entry.apply_mutex.unlock()"))
+        self.assertLess(
+            edges.index("deferentry.apply_mutex.unlock()"),
+            edges.index("if(!self.published)"),
+        )
         self.assertLess(
             edges.index("entry.apply_mutex.tryLock()"),
             edges.index("source.requireProjection(&self.primary,entry)"),
@@ -12998,7 +13246,22 @@ class StorageKeyPolicy(unittest.TestCase):
             delivery.index(
                 "trystatement.reader.db.requireRecordedContextAudience(audience)"
             ),
-            delivery.index("if(!statement.unprotected_primary)"),
+            delivery.index(
+                "if(!statement.check_primary_policy)returnstatement.validateCurrent();"
+            ),
+        )
+        self.assertIn(".vector_only=true,.check_primary_policy=true", capture)
+        self.assertIn("trystatement.checkPrimaryAuthority(", delivery)
+        privacy = function_flow(db, "checkPrimaryAuthority")
+        self.assertIn("trystatement.validateCurrent();constprivacy=", privacy)
+        self.assertIn(
+            "tryprivacy.requireExpected(arena,version,tryprivacy.capture(statement.reader.db,arena))",
+            privacy,
+        )
+        self.assertIn(
+            "elsetryprivacy.requireUnprotectedPrimary(statement.reader.db,arena);"
+            "trystatement.validateCurrent();",
+            privacy,
         )
         stamp = function_flow(db, "stampResult")
         self.assertLess(
@@ -13036,9 +13299,12 @@ class StorageKeyPolicy(unittest.TestCase):
         descriptor = function_flow(owner, "statementApplyDescriptor")
         self.assertLess(
             descriptor.index(
-                "ordered.lsm_root_generation==table_reads.backend_current_root_generation"
+                "if(route.lsm_root_generation!=table_reads.backend_current_root_generation)"
+                "returnerror.InvalidTimelineOwner;"
             ),
-            descriptor.index("self.visibleRootGeneration(group)"),
+            descriptor.index(
+                "local_descriptor.lsm_root_generation=self.visibleRootGeneration(group)"
+            ),
         )
         for method in (
             "verifyStatementPredecessor",
@@ -13179,7 +13445,15 @@ class StorageKeyPolicy(unittest.TestCase):
             (data / "quepaxa_replica.zig").read_text(), "replayInherited"
         )
         self.assertLess(
-            replay.index("deferbinding.inherited=null"),
+            replay.index("!std.meta.eql(tryself.log.prefixHash(cut.index),cut.hash)"),
+            replay.index(
+                "binding.inherited=.{.ptr=self,.require=requireInheritedEntry}"
+            ),
+        )
+        self.assertLess(
+            replay.index(
+                "defer{binding.inherited=null;binding.predecessor_history=null;}"
+            ),
             replay.index("tryreplaySuccessor("),
         )
         check = function_flow(
@@ -16065,7 +16339,7 @@ def storage_io_sites(pkg):
         methods = checked | {"rename"}
         if parts[0] != "lib":
             methods = methods | {"writer"}
-        source = path.read_text()
+        source = PolicySource(path.read_text())
         for function, method in operations(
             source, methods, bare=FILE_ACQUISITION, file_renames=True
         ):
@@ -16084,7 +16358,7 @@ def storage_io_sites(pkg):
             source, "seed_files", {"seed_files"}, {"atomic", "copy"}
         ):
             yield relative, function, "seed_files." + ts[i].value
-        if "Publication" in source:
+        if "Publication" in source.text:
             for function, ts, _, i in module_references(
                 source, None, {"Publication"}, {"stage", "writeIfAbsent", "commit"}
             ):
@@ -16092,7 +16366,7 @@ def storage_io_sites(pkg):
         # Native open and write also have common non-file names. Follow
         # namespace aliases without treating every HTTP writer as libc.
         if any(
-            name in source
+            name in source.text
             for name in (
                 ".c.",
                 ".c;",
@@ -16464,6 +16738,55 @@ class DatabaseFilePolicy(unittest.TestCase):
             finished.index("tryunchanged(stamp,named)"),
             finished.index(".sealed_manifest=self.sealed"),
         )
+
+    def test_storage_audit_reuses_only_the_current_file_and_preserves_literals(self):
+        from unittest.mock import patch
+
+        source = """
+            const snap = @import("snapshot_files.zig");
+            const seed = @import("seed_files.zig");
+            fn freeze() !void {
+                try @field(dir, "createFile")(io, path, .{});
+                try @field(snap, "retain")(src, dst);
+                try @field(seed, "atomic")(io, path, data);
+                try Publication.commit(state);
+                try std.posix.write(fd, data);
+            }
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "pkg"
+            path = "future/shard.zig"
+            file = root / path
+            file.parent.mkdir(parents=True)
+            file.write_text(source)
+            with patch(__name__ + ".tokens", wraps=tokens) as tokenize:
+                self.assertCountEqual(
+                    storage_io_sites(root),
+                    [
+                        (path, "freeze", name)
+                        for name in (
+                            "@field:createFile",
+                            "snapshot_files.retain",
+                            "seed_files.atomic",
+                            "Publication.commit",
+                            "native.write",
+                        )
+                    ],
+                )
+                tokenize.assert_called_once_with(source)
+                file.write_text(
+                    "fn next() !void { try dir.createFile(io, path, .{}); }"
+                )
+                self.assertEqual(
+                    [(path, "next", "createFile")], list(storage_io_sites(root))
+                )
+                self.assertEqual(tokenize.call_count, 2)
+
+        # Reversing the inspection order must leave the raw selectors intact.
+        syntax = PolicySource(source)
+        normalized, _ = syntax.selectors
+        self.assertNotIn("@field", [token.value for token in normalized])
+        self.assertEqual([("freeze", "@field:createFile")], list(operations(syntax)))
 
     def test_new_query_and_adapter_packages_cannot_create_files_implicitly(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -16838,6 +17161,24 @@ class DatabaseFilePolicy(unittest.TestCase):
         self.assertLess(
             transport.index(".is_test)@compileError"), transport.index("sendSnapshot")
         )
+
+    def test_voter_capacity_probe_is_private_ephemeral_and_data_independent(self):
+        # This inventory exception exercises allocation under disk pressure.
+        # It can carry a count but never WAL or snapshot contents.
+        wal = (ROOT / "antfly/src/quepaxa/voter_wal.zig").read_text()
+        probe = function_flow(wal, "probeWritable")
+        self.assertIn("path:[]constu8,bytes:usize)!void", probe)
+        self.assertIn(".follow_symlinks=false", probe)
+        self.assertIn(
+            'dir.createFileAtomic(io,"quepaxa-capacity-probe",'
+            ".{.permissions=snapshot_files.permissions});defertmp.deinit(io);",
+            probe,
+        )
+        self.assertIn("std.math.clamp(bytes,1,64*1024)", probe)
+        self.assertIn("io.random(page);trytmp.file.writeStreamingAll(io,page);", probe)
+        self.assertIn("trytmp.file.sync(io);", probe)
+        self.assertNotIn("tmp.link(", probe)
+        self.assertNotIn("tmp.replace(", probe)
 
     def test_storage_and_replica_writers_require_review(self):
         # Review every new sink, including a second invocation inside an

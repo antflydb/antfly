@@ -201,25 +201,31 @@ func (f Federation) infer(ctx context.Context, r management.RankedRequest, selec
 	if r.Threshold != nil {
 		threshold = *r.Threshold
 	}
-	checked := func() bool {
+	denied := func() (management.RankedResponse, error) {
+		return management.RankedResponse{}, management.Failure(409, "access_changed")
+	}
+	recheck := func() (management.RankedResponse, error) {
 		failures, err := f.verifyPages(ctx, pages, func(ts []SearchTarget, rev string) error {
 			if len(ts) == 0 || rev != r.Revision || !current() {
 				return management.Failure(409, "access_changed")
 			}
 			return nil
 		})
-		if err != nil {
-			return false
+		if err != nil || ctx.Err() != nil {
+			return denied()
 		}
 		for _, failure := range failures {
 			if failure != nil {
-				return false
+				// A model may have combined evidence from every page. Discard
+				// the entire result. With a single source and unchanged grants
+				// we can still report an independent viewer outage or throttle.
+				if len(selected) == 1 && f.RequiredSource == "" && failure.Code != "access_changed" {
+					return failedRankedSearch([]management.RankedOutcome{failure.outcome(selected[0].Source.Id)})
+				}
+				return denied()
 			}
 		}
-		return ctx.Err() == nil
-	}
-	denied := func() (management.RankedResponse, error) {
-		return management.RankedResponse{}, management.Failure(409, "access_changed")
+		return management.RankedResponse{}, nil
 	}
 	if model != nil && model.DecisionModel != "" && !current() {
 		return denied()
@@ -227,8 +233,10 @@ func (f Federation) infer(ctx context.Context, r management.RankedRequest, selec
 	hits, ok := model.decide(ctx, r.Text, out.Hits, threshold)
 	// No model call occurred when decisions are disabled. RankedSearch
 	// already rechecked access after retrieval in that case.
-	if model != nil && model.DecisionModel != "" && !checked() {
-		return denied()
+	if model != nil && model.DecisionModel != "" {
+		if failure, err := recheck(); err != nil {
+			return failure, err
+		}
 	}
 	if !ok {
 		if r.Task == "ask" {
@@ -250,8 +258,8 @@ func (f Federation) infer(ctx context.Context, r management.RankedRequest, selec
 		return out, nil
 	}
 	answer := model.generate(ctx, r.Text, hits)
-	if !checked() {
-		return denied()
+	if failure, err := recheck(); err != nil {
+		return failure, err
 	}
 	if answer != "" {
 		out.Answer = answer

@@ -13,6 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Group index lifecycle diagnostics with the same argument layout.
+noinline fn logIndexError(prefix: []const u8, subject: []const u8, reason: []const u8) void {
+    std.log.err("{s}{s} err={s}", .{ prefix, subject, reason });
+}
+
 const storage_engine = @import("../engine_dispatch.zig").implementation;
 const write_stage_profile = @import("../write_stage_profile.zig");
 const snapshot_staging = @import("snapshot_staging.zig");
@@ -6547,6 +6552,8 @@ pub const DB = struct {
         resource_manager: ?*resource_manager_mod.ResourceManager,
     ) !void {
         const async_resources = self.core.asyncResources();
+        if (self.start_index_workers and self.start_independent_maintenance)
+            async_resources.index_manager.vector_block_checkpoint_wake = .{ .ptr = self.local_execution, .notify = wakeSourceCheckpoint };
         // Register the cleanup destination once, before the first job. A
         // retry callback can otherwise read this pair concurrently with a
         // second retirement scheduling another pass.
@@ -32739,6 +32746,7 @@ pub const DB = struct {
             capture_target_sequence,
             cancellation,
             selected_indexes,
+            if (backup_seal_only) @import("native_backup_seal.zig").wal_budget_bytes else null,
         );
         defer generated_checkpoints.deinit();
         const generated_metadata_pin_root = try std.fmt.allocPrint(self.alloc, "{s}/.generated-metadata-pin", .{staging_root});
@@ -32765,7 +32773,10 @@ pub const DB = struct {
             const vector_root = try std.fs.path.join(self.alloc, &.{ staging_root, "source-vectors" });
             defer self.alloc.free(vector_root);
             var remaining_wal = seal.wal_budget_bytes - wal_bytes;
-            vector_bytes = try source.sealQuerySnapshot(io, vector_root, &remaining_wal, cancellation);
+            vector_bytes = source.sealQuerySnapshot(io, vector_root, &remaining_wal, cancellation) catch |err| switch (err) {
+                error.QueryCandidateBudgetExceeded => return if (backup_seal_only) error.BackupSealWalBudgetExceeded else err,
+                else => return err,
+            };
         };
         if (seal_only) {
             if (wal_bytes > seal.wal_budget_bytes) return error.BackupSealWalBudgetExceeded;
@@ -36046,7 +36057,7 @@ pub const DB = struct {
         }
         const schema_version = self.core.schema.?.version;
         self.core.persistCatalogIndexState(.building) catch |err| {
-            std.log.err("failed to persist schema index building state path={s} err={s}", .{ self.core.path, @errorName(err) });
+            logIndexError("failed to persist schema index building state path=", self.core.path, @errorName(err));
         };
         self.core.unlockApply();
 
@@ -36055,7 +36066,7 @@ pub const DB = struct {
             defer self.core.unlockApply();
             if (self.core.schema != null and self.core.schema.?.version == schema_version) {
                 self.core.persistCatalogIndexState(.failed) catch |state_err| {
-                    std.log.err("failed to persist schema index failure path={s} err={s}", .{ self.core.path, @errorName(state_err) });
+                    logIndexError("failed to persist schema index failure path=", self.core.path, @errorName(state_err));
                 };
             }
             // The schema is durable and reads remain available. Treat the
@@ -36068,7 +36079,7 @@ pub const DB = struct {
         defer self.core.unlockApply();
         if (self.core.schema != null and self.core.schema.?.version == schema_version) {
             self.core.persistCatalogIndexState(.ready) catch |err| {
-                std.log.err("schema indexes ready but catalog state persistence failed path={s} err={s}", .{ self.core.path, @errorName(err) });
+                logIndexError("schema indexes ready but catalog state persistence failed path=", self.core.path, @errorName(err));
             };
         }
     }
@@ -40049,7 +40060,10 @@ pub const DB = struct {
             writes: std.ArrayList(types.GraphEdgeWrite) = .empty,
             deletes: std.ArrayList(types.GraphEdgeDelete) = .empty,
         };
-        var groups: std.StringHashMapUnmanaged(*Group) = .empty;
+        var groups: @import("../../common/string_pointer_map.zig").StringPointerMap(Group) = .empty;
+        // Reserve for likely owners without sizing from unrelated intents.
+        // Other documents still enter the map for duplicate detection.
+        try groups.ensureTotalCapacity(a, @intCast(@min(intents.len, writes.len + deletes.len)));
         for (intents) |*intent| {
             if (intent.prepared_graph_effects != null) return error.InvalidPreparedGraphEffects;
             if (intent.value == null or isMetadataKey(intent.key)) continue;
@@ -40057,7 +40071,7 @@ pub const DB = struct {
             if (entry.found_existing) return error.InvalidPreparedGraphEffects;
             const group = try a.create(Group);
             group.* = .{ .intent = intent };
-            entry.value_ptr.* = group;
+            entry.set(group);
         }
         var bindings: std.StringHashMapUnmanaged(effects.Index) = .empty;
         inline for (.{ writes, deletes }) |operations| for (operations) |operation| {
@@ -40088,7 +40102,7 @@ pub const DB = struct {
         };
         var iterator = groups.iterator();
         while (iterator.next()) |entry| {
-            const group = entry.value_ptr.*;
+            const group = entry.value;
             if (group.writes.items.len == 0 and group.deletes.items.len == 0) continue;
             const indexes = try a.alloc(effects.Index, group.indexes.count());
             var index_iterator = group.indexes.valueIterator();
@@ -40106,8 +40120,8 @@ pub const DB = struct {
                 narrow.indexes = definitions;
                 break :selected narrow;
             } else null;
-            const prepared: effects.Effects = .{ .admission = selected_admission, .owner = entry.key_ptr.*, .indexes = indexes, .writes = group.writes.items, .deletes = group.deletes.items };
-            group.intent.prepared_graph_effects = try prepared.encode(alloc, entry.key_ptr.*);
+            const prepared: effects.Effects = .{ .admission = selected_admission, .owner = entry.key, .indexes = indexes, .writes = group.writes.items, .deletes = group.deletes.items };
+            group.intent.prepared_graph_effects = try prepared.encode(alloc, entry.key);
         }
     }
 
@@ -47766,11 +47780,11 @@ pub const DB = struct {
         self.drainManagedIndexAdmissionsUnderStructuralGuard(self.alloc) catch |materialize_err| {
             // The primary-store marker remains authoritative and startup will
             // retry projection into the repair scheduler.
-            std.log.err("committed index activation marker remains pending index={s} err={s}", .{ cfg.name, @errorName(materialize_err) });
+            logIndexError("committed index activation marker remains pending index=", cfg.name, @errorName(materialize_err));
             return null;
         };
         const repair_id = self.indexRepairIdForIndex(self.alloc, cfg.name) catch |lookup_err| {
-            std.log.err("committed index activation repair lookup failed index={s} err={s}", .{ cfg.name, @errorName(lookup_err) });
+            logIndexError("committed index activation repair lookup failed index=", cfg.name, @errorName(lookup_err));
             return null;
         };
         return repair_id;
@@ -47898,7 +47912,7 @@ pub const DB = struct {
         var enrichment_restarted = false;
         errdefer if (restart_enrichment and !enrichment_restarted) {
             self.restartEnrichmentAfterStructuralMutation("failed index creation", cfg.name) catch |restart_err| {
-                std.log.err("failed to restore enrichment runtime after index creation error index={s} err={s}", .{ cfg.name, @errorName(restart_err) });
+                logIndexError("failed to restore enrichment runtime after index creation error index=", cfg.name, @errorName(restart_err));
             };
         };
         if (replaces == null and cfg.kind == .graph and admission_mode == .managed) {
@@ -50709,7 +50723,7 @@ pub const DB = struct {
         const restart_enrichment = self.quiesceEnrichmentForStructuralMutation();
         const removed = self.deleteIndexWhileQuiescedForReconciliation(name, context) catch |delete_err| {
             if (restart_enrichment) self.restartEnrichmentAfterStructuralMutation("failed index deletion", name) catch |restart_err| {
-                std.log.err("failed to restore enrichment runtime after index deletion error index={s} err={s}", .{ name, @errorName(restart_err) });
+                logIndexError("failed to restore enrichment runtime after index deletion error index=", name, @errorName(restart_err));
             };
             return delete_err;
         };
@@ -50727,7 +50741,7 @@ pub const DB = struct {
         // supervised availability fault, not a reason to report that the
         // durable deletion failed.
         if (restart_enrichment) self.restartEnrichmentAfterStructuralMutation("index deletion", name) catch |restart_err| {
-            std.log.err("failed to restart enrichment runtime after committed index deletion index={s} err={s}", .{ name, @errorName(restart_err) });
+            logIndexError("failed to restart enrichment runtime after committed index deletion index=", name, @errorName(restart_err));
         };
         return removed;
     }
@@ -51990,6 +52004,20 @@ pub const DB = struct {
             .source_checkpoint => {
                 if (independentSourceRecoveryCancelled(self)) return false;
                 if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
+                if (self.core.index_manager.vectorBlockCheckpointPending() and !independentSourceRecoveryCancelled(self)) {
+                    const previous = self.core.index_manager.vector_block_publication_revision.load(.acquire);
+                    defer DB.refreshPublishedVectors(self.async_context, previous);
+                    var lease = self.tryAcquireIndexCatalogReadLease() orelse return false;
+                    defer lease.release();
+                    _ = try self.core.index_manager.checkpointVectorBlockWalOnline(.{
+                        .ptr = self,
+                        .is_cancelled_fn = struct {
+                            fn cancelled(raw: *const anyopaque) bool {
+                                return independentSourceRecoveryCancelled(@constCast(raw));
+                            }
+                        }.cancelled,
+                    });
+                }
                 return false;
             },
             .source_consolidation => {
@@ -52092,7 +52120,8 @@ pub const DB = struct {
             .columns = self.relational_column_maintenance.pending.load(.acquire) and !self.relational_column_maintenance.backing_off.load(.acquire),
             .row_heap = self.core.store.row_heap_collection_pending.load(.acquire),
             .scan_pause_ns = if (source) |value| value.activeScanPauseNs() else null,
-            .background_checkpoint = if (source) |value| !independentSourceRecoveryCancelled(self) and value.checkpointPending() else false,
+            .background_checkpoint = !independentSourceRecoveryCancelled(self) and
+                (self.core.index_manager.vectorBlockCheckpointPending() or (if (source) |value| value.checkpointPending() else false)),
         };
     }
 
@@ -73221,7 +73250,7 @@ pub const DB = struct {
             for (reader.peers) |*peer| {
                 const other = peer.source.?.selected_field orelse break;
                 if (!std.mem.eql(u8, field, other)) break;
-            } else result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+            } else result.read_projection = try @import("../../common/full_text_projection.zig").encode(result.alloc, field);
         }
         try externalizeSearchResultArtifactIds(a, &result);
         try statement.validateCurrent();
@@ -85415,7 +85444,7 @@ const shouldDeferBacklogPressureForExternalDenseBulk = local_mutation.shouldDefe
 fn runDerivedUntilContext(ctx: *const BatchExecutionContext, sequence: u64) !void {
     if (sequence == 0) return;
     if (!ctx.executor.hasWorkers()) {
-        try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
+        try replayPendingDerivedBatchesContext(ctx, sequence, &.{}, .visibility);
         return;
     }
     ctx.executor.notifySequence(sequence);
@@ -85424,7 +85453,7 @@ fn runDerivedUntilContext(ctx: *const BatchExecutionContext, sequence: u64) !voi
 
 fn runDerivedUntilTargetsContext(ctx: *const BatchExecutionContext, sequence: u64, index_names: []const []const u8) !void {
     if (sequence == 0 or index_names.len == 0) return;
-    if (!ctx.executor.hasWorkers()) return replayPendingDerivedBatchesContext(ctx, sequence, index_names);
+    if (!ctx.executor.hasWorkers()) return replayPendingDerivedBatchesContext(ctx, sequence, index_names, .visibility);
     ctx.executor.notifyIndexes(sequence, index_names);
     try ctx.executor.waitForIndexes(sequence, index_names);
 }
@@ -87725,7 +87754,7 @@ fn publishCallerTextCut(ctx: *AsyncContext, name: []const u8, sequence: u64) voi
     if (DB.refreshTextCut(ctx, name, sequence) == .busy) _ = DB.refreshTextCut(ctx, name, sequence);
 }
 
-fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8) !void {
+fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8, policy: ReplayPublicationPolicy) !void {
     try enforcePortableRuntimeGateOptional(ctx.portable_runtime_activation_pending);
     var lease = try ctx.executor.claimCallerReplay(.{});
     defer lease.release();
@@ -87773,7 +87802,7 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
                 _ = try ctx.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
             }
             saw_entries = saw_entries or stats.scanned_entries > 0;
-            const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, .visibility) catch |err| {
+            const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, policy) catch |err| {
                 try abortReplayCaptureContext(&replay_ctx, index_ref);
                 return err;
             };
@@ -87914,7 +87943,12 @@ fn projectCommittedPrefix(ctx: *const BatchExecutionContext, sequence: u64, defe
         ctx.executor.forceSequence(sequence);
     } else if (!defer_projection) {
         if (ctx.async_context) |owner| if (owner.restore_drain_owns_projection.load(.acquire)) return;
-        try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
+        // The producer already committed. A chunk can precede the embedding
+        // that proves dense coverage. Returning a visibility retry here would
+        // republish that chunk forever before the embedder gets to run.
+        // Publish only the proven prefix and leave the suffix for the next
+        // producer or the caller's strict visibility barrier.
+        try replayPendingDerivedBatchesContext(ctx, sequence, &.{}, .maintenance);
     }
 }
 
@@ -134447,13 +134481,29 @@ test "source vector table reuses unchanged enrichment source hash" {
 }
 
 test "source vector table rejects delayed enrichment after source update deletion or recreation" {
-    const alloc = std.testing.allocator;
+    // Twelve independent DB lifetimes. Keep leak and ownership checks
+    // without collecting a stack trace on each allocation in every case.
+    var fixture: @import("../test_allocator.zig").TestAllocator = .{};
+    defer fixture.deinit();
+    const alloc = fixture.allocator();
     const Mutation = enum { update, delete, recreate };
     const Provider = struct {
         db: ?*DB = null,
         mutation: Mutation,
         changed: bool = false,
         calls: usize = 0,
+        expires: i128 = 0,
+
+        fn expired(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return platform_time.monotonicNs() >= self.expires;
+        }
+
+        fn embedControlled(ptr: *anyopaque, allocator: Allocator, name: []const u8, text: []const u8, dims: u32, context: @import("antfly_inference_execution_context").RequestContext) ![]f32 {
+            try context.check();
+            return embed(ptr, allocator, name, text, dims);
+        }
+
         fn embed(ptr: *anyopaque, allocator: Allocator, _: []const u8, text: []const u8, dims: u32) ![]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -134485,8 +134535,19 @@ test "source vector table rejects delayed enrichment after source update deletio
                 var provider = Provider{ .mutation = mutation };
                 var db = try DB.open(alloc, std.mem.span(path), .{
                     .table_storage = settings,
+                    // The provider creates the interleaving. An independent
+                    // worker would race the caller for the same replay capture.
                     .start_index_workers = false,
-                    .enrichment = .{ .owner_id = "fenced-provider", .dense_embedder = .{ .ptr = &provider, .dense_embed_fn = Provider.embed } },
+                    .start_optional_runtime_workers = false,
+                    .enrichment = .{
+                        .owner_id = "fenced-provider",
+                        .dense_embedder = .{
+                            .ptr = &provider,
+                            .dense_embed_fn = Provider.embed,
+                            .dense_embed_with_context_fn = Provider.embedControlled,
+                            .foreground_bounded = true,
+                        },
+                    },
                 });
                 defer db.close();
                 provider.db = &db;
@@ -134496,7 +134557,16 @@ test "source vector table rejects delayed enrichment after source update deletio
                     .config_json = if (chunked) "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"chunk_name\":\"body_chunks_v1\",\"chunk_size\":64,\"chunk_overlap\":0,\"embedding_name\":\"body_dense_v1\"}}" else "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense_v1\"}}",
                 });
                 try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"old source\"}" }}, .sync_level = .write });
-                try db.runUntilIdle();
+                // A replay loop should fail at the offending case, even if
+                // every pass appears to make progress by writing a new chunk.
+                provider.expires = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+                db.runUntilIdleWithReplayDrainOptions(.{
+                    .wait_for_enrichment_retries = true,
+                    .cancellation = .{ .ptr = &provider, .is_cancelled_fn = Provider.expired },
+                }) catch |err| {
+                    std.debug.print("delayed enrichment chunked={} storage={s} mutation={s}\n", .{ chunked, @tagName(settings.dense_embeddings), @tagName(mutation) });
+                    return err;
+                };
                 try std.testing.expect(provider.changed);
                 if (db.core.index_manager.densePostingWalAuthoritativeByName("dv_v1")) {
                     const covered = db.core.index_manager.denseIndex("dv_v1").?.index.experimentalPostingDurableAppliedSequence().?;
@@ -212075,6 +212145,25 @@ test "source vector sealed backup retains exact payloads across writes and porta
     defer source.close();
     try source.addIndex(.{ .name = "model", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}" });
     try source.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"text\":\"before\",\"_embeddings\":{\"model\":[1,0,0]}}" }}, .sync_level = .full_index });
+    // Exercise the actual pin and hardlink paths with an exhausted
+    // aggregate copy budget. A later cohort must still open these files.
+    {
+        const pin_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/zero-budget-pin", .{tmp.sub_path});
+        defer a.free(pin_root);
+        const sealed = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/zero-budget-indexes", .{tmp.sub_path});
+        defer a.free(sealed);
+        var checkpoints = try source.core.index_manager.pinSelectedNativeBackupCheckpoints(
+            std.testing.io,
+            pin_root,
+            source.core.nextDerivedSequence(),
+            .none,
+            null,
+            0,
+        );
+        defer checkpoints.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try checkpoints.walPrefixBytes());
+        try std.testing.expect(try checkpoints.seal(std.testing.io, sealed, .none, 0) > 0);
+    }
     const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc", "model");
     defer a.free(key);
     // Retention must not depend on fitting a still-active vector WAL into
@@ -221276,6 +221365,16 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     const reverse_identity = db.core.index_manager.coverageIdentityForIndex("derived_edges").?;
     try std.testing.expectError(error.Forbidden, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, scoped.recorded_context_audience));
     edge_request.artifact_scope.?.audience.allowed_source_ids = recorded_tables.value;
+    {
+        // Simulate a replay in progress. Only authorized reads may observe
+        // contention, and both directions must recover once replay releases.
+        const graph_entry = db.core.graphIndex("derived_edges").?;
+        try std.testing.expect(graph_entry.apply_mutex.tryLock());
+        defer graph_entry.apply_mutex.unlock();
+        try std.testing.expectError(error.ReadUnavailable, db.graphEdgesForInternalRead(alloc, edge_request));
+        try std.testing.expectError(error.ReadUnavailable, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, edge_request.artifact_scope.?.audience));
+        try std.testing.expectError(error.Forbidden, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, scoped.recorded_context_audience));
+    }
     const reverse = try db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, edge_request.artifact_scope.?.audience);
     defer reverse.deinit(alloc);
     try std.testing.expectEqualSlices(bool, &.{false}, reverse.has_incoming);

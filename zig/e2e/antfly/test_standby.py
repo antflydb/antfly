@@ -942,7 +942,7 @@ class HACluster:
 def _standby_storage(request):
     if os.environ.get(
         "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"
-    ) != "1" or request.node.name not in (
+    ) != "1" or request.node.originalname not in (
         "test_standby_promotion_preserves_context_vectors",
         "test_released_plaintext_standby_verifier_upgrade",
         "test_standby_promotion_preserves_artifact_source_access",
@@ -3115,10 +3115,18 @@ def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkey
     assert api.lookup_key("docs", "old") == rows["old"]
 
 
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
 def test_released_plaintext_standby_verifier_upgrade(
-    pinned_plaintext_writer, ha_cluster, monkeypatch
+    pinned_plaintext_writer, ha_cluster, monkeypatch, storage_mode
 ):
-    """Open an actual pre-enrollment seed, then recover its upgraded successor."""
+    """Recover the released seed, then replay and promote its enrolled successor."""
+    from dataclasses import replace
+
+    from encryption_qualification import Workload
+    from standby_migration import _assert_index, _assert_rows
+    from standby_qualification import _standby_rows
+    from test_replication_conformance import _promote_applied_standby
+
     cluster = ha_cluster
     if not cluster.verifier_volume:
         pytest.skip("requires two disposable encrypted volumes")
@@ -3127,11 +3135,15 @@ def test_released_plaintext_standby_verifier_upgrade(
     current = primary.binary
     primary.binary = pinned_plaintext_writer
     primary.start()
-    table = "historical"
-    row = {"body": os.urandom(32).hex()}
-    primary.create_table(table)
-    primary.batch_write(table, {"old": row})
-    assert primary.lookup_key(table, "old") == row
+    workload = Workload(storage_mode, table="historical")
+    table = workload.table
+    primary.create_table(
+        table,
+        schema=workload.definition().get("schema"),
+        storage={"dense_embeddings": "primary_lsm"},
+    )
+    primary.batch_write(table, workload.rows)
+    _assert_rows(primary, workload)
     binding = {
         "topology_id": "released",
         "topology_generation": 1,
@@ -3188,26 +3200,68 @@ def test_released_plaintext_standby_verifier_upgrade(
     historical = HACluster(current, workspace=cluster.root)
     try:
         _start_captured_standby(historical, old, "released-seed", binding, offline=True)
-        assert _wait_for_standby_lookup(historical, table, "old") == row
+        _standby_rows(historical, workload)
     finally:
         historical.close()
 
+    if storage_mode == "relational":
+        # v0.3 HA rejects POST /rows/query. Prove the released writer built
+        # the physical by_body index on a cold standalone maintenance open.
+        primary.start(standalone_setup=True)
+        _assert_index(primary, workload)
+        primary.stop()
+
     primary.binary = current
     primary.start(standalone_setup=True)
-    assert primary.lookup_key(table, "old") == row
+    _assert_rows(primary, workload)
+    if storage_mode == "relational":
+        _assert_index(primary, workload)
     primary.stop()
     identity = _standby_verifier(primary)
     assert identity["pq_key_id"]
+    # Preserve a candidate write in the seed as well as a later RemoteApply
+    # write. Bind the original public enrollment across the HA restart.
     primary.start()
-    assert primary.lookup_key(table, "old") == row
-    added = {"body": os.urandom(32).hex()}
-    primary.batch_write(table, {"new": added})
+    primary.batch_write(table, {"upgraded": workload.later})
+    workload = Workload(
+        storage_mode, table=table, rows=workload.rows | {"upgraded": workload.later}
+    )
+    _assert_rows(primary, workload)
     successor = dict(binding, target_pvc_uid="standby-after-upgrade")
     upgraded = capture("upgraded-seed", successor)
     repaired = _recover_captured_verifiers(cluster, upgraded)
-    _start_captured_standby(cluster, repaired, "upgraded-seed", successor)
-    assert _wait_for_standby_lookup(cluster, table, "old") == row
-    assert _wait_for_standby_lookup(cluster, table, "new") == added
+    seed_lsn = _start_captured_standby(cluster, repaired, "upgraded-seed", successor)
+    # Enroll the first standby before requiring its RemoteApply ACK.
+    # A schema replay at primary startup can itself require that ACK, so
+    # waiting for the first client write to seed the slot would deadlock.
+    _wait_for_primary_slot_applied(cluster, "standby-a", seed_lsn)
+    primary.stop()
+    assert _standby_verifier(primary) == identity
+    cluster.configure_table_identity(shard_id=0, table_id=0)
+    primary.start()
+    resumed = max(seed_lsn, _primary_lsn(cluster))
+    _wait_for_standby_applied(cluster, resumed, require_live_replication=True)
+    _wait_for_primary_slot_applied(cluster, "standby-a", resumed)
+    _assert_rows(primary, workload)
+    _standby_rows(cluster, workload)
+    change = {"later": workload.later}
+    lsn, _ = _write_and_wait_for_standby_durability(cluster, table, change)
+    assert lsn > resumed
+    policy = primary.admin_get(
+        "/primary/status",
+        sync_mode="remote_apply",
+        sync_selection="first",
+        sync_required=1,
+        sync_standby=["standby-a"],
+    )["snapshot"]["durability"]
+    assert policy["status"] == "satisfied" and policy["mode"] == "remote_apply"
+    assert policy["progress_lsn"] >= lsn and policy["satisfied_count"] == 1
+    _standby_rows(cluster, workload, include_later=True)
+    _promote_applied_standby(cluster, table)
+    promoted = replace(workload, rows=workload.rows | change)
+    _assert_rows(cluster.standby, promoted)
+    if storage_mode == "relational":
+        _assert_index(cluster.standby, promoted, hot_standby=True)
     assert file_sha256(checkpoint).hex() == artifact["sha256"]
 
 

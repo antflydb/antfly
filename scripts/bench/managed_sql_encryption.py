@@ -114,6 +114,60 @@ def cases(count, width):
         [[str(width), str(count)]],
         count,
     )
+    # Both aggregates share one public filter. The owner opens the
+    # private value once per matching row even when both inputs need it.
+    yield Case(
+        "aggregate_filter",
+        "SELECT count(notes) FILTER (WHERE visits=$1), "
+        "sum(octet_length(notes)) FILTER (WHERE visits=$1) FROM reports",
+        [[str(len(matches)), str(len(matches) * width)]],
+        len(matches),
+        (3,),
+    )
+    yield Case(
+        "aggregate_case",
+        "SELECT count(CASE WHEN visits=$1 THEN notes END), "
+        "sum(CASE WHEN visits=$1 THEN octet_length(notes) END) FROM reports",
+        [[str(len(matches)), str(len(matches) * width)]],
+        len(matches),
+        (3,),
+    )
+    yield Case(
+        "aggregate_intersection",
+        "SELECT count(notes) FILTER (WHERE visits=$1), "
+        "sum(octet_length(notes)) FILTER (WHERE visits=$1) FROM reports "
+        "WHERE visits >= $2",
+        [[str(len(matches)), str(len(matches) * width)]],
+        len(matches),
+        (3, 2),
+    )
+    # The public equalities name the same input with different parameters.
+    # Both can match independently, but no row can contribute to the count.
+    yield Case(
+        "aggregate_disjoint",
+        "SELECT count(notes) FILTER (WHERE visits=$1) FROM reports WHERE visits=$2",
+        [["0"]],
+        0,
+        (3, 5),
+    )
+    yield Case(
+        "aggregate_miss",
+        "SELECT count(notes) FILTER (WHERE visits=$1) FROM reports",
+        [["0"]],
+        0,
+        (128,),
+    )
+    # COUNT(*) needs the shared producer's cardinality even when it
+    # requests none of its output columns.
+    yield Case(
+        "shared_count",
+        "WITH q AS MATERIALIZED (SELECT visits,octet_length(notes) AS n "
+        "FROM reports) SELECT count(*) FROM q",
+        [[str(count)]],
+        0,
+        rows_per_arm=count,
+        shared_input=True,
+    )
     # Both arms require the same grant even when the outer projection
     # discards the protected expression. Demand follows positions across
     # the set, so the second arm deliberately uses different names.

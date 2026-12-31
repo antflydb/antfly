@@ -36,8 +36,33 @@ import (
 // skip negative point reads. If it fills, fall back to per-page lookups.
 // Repeat the scan after the publication walk, including both empty ranges.
 type reviewHeads struct {
-	keys   map[string]string
-	digest string
+	trustedAI map[string]bool
+	keys      map[string]string
+	digest    string
+}
+
+// This range is deliberately separate from fragment and human decision
+// heads. Older readers can still verify the original correction receipt.
+func aiVerificationKey(scope, key string) string { return scope + "ai:" + key }
+
+func trustedAIReviewers() (map[string]bool, error) {
+	raw := os.Getenv("GREPSTEIN_TRUSTED_AI_REVIEWERS")
+	if raw == "" {
+		return nil, nil
+	}
+	var names []string
+	invalid := errors.New("invalid GREPSTEIN_TRUSTED_AI_REVIEWERS, expected distinct reviewer names")
+	if json.Unmarshal([]byte(raw), &names) != nil || names == nil {
+		return nil, invalid
+	}
+	trusted := make(map[string]bool, len(names))
+	for _, name := range names {
+		if !validReviewerName(name) || trusted[name] {
+			return nil, invalid
+		}
+		trusted[name] = true
+	}
+	return trusted, nil
 }
 
 func reviewLocation(tableURL string) (table, ledger, scope string, err error) {
@@ -55,13 +80,21 @@ func scanReviewHeads(ctx context.Context, client *http.Client, tableURL string, 
 	if err != nil {
 		return nil, err
 	}
-	heads := new(reviewHeads)
+	trusted, err := trustedAIReviewers()
+	if err != nil {
+		return nil, err
+	}
+	heads := &reviewHeads{trustedAI: trusted}
 	if retain {
 		heads.keys = make(map[string]string)
 	}
 	digest := sha256.New()
 	const limit = 256
-	for _, prefix := range []string{scope + "head:", verificationKey(scope, "", correctedUnits)} {
+	prefixes := []string{scope + "head:", verificationKey(scope, "", correctedUnits)}
+	if len(trusted) > 0 {
+		prefixes = append(prefixes, aiVerificationKey(scope, ""))
+	}
+	for _, prefix := range prefixes {
 		from := prefix
 		for {
 			body := map[string]any{"from": from, "to": strings.TrimSuffix(prefix, ":") + ";", "exclusive_to": true, "fields": []string{"event"}, "limit": limit}
@@ -122,7 +155,7 @@ func (h *reviewHeads) recheck(ctx context.Context, client *http.Client, tableURL
 	if err != nil {
 		return err
 	}
-	if current.digest != h.digest {
+	if current.digest != h.digest || !reflect.DeepEqual(current.trustedAI, h.trustedAI) {
 		return errors.New("review decisions changed during qualification")
 	}
 	return nil

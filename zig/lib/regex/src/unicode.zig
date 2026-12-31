@@ -14,7 +14,10 @@
 // limitations under the License.
 
 const std = @import("std");
+const root = @import("root");
+const shared_tables = @hasDecl(root, "antfly_tables") and root.antfly_tables != null;
 const data = @import("unicode_data.zig");
+
 pub const Range = data.Range;
 pub fn property(raw: []const u8) ?[]const Range {
     var name: [128]u8 = undefined;
@@ -57,11 +60,12 @@ pub fn property(raw: []const u8) ?[]const Range {
         n += 1;
     }
     var lo: usize = 0;
-    var hi: usize = data.properties.len;
+    const properties_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.properties.get(data.Property) else &data.properties;
+    var hi: usize = properties_table.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        switch (std.mem.order(u8, name[0..n], data.properties[mid].name)) {
-            .eq => return data.properties[mid].ranges,
+        switch (std.mem.order(u8, name[0..n], properties_table[mid].name)) {
+            .eq => return properties_table[mid].ranges,
             .lt => hi = mid,
             .gt => lo = mid + 1,
         }
@@ -79,10 +83,11 @@ pub fn contains(ranges: []const Range, cp: u32) bool {
 }
 pub fn fold(cp: u32) u32 {
     var lo: usize = 0;
-    var hi: usize = data.folds.len;
+    const folds_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.folds.get(data.Fold) else &data.folds;
+    var hi: usize = folds_table.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (cp < data.folds[mid].from) hi = mid else if (cp > data.folds[mid].from) lo = mid + 1 else return data.folds[mid].to;
+        if (cp < folds_table[mid].from) hi = mid else if (cp > folds_table[mid].from) lo = mid + 1 else return folds_table[mid].to;
     }
     return cp;
 }
@@ -91,14 +96,15 @@ pub fn equivalents(cp: u32, out: *[5]u32) []const u32 {
     out[0] = canonical;
     var count: usize = 1;
     var lo: usize = 0;
-    var hi: usize = data.reverse_folds.len;
+    const reverse_folds_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.reverse_folds.get(data.Fold) else &data.reverse_folds;
+    var hi: usize = reverse_folds_table.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (data.reverse_folds[mid].from < canonical) lo = mid + 1 else hi = mid;
+        if (reverse_folds_table[mid].from < canonical) lo = mid + 1 else hi = mid;
     }
-    while (lo < data.reverse_folds.len and data.reverse_folds[lo].from == canonical) : (lo += 1) {
+    while (lo < reverse_folds_table.len and reverse_folds_table[lo].from == canonical) : (lo += 1) {
         std.debug.assert(count < out.len);
-        out[count] = data.reverse_folds[lo].to;
+        out[count] = reverse_folds_table[lo].to;
         count += 1;
     }
     return out[0..count];
@@ -123,16 +129,21 @@ pub fn previous(text: []const u8, pos: usize, utf8: bool) u32 {
     return if (start + d.len == pos) d.cp else 0x110000;
 }
 
-const pcre_word_sets = [_][]const Range{ property("L").?, property("N").?, property("Mn").?, property("Pc").? };
+// Resolve the common PCRE categories once, in the table owner.
+pub const categories = [_][]const Range{ property("L").?, property("N").?, property("Mn").?, property("Pc").?, property("Nd").? };
+
+inline fn commonCategories() *const [5][]const Range {
+    return if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.categories.get([]const Range) else &categories;
+}
+
 pub fn pcreWord(cp: u32) bool {
     if (cp < 128) return std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_';
-    for (pcre_word_sets) |ranges| if (contains(ranges, cp)) return true;
+    for (commonCategories()[0..4]) |ranges| if (contains(ranges, cp)) return true;
     return false;
 }
 
 /// UTS #39 script intersection, including East Asian virtual scripts and one
 /// decimal-digit set. Tables are compact interval/palette data shared by workers.
-const script_digits = property("Nd").?;
 pub fn scriptRun(text: []const u8, utf8: bool) bool {
     if (text.len == 0) return true;
     if (decode(text, 0, utf8).len == text.len) return true;
@@ -173,7 +184,7 @@ pub fn scriptRun(text: []const u8, utf8: bool) bool {
             at += decoded.len;
             continue;
         }
-        const decimal = script_digits;
+        const decimal = commonCategories()[4];
         var lo: usize = 0;
         var hi = decimal.len;
         while (lo < hi) {

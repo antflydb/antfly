@@ -25,11 +25,51 @@ import pytest
 from recovery.quepaxa_journals import (
     TRANSFER_NAMES,
     check_result_journals,
+    confirmed_learner_progress,
     resolve_generation,
     transfer_member,
 )
 from recovery.replica_directories import Directory
 from recovery.retained_inventory import directory_envelope_members
+
+
+def test_confirmed_learner_progress_matches_native_writer():
+    # The native test in quepaxa/handoff_client.zig writes and syncs this
+    # exact marker through SnapshotResume.save before hashing the file.
+    marker = confirmed_learner_progress(bytes([4]) * 32, 11, bytes([5]) * 32, 4096)
+    assert len(marker) == 120
+    assert hashlib.sha256(marker).hexdigest() == (
+        "42a7e3ad0cfca828c060fe6055987e652fbb925f97423870fd4323a960743dc8"
+    )
+
+
+def test_confirmed_learner_progress_accepts_native_handoff_limit():
+    size = 16 << 30
+    marker = confirmed_learner_progress(bytes([4]) * 32, 11, bytes([5]) * 32, size)
+    assert struct.unpack_from("<QQ", marker, 72) == (size, size)
+
+
+@pytest.mark.parametrize(
+    ("slot", "invalid"),
+    [
+        (0, bytes(32)),
+        (0, b"a" * 31),
+        (1, True),
+        (1, 0),
+        (1, 2**64),
+        (2, b"b" * 33),
+        (2, bytes(32)),
+        (3, 120),
+        (3, (16 << 30) + 1),
+        (3, 2**64),
+        (3, 128.0),
+    ],
+)
+def test_confirmed_learner_progress_requires_complete_cut(slot, invalid):
+    arguments = [bytes([4]) * 32, 11, bytes([5]) * 32, 4096]
+    arguments[slot] = invalid
+    with pytest.raises(ValueError, match="learner confirmation"):
+        confirmed_learner_progress(*arguments)
 
 
 def test_voter_transfer_names_match_native_storage():

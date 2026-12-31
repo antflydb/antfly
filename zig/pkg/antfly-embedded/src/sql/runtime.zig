@@ -1410,8 +1410,21 @@ pub const Context = struct {
             // Scalar lowering can fold a direct public conjunct into the
             // residual (for instance, status = $1 AND _id IN (...)). Serve
             // it through the same typed access path as a joined scan.
-            if (!conditions_out.complete and !conditions_out.empty and predicate != null)
-                try self.bindManagedConjuncts(table_def, &conditions_out);
+            if (!conditions_out.complete and !conditions_out.empty and predicate != null) {
+                try self.bindManagedConjuncts(table_def, &conditions_out, .where_clause);
+            } else if (!conditions_out.empty and self.binding.relation == null) {
+                // A common FILTER may narrow a scan only when WHERE is
+                // already a complete public restriction. A residual can
+                // need private values, raise errors or have effects even on
+                // rows that contribute to no reducer. Keep both SQL programs.
+                if (self.binding.aggregate) |bound| {
+                    const covered = if (bound.input.predicate) |*where|
+                        predicate != null and conditions_out.complete and !where.externalEffects()
+                    else
+                        predicate == null;
+                    if (covered) try self.bindManagedConjuncts(table_def, &conditions_out, .aggregate_filter);
+                }
+            }
             // Intersect point and range restrictions before requesting a
             // shard grant. Binding and column authorization already ran.
             var check = conditions_out;
@@ -1444,8 +1457,12 @@ pub const Context = struct {
         return conditions_out;
     }
 
-    fn bindManagedConjuncts(self: Context, table: catalog.Table, output: *BoundPredicates) !void {
-        const program = if (self.binding.scalars.predicate) |*predicate| predicate else return;
+    fn bindManagedConjuncts(self: Context, table: catalog.Table, output: *BoundPredicates, source: enum { where_clause, aggregate_filter }) !void {
+        const input_filter = if (source == .aggregate_filter)
+            self.binding.aggregate.?.commonInputFilter() orelse return
+        else
+            null;
+        const program = if (input_filter) |*guard| guard else if (self.binding.scalars.predicate) |*predicate| predicate else return;
         const access = @import("index_access.zig");
         // Only an interval can benefit from this proof. A point already
         // has a hard bound and sparse keys must keep their full residual.
@@ -1461,6 +1478,13 @@ pub const Context = struct {
             .checkpoint = expressionAccessCheckpoint,
             .clock_values = self.backend.clock_values,
         });
+        if (source == .aggregate_filter) {
+            // This optimization only accepts a total public condition.
+            // Private, expression-only and partially represented filters
+            // stay entirely in SQL. Never infer an interval from a filter.
+            if (!facts.complete_public_conditions or facts.primary_interval or facts.conditions.len > 256 -| output.terms.items.len) return;
+            for (facts.conditions) |condition| if ((try table.column(condition.column)).read_type_guard) return;
+        }
         // Use exactly the endpoints and conditions proven by the typed
         // program for this invocation. AST hints may describe a wider span
         // or omit repeated comparisons. Keep evaluating the SQL residual.
@@ -1473,7 +1497,10 @@ pub const Context = struct {
             }
             output.terms.clearRetainingCapacity();
         }
-        const existing = output.terms.items.len;
+        // AST and scalar copies of WHERE share their operands. An
+        // aggregate filter has its own parameters, even for the same
+        // column and comparison, and must intersect the existing terms.
+        const existing = if (source == .where_clause) output.terms.items.len else 0;
         additional: for (facts.conditions) |condition| {
             if (output.terms.items.len >= 256) break;
             const column = try table.column(condition.column);
@@ -7954,6 +7981,123 @@ test "SQL managed direct candidates require an exact public interval for each in
             defer result.deinit();
             try std.testing.expect(fixture.scanned);
         }
+    }
+}
+
+test "SQL managed direct candidates require a common public filter on every global aggregate" {
+    const t = std.testing;
+    const Fixture = struct {
+        expected: ?i64,
+        restriction: ?struct { op: catalog.Condition.Op, value: i64 } = null,
+        scanned: bool = false,
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, name: ast.Name, _: catalog.Action) !catalog.Table {
+            return .{
+                .id = 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .storage_mode = .relational,
+                .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .managed_private_columns = &.{"amount"},
+                .managed_private_projections = &.{"amount"},
+                .columns = &.{
+                    .{ .name = "visits", .path = "visits", .type = .integer },
+                    .{ .name = "amount", .path = "amount", .type = .integer },
+                },
+            };
+        }
+        fn scan(raw: *anyopaque, a: std.mem.Allocator, _: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.scanned = true;
+            var terms = request.conditions;
+            if (self.restriction) |restriction| {
+                try t.expect(terms.len != 0);
+                try t.expectEqualStrings("visits", terms[0].column);
+                try t.expectEqual(restriction.op, terms[0].op);
+                try t.expectEqual(restriction.value, terms[0].value.integer);
+                terms = terms[1..];
+            }
+            if (self.expected) |expected| {
+                try t.expectEqual(1, terms.len);
+                try t.expectEqualStrings("visits", terms[0].column);
+                try t.expectEqual(.eq, terms[0].op);
+                try t.expectEqual(expected, terms[0].value.integer);
+            } else try t.expectEqual(0, terms.len);
+            // A fallback scan may return both rows. The FILTER residual
+            // must decide each input even when the hint was admitted.
+            const rows = try a.alloc(catalog.Row, 2);
+            for (rows, [_]i64{ 3, 5 }, [_]i64{ 7, 13 }) |*row, visits, amount| {
+                var object: std.json.ObjectMap = .empty;
+                try object.put(a, "visits", .{ .integer = visits });
+                try object.put(a, "amount", .{ .integer = amount });
+                row.* = .{ .id = if (visits == 3) "a" else "b", .version = 1, .value = .{ .object = object } };
+            }
+            return .{ .rows = rows };
+        }
+        fn checkpoint(_: *anyopaque) !void {}
+        fn run(self: *@This(), sql: []const u8, parameters: []const std.json.Value, expected: []const []const ?[]const u8) !void {
+            const backend: catalog.Backend = .{ .ptr = self, .pinned_statement_snapshot = true, .vtable = &.{ .resolve = resolve, .scan = scan, .mutate = TestBackend.mutate, .checkpoint = checkpoint } };
+            var compiled = try compiler.compile(t.allocator, sql, .{});
+            defer compiled.deinit();
+            var result = try execute(t.allocator, backend, &compiled, parameters, .{});
+            defer result.deinit();
+            try t.expect(self.scanned);
+            try t.expectEqual(expected.len, result.output.rows.len);
+            for (expected, result.output.rows) |wanted, actual| {
+                try t.expectEqual(wanted.len, actual.len);
+                for (wanted, actual) |cell, value_| {
+                    if (cell) |text| try t.expectEqualStrings(text, value_.string) else try t.expect(value_ == .null);
+                }
+            }
+        }
+    };
+    const shared = "SELECT count(amount) FILTER (WHERE visits=$1),sum(amount) FILTER (WHERE visits=$1) FROM reports";
+    for ([_]i64{ 3, 5, 9 }, [_]?[]const u8{ "7", "13", null }) |value_, total| {
+        var fixture: Fixture = .{ .expected = value_ };
+        try fixture.run(shared, &.{.{ .integer = value_ }}, &.{&.{ if (total == null) "0" else "1", total }});
+    }
+    {
+        var fixture: Fixture = .{ .expected = 3, .restriction = .{ .op = .gte, .value = 2 } };
+        try fixture.run(shared ++ " WHERE visits >= $2", &.{ .{ .integer = 3 }, .{ .integer = 2 } }, &.{&.{ "1", "7" }});
+    }
+    {
+        // The two equalities bind independent parameters. Neither can
+        // replace the other, even if the current values happen to match.
+        for ([_]i64{ 3, 5 }) |value_| {
+            var fixture: Fixture = .{ .expected = 3, .restriction = .{ .op = .eq, .value = value_ } };
+            const total: ?[]const u8 = if (value_ == 3) "7" else null;
+            try fixture.run(shared ++ " WHERE visits = $2", &.{ .{ .integer = 3 }, .{ .integer = value_ } }, &.{&.{ if (total == null) "0" else "1", total }});
+        }
+    }
+    {
+        var fixture: Fixture = .{ .expected = null, .restriction = .{ .op = .gte, .value = 2 } };
+        try fixture.run(shared ++ " WHERE visits >= 2 AND amount > 0", &.{.{ .integer = 3 }}, &.{&.{ "1", "7" }});
+    }
+    for ([_][]const u8{
+        "SELECT count(CASE WHEN visits=$1 THEN amount END),sum(CASE WHEN visits=$1 THEN amount ELSE NULL END) FROM reports",
+        "SELECT count(amount) FILTER (WHERE visits=$1),sum(CASE WHEN visits=$1 THEN amount END) FROM reports",
+    }) |sql| {
+        var fixture: Fixture = .{ .expected = 3 };
+        try fixture.run(sql, &.{.{ .integer = 3 }}, &.{&.{ "1", "7" }});
+    }
+    {
+        // Equal parameter values do not make the programs identical.
+        var fixture: Fixture = .{ .expected = null };
+        try fixture.run("SELECT count(*) FILTER (WHERE visits=$1),sum(amount) FILTER (WHERE visits=$2) FROM reports", &.{ .{ .integer = 3 }, .{ .integer = 3 } }, &.{&.{ "1", "7" }});
+    }
+    const Case = struct { sql: []const u8, rows: []const []const ?[]const u8 };
+    for ([_]Case{
+        .{ .sql = "SELECT count(CASE WHEN visits=3 THEN amount ELSE 0 END) FROM reports", .rows = &.{&.{"2"}} },
+        .{ .sql = "SELECT count(CASE WHEN visits=3 THEN amount WHEN visits=5 THEN amount END) FROM reports", .rows = &.{&.{"2"}} },
+        .{ .sql = "SELECT count(CASE WHEN amount=7 THEN visits END) FROM reports", .rows = &.{&.{"1"}} },
+        .{ .sql = "SELECT sum(CASE WHEN visits=3 THEN amount END),count(*) FROM reports", .rows = &.{&.{ "7", "2" }} },
+        .{ .sql = "SELECT count(*) FILTER (WHERE visits=3),sum(amount) FROM reports", .rows = &.{&.{ "1", "20" }} },
+        .{ .sql = "SELECT count(*) FILTER (WHERE visits=3),sum(amount) FILTER (WHERE visits=5) FROM reports", .rows = &.{&.{ "1", "13" }} },
+        .{ .sql = "SELECT count(amount) FILTER (WHERE visits=3) FROM reports GROUP BY visits ORDER BY visits", .rows = &.{ &.{"1"}, &.{"0"} } },
+        .{ .sql = "SELECT sum(amount) FILTER (WHERE visits=3 AND amount>0) FROM reports", .rows = &.{&.{"7"}} },
+        .{ .sql = "SELECT sum(amount) FILTER (WHERE visits=3) FROM reports WHERE amount>0", .rows = &.{&.{"7"}} },
+    }) |case| {
+        var fixture: Fixture = .{ .expected = null };
+        try fixture.run(case.sql, &.{}, case.rows);
     }
 }
 

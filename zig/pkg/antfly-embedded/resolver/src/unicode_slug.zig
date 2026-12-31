@@ -15,7 +15,11 @@
 
 //! Locale-independent NFKC/case-folded Unicode letter and digit slugs.
 const std = @import("std");
-const data = @import("unicode_slug_data.zig");
+const generated = @import("unicode_slug_data.zig");
+const data = switch (@import("builtin").os.tag) {
+    .macos, .linux => @extern(*const generated.Tables, .{ .name = "antfly_unicode_slug_tables_v1", .visibility = .hidden }),
+    else => &generated.tables,
+};
 const Unit = struct {
     cp: u21,
     class: u8,
@@ -51,7 +55,7 @@ fn decompose(a: std.mem.Allocator, units: *std.ArrayListUnmanaged(Unit), cp: u21
     const i = find("cp", &data.mappings, cp);
     if (i < data.mappings.len and data.mappings[i].cp == cp) {
         const mapping = data.mappings[i];
-        for (data.values[mapping.offset..][0..mapping.len]) |value| try appendUnit(a, units, value);
+        for (data.values[mapping.offset..][0..mapping.len]) |value| try appendUnit(a, units, @intCast(value));
     } else try appendUnit(a, units, cp);
 }
 fn compose(left: u21, right: u21) ?u21 {
@@ -61,7 +65,7 @@ fn compose(left: u21, right: u21) ?u21 {
         return left + right - 0x11a7;
     const pair = (@as(u42, left) << 21) | right;
     const i = find("pair", &data.compositions, pair);
-    return if (i < data.compositions.len and data.compositions[i].pair == pair) data.compositions[i].cp else null;
+    return if (i < data.compositions.len and data.compositions[i].pair == pair) @intCast(data.compositions[i].cp) else null;
 }
 fn letterOrDigit(cp: u21) bool {
     const i = find("last", &data.letters_digits, cp);

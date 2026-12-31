@@ -51,6 +51,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pointer_map })).step);
+    inline for (.{ "pkg/antfly-embedded/src/common/full_text_projection.zig", "lib/httpx/src/tls_prefix_root.zig" }) |path| {
+        const unit = b.createModule(.{ .root_source_file = workspace.path(b, path), .target = b.graph.host, .optimize = optimize });
+        const check = b.addTest(.{ .root_module = unit, .filters = &.{ "full text projection", "HTTP ALPN" } });
+        test_step.dependOn(&b.addRunArtifact(check).step);
+    }
     const baseline = b.option(bool, "baseline", "Use reference types and std.json parsing") orelse false;
     const existing = b.option(bool, "existing", "Use reference antfly-json instead of std.json") orelse false;
     const components = b.option(bool, "components", "Isolate SIMD indexing and typed decoding") orelse false;

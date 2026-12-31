@@ -1407,6 +1407,17 @@ reproduce the v0.3.12 layout. The [released job drills](../docs/plans/encryption
 also resumed native and portable jobs admitted by v0.3.10 and v0.3.12
 Raft clusters. Those results belong to the earlier candidate recorded
 there. Rerun `released-restore-jobs` on the package being qualified.
+
+A released Raft worker could reserve fresh tables before the catalog
+tracked document statement timelines. Both the named source connection
+and its location must be present in the retained plan. To complete such
+a job, the coordinator binds a new publication to the committed catalog incarnation
+and the existing plan digest. Metadata verifies the source seals, checks
+both receipts for every shard and derives the destination timeline
+requirements from the table definitions. Only the destination table
+records receive new markers. The signed plan and receipts stay unchanged.
+A bare publish cannot enroll an unmarked document. This upgrade excludes
+overwrites, SQL rewrites and jobs that import an active timeline.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Schema scratch tests](pkg/antfly-embedded/src/storage/schema_spool.zig)
 
 ## Hosted deployment responsibilities
@@ -9368,6 +9379,21 @@ Security barriers, row policies and non-repeatable
 expressions keep their evaluation requirements. Every private reference
 still participates in admission and revocation checks.
 
+An ungrouped aggregate over a managed table can check a public condition
+before opening private inputs. Every aggregate must require the same
+bound condition, including parameter positions. For example, both
+`count(notes) FILTER (WHERE visits = $1)` and
+`count(CASE WHEN visits = $1 THEN notes END)` can reject a row by
+`visits` before opening `notes`. Each requires the grant on `notes`
+even when no rows match. The conditional form requires a single branch,
+a NULL fallback and a reducer that ignores NULL. An array aggregate
+must preserve its NULL elements.
+
+The original expressions still run on each returned row so a fallback
+scan may safely return extra rows. Grouped queries retain groups with
+no matches. This optimization skips queries with a separate `WHERE`,
+different conditions, an unconditional input or a private condition.
+
 To reproduce the comparison, run the [managed SQL benchmark](../scripts/bench/managed_sql_encryption.py)
 from the checkout with the embedded SDK test dependencies. Use a private
 scratch directory on an encrypted volume and the library digest recorded
@@ -9383,7 +9409,11 @@ python3 scripts/bench/managed_sql_encryption.py \
 `--check` verifies results and counters without recording latency. The
 harness repeats a selective predicate with and without an index grant,
 checks a miss and a public top-K, then runs public and protected joins
-and a grouped private expression. Two pairs of set queries return identical
+and a grouped private expression. A count and a sum sharing a public
+filter must open one cell per matching row. A miss must open zero and
+return a count of zero. Counting a materialized producer without reading
+any of its columns must keep its row count and open zero private cells.
+Two pairs of set queries return identical
 aggregates using public lengths or measured private lengths. With two
 independent scans the private case must open two cells per input row.
 With two consumers of one shared scan it must open one. Both public cases
@@ -9670,6 +9700,14 @@ can also use the supported aggregates. Every protected input requires
 its own decrypt grant even if the client sees only public IDs or a
 count. Nested aggregates, user-defined functions and subqueries in
 these predicates are outside this managed plaintext path.
+
+For a global aggregate, storage can apply a public `WHERE` clause and
+a public filter shared by every aggregate before opening protected
+values. Both predicates must be fully evaluable at the scan. They
+retain separate parameter bindings even when they compare the same
+column. A grouped query still needs rows that contribute to no
+aggregate, since those rows can create a group. The executor keeps the
+original predicates for fallback scans and checks all required grants.
 
 Managed SQL accepts searched `CASE`, `IN` and `NOT IN` in projections,
 filters, join conditions, grouping, ordering and supported aggregate
@@ -12856,6 +12894,15 @@ usual minimum interval, while retaining the configured log tail. The
 recipient verifies that the authenticated checkpoint includes it as a
 learner before Raft can install the snapshot.
 
+During an admitted single-learner transfer, the leader limits compaction
+to the learner's acknowledged log position. It checks the limit when
+scheduling a checkpoint and again at publication. An existing compacted
+prefix can be republished for the current roster. Transport completion
+does not advance the limit. Before statement promotion the leader
+requires recent contact, no pending snapshot and an acknowledgement
+through its current applied position. A stalled learner can increase WAL
+retention. Check its progress before estimating free space for rotation.
+
 With all four settings configured, `ANTFLY_RAFT_CHECKPOINT_ENTRIES`
 sets both the retained entry count and minimum compaction interval to
 the same positive number. A short interval increases checkpoint traffic.
@@ -13902,6 +13949,22 @@ The `.progress` file alone contains offsets and hashes. It requires no
 additional key. The [inventory tests](../scripts/test_quepaxa_journals.py)
 check that the recovery tools recognize native transfer filenames.
 
+The QuePaxa document and relational migration drills also interrupt a
+learner copy after a durable write. Version 4 of the migration evidence
+binds the learner receipt to the incoming voter, backup, plan, group,
+cut and confirmed byte count. The verifier reconstructs the `QPSPOOL1`
+progress record and checks its digest. The first retry of the interrupted
+copy must publish the exact partial file. The fixture checks the device,
+inode and content digest, then verifies that the progress record is gone.
+
+A different donor can supply another cut after that acknowledgment. If the
+alternate donor reports `TransitionDestinationProvisioningBusy`, the
+controller can return to the original cut with a fresh encrypted copy.
+The receipt records the busy donor's cut in `republished_after_busy_index`
+only in that case. The fixture checks the new file separately and keeps
+the original resume digest. Activation must cover both the interrupted
+and installed cuts. A canceled plan cannot supply the completed receipt.
+
 For a stopped QuePaxa data voter, collect the WAL selected by
 `quepaxa-voter-wal.v1`. The inventory pins the selector, generation ID,
 snapshot and cut coordinates, transfer scope and snapshot file digest.
@@ -14429,9 +14492,26 @@ With a surviving majority, quiesce writers and export the affected table
 to a new encrypted portable archive. Keep the recovery key separate from
 the failed cluster. Verify the archive and restore into an independently
 provisioned cluster using the original backend. Before routing traffic,
-check direct reads on each
-voter and index results after a cold restart. This procedure covers
-independent tables. Cross-table constraints require coordinated backup.
+check direct reads on each voter and index results after a cold restart.
+This procedure covers independent tables. Cross-table constraints
+require coordinated backup.
+
+The document drill replaces a row after detaching the lost volume. It
+checks the detached copy for the original body and checks the surviving
+stores, portable archive and recovered stores for both versions. The
+checks include the raw bodies and their Base64 encodings at each byte
+alignment. They supplement the authenticated recovery and index reads.
+
+For Raft, install the statement route with all voters online. A backup
+control for an existing route can proceed with an unavailable voter
+only if a majority confirms reader support and the leader can verify
+the original protocol barrier and installation against its durable route.
+The check requires an unchanged voter set, an uncompacted log of at most
+4,096 entries and an installation no larger than 128 KiB. A changed
+owner, a pending membership change, a negative reader response or a
+malformed response prevents this fallback. The leader rechecks the
+evidence at append. If the original evidence is unavailable, restore
+voter availability or use a previously verified backup.
 
 For QuePaxa, take an initial backup with every voter online. The first
 backup may need to activate its decoder on each group. A majority can
@@ -14572,18 +14652,24 @@ checks that decoding the released bytes produces the same current schema.
 This path supports interrupted plaintext upgrades. It does not recognize
 intermediate encrypted formats.
 
-The [standby drill](e2e/antfly/test_standby.py) captures a real plaintext
-seed, releases its slot and stops the release primary. A fresh candidate
-standby opens the original seed offline and reads the original row.
-Standalone v0.3.10 did not enroll a store verifier. The archive command
-must reject this empty set. An otherwise recoverable seed cannot authorize
-retirement. The drill then opens the original primary with the candidate
-under the standalone lease, checks its hybrid identity and writes a second
-row under HA. It strips only the public enrollment records from a copy of
-the successor checkpoint. The recovery archive resides on a separate
-encrypted volume. Recovery must fail while that volume is detached, then
-reconstruct the exact pinned bytes after remount. A live standby must serve
-both generations of data without acquiring the primary signing keys.
+The [standby drill](e2e/antfly/test_standby.py) runs separate document and
+relational cases. The released primary captures a plaintext seed, releases
+its slot and stops. A fresh candidate standby opens that seed offline and
+checks the original rows. The v0.3.10 and v0.3.12 HA listeners fence
+`POST /rows/query`, so the relational case probes the `by_body` index
+on cold standalone opens of the released and candidate binaries.
+
+The original seed has no store verifier and cannot authorize retirement.
+The candidate enrolls the primary, writes under HA and checks its hybrid
+identity across restart. The drill removes only public enrollment records
+from a copy of the successor checkpoint. The verifier archive lives on
+a separate encrypted volume. Recovery must fail while it is detached and
+reconstruct the exact pinned bytes after remount. The standby installs
+that seed without the primary signing keys, replays a new write and
+acknowledges it under RemoteApply. After restart and promotion, the drill
+checks the former primary's fence, all rows and the relational index.
+The separate current-writer migration drill covers independent encrypted
+metadata stores and their key rotation.
 
 The [Raft drill](e2e/antfly/test_backup_restore.py) starts three released
 metadata voters and three released data voters. It observes every original
@@ -17489,7 +17575,8 @@ digest and `ANTFLY_BIN` to the current executable. Run on a host that
 supports the disposable encrypted volume fixture.
 
 ```sh
-ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 ANTFLY_E2E_QUEPAXA=1 \
+env -u ANTFLY_E2E_QUEPAXA -u ANTFLY_QUALIFY_MIXED_FORWARDING \
+  ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
   e2e/antfly/.venv/bin/python -m pytest -v e2e/antfly/test_backup_restore.py \
   -k released_plaintext_raft
 ```

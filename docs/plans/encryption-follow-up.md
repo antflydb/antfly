@@ -19,14 +19,17 @@ The [storage and authorization checks](#december-30-utc-storage-and-authorizatio
 and [statement and recovery results](#december-30-utc-statement-proofs-and-retained-recovery)
 identify the builds tested. Earlier results stay attached to those builds.
 
-### Qualification after the JSON wire merge
+### Current qualification requirements
 
-Merge `60f12d25ad` includes main through `7c57786b03`. The
-[release runner](../../scripts/recovery/encryption_release.py) requires
-44 engine regressions. They include separate 4,096-range proof recovery
+The [release runner](../../scripts/recovery/encryption_release.py) requires
+52 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
-managed SQL checks.
+managed SQL checks. The checks cover released plan
+publication, owner rediscovery, voter fallback, cancellation evidence,
+common public filters across aggregates, interrupted QuePaxa learner
+transfers, graph filters with row grants and active table replacement
+fences.
 The release runner and CI both use `sql-protected-plan-test`. The SQL
 checks cover per-alias admission, mixed joins, ordering and grouping,
 public filters before decryption, and memory costs for encrypted spill.
@@ -59,6 +62,95 @@ must all appear in the cold inventory. Both voter profiles must account
 for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
+
+### December 31 UTC integration of QuePaxa and statement qualification
+
+Merge `2b1b2f75e4` includes main through `939f4a9085` and the draft
+through `906aee8ba9`. The architecture and recovery rerun passed
+3,089 checks. An additional backup reader admission check passed
+separately. Lint and formatting passed on 238 Python files. These
+results do not establish compiled or end-to-end qualification.
+
+The earlier component build at `ac3d2b1de9` exercised 4,096-range cold
+checkpoint recovery on Raft and QuePaxa. Both used 64 proof pages,
+at most 462,073 bytes per page and a 1,278,064-byte compact command.
+That build failed elsewhere. The follow-up removes a second acquisition
+of the graph apply lock, updates restore and registry fixtures and
+exercises both catalog and local authority during post-merge cleanup.
+
+The prior encrypted document drill left a Raft learner behind the
+promotion position. Compaction now keeps the unacknowledged suffix.
+The leader rechecks learner progress at promotion. The prior Raft
+lost-volume drill returned an ambiguous backup outcome. Recovery now
+checks the original installation and current voter evidence before
+admitting a backup with an offline voter. Repeat both drills on the
+same candidate before counting either fix as qualified. Keep the
+QuePaxa and hot standby evidence separate.
+
+### December 31 UTC before the QuePaxa follow-up merge
+
+The 3,123 architecture and recovery checks passed before the change to
+parse each Zig file once in the I/O audit. The revised audit matched
+the existing inventory. The first version 4 QuePaxa run passed relational
+migration. In the document case the fresh and held readers matched their
+expected rows, but connection reuse after rollback returned SQLSTATE
+`40003`. Cleanup then returned `25001`. Neither operation was replayed.
+No migration report was issued.
+
+The subsequent stripped Debug component run passed 875 of 875 steps.
+Its 58 test summaries reported 3,431 passes with no failures, skips or
+leaks. This run predates the released restore publication change, the
+revised voter admission window and the merged SQL completion changes.
+It includes 49 of the 50 required engine checks. The component log
+SHA-256 is `38ed7a4b3b9742179697f8a0058dc8b0df40da9e7aec6acfdc1ed19558d976b8`.
+All 16 managed SQL plans passed against library
+`349b813bfe62aef948e4b26ad5a17a1052e6b30bc1d9429139ee952bf0e8f3a5`.
+On 257 rows the two matching aggregate plans each opened two protected
+cells and the miss opened none. The original shared filter and miss
+opened 257 cells each. These counts measure decryption work in Debug.
+
+### December 31 UTC follow-up on the merged tree
+
+The stripped Debug build corresponding to `55ed6917f2` passed 818 of
+818 build steps. Its 53 summaries reported 3,106 test passes and no
+failures, skips or leaks. All 44 engine checks selected at that revision
+passed. The log covered 543 of the 746 statement ladder entries. It is
+a focused component result.
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Source manifest, 7,317 entries | `80a3de40eee35b0bb0a91daef5ae2b8248b4de86da7e66209db3898a9e21d449` |
+| Component log | `f18b2264d31eedcece8b06821fb343f05b539580c65aa2e8e33fe4291fe9c2e0` |
+| CLI | `b6e6fd4d8635d1e7ca296dc7867ab4343ed0d8ef3b042eb75d74f79e8831d317` |
+| Embedded library | `063788371b2cfb4931e6d9da01744869187dd54ae0595ad6d25d170b60fb4e55` |
+
+The first migration run passed the two relational voter cases and both
+hot standby cases. The Raft document audit found an unfinished vector
+publication after the forced stop. The QuePaxa document drill observed
+a different learner cut on retry. The runner stopped before the packaged
+authorization checks. That attempt supplies no release receipt.
+
+The two document reruns passed in 860.46 seconds using the same CLI.
+They verified recovery after a hard stop and checked each closed directory
+after the storage owner had recovered and drained its writes. The Raft
+case reconciled 60 restored stores and 589 retirement copies. The QuePaxa
+case reconciled 87 stores and 754 copies. Both checked all three local
+index groups, 14 incoming stores, voter replacement, rejoin and volume
+remounts. The document reruns predate the required learner receipt in
+version 4 of the migration evidence. Results from separate attempts
+cannot be combined into a release report.
+
+Both retirement quorum cases passed in 28.11 seconds. The managed rotation
+checks passed for Raft and QuePaxa on encrypted APFS in 570.38 seconds.
+All three voters in each cluster applied through at least position 72
+after recovering the prefix at 10. The rotation report SHA-256 is
+`ec0acd80d04550ee0ecd30857872cca6fa592b2d63394dc336b6f588fe7aab80`.
+
+In separate checks the earlier diagnostic CLI `6dd53920e542` passed the
+released v0.3.12 standby upgrade and four statement recovery cases.
+Two of the three managed SQL cases passed. The range join stopped after
+a leader change, and both v0.3.12 Raft restore jobs waited at publication.
+Keep those failures separate from the results for later builds.
 
 ### December 31 UTC checks after the JSON wire merge
 

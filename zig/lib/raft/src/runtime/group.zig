@@ -143,6 +143,36 @@ pub const Group = struct {
             current.hard.current_term == grant.term and grant.conf.eql(current.conf_state);
     }
 
+    fn learnerProgress(self: *const Group, node: core.types.NodeId) ?core.types.Progress {
+        const raft = &self.raw_node.raft;
+        if (raft.peers.len != raft.progress.len) return null;
+        const index = std.mem.indexOfScalar(core.types.NodeId, raft.peers, node) orelse return null;
+        return raft.progress[index];
+    }
+
+    /// A checkpoint built for the replaying learner cannot be reissued
+    /// under the promotion roster. Preserve the suffix from its last Raft
+    /// acknowledgment even if a newer local checkpoint is ready. Neither
+    /// delivery confirmation nor an optimistic next_index proves application.
+    pub fn learnerCompactionLimit(self: *const Group) ?core.types.Index {
+        const raft = &self.raw_node.raft;
+        const learners = raft.conf_state.learners;
+        if (learners.len != 1 or !self.snapshotTransferAdmitted()) return null;
+        const floor = raft.log.firstIndex() - 1;
+        const peer = self.learnerProgress(learners[0]) orelse return floor;
+        return @max(floor, peer.match_index);
+    }
+
+    /// Check under the same owner lock as the promotion append. The
+    /// catalog's replay watermark can predate the latest applied prefix.
+    pub fn learnerReadyForPromotion(self: *const Group, node: core.types.NodeId, through: core.types.Index) bool {
+        const state = self.status();
+        if (through == 0 or state.applied_index != through or state.soft.role != .leader or state.soft.leader_id != state.id or
+            state.conf_state.learners.len != 1 or state.conf_state.learners[0] != node) return false;
+        const peer = self.learnerProgress(node) orelse return false;
+        return peer.recent_active and peer.pending_snapshot_attempt == null and peer.match_index >= through;
+    }
+
     pub fn admitSnapshotTransfer(self: *Group, term: u64, conf: core.types.ConfState) !void {
         const current = self.status();
         if (current.soft.role != .leader or current.soft.leader_id != current.id or

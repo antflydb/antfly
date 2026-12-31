@@ -19,11 +19,13 @@ These are current-writer cases. A released writer has a separate, pinned
 capability inventory and must never be inferred from this matrix.
 """
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from functools import partial
 
 from .key_dependency import valid_nonempty_pin
+from .quepaxa_journals import confirmed_learner_progress
 
 FOCUS = "encrypted-migration"
 TEST = "test_replication_encryption_lifecycle"
@@ -54,7 +56,7 @@ COMMON = frozenset(
     }
 )
 VOTERS = frozenset({"replacement", "rejoin", "reader_rejoin"})
-PRIVATE_VOTERS = VOTERS | {"cancelled_owners"}
+PRIVATE_VOTERS = VOTERS | {"cancelled_owners", "learner_resume"}
 STANDBY = frozenset(
     {
         "independent_keys",
@@ -82,10 +84,14 @@ PROOF_TESTS = {
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "QuePaxa learner resumes interrupted copy only for the same plan and cut",
+    "relational integrity restore staging enrolls only a complete released cohort under the current catalog",
     "db ordered timeline SQL range activation is a durable control without row time",
     "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart",
     "statement lock denials preserve the exact outcome through receipt replay",
     "SQL pgwire native full rollback has bounded capacity independent of query preparation and execution",
+    "db context sources evaluate antfly filter trees with storage row filters",
+    "metadata raft apply store atomically fences table replacement during a range transition",
     "graph read ownership fences detached encrypted roots through final storage close",
     "graph read ownership drains before the manager and its resource budget disappear",
     "core close retires cached text readers before draining a recovery-fenced store",
@@ -103,6 +109,10 @@ STORAGE_TESTS = (
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "relational statement retries unavailable capture with fresh remote ownership before evaluation",
+    "SQL managed direct candidates require a common public filter on every global aggregate",
+    "managed relational range stream retries only fresh unstarted probes under caller control",
+    "SQL pgwire native stop observations preserve active, expired and signaled requests",
     "QuePaxa routed rows survive a linked owner restart",
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response",
     "statement participant protocol preflight skips busy voters inside one fenced observation",
@@ -161,7 +171,7 @@ class Evidence:
     def required(self):
         return COMMON | CAPABILITIES[self.backend]
 
-    def record(self, step, **observed):
+    def record(self, step, /, **observed):
         if step not in self.required or step in self.observations:
             raise ValueError(f"unexpected or duplicate encryption observation {step}")
         if not observed:
@@ -183,7 +193,7 @@ class Evidence:
             raise ValueError(f"missing encryption observations {missing}")
         _validate(self.backend, self.mode, self.observations)
         return {
-            "version": 3,
+            "version": 4,
             "backend": self.backend,
             "mode": self.mode,
             "observations": self.observations,
@@ -203,8 +213,50 @@ def validate(node, report):
     return report
 
 
+def _migration_pins(row):
+    """Emit each independently produced identity once, after checking continuity."""
+    # The workload draws fresh keys and bodies, directory enrollment creates
+    # random store IDs, and native page captures include a fresh nonce. Scope
+    # names, restore job IDs and fence receipts can repeat in private clusters.
+    handoff = row["archive_handoff"]
+    yield "migration archive", handoff["source_sha256"]
+    yield "migration archive", handoff["destination_sha256"]
+    yield "checkpoint", row["checkpoints"]["sha256"]
+    if "independent_keys" in row:
+        # The two archive copies intentionally pin the same seed. Both page
+        # resumes also have to match the original token and its expected rows.
+        yield "standby envelope", row["independent_keys"]["primary_scope_id"]
+        yield "standby envelope", row["independent_keys"]["standby_scope_id"]
+        yield "reader token", row["reader_replay"]["page_sha256"]
+        yield "reader image", row["reader_replay"]["expected_sha256"]
+        return
+
+    yield "enrollment", row["enrollment"]["store_ids_sha256"]
+    yield "retained inventory", row["retained"]["sha256"]
+    yield "replacement inventory", row["replacement"]["sha256"]
+    for step in ("reader_rewrap", "reader_rejoin"):
+        yield "reader image", row[step]["before_sha256"]
+        yield "reader image", row[step]["fresh_sha256"]
+    if cancelled := row.get("cancelled_owners"):
+        # The staging plan commits to this restore's source artifacts, even
+        # though cancellation prevented the target from being published.
+        yield "cancelled owner plan", cancelled["plan_blake3"]
+    if learner := row.get("learner_resume"):
+        # A retry can install the interrupted spool. Its authenticator, plan
+        # and progress marker still identify this specific transfer.
+        for name in (
+            "plan_blake3",
+            "image_id",
+            "progress_sha256",
+            "interrupted_sha256",
+        ):
+            yield "learner confirmation", learner[name]
+        if learner["interrupted_sha256"] != learner["installed_sha256"]:
+            yield "learner confirmation", learner["installed_sha256"]
+
+
 def validate_migrations(records, *, selection=None):
-    """Every workload creates its own encrypted source and successor archive."""
+    """Reconcile independent artifacts and reader images across the selected cases."""
     expected = NODES.keys() if selection is None else set(selection)
     if (
         not expected
@@ -215,11 +267,11 @@ def validate_migrations(records, *, selection=None):
         raise ValueError("incomplete encryption migration evidence")
     seen = set()
     for node, report in records.items():
-        handoff = validate(node, report)["observations"]["archive_handoff"]
-        for name in ("source_sha256", "destination_sha256"):
-            if handoff[name] in seen:
-                raise ValueError(f"reused migration archive for {node}/{name}")
-            seen.add(handoff[name])
+        observations = validate(node, report)["observations"]
+        for role, pin in _migration_pins(observations):
+            if pin in seen:
+                raise ValueError(f"reused {role} for {node}")
+            seen.add(pin)
     return records
 
 
@@ -542,6 +594,61 @@ def _validate_voters(expect, row, mode, backend):
         retired_body_absent=True,
         sha256=row["replacement"]["sha256"],
     )
+    if "learner_resume" in CAPABILITIES[backend]:
+        expect(
+            "learner_resume",
+            receiver=row["replacement"]["incoming"],
+            # The high bit is reserved for system groups in common/group_ids.zig.
+            group=lambda n: _positive(n) and n < 1 << 63,
+            backup_sha256=row["backup"]["sha256"],
+            plan_blake3=valid_nonempty_pin,
+            interrupted_index=_positive,
+            installed_index=_positive,
+            republished_after_busy_index=lambda n: n is None or _positive(n),
+            activation_index=_positive,
+            image_id=valid_nonempty_pin,
+            confirmed_bytes=_positive,
+            progress_sha256=valid_nonempty_pin,
+            interrupted_sha256=valid_nonempty_pin,
+            resumed_sha256=valid_nonempty_pin,
+            installed_sha256=valid_nonempty_pin,
+            same_file=True,
+            progress_removed=True,
+        )
+        cut = row["learner_resume"]
+        original = cut["interrupted_index"]
+        marker = confirmed_learner_progress(
+            bytes.fromhex(cut["plan_blake3"]),
+            original,
+            bytes.fromhex(cut["image_id"]),
+            cut["confirmed_bytes"],
+        )
+        installed = cut["installed_index"]
+        same_image = cut["resumed_sha256"] == cut["installed_sha256"]
+        busy = cut["republished_after_busy_index"]
+        # The first acknowledgement always binds the interrupted file. If
+        # another donor was busy after that acknowledgement, a new transfer
+        # at the original index may supply different authenticated bytes.
+        publication_matches = (
+            same_image == (original == installed)
+            if busy is None
+            else busy != original and original == installed
+        )
+        pins = {
+            cut["progress_sha256"],
+            cut["interrupted_sha256"],
+            cut["installed_sha256"],
+            cut["plan_blake3"],
+        }
+        if (
+            hashlib.sha256(marker).hexdigest() != cut["progress_sha256"]
+            or cut["resumed_sha256"] != cut["interrupted_sha256"]
+            or not publication_matches
+            or cut["activation_index"] < max(original, installed)
+            or len(pins) != (3 if same_image else 4)
+            or cut["plan_blake3"] == row["cancelled_owners"]["plan_blake3"]
+        ):
+            raise ValueError("inconsistent interrupted learner confirmation")
     # The restored four rows, one new mutation per range while the new
     # voter is stopped and the exact checkpoint priming batches.
     extras = row["rejoin"]["rows"] - row["restart"]["rows"] - row["rejoin"]["missed"]

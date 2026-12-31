@@ -1155,6 +1155,9 @@
     ["applySqlViewLifecycleWithEffectsTxn", "rename"],
     ["testResumeManagedRotationFence", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve"]
   ],
+  "antfly/src/metadata/storage/statement_cover_fixture.zig": [
+    ["protectedStore", "writeFile"]
+  ],
   "antfly/src/metadata/verifier_archive.zig": [
     ["process", "openFile", "openFile"],
     ["run", "createFile", "renamePreserve"]
@@ -1216,7 +1219,7 @@
     ["reuse", "snapshot_files.retain"]
   ],
   "antfly/src/quepaxa/voter_wal.zig": [
-    ["probeQuota", "createFileAtomic", "writeStreamingAll"],
+    ["probeWritable", "createFileAtomic", "writeStreamingAll"],
     ["read", "openFile"],
     ["publishTracked", "openFile", "snapshot_files.replaceControl"]
   ],

@@ -19,9 +19,10 @@ import json
 import os
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Barrier, get_ident
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -565,22 +566,40 @@ def test_fleet_verifier_failure_drains_peers_and_retries_the_entire_barrier(
     fleet.plan["limits"].update(concurrency=2, memory_bytes=128 << 20)
     advance_to(fleet, "verify")
     rendezvous = Barrier(2, timeout=5)
+    failed_worker = Event()
+    stopped = set()
     finished = set()
+    submit = ThreadPoolExecutor.submit
+
+    def notify(pool, *args, **kwargs):
+        future = submit(pool, *args, **kwargs)
+        future.add_done_callback(lambda _: failed_worker.set())
+        return future
 
     def fail(member, ctx, state):
         try:
             rendezvous.wait()
             if ctx.operation_id == fleet.keys[1]:
                 raise ValueError("cold read refused")
+            # Wait for the peer to unwind before the next nested SDK call.
+            # These calls inherit the budget without receiving the fleet ctx.
+            assert failed_worker.wait(timeout=5)
+            try:
+                lifecycle._native_timeout(ctx.deadline)
+            except InterruptedError:
+                stopped.add(ctx.operation_id)
+                raise
             return Step(state, evidence=dict(stage="uncommitted"))
         finally:
             finished.add(ctx.operation_id)
 
     with monkeypatch.context() as patch:
+        patch.setattr(ThreadPoolExecutor, "submit", notify)
         patch.setattr(Migration, "verify", fail)
         with pytest.raises(operations.OperationFailed) as failed:
             fleet()
     assert "cold read refused" in str(failed.value.__cause__)
+    assert stopped == {fleet.keys[0]}
     assert finished == set(fleet.keys)
     after = fleet("status")
     assert after["phase"] == "verify" and after["claimed"]

@@ -62,7 +62,7 @@ pub const Set = struct {
         self.highs = try a.alloc(u32, self.blocks.count());
         var keys = self.blocks.keyIterator();
         for (self.highs) |*high| high.* = keys.next().?.*;
-        stable_sort.sort(u32, self.highs, {}, std.sort.asc(u32));
+        stable_sort.ids(u32, self.highs);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("native-lake-file-deletes-v1");
         var bytes: [8]u8 = undefined;

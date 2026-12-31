@@ -790,6 +790,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "public table backup and restore require named connections",
             "public table backup handler rejects an existing backup id",
             "public table backup handler exposes non-retryable fenced outcomes",
+            "backup preparation preserves interruption errors",
+            "backup clients preserve remote WAL budget failures by code",
+            "cold serving document batch acknowledges during startup preparation",
             "backup fence headers require a complete canonical fence",
             "fenced backup forwarding treats post-send transport failure as ambiguous",
             "hosted backup fanout",
@@ -1528,6 +1531,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http client preserves public batch retry safety classifications",
             "relational row query response budget",
             "relational statement retries unavailable capture and releases fences before pages or deadline",
+            "relational statement retries unavailable capture with fresh remote ownership before evaluation",
             "relational row query full-key index proof requires every routed owner",
             "partially applied two-owner decision cannot enter retained SQL cut",
             "relational row query executes typed projection",
@@ -2220,7 +2224,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-api-snapshot-cohort-test", "Verify snapshot capture retry, proof cleanup and point-owner pruning").dependOn(&snapshot_cohort_run.step);
     const statement_capture_retry_run = b.addRunArtifact(api_table_reads_linked_tests.executable);
     @import("../../../build_support/antfly/test_support.zig").configureTestRun(statement_capture_retry_run);
-    statement_capture_retry_run.addArgs(&.{ "--test-filter", "relational statement retries unavailable capture and releases fences before pages or deadline" });
+    statement_capture_retry_run.addArgs(&.{ "--test-filter", "relational statement retries unavailable capture" });
     b.step("antfly-api-statement-capture-retry-test", "Run bounded SQL statement capture retry regression")
         .dependOn(&statement_capture_retry_run.step);
     const api_aggregation_tests = @import("linked_tests.zig").addPair(b, .{

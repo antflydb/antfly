@@ -362,14 +362,16 @@ fn exerciseMappedInstall(mode: enum { ordered, native, standby }) !void {
             const publisher = @import("replication_contract.zig");
             const outbox = @import("durable_outbox.zig");
             const Journal = struct {
+                cluster_id: u64 = 1,
                 blocked: bool = true,
                 emitted: usize = 0,
 
                 fn next(_: *anyopaque) u64 {
                     return 1;
                 }
-                fn identity(_: *anyopaque) publisher.Publisher.Identity {
-                    return .{ .table_id = 20, .shard_id = 21, .timeline_id = 1, .epoch = 1 };
+                fn identity(ptr: *anyopaque) publisher.Publisher.Identity {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{ .cluster_id = self.cluster_id, .table_id = 20, .shard_id = 21, .timeline_id = 1, .epoch = 1 };
                 }
                 fn publish(_: publisher.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: Namespace) !u64 {
                     return error.UnexpectedPublish;
@@ -417,6 +419,12 @@ fn exerciseMappedInstall(mode: enum { ordered, native, standby }) !void {
             // install just because the data and local receipt committed.
             try std.testing.expectError(error.TestPublisherUnavailable, db.restoreGenerationAdmissionReceipt());
             journal.blocked = false;
+            // A replacement with the same local table, timeline and epoch
+            // cannot claim the original cluster's pending publication.
+            journal.cluster_id = 2;
+            try std.testing.expectError(error.PrimaryFenced, db.restoreGenerationAdmissionReceipt());
+            try std.testing.expectEqual(0, journal.emitted);
+            journal.cluster_id = 1;
             try std.testing.expect(try db.restoreGenerationAdmissionReceipt() != null);
             try std.testing.expectEqual(1, journal.emitted);
             try db.batch(request);

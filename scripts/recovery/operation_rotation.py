@@ -364,6 +364,7 @@ def _stopped(binary, replica, inventory, rings, target, limits, deadline):
                 str(limits["max_bytes"]),
             ],
             remaining_seconds(deadline),
+            deadline=deadline,
             request=None if body is None else json.dumps(body).encode(),
             memory_bytes=limits["memory_bytes"],
         )

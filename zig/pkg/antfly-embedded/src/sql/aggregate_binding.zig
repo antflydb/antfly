@@ -41,6 +41,63 @@ pub const Bound = struct {
     collections: []const Collection = &.{},
     collection_slots: []const ?usize = &.{},
     collection_rowwise: bool = false,
+
+    fn inputProgram(self: *const Bound, ordinal: usize) ?*const scalar.Program {
+        if (ordinal >= self.input.projections.len) return null;
+        return if (self.input.projections[ordinal]) |*p| p else null;
+    }
+
+    // If the condition fails (including UNKNOWN), the CASE yields NULL.
+    // Only reducers that ignore NULL may omit that input row. This is a
+    // borrowed instruction prefix for access planning, never a replacement
+    // for the original projection or its authorization requirements.
+    fn conditionalInput(self: *const Bound, i: usize) ?scalar.Program {
+        switch (self.specs[i].kind) {
+            .count, .sum, .avg, .min, .max, .bool_and, .bool_or => {},
+            .array_agg, .pattern_set => return null,
+        }
+        const input = self.inputProgram(self.inputs[i] orelse return null) orelse return null;
+        if (input.root >= input.instructions.len or input.externalEffects()) return null;
+        const op = input.instructions[input.root].operation;
+        if (op != .case_when or op.case_when.branches.len != 1) return null;
+        if (op.case_when.otherwise) |slot| {
+            if (slot >= input.root) return null;
+            const fallback = input.instructions[slot].operation;
+            if (fallback != .literal or fallback.literal != .null) return null;
+        }
+        const root = op.case_when.branches[0].condition;
+        if (root >= input.root or input.instructions[root].type.kind != .boolean) return null;
+        var guard = input.*;
+        guard.instructions = input.instructions[0 .. root + 1];
+        guard.root = root;
+        guard.output_type = guard.instructions[root].type;
+        return guard;
+    }
+
+    /// A global reduction may omit rows that cannot contribute to *any*
+    /// reducer. Grouped reductions still need those rows to create groups.
+    /// Compare bound programs (including parameter identity). The owner
+    /// must independently prove it can evaluate the whole predicate and
+    /// can apply it alongside any WHERE condition before opening values.
+    /// The returned view borrows the bound statement. Do not deinit it.
+    pub fn commonInputFilter(self: *const Bound) ?scalar.Program {
+        if (self.group_count != 0 or self.filters.len == 0 or
+            self.filters.len != self.specs.len or self.inputs.len != self.specs.len or
+            self.ordered.len != 0 or self.collections.len != 0) return null;
+        var shared: ?scalar.Program = null;
+        for (self.filters, 0..) |slot, i| {
+            const guard = if (slot) |index|
+                (self.inputProgram(index) orelse return null).*
+            else
+                self.conditionalInput(i) orelse return null;
+            if (shared) |*first| {
+                if (first.instructions.ptr != guard.instructions.ptr or first.root != guard.root) {
+                    if (!@import("typed_kernel.zig").sameProgram(first, &guard)) return null;
+                }
+            } else shared = guard;
+        }
+        return shared;
+    }
 };
 
 pub fn functionName(name: []const u8) []const u8 {

@@ -184,7 +184,7 @@ pub const Routed = struct {
     fn ensureTextIndex(ptr: *anyopaque, a: A, name: []const u8) !void {
         const self: *Routed = @ptrCast(@alignCast(ptr));
         try self.context.requireGrant(.admin);
-        self.createIndex(a, name, try std.json.Stringify.valueAlloc(a, .{ .type = "full_text", .field = name }, .{})) catch |err| switch (err) {
+        self.createIndex(a, name, try @import("../common/full_text_projection.zig").encode(a, name)) catch |err| switch (err) {
             error.IndexAlreadyExists => return,
             else => return err,
         };

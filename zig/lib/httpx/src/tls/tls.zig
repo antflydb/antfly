@@ -19,6 +19,7 @@ const SocketIoReader = @import("../net/socket.zig").SocketIoReader;
 const SocketIoWriter = @import("../net/socket.zig").SocketIoWriter;
 const TlsClient = @import("client_compat.zig");
 
+pub const provideNativePrefix = TlsClient.provideNativePrefix;
 pub const KeyExchangePolicy = TlsClient.KeyExchangePolicy;
 
 pub const HandshakeInfo = struct {
@@ -269,36 +270,20 @@ pub const TlsSession = struct {
         const offer_http11 = for (self.config.alpn_protocols) |protocol| {
             if (std.mem.eql(u8, protocol, "http/1.1")) break true;
         } else false;
-        const client = if (@hasField(TlsClient.Options, "realtime_now"))
-            try TlsClient.init(&self.net_in.?.reader_iface, &self.net_out.?.writer_iface, .{
-                .host = if (verify_host) .{ .explicit = sni_host } else .{ .no_verification = {} },
-                .ca = if (verify) self.caBundleOption() else .{ .no_verification = {} },
-                .offer_http11 = offer_http11,
-                .key_exchange_policy = self.config.key_exchange_policy,
-                .ssl_key_log = null,
-                // Many HTTP servers close TLS transports without sending close_notify.
-                // Higher HTTP framing still validates completeness for chunked/content-length bodies.
-                .allow_truncation_attacks = true,
-                .write_buffer = self.tls_write_buf.?,
-                .read_buffer = self.tls_read_buf.?,
-                .entropy = &entropy,
-                .realtime_now = now,
-            })
-        else
-            try TlsClient.init(&self.net_in.?.reader_iface, &self.net_out.?.writer_iface, .{
-                .host = if (verify_host) .{ .explicit = sni_host } else .{ .no_verification = {} },
-                .ca = if (verify) self.caBundleOption() else .{ .no_verification = {} },
-                .offer_http11 = offer_http11,
-                .key_exchange_policy = self.config.key_exchange_policy,
-                .ssl_key_log = null,
-                // Many HTTP servers close TLS transports without sending close_notify.
-                // Higher HTTP framing still validates completeness for chunked/content-length bodies.
-                .allow_truncation_attacks = true,
-                .write_buffer = self.tls_write_buf.?,
-                .read_buffer = self.tls_read_buf.?,
-                .entropy = &entropy,
-                .realtime_now_seconds = now.toSeconds(),
-            });
+        const client = try TlsClient.init(&self.net_in.?.reader_iface, &self.net_out.?.writer_iface, .{
+            .host = if (verify_host) .{ .explicit = sni_host } else .{ .no_verification = {} },
+            .ca = if (verify) self.caBundleOption() else .{ .no_verification = {} },
+            .offer_http11 = offer_http11,
+            .key_exchange_policy = self.config.key_exchange_policy,
+            .ssl_key_log = null,
+            // Many HTTP servers close TLS transports without sending close_notify.
+            // Higher HTTP framing still validates completeness for chunked/content-length bodies.
+            .allow_truncation_attacks = true,
+            .write_buffer = self.tls_write_buf.?,
+            .read_buffer = self.tls_read_buf.?,
+            .entropy = &entropy,
+            .realtime_now = now,
+        });
 
         self.client = client;
         self.connected = true;

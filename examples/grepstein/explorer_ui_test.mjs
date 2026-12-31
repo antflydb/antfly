@@ -237,6 +237,7 @@ test("review controls bind a decision to its source and never send a reviewer id
       return reply({model:"advisor",advice:"<script>Check the label",verification:{manifest_sha256:"abc",text_sha256:"xyz"}});
     }
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer", advisor_model:"advisor",
+      ai_verified:true, ai_decision:{action:"verify_ai",reviewer:"review-bot",event:"machine"},
       differences:{v2:{changes:[{location:"Table 1 row 2 column 3",before:"<script>",after:null}],truncated:true}},
       comparison:{detection:{detector:"org/reader",width:80,height:100,above_footer:1,boxes:[[1,2,30,40]]},v1:"Original text",v2:"Second reading",retained_literal:{candidate_text:"Displaced text"},
         review_evidence:{incomplete:true,v1_match:"grid_only",width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",reason:"footer_only",change:"secondary_literal_regression"},decision:{event:"previous"}});
@@ -257,6 +258,18 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"verify",version:"fixture:1",row_version:"42",
     previous:"",verification:{generation:"9007199254740993",reason:"partial_review"}});
   assert.equal(token.value, "");
+  token.value = "secret";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(descendants(f.viewer).some(el => el.textContent?.includes("AI review by review-bot")));
+  f.context.confirm = () => true;
+  assert.ok(reviewButton("I verified the entire transcript"));
+  assert.equal(reviewButton("Revoke verification"), undefined);
+  await reviewButton("Revoke AI review").onclick();
+  const revokeAI = JSON.parse(f.calls.at(-1).options.body);
+  assert.equal(revokeAI.action, "revoke_ai");
+  assert.equal(revokeAI.previous_ai, "machine");
+  assert.equal(revokeAI.previous, "previous");
+  assert.equal(revokeAI.verification.manifest_sha256, "abc");
   token.value = "secret";
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Original text"));

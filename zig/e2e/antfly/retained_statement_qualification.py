@@ -118,13 +118,20 @@ def _unconfirmed_errors(positions):
         rb"statement=([A-Z][A-Za-z0-9_]{0,79}) "
         rb"cleanup=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
     )
-    pairs = set()
-    for block in _recent_log_blocks(positions):
-        pairs.update(marker.findall(block))
-    return ", ".join(
-        f"statement={cause.decode('ascii')} cleanup={cleanup.decode('ascii')}"
-        for cause, cleanup in sorted(pairs)[:3]
+    command = re.compile(
+        rb"(?m)^SQL command outcome unconfirmed "
+        rb"cause=([A-Z][A-Za-z0-9_]{0,79}) "
+        rb"finish=(none|[A-Z][A-Za-z0-9_]{0,79}) entered=(true|false)\r?\n"
     )
+    observations = set()
+    for block in _recent_log_blocks(positions):
+        for cause, cleanup in marker.findall(block):
+            observations.add(b"statement=" + cause + b" cleanup=" + cleanup)
+        for cause, finish, entered in command.findall(block):
+            observations.add(
+                b"cause=" + cause + b" finish=" + finish + b" entered=" + entered
+            )
+    return ", ".join(value.decode("ascii") for value in sorted(observations)[:3])
 
 
 class _StatementFailure(AssertionError):

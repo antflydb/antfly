@@ -682,7 +682,7 @@ pub const OwnedStack = struct {
         errdefer self.wal.deinit();
         if (cfg.wal_gc) {
             const collector = try alloc.create(wal_mod.collector.Collector);
-            collector.* = wal_mod.collector.Collector.init(alloc, self.wal_impl.indexed.?, io);
+            collector.init(alloc, self.wal_impl.indexed.?, io);
             self.wal_collector = collector;
         }
         errdefer if (self.wal_collector) |collector| alloc.destroy(collector);

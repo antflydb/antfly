@@ -703,6 +703,11 @@ class _Turn:
                     max_bytes=ctx.max_bytes,
                     concurrency=1,
                 ),
+                # Nested cold reads may check only the inherited budget.
+                # Stop those at their next safe boundary if a peer failed.
+                cancelled=(lambda: self.failure is not None)
+                if phase == "verify"
+                else None,
             ):
                 result = getattr(member, phase)(ctx, deepcopy(state))
         finally:

@@ -19749,16 +19749,18 @@ const statement_cover_issuers = [_]StatementCoverIssuer{
     .{ .placement = .{ .node = 22, .store = 23, .replica = 25, .version = 1, .root = 27 }, .seed = 29 },
 };
 
-const StatementCoverBackend = enum { raft, quepaxa };
+const statement_cover = @import("statement_cover_fixture.zig");
+const StatementCoverBackend = statement_cover.Backend;
 
-fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarnation: [32]u8, table: metadata.TableRecord, backend: StatementCoverBackend, issuers: []const StatementCoverIssuer, records: []const metadata.RangeRecord) !?statement_activation.QuePaxaConfig {
+fn seedStatementCover(a: std.mem.Allocator, source: ApplyStoreConfig, group: u64, incarnation: [32]u8, table: metadata.TableRecord, ordered: ?*statement_cover.Log, issuers: []const StatementCoverIssuer, records: []const metadata.RangeRecord) !?statement_activation.QuePaxaConfig {
     if (!@import("builtin").is_test) @compileError("statement cover fixtures are test-only");
-    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    var store = try ApplyStore.init(a, source);
     defer store.deinit();
+    if (ordered) |log| try log.start(&store, incarnation);
     var txn = try store.store.beginWriteTxn();
     var open = true;
     defer if (open) txn.abort();
-    try writeMetadataIncarnationRecordTxn(&txn, group, .{ .incarnation = incarnation });
+    if (ordered == null) try writeMetadataIncarnationRecordTxn(&txn, group, .{ .incarnation = incarnation });
     var key_buf: [256]u8 = undefined;
     const floor = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
         .version = topology_protocol.pq_store_root_version,
@@ -19788,7 +19790,7 @@ fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarn
         try store.applyStoreRootEnrollmentTxn(&txn, group, enrollment);
     }
     const roster = nodes[0..issuers.len];
-    const mounted = backend == .quepaxa;
+    const mounted = ordered != null and ordered.?.backend == .quepaxa;
     const config = if (mounted) try statement_activation.QuePaxaConfig.init(1, try @import("../../replication/quepaxa_table_identity.zig").routed(group, incarnation, table.table_id, table.name), roster) else null;
     for (records, 0..) |row, i| {
         // Each QuePaxa placement and its original three-voter genesis
@@ -19856,17 +19858,32 @@ test "statement hybrid scale authenticates 4096 placements across a cold QuePaxa
     try qualifyPagedActivation(.quepaxa, statement_evidence.max_ranges);
 }
 
+fn statementCoverSigner(store: *ApplyStore, group: u64, issuer: StatementCoverIssuer) !statement_activation.StatementSigner {
+    if (!@import("builtin").is_test) @compileError("statement cover signers are test-only");
+    const a = std.testing.allocator;
+    var key_buf: [256]u8 = undefined;
+    const place = issuer.placement;
+    const enrollment = try store.store.get(a, try store_root_enrollment.key(&key_buf, group, place.store, place.root));
+    defer a.free(enrollment);
+    const identity = try store_root_enrollment.Identity.decodeRecord(a, enrollment);
+    var signer = try statement_activation.StatementSigner.fixture(.{ .root_incarnation = place.root, .seed = @splat(issuer.seed), .public_key = identity.public_key });
+    errdefer signer.deinit();
+    try std.testing.expectEqual(identity.pq_key_id.?, signer.pin().pq_id);
+    return signer;
+}
+
 fn qualifyPagedActivation(backend: StatementCoverBackend, count: usize) !void {
     const a = std.testing.allocator;
     const t = std.testing;
     try t.expect(count > statement_evidence.per_page and count <= statement_evidence.max_ranges);
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proof-leader", .{tmp.sub_path});
-    defer a.free(root);
-    const target = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proof-replica", .{tmp.sub_path});
-    defer a.free(target);
+    var paths = std.heap.ArenaAllocator.init(a);
+    defer paths.deinit();
+    const root = try statement_cover.protectedStore(paths.allocator(), tmp.dir, "proof-leader");
+    const target = try statement_cover.protectedStore(paths.allocator(), tmp.dir, "proof-replica");
     const group = group_ids.main_metadata_group_id;
+    var log = statement_cover.Log{ .backend = backend, .group = group };
     const incarnation = "0123456789abcdef0123456789abcdef".*;
     const table: metadata.TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{}", .requires_statement_timeline = true };
     const migration = statement_activation;
@@ -19884,9 +19901,11 @@ fn qualifyPagedActivation(backend: StatementCoverBackend, count: usize) !void {
         record.* = .{ .table_id = 9, .group_id = id.*, .start_key = if (i == 0) "" else &bounds[i - 1], .end_key = if (i + 1 == count) null else &bounds[i] };
     }
     const issuers = &statement_cover_issuers;
-    const config = try seedStatementCover(a, root, group, incarnation, table, backend, issuers, records);
-    var leader = try ApplyStore.init(a, .{ .root_dir = root });
-    defer leader.deinit();
+    const config = try seedStatementCover(a, root, group, incarnation, table, &log, issuers, records);
+    var leader = try statement_cover.reopen(root);
+    var leader_open = true;
+    defer if (leader_open) leader.deinit();
+    try log.verify(&leader);
     const ranges = try a.alloc(migration.Base.Range, count);
     defer a.free(ranges);
     const base = try leader.statementBase(group, incarnation, 9, ids, ranges, .{}) orelse return error.MissingStatementBase;
@@ -19918,7 +19937,7 @@ fn qualifyPagedActivation(backend: StatementCoverBackend, count: usize) !void {
         var proposal = (try decodeTransitionCommand(a, frame)).?;
         defer proposal.deinit(a);
         try t.expectEqualSlices(u8, prepare, proposal.prepare_statement_timeline);
-        try leader.applyStandaloneCommand(group, proposal);
+        try log.append(&leader, proposal);
         break :blk frame.len;
     };
     const confirmation = apply_contract.StatementPreparationCheck{ .name = "rows", .table = 9, .incarnation = incarnation, .digest = try intent.digest(a) };
@@ -19930,18 +19949,12 @@ fn qualifyPagedActivation(backend: StatementCoverBackend, count: usize) !void {
     changed_check.digest[1] ^= 1;
     try t.expect(!try leader.statementPreparationMatches(group, changed_check, .{}));
     try t.expectError(error.CatalogRoutingSnapshotTimeout, leader.statementPreparationMatches(group, confirmation, .{ .deadline_ns = 0 }));
-    var key_buf: [256]u8 = undefined;
     var signers: [issuers.len]migration.StatementSigner = undefined;
     var initialized: usize = 0;
     defer for (signers[0..initialized]) |*issuer| issuer.deinit();
     for (issuers, &signers) |issuer, *signer| {
-        const place = issuer.placement;
-        const enrollment = try leader.store.get(a, try store_root_enrollment.key(&key_buf, group, place.store, place.root));
-        defer a.free(enrollment);
-        const identity = try store_root_enrollment.Identity.decodeRecord(a, enrollment);
-        signer.* = try migration.StatementSigner.fixture(.{ .root_incarnation = place.root, .seed = @splat(issuer.seed), .public_key = identity.public_key });
+        signer.* = try statementCoverSigner(&leader, group, issuer);
         initialized += 1;
-        try t.expectEqual(identity.pq_key_id.?, signer.pin().pq_id);
     }
     const by_range = try a.alloc(*const migration.StatementSigner, count);
     defer a.free(by_range);
@@ -19988,55 +20001,78 @@ fn qualifyPagedActivation(backend: StatementCoverBackend, count: usize) !void {
     try t.expect(wire.len <= max_wire_bytes);
     var decoded = (try decodeTransitionCommand(a, wire)).?;
     defer decoded.deinit(a);
-    try leader.applyStandaloneCommand(group, decoded);
-    try leader.applyStandaloneCommand(group, decoded);
+    try log.append(&leader, decoded);
+    try log.append(&leader, decoded);
     var offset: usize = statement_evidence.per_page;
     while (offset < tail) : (offset += statement_evidence.per_page) {
         const next = try descriptor.encodePage(a, offset, replies);
         defer a.free(next);
         try t.expect(next.len <= statement_evidence.max_page_len);
-        try leader.applyStandaloneCommand(group, .{ .stage_statement_page = next });
+        try log.append(&leader, .{ .stage_statement_page = next });
     }
-    const snapshot = try leader.snapshotBuilder().buildSnapshot(a, group);
-    defer a.free(snapshot);
-    var replica = try ApplyStore.init(a, .{ .root_dir = target });
-    defer replica.deinit();
-    try t.expect(try replica.snapshotBuilder().installSnapshot(a, group, 7, snapshot));
-    if (count == statement_evidence.max_ranges) {
-        std.debug.print("paged activation backend={s} ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d} issuers={d} prepare_wire_bytes={d} page_wire_bytes={d} activation_wire_bytes={d}\n", .{
-            @tagName(backend),
-            count,
-            statement_evidence.max_pages,
-            first.len,
-            encoded.len,
-            snapshot.len,
-            issuers.len,
-            prepare_wire_len,
-            wire.len,
-            activation_wire.len,
-        });
+    for (signers[0..initialized]) |*signer| signer.deinit();
+    initialized = 0;
+    const snapshot = try log.checkpoint(&leader);
+    const snapshot_len = snapshot.len;
+    const checkpoint_index = log.index;
+    leader.deinit();
+    leader_open = false;
+    // recover takes ownership of the pinned image and reopens with creation disabled.
+    var replica = try log.recover(target, snapshot);
+    var replica_open = true;
+    defer if (replica_open) replica.deinit();
+    const restored = try replica.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementBase;
+    defer a.free(restored);
+    try t.expectEqualSlices(u8, prepare, restored);
+    try t.expect(try replica.statementPreparationMatches(group, confirmation, .{}));
+    {
+        // Recreate the two receipts straddling the cold cut from the
+        // recipient's persisted intent and its own enrollment records.
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const recovered = try migration.decode(arena.allocator(), migration.Intent, restored);
+        for ([_]usize{ tail - 1, tail }) |ordinal| {
+            var signer = try statementCoverSigner(&replica, group, issuers[ordinal % issuers.len]);
+            defer signer.deinit();
+            const fresh = if (prefixes) |cuts|
+                try migration.Ack.mountedFixture(a, recovered, ordinal, &signer, cuts[ordinal])
+            else
+                try migration.Ack.sign(a, recovered, ordinal, installed[ordinal], &signer);
+            try t.expect(std.meta.eql(fresh, replies[ordinal]));
+            replies[ordinal] = fresh;
+        }
+        const retry = try (migration.Activation{ .intent = recovered, .acknowledgments = replies }).encode(a);
+        defer a.free(retry);
+        try t.expectEqualSlices(u8, encoded, retry);
+        const vector = try statement_evidence.Vector.init(.activation, group, 9, count, retry);
+        const retained = try vector.encodePage(a, tail - statement_evidence.per_page, replies);
+        defer a.free(retained);
+        try t.expect(try replica.statementPageMatches(group, retained, .{}));
+        const resumed = try vector.encodePage(a, tail, replies);
+        defer a.free(resumed);
+        try t.expectEqualSlices(u8, last, resumed);
     }
     const receipt = StatementActivationReceipt.from(intent).encode();
     // Incomplete, mixed and damaged pages leave PREPARE recoverable.
     try t.expect(try replica.statementPageMatches(group, first, .{}));
     try t.expect(!try replica.statementPageMatches(group, last, .{}));
     try t.expectError(error.InvalidTableTransitionFence, replica.statementPageMatches(group + 1, first, .{}));
-    try replica.applyStandaloneCommand(group, activate);
+    try log.append(&replica, activate);
     try t.expect(!try replica.statementActivationMatches(group, 9, receipt, .{}));
     const stale = try statement_evidence.Vector.init(.activation, group, 9, count, "different cut");
     const wrong = try stale.encodePage(a, tail, replies);
     defer a.free(wrong);
-    try replica.applyStandaloneCommand(group, .{ .stage_statement_page = wrong });
+    try log.append(&replica, .{ .stage_statement_page = wrong });
     try t.expect(!try replica.statementPageMatches(group, last, .{}));
-    try replica.applyStandaloneCommand(group, activate);
+    try log.append(&replica, activate);
     try t.expect(!try replica.statementActivationMatches(group, 9, receipt, .{}));
     last[last.len - 1] ^= 1;
-    try replica.applyStandaloneCommand(group, .{ .stage_statement_page = last });
-    try replica.applyStandaloneCommand(group, activate);
+    try log.append(&replica, .{ .stage_statement_page = last });
+    try log.append(&replica, activate);
     try t.expect(!try replica.statementActivationMatches(group, 9, receipt, .{}));
     last[last.len - 1] ^= 1;
     try t.expect(!try replica.statementPageMatches(group, last, .{}));
-    try replica.applyStandaloneCommand(group, .{ .stage_statement_page = last });
+    try log.append(&replica, .{ .stage_statement_page = last });
     try t.expect(try replica.statementPageMatches(group, last, .{}));
     {
         var txn = try replica.store.beginReadTxn();
@@ -20071,16 +20107,39 @@ fn qualifyPagedActivation(backend: StatementCoverBackend, count: usize) !void {
         try t.expectError(error.InvalidTimelineBaseline, cmd.acknowledgments[tail].verifyPlacement(digest, owners[tail], .{ .classical = after.classical, .pq_id = before.pq_id }));
         try t.expectError(error.InvalidTimelineBaseline, cmd.acknowledgments[tail - 1].verifyPlacement(digest, owners[tail - 1], .{ .classical = after.classical, .pq_id = before.pq_id }));
     }
-    try replica.applyStandaloneCommand(group, activate);
-    try replica.applyStandaloneCommand(group, activate);
-    try replica.applyStandaloneCommand(group, decoded);
+    try log.append(&replica, activate);
+    try log.append(&replica, activate);
+    try log.append(&replica, decoded);
     try t.expect(try replica.statementActivationMatches(group, 9, receipt, .{}));
     try t.expect(!try replica.statementPageMatches(group, first, .{}));
     try t.expect(!try replica.statementPreparationMatches(group, confirmation, .{}));
-    var txn = try replica.store.beginReadTxn();
+    replica.deinit();
+    replica_open = false;
+    var completed = try statement_cover.reopen(target);
+    defer completed.deinit();
+    try log.verify(&completed);
+    try t.expect(try completed.statementActivationMatches(group, 9, receipt, .{}));
+    try t.expect(!try completed.statementPreparationMatches(group, confirmation, .{}));
+    var txn = try completed.store.beginReadTxn();
     defer txn.abort();
     var buf: [192]u8 = undefined;
     try t.expect(!try txn.hasPrefix(try statement_evidence.prefix(&buf, group)));
+    if (count == statement_evidence.max_ranges) {
+        std.debug.print("paged activation backend={s} ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d} issuers={d} prepare_wire_bytes={d} page_wire_bytes={d} activation_wire_bytes={d} checkpoint_index={d} reopened_index={d}\n", .{
+            @tagName(backend),
+            count,
+            statement_evidence.max_pages,
+            first.len,
+            encoded.len,
+            snapshot_len,
+            issuers.len,
+            prepare_wire_len,
+            wire.len,
+            activation_wire.len,
+            checkpoint_index,
+            log.index,
+        });
+    }
 }
 
 fn checkStatementColdOpen(marked: bool) !void {
@@ -20097,7 +20156,7 @@ fn checkStatementColdOpen(marked: bool) !void {
         .{ .group = 302, .shard = 302, .range = 302, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("m", "") },
     };
     const table: metadata.TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{}", .requires_statement_timeline = marked };
-    _ = try seedStatementCover(a, root, group, incarnation, table, .raft, statement_cover_issuers[0..1], &[_]metadata.RangeRecord{
+    _ = try seedStatementCover(a, .{ .root_dir = root }, group, incarnation, table, null, statement_cover_issuers[0..1], &[_]metadata.RangeRecord{
         .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m", .doc_identity_shard_id = 12, .doc_identity_range_id = 21 },
         .{ .table_id = 9, .group_id = 302, .start_key = "m" },
     });
@@ -23090,6 +23149,135 @@ test "relational integrity restore staging cancellation survives snapshots witho
     try applyRestoreStagingForTest(&restored, &txn, group_id, .{ .id = replacement.id, .action = .reserve, .plan = replacement });
     try std.testing.expectError(error.NotFound, txn.get(try restore_staging.jobKey(&buf, group_id, replacement.id)));
     _ = try txn.get(try restore_staging.identityKey(&buf, group_id, .group, 701));
+}
+
+test "relational integrity restore staging enrolls only a complete released cohort under the current catalog" {
+    const alloc = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/released", .{tmp.sub_path});
+    var store = try ApplyStore.init(alloc, .{ .root_dir = root });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "01010101010101010101010101010101".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    const ns: @FieldType(restore_staging.SourceArtifact, "source_namespace") = .{ .table_id = 1, .shard_id = 601, .range_id = 601 };
+    const target: restore_staging.Target = .{
+        .source_table_id = 1,
+        .table = .{ .table_id = 11, .name = "documents", .schema_json = "{}" },
+        .ranges = &.{.{ .table_id = 11, .group_id = 701, .range_id = 701, .doc_identity_shard_id = 701, .doc_identity_range_id = 701, .start_key = "" }},
+        .source_artifacts = &.{.{
+            .target_group_id = 701,
+            .source_namespace = ns,
+            .format = .native,
+            .snapshot_path = "snapshot",
+            .artifact_size_bytes = 1,
+            .artifact_sha256 = @splat(2),
+            .cohort_seal = .{ .digest = @splat(3), .fence = .{
+                .role = .backup_snapshot,
+                .transition_id = 55,
+                .attempt = 3,
+                .peer_group_id = 601,
+                .owner_group_id = 601,
+                .namespace = ns,
+                .catalog_digest = @splat(1),
+            } },
+        }},
+    };
+    const plan: restore_staging.Plan = .{
+        .id = @splat(4),
+        .cohort_digest = @splat(9),
+        .targets = &.{target},
+        .source_location = "file:///archive",
+        .source_connection = "released_fixture",
+    };
+    const digest = try plan.digest(alloc);
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    var buf: [256]u8 = undefined;
+    // Possession of a valid plan digest alone cannot change publication
+    // policy for an unsealed archive, active source or current reservation.
+    for (0..7) |fault| {
+        var candidate = target;
+        var artifact = target.source_artifacts[0];
+        var other = plan;
+        switch (fault) {
+            0 => artifact.cohort_seal = null,
+            1 => candidate.table.statement_timeline = .{ .activation_epoch = 7, .lineage = @splat(3) },
+            2 => other.expected_incarnation = incarnation,
+            3 => other.source_connection = "",
+            4 => other.source_location = "",
+            5 => artifact.cohort_seal.?.fence.peer_group_id += 1,
+            6 => artifact.cohort_seal.?.digest = @splat(0),
+            else => unreachable,
+        }
+        candidate.source_artifacts = &.{artifact};
+        other.targets = &.{candidate};
+        const job: restore_staging.Job = .{ .plan = other, .plan_digest = try other.digest(a) };
+        if (fault < 5) {
+            try std.testing.expect(try job.releasedPublicationPlan(a, incarnation) == null);
+        } else try std.testing.expectError(error.InvalidRestoreStaging, job.releasedPublicationPlan(a, incarnation));
+    }
+    const table_key = try a.dupe(u8, try tableKeyForGroup(&buf, group, 11));
+    const job_key = try a.dupe(u8, try restore_staging.jobKey(&buf, group, plan.id));
+    const incarnation_key = try a.dupe(u8, try metadataIncarnationKeyForGroup(&buf, group));
+    // A new distributed reservation cannot omit its timeline marker.
+    store.active_resolver_apply_position = .{ .term = 1, .index = 1 };
+    try applyRestoreStagingForTest(&store, &txn, group, .{ .id = plan.id, .action = .reserve, .plan = plan });
+    try std.testing.expectError(error.NotFound, txn.get(job_key));
+    // Reproduce the pre-timeline reservation and its durable owner work.
+    store.active_resolver_apply_position = .{};
+    try applyRestoreStagingForTest(&store, &txn, group, .{ .id = plan.id, .action = .reserve, .plan = plan });
+    const original = try a.dupe(u8, try txn.get(job_key));
+    store.active_resolver_apply_position = .{ .term = 1, .index = 7 };
+    defer store.active_resolver_apply_position = .{};
+    for ([_]restore_staging.Command{
+        .{ .id = plan.id, .action = .imported, .expected_revision = 1, .receipt = .{ .group_id = 701, .range_id = 701, .plan_digest = digest, .completion_digest = @splat(1) } },
+        .{ .id = plan.id, .action = .validated, .expected_revision = 2, .receipt = .{ .group_id = 701, .range_id = 701, .plan_digest = digest, .completion_digest = @splat(2) } },
+        .{ .id = plan.id, .action = .publish, .expected_revision = 2 },
+    }) |command| try applyRestoreStagingForTest(&store, &txn, group, command);
+    try std.testing.expectError(error.NotFound, txn.get(table_key));
+    const publish: restore_staging.Command = .{
+        .id = plan.id,
+        .action = .publish,
+        .expected_revision = 2,
+        .released_publication = .{ .expected_incarnation = incarnation, .plan_digest = digest, .requires_statement_timeline = true },
+    };
+    const encoded = try std.json.Stringify.valueAlloc(a, publish, .{});
+    const transition: TransitionCommand = .{ .apply_restore_staging = encoded };
+    const wire = try encodeTransitionCommand(a, transition);
+    try std.testing.expect(try transition.reservesStatementTimeline(a));
+    try std.testing.expect(statementEntry(wire));
+    try std.testing.expect(containsStatementEntry(wire));
+    var wrong = publish;
+    wrong.action = .begin_cancel;
+    try std.testing.expectError(error.InvalidRestoreStaging, wrong.validate(a));
+    wrong = publish;
+    wrong.released_publication.?.requires_statement_timeline = false;
+    try std.testing.expectError(error.InvalidRestoreStaging, wrong.validate(a));
+    wrong = publish;
+    wrong.released_publication.?.plan_digest[0] ^= 1;
+    try applyRestoreStagingForTest(&store, &txn, group, wrong);
+    wrong = publish;
+    wrong.released_publication.?.expected_incarnation[0] ^= 1;
+    try applyRestoreStagingForTest(&store, &txn, group, wrong);
+    const receipt_key = try a.dupe(u8, try restore_staging.receiptKey(&buf, group, plan.id, .validating, 701));
+    const validated = try a.dupe(u8, try txn.get(receipt_key));
+    try txn.delete(receipt_key);
+    try applyRestoreStagingForTest(&store, &txn, group, publish);
+    try std.testing.expectError(error.NotFound, txn.get(table_key));
+    try std.testing.expect((try decodeMetadataIncarnationRecord(try txn.get(incarnation_key))).statement_format == .none);
+    try txn.put(receipt_key, validated);
+    try applyRestoreStagingForTest(&store, &txn, group, publish);
+    try applyRestoreStagingForTest(&store, &txn, group, publish);
+    const published = try decodeTableRecord(a, try txn.get(table_key));
+    try std.testing.expect(published.requires_statement_timeline and published.statement_timeline == null);
+    try std.testing.expect((try decodeMetadataIncarnationRecord(try txn.get(incarnation_key))).statement_format == .native);
+    try std.testing.expectEqualSlices(u8, original, try txn.get(job_key));
+    try std.testing.expectEqualSlices(u8, validated, try txn.get(receipt_key));
 }
 
 test "relational integrity restore staging overwrite keeps old generation until fenced atomic cutover" {
@@ -61509,12 +61697,32 @@ pub const ApplyStore = struct {
                     const cancel_required = job.value.plan.cancellationOwnerCount();
                     if ((command.action == .publish and !counts.publicationReady(next)) or
                         (command.action == .finish_cancel and (next.state != .canceling or next.completed_owners != cancel_required))) return;
-                    // Also guard jobs staged by an earlier binary, before
-                    // deleting a replacement or publishing any part of the set.
+                    // Derive only the destination of a released backup. Job
+                    // bytes, owner scopes and receipts keep their old digest.
+                    var publication_plan = job.value.plan;
+                    if (command.released_publication) |binding| {
+                        if (self.active_resolver_apply_position.index == 0 or catalog != null or catalog_progress or
+                            !std.mem.eql(u8, &command.id, &job.value.plan.id) or !std.mem.eql(u8, &binding.plan_digest, &job.value.plan_digest) or
+                            !try metadataIncarnationMatchesTxn(txn, group_id, binding.expected_incarnation)) return;
+                        publication_plan = (job.value.releasedPublicationPlan(catalog_arena.allocator(), binding.expected_incarnation) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => return,
+                        }) orelse return;
+                        // The counter alone cannot prove coverage for a job
+                        // whose original reservation predates this decoder.
+                        for (publication_plan.targets) |target| for (target.ranges) |range| {
+                            for ([_]restore_staging.State{ .importing, .validating }) |phase| {
+                                var receipt_buf: [256]u8 = undefined;
+                                const key = try restore_staging.receiptKey(&receipt_buf, group_id, command.id, phase, range.group_id);
+                                const receipt = (try stagingGet(txn, key)) orelse return;
+                                const record = restore_staging.ReceiptRecord.decode(receipt) catch return;
+                                if (record.payload.len != @sizeOf(restore_staging.Digest) or std.mem.allEqual(u8, record.payload, 0)) return;
+                            }
+                        };
+                    }
                     if (command.action == .publish) {
-                        const plan = job.value.plan;
-                        if (try self.invalidRestoreTimelines(&plan)) return;
-                        if (markedRestoreTargets(plan.targets)) {
+                        if (try self.invalidRestoreTimelines(&publication_plan)) return;
+                        if (command.released_publication == null and markedRestoreTargets(publication_plan.targets)) {
                             var identity_buf: [192]u8 = undefined;
                             const identity = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&identity_buf, group_id)));
                             if (identity.statement_format == .none) return;
@@ -61585,7 +61793,7 @@ pub const ApplyStore = struct {
                         else => return err,
                     };
                     const publication_sequences = if (command.action == .publish) try handoffSequenceOverlay(catalog_arena.allocator(), job.value.plan.targets) else sql_sequence_bindings.Overlay{};
-                    if (command.action == .publish) for (job.value.plan.targets) |target| {
+                    if (command.action == .publish) for (publication_plan.targets) |target| {
                         if (target.native_reset != null) {
                             if (target.native_drop_settlement != null) _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.lost_native_settlement_version);
                             try native_settlement.requireResetDrop(catalog_arena.allocator(), txn, group_id, target);
@@ -61619,6 +61827,9 @@ pub const ApplyStore = struct {
                                 resource.* = prepared.resource;
                             };
                         };
+                        // Install the decoder floor atomically with the first
+                        // publication writes, after the full roster is admitted.
+                        if (command.released_publication != null) _ = try requireStatementFormatTxn(txn, group_id);
                         for (view_publications.items) |prepared| try self.writeSqlViewAuxTxn(txn, group_id, prepared);
                         try self.applyColumnSequenceHandoffsTxn(catalog_arena.allocator(), txn, group_id, job.value.plan);
                         for (job.value.plan.targets) |target| if (target.replace) |old| {
@@ -74504,9 +74715,9 @@ fn markedRestoreTargets(targets: anytype) bool {
     return false;
 }
 
-// Publication carries only a job ID. Enroll the decoder at reservation,
-// while the immutable destination tables are still on the wire. Neither a
-// replacement's prior table nor later progress receipts confer authority.
+// Enroll at reservation. A released job needs an explicit, digest-bound
+// publication to reserve the decoder. A bare publish, replacement's prior
+// table or later progress receipt cannot confer this authority.
 fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime shape: enum { command, plan }) !bool {
     if (bytes.len > restore_staging.max_encoded_bytes) return error.InvalidMetadataTransitionEncoding;
     if (!possibleTimelineRequirement(bytes)) return false;
@@ -74515,6 +74726,7 @@ fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime
     const Header = if (shape == .plan) Plan else struct {
         action: ?restore_staging.Command.Action = null,
         plan: ?Plan = null,
+        released_publication: ?struct { requires_statement_timeline: bool } = null,
     };
     var header = record_reader.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -74522,6 +74734,10 @@ fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime
     };
     defer header.deinit();
     const plan = if (shape == .plan) header.value else blk: {
+        if (header.value.action == .publish) {
+            const released = header.value.released_publication orelse return false;
+            return released.requires_statement_timeline;
+        }
         if (header.value.action != .reserve) return false;
         break :blk header.value.plan orelse return false;
     };
@@ -92488,7 +92704,15 @@ test "metadata raft apply store atomically fences table replacement during a ran
     };
     var replacement = expected;
     replacement.description = "replacement";
-    replacement.schema_json = "{\"title\":{\"type\":\"text\"}}";
+    // Change a field in the transition contract without crossing the
+    // independent document timeline gate on this pre-activation table.
+    replacement.indexes_json = "{}";
+    var schema_change = expected;
+    schema_change.schema_json = "{\"title\":{\"type\":\"text\"}}";
+    const schema_cmd = try encodeTransitionCommand(std.testing.allocator, .{
+        .compare_and_replace_table = .{ .expected = expected, .replacement = schema_change },
+    });
+    defer std.testing.allocator.free(schema_cmd);
 
     const table_cmd = try encodeTransitionCommand(std.testing.allocator, .{ .upsert_table = expected });
     defer std.testing.allocator.free(table_cmd);
@@ -92544,6 +92768,7 @@ test "metadata raft apply store atomically fences table replacement during a ran
     var table = (try store.getTable(std.testing.allocator, 21, expected.table_id)).?;
     defer metadata_table_manager.freeTable(std.testing.allocator, table);
     try std.testing.expectEqualStrings("", table.description);
+    try std.testing.expectEqualStrings(expected.indexes_json, table.indexes_json);
     const active_fence = try store.getTableTransitionFence(21, expected.table_id);
     try std.testing.expectEqual(@as(u64, 2), active_fence.generation);
     try std.testing.expectEqual(@as(u32, 1), active_fence.active_count);
@@ -92562,18 +92787,23 @@ test "metadata raft apply store atomically fences table replacement during a ran
     defer std.testing.allocator.free(terminal_cmd);
     const terminal_entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 5, .entry_type = .normal, .data = terminal_cmd },
-        .{ .term = 1, .index = 6, .entry_type = .normal, .data = replace_cmd },
+        .{ .term = 1, .index = 6, .entry_type = .normal, .data = schema_cmd },
+        // Finalization lifts the range fence, but never authorizes an
+        // untracked schema change. The valid CAS still sees its preimage.
+        .{ .term = 1, .index = 7, .entry_type = .normal, .data = replace_cmd },
     });
     defer std.testing.allocator.free(terminal_entries);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
-        .commit_index = 6,
+        .commit_index = 7,
         .entries_bytes = terminal_entries,
     });
 
     metadata_table_manager.freeTable(std.testing.allocator, table);
     table = (try store.getTable(std.testing.allocator, 21, expected.table_id)).?;
     try std.testing.expectEqualStrings("replacement", table.description);
+    try std.testing.expectEqualStrings(expected.schema_json, table.schema_json);
+    try std.testing.expectEqualStrings(replacement.indexes_json, table.indexes_json);
     const terminal_fence = try store.getTableTransitionFence(21, expected.table_id);
     try std.testing.expectEqual(@as(u64, 3), terminal_fence.generation);
     try std.testing.expectEqual(@as(u32, 0), terminal_fence.active_count);
@@ -92600,7 +92830,7 @@ test "metadata raft apply store atomically fences table replacement during a ran
             std.testing.allocator,
             &.{.{
                 .term = 1,
-                .index = 7,
+                .index = 8,
                 .entry_type = .normal,
                 .data = stale_admission_cmd,
             }},
@@ -92608,7 +92838,7 @@ test "metadata raft apply store atomically fences table replacement during a ran
     defer std.testing.allocator.free(stale_admission_entries);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
-        .commit_index = 7,
+        .commit_index = 8,
         .entries_bytes = stale_admission_entries,
     });
 
@@ -92655,15 +92885,15 @@ test "metadata raft apply store atomically fences table replacement during a ran
     const stale_merge_entries = try replication_apply.encodeCommittedEntries(
         std.testing.allocator,
         &.{
-            .{ .term = 1, .index = 8, .entry_type = .normal, .data = donor_cmd },
-            .{ .term = 1, .index = 9, .entry_type = .normal, .data = receiver_cmd },
-            .{ .term = 1, .index = 10, .entry_type = .normal, .data = stale_merge_cmd },
+            .{ .term = 1, .index = 9, .entry_type = .normal, .data = donor_cmd },
+            .{ .term = 1, .index = 10, .entry_type = .normal, .data = receiver_cmd },
+            .{ .term = 1, .index = 11, .entry_type = .normal, .data = stale_merge_cmd },
         },
     );
     defer std.testing.allocator.free(stale_merge_entries);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
-        .commit_index = 10,
+        .commit_index = 11,
         .entries_bytes = stale_merge_entries,
     });
     const merges = try store.listMergeTransitions(std.testing.allocator, 21);

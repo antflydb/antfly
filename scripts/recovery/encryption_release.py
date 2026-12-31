@@ -42,7 +42,9 @@ _SCALE = re.compile(
     r"issuers=(?P<issuers>[1-9][0-9]*) "
     r"prepare_wire_bytes=(?P<prepare_wire_bytes>[1-9][0-9]*) "
     r"page_wire_bytes=(?P<page_wire_bytes>[1-9][0-9]*) "
-    r"activation_wire_bytes=(?P<activation_wire_bytes>[1-9][0-9]*)"
+    r"activation_wire_bytes=(?P<activation_wire_bytes>[1-9][0-9]*) "
+    r"checkpoint_index=(?P<checkpoint_index>[1-9][0-9]*) "
+    r"reopened_index=(?P<reopened_index>[1-9][0-9]*)"
 )
 
 
@@ -73,6 +75,11 @@ def _activation_scale(line, backend):
     if not (
         sizes["ranges"] == 4096
         and sizes["pages"] == 64
+        # Initialization, PREPARE, pages except the tail, one duplicate.
+        and sizes["checkpoint_index"] == 2 + sizes["pages"]
+        # Incomplete activation, stale and damaged tails with their
+        # activation attempts, corrected tail, two activations and replay.
+        and sizes["reopened_index"] == sizes["checkpoint_index"] + 9
         and sizes["issuers"] == 3
         and sizes["largest_page_bytes"] == full_page <= 512 << 10
         and (sizes["pages"] - 1) * full_page <= sizes["partial_snapshot_bytes"] < 2**64

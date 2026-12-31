@@ -822,6 +822,7 @@ def observer(case, monkeypatch):
         if args[1] != "storage":
             return old(args, timeout, **kwargs)
         assert kwargs["memory_bytes"] == case.plan["limits"]["memory_bytes"]
+        assert kwargs["deadline"] == operation_control.current().deadline
         assert args[2] == "verify-directory-key" and args[-1] == keyring
         report_hash = restored._sha(args[3])
         case.verified.append(args[4])

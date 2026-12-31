@@ -5199,6 +5199,17 @@ pub const ProvisionedTableReadSource = struct {
         }
     };
 
+    const StatementDeadlines = struct {
+        admission_ns: u64,
+        execution_ns: u64,
+
+        fn forAdmission(self: StatementDeadlines, original: table_read_source.RelationalStatementScan) table_read_source.RelationalStatementScan {
+            var bounded = original;
+            bounded.opts.execution_deadline_ns = self.admission_ns;
+            return bounded;
+        }
+    };
+
     fn openRelationalStatement(ptr: *anyopaque, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         if (scans.len == 0 or scans.len > 64) return error.SqlProgramLimitExceeded;
@@ -5206,18 +5217,18 @@ pub const ProvisionedTableReadSource = struct {
         for (scans) |input| if (input.opts.execution_deadline_ns) |deadline| {
             requested_deadline = @min(requested_deadline orelse deadline, deadline);
         };
-        // ScanOptions crosses native owners and always carries platform time.
-        // The retry loop can sleep on the catalog clock using a translated cut.
-        const native_deadline = @min(requested_deadline orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = native_deadline }));
-        const bounded = try alloc.dupe(@import("antfly_local_sources").api_table_read_source.RelationalStatementScan, scans);
-        defer alloc.free(bounded);
-        for (bounded) |*input| input.opts.execution_deadline_ns = native_deadline;
+        // Freeze both platform deadlines before any retry. The short mutation
+        // fence bounds admission, including validation of every alias. A cursor
+        // must still serve the statement after sibling owners have confirmed.
+        const now = platform_time.monotonicNs();
+        const execution_ns = requested_deadline orelse now +| @as(u64, @import("retained_read_rpc.zig").max_lease_ms) * std.time.ns_per_ms;
+        const deadlines: StatementDeadlines = .{ .admission_ns = @min(execution_ns, now +| 5 * std.time.ns_per_s), .execution_ns = execution_ns };
+        const budget = self.catalog.translateBudget(.{ .deadline_ns = deadlines.admission_ns });
         var backoff: u64 = std.time.ns_per_ms;
         while (true) {
             for (scans) |input| if (input.opts.cancellation) |token| try token.check();
             budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.SqlStatementReadUnavailable else err;
-            return openRelationalStatementOnce(ptr, alloc, bounded, consistency) catch |err| {
+            return openRelationalStatementOnce(ptr, alloc, scans, consistency, deadlines) catch |err| {
                 // The five-second capture budget can expire inside an owner
                 // read as well as between attempts. Only the original caller
                 // can cancel the statement. Never retry an advanced page.
@@ -5237,7 +5248,7 @@ pub const ProvisionedTableReadSource = struct {
         }
     }
 
-    fn openRelationalStatementOnce(ptr: *anyopaque, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
+    fn openRelationalStatementOnce(ptr: *anyopaque, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, deadlines: StatementDeadlines) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
         if (self.local_read_source == null and self.distributed_router == null) return error.SqlStatementSnapshotRequired;
@@ -5252,7 +5263,7 @@ pub const ProvisionedTableReadSource = struct {
         errdefer retained.proof_arena.deinit();
         // Initialization above owns only allocations; from here the helper
         // releases all initialized snapshots and routing activity on failure.
-        return finishRelationalStatement(self, alloc, scans, consistency, retained) catch |err| {
+        return finishRelationalStatement(self, alloc, scans, consistency, retained, deadlines) catch |err| {
             // finishRelationalStatement retires completed and partial views
             // together with their acquisition fences before returning an error.
             for (retained.prepared[0..retained.prepared_count]) |*prepared| prepared.deinit();
@@ -5652,7 +5663,7 @@ pub const ProvisionedTableReadSource = struct {
         return .{ .ptr = owned, .vtable = &.{ .renew = SnapshotCohort.renew, .contains_table = SnapshotCohort.containsTable, .open = SnapshotCohort.open, .open_guarded = SnapshotCohort.openGuarded, .graph_page = SnapshotCohort.graphPage, .close = SnapshotCohort.close } };
     }
 
-    fn finishRelationalStatement(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, retained: *RetainedStatementRead) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
+    fn finishRelationalStatement(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, scans: []const @import("antfly_local_sources").api_table_read_source.RelationalStatementScan, consistency: raft_mod.ReadConsistency, retained: *RetainedStatementRead, deadlines: StatementDeadlines) !@import("antfly_local_sources").api_table_read_source.RelationalStatementRead {
         const Fence = table_read_source.StatementReadFence;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -5660,14 +5671,12 @@ pub const ProvisionedTableReadSource = struct {
         const Participant = struct { scan_index: usize, group_index: usize };
         var participants: std.ArrayList(Participant) = .empty;
         const mapping = try temporary.alloc([]usize, scans.len);
-        var wait_budget = self.catalog.budget(null);
-        wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+        const wait_budget = self.catalog.translateBudget(.{ .deadline_ns = deadlines.admission_ns });
         // Complete all read-index/catalog preparation before freezing a
         // participant. Repeated scans/aliases share capture, not cursor state.
-        for (scans, 0..) |input, scan_index| {
+        for (scans, 0..) |original, scan_index| {
+            const input = deadlines.forAdmission(original);
             if (input.opts.cancellation) |token| try token.check();
-            const deadline = self.catalog.deadlineFrom(.{ .deadline_ns = input.opts.execution_deadline_ns });
-            if (deadline) |value| wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, value);
             retained.prepared[scan_index] = try self.prepareRoutedSpanRead(alloc, input.table, input.from, input.to, .{ .scan = .{ .from_key = input.from, .to_key = input.to, .opts = input.opts } }, .stale, .general);
             retained.prepared_count += 1;
             const prepared = &retained.prepared[scan_index];
@@ -5707,7 +5716,7 @@ pub const ProvisionedTableReadSource = struct {
         var routed_count: usize = 0;
         defer for (owner_routes[0..routed_count]) |*route| route.deinit(temporary);
         for (participants.items, owner_routes, owner_schema_versions) |participant, *route, *schema_version| {
-            const input = scans[participant.scan_index];
+            const input = deadlines.forAdmission(scans[participant.scan_index]);
             const prepared = &retained.prepared[participant.scan_index];
             const group = prepared.group_ids[participant.group_index];
             route.* = if (self.distributed_router) |router|
@@ -5741,15 +5750,19 @@ pub const ProvisionedTableReadSource = struct {
             wait_budget.checkpoint() catch |err| return if (capture_read_unavailable and err == error.CatalogRoutingSnapshotTimeout) error.SqlStatementReadUnavailable else err;
             for (scans) |input| if (input.opts.cancellation) |token| try token.check();
             for (participants.items, owner_routes, owner_schema_versions) |participant, owner_route, schema_version| {
-                const input = scans[participant.scan_index];
+                const input = deadlines.forAdmission(scans[participant.scan_index]);
                 const prepared = &retained.prepared[participant.scan_index];
                 // Remote coordinators may have no local storage owner.
                 const route_fence = prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation);
                 const fence = (switch (owner_route) {
                     .local => self.groupLocalSourceWithFence(route_fence).tryStatementReadFenceGroupLocal(alloc, prepared.group_ids[participant.group_index], input.table, input.opts, if (prepared.routes[participant.group_index].execution == .native_local) .read_index else .stale),
-                    .remote => |remote| @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, route_fence, schema_version, input.opts.execution_deadline_ns),
+                    .remote => |remote| @import("retained_read_client.zig").Client.captureStatement(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, route_fence, schema_version, deadlines.execution_ns),
                 } catch |err| {
-                    if (err != error.ReadUnavailable) return err;
+                    // A remote owner can explicitly decline a capture before
+                    // publication. Unwind this whole admission and rediscover
+                    // the route under the original deadline. Only local lock
+                    // contention is worth retrying against the same owner.
+                    if (err != error.ReadUnavailable or owner_route == .remote) return err;
                     // A frozen read-index capture can lose a tryLock or lag
                     // apply briefly. It has published no rows; release the
                     // already held fences and retry within this statement's
@@ -5768,7 +5781,9 @@ pub const ProvisionedTableReadSource = struct {
         }
         const proof_alloc = retained.proof_arena.allocator();
         const proof_lists = try proof_alloc.alloc([]const table_read_source.RelationalStatementRead.OwnerRangeProof, scans.len);
-        for (scans, mapping, 0..) |input, owner_indices, scan_index| {
+        for (scans, mapping, 0..) |original, owner_indices, scan_index| {
+            var input = original;
+            input.opts.execution_deadline_ns = deadlines.execution_ns;
             var views = try StatementViews.initCapacity(temporary, owner_indices.len);
             errdefer cleanup.collectViews(views.items);
             const proof_groups = try proof_alloc.alloc(table_read_source.RelationalStatementRead.OwnerRangeProof, if (input.opts.include_range_proofs) owner_indices.len else 0);
@@ -5807,7 +5822,12 @@ pub const ProvisionedTableReadSource = struct {
             retained.views[scan_index] = try CursorCleanup.combine(alloc, views.items, row_query.index == null and !row_query.auto_index and row_query.text_filter == null);
             retained.view_count += 1;
         }
-        for (fences) |fence| fence.validate() catch |err| return if (err == error.ReadUnavailable) error.SqlStatementReadUnavailable else err;
+        for (fences) |fence| {
+            try wait_budget.checkpoint();
+            fence.validate() catch |err| return if (err == error.ReadUnavailable) error.SqlStatementReadUnavailable else err;
+        }
+        for (scans) |input| if (input.opts.cancellation) |token| try token.check();
+        try wait_budget.checkpoint();
         retained.proofs = proof_lists;
         return .{ .ptr = retained, .views = retained.views, .vtable = &.{ .close = RetainedStatementRead.close, .range_proofs = RetainedStatementRead.rangeProofs } };
     }
@@ -24980,12 +25000,22 @@ fn consumerTests() type {
                 closes: usize = 0,
                 releases: usize = 0,
                 expected_execution_deadline: ?u64 = null,
+                short_admission: bool = false,
+                capture_deadline: ?u64 = null,
+                cancel_validation: ?*std.atomic.Value(bool) = null,
                 fn capture(ptr: *anyopaque, _: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, _: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?Fence {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expect(!self.held);
                     try std.testing.expectEqual(@as(usize, 2), self.admission.active);
                     try std.testing.expectEqual(group, fence.route.group_id);
-                    if (self.expected_execution_deadline) |deadline|
+                    try std.testing.expectEqual(fence.admission_deadline_ns, opts.execution_deadline_ns);
+                    if (self.short_admission) {
+                        const end = opts.execution_deadline_ns orelse return error.TestUnexpectedResult;
+                        try std.testing.expect(end <= platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+                        try std.testing.expect(end < self.expected_execution_deadline.?);
+                        if (self.capture_deadline) |first| try std.testing.expectEqual(first, end);
+                        self.capture_deadline = end;
+                    } else if (self.expected_execution_deadline) |deadline|
                         try std.testing.expectEqual(@as(?u64, deadline), opts.execution_deadline_ns);
                     try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency);
                     self.captures += 1;
@@ -25004,6 +25034,9 @@ fn consumerTests() type {
                     if (self.fail_final_validation and self.opens_since_capture == 2) {
                         self.fail_final_validation = false;
                         return error.ReadUnavailable;
+                    }
+                    if (self.opens_since_capture == 2) {
+                        if (self.cancel_validation) |signal| signal.store(true, .release);
                     }
                 }
                 fn open(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, opts: db_mod.types.ScanOptions) !View {
@@ -25116,6 +25149,119 @@ fn consumerTests() type {
             timed_input.opts.execution_deadline_ns = fixture.expected_execution_deadline;
             const timed = try routed.source().openRelationalStatement(std.testing.allocator, &.{ timed_input, timed_input }, .stale);
             timed.deinit();
+
+            // Even with a different catalog epoch, reacquisition shares one
+            // short admission cut. Both aliases then own the earliest caller
+            // deadline, including the alias that supplied a longer lifetime.
+            fixture.transient_unavailable = true;
+            fixture.short_admission = true;
+            fixture.expected_execution_deadline = platform_time.monotonicNs() +| 15 * std.time.ns_per_s;
+            timed_input.opts.execution_deadline_ns = fixture.expected_execution_deadline;
+            var later = timed_input;
+            later.opts.execution_deadline_ns = fixture.expected_execution_deadline.? +| 5 * std.time.ns_per_s;
+            const before_retry = fixture.captures;
+            const longer = try routed.source().openRelationalStatement(std.testing.allocator, &.{ later, timed_input }, .stale);
+            longer.deinit();
+            try std.testing.expectEqual(before_retry + 2, fixture.captures);
+
+            // Cancellation of the second alias during the final shared
+            // confirmation must retire both unpublished views without retry.
+            var stop = std.atomic.Value(bool).init(false);
+            fixture.capture_deadline = null;
+            fixture.cancel_validation = &stop;
+            timed_input.opts.cancellation = .fromAtomic(&stop);
+            const before_cancel = fixture.captures;
+            try std.testing.expectError(error.Canceled, routed.source().openRelationalStatement(std.testing.allocator, &.{ later, timed_input }, .stale));
+            try std.testing.expectEqual(before_cancel + 1, fixture.captures);
+            try std.testing.expectEqual(fixture.opens, fixture.closes);
+            try std.testing.expectEqual(@as(usize, 0), admission.active);
+            try std.testing.expect(!fixture.held);
+        }
+
+        test "relational statement retries unavailable capture with fresh remote ownership before evaluation" {
+            const Probe = struct {
+                admission: *TopologyReadAdmissionTracker,
+                resolutions: usize = 0,
+                requests: usize = 0,
+                connection: u128 = 0,
+                retired: bool = false,
+
+                fn localId(_: *anyopaque) u64 {
+                    return 1;
+                }
+                fn localStatus(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
+                    return .absent;
+                }
+                fn nodeUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
+                    return null;
+                }
+                fn routes(ptr: *anyopaque, a: std.mem.Allocator, ids: []const u64, _: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqualSlices(u64, &.{7001}, ids);
+                    try std.testing.expectEqual(@as(usize, 0), self.admission.active);
+                    self.resolutions += 1;
+                    // The refreshed route denies admission. That decision must
+                    // win without another capture or a second retry.
+                    if (self.resolutions > 1) {
+                        try std.testing.expect(self.retired);
+                        return error.Forbidden;
+                    }
+                    const out = try a.alloc(table_router.GroupRoute, 1);
+                    errdefer a.free(out);
+                    out[0] = .{ .remote = .{ .node_id = 2, .base_uri = try a.dupe(u8, "http://owner-2") } };
+                    return out;
+                }
+                fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.requests += 1;
+                    var parsed = try std.json.parseFromSlice(@import("retained_read_rpc.zig").Request, a, request.body, .{});
+                    defer parsed.deinit();
+                    const rpc = parsed.value;
+                    if (self.requests == 1) {
+                        try std.testing.expect(rpc.operation == .capture and rpc.connection != 0);
+                        self.connection = rpc.connection;
+                    } else {
+                        try std.testing.expect(rpc.operation == .cancel and rpc.connection == self.connection);
+                        self.retired = true;
+                    }
+                    const headers = try a.alloc(http_common.Header, 1);
+                    headers[0] = .{
+                        .name = try a.dupe(u8, metadata_api.catalog_route_fence_ack_header),
+                        .value = try a.dupe(u8, metadata_api.catalog_route_fence_ack_value),
+                    };
+                    return .{ .status = 503, .body = try a.dupe(u8, "ReadUnavailable"), .headers = headers };
+                }
+            };
+            var catalog: MutableReadTopologyCatalog = .{};
+            var admission: TopologyReadAdmissionTracker = .{ .catalog = &catalog };
+            var probe: Probe = .{ .admission = &admission };
+            var routed: ProvisionedTableReadSource = .{
+                .replica_root_dir = "unused",
+                .catalog = catalog.iface(),
+                .read_safety_barrier = raft_mod.read_gate.alreadyReadSafeBarrier(),
+                .prepare_for_read = admission.iface(),
+                .distributed_router = .{ .ptr = &probe, .vtable = &.{
+                    .local_node_id = Probe.localId,
+                    .local_status = Probe.localStatus,
+                    .node_base_uri = Probe.nodeUri,
+                    .resolve_group_routes = Probe.routes,
+                } },
+                .distributed_executor = .{
+                    .ptr = &probe,
+                    .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io),
+                    .vtable = &.{ .execute = Probe.execute },
+                },
+            };
+            const input: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan = .{
+                .table = "docs",
+                .opts = .{ .relational_query = .{ .fields = &.{}, .schema_version = 1 }, .include_range_proofs = true },
+            };
+            try std.testing.expectError(error.Forbidden, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
+            try std.testing.expectEqual(@as(usize, 2), probe.resolutions);
+            try std.testing.expectEqual(@as(usize, 2), probe.requests);
+            try std.testing.expect(probe.retired);
+            try std.testing.expectEqual(admission.begins, admission.ends);
+            try std.testing.expectEqual(@as(usize, 0), admission.active);
         }
 
         test "relational row query full-key index proof requires every routed owner" {

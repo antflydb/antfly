@@ -4602,6 +4602,7 @@ pub const AntflyApiHandler = struct {
                     std.log.warn("backup pin failed phase=owner_dispatch action={s} group_id={d} class={s}", .{ @tagName(parsed.value), params.group_id, @errorName(err) });
                 return switch (err) {
                     error.InvalidBackupFence => textResponse(ctx, 400, "invalid backup pin owner"),
+                    error.BackupSealWalBudgetExceeded => textResponse(ctx, 409, backups_api.backup_wal_budget_body),
                     error.IndexRebuilding => textResponse(ctx, 503, @import("antfly_local_sources").api_backup_contract.backup_pin_rebuilding),
                     error.EnrichmentRetryInProgress => textResponse(ctx, 503, @import("antfly_local_sources").api_backup_contract.backup_pin_enriching),
                     error.IntegrityTopologyChanged, error.IntegrityTopologyMissing, error.IntegrityCatalogChanged, error.CatalogChanged => textResponse(ctx, 409, "backup pin authority changed"),
@@ -10363,6 +10364,7 @@ pub const AntflyApiHandler = struct {
         execution_admission_rejected: bool = false,
         execution_entered: bool = false,
         failure_published: bool = false,
+        finish_failure: if (builtin.mode == .debug) ?anyerror else void = if (builtin.mode == .debug) null else {},
         is_write: bool = false,
         preparation: *RequestAdmission.Lease,
         prepared_mode: SQLPreparedMode = .statement,
@@ -10647,6 +10649,7 @@ pub const AntflyApiHandler = struct {
                     self.adapter.transaction_status = .failed;
                 };
                 command_scope.finish() catch |err| {
+                    if (comptime builtin.mode == .debug) self.finish_failure = err;
                     if (self.failure == null) self.failure = if (self.execution_entered or self.prepared_response != null) error.SqlMutationOutcomeUnknown else err;
                 };
                 self.adapter.context = original_context;
@@ -12059,6 +12062,12 @@ pub const AntflyApiHandler = struct {
             }
             const diagnostic = sql_execution.diagnostic(err);
             const outcome_unknown = std.mem.eql(u8, diagnostic.code, "40003");
+            // Keep the control-plane failure distinct from the public
+            // outcome. Never log the statement, session identifiers or data.
+            if (comptime builtin.mode == .debug) {
+                if (outcome_unknown)
+                    std.debug.print("SQL command outcome unconfirmed cause={s} finish={s} entered={}\n", .{ @errorName(failure), if (job.finish_failure) |reason| @errorName(reason) else "none", job.execution_entered });
+            }
             if (job.managed_write == null and !job.adapter.reports_existing_commit and outcome_unknown)
                 completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, null);
             if (std.mem.eql(u8, diagnostic.code, "XX000")) std.log.warn("SQL execution internal failure err={s}", .{@errorName(err)});

@@ -20,6 +20,7 @@
 const std = @import("std");
 const raft = @import("raft_engine").core;
 const batch = @import("raft_batch.zig");
+const statement_route = @import("statement_route.zig");
 const protocol = @import("../common/data_raft_protocol.zig");
 const dependencies = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
 
@@ -164,8 +165,166 @@ pub const Pin = struct {
     }
 };
 
+/// An existing timeline can carry a backup control while a voter is
+/// unavailable. This is never authority to install a decoder or a route.
+/// The initial installation requires a unanimous decoder preflight under
+/// the Raft append lock. Bind its exact committed bytes to the independently
+/// recovered projection and require the original roster through this append.
+pub const BackupControl = struct {
+    install: Pin,
+    installer: u64,
+    barrier_digest: [32]u8,
+    barrier_len: usize,
+
+    pub fn verify(
+        a: std.mem.Allocator,
+        scope: Scope,
+        affirmative_peers: usize,
+        durable: u16,
+        bytes: []const u8,
+        projected: *const statement_route.Record,
+        table: []const u8,
+        requested: *const @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence,
+    ) !BackupControl {
+        if (scope.voters < 3 or affirmative_peers < scope.voters / 2 or affirmative_peers >= scope.voters or
+            !protocol.isMountedStatementFloor(durable) or bytes.len > max_intent_bytes or !protocol.isStatementInstall(bytes) or
+            projected.installed.term > scope.leader_term or !std.mem.eql(u8, projected.table, table))
+            return error.ReadUnavailable;
+        // Catalog changes (for example, indexing) may advance the revision.
+        // Neither the logical timeline nor any physical owner may change.
+        var offered = requested.nativeJsonProjection();
+        if (offered.catalog_revision < projected.fence.catalog_revision) return error.TopologyChanged;
+        offered.catalog_revision = projected.fence.catalog_revision;
+        if (!std.meta.eql(offered, projected.fence.nativeJsonProjection())) return error.TopologyChanged;
+        const installed = try statement_route.decodeInstall(a, scope.group, projected.installed, bytes);
+        defer installed.deinit();
+        if (installed.replacement != null or installed.intent.usesQuePaxa()) return error.ReadUnavailable;
+        const expected = try installed.record.encode(a, scope.group);
+        defer a.free(expected);
+        const actual = try projected.encode(a, scope.group);
+        defer a.free(actual);
+        if (!std.mem.eql(u8, expected, actual)) return error.TopologyChanged;
+        const installer = for (installed.intent.ranges) |range| {
+            if (range.group == scope.group) break range.placement.node;
+        } else return error.TopologyChanged;
+        const barrier = try batch.encodeProtocolBarrier(a, table, durable);
+        defer a.free(barrier);
+        return .{
+            .install = .{ .scope = scope, .term = projected.installed.term, .index = projected.installed.index, .digest = digest(bytes) },
+            .installer = installer,
+            .barrier_digest = digest(barrier),
+            .barrier_len = barrier.len,
+        };
+    }
+
+    pub fn current(self: BackupControl, host: anytype) bool {
+        return self.matches(History.capture(host, self.install.scope.group) orelse return false);
+    }
+
+    fn matches(self: BackupControl, history: History) bool {
+        if (!self.install.matches(history) or
+            std.mem.indexOfScalar(u64, history.status.conf_state.voters, self.installer) == null) return false;
+        // A compacted prefix, successor, uncommitted route change or an
+        // activation marker without its corresponding install is insufficient.
+        var barrier = false;
+        for (history.entries) |entry| {
+            if (entry.index != self.install.index and protocol.changesStatementRoute(entry.data)) return false;
+            if (!barrier and entry.index < self.install.index and entry.data.len == self.barrier_len and
+                std.meta.eql(digest(entry.data), self.barrier_digest)) barrier = true;
+        }
+        return barrier;
+    }
+};
+
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "raft model protocol preflight checks the artifact reader independently of the batch floor for backup controls" {
+        const t = std.testing;
+        const a = t.allocator;
+        const floor = protocol.statement_version;
+        const intent = @import("../metadata/storage/statement_activation.zig").Intent{
+            .metadata_group = 1,
+            .incarnation = @splat('a'),
+            .table = 7,
+            .generation = 2,
+            .definition = @splat(5),
+            .baseline = 9,
+            .ranges = &.{.{
+                .group = 91,
+                .shard = 21,
+                .range = 21,
+                .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("", ""),
+                .primary_root = 9,
+                .placement = .{ .node = 1, .store = 1, .replica = 1, .version = 1, .root = 1 },
+            }},
+        };
+        const projected: statement_route.Record = .{
+            .bounds = intent.ranges[0].bounds,
+            .installed = .{ .term = 1, .index = 2 },
+            .logical_digest = intent.logicalDigest(),
+            .table = "docs",
+            .fence = .{ .metadata_group_id = 1, .metadata_incarnation = intent.incarnation, .catalog_revision = 8, .table_id = 7, .topology_epoch = 5, .requires_statement_timeline = true, .statement_timeline = try intent.timeline(), .route = .{ .group_id = 91, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } },
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        var fence = projected.fence;
+        fence.catalog_revision += 1;
+        const barrier = try batch.encodeProtocolBarrier(a, "docs", floor);
+        defer a.free(barrier);
+        const install = try statement_route.encodeInstall(a, intent, try intent.digest(a), projected.target(), 0);
+        defer a.free(install);
+        // The elected survivor can prove the predecessor's exact install
+        // after a restart, but cannot infer it from a snapshot or a floor.
+        var entries = [_]raft.Entry{
+            .{ .term = 1, .index = 1, .data = barrier },
+            .{ .term = 1, .index = 2, .data = install },
+            .{ .term = 2, .index = 3 },
+        };
+        var history = History{
+            .status = .{
+                .id = 2,
+                .group_id = 91,
+                .soft = .{ .leader_id = 2, .role = .leader },
+                .hard = .{ .current_term = 2, .commit_index = 3 },
+                .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) },
+                .last_index = 3,
+                .applied_index = 3,
+            },
+            .incarnation = 8,
+            .pending_conf = 0,
+            .stable = 3,
+            .entries = &entries,
+        };
+        const scope = history.scope().?;
+        const checked = try BackupControl.verify(a, scope, 1, floor, install, &projected, "docs", &fence);
+        try t.expect(checked.matches(history));
+        try t.expectError(error.ReadUnavailable, BackupControl.verify(a, scope, 0, floor, install, &projected, "docs", &fence));
+        try t.expectError(error.ReadUnavailable, BackupControl.verify(a, scope, 1, protocol.raft_portable_native_snapshot_protocol_version, install, &projected, "docs", &fence));
+        try t.expectError(error.ReadUnavailable, BackupControl.verify(a, scope, 1, floor, barrier, &projected, "docs", &fence));
+        try t.expectError(error.ReadUnavailable, BackupControl.verify(a, scope, 1, floor, install, &projected, "other", &fence));
+        var stale = projected;
+        stale.bounds[0] ^= 1;
+        try t.expectError(error.TopologyChanged, BackupControl.verify(a, scope, 1, floor, install, &stale, "docs", &fence));
+        fence.topology_epoch += 1;
+        try t.expectError(error.TopologyChanged, BackupControl.verify(a, scope, 1, floor, install, &projected, "docs", &fence));
+        entries[0].data = "";
+        try t.expect(!checked.matches(history));
+        entries[0].data = barrier;
+        entries[1].term = 2;
+        try t.expect(!checked.matches(history));
+        entries[1].term = 1;
+        entries[2].data = install;
+        try t.expect(!checked.matches(history));
+        entries[2].data = "";
+        entries[2].entry_type = .conf_change_v2;
+        try t.expect(!checked.matches(history));
+        entries[2].entry_type = .normal;
+        history.status.conf_state.voters = @constCast(&[_]u64{ 1, 2, 4 });
+        try t.expect(!checked.matches(history));
+        history.status.conf_state.voters = @constCast(&[_]u64{ 1, 2, 3 });
+        history.status.hard.current_term += 1;
+        try t.expect(!checked.matches(history));
+    }
+
     test "raft model protocol preflight checks the artifact reader independently of the batch floor after cold voter loss" {
         const t = std.testing;
         const a = t.allocator;

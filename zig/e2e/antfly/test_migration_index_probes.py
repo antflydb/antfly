@@ -305,8 +305,10 @@ def test_relational_index_receipt_does_not_claim_voter_local_reads(monkeypatch):
 def test_interrupted_learner_requires_the_same_confirmed_cut(tmp_path, fault):
     from voter_qualification import _InterruptedLearner
 
-    secret = b"distinguishing-test-content"
-    probe = _InterruptedLearner(tmp_path, 7, 42, [secret])
+    # Use the same public byte ramp for both outcomes. Only the scanner's
+    # requested slice changes, so no sensitive input enters a fixture file.
+    marker = bytes(range(23, 41)) if fault == "leaked_body" else bytes(range(90, 108))
+    probe = _InterruptedLearner(tmp_path, 7, 42, [marker])
     route = "/internal/v1/groups/42/tables/catalog%3Aexample/quepaxa-successor"
     plan = b"a" * 32
     command = {
@@ -331,9 +333,9 @@ def test_interrupted_learner_requires_the_same_confirmed_cut(tmp_path, fault):
             assert probe.destination.name == f"node-7-learner-{plan.hex()}.snapshot"
             magic = b"AFQASNP2" if fault == "plaintext" else b"AFQASNP4"
             group = 43 if fault == "wrong_group" else 42
-            body = magic + struct.pack(">QQQ", group, 1, 16) + bytes(120)
-            if fault == "leaked_body":
-                body += secret
+            body = (
+                magic + struct.pack(">QQQ", group, 1, 16) + bytes(56) + bytes(range(64))
+            )
             tag = b"t" * 32
             size = probe.partial.write_bytes(body + tag)
             scope = blake3(plan + struct.pack("<Q", 16)).digest()
@@ -343,6 +345,11 @@ def test_interrupted_learner_requires_the_same_confirmed_cut(tmp_path, fault):
             probe.progress.write_bytes(prefix + blake3(prefix).digest())
             status = 200 if fault == "never_interrupted" else 500
             probe.after_copy(route, status, b"{}")
+            if fault == "leaked_body":
+                assert isinstance(probe.failure, AssertionError)
+                assert probe.failure.args == (
+                    ("learner image contains a plaintext marker", 42, 16),
+                )
             if probe.failure is None and fault != "never_retried":
                 assert not probe.destination.exists()
                 # A retry through a different donor can use the complete spool.
@@ -364,12 +371,182 @@ def test_interrupted_learner_requires_the_same_confirmed_cut(tmp_path, fault):
         if fault == "stale_activation":
             ready["cut"]["index"] = 15
         if fault is None:
-            probe.require_activation(ready)
+            cut = probe.require_activation(ready)
+            assert cut["interrupted_index"] == cut["installed_index"] == 16
+            assert cut["republished_after_busy_index"] is None
+            assert (
+                cut["interrupted_sha256"]
+                == cut["resumed_sha256"]
+                == cut["installed_sha256"]
+            )
+            assert cut["confirmed_bytes"] == size
+            assert cut["plan_blake3"] == plan.hex()
+            assert (
+                cut["progress_sha256"]
+                == hashlib.sha256(prefix + blake3(prefix).digest()).hexdigest()
+            )
         else:
             with pytest.raises(AssertionError):
                 probe.require_activation(ready)
     finally:
         probe.unblock()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "busy",
+        "denied",
+        "wrong_plan",
+        "recreated",
+        "wrong_retry_ack",
+        "stale_progress",
+        "stale_image",
+        "wrong_later_ack",
+        "busy_retry",
+        "busy_original",
+        "busy_recreated",
+        "busy_no_publication",
+        "busy_wrong_reason",
+        "busy_wrong_cut",
+        "busy_wrong_ack",
+        "stale_activation",
+    ],
+)
+def test_learner_resumes_before_another_donor_advances(tmp_path, monkeypatch, fault):
+    import voter_qualification as voter
+
+    probe = voter._InterruptedLearner(tmp_path, 7, 42, [b"private marker"])
+    probe.api_port = 4007
+    route = "/internal/v1/groups/42/tables/catalog%3Aexample/quepaxa-successor"
+    plan = b"a" * 32
+
+    def command(node, index, digest=plan):
+        return json.dumps(
+            {
+                "group": 42,
+                "table": "catalog:example",
+                "predecessor_epoch": 1,
+                "plan_digest": list(digest),
+                "action": {"copy_learner": {"donor_node": node, "index": index}},
+            }
+        ).encode()
+
+    def image(index):
+        return b"AFQASNP4" + struct.pack(">QQQ", 42, 1, index) + bytes(120) + b"t" * 32
+
+    original = command(4, 16)
+    assert not probe.before_copy(route, original)
+    size = probe.partial.write_bytes(image(16))
+    scope = blake3(plan + struct.pack("<Q", 16)).digest()
+    prefix = b"QPSPOOL1" + scope + b"t" * 32 + struct.pack("<QQ", size, size)
+    probe.progress.write_bytes(prefix + blake3(prefix).digest())
+    probe.after_copy(route, 500, b"{}")
+    assert probe.failure is None
+    saved = probe.identity(probe.partial)
+    calls = []
+
+    def grant(body, purpose):
+        assert body == original and purpose == "admin"
+        return {"approval": "fixture"}
+
+    def post(session, url, *, data, headers, allow_redirects, timeout):
+        assert not session.trust_env and not allow_redirects
+        assert url == f"http://127.0.0.1:4007{route}" and data == original
+        assert headers["approval"] == "fixture" and headers["service"] == "fixture"
+        assert 0 < int(headers["X-Antfly-Timeout-Ms"]) <= timeout * 1000 <= 5000
+        assert probe.identity(probe.partial) == saved
+        calls.append(data)
+        if fault == "busy" and len(calls) == 1:
+            return SimpleNamespace(
+                status_code=503, content=b"TransitionDestinationProvisioningBusy"
+            )
+        if fault == "denied":
+            return SimpleNamespace(status_code=403, content=b"refused")
+        if fault == "recreated":
+            probe.destination.write_bytes(probe.partial.read_bytes())
+            probe.partial.unlink()
+        else:
+            probe.partial.rename(probe.destination)
+        if fault != "stale_progress":
+            probe.progress.unlink()
+        ack = 18 if fault == "wrong_retry_ack" else 16
+        return SimpleNamespace(
+            status_code=200, content=json.dumps({"index": ack}).encode()
+        )
+
+    monkeypatch.setattr(voter.backup, "setting_authority_header", grant)
+    monkeypatch.setattr(
+        voter.backup, "internal_service_headers", lambda: {"service": "fixture"}
+    )
+    monkeypatch.setattr(voter.requests.Session, "post", post)
+    later = command(5, 18, b"b" * 32 if fault == "wrong_plan" else plan)
+    assert not probe.before_copy(route, later)
+    assert calls == [original] * (
+        0 if fault == "wrong_plan" else 2 if fault == "busy" else 1
+    )
+    if fault in (
+        "denied",
+        "wrong_plan",
+        "recreated",
+        "wrong_retry_ack",
+        "stale_progress",
+    ):
+        assert isinstance(probe.failure, AssertionError)
+    else:
+        # The original inode and bytes must still be installed before the
+        # recorder permits the later donor's actual command to run.
+        assert probe.resumed and probe.identity(probe.destination) == saved
+        assert not probe.partial.exists() and not probe.progress.exists()
+        if fault and fault.startswith("busy_"):
+            busy = (
+                b"OtherFailure"
+                if fault == "busy_wrong_reason"
+                else b"TransitionDestinationProvisioningBusy"
+            )
+            probe.after_copy(route, 503, busy)
+            retry = later if fault == "busy_retry" else command(6, 16)
+            assert not probe.before_copy(route, retry)
+        if fault and fault.startswith("busy_") and fault != "busy_retry":
+            # The private retry consumed the interrupted partial. Another
+            # donor at 16 must create its own spool before acknowledging.
+            replacement = image(18 if fault == "busy_wrong_cut" else 16)
+            if fault == "busy_recreated":
+                replacement = replacement[:-32] + b"x" * 32
+            if fault != "busy_no_publication":
+                probe.partial.write_bytes(replacement)
+                probe.partial.replace(probe.destination)
+                assert probe.identity(probe.destination)[:2] != saved[:2]
+            ack = 18 if fault == "busy_wrong_ack" else 16
+        else:
+            probe.partial.write_bytes(image(16 if fault == "stale_image" else 18))
+            probe.partial.replace(probe.destination)
+            ack = 16 if fault == "wrong_later_ack" else 18
+        probe.after_copy(route, 200, json.dumps({"index": ack}).encode())
+    activation = 17 if fault == "stale_activation" else 19
+    ready = {"group": 42, "plan_digest": list(plan), "cut": {"index": activation}}
+    if fault in ("busy_original", "busy_recreated"):
+        cut = probe.require_activation(ready)
+        assert cut["installed_index"] == cut["interrupted_index"] == 16
+        assert cut["republished_after_busy_index"] == 18
+        assert cut["resumed_sha256"] == cut["interrupted_sha256"] == saved[2].hex()
+        assert cut["installed_sha256"] == hashlib.sha256(replacement).hexdigest()
+        assert (cut["installed_sha256"] == cut["resumed_sha256"]) == (
+            fault == "busy_original"
+        )
+    elif fault in (None, "busy", "busy_retry"):
+        cut = probe.require_activation(ready)
+        assert cut["interrupted_index"] == 16
+        assert cut["installed_index"] == 18
+        assert cut["republished_after_busy_index"] is None
+        assert cut["activation_index"] == 19
+        assert cut["resumed_sha256"] == cut["interrupted_sha256"] == saved[2].hex()
+        assert cut["installed_sha256"] == hashlib.sha256(image(18)).hexdigest()
+        assert cut["installed_sha256"] != cut["resumed_sha256"]
+    else:
+        with pytest.raises(AssertionError):
+            probe.require_activation(ready)
 
 
 @pytest.mark.parametrize(
@@ -454,12 +631,22 @@ def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
         stream.write(marker + b"Bad cleanup=Private header\n")
         stream.write(b"query=" + marker + b"Injected cleanup=Private\n")
         stream.write(marker + b"LockOwnerBusy cleanup=MembershipChangeFenced\r\n")
+        stream.write(
+            b"SQL command outcome unconfirmed cause=Private finish=none entered=other\n"
+        )
+        stream.write(
+            b"SQL command outcome unconfirmed cause=Private finish=none entered=false sql=private\n"
+        )
+        stream.write(
+            b"SQL command outcome unconfirmed cause=SqlMutationOutcomeUnknown finish=ReadUnavailable entered=true\n"
+        )
         stream.write(marker + b"Incomplete cleanup=Private")
     failure = _StatementFailure("document", "capture", response, start)
     assert not failure.retry_capture
     assert str(failure) == (
         "document capture HTTP 409 SQLSTATE 40003"
-        " (statement=LockOwnerBusy cleanup=MembershipChangeFenced)"
+        " (cause=SqlMutationOutcomeUnknown finish=ReadUnavailable entered=true,"
+        " statement=LockOwnerBusy cleanup=MembershipChangeFenced)"
     )
 
 

@@ -95,15 +95,78 @@ def test_publication_proxy_propagates_handler_assertions():
     assert "missing decision precondition" in str(failure)
 
 
+# Retain the object metadata consumed by the S3 transport, including
+# Content-Length on HEAD, server time for lease decisions and opaque ETags.
+_PUBLICATION_HEADERS = {
+    name.lower(): name
+    for name in (
+        "Content-Length",
+        "Content-Range",
+        "Content-Type",
+        "Date",
+        "ETag",
+        "Last-Modified",
+        "x-amz-version-id",
+        "x-amz-checksum-type",
+        "x-amz-checksum-sha512",
+        "x-amz-checksum-sha256",
+        "x-amz-checksum-sha1",
+        "x-amz-checksum-crc64nvme",
+        "x-amz-checksum-crc32c",
+        "x-amz-checksum-crc32",
+        "x-amz-checksum-md5",
+        "x-amz-checksum-xxhash128",
+        "x-amz-checksum-xxhash64",
+        "x-amz-checksum-xxhash3",
+    )
+}
+
+
+def _publication_headers(headers):
+    result = {}
+    for key, raw in headers:
+        name = _PUBLICATION_HEADERS.get(key.lower())
+        if name is None:
+            continue
+        # Reject a folded field instead of changing a signing precondition.
+        value = raw.replace("\r", "").replace("\n", "")
+        if (
+            name in result
+            or value != raw
+            or not value.isascii()
+            or not value.isprintable()
+        ):
+            raise ValueError("invalid S3 publication response metadata")
+        if name == "Content-Length" and not value.isdecimal():
+            raise ValueError("invalid S3 publication content length")
+        result[name] = value
+    return result
+
+
+def test_publication_proxy_preserves_only_single_line_object_metadata():
+    selected = [("etag", '"part-1"'), ("Content-Length", "23")]
+    assert _publication_headers(
+        [*selected, ("Transfer-Encoding", "chunked"), ("X-Other", "unrelated")]
+    ) == {"ETag": '"part-1"', "Content-Length": "23"}
+    for invalid in (
+        [*selected, ("ETag", '"part-2"')],
+        [("ETag", "one\rtwo")],
+        [("ETag", "one\ntwo")],
+        [("Content-Length", "unknown")],
+    ):
+        with pytest.raises(ValueError):
+            _publication_headers(invalid)
+
+
 def _send_publication_reply(handler, status, headers, body):
     # A restarting voter or a client that only needed the status can
     # close before we finish writing the response.
     # Limit disconnect handling to the downstream socket. An upstream loss
     # or a failed precondition check must still fail the test at teardown.
+    selected = _publication_headers(headers)
     handler.send_response_only(status)
-    for key, value in headers:
-        if key.lower() not in ("connection", "transfer-encoding"):
-            handler.send_header(key, value)
+    for key, value in selected.items():
+        handler.send_header(key, value)
     handler.send_header("Connection", "close")
     try:
         handler.end_headers()

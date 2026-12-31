@@ -15378,6 +15378,7 @@ pub const ApiHttpServer = struct {
                 error.Canceled, error.Cancelled => error.Canceled,
                 error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
                 error.ApplicationDecoderUnavailable => error.BackupDecoderUnavailable,
+                error.BackupSealWalBudgetExceeded => error.BackupSealWalBudgetExceeded,
                 else => self.internal(cause),
             };
         }
@@ -21175,6 +21176,7 @@ pub const ApiHttpServer = struct {
             error.CatalogChanged, error.CatalogGenerationChanged => error.CatalogChanged,
             error.BackupAlreadyExists => error.BackupAlreadyExists,
             error.BackupOutcomeAmbiguous => error.BackupOutcomeAmbiguous,
+            error.BackupSealWalBudgetExceeded => error.BackupSealWalBudgetExceeded,
             error.Canceled, error.Cancelled => error.Canceled,
             error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
             error.BackupManifestTooLarge, error.CatalogCommandTooLarge => error.BackupManifestTooLarge,
@@ -21217,7 +21219,7 @@ pub const ApiHttpServer = struct {
                 .table_names = &.{table_name},
                 .single_table_manifest_id = backup_id,
             }, location, operation_request) catch |err| return switch (err) {
-                error.Canceled, error.DeadlineExceeded, error.NotLeader, error.MetadataCapabilityUnavailable, error.BackupDecoderUnavailable, error.BackupAlreadyExists, error.BackupOutcomeAmbiguous, error.BackupManifestTooLarge, error.MethodNotAllowed, error.InternalFailure => @errorCast(err),
+                error.Canceled, error.DeadlineExceeded, error.NotLeader, error.MetadataCapabilityUnavailable, error.BackupDecoderUnavailable, error.BackupAlreadyExists, error.BackupOutcomeAmbiguous, error.BackupSealWalBudgetExceeded, error.BackupManifestTooLarge, error.MethodNotAllowed, error.InternalFailure => @errorCast(err),
                 error.BackupRepositoryBusy => error.BackupOutcomeAmbiguous,
                 error.TenantPolicyBackupConflict => error.TenantPolicyBackupConflict,
                 error.InvalidRequest => error.UnsupportedBackupFormat,
@@ -21303,6 +21305,7 @@ pub const ApiHttpServer = struct {
             error.CatalogChanged => return error.CatalogChanged,
             error.BackupAlreadyExists => return error.BackupAlreadyExists,
             error.BackupOutcomeAmbiguous => return error.BackupOutcomeAmbiguous,
+            error.BackupSealWalBudgetExceeded => return error.BackupSealWalBudgetExceeded,
             error.BackupAttemptLeaseLost => return error.BackupOutcomeAmbiguous,
             error.Canceled, error.Cancelled => return error.Canceled,
             error.Timeout, error.DeadlineExceeded => return error.DeadlineExceeded,
@@ -26964,6 +26967,23 @@ pub const ApiHttpServer = struct {
     pub fn applyRewriteStagingCommand(self: *ApiHttpServer, job: *std.json.Parsed(@import("../metadata/restore_staging.zig").Job), command_value: @import("../metadata/restore_staging.zig").Command, context: api_operation.RequestContext) !void {
         var command = command_value;
         command.record_receipt_identity = command.receipt != null;
+        if (command.action == .publish and self.cfg.deployment_mode != .standalone and job.value.hasReleasedPublicationSource()) {
+            // A released reservation has no catalog identity or timeline
+            // marker. Only the current catalog can authorize its publication.
+            var snapshot = (try self.source.linearizableSnapshot(context)) orelse return error.MetadataCapabilityUnavailable;
+            defer self.source.freeAdminSnapshot(&snapshot);
+            try context.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
+            const incarnation = snapshot.status.metadata_incarnation orelse return error.MetadataCapabilityUnavailable;
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            if (try job.value.releasedPublicationPlan(scratch.allocator(), incarnation) != null) {
+                command.released_publication = .{
+                    .expected_incarnation = incarnation,
+                    .plan_digest = job.value.plan_digest,
+                    .requires_statement_timeline = true,
+                };
+            }
+        }
         if (command.action == .begin_cutover or command.action == .begin_activation or command.action == .publish) {
             var authorization = std.heap.ArenaAllocator.init(self.alloc);
             defer authorization.deinit();
@@ -76099,6 +76119,7 @@ test "backup preparation preserves interruption errors" {
         try std.testing.expectError(error.Canceled, trace.preparationError(err));
     }
     try std.testing.expectError(error.Canceled, trace.preparationError(error.Canceled));
+    try std.testing.expectError(error.BackupSealWalBudgetExceeded, trace.preparationError(error.BackupSealWalBudgetExceeded));
     try std.testing.expectError(error.BackupDecoderUnavailable, trace.preparationError(error.ApplicationDecoderUnavailable));
     try std.testing.expect(trace.cause == null);
     try std.testing.expectError(error.InternalFailure, trace.preparationError(error.CommitDecisionUnknown));

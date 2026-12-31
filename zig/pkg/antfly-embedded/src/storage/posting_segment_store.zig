@@ -655,6 +655,7 @@ pub const Store = struct {
     protection: ?protected.Protection = null,
     wal_protection: ?lsm_backend.WalProtection = null,
     read_only: bool = false,
+    backup_seal_allowed: bool = false,
     alloc: Allocator,
     storage: lsm_backend.Storage,
     root_dir: []u8,
@@ -717,10 +718,13 @@ pub const Store = struct {
         return openInternal(alloc, storage, root_dir, null, if (read_only) .read_only else .writer, scope);
     }
 
-    /// Capture may fence a complete active WAL, but only the mounted writer
-    /// may repair a tail or advance CURRENT on the source directory.
-    pub fn openScopedForBackup(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, scope: ?DirectoryScope) !Store {
-        return openInternal(alloc, storage, root_dir, null, .authoritative_read_only, scope);
+    /// A cold capture authenticates and fences the existing prefix without
+    /// creating files, repairing tails or advancing CURRENT. The mounted
+    /// owner may delegate only rotation while holding its writer lane.
+    pub fn openScopedForBackup(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, scope: ?DirectoryScope, allow_seal: bool) !Store {
+        var store = try openInternal(alloc, storage, root_dir, null, .authoritative_read_only, scope);
+        store.backup_seal_allowed = allow_seal;
+        return store;
     }
 
     pub fn openScopedWithSegments(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool, authoritative: bool, scope: ?DirectoryScope) !OpenedWithSegment {
@@ -1046,10 +1050,19 @@ pub const Store = struct {
         current_ns: u64 = 0,
     };
 
+    pub fn sealWalForBackup(self: *Store) !bool {
+        if (self.read_only and !self.backup_seal_allowed) return false;
+        return self.sealCommittedWal(null);
+    }
+
     pub fn sealWalForCheckpointMeasured(self: *Store, timings: ?*SealTimings) !bool {
-        const clock = @import("antfly_platform").time;
         if (timings) |t| t.* = .{};
         if (self.read_only) return error.ReadOnly;
+        return self.sealCommittedWal(timings);
+    }
+
+    fn sealCommittedWal(self: *Store, timings: ?*SealTimings) !bool {
+        const clock = @import("antfly_platform").time;
         if (self.poisoned) return error.PostingStoreRequiresReopen;
         var checkpoint = self.checkpoint orelse return error.MissingPostingCheckpoint;
         const sealed_bytes = checkpoint.sealedWalBytes();
@@ -3460,7 +3473,35 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
         try std.testing.expect(recovered.latest(9, .base) == null);
     }
     try std.testing.expectError(error.AuthenticationFailed, Store.openScoped(a, storage, cut_root, true, wrong));
+    {
+        var readonly = try Store.openScopedForBackup(a, storage, cut_root, scope, false);
+        defer readonly.deinit();
+        try std.testing.expect(!try readonly.sealWalForBackup());
+    }
+    {
+        var capture = try Store.openScopedForBackup(a, storage, cut_root, scope, true);
+        defer capture.deinit();
+        const observed = try cut.readFileAlloc(io, current_name, a, .limited(max_control_bytes + frames.manifest_overhead));
+        defer a.free(observed);
+        try std.testing.expectEqualSlices(u8, current, observed);
+        try std.testing.expectError(error.ReadOnly, capture.sealWalForCheckpoint());
+        try std.testing.expectError(error.ReadOnly, capture.markAuthoritative());
+        try std.testing.expect(try capture.sealWalForBackup());
+        try std.testing.expect(!try capture.sealWalForBackup());
+        var reopened = try Store.openScopedWithSegments(a, storage, cut_root, true, true, scope);
+        defer reopened.deinit();
+        try std.testing.expectEqual(@as(u8, 2), reopened.store.checkpoint.?.sealed_wal_count);
+        try std.testing.expectEqualStrings(marker, reopened.wal.?.replay.latest(8, .base).?.payload);
+        try std.testing.expect(reopened.wal.?.replay.latest(9, .base) == null);
+        // Return this independent copy to its original cut for the missing-CURRENT checks.
+        const rotated_path = try capture.walPathAlloc(capture.wal_generation);
+        defer a.free(rotated_path);
+        try cut.deleteFile(io, std.fs.path.basename(rotated_path));
+        try cut.writeFile(io, .{ .sub_path = current_name, .data = current });
+    }
     try storage.appendFileAbsolute(a, active_path, "AFP", false);
+    try std.testing.expectError(error.PostingWalUncommittedTail, Store.openScopedForBackup(a, storage, root, scope, true));
+    try std.testing.expectEqual(@as(u64, active.len + 3), try storage.fileSize(active_path));
     try std.testing.expectError(error.PostingWalUncommittedTail, Store.openScoped(a, storage, root, true, scope));
     {
         var repaired = try Store.openScoped(a, storage, root, false, scope);

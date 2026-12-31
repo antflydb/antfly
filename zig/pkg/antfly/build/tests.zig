@@ -2445,6 +2445,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             lib_common_runtime_filters,
         ),
     });
+    if (options.strip and optimize == .fast and
+        b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
+        target.result.os.tag == .macos and target.result.cpu.arch == .aarch64)
+    {
+        // Native stripped Zig 0.17.0 consumer peak plus 20%. Keep the local
+        // partition at the existing 10 GiB aggregate default.
+        const peak = 14_741_979_136;
+        lib_common_tests.step.max_rss = std.mem.alignForward(usize, (peak * 6 + 4) / 5, 256);
+        @import("../../../build_support/antfly/test_partitions.zig").setAuthoredMaxRss(b, lib_common_tests, 10 * 1024 * 1024 * 1024);
+    }
     const run_lib_common_tests = addFilteredTestRunArtifactWithRuntimeFilters(
         b,
         lib_common_tests,
@@ -10779,6 +10789,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureRuntimeContracts(sparse_test_mod);
     antfly_imports.storage_boundary.configureSources(sparse_test_mod, false, false);
     sparse_test_mod.addImport("bloom", bloom_mod);
+    sparse_test_mod.addImport("antfly-json", json_mod);
     sparse_test_mod.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
     sparse_test_mod.addImport("antfly_cache_budget", antfly_imports.cache_budget);
     sparse_test_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);

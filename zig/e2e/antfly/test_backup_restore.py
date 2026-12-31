@@ -6787,6 +6787,33 @@ def _retained_row_markers(row, *, prefix_length=None):
     return markers
 
 
+def _handoff_body_markers(rows, *, retained=()):
+    # Capture the bodies by value. A later write can replace an entire
+    # document while its old generation is still present in a WAL or backup.
+    markers = list(retained)
+    for row in rows:
+        markers.extend(_retained_row_markers({"body": row["body"]}))
+    return list(dict.fromkeys(markers))
+
+
+def test_handoff_marker_history_survives_replacement(tmp_path):
+    rows = {"a": {"body": "previous_" + secrets.token_hex(24)}}
+    previous = rows["a"]["body"].encode()
+    detached = _handoff_body_markers(rows.values())
+    rows["a"] = {"body": "current_" + secrets.token_hex(24)}
+    current = rows["a"]["body"].encode()
+    survivors = _handoff_body_markers(rows.values(), retained=detached)
+    assert current not in detached
+    assert survivors == _handoff_body_markers(rows.values(), retained=survivors)
+    path = tmp_path / "retained-generation"
+    for value in (previous, current):
+        assert value in survivors
+        for offset in range(3):
+            path.write_bytes(base64.b64encode(bytes(offset) + value + b"suffix"))
+            assert contains_marker(path, survivors)
+            assert contains_marker(path, detached) == (value == previous)
+
+
 def test_retained_marker_scan_detects_embedded_rows(tmp_path):
     value = "indexed_" + secrets.token_hex(24)
     markers = _retained_row_markers({"body": value})
@@ -11078,15 +11105,111 @@ def test_vector_writer_progress_requires_each_checkpoint_before_reaudit(tmp_path
 
 
 @pytest.mark.parametrize(
+    "scenario,outcome",
+    [
+        ("recovered", nullcontext()),
+        ("drain", pytest.raises(AssertionError, match="voter drain failed")),
+        ("swapped", pytest.raises(AssertionError, match="directory.key")),
+        ("cleartext", pytest.raises(AssertionError, match="cleartext found")),
+        ("temporary", pytest.raises(ValueError, match="unfinished vector publication")),
+        ("pending", pytest.raises(AssertionError, match="uncommitted vector WALs")),
+    ],
+)
+@pytest.mark.parametrize(
+    "nodes",
+    [(4, 5, 6), (6,), (4, 5), (7,)],
+    ids=["all", "outgoing", "survivors", "incoming"],
+)
+def test_handoff_audits_all_recovered_index_writers(tmp_path, scenario, outcome, nodes):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from recovery.encrypted_indexes import native_vector_files
+    from voter_qualification import audit_recovered_indexes, drain_and_audit_indexes
+
+    follower = nodes[-1]
+    groups = (11, 12, 13)
+    writers = [Mock() for _ in nodes]
+    target = SimpleNamespace(
+        data_node_ids=nodes, data_procs=writers, _data_volume=lambda node: tmp_path
+    )
+    envelopes = {}
+    primaries = {}
+    for node, writer in zip(nodes, writers, strict=True):
+        primary = tmp_path / f"data-{node}-replicas/group-11/table-db"
+        (primary / "vector-blocks").mkdir(parents=True)
+        (primary / "vector-blocks/CURRENT").write_bytes(b"published")
+        primaries[node] = primary
+        envelope = primary / "directory.key"
+        envelope.write_bytes(f"generation-{node}".encode())
+        envelopes[envelope] = file_sha256(envelope)
+        writer.poll.return_value = None
+        writer.wait.return_value = 0
+
+    def finish_follower(*, timeout):
+        assert timeout > 0
+        for writer in writers:
+            writer.send_signal.assert_called_once_with(signal.SIGTERM)
+        if scenario == "swapped":
+            (primaries[follower] / "directory.key").write_bytes(b"other")
+        if scenario == "cleartext":
+            (primaries[follower] / "vector-blocks/CURRENT").write_bytes(
+                b"private marker"
+            )
+        if scenario == "temporary":
+            (primaries[follower] / "vector-blocks/CURRENT.tmp-1066").write_bytes(
+                b"staged"
+            )
+        return 1 if scenario == "drain" else 0
+
+    def scan(cluster, shards, voters):
+        assert cluster is target and shards == groups and voters == nodes
+        for writer in writers:
+            writer.wait.assert_called_once()
+        for node in voters:
+            assert native_vector_files(primaries[node])
+        if scenario == "pending":
+            return {primaries[follower] / "vector-blocks/wal-1.afvw"}
+        return set()
+
+    writers[-1].wait.side_effect = finish_follower
+    indexes = SimpleNamespace(audit=Mock(side_effect=scan))
+    with outcome:
+        if len(nodes) == 3:
+            audit_recovered_indexes(
+                target, groups, indexes, [b"private marker"], envelopes
+            )
+        else:
+            # Only the explicit subset owns this cut. An incoming voter
+            # does not yet have an entry in the original process roster.
+            target.data_procs = []
+            target.data_node_ids = (4, 5, 6)
+            drain_and_audit_indexes(
+                target,
+                groups,
+                indexes,
+                [b"private marker"],
+                dict(zip(nodes, writers, strict=True)),
+                envelopes if scenario == "swapped" else None,
+            )
+    audited = scenario in {"recovered", "temporary", "pending"}
+    assert indexes.audit.call_count == int(audited)
+    for writer in writers:
+        writer.wait.assert_called_once()
+        writer.kill.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "scenario,drains,outcome",
     [
-        ("clean", 0, nullcontext()),
-        ("recover", 1, nullcontext()),
-        ("catchup", 2, nullcontext()),
-        ("invalid", 0, pytest.raises(ValueError, match="unauthenticated frame")),
+        ("clean", 1, nullcontext()),
+        ("recover", 2, nullcontext()),
+        ("catchup", 3, nullcontext()),
+        ("cleartext", 0, pytest.raises(AssertionError, match="cleartext found")),
+        ("invalid", 1, pytest.raises(ValueError, match="unauthenticated frame")),
         ("replay", 0, pytest.raises(ValueError, match="failed index read")),
         ("drain", 1, pytest.raises(AssertionError, match="voter drain failed")),
-        ("unmoved", 1, pytest.raises(AssertionError, match="writer did not recover")),
+        ("unmoved", 2, pytest.raises(AssertionError, match="writer did not recover")),
         (
             "persistent",
             3,
@@ -11104,14 +11227,19 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
 
     # A portable import can leave an LSM-owned index with no idle writer
     # publication. The fake writer changes CURRENT only on a clean drain.
-    wal = tmp_path / "wal-2.afpw"
+    root = tmp_path / "data-5-replicas/group-11/table-db/vector-blocks"
+    root.mkdir(parents=True)
+    staged = root / "CURRENT.tmp-1066"
+    staged.write_bytes(b"private marker" if scenario == "cleartext" else b"staged")
+    wal = root / "wal-2.afvw"
     wal.write_bytes(b"pending")
-    current = tmp_path / "CURRENT"
+    current = root / "CURRENT"
     current.write_bytes(b"before")
     target = SimpleNamespace(
         data_node_ids=(4, 5, 6),
         data_api_urls=("first", "second", "third"),
         data_procs=[Mock(), Mock(), Mock()],
+        _data_volume=lambda node: tmp_path,
     )
     original = target.data_procs[1]
     original.poll.return_value = None
@@ -11123,6 +11251,12 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
 
     def restart(*, metadata, index):
         assert not metadata and index == 1
+        original.wait.assert_called_once()
+        if not stops:
+            indexes.audit.assert_not_called()
+            # The writer, never the offline verifier, owns startup cleanup.
+            assert staged.read_bytes() == b"staged"
+            staged.unlink()
         writer = target.data_procs[index] = Mock()
         writer.poll.return_value = None
 
@@ -11142,6 +11276,7 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
 
     def scan(cluster, groups, nodes, *, recovery_notes):
         assert cluster is target and groups == topology[1] and nodes == [5]
+        assert stops and not staged.exists()
         target.data_procs[1].wait.assert_called_once()
         if scenario == "invalid":
             raise ValueError("unauthenticated frame")
@@ -11160,12 +11295,12 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
     monkeypatch.setattr(voter.backup, "_assert_group_local_rows", reads)
     with outcome:
         voter.Migration(None, None)._stop_for_rewrap(
-            target, topology, rows, 1, indexes, controller
+            target, topology, rows, 1, indexes, controller, [b"private marker"]
         )
     original.kill.assert_called_once()
     assert len(stops) == drains
     assert controller.observe.call_count == 1 + drains
-    assert indexes.audit.call_count == 1 + drains - (scenario == "drain")
+    assert indexes.audit.call_count == drains - (scenario == "drain")
     reads.assert_any_call(
         target, topology, rows, voters=(0, 2), consistency="read_index"
     )
@@ -24402,20 +24537,13 @@ def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
                 if proc.poll() is None:
                     proc.send_signal(signal.SIGCONT)
 
-        last_restore_observations: dict[str, object] = {}
-
         def terminal() -> dict | None:
             cluster.assert_processes_alive()
             for base in cluster.metadata_public_urls:
                 try:
                     response = session.get(f"{base}/restore/jobs/{job_id}", timeout=2)
-                except requests.RequestException as exc:
-                    last_restore_observations[base] = {"transport_error": str(exc)}
+                except requests.RequestException:
                     continue
-                last_restore_observations[base] = {
-                    "status": response.status_code,
-                    "body": response.text[:16384],
-                }
                 if response.status_code in (404, 503):
                     continue
                 result = _check_response(response)
@@ -24424,10 +24552,12 @@ def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
             return None
 
         completed = wait_until(terminal, timeout_s=180, interval_s=0.25)
-        assert completed is not None and completed["phase"] == "succeeded", (
-            f"job={completed} last_restore_observations={last_restore_observations}\n"
-            f"{cluster.debug_logs()}"
-        )
+        if completed is None or completed["phase"] != "succeeded":
+            # Full job payloads and logs may include the repository URI.
+            pytest.fail(
+                f"released restore did not complete: "
+                f"{_restore_wait_diagnostics(session, cluster, job_id)}"
+            )
         _assert_mixed_restore_result(completed)
         if upgrade_to:
             _assert_restore_continuity(recovered, completed, pending=False)
@@ -25751,7 +25881,20 @@ def _restore_wait_diagnostics(session, target, job_id):
             if not isinstance(job, dict) or job.get("job_id") != job_id:
                 observations.append({"invalid_job": True})
                 continue
-            observations.append({name: job.get(name) for name in fields})
+            progress = {
+                name: job[name]
+                for name in fields
+                if type(job.get(name)) is int and name != "phase"
+            }
+            if job.get("phase") in (
+                "queued",
+                "running",
+                "succeeded",
+                "failed",
+                "cancelled",
+            ):
+                progress["phase"] = job["phase"]
+            observations.append(progress)
         except (requests.RequestException, ValueError) as exc:
             observations.append({"probe_error": type(exc).__name__})
     return observations
@@ -25774,6 +25917,7 @@ def test_restore_wait_diagnostics_only_observes_the_admitted_job():
                 "attempt_id": 4,
                 "phase": "running",
                 "error": "private job details",
+                "updated_at_ms": "private malformed field",
                 "completed_table_count": 2,
             },
         )
@@ -26381,6 +26525,88 @@ def _rejoin_migrated_relational_index(
     check((0, 1, 2))
 
 
+def _export_with_diagnostics(cluster, cli, *arguments):
+    # Keep the first outcome. A fresh request could race publication or
+    # submit a second export. Server logs live on disposable volumes.
+    offsets = {}
+    for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
+        try:
+            offsets[log] = log.stat().st_size
+        except FileNotFoundError:
+            pass  # The lost voter can already be detached.
+    result = cli("backup", *arguments, check=False)
+    if not result.returncode:
+        return
+    classes = set()
+    cohort = set()
+    for path, offset in offsets.items():
+        try:
+            with path.open("rb") as log:
+                log.seek(max(offset, log.seek(0, os.SEEK_END) - 1024 * 1024))
+                tail = log.read(1024 * 1024)
+        except OSError:
+            continue
+        for match in re.finditer(
+            rb"(?:table backup (?:preflight )?failed phase=(?:manifest_lookup|execution) |"
+            rb"encrypted table backup failed |"
+            rb"backup cohort action failed action=(?P<action>begin|drain_status|pin|release|cancel) "
+            rb"phase=(?P<phase>freezing|draining|capturing|releasing|reclaiming|cancelling|cancel_reclaiming) "
+            rb"owner_ordinal=\d+ group_id=\d+ revision=\d+ )"
+            rb"class=(?P<reason>[A-Z][a-zA-Z0-9]{0,95})(?=\s|$)",
+            tail,
+        ):
+            reason = match["reason"].decode("ascii")
+            classes.add(reason)
+            if match["action"]:
+                # Distinguish an ambiguous freeze from a failed cleanup.
+                # Only bounded protocol labels are safe to report here.
+                phase = match["phase"].decode("ascii")
+                action = match["action"].decode("ascii")
+                cohort.add(f"{phase}/{action}={reason}")
+    status = re.search(rb"API error ([1-5]\d\d):", result.stderr)
+    code = int(status[1]) if status else None
+    pytest.fail(
+        f"antfly backup exited {result.returncode}, HTTP {code}, "
+        f"server error classes={sorted(classes)}, cohort={sorted(cohort)}"
+    )
+
+
+def test_export_diagnostics_keep_only_current_server_error_classes(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "backup.log"
+    path.write_bytes(b"table backup failed phase=execution class=Stale\n")
+    cluster = SimpleNamespace(
+        metadata_log_paths=[path], data_log_paths=[tmp_path / "detached"]
+    )
+    calls = []
+
+    def cli(command, *, check):
+        calls.append((command, check))
+        with path.open("ab") as log:
+            log.write(
+                b"table backup failed phase=execution class=ReadUnavailable row=private\n"
+                b"backup cohort action failed action=begin phase=freezing "
+                b"owner_ordinal=1 group_id=7 revision=1 class=RaftBatchWriteOutcomeUnknown\n"
+                b"backup cohort action failed action=pin phase=cancel_reclaiming "
+                b"owner_ordinal=2 group_id=4 revision=3 class=Timeout\n"
+                b"backup cohort action failed action=private phase=freezing "
+                b"owner_ordinal=1 group_id=4 revision=1 class=Unrelated\n"
+                b"encrypted table backup failed class=Timeout_private\n"
+                b"other class=Unrelated\n"
+            )
+        return SimpleNamespace(returncode=1, stderr=b"API error 500: private")
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _export_with_diagnostics(cluster, cli)
+    assert calls == [("backup", False)]
+    assert str(failure.value) == (
+        "antfly backup exited 1, HTTP 500, "
+        "server error classes=['RaftBatchWriteOutcomeUnknown', 'ReadUnavailable', 'Timeout'], "
+        "cohort=['cancel_reclaiming/pin=Timeout', 'freezing/begin=RaftBatchWriteOutcomeUnknown']"
+    )
+
+
 def _same_backend_table_recovery(
     work,
     monkeypatch,
@@ -26493,6 +26719,7 @@ def _same_backend_table_recovery(
         with ExitStack() as sources:
             rejected_rows = {}
             lost_stores = {}
+            retained_markers = []
             surviving_nodes = None
             data_volumes = None
             if lose_source_volume:
@@ -26555,8 +26782,9 @@ def _same_backend_table_recovery(
                         warm_root = Path(warm)
                         repo = warm_root / "repo"
                         repo.mkdir()
-                        cli(
-                            "backup",
+                        _export_with_diagnostics(
+                            source,
+                            cli,
                             "--table",
                             table,
                             "--connection",
@@ -26594,13 +26822,25 @@ def _same_backend_table_recovery(
                         interval_s=0.25,
                     ), (outgoing, source_topology[1], source.debug_logs())
                 lost = source.data_procs[2]
-                lost.kill()
-                lost.wait(timeout=10)
                 directories = []
-                lost_markers = [row["body"].encode() for row in documents.values()]
+                retained_markers = _handoff_body_markers(documents.values())
+                lost_markers = retained_markers.copy()
                 if indexes:
+                    from voter_qualification import drain_and_audit_indexes
+
+                    # The outgoing owner already recovered its abrupt stop.
+                    # Check its complete published cut before losing the disk.
                     lost_markers.extend(indexes.markers)
-                    indexes.audit(source, source_topology[1], source.data_node_ids[2:])
+                    drain_and_audit_indexes(
+                        source,
+                        source_topology[1],
+                        indexes,
+                        lost_markers,
+                        {outgoing: lost},
+                    )
+                else:
+                    lost.kill()
+                    lost.wait(timeout=10)
                 lost_stores = _assert_table_protection(
                     source,
                     source_topology[1],
@@ -26664,6 +26904,9 @@ def _same_backend_table_recovery(
                     for path in root.rglob("*")
                     if path.is_file()
                 )
+                # Keep the raw positive control above separate from the
+                # plaintext and embedded-byte probes for the encrypted copy.
+                markers = _handoff_body_markers(documents.values())
                 if qualification:
                     qualification.evidence.record(
                         "plaintext",
@@ -26683,8 +26926,9 @@ def _same_backend_table_recovery(
                 keyring(writer, "writer")
                 keyring(recovery, "recovery")
                 original = work / "source.afe"
-                cli(
-                    "backup",
+                _export_with_diagnostics(
+                    source,
+                    cli,
                     "--table",
                     table,
                     "--connection",
@@ -26739,20 +26983,26 @@ def _same_backend_table_recovery(
                     assert not contains_marker(archive, markers + indexes.markers)
                 if source_encrypted:
                     # Check a stable source cut before discarding its keys.
-                    markers = [row["body"].encode() for row in documents.values()]
-                    markers += [base64.b64encode(value) for value in markers]
-                    for proc in source.data_procs:
-                        if proc.poll() is None:
-                            proc.kill()
-                    for proc in source.data_procs:
-                        proc.wait(timeout=10)
+                    markers = _handoff_body_markers(
+                        documents.values(), retained=retained_markers
+                    )
                     if indexes:
+                        from voter_qualification import drain_and_audit_indexes
+
                         markers.extend(indexes.markers)
-                        indexes.audit(
-                            source,
-                            source_topology[1],
-                            surviving_nodes or source.data_node_ids,
+                        owners = {
+                            node: source.data_procs[source.data_node_ids.index(node)]
+                            for node in surviving_nodes or source.data_node_ids
+                        }
+                        drain_and_audit_indexes(
+                            source, source_topology[1], indexes, markers, owners
                         )
+                    else:
+                        for proc in source.data_procs:
+                            if proc.poll() is None:
+                                proc.kill()
+                        for proc in source.data_procs:
+                            proc.wait(timeout=10)
                     source_stores = _assert_table_protection(
                         source,
                         source_topology[1],
@@ -27014,18 +27264,12 @@ def _same_backend_table_recovery(
                 proc.wait(timeout=10)
             if encrypted_export:
                 shutil.rmtree(backup_dir)
-            values = [
-                row["body"].encode()
-                for row in (
-                    *documents.values(),
-                    *rejected_rows.values(),
-                    later_document,
-                )
-            ]
-            markers = values + [base64.b64encode(value) for value in values]
+            markers = _handoff_body_markers(
+                (*documents.values(), *rejected_rows.values(), later_document),
+                retained=retained_markers,
+            )
             if indexes:
                 markers.extend(indexes.markers)
-                indexes.audit(target, topology[1], target.data_node_ids)
             # Capture the original authenticated directory identities before
             # the first cold restart, independently of the later rewrap.
             primary_ids = set()
@@ -27118,29 +27362,41 @@ def _same_backend_table_recovery(
                     protect_data=backend == "quepaxa" or protect_raft_replica,
                 )
 
-            target.restart_crashed_nodes(metadata=True, indices=range(3))
-            target.restart_crashed_nodes(metadata=False, indices=range(3))
-            assert (
-                wait_until(
-                    lambda: target.fully_replicated_topology(
-                        table, shard_count=shard_count
-                    ),
-                    timeout_s=90,
+            def reopen_data_voters():
+                target.restart_crashed_nodes(metadata=False, indices=range(3))
+                assert (
+                    wait_until(
+                        lambda: target.fully_replicated_topology(
+                            table, shard_count=shard_count
+                        ),
+                        timeout_s=90,
+                    )
+                    == topology
+                ), target.debug_logs()
+                if indexes:
+                    indexes.check(target, topology[1], indexes.redirected)
+                _assert_group_local_rows(
+                    target,
+                    topology,
+                    {
+                        **documents,
+                        **dict.fromkeys(rejected_rows),
+                        "new": later_document,
+                    },
+                    consistency="read_index" if indexes else "stale",
                 )
-                == topology
-            ), target.debug_logs()
 
+            target.restart_crashed_nodes(metadata=True, indices=range(3))
+            reopen_data_voters()
             if indexes:
-                indexes.check(target, topology[1], indexes.redirected)
-            _assert_group_local_rows(
-                target,
-                topology,
-                {
-                    **documents,
-                    **dict.fromkeys(rejected_rows),
-                    "new": later_document,
-                },
-            )
+                from voter_qualification import audit_recovered_indexes
+
+                # SIGKILL can leave an in-flight CURRENT sibling. Only the
+                # native writer may reclaim it on the original encrypted volume.
+                audit_recovered_indexes(
+                    target, topology[1], indexes, markers, recovery_envelopes
+                )
+                reopen_data_voters()
             if post_restore_index is not None:
                 for base in target.data_api_urls:
                     detail = _check_response(

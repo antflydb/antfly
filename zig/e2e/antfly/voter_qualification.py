@@ -33,7 +33,6 @@ from urllib.parse import quote
 
 import pytest
 import requests
-from blake3 import blake3
 
 import test_backup_restore as backup
 from encryption_qualification import (
@@ -53,6 +52,7 @@ from test_encrypted_volume_recovery import keyring
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(SCRIPTS))
+    from recovery.quepaxa_journals import confirmed_learner_progress
     from recovery.operation_voter import (
         capture_voters,
         serve_voter_observer,
@@ -65,8 +65,9 @@ class _InterruptedLearner:
 
     The replacement is small enough that killing a process mid-transfer is
     racy. Block just the final rename for one group and let the metadata
-    reconciler retry the failed copy. Never edit the spool, confirmation
-    marker, request or reply.
+    reconciler retry the failed copy. If the next donor has a different
+    cut, prove reuse of the original cut first. Never edit the spool,
+    confirmation marker, request or reply.
     """
 
     def __init__(self, replicas, node, group, markers):
@@ -81,7 +82,9 @@ class _InterruptedLearner:
         self.request = threading.local()
         self.lock = threading.Lock()
         self.failure = self.blocker = self.saved = None
-        self.installed = False
+        self.installed_index = None
+        self.resumed = False
+        self.busy_alternate_index = None
 
     def attach(self, stack, target):
         from test_managed_raft_upgrade import record_traffic
@@ -95,6 +98,7 @@ class _InterruptedLearner:
             if node != self.node:
                 return base
             if proxy is None:
+                self.api_port = api_port
                 proxy, _ = record_traffic(
                     stack,
                     api_port,
@@ -122,7 +126,7 @@ class _InterruptedLearner:
             try:
                 command = json.loads(body)
                 action = command["action"]
-                if self.installed or self.failure or "copy_learner" not in action:
+                if self.installed_index or self.failure or "copy_learner" not in action:
                     return False
                 assert command["group"] == self.group
                 value = command["plan_digest"]
@@ -136,7 +140,14 @@ class _InterruptedLearner:
                     self.blocker = self.destination = destination
                     self.digest = digest
                 assert self.destination == destination
-                self.request.index = action["copy_learner"]["index"]
+                index = action["copy_learner"]["index"]
+                assert type(index) is int and index > 0
+                if self.saved is not None:
+                    assert path == self.interrupted[0]
+                    if index != self.saved[0] and not self.resumed:
+                        self._resume_interrupted()
+                self.request.index = index
+                self.request.body = body
             except Exception as exc:
                 # Callbacks run in the recorder's worker thread.
                 self.failure = exc
@@ -147,48 +158,147 @@ class _InterruptedLearner:
         stat = path.stat()
         return stat.st_dev, stat.st_ino, file_sha256(path)
 
-    def after_copy(self, _path, status, payload):
+    def _encrypted_cut(self, path, index):
+        size = path.stat().st_size
+        assert size > 88 + 32
+        with path.open("rb") as spool:
+            header = spool.read(88)
+            assert header[:8] == b"AFQASNP4"
+            assert int.from_bytes(header[8:16], "big") == self.group
+            assert int.from_bytes(header[24:32], "big") == index
+            spool.seek(-32, os.SEEK_END)
+            tag = spool.read(32)
+        assert not contains_marker(path, self.markers), (
+            "learner image contains a plaintext marker",
+            self.group,
+            index,
+        )
+        return size, tag
+
+    def _published(self, index, status, payload):
+        assert status == 200, ("learner copy failed", self.group, index, status)
+        acknowledged = json.loads(payload)["index"]
+        assert type(acknowledged) is int and acknowledged == index
+        if not self.resumed:
+            # The first acknowledgement must publish the interrupted spool
+            # itself, whether it came through the proxy or the private retry.
+            installed = self.identity(self.destination)
+            assert self.saved == (index, installed)
+            self.reused_sha256 = installed[2].hex()
+        else:
+            # The private retry consumed the partial and its marker. A later
+            # copy creates a fresh spool, even if a busy alternate made the
+            # controller return to the original cut with another donor.
+            if index == self.saved[0]:
+                assert self.busy_alternate_index is not None
+            self._encrypted_cut(self.destination, index)
+            installed = self.identity(self.destination)
+            assert installed[:2] != self.saved[1][:2]
+        self.installed_sha256 = installed[2].hex()
+        assert not self.partial.exists() and not self.progress.exists()
+
+    @staticmethod
+    def _busy(status, payload):
+        return status == 503 and payload == b"TransitionDestinationProvisioningBusy"
+
+    def _resume_interrupted(self):
+        # The spool belongs to (plan, index). A different donor may prepare
+        # another index and legitimately reset it. Before forwarding that
+        # request, send the exact admitted command to the actual receiver.
+        path, body = self.interrupted
+        deadline = time.monotonic() + 5
+        with requests.Session() as session:
+            session.trust_env = False
+            # Match the successor client's only retryable pre-admission reply.
+            for delay in (0, 0.01, 0.025, 0.05, 0.1, 0.2):
+                if delay:
+                    time.sleep(delay)
+                remaining = deadline - time.monotonic()
+                assert remaining >= 0.001, "learner retry deadline exceeded"
+                reply = session.post(
+                    f"http://127.0.0.1:{self.api_port}{path}",
+                    data=body,
+                    headers={
+                        **backup.internal_service_headers(),
+                        **backup.setting_authority_header(body, "admin"),
+                        "Content-Type": "application/json",
+                        "X-Antfly-Timeout-Ms": str(int(remaining * 1000)),
+                    },
+                    allow_redirects=False,
+                    timeout=remaining,
+                )
+                if not self._busy(reply.status_code, reply.content):
+                    break
+        self._published(self.saved[0], reply.status_code, reply.content)
+        self.resumed = True
+
+    def after_copy(self, path, status, payload):
         index = self.request.index
-        if index is None or status not in (200, 500):
+        if index is None:
             return
         with self.lock:
-            if self.installed or self.failure:
+            if self.installed_index or self.failure:
+                return
+            if status not in (200, 500):
+                if (
+                    self._busy(status, payload)
+                    and self.resumed
+                    and index != self.saved[0]
+                ):
+                    self.busy_alternate_index = index
                 return
             try:
                 if self.saved is None:
                     assert status == 500 and self.blocker.is_dir()
-                    size = self.partial.stat().st_size
-                    assert size > 88 + 32
-                    with self.partial.open("rb") as spool:
-                        header = spool.read(88)
-                        assert header[:8] == b"AFQASNP4"
-                        assert int.from_bytes(header[8:16], "big") == self.group
-                        assert int.from_bytes(header[24:32], "big") == index
-                        spool.seek(-32, os.SEEK_END)
-                        tag = spool.read(32)
+                    size, tag = self._encrypted_cut(self.partial, index)
                     # Require the engine's synced marker for this exact cut.
-                    scope = blake3(self.digest + struct.pack("<Q", index)).digest()
-                    prefix = b"QPSPOOL1" + scope + tag + struct.pack("<QQ", size, size)
-                    marker = prefix + blake3(prefix).digest()
+                    marker = confirmed_learner_progress(self.digest, index, tag, size)
                     assert self.progress.read_bytes() == marker
-                    assert not contains_marker(self.partial, self.markers)
                     self.saved = index, self.identity(self.partial)
+                    self.confirmed_bytes = size
+                    self.progress_sha256 = hashlib.sha256(marker).hexdigest()
+                    self.image_id = tag.hex()
+                    self.interrupted = path, self.request.body
                     self.unblock()
                 else:
-                    assert status == 200 and json.loads(payload)["index"] == index
-                    assert self.saved == (index, self.identity(self.destination))
-                    assert not self.partial.exists() and not self.progress.exists()
-                    self.installed = True
+                    self._published(index, status, payload)
+                    self.installed_index = index
             except Exception as exc:
                 self.failure = exc
 
     def require_activation(self, ready):
         if self.failure:
             raise self.failure
-        assert self.installed, ("learner did not resume this cut", self.group)
+        assert self.installed_index, ("learner did not resume this cut", self.group)
         assert ready["group"] == self.group
-        assert ready["cut"]["index"] >= self.saved[0]
+        activation = ready["cut"]["index"]
+        assert type(activation) is int and activation >= max(
+            self.saved[0], self.installed_index
+        )
         assert bytes(ready["plan_digest"]) == self.digest
+        # Capture the interrupted image even if another donor moved the
+        # committed prefix. Device and inode equality are checked locally.
+        return dict(
+            receiver=self.node,
+            group=self.group,
+            plan_blake3=self.digest.hex(),
+            interrupted_index=self.saved[0],
+            installed_index=self.installed_index,
+            republished_after_busy_index=(
+                self.busy_alternate_index
+                if self.installed_index == self.saved[0]
+                else None
+            ),
+            activation_index=activation,
+            image_id=self.image_id,
+            confirmed_bytes=self.confirmed_bytes,
+            progress_sha256=self.progress_sha256,
+            interrupted_sha256=self.saved[1][2].hex(),
+            resumed_sha256=self.reused_sha256,
+            installed_sha256=self.installed_sha256,
+            same_file=True,
+            progress_removed=True,
+        )
 
 
 @contextmanager
@@ -204,6 +314,47 @@ def _hold_data_voters(target):
         for process in stopped:
             if process.poll() is None:
                 process.send_signal(signal.SIGCONT)
+
+
+def _drain_index_writers(nodes, writers):
+    # Imported posting sidecars may not own mutation authority. Their
+    # writer still owns the authenticated extent, even on an idle follower.
+    assert nodes and len(nodes) == len(writers)
+    for node, writer in zip(nodes, writers, strict=True):
+        assert writer.poll() is None, ("voter exited before drain", node)
+        writer.send_signal(signal.SIGTERM)
+    statuses = [writer.wait(timeout=30) for writer in writers]
+    for node, status in zip(nodes, statuses, strict=True):
+        assert status == 0, ("voter drain failed", node, status)
+
+
+def audit_recovered_indexes(target, groups, indexes, markers, envelopes):
+    """Drain every recovered writer, including idle followers, before inspection."""
+    assert envelopes
+    owners = dict(zip(target.data_node_ids, target.data_procs, strict=True))
+    drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes)
+
+
+def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=None):
+    """Verify exactly the closed writers for a source, replacement or recovered set."""
+    # A replacement is addressed by its incoming node ID and is outside
+    # data_procs. Never accidentally drain the retired voter in its place.
+    nodes = tuple(owners)
+    assert nodes and len({id(writer) for writer in owners.values()}) == len(nodes)
+    if envelopes is None:
+        envelopes = {}
+    for path, digest in envelopes.items():
+        assert file_sha256(path) == digest, path
+    _drain_index_writers(nodes, tuple(owners.values()))
+
+    # Audit the actual stopped files. A successful close alone does not
+    # establish that every posting and vector WAL has a published extent.
+    for path, digest in envelopes.items():
+        assert file_sha256(path) == digest, path
+    for node in nodes:
+        backup.assert_voter_no_cleartext(target._data_volume(node), node, markers)
+    pending = indexes.audit(target, groups, nodes)
+    assert not pending, ("uncommitted vector WALs after drain", len(pending))
 
 
 def _job(session, target, job_id, *, cancel=False):
@@ -982,30 +1133,41 @@ class Migration:
             schema_version,
         )
 
-    def _stop_for_rewrap(self, target, topology, rows, index, indexes, controller):
+    def _stop_for_rewrap(
+        self, target, topology, rows, index, indexes, controller, markers
+    ):
         node = target.data_node_ids[index]
         live = tuple(i for i in range(len(target.data_node_ids)) if i != index)
+        controller.before = controller.observe()
+        process = target.data_procs[index]
+        assert process.poll() is None, ("voter exited before stop", node)
+        process.kill()
+        process.wait(timeout=10)
+        backup._assert_group_local_rows(
+            target, topology, rows, voters=live, consistency="read_index"
+        )
+        if not indexes:
+            return
+        # Scan the actual crash cut before the owner can reclaim any staged
+        # files. Never infer publication from temporary names or elapsed time.
+        backup.assert_voter_no_cleartext(target._data_volume(node), node, markers)
         progress = []
-        for attempt in range(4):
+        for attempt in range(3):
+            target.restart_crashed_node(metadata=False, index=index)
+            backup._assert_group_local_rows(
+                target, topology, rows, consistency="read_index"
+            )
+            indexes.check(
+                target,
+                topology[1],
+                indexes.redirected,
+                receiver=(node, target.data_api_urls[index]),
+            )
             controller.before = controller.observe()
-            process = target.data_procs[index]
-            assert process.poll() is None, ("voter exited before stop", node)
-            if attempt == 0:
-                # Exercise abrupt loss even when no recovery is needed.
-                process.kill()
-                process.wait(timeout=10)
-            else:
-                # Imported LSM posting sidecars need not own mutation
-                # authority. Their writer can publish the authenticated
-                # extent at drain even when idle publication is ineligible.
-                process.send_signal(signal.SIGTERM)
-                status = process.wait(timeout=30)
-                assert status == 0, ("voter drain failed", node, status)
+            _drain_index_writers((node,), (target.data_procs[index],))
             backup._assert_group_local_rows(
                 target, topology, rows, voters=live, consistency="read_index"
             )
-            if not indexes:
-                return
             notes = {}
             pending = indexes.audit(target, topology[1], [node], recovery_notes=notes)
             if not pending:
@@ -1018,7 +1180,7 @@ class Migration:
                 return
             # Only the native writer may recover an authenticated suffix.
             # Reopen this voter and exercise its index paths before draining.
-            assert attempt < 3, (
+            assert attempt < 2, (
                 "uncommitted vector WALs",
                 node,
                 len(pending),
@@ -1033,16 +1195,6 @@ class Migration:
                 ],
             )
             progress.append(backup._vector_writer_progress(pending))
-            target.restart_crashed_node(metadata=False, index=index)
-            backup._assert_group_local_rows(
-                target, topology, rows, consistency="read_index"
-            )
-            indexes.check(
-                target,
-                topology[1],
-                indexes.redirected,
-                receiver=(node, target.data_api_urls[index]),
-            )
 
     def _roll(self, target, session, topology, rows, markers, indexes, primary_ids):
         import shutil
@@ -1067,7 +1219,9 @@ class Migration:
                 else None
             )
             controller = _RollingRewrap(target, node, live, authority)
-            self._stop_for_rewrap(target, topology, rows, index, indexes, controller)
+            self._stop_for_rewrap(
+                target, topology, rows, index, indexes, controller, markers
+            )
             replica = target._data_volume(node) / f"data-{node}-replicas"
             backup.assert_voter_no_cleartext(replica.parent, node, markers)
             if index == 0:
@@ -1344,7 +1498,13 @@ class Migration:
                         group, set(target.data_node_ids), drain.survivors, roots
                     )
                     if group == learner.group:
-                        learner.require_activation(ready)
+                        self.evidence.record(
+                            "learner_resume",
+                            backup_sha256=self.evidence.observations["backup"][
+                                "sha256"
+                            ],
+                            **learner.require_activation(ready),
+                        )
             stopped = target.data_procs[target.data_node_ids.index(departing)]
             stopped.kill()
             stopped.wait(timeout=10)
@@ -1366,7 +1526,7 @@ class Migration:
                 if indexes:
                     # Row and graph readiness do not establish publication of
                     # the learner's dense checkpoint. Check the serving API and
-                    # wait for its own files before either forced stop. The
+                    # wait for its own files before stopping this voter. The
                     # offline audit still authenticates every checkpoint member.
                     indexes.check(
                         target,
@@ -1387,9 +1547,14 @@ class Migration:
                     absent=(retired,) if changed else (),
                 )
 
-            initial, initial_local_groups = verify(url)
-            proc.kill()
-            proc.wait(timeout=10)
+            def stop_and_check(writer, probes):
+                if indexes:
+                    drain_and_audit_indexes(
+                        target, topology[1], indexes, probes, {incoming: writer}
+                    )
+                else:
+                    writer.kill()
+                    writer.wait(timeout=10)
 
             def audit(probes):
                 backup.assert_voter_no_cleartext(
@@ -1428,11 +1593,23 @@ class Migration:
                     Path(ring) == primary for _, _, ring, _ in inventory
                 ) == 1 + 2 * len(topology[1])
                 assert json.loads(primary.read_bytes())["active"] == "successor"
-                if indexes:
-                    indexes.audit(target, topology[1], (incoming,))
                 return stores
 
+            initial, initial_local_groups = verify(url)
+            stop_and_check(proc, markers)
             admitted = audit(markers)
+            if indexes:
+                # Keep the hard loss before the missed writes. The closed
+                # audit above authenticated the published generation. Inspect
+                # the crash cut before its owner can reclaim any staged files,
+                # then require publication again after cold catch-up.
+                active, _, writer = stack.enter_context(
+                    target.additional_data_frontend()
+                )
+                assert verify(active) == (initial, initial_local_groups)
+                writer.kill()
+                writer.wait(timeout=10)
+                assert audit(markers) == admitted
             self.evidence.record(
                 "replacement",
                 departing=departing,
@@ -1467,13 +1644,12 @@ class Migration:
             indexed, rejoined_local_groups = verify(cold, changed=missed)
             compare(incoming, cold)
             reads.close()
-            rejoined.kill()
-            rejoined.wait(timeout=10)
             probes = [
                 marker
                 for row in updates.values()
                 for marker in backup._retained_row_markers(row)
             ]
+            stop_and_check(rejoined, [*markers, *probes])
             recovered = audit([*markers, *probes])
             assert recovered == admitted
             self.evidence.record(

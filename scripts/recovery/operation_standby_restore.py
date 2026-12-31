@@ -153,6 +153,7 @@ def _directory(binary, root, owner, ring, deadline, pins, material, memory_bytes
     report = native_report(
         verification_command(binary, root, owner, path),
         remaining_seconds(deadline),
+        deadline=deadline,
         memory_bytes=memory_bytes,
     )
     dependency = EnvelopeDependency.directory_receipt(report, owner=owner, path=root)
@@ -288,21 +289,36 @@ def _workload(observed, max_rows):
 
 def standby_restore_destination(cluster, mount, rings, archive_keyring, expected):
     """Enroll after the native cancellation preflight and before staging."""
-    dest = _enrollment(
-        cluster,
-        mount,
-        rings,
-        archive_keyring,
-        primary=False,
-        deadline=time.monotonic() + SAMPLE_NS / 1e9,
-        # Before plan creation use the smallest lifecycle memory allowance.
+    # Setup can run before an observer exists. Cover both native reads and
+    # the final workload commitment with one interruptible, read-only turn.
+    parent = operation_control.current()
+    deadline = time.monotonic() + SAMPLE_NS / 1e9
+    limits = dict(
+        max_rows=parent.max_rows if parent else 256,
+        max_bytes=parent.max_bytes if parent else operation_control.MAX_BYTES,
         memory_bytes=4 << 20,
+        concurrency=1,
     )
-    return dict(
-        dest,
-        workload_sha256=_workload(expected, 256),
-        probe_count=len(expected["rows"]),
-    )
+    if parent:
+        deadline = parent.limit("deadline", deadline)
+    with operation_control.admitted(
+        deadline, limits, disposable_readers=True
+    ) as budget:
+        dest = _enrollment(
+            cluster,
+            mount,
+            rings,
+            archive_keyring,
+            primary=False,
+            deadline=budget.deadline,
+            memory_bytes=budget.memory_bytes,
+        )
+        budget.check()
+        return dict(
+            dest,
+            workload_sha256=_workload(expected, budget.max_rows),
+            probe_count=len(expected["rows"]),
+        )
 
 
 def _journals(node):

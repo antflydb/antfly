@@ -782,7 +782,9 @@ FOCUSED = {
         },
     },
     STANDBY_UPGRADE_FOCUS: {
-        "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
+        "test_standby": {
+            "test_released_plaintext_standby_verifier_upgrade": migration.MODES,
+        },
     },
     SELECTOR_FOCUS: {
         "test_context_sources_auth": {
@@ -3168,8 +3170,6 @@ def qualify_focused(
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
         REMOTE_DOCUMENT_FOCUS,
-        INDEX_UPGRADE_FOCUS,
-        TRANSFER_UPGRADE_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
         TENANT_FLEET_FOCUS,
