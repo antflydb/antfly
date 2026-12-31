@@ -3603,3 +3603,71 @@ in reverse. With 32 slots, overall p95 fell from 13.76 to 8.13 ms and
 on warm repeats in both orders. These runs exercised cache capacity
 and CPU work. None of the reopened passes incurred major faults.
 Keep both switches experimental.
+
+### Centroid routing and posting budgets
+
+From `zig/` run the standalone test on generated inputs.
+
+```sh
+zig test -OReleaseFast -fstrip --dep antfly_tile \
+  -Mroot=lib/vector/src/centroid_routing_bench.zig \
+  -Mantfly_tile=lib/tile/src/mod.zig --test-filter 'centroid routing'
+```
+
+The benchmark uses the branch's float32 dot product and the cosine
+four-bit RaBitQ codec. The 768-dimensional INT8 codes are only for
+centroids and the routing query. No new persistent fields are written.
+The first screen rotates four routing policies over 48 queries and
+40,000 centroids, retaining 2,048 leaves per query. `overlap` measures
+membership. The refined mode also checks exact order and score equality.
+It uses the kth upper distance endpoint, then refines candidates whose
+lower endpoint can compete, including ties. The residual bound uses
+floating-point slack tested against all 1.92 million reference distances.
+Production use would need a rounding proof across supported kernels.
+
+| Routing mode | Native main p95 | Native v0.3.x p95 | Linux main p95 | Selected leaves in common |
+|---|---:|---:|---:|---:|
+| Float32 | 2.73 ms | 2.70 ms | 3.12 ms | 98,304 / 98,304 |
+| INT8 | 1.54 ms | 1.52 ms | 1.63 ms | 97,451 / 98,304 |
+| INT8 with exact refinement | 3.25 ms | 3.15 ms | 3.35 ms | 98,304 / 98,304 |
+| Coarse groups then refinement | 1.41 ms | 1.37 ms | 1.77 ms | 63,063 / 98,304 |
+
+Native and Linux both used ARM64. The Linux container had four CPUs and
+3 GiB of memory. The compact codes with scale and residual total 31.04 MB.
+Exact refinement keeps the 123.04 MB reference directory too and rescored
+18.4% of centroids. The approximate two-level policy visits the nearest
+quarter of contiguous 64-leaf groups, rounded down, or enough to supply
+the requested budget. Excluding the other groups lost too many candidates.
+
+The second screen uses 4,096 synthetic leaves with 16 rows each and
+48 held-out queries. It repeats the same seeded directions with two
+levels of within-leaf noise. Both eligibility masks select 12.5% of rows.
+One selects two per leaf, the other selects all rows in one leaf of eight.
+Assume the masks are available and verified. Collect up to 154 four-bit
+candidates for exact reranking. Compare with exhaustive filtered cosine
+at 20 and 100. `changed` counts requests with different ordered top-100 IDs
+or scores from the same-budget float32 route. `changed_full` compares
+against the 2,048-leaf float32 route. Report logical nonempty postings
+as `fetched`. This in-memory experiment omits the cost of creating masks,
+disk access and hydration.
+
+| Tight leaves, scattered eligibility | Nonempty postings/query | Recall@20 | Recall@100 | Changed vs full |
+|---|---:|---:|---:|---:|
+| Float32, 2,048 | 2,048 | 100% | 99.31% | 0 / 48 |
+| Float32, 1,024 | 1,024 | 99.48% | 97.19% | 25 / 48 |
+| INT8 with adaptive reranking | 1,312 | 100% | 99.15% | 8 / 48 |
+| INT8 with shortlist stability | 1,920 | 100% | 99.31% | 0 / 48 |
+
+The adaptive policy tests successive doublings from 256 to 2,048 and
+stops when at least 98 of the top 100 survive. Repeated reranks cost
+472 exact scores per query on average in this case. Checking turnover
+of at most two candidates in the four-bit shortlist reranks just once.
+With dispersed vectors both adaptive policies used the entire budget.
+The 1,024-leaf float32 policy fell from 87.10% to 68.69% recall@100
+there. Filter-first routing with a budget of 256 nonempty leaves changed
+one tight and 27 dispersed results out of 48 under clustered eligibility.
+
+The same-budget refined route preserved every ordered result across
+both masks and both spreads. The other policies are approximate. Keep
+the serving path and public effort unchanged. Time the full query on a
+retained generation before interpreting fewer probes as saved device I/O.
