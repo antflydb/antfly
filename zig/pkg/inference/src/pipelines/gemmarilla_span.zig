@@ -16,6 +16,7 @@
 //! Optional Gemmarilla evidence selector. Only the bidirectional head and
 //! span search are shared with Qwen. The encoder, ID space and profile differ.
 const std = @import("std");
+const verification = @import("gemmarilla_verifier.zig");
 const neural = @import("gemmarilla_reranker.zig");
 const candidates = @import("gemmarilla_candidates.zig");
 const span = @import("memorilla_span.zig");
@@ -160,13 +161,17 @@ pub const Verifier = struct {
     weights: [9]f64,
     reranker: ?candidates.Reranker = null,
     neural_sha256: ?[]const u8 = null,
+    verification_sha256: ?[]const u8 = null,
+    linear_threshold: ?f64 = null,
     intercept: f64,
     threshold: f64,
 
     fn load(a: A, root: []const u8, hash: []const u8) !Verifier {
         const v = try std.json.parseFromSliceLeaky(Verifier, a, try read(a, root, "verifier.json", 4096), .{});
-        if (v.neural_sha256 != null and v.reranker == null) return error.InvalidSpanVerifier;
-        const schema = if (v.neural_sha256 != null) "antfly.gemmarilla.evidence.v3" else if (v.reranker != null) "antfly.gemmarilla.evidence.v2" else "antfly.gemmarilla.evidence.v1";
+        if ((v.neural_sha256 != null or v.verification_sha256 != null) and v.reranker == null) return error.InvalidSpanVerifier;
+        if ((v.linear_threshold != null) != (v.verification_sha256 != null)) return error.InvalidSpanVerifier;
+        if (v.linear_threshold) |threshold| if (!std.math.isFinite(threshold)) return error.InvalidSpanVerifier;
+        const schema = if (v.verification_sha256 != null) "antfly.gemmarilla.evidence.v4" else if (v.neural_sha256 != null) "antfly.gemmarilla.evidence.v3" else if (v.reranker != null) "antfly.gemmarilla.evidence.v2" else "antfly.gemmarilla.evidence.v1";
         if (v.reranker) |r| try r.validate();
         if (!std.mem.eql(u8, v.schema, schema) or !std.mem.eql(u8, hash, v.head_sha256) or !std.math.isFinite(v.threshold) or !std.math.isFinite(v.intercept)) return error.InvalidSpanVerifier;
         for (v.weights) |w| if (!std.math.isFinite(w)) return error.InvalidSpanVerifier;
@@ -302,11 +307,21 @@ fn verify(a: A, sp: *Processor, v: Verifier, texts: []const []const u8, vectors:
 /// Only the highest ranked candidate in each passage is verified. Other
 /// spans in the same passage are alternatives, never independent witnesses.
 pub fn verifyPool(v: Verifier, pool: candidates.Pool) !?Ranked {
+    return verifyScores(v, pool, null);
+}
+
+pub fn verifyScores(v: Verifier, pool: candidates.Pool, scores: ?[]const f32) !?Ranked {
+    if ((v.verification_sha256 != null) != (scores != null)) return error.InvalidSpanVerifier;
     var options: [2]Ranked = undefined;
+    var linear_support = true;
     var n: usize = 0;
     for (0..2) |i| {
         const p = pool.winner(i) orelse continue;
-        const score = try v.score(p.support());
+        const score: f64 = if (scores) |values| blk: {
+            if (n >= values.len or !std.math.isFinite(values[n])) return error.InvalidSpanVerifier;
+            if (try v.score(p.support()) < (v.linear_threshold orelse return error.InvalidSpanVerifier)) linear_support = false;
+            break :blk values[n];
+        } else try v.score(p.support());
         options[n] = .{ .best = p.best, .answer = p.answer, .valid = true, .check = .{
             .score = score,
             .threshold = v.threshold,
@@ -316,8 +331,18 @@ pub fn verifyPool(v: Verifier, pool: candidates.Pool) !?Ranked {
         } };
         n += 1;
     }
+    if (scores) |values| if (values.len != n) return error.InvalidSpanVerifier;
     if (n == 0) return null;
-    return decide(options[0..n]);
+    var result = decide(options[0..n]);
+    // Keep the original policy's conflict veto. A stricter acceptance
+    // cutoff must also preserve conflicts seen at the neutral neural logit.
+    if (scores != null and n == 2 and result.check.decision == .supported and
+        (linear_support or result.check.alternative_score.? >= 0) and
+        !std.ascii.eqlIgnoreCase(options[0].answer, options[1].answer))
+    {
+        result.check.decision = .conflict;
+    }
+    return result;
 }
 
 fn decide(options: []Ranked) Ranked {
@@ -346,15 +371,19 @@ pub const Loaded = struct {
     verifier: ?Verifier,
     contextual: ?neural.Weights = null,
     network: ?neural.Network = null,
+    support_weights: ?neural.Weights = null,
+    support_network: ?neural.Network = null,
     head: span.Head,
     device: ?@import("gemmarilla_span_device.zig").DeviceHead = null,
 
     pub fn prepare(self: *Loaded, a: A, cb: *const CB) !void {
         if (cb.kind() == .cuda) self.device = try @import("gemmarilla_span_device.zig").DeviceHead.init(a, cb, &self.head);
         if (self.contextual) |weights| self.network = try neural.Network.init(cb, weights);
+        if (self.support_weights) |weights| self.support_network = try neural.Network.init(cb, weights);
     }
 
     pub fn deinit(self: *Loaded) void {
+        if (self.support_network) |net| net.deinit();
         if (self.network) |net| net.deinit();
         if (self.device) |*dev| dev.deinit();
         self.head.deinit();
@@ -364,12 +393,14 @@ pub const Loaded = struct {
         const config = try std.json.parseFromSliceLeaky(Config, a, try read(a, path, "span.json", 4096), .{});
         const spec = try protocol(config);
         const verifier = if (policy == .verified) try Verifier.load(a, path, config.weights_sha256) else null;
+        const support_hash = if (verifier) |v| v.verification_sha256 else null;
+        const support_weights = if (support_hash) |hash| try neural.Weights.parseWidth(a, try read(a, path, verification.filename, neural.max_bytes), hash, spec.hidden * 3 + verification.extra) else null;
         const neural_hash = if (verifier) |v| v.neural_sha256 else null;
         const contextual = if (neural_hash) |hash| try neural.Weights.parse(a, try read(a, path, neural.filename, neural.max_bytes), hash, spec.hidden) else null;
         const weights = try read(std.heap.page_allocator, path, "span-head.safetensors", 40 * 1024 * 1024);
         defer std.heap.page_allocator.free(weights);
         if (!std.mem.eql(u8, &model.digest(weights), config.weights_sha256)) return error.BadGemmarillaSpanDigest;
-        return .{ .path = path, .config = config, .spec = spec, .policy = policy, .verifier = verifier, .contextual = contextual, .head = try span.Head.fromBytes(a, weights, spec) };
+        return .{ .path = path, .config = config, .spec = spec, .policy = policy, .verifier = verifier, .contextual = contextual, .support_weights = support_weights, .head = try span.Head.fromBytes(a, weights, spec) };
     }
 };
 
@@ -416,6 +447,8 @@ pub fn prepareInputs(a: A, loaded: *const Loaded, sp: *Processor, cb: *const CB,
 }
 
 pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32, trace: ?*candidates.Pool) !Evidence {
+    const timing = if (trace) |p| p.timing else null;
+    var last: std.Io.Timestamp = if (timing != null) std.Io.Clock.awake.now(io) else undefined;
     const policy = loaded.policy;
     const spec = loaded.spec;
     const input = try prepareInputs(a, loaded, sp, cb, cfg, texts, vectors);
@@ -424,11 +457,13 @@ pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *cons
     const doc_ids = input.ids;
     const continues = input.continues;
     const features = input.features;
-    const retain = loaded.contextual != null;
-    if (retain and loaded.network == null) return error.UnpreparedSpanReranker;
+    const retain = loaded.contextual != null or loaded.support_weights != null;
+    if ((loaded.contextual != null and loaded.network == null) or (loaded.support_weights != null and loaded.support_network == null)) return error.UnpreparedSpanReranker;
+    if (timing) |t| t.context_ms = candidates.Timing.lap(io, &last);
     var logits = if (loaded.device) |*dev| try dev.forwardWithContext(a, &loaded.head, features, counts, retain) else try span.forwardWithContext(a, io, &loaded.head, features, counts, retain);
     defer logits.deinit();
     for (logits.start, logits.end) |s, e| if (!std.math.isFinite(s) or !std.math.isFinite(e)) return error.InvalidMemorillaStates;
+    if (timing) |t| t.head_ms = candidates.Timing.lap(io, &last);
     const bounds = try span.docBounds(a, counts);
     const reranker = if (loaded.verifier) |v| v.reranker else null;
     const k = if (trace) |p| p.top_k else if (reranker) |m| m.top_k else 0;
@@ -436,10 +471,23 @@ pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *cons
         const proposals = try candidates.extract(a, sp, texts, vectors, input, bounds, logits, k, reranker);
         break :blk if (loaded.network) |net| try net.rerank(a, logits.context.?, proposals) else proposals;
     } else null;
-    if (trace) |p| p.* = pool orelse return error.InvalidSpanTopK;
+    if (trace) |p| {
+        if (pool) |items| p.* = items;
+        p.timing = timing;
+    }
+    if (timing) |t| t.ranking_ms = candidates.Timing.lap(io, &last);
     const ranked = if (loaded.verifier) |v| blk: {
+        defer if (timing) |t| {
+            t.verification_ms = candidates.Timing.lap(io, &last);
+        };
         if (reranker == null) break :blk try verify(a, sp, v, texts, vectors, ranking, doc_ids, bounds, logits.start, logits.end);
-        break :blk try verifyPool(v, pool.?) orelse return .{
+        const ranked_pool = pool orelse return error.InvalidSpanTopK;
+        const scores: ?[]const f32 = if (loaded.support_network) |network| predict: {
+            const batch = try verification.prepare(a, loaded.head.hidden, logits.context.?, ranked_pool);
+            if (batch.values.len == 0) break :predict &.{};
+            break :predict try network.forward(a, batch.values);
+        } else null;
+        break :blk try verifyScores(v, ranked_pool, scores) orelse return .{
             .policy = policy,
             .open = false,
             .margin = 0,

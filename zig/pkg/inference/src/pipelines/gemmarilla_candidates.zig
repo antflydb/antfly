@@ -52,7 +52,25 @@ pub const Proposal = struct {
     }
 };
 
+/// Optional wall-clock trace for the dev evaluator. Timestamps are only
+/// taken at host-visible phase boundaries, without device synchronizations.
+pub const Timing = struct {
+    encoding_ms: f64 = 0,
+    context_ms: f64 = 0,
+    head_ms: f64 = 0,
+    ranking_ms: f64 = 0,
+    verification_ms: f64 = 0,
+    total_ms: f64 = 0,
+
+    pub fn lap(io: std.Io, last: *std.Io.Timestamp) f64 {
+        const now = std.Io.Clock.awake.now(io);
+        defer last.* = now;
+        return @as(f64, @floatFromInt(last.durationTo(now).nanoseconds)) / std.time.ns_per_ms;
+    }
+};
+
 pub const Pool = struct {
+    timing: ?*Timing = null,
     top_k: usize,
     documents: [2]?usize = .{ null, null },
     docs: [2][]const Proposal = .{ &.{}, &.{} },

@@ -456,7 +456,10 @@ pub const Service = struct {
         const vector_bytes = texts.len * 768 * @sizeOf(f32);
         var retained = if (admission) |owner| try owner.scratch(cuda, 0, 16 * 1024 * 1024 + vector_bytes) else null;
         defer if (retained) |*held| held.release();
+        const timing = if (pool) |p| p.timing else null;
+        var last: std.Io.Timestamp = if (timing != null) std.Io.Clock.awake.now(io) else undefined;
         const vectors = try encode(&self.sp, &self.enc, texts, limits, control, admission);
+        if (timing) |t| t.encoding_ms = @import("../pipelines/gemmarilla_candidates.zig").Timing.lap(io, &last);
         defer a.free(vectors);
         const evidence = if (span_head) |h| blk: {
             // Selection sees at most two 512-token passages. Re-encoding

@@ -46,14 +46,18 @@ pub const Weights = struct {
 
     /// All tensor slices are owned by the bundle arena.
     pub fn parse(a: A, bytes: []const u8, hash: []const u8, hidden: usize) !Weights {
+        return parseWidth(a, bytes, hash, hidden * 3);
+    }
+
+    pub fn parseWidth(a: A, bytes: []const u8, hash: []const u8, width: usize) !Weights {
         if (bytes.len > max_bytes or !std.mem.eql(u8, &digest(bytes), hash)) return error.BadSpanRerankerDigest;
         var reader = try safe.MMapReader.fromBorrowedBytesLimited(a, bytes, 4096);
         defer reader.deinit();
         try safe.validateReader(a, &reader);
         if (reader.header.tensors.count() != 3) return error.InvalidSpanReranker;
         return .{
-            .width = hidden * 3,
-            .input = try read(a, &reader, "input.weight", &.{ units, @intCast(hidden * 3) }),
+            .width = width,
+            .input = try read(a, &reader, "input.weight", &.{ units, @intCast(width) }),
             .bias = try read(a, &reader, "input.bias", &.{units}),
             .output = try read(a, &reader, "output.weight", &.{ 1, units }),
         };
@@ -132,11 +136,7 @@ pub const Network = struct {
         const inputs = try a.alloc(f32, rows * self.width);
         defer a.free(inputs);
         try poolInputs(inputs, self.width / 3, states, pool);
-        const x = try self.cb.fromFloat32Shape(inputs, &.{ @intCast(rows), @intCast(self.width) });
-        defer self.cb.free(x);
-        const act = try self.activate(x, rows);
-        defer self.cb.free(act);
-        const deltas = try self.predict(a, act, rows);
+        const deltas = try self.forward(a, inputs);
         defer a.free(deltas);
         var result = pool;
         var i: usize = 0;
@@ -150,5 +150,15 @@ pub const Network = struct {
             out.* = items;
         }
         return result;
+    }
+
+    pub fn forward(self: Network, a: A, inputs: []const f32) ![]f32 {
+        if (inputs.len == 0 or inputs.len % self.width != 0) return error.InvalidSpanReranker;
+        const rows = inputs.len / self.width;
+        const x = try self.cb.fromFloat32Shape(inputs, &.{ @intCast(rows), @intCast(self.width) });
+        defer self.cb.free(x);
+        const act = try self.activate(x, rows);
+        defer self.cb.free(act);
+        return self.predict(a, act, rows);
     }
 };

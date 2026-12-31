@@ -216,3 +216,160 @@ test "Gemmarilla neural CUDA update learns a lower ranked span and preserves ser
     try std.testing.expectEqual(2, served.winner(0).?.rank);
     for (predicted.docs[0], served.docs[0]) |p, s| try std.testing.expectApproxEqAbs(p.rerank_score.?, s.rerank_score.?, 1e-5);
 }
+
+pub const EvidenceSet = struct {
+    hidden: usize,
+    rows: std.ArrayList(f32) = .empty,
+    labels: std.ArrayList(bool) = .empty,
+
+    pub fn deinit(self: *EvidenceSet, a: A) void {
+        self.rows.deinit(a);
+        self.labels.deinit(a);
+    }
+
+    pub fn add(self: *EvidenceSet, a: A, example: @import("gemmarilla_span.zig").Example, inputs: @import("../pipelines/gemmarilla_verifier.zig").Inputs) !void {
+        try self.rows.appendSlice(a, inputs.values);
+        for (inputs.winners) |winner| {
+            const p = winner orelse continue;
+            try self.labels.append(a, example.matches(p.document, p.offset, p.answer));
+        }
+    }
+
+    /// Independent binary targets, unlike the ranker's one-of-many loss.
+    /// Both passage winners can be unsupported. Do not rebalance classes
+    /// or force one passage to win when the evidence is missing.
+    pub fn fitVerifier(self: *const EvidenceSet, a: A, arena: A, cb: *const CB) !net.Weights {
+        const width = 3 * self.hidden + @import("../pipelines/gemmarilla_verifier.zig").extra;
+        if (self.rows.items.len != width * self.labels.items.len) return error.InvalidSpanVerifier;
+        const positives = std.mem.countScalar(bool, self.labels.items, true);
+        if (positives == 0 or positives == self.labels.items.len) return error.VerifierNeedsBothClasses;
+        var trainer = try Trainer.init(a, cb, width);
+        defer trainer.deinit();
+        std.debug.print("verification_candidates={d} positives={d}\n", .{ self.labels.items.len, positives });
+        for (0..24) |epoch| {
+            var loss: f64 = 0;
+            var batches = std.mem.window(bool, self.labels.items, 32, 32);
+            var start: usize = 0;
+            while (batches.next()) |labels| {
+                const rows = self.rows.items[start * width ..][0 .. labels.len * width];
+                start += labels.len;
+                const x = try cb.fromFloat32Shape(rows, &.{ @intCast(labels.len), @intCast(width) });
+                defer cb.free(x);
+                const act = try trainer.network.activate(x, labels.len);
+                defer cb.free(act);
+                const grad = try trainer.network.predict(a, act, labels.len);
+                defer a.free(grad);
+                loss += try binaryGradient(grad, labels);
+                try trainer.update(x, act, grad, labels.len, 0.002);
+            }
+            if (epoch == 0 or epoch == 23) std.debug.print("verification_epoch={d} loss={d:.6}\n", .{ epoch + 1, loss / @as(f64, @floatFromInt(self.labels.items.len)) });
+        }
+        return trainer.exportWeights(arena);
+    }
+};
+
+fn binaryGradient(logits: []f32, labels: []const bool) !f64 {
+    if (logits.len != labels.len) return error.InvalidSpanLabel;
+    var loss: f64 = 0;
+    for (logits, labels) |*v, positive| {
+        const z: f64 = v.*;
+        if (!std.math.isFinite(z)) return error.NonfiniteGradient;
+        const y: f64 = @floatFromInt(@intFromBool(positive));
+        const e = @exp(-@abs(z));
+        loss += @max(z, 0) - y * z + @log(1 + e);
+        const p = if (z >= 0) 1 / (1 + e) else e / (1 + e);
+        v.* = @floatCast(p - y);
+    }
+    return loss;
+}
+
+test "Gemmarilla verifier binary loss treats missing evidence independently and stays finite" {
+    var x = [_]f32{ 0, 0, 1000, -1000 };
+    const loss = try binaryGradient(&x, &.{ false, true, false, true });
+    try std.testing.expectApproxEqAbs(@as(f64, 2000) + 2 * @log(@as(f64, 2)), loss, 1e-8);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, -0.5, 1, -1 }, &x);
+    try std.testing.expectError(error.InvalidSpanLabel, binaryGradient(&x, &.{}));
+    x[0] = std.math.nan(f32);
+    try std.testing.expectError(error.NonfiniteGradient, binaryGradient(x[0..1], &.{false}));
+}
+
+test "Gemmarilla contextual verifier aligns scores with passage winners and preserves abstention" {
+    const copy = @import("../pipelines/gemmarilla_span.zig");
+    const support = @import("../pipelines/gemmarilla_verifier.zig");
+    const a = std.testing.allocator;
+    var first = sample(0, 0);
+    first.rerank_score = 2;
+    var second = sample(1, 1);
+    second.document = 1;
+    second.answer = "Y";
+    second.rerank_score = 3;
+    var alternative = second;
+    alternative.rank = 2;
+    alternative.rerank_score = 1;
+    const pool = candidates.Pool{ .top_k = 2, .docs = .{ &.{first}, &.{ second, alternative } } };
+    const states = [_]f32{ 99, 99, 1, 2, 3, 4 };
+    const batch = try support.prepare(a, 2, &states, pool);
+    defer a.free(batch.values);
+    const width = 6 + support.extra;
+    try std.testing.expectEqual(2 * width, batch.values.len);
+    try std.testing.expectEqual(@as(f32, 0.05), batch.values[0]);
+    try std.testing.expectEqual(@as(f32, 0.2), batch.values[width + 1]);
+    try std.testing.expectEqual(@as(f32, 0.5), batch.values[width + 6 + 19]);
+    var set = EvidenceSet{ .hidden = 2 };
+    defer set.deinit(a);
+    try set.add(a, .{ .question = "Which?", .documents = &.{ "X", "Y" }, .gold = .{ .document = 1, .start = 0, .end = 1 } }, batch);
+    try set.add(a, .{ .question = "Missing?", .documents = &.{ "X", "Y" }, .gold = null }, batch);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, set.labels.items);
+    const v = copy.Verifier{ .schema = "antfly.gemmarilla.evidence.v4", .head_sha256 = "head", .weights = @splat(0), .intercept = -1, .threshold = 0, .linear_threshold = 0, .verification_sha256 = "network", .reranker = .{ .top_k = 2, .weights = @splat(0) } };
+    try std.testing.expectError(error.InvalidSpanVerifier, copy.verifyPool(v, pool));
+    try std.testing.expectError(error.InvalidSpanVerifier, copy.verifyScores(v, pool, &.{1}));
+    try std.testing.expectError(error.InvalidSpanVerifier, copy.verifyScores(v, pool, &.{ 1, std.math.nan(f32) }));
+    try std.testing.expectEqual(.conflict, (try copy.verifyScores(v, pool, &.{ 1, 1 })).?.check.decision);
+    var strict = v;
+    strict.threshold = 2;
+    try std.testing.expectEqual(.conflict, (try copy.verifyScores(strict, pool, &.{ 1, 3 })).?.check.decision);
+    try std.testing.expectEqual(.supported, (try copy.verifyScores(strict, pool, &.{ -1, 3 })).?.check.decision);
+    strict.linear_threshold = -2;
+    try std.testing.expectEqual(.conflict, (try copy.verifyScores(strict, pool, &.{ -1, 3 })).?.check.decision);
+    var matching = first;
+    matching.answer = second.answer;
+    try std.testing.expectEqual(.supported, (try copy.verifyScores(strict, .{ .top_k = 2, .docs = .{ &.{matching}, &.{second} } }, &.{ -1, 3 })).?.check.decision);
+    const uncertain = (try copy.verifyScores(v, pool, &.{ 1, -1 })).?;
+    try std.testing.expectEqual(.insufficient, uncertain.check.decision);
+    try std.testing.expectEqualStrings("Y", uncertain.answer);
+    const sparse = candidates.Pool{ .top_k = 2, .docs = .{ &.{}, &.{second} } };
+    const only = try support.prepare(a, 2, &states, sparse);
+    defer a.free(only.values);
+    try std.testing.expectEqual(width, only.values.len);
+    try std.testing.expectEqual(1, only.winners[1].?.document);
+    try std.testing.expectEqual(.supported, (try copy.verifyScores(v, sparse, &.{1})).?.check.decision);
+    try std.testing.expect((try copy.verifyScores(v, .{ .top_k = 2 }, &.{})) == null);
+}
+
+test "Gemmarilla CUDA verifier learns independent support for two fixed passage winners" {
+    try @import("../architectures/built.zig").skipUnless(.gpt);
+    if (!@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var gpu = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a);
+    defer gpu.deinit();
+    const cb = gpu.computeBackend();
+    var set = EvidenceSet{ .hidden = 2 };
+    defer set.deinit(a);
+    try std.testing.expectError(error.VerifierNeedsBothClasses, set.fitVerifier(a, arena.allocator(), &cb));
+    const width = 6 + @import("../pipelines/gemmarilla_verifier.zig").extra;
+    for (0..33) |i| {
+        const positive = i % 2 == 0;
+        var row: [width]f32 = @splat(0);
+        row[0] = if (positive) 2 else -2;
+        try set.rows.appendSlice(a, &row);
+        try set.labels.append(a, positive);
+    }
+    const weights = try set.fitVerifier(a, arena.allocator(), &cb);
+    const network = try net.Network.init(&cb, weights);
+    defer network.deinit();
+    const scores = try network.forward(a, set.rows.items[0 .. width * 2]);
+    defer a.free(scores);
+    try std.testing.expect(scores[0] > 0 and scores[1] < 0);
+}

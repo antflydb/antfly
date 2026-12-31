@@ -50,7 +50,7 @@ For pooled generation use `--ask` and omit the head. For literal extraction with
 "$RUN" --cuda --serve --extract-verified "$ENCODER" "$VERIFIED_HEAD"
 ```
 
-The CUDA path uses the EmbeddingGemma 2 BF16 encoder, the FP32 pooled reader, the FP32 span transformer when enabled, and the Gemma 4 decoder with F16 KV. The span head reads back token states for normalization and rounding. Tokenization, retrieval ranking, span selection, verification and greedy token choice run on the host. Token-state readbacks bypass pooled graph replay.
+The CUDA path uses the EmbeddingGemma 2 BF16 encoder, the FP32 pooled reader, the FP32 span transformer when enabled, and the Gemma 4 decoder with F16 KV. The span head reads back token states for normalization and rounding. Tokenization, retrieval ranking, span selection, the final acceptance decision and greedy token choice run on the host. Optional neural reranking and verification use the compute backend. Token-state readbacks bypass pooled graph replay.
 
 ### Fine-tune span extraction and fit an evidence verifier
 
@@ -73,7 +73,8 @@ Keep variants of one question together in a single split.
 {"question":"Who cataloged Yara?","documents":["Yara was cataloged by Kei.","Yara was cataloged by Ana."],"gold":null,"conflict":true}
 ```
 
-Use conflicts only for evaluation. Include plausible distractors,
+The span trainer reserves conflicts for evaluation. The separate neural
+verifier trainer also accepts them in calibration. Include plausible distractors,
 wrong relations and missing facts in training and calibration. The
 trainer rejects a positive outside the top two retrieved documents,
 one that cannot be decoded exactly from token boundaries, or one
@@ -241,6 +242,63 @@ network automatically. Evaluation reports its digest under
 span head ordering. The reranking scores include the neural correction.
 The original copy path and earlier verifier bundles do not request
 hidden-state readback.
+
+### Train the contextual evidence verifier
+
+Start with a fitted K-best bundle, either linear (v2) or neural (v3).
+The verifier learns whether the chosen occurrence is supported. It
+keeps the encoder, span head, K and candidate scores fixed. Use a new
+output directory and the same training manifest used to fit the ranker.
+
+```sh
+"$DEV" gpt train-gemmarilla-verifier --model neural-head train.jsonl cal.jsonl verified-head \
+  --encoder "$ENCODER" --min-support 0.5
+for head in neural-head verified-head; do
+  "$DEV" gpt eval-gemmarilla-span --model "$head" train.jsonl cal.jsonl test.jsonl \
+    --encoder "$ENCODER" --verified --warmup 8 > "$head-timed.jsonl"
+done
+"$RUN" --cuda --serve --extract-verified "$ENCODER" verified-head
+```
+
+The first manifest checks for question overlap. Only calibration rows
+supply verifier gradients. Each passage contributes at most one winner.
+The exact labeled document and byte range receive a positive target.
+Other occurrences, wrong spans and winners on missing or explicitly
+conflicting rows receive negative targets. Fitting requires both classes.
+This supervision measures exact span support and can penalize valid
+aliases or repeated facts. Keep the test split out of threshold selection.
+
+The network reads the start, end and mean states from the same span
+forward pass plus 24 features covering evidence, answer shape, rank
+and competition within the passage. It scores both winners in one batch
+with 32 tanh units. Training uses 24 passes over cached rows in batches
+of up to 32, binary cross-entropy and clipped Adam at 0.002. CUDA runs
+the network, backpropagation and optimizer. Zig computes the loss and
+output gradient on the host.
+
+The version 4 bundle adds `verification.safetensors` and its SHA-256
+in `verifier.json`. The neural logit controls acceptance. The default
+`--min-support 0.5` is a sigmoid cutoff stored as a zero logit. Scores
+are uncalibrated. A weak winning span closes the gate, even when the
+runner-up is strong. Different answers close it if both winners have
+support under the original linear policy or both pass the neural cutoff.
+For conflict detection the neural cutoff is capped at 0.5 so raising
+the acceptance threshold cannot reopen a conflict seen at 0.5.
+The original weights and `linear_threshold` implement the linear veto.
+The extractor returns `UNKNOWN` when the gate closes. Evaluation records
+the digest in `oracle.verification_sha256`.
+
+`--warmup N` enables per-request timings after N unmeasured requests
+from the start of the held-out file. Zero enables timing immediately.
+All rows count toward the final metrics. The summary reports nearest-rank
+p50 and p95 across all measured requests, including missing evidence.
+The row's `timing` object reports wall time in milliseconds for pooled
+question and document encoding, question-conditioned passage encoding,
+the span head including readback, candidate extraction and ranking,
+verification and the entire service call. These are host boundaries
+without extra device synchronization. The total includes request checks
+and evidence formatting. It excludes model loading, database retrieval,
+JSONL processing and Gemma generation.
 
 ## Precomputed vectors
 
@@ -924,3 +982,92 @@ scorer opt-in. The evidence verifier needs a separate evaluation of
 which correct candidates it rejects and which wrong ones it accepts
 before these extraction gains can justify a change in serving defaults.
 These experiments used direct extraction without Gemma generation.
+
+### Contextual verifier study on GB10
+
+We reused the two expanded K=8 policies above. The original 656
+calibration rows gave 1,052 winners per policy, with 159 positives
+for linear ranking and 167 for neural ranking. The contextual verifier
+added 49,984 FP32 parameters to each. We used the same frozen rankers
+for all comparisons. The verifier can change accepted recall, while
+the candidate oracle and exact proposals stay fixed.
+
+An initial version replaced the linear support decision entirely.
+It opened on two of the 24 synthetic conflicts with linear ranking
+and one with neural ranking. On the latter, the two neural logits
+were 2.51 and -0.26. Even a cutoff of 0.9 admitted the first answer.
+Both original linear scores were positive. We kept the original
+conflict veto after seeing these failures, so the conflict set now
+serves as a regression check. A fresh set is needed to estimate
+generalization to new conflicts.
+
+On the 288 held-out short answers, all rankers saw the same 185 gold
+occurrences at K=8. We counted correct and wrong acceptances on those
+288 questions, plus openings on their 288 support-removed controls.
+The strict and standard contextual runs used identical network bytes.
+
+| Ranker | Verifier | Exact proposal | Accepted correct | Accepted wrong | Missing opened |
+|---|---|---:|---:|---:|---:|
+| Linear | Linear | 78 | 4 | 15 | 1 |
+| Linear | Contextual 0.5 | 78 | 12 | 22 | 4 |
+| Neural | Linear | 91 | 6 | 12 | 1 |
+| Neural | Contextual 0.5 | 91 | 18 | 23 | 5 |
+| Neural | Contextual 0.9 | 91 | 6 | 6 | 2 |
+
+With the neural ranker at 0.5 the verifier kept all six previous correct
+acceptances and recovered 12 more. It rejected 73 correct proposals.
+Of the 23 wrong acceptances, 17 selected disjoint text in the right
+passage, four partially overlapped the label and two selected the
+wrong passage. All five missing openings came from TriviaQA controls.
+On the previous 96 natural questions, accepted correct / wrong changed
+from 4 / 5 to 8 / 9. On the 92 earlier SQuAD examples it changed from
+3 / 8 to 6 / 9.
+
+Keep the contextual verifier opt-in. The exact-occurrence metric shows
+a recall gain at 0.5, with more unsupported answers. At 0.9 the model
+halved incorrect acceptances on the 288 positives but still opened more
+missing cases than the linear verifier. Future training should include
+plausible wrong spans from the supporting passage and additional hard
+missing-evidence examples.
+
+On synthetic facts the corrected contextual policies retained all
+94 linear and 93 neural correct acceptances out of 96 at 0.5. The
+stricter neural policy accepted 81. All three had zero wrong answers,
+zero openings on 96 missing cases and zero openings on 24 conflicts.
+Compared with the first implementation, only the previously missed
+conflicts changed decisions across all four splits.
+
+#### Warm extraction latency
+
+We built the CUDA dev CLI with pinned Nix Zig 0.17.0 in ReleaseFast
+mode on GB10. Each policy ran sequentially with eight warm-up requests.
+We repeated the runs in reverse policy order and checked that candidates
+and decisions were identical. We computed p50 / p95 in milliseconds on
+answerable rows only. The 288 natural questions each had two passages.
+The 96 synthetic facts included 72 two-passage and 24 single-passage
+questions. The measurement starts with text already supplied to the
+service and ends with the literal answer or `UNKNOWN`.
+
+| Ranker | Verifier | Natural p50 / p95 | Synthetic p50 / p95 |
+|---|---|---:|---:|
+| Original | Linear | 36.64 / 47.59 | 24.82 / 25.59 |
+| Linear K=8 | Linear | 36.77 / 46.85 | 24.86 / 25.70 |
+| Linear K=8 | Contextual | 36.86 / 47.25 | 24.86 / 25.49 |
+| Neural K=8 | Linear | 36.75 / 47.66 | 24.90 / 25.49 |
+| Neural K=8 | Contextual | 36.72 / 47.53 | 24.98 / 25.74 |
+
+The table pools two passes per policy with no second GPU process
+observed in samples taken about every two seconds. Both initial natural
+runs of the neural ranker with linear verification overlapped another
+GPU process and measured 39.95 / 104.99 and 38.22 / 54.08 ms.
+We reran those two passes. Small differences between policies fall
+within run-to-run variation. This is single-request latency under
+light load. It excludes startup, transport, Antfly search and decoding.
+
+With neural ranking and contextual verification at 0.5 on natural
+questions, the median pooled encoding time was 17.46 ms. Encoding
+the passages with the question took 12.94 ms. The span head took
+6.18 ms, top-K search and reranking 0.136 ms, and verification
+0.030 ms (0.033 ms p95). These are independent medians. Reusing
+compatible retrieval vectors is the first optimization to measure
+when integrating this path with Antfly.
