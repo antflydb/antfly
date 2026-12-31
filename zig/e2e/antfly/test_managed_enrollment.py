@@ -1306,7 +1306,11 @@ def _managed_error_classes(offsets):
             log.seek(offset)
             for line in log:
                 match = re.search(
-                    rb"(?:pgwire statement failed internally err=|managed checkpoint "
+                    rb"(?:pgwire statement stopped job=(?:execute|describe) "
+                    rb"stage=(?:preparation|connection|admission|binding|receipt|execution|completion) "
+                    rb"request=(?:signaled|expired|active) err="
+                    rb"(?=(?:Canceled|Cancelled|QueryCanceled|DeadlineExceeded|Timeout)(?:\s|$))|"
+                    rb"pgwire statement failed internally err=|managed checkpoint "
                     rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
                     rb"managed SQL (?:failed|deferred) action=(?:prepare|execute|observe) stage=[a-z_]+ err=|"
                     rb"SQL command busy stage=[a-z_]+ phase=[a-z_]+ pending=|"
@@ -1332,6 +1336,10 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         + b"managed SQL deferred action=prepare stage=admission err=SqlConnectionBusy ticket=private\n"
         + b"pgwire enrollment unresolved phase=notification class=DeadlineExceeded principal=private\n"
         + b"pgwire enrollment unresolved phase=other class=private\n"
+        + b"pgwire statement stopped job=execute stage=execution request=active err=Timeout sql=private\n"
+        + b"pgwire statement stopped job=execute stage=binding request=active err=Timeout_private\n"
+        + b"pgwire statement stopped job=describe stage=private request=expired err=QueryCanceled\n"
+        + b"pgwire statement stopped job=execute stage=admission request=private err=DeadlineExceeded\n"
         + b"managed SQL deferred action=other stage=unexpected err=private\n"
     )
     live = SimpleNamespace(poll=lambda: None)
@@ -1341,6 +1349,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "metadata-2" in result and "data-4" in result and "-9" in result
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
     assert "phase=notification class=DeadlineExceeded" in result
+    assert "job=execute stage=execution request=active err=Timeout" in result
     assert "private" not in result and "PreviousError" not in result
 
 
@@ -9611,7 +9620,25 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def filtered_private_count(visits):
+            return reads.execute(
+                "SELECT count(notes) FILTER (WHERE visits=%s) FROM range_records",
+                (visits,),
+                prepare=True,
+            ).fetchall()
+
+        def conditional_private_count(visits):
+            return reads.execute(
+                "SELECT count(CASE WHEN visits=%s THEN notes END) FROM range_records",
+                (visits,),
+                prepare=True,
+            ).fetchall()
+
         def check_nested_reads():
+            assert conditional_private_count(3) == [(1,)]
+            assert conditional_private_count(100) == [(0,)]
+            assert filtered_private_count(3) == [(1,)]
+            assert filtered_private_count(100) == [(0,)]
             assert nested_values() == [(5, len(rows[-1][2]))]
             assert nested_public() == [(5,)]
             assert nested_scalar() == [(len(rows[-1][2]),)]
@@ -9639,6 +9666,10 @@ def test_clustered_managed_relational_range_reads(
                 lambda: nested_repeated_value(100),
                 lambda: nested_shared_demand(100),
                 lambda: nested_lateral(100),
+                lambda: filtered_private_count(3),
+                lambda: filtered_private_count(100),
+                lambda: conditional_private_count(3),
+                lambda: conditional_private_count(100),
                 nested_join,
                 lambda: protected_cast_group(100),
                 lambda: explain_sparse(100),

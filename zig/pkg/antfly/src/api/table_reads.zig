@@ -5714,7 +5714,11 @@ pub const ProvisionedTableReadSource = struct {
                     .local => self.groupLocalSourceWithFence(route_fence).tryStatementReadFenceGroupLocal(alloc, prepared.group_ids[participant.group_index], input.table, input.opts, if (prepared.routes[participant.group_index].execution == .native_local) .read_index else .stale),
                     .remote => |remote| @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, route_fence, schema_version, input.opts.execution_deadline_ns),
                 } catch |err| {
-                    if (err != error.ReadUnavailable) return err;
+                    // A remote owner can explicitly decline a capture before
+                    // publication. Unwind this whole admission and rediscover
+                    // the route under the original deadline. Only local lock
+                    // contention is worth retrying against the same owner.
+                    if (err != error.ReadUnavailable or owner_route == .remote) return err;
                     // A frozen read-index capture can lose a tryLock or lag
                     // apply briefly. It has published no rows; release the
                     // already held fences and retry within this statement's
@@ -25029,6 +25033,92 @@ fn consumerTests() type {
             timed_input.opts.execution_deadline_ns = fixture.expected_execution_deadline;
             const timed = try routed.source().openRelationalStatement(std.testing.allocator, &.{ timed_input, timed_input }, .stale);
             timed.deinit();
+        }
+
+        test "relational statement retries unavailable capture with fresh remote ownership before evaluation" {
+            const Probe = struct {
+                admission: *TopologyReadAdmissionTracker,
+                resolutions: usize = 0,
+                requests: usize = 0,
+                connection: u128 = 0,
+                retired: bool = false,
+
+                fn localId(_: *anyopaque) u64 {
+                    return 1;
+                }
+                fn localStatus(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
+                    return .absent;
+                }
+                fn nodeUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
+                    return null;
+                }
+                fn routes(ptr: *anyopaque, a: std.mem.Allocator, ids: []const u64, _: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqualSlices(u64, &.{7001}, ids);
+                    try std.testing.expectEqual(@as(usize, 0), self.admission.active);
+                    self.resolutions += 1;
+                    // The refreshed route denies admission. That decision must
+                    // win without another capture or a second retry.
+                    if (self.resolutions > 1) {
+                        try std.testing.expect(self.retired);
+                        return error.Forbidden;
+                    }
+                    const out = try a.alloc(table_router.GroupRoute, 1);
+                    errdefer a.free(out);
+                    out[0] = .{ .remote = .{ .node_id = 2, .base_uri = try a.dupe(u8, "http://owner-2") } };
+                    return out;
+                }
+                fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.requests += 1;
+                    var parsed = try std.json.parseFromSlice(@import("retained_read_rpc.zig").Request, a, request.body, .{});
+                    defer parsed.deinit();
+                    const rpc = parsed.value;
+                    if (self.requests == 1) {
+                        try std.testing.expect(rpc.operation == .capture and rpc.connection != 0);
+                        self.connection = rpc.connection;
+                    } else {
+                        try std.testing.expect(rpc.operation == .cancel and rpc.connection == self.connection);
+                        self.retired = true;
+                    }
+                    const headers = try a.alloc(http_common.Header, 1);
+                    headers[0] = .{
+                        .name = try a.dupe(u8, metadata_api.catalog_route_fence_ack_header),
+                        .value = try a.dupe(u8, metadata_api.catalog_route_fence_ack_value),
+                    };
+                    return .{ .status = 503, .body = try a.dupe(u8, "ReadUnavailable"), .headers = headers };
+                }
+            };
+            var catalog: MutableReadTopologyCatalog = .{};
+            var admission: TopologyReadAdmissionTracker = .{ .catalog = &catalog };
+            var probe: Probe = .{ .admission = &admission };
+            var routed: ProvisionedTableReadSource = .{
+                .replica_root_dir = "unused",
+                .catalog = catalog.iface(),
+                .read_safety_barrier = raft_mod.read_gate.alreadyReadSafeBarrier(),
+                .prepare_for_read = admission.iface(),
+                .distributed_router = .{ .ptr = &probe, .vtable = &.{
+                    .local_node_id = Probe.localId,
+                    .local_status = Probe.localStatus,
+                    .node_base_uri = Probe.nodeUri,
+                    .resolve_group_routes = Probe.routes,
+                } },
+                .distributed_executor = .{
+                    .ptr = &probe,
+                    .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io),
+                    .vtable = &.{ .execute = Probe.execute },
+                },
+            };
+            const input: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan = .{
+                .table = "docs",
+                .opts = .{ .relational_query = .{ .fields = &.{}, .schema_version = 1 }, .include_range_proofs = true },
+            };
+            try std.testing.expectError(error.Forbidden, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
+            try std.testing.expectEqual(@as(usize, 2), probe.resolutions);
+            try std.testing.expectEqual(@as(usize, 2), probe.requests);
+            try std.testing.expect(probe.retired);
+            try std.testing.expectEqual(admission.begins, admission.ends);
+            try std.testing.expectEqual(@as(usize, 0), admission.active);
         }
 
         test "relational row query full-key index proof requires every routed owner" {

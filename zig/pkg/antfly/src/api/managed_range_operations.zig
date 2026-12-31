@@ -32,7 +32,8 @@ pub const PageWork = ColumnTable.RangeCursor.Work;
 pub const Token = @import("../storage/retained_read_registry.zig").Token;
 pub const page_rows = 128;
 pub const max_page_bytes = 2 * 1024 * 1024;
-const field_limit = @import("managed_point_operations.zig").max_response_bytes;
+const point_ops = @import("managed_point_operations.zig");
+const field_limit = point_ops.max_response_bytes;
 const key_limit = birth.PointRouteRequest.max_key_bytes;
 const absent = std.math.maxInt(u32);
 const row_header_bytes = 2 + 4 + 4 + 8;
@@ -497,7 +498,6 @@ pub const Client = struct {
             a.free(body);
         }
         if (body.len > max_request_bytes) return error.InvalidCatalogMutation;
-        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
         // Hints only order fresh probes. A retained token belongs to one
         // physical owner, including while a new leader takes over.
         var probes = Probes.init(shard, self.voters, captured);
@@ -536,22 +536,50 @@ pub const Client = struct {
                 },
             };
             defer receiver.decoder.deinit();
+            const remaining_ms = @min(timeout_ms, (try context.remainingTimeoutMs()) orelse timeout_ms);
+            const attempt_ms = try probes.attemptTimeoutMs(plan.endpoints, remaining_ms);
+            var cancellation = http.RequestCancellation.fromToken(context.cancellation);
+            if (attempt_ms < remaining_ms) {
+                receiver.window = .{ .deadline_ns = time.monotonicNs() +| @as(u64, attempt_ms) * std.time.ns_per_ms };
+                cancellation.borrowed_context = &receiver.window.?;
+                cancellation.borrowed_is_cancelled = AdmissionWindow.poll;
+            }
             const streamed = self.executor.executeStream(a, .{
                 .method = .POST,
                 .uri = uri,
                 .content_type = "application/json",
                 .headers = &.{.{ .name = auth.header_name, .value = token }},
                 .body = body,
-                .timeout_ms = @min(timeout_ms, (try context.remainingTimeoutMs()) orelse timeout_ms),
+                .timeout_ms = remaining_ms,
                 .max_response_bytes = max_bytes,
                 .cancellation = &cancellation,
             }, .{ .ptr = &receiver, .vtable = &.{ .start = Receiver.start, .write_all = Receiver.write, .flush = Receiver.flush } });
+            // A transport error or simultaneous cancellation cannot turn
+            // a received denial into an invitation to try another voter.
+            if (receiver.failure) |err| if (local.api_query_response.permissionFailure(err)) return err;
+            if (streamed) |_| {} else |err| {
+                if (local.api_query_response.permissionFailure(err)) return err;
+                if (err == error.QueryCanceled) return err;
+                if (err == error.Canceled or err == error.Cancelled) {
+                    // Never reinterpret a caller cancellation as an expired
+                    // probe, even when both signals arrive in the same tick.
+                    try context.ensureActive();
+                    if (receiver.status == null and receiver.window != null and receiver.window.?.state.load(.acquire) == .expired) continue;
+                    return err;
+                }
+            }
             try context.ensureActive();
             if (receiver.failure) |err| {
                 if (receiver.status == 503 and err == error.ReadUnavailable) continue;
                 return err;
             }
             const consumed = streamed catch |err| switch (err) {
+                error.Timeout, error.DeadlineExceeded => {
+                    // Only a shorter local probe can expire before the caller.
+                    // Once headers arrive even a partial stream is terminal.
+                    if (attempt_ms < remaining_ms and receiver.status == null) continue;
+                    return err;
+                },
                 error.ConnectionRefused, error.ConnectionResetByPeer, error.ConnectionTimedOut, error.UpstreamResponseTruncated => {
                     if (receiver.status == null) continue;
                     return err;
@@ -601,6 +629,19 @@ const Probes = struct {
         self.ordinal = if (i + 1 == self.replicas.len) 0 else i + 1;
         return .{ .endpoint = self.replicas[i], .ordinal = i };
     }
+
+    fn attemptTimeoutMs(self: Probes, endpoints: []const birth.RangePlan.Endpoint, remaining_ms: u32) !u32 {
+        // Look ahead without moving the probe order. A pinned cursor has
+        // no successors, and an unaddressable replica offers no fallback.
+        if (remaining_ms <= 1) return remaining_ms;
+        var pending = self;
+        while (pending.next()) |probe| {
+            if (endpoints[probe.endpoint].data_url == null) continue;
+            const budget = try point_ops.ReadBudget.init(remaining_ms, false);
+            return @min(remaining_ms / 2, budget.response_ms);
+        }
+        return remaining_ms;
+    }
 };
 
 test "managed relational range stream hints never move an owned read" {
@@ -628,8 +669,190 @@ test "managed relational range stream hints never move an owned read" {
     try t.expect(missing.next() == null);
 }
 
+test "managed relational range stream reserves time only for addressable alternates" {
+    const t = std.testing;
+    const endpoints = [_]birth.RangePlan.Endpoint{
+        .{ .identity = undefined, .data_url = "https://first.invalid" },
+        .{ .identity = undefined, .data_url = null },
+        .{ .identity = undefined, .data_url = "https://last.invalid" },
+        .{ .identity = undefined, .data_url = null },
+    };
+    var probes: Probes = .{ .replicas = &.{ 0, 1, 2, 3 }, .ordinal = 0, .remaining = 4 };
+    try t.expectEqual(0, probes.next().?.endpoint);
+    try t.expectEqual(1, try probes.attemptTimeoutMs(&endpoints, 1));
+    try t.expectEqual(375, try probes.attemptTimeoutMs(&endpoints, 750));
+    try t.expectEqual(1, probes.next().?.endpoint);
+    try t.expectEqual(2, probes.next().?.endpoint);
+    try t.expectEqual(750, try probes.attemptTimeoutMs(&endpoints, 750));
+}
+
+test "managed relational range stream retries only fresh unstarted probes under caller control" {
+    const t = std.testing;
+    const a = t.allocator;
+    const group: u64 = 33;
+    const proof: Prefix = .{
+        .group = group,
+        .incarnation = 2,
+        .mount_epoch = 4,
+        .term = 1,
+        .applied_index = 3,
+        .primary_position = null,
+        .token = .{ .incarnation = 2, .sequence = 1, .slot = 0 },
+    };
+    const Fixture = struct {
+        failure: anyerror = error.Timeout,
+        status: ?u16 = null,
+        cancel: bool = false,
+        expire_before_headers: bool = false,
+        check_after_headers: bool = false,
+        bounded: [2]bool = @splat(false),
+        stopped: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        budgets: [2]u32 = @splat(0),
+        last_owner: bool = false,
+
+        fn stream(ptr: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest, sink: http.StreamWriter) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.calls == self.budgets.len) return error.TestUnexpectedResult;
+            self.budgets[self.calls] = req.timeout_ms orelse return error.TestUnexpectedResult;
+            const cancellation = req.cancellation orelse return error.TestUnexpectedResult;
+            self.bounded[self.calls] = cancellation.borrowed_is_cancelled != null;
+            self.calls += 1;
+            self.last_owner = std.mem.startsWith(u8, req.uri, "https://last.invalid/");
+            if (self.calls == 1) {
+                if (self.expire_before_headers) {
+                    const window: *AdmissionWindow = @ptrCast(@alignCast(@constCast(cancellation.borrowed_context.?)));
+                    window.deadline_ns = 0;
+                    try t.expect(cancellation.isCancelled());
+                }
+                if (self.cancel) self.stopped.store(true, .release);
+                if (self.status) |status| {
+                    try sink.start(alloc, .{ .status = status, .content_type = content_type });
+                    if (self.check_after_headers) {
+                        const window: *AdmissionWindow = @ptrCast(@alignCast(@constCast(cancellation.borrowed_context.?)));
+                        window.deadline_ns = 0;
+                        // Backpressure or decryption can outlive the voter
+                        // probe. The caller still owns cancellation.
+                        try t.expect(!cancellation.isCancelled());
+                        self.stopped.store(true, .release);
+                        try t.expect(cancellation.isCancelled());
+                        return error.Canceled;
+                    }
+                    try sink.writeAll(magic);
+                }
+                return self.failure;
+            }
+            try sink.start(alloc, .{ .status = 200, .content_type = content_type });
+            var bytes: [Prefix.complete_wire_len]u8 = undefined;
+            var output = std.Io.Writer.fixed(&bytes);
+            try proof.write(&output);
+            try finish(&output);
+            try sink.writeAll(&bytes);
+            return true;
+        }
+
+        fn unexpectedRow(_: *anyopaque, _: Row) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const request: Request = .{
+        .lookup = .{ .target = .{ .table = "managed" }, .key_hex = "01", .require_serving = true },
+        .expected = .{ .metadata_incarnation = "01010101010101010101010101010101".*, .metadata_group_id = 1, .group_id = group, .namespace = .{ .table_id = 9, .shard_id = group, .range_id = group } },
+        .publication = .{ .table_id = 9, .policy_id = @splat(1), .catalog_epoch = 2, .ranges = 1, .copies = 2, .installation = @splat(2) },
+        .cohort_digest = @splat(7),
+        .grant = @constCast("grant"),
+        .retained = .open,
+    };
+    var plan: birth.RangePlan = undefined;
+    plan.publication = request.publication;
+    plan.shards = &.{.{ .ordinal = 0, .range = request.expected, .cohort_digest = request.cohort_digest, .start = "", .end = null, .replicas = &.{ 0, 1 } }};
+    plan.endpoints = &.{
+        .{ .identity = undefined, .data_url = "https://first.invalid" },
+        .{ .identity = undefined, .data_url = "https://last.invalid" },
+    };
+    var fixture: Fixture = .{};
+    const client: Client = .{
+        .executor = .{ .ptr = &fixture, .vtable = &.{ .execute = undefined, .execute_stream = Fixture.stream } },
+        .secret = "0123456789abcdef0123456789abcdef",
+        .issuer = "managed-tests",
+    };
+    const context: Context = .{ .cancellation = local.api_operation.CancellationToken.fromAtomic(&fixture.stopped) };
+    const limit = Prefix.complete_wire_len;
+    try t.expectError(error.DeadlineExceeded, client.exchange(a, plan, 0, request, limit, null, null, .{ .deadline_ns = 0 }));
+    try t.expectEqual(0, fixture.calls);
+    for ([_]Fixture{ .{}, .{ .failure = error.DeadlineExceeded }, .{ .status = 503 }, .{ .failure = error.Cancelled, .expire_before_headers = true } }) |initial| {
+        fixture = initial;
+        const capture = try client.exchange(a, plan, 0, request, limit, null, null, context);
+        try t.expectEqual(1, capture.endpoint);
+        try t.expectEqual(proof, capture.proof);
+        try t.expectEqual(2, fixture.calls);
+        try t.expect(fixture.last_owner);
+        try t.expectEqual([2]bool{ true, false }, fixture.bounded);
+        try t.expectEqual(timeout_ms, fixture.budgets[0]);
+        try t.expectEqual(timeout_ms, fixture.budgets[1]);
+    }
+    for ([_]struct { initial: Fixture, expected: anyerror }{
+        .{ .initial = .{ .status = 200 }, .expected = error.Timeout },
+        .{ .initial = .{ .status = 200, .check_after_headers = true }, .expected = error.Canceled },
+        .{ .initial = .{ .cancel = true, .expire_before_headers = true, .failure = error.Cancelled }, .expected = error.Canceled },
+        .{ .initial = .{ .status = 403, .expire_before_headers = true }, .expected = error.Forbidden },
+        .{ .initial = .{ .status = 504 }, .expected = error.Timeout },
+        .{ .initial = .{ .cancel = true }, .expected = error.Canceled },
+        .{ .initial = .{ .status = 403, .cancel = true }, .expected = error.Forbidden },
+        .{ .initial = .{ .status = 401 }, .expected = error.Forbidden },
+        .{ .initial = .{ .failure = error.Unauthorized, .cancel = true }, .expected = error.Unauthorized },
+        .{ .initial = .{ .failure = error.QueryCanceled }, .expected = error.QueryCanceled },
+        .{ .initial = .{ .failure = error.Cancelled }, .expected = error.Cancelled },
+    }) |case| {
+        fixture = case.initial;
+        try t.expectError(case.expected, client.exchange(a, plan, 0, request, limit, null, null, context));
+        try t.expectEqual(1, fixture.calls);
+    }
+    for ([_]Request.Retained{
+        .{ .page = .{ .token = proof.token.?, .sequence = 0, .rows = 1, .records = 1 } },
+        .{ .close = proof.token.? },
+    }) |operation| {
+        fixture = .{};
+        var pinned = request;
+        pinned.retained = operation;
+        const consumer: ?Consumer = if (operation == .page) .{ .ptr = &fixture, .row = Fixture.unexpectedRow } else null;
+        try t.expectError(error.Timeout, client.exchange(a, plan, 0, pinned, limit, consumer, .{ .endpoint = 1, .proof = proof }, context));
+        try t.expectEqual(1, fixture.calls);
+        try t.expect(fixture.last_owner);
+        try t.expectEqual(timeout_ms, fixture.budgets[0]);
+        try t.expect(!fixture.bounded[0]);
+    }
+}
+
+/// Only waiting for a fresh voter has a short budget. The HTTP transport
+/// also owns the response body and downstream backpressure. Keep its full
+/// request timeout and disarm this probe as soon as headers arrive. The
+/// watchdog may race with start(), but executeStream joins it on return.
+const AdmissionWindow = struct {
+    const State = enum(u8) { waiting, streaming, expired };
+    deadline_ns: u64,
+    state: std.atomic.Value(State) = .init(.waiting),
+
+    fn poll(raw: *const anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+        switch (self.state.load(.acquire)) {
+            .streaming => return false,
+            .expired => return true,
+            .waiting => {},
+        }
+        if (time.monotonicNs() < self.deadline_ns) return false;
+        const previous = self.state.cmpxchgStrong(.waiting, .expired, .acq_rel, .acquire);
+        return previous != .streaming;
+    }
+
+    fn start(self: *@This()) bool {
+        return self.state.cmpxchgStrong(.waiting, .streaming, .acq_rel, .acquire) == null;
+    }
+};
+
 const Receiver = struct {
     context: Context,
+    window: ?AdmissionWindow = null,
     remaining: usize,
     decoder: Decoder,
     status: ?u16 = null,
@@ -639,9 +862,13 @@ const Receiver = struct {
         const self: *Receiver = @ptrCast(@alignCast(ptr));
         if (self.status != null) return self.fail(error.InvalidManagedReadResult);
         self.status = response.status;
+        const admitted = if (self.window) |*window| window.start() else true;
         switch (response.status) {
-            200 => if (!std.mem.eql(u8, response.content_type orelse "", content_type))
-                return self.fail(error.InvalidManagedReadResult),
+            200 => {
+                if (!admitted) return self.fail(error.Timeout);
+                if (!std.mem.eql(u8, response.content_type orelse "", content_type))
+                    return self.fail(error.InvalidManagedReadResult);
+            },
             401, 403 => return self.fail(error.Forbidden),
             409 => return self.fail(if (self.decoder.expected_snapshot != null) error.RetainedReadRestartRequired else error.CatalogGenerationChanged),
             503 => return self.fail(error.ReadUnavailable),

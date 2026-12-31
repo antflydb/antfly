@@ -4171,7 +4171,22 @@ test "managed write recovery requires read-specific retry evidence on the wire a
     }
 }
 
+// Record only the signal and deadline observed at the statement boundary.
+// A nested timeout alone does not establish client cancellation, nor does
+// an open caller deadline make replay safe. Never change the reported error.
+const StopState = enum { signaled, expired, active };
+
+fn statementStopState(request: *const wire.Request, err: anyerror) ?StopState {
+    switch (err) {
+        error.Canceled, error.Cancelled, error.QueryCanceled, error.DeadlineExceeded, error.Timeout => {},
+        else => return null,
+    }
+    if (request.cancel_requested.load(.acquire)) return .signaled;
+    return if (request.deadline.raw.nanoseconds <= request.deadline.clock.now(request.io).nanoseconds) .expired else .active;
+}
+
 const Job = struct {
+    var stopped_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     var receipt_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     var enrollment_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     adapter: *Adapter,
@@ -4391,6 +4406,10 @@ const Job = struct {
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
         self.runStatement(managed_write) catch |err| {
+            if (statementStopState(&self.request, err)) |state| {
+                if (!@import("builtin").is_test and stopped_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("pgwire statement stopped job={s} stage={s} request={s} err={s}", .{ @tagName(self.kind), @tagName(self.managed_stage), @tagName(state), @errorName(err) });
+            }
             const mapped = @import("../execution/managed_relation.zig").commandError(err, .{
                 .tracked = managed_write != null,
                 .applied = self.managed_write_applied,
@@ -4841,8 +4860,8 @@ const Job = struct {
                 self.result = managed_result;
                 return;
             }
-            self.managed_stage = .execution;
         }
+        self.managed_stage = .execution;
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
         var limits: native.Limits = .{
             .result_rows = self.request.limit,
@@ -4874,6 +4893,7 @@ const Job = struct {
                     "transaction outcome is unknown; do not replay this statement", native_adapter.outcome_transaction_id, false);
             return err;
         };
+        self.managed_stage = .completion;
         var transferred = false;
         defer if (!transferred) result.deinit();
         if (native_adapter.result_session_id != null) {
@@ -7052,6 +7072,21 @@ test "SQL pgwire binds the maximum distinct label tables plus graph identity" {
     try std.testing.expectEqual(@as(u16, 65), (try GuardTargets.init(guard)).count);
     try verifyBindingGuard(guard, 9, table);
     for (dependencies) |dependency| try verifyBindingGuard(guard, 9, dependency);
+}
+
+test "SQL pgwire native stop observations preserve active, expired and signaled requests" {
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var request: wire.Request = .{ .statement = "SELECT 1", .limit = 1, .io = std.testing.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &cancel };
+    for ([_]anyerror{ error.Canceled, error.Cancelled, error.QueryCanceled, error.DeadlineExceeded, error.Timeout }) |err| {
+        try std.testing.expectEqual(StopState.active, statementStopState(&request, err).?);
+        try request.check();
+    }
+    try std.testing.expect(statementStopState(&request, error.Forbidden) == null);
+    request.deadline.raw.nanoseconds = request.deadline.clock.now(request.io).nanoseconds;
+    try std.testing.expectEqual(StopState.expired, statementStopState(&request, error.Timeout).?);
+    cancel.store(true, .release);
+    try std.testing.expectEqual(StopState.signaled, statementStopState(&request, error.QueryCanceled).?);
+    try std.testing.expectError(error.QueryCanceled, request.check());
 }
 
 test "SQL pgwire native full rollback has bounded capacity independent of query preparation and execution" {
