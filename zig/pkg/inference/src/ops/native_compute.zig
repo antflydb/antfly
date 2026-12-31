@@ -38303,10 +38303,14 @@ fn tryGqaTiledPagedPrefill(
     // with its own workspace (`flashCausalAttentionHostIntoParallelWithGemm`).
     const lane_plan = try linalg.FlashCausalWorkspace.init(queries, keys, head_dim);
     const lane_stride = std.mem.alignForward(usize, lane_plan.floats, 16);
-    const lanes = linalg.attention.flashCausalLanes(1, queries, keys, heads, head_dim);
-    const f32_elements = try std.math.mul(usize, lane_stride, lanes);
+    const wanted_lanes = linalg.attention.flashCausalLanes(1, queries, keys, heads, head_dim);
+    // A budget too small for every lane's workspace takes one lane: the
+    // values are the same, only slower.
+    const f32_elements = if (wanted_lanes == 1) lane_plan.floats else try std.math.mul(usize, lane_stride, wanted_lanes);
+    const one_lane_elements = if (wanted_lanes > 1) lane_plan.floats else 0;
     var use_bf16 = false;
-    const scratch = for ([_]usize{ bf16_elements, f32_elements }, 0..) |workspace, index| {
+    var lanes: usize = wanted_lanes;
+    const scratch = for ([_]usize{ bf16_elements, f32_elements, one_lane_elements }, 0..) |workspace, index| {
         if (workspace == 0 or workspace > max_scratch / @sizeOf(f32) - workspace_offset) continue;
         const elements = workspace_offset + workspace;
         const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
@@ -38316,6 +38320,7 @@ fn tryGqaTiledPagedPrefill(
             continue;
         };
         use_bf16 = index == 0;
+        if (index == 2) lanes = 1;
         break memory;
     } else return false;
     defer if (self.run_budget) |budget| budget.releaseEstimate(NativeCompute.scratchEstimate(scratch.len * @sizeOf(f32)));
