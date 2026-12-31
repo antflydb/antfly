@@ -84160,7 +84160,7 @@ const shouldDeferBacklogPressureForExternalDenseBulk = local_mutation.shouldDefe
 fn runDerivedUntilContext(ctx: *const BatchExecutionContext, sequence: u64) !void {
     if (sequence == 0) return;
     if (!ctx.executor.hasWorkers()) {
-        try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
+        try replayPendingDerivedBatchesContext(ctx, sequence, &.{}, .visibility);
         return;
     }
     ctx.executor.notifySequence(sequence);
@@ -84169,7 +84169,7 @@ fn runDerivedUntilContext(ctx: *const BatchExecutionContext, sequence: u64) !voi
 
 fn runDerivedUntilTargetsContext(ctx: *const BatchExecutionContext, sequence: u64, index_names: []const []const u8) !void {
     if (sequence == 0 or index_names.len == 0) return;
-    if (!ctx.executor.hasWorkers()) return replayPendingDerivedBatchesContext(ctx, sequence, index_names);
+    if (!ctx.executor.hasWorkers()) return replayPendingDerivedBatchesContext(ctx, sequence, index_names, .visibility);
     ctx.executor.notifyIndexes(sequence, index_names);
     try ctx.executor.waitForIndexes(sequence, index_names);
 }
@@ -86470,7 +86470,7 @@ fn publishCallerTextCut(ctx: *AsyncContext, name: []const u8, sequence: u64) voi
     if (DB.refreshTextCut(ctx, name, sequence) == .busy) _ = DB.refreshTextCut(ctx, name, sequence);
 }
 
-fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8) !void {
+fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8, policy: ReplayPublicationPolicy) !void {
     try enforcePortableRuntimeGateOptional(ctx.portable_runtime_activation_pending);
     var lease = try ctx.executor.claimCallerReplay(.{});
     defer lease.release();
@@ -86518,7 +86518,7 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
                 _ = try ctx.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
             }
             saw_entries = saw_entries or stats.scanned_entries > 0;
-            const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, .visibility) catch |err| {
+            const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, policy) catch |err| {
                 try abortReplayCaptureContext(&replay_ctx, index_ref);
                 return err;
             };
@@ -86659,7 +86659,12 @@ fn projectCommittedPrefix(ctx: *const BatchExecutionContext, sequence: u64, defe
         ctx.executor.forceSequence(sequence);
     } else if (!defer_projection) {
         if (ctx.async_context) |owner| if (owner.restore_drain_owns_projection.load(.acquire)) return;
-        try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
+        // The producer already committed. A chunk can precede the embedding
+        // that proves dense coverage. Returning a visibility retry here would
+        // republish that chunk forever before the embedder gets to run.
+        // Publish only the proven prefix and leave the suffix for the next
+        // producer or the caller's strict visibility barrier.
+        try replayPendingDerivedBatchesContext(ctx, sequence, &.{}, .maintenance);
     }
 }
 
@@ -132905,7 +132910,11 @@ test "source vector table reuses unchanged enrichment source hash" {
 }
 
 test "source vector table rejects delayed enrichment after source update deletion or recreation" {
-    const alloc = std.testing.allocator;
+    // Twelve independent DB lifetimes. Keep leak and ownership checks
+    // without collecting a stack trace on each allocation in every case.
+    var fixture: @import("../test_allocator.zig").TestAllocator = .{};
+    defer fixture.deinit();
+    const alloc = fixture.allocator();
     const Mutation = enum { update, delete, recreate };
     const Provider = struct {
         db: ?*DB = null,
@@ -132944,7 +132953,7 @@ test "source vector table rejects delayed enrichment after source update deletio
                 var db = try DB.open(alloc, std.mem.span(path), .{
                     .table_storage = settings,
                     .start_index_workers = false,
-                    .enrichment = .{ .owner_id = "fenced-provider", .dense_embedder = .{ .ptr = &provider, .dense_embed_fn = Provider.embed } },
+                    .enrichment = .{ .owner_id = "fenced-provider", .sync_wait_timeout_ms = 5_000, .dense_embedder = .{ .ptr = &provider, .dense_embed_fn = Provider.embed } },
                 });
                 defer db.close();
                 provider.db = &db;
@@ -132954,7 +132963,12 @@ test "source vector table rejects delayed enrichment after source update deletio
                     .config_json = if (chunked) "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"chunk_name\":\"body_chunks_v1\",\"chunk_size\":64,\"chunk_overlap\":0,\"embedding_name\":\"body_dense_v1\"}}" else "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense_v1\"}}",
                 });
                 try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"old source\"}" }}, .sync_level = .write });
-                try db.runUntilIdle();
+                // No provider backoff is expected here. Use the bounded
+                // visibility wait so a replay loop fails at the offending case.
+                db.runUntilIdleWithoutWaitingForEnrichmentRetries() catch |err| {
+                    std.debug.print("delayed enrichment chunked={} storage={s} mutation={s}\n", .{ chunked, @tagName(settings.dense_embeddings), @tagName(mutation) });
+                    return err;
+                };
                 try std.testing.expect(provider.changed);
                 if (db.core.index_manager.densePostingWalAuthoritativeByName("dv_v1")) {
                     const covered = db.core.index_manager.denseIndex("dv_v1").?.index.experimentalPostingDurableAppliedSequence().?;
