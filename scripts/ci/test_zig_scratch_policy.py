@@ -3336,6 +3336,39 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertLess(load.index("self.read("), load.index("cached.?.intent"))
         self.assertIn("tryremote.acceptMetadataIdentityWithBudget(", load)
 
+    def test_statement_installation_uses_pinned_bytes_and_new_authority(self):
+        root = ROOT / "antfly/src"
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        view = function_flow(store, "pinnedView")
+        self.assertIn("read.snapshotCacheKey(buf)orelsereturnnull;", view)
+        self.assertIn("txn.payload_session!=null", view)
+        confirmation = function_flow(store, "statementPreparationMatches")
+        self.assertLess(
+            confirmation.index("tryself.validateStatementPreparationTxn("),
+            confirmation.index("self.preparation_confirmation.remember("),
+        )
+        self.assertIn(
+            "matches(key,group,check)){trybudget.checkpoint();returntrue;",
+            confirmation,
+        )
+        runtime = (root / "data/runtime.zig").read_text()
+        local = runtime.split("const LocalInstallation = struct", 1)[1]
+        load = function_flow(local, "load")
+        self.assertLess(
+            load.index("trysvc.ensureLinearizableReadWithContext("),
+            load.index("trystore.statementPreparationMatches("),
+        )
+        install = function_flow(local, "installPreparedStatement")
+        self.assertIn("deferpreparation.release();", install)
+        self.assertEqual(install.count("tryreader.load("), 2)
+        before, after = install.split("varcurrent=tryreader.load(", 1)
+        self.assertIn("self.preflightStatementInstall(", before)
+        self.assertIn("budget,&preparation);", after)
+        self.assertLess(
+            after.index("trycurrent.require(table_id,digest);"),
+            after.index("tryself.appendStatementInstallLocked("),
+        )
+
     def test_statement_pages_never_stand_in_for_committed_proofs(self):
         root = ROOT / "antfly/src/metadata"
         service = (root / "service.zig").read_text()
@@ -5946,6 +5979,57 @@ def function_flow(source, name):
 
 
 class EncryptionQualificationPolicy(unittest.TestCase):
+    def test_read_only_lock_retirement_preserves_begin_authority(self):
+        root = ROOT / "antfly/src/api/sql"
+        session = (root / "session/session.zig").read_text()
+        begin = function_flow(
+            session.split("pub const Adapter = struct", 1)[1], "begin"
+        )
+        self.assertIn("self.registry.beginAdmittedWithSettingsAndId(", begin)
+        self.assertIn("self.admitted=opened.guard;", begin)
+        source = (root / "execution/execution.zig").read_text()
+        finish = function_flow(source, "finishStatement")
+        self.assertIn("owner.onlyAccessShare(id)", finish)
+        self.assertIn("tryscope.finish();", finish)
+        read = source.split("const ReadLockCompletion = struct", 1)[1]
+        checked = function_flow(read, "complete")
+        self.assertLess(
+            checked.index("tryhasOnlyReadLocks("),
+            checked.index("tryscope.retireReadLocks();"),
+        )
+        release = function_flow(source, "retireReadLocks")
+        self.assertIn("Adapter.admissionFor(self.session.owner,id)", release)
+        self.assertIn("self.coordinator.context,guard)", release)
+        coordinator = (root / "session/prepared_coordinator.zig").read_text()
+        retire = function_flow(coordinator, "retireReadLocks")
+        self.assertIn("tryexecution.Adapter.hasOnlyReadLocks(", retire)
+        self.assertIn(
+            "completeScoped(server,user,context,id,&.{},false,true,guard)", retire
+        )
+        seal = function_flow(coordinator, "completeSession")
+        self.assertIn(
+            "sealExternalPlanWithGuard(server.alloc,id,seal,encoded,guard,context)",
+            seal,
+        )
+
+    def test_lite_restore_checks_closed_stage_before_every_publication(self):
+        source = (ROOT / "antfly-embedded/src/cmd/lite.zig").read_text()
+        publish = function_flow(source, "publishRestoreFromSourceFileLocked")
+        self.assertNotIn("restoreTempPathAlloc(", publish)
+        branches = publish.split("tryrenameFilePath(io,staged.path,out_path);")
+        self.assertEqual(len(branches), 3)
+        for branch in branches[:-1]:
+            self.assertLess(
+                branch.index("PrivateRestoreFile.create("),
+                branch.index("tryverifyClosedRestore("),
+            )
+            self.assertTrue(branch.endswith("tryio.checkCancel();"))
+        verify = function_flow(source, "verifyClosedRestore")
+        self.assertIn("NativeFile.openClosedCopyWithIo(", verify)
+        self.assertIn("actual.eql(key)", verify)
+        self.assertIn("recovered.durableSequence()<sequence", verify)
+        self.assertIn("trybackup_files.verifySourcePath(", verify)
+
     def test_private_manifest_replay_is_pinned_through_reauthorization(self):
         embedded = ROOT / "antfly-embedded/src"
         publication = (embedded / "api/backups.zig").read_text()
