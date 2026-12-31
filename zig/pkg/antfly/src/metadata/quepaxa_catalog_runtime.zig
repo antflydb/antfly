@@ -769,14 +769,112 @@ pub fn StatementOwner(comptime Group: type) type {
 
         pub fn submitStatement(self: *Owner, generation: u64, command: storage.TransitionCommand, request: Request) !void {
             if (generation != self.token.generation) return error.NotLeader;
-            try catalog_http.runCatalogRequest(void, self.group, request, publish, .{ self, command });
+            try catalog_http.runCatalogRequest(void, self.group, request, publish, .{ self, command, request });
         }
 
-        fn publish(self: *Owner, command: storage.TransitionCommand) !void {
-            try self.group.ensureStatementReady(self.token);
+        fn publish(self: *Owner, command: storage.TransitionCommand, request: Request) !void {
             const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
-            const receipt = try self.group.publishWork(self.token, entropy.interface().int(u128) | 1, command);
-            _ = try self.group.waitForApplied(receipt);
+            try self.publishAtWorkCut(command, request, entropy.interface().int(u128) | 1);
+        }
+
+        fn publishAtWorkCut(self: *Owner, command: storage.TransitionCommand, request: Request, request_id: u128) !void {
+            // A concurrent store report can win the slot after a wide
+            // capture. Only PrefixChanged from publishWork proves that a
+            // different value won. Keep the immutable command, work token
+            // and request ID, and reacquire quorum authority for each try.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                try request.ensureActive();
+                try self.group.ensureStatementReady(self.token);
+                try request.ensureActive();
+                const receipt = self.group.publishWork(self.token, request_id, command) catch |err| {
+                    if (err != error.PrefixChanged or attempt >= 2) return err;
+                    switch (command) {
+                        .prepare_statement_timeline, .activate_statement_timeline => continue,
+                        .stage_statement_page => |page| if ((try @import("storage/statement_evidence.zig").Page.read(page)).vector.kind == .activation) continue,
+                        else => {},
+                    }
+                    return err;
+                };
+                // An apply failure or uncertain outcome goes back to the
+                // durable recovery cursor. Never repeat an accepted write.
+                _ = try self.group.waitForApplied(receipt);
+                return;
+            }
         }
     };
+}
+
+test "statement recovery rechecks QuePaxa authority only after losing a catalog slot" {
+    const Command = @import("storage/mod.zig").TransitionCommand;
+    const token = WorkToken{ .group = 1, .node = 2, .generation = 3, .incarnation = @splat(4), .engine = .quepaxa };
+    const Group = struct {
+        checks: usize = 0,
+        submissions: usize = 0,
+        waits: usize = 0,
+        conflicts: usize = 1,
+        lose_work: bool = false,
+        cancel: bool = false,
+        uncertain: bool = false,
+        apply_failure: bool = false,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn ensureStatementReady(self: *@This(), current: WorkToken) !void {
+            try std.testing.expectEqualDeep(token, current);
+            self.checks += 1;
+            if (self.lose_work and self.checks > 1) return error.NotLeader;
+        }
+
+        fn publishWork(self: *@This(), current: WorkToken, id: u128, command: Command) !u64 {
+            try std.testing.expectEqualDeep(token, current);
+            try std.testing.expectEqual(7, id);
+            try std.testing.expectEqualStrings("capture", command.prepare_statement_timeline);
+            self.submissions += 1;
+            if (self.uncertain) return error.QuorumUnavailable;
+            if (self.cancel) self.stop.store(true, .release);
+            if (self.submissions <= self.conflicts) return error.PrefixChanged;
+            return 11;
+        }
+
+        fn waitForApplied(self: *@This(), receipt: u64) !u64 {
+            self.waits += 1;
+            try std.testing.expectEqual(11, receipt);
+            if (self.apply_failure) return error.PrefixChanged;
+            return receipt;
+        }
+
+        fn run(self: *@This()) !void {
+            var owner: StatementOwner(@This()) = .{
+                .group = self,
+                .token = token,
+                .metadata_group_id = token.group,
+                .alloc = std.testing.allocator,
+                .internal_service_secret = "",
+                .internal_service_issuer = "",
+            };
+            try owner.publishAtWorkCut(.{ .prepare_statement_timeline = "capture" }, .{ .cancellation = .fromAtomic(&self.stop) }, 7);
+        }
+    };
+
+    var success: Group = .{};
+    try success.run();
+    try std.testing.expectEqual(2, success.checks);
+    try std.testing.expectEqual(2, success.submissions);
+    try std.testing.expectEqual(1, success.waits);
+    var stale: Group = .{ .lose_work = true };
+    try std.testing.expectError(error.NotLeader, stale.run());
+    try std.testing.expectEqual(1, stale.submissions);
+    var stopped: Group = .{ .cancel = true };
+    try std.testing.expectError(error.Canceled, stopped.run());
+    try std.testing.expectEqual(1, stopped.checks);
+    var busy: Group = .{ .conflicts = 5 };
+    try std.testing.expectError(error.PrefixChanged, busy.run());
+    try std.testing.expectEqual(3, busy.submissions);
+    var unknown: Group = .{ .uncertain = true };
+    try std.testing.expectError(error.QuorumUnavailable, unknown.run());
+    try std.testing.expectEqual(1, unknown.submissions);
+    var accepted: Group = .{ .conflicts = 0, .apply_failure = true };
+    try std.testing.expectError(error.PrefixChanged, accepted.run());
+    try std.testing.expectEqual(1, accepted.submissions);
+    try std.testing.expectEqual(1, accepted.waits);
 }

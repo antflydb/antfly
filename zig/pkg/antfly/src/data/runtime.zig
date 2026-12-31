@@ -11998,6 +11998,7 @@ pub const DataServer = struct {
     statement_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
     statement_activation_busy: std.atomic.Value(bool) = .init(false),
     statement_activation_retry_ns: std.atomic.Value(u64) = .init(0),
+    statement_discovery_warn_after_ns: std.atomic.Value(u64) = .init(0),
     statement_activation_after: antfly.metadata_service.MetadataHttpService.ActivationCursor = .{},
     statement_parent_after: u64 = 0,
     statement_split_after: u64 = 0,
@@ -27916,8 +27917,19 @@ pub const DataServer = struct {
 
     fn inspectStatementOwner(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, budget: StatementBudget, drain: bool) anyerror!ActivationControl.OwnerProof {
         return inspectStatementPhase(ptr, group, table, table_id, digest, budget, drain, false) catch |err| {
-            if (trace_statement_rounds)
+            if (trace_statement_rounds) {
                 std.log.warn("statement discovery owner group={d} deadline={d} drain={} err={s}", .{ group, budget.deadline_ns.?, drain, @errorName(err) });
+            } else if (err != error.ShardWorkChanged and err != error.Canceled and err != error.Cancelled) {
+                // The private RPC intentionally collapses owner failures.
+                // Sample the local cause once per server, even during a
+                // wide cold start. A healthy non-holder is expected.
+                const self: *DataServer = @ptrCast(@alignCast(ptr));
+                const now = platform_time.monotonicNs();
+                const next = self.statement_discovery_warn_after_ns.load(.monotonic);
+                if (now >= next and self.statement_discovery_warn_after_ns.cmpxchgStrong(next, now +| 10 * std.time.ns_per_s, .monotonic, .monotonic) == null) {
+                    std.log.warn("statement owner discovery deferred group={d} drain={} err={s}", .{ group, drain, @errorName(err) });
+                }
+            }
             return err;
         };
     }

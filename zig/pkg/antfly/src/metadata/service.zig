@@ -12728,6 +12728,35 @@ pub const MetadataHttpService = struct {
 
     const StatementActivationDriver = ActivationDriverFor(MetadataHttpService);
 
+    // One capture has a single logical challenge, placement snapshot and
+    // leadership budget. A cold mounted voter can be busy while claiming
+    // work. Finish probing the other ranges before revisiting only those
+    // misses. No owner proof or installation receipt survives this capture.
+    fn captureStatementOwners(driver: anytype, name: []const u8, table_id: u64, challenge: [32]u8, placements: []const raft_reconciler.PlacementIntent, stores: []const metadata_table_manager.StoreRecord, ranges: []TimelineActivation.Range, creating: bool) !void {
+        var missing = ranges.len;
+        for (0..3) |_| {
+            const before = missing;
+            for (ranges) |*dest| {
+                if (dest.primary_root != 0) continue;
+                try driver.checkpoint();
+                const proof = driver.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false, if (creating and ranges.len > 1) .create else .initial) catch |err| switch (err) {
+                    error.StatementOwnerDeferred => continue,
+                    else => return err,
+                };
+                const found = proof orelse return error.InvalidTimelineOwner;
+                if (found.primary_root == 0) return error.InvalidTimelineOwner;
+                dest.primary_root = found.primary_root;
+                dest.placement = found.placement;
+                dest.quepaxa = found.config();
+                missing -= 1;
+            }
+            try driver.checkpoint();
+            if (missing == 0) return;
+            if (missing == before) break;
+        }
+        return error.InvalidTimelineOwner;
+    }
+
     // Both consensus engines drive one state machine. Only authority,
     // read barriers and proposal delivery depend on the catalog backend.
     fn ActivationDriverFor(comptime Backend: type) type {
@@ -12850,6 +12879,7 @@ pub const MetadataHttpService = struct {
             const Selection = union(enum) {
                 raft_only,
                 initial,
+                create,
                 selected: TimelineActivation.Range,
 
                 fn accepts(self: Selection, member: raft_reconciler.PlacementIntent, group: u64) bool {
@@ -12857,7 +12887,7 @@ pub const MetadataHttpService = struct {
                     const mounted = member.record.bootstrap_mode == .quepaxa_genesis;
                     return switch (self) {
                         .raft_only => !mounted,
-                        .initial => true,
+                        .initial, .create => true,
                         .selected => |route| route.group == group and (route.quepaxa != null) == mounted,
                     };
                 }
@@ -12880,6 +12910,7 @@ pub const MetadataHttpService = struct {
                 // replica may also attest an installed or drained range.
                 const preferred = if (selection == .selected and selection.selected.quepaxa != null) selection.selected.placement.node else 0;
                 const passes: usize = if (preferred == 0) 1 else 2;
+                var deferred = false;
                 for (0..passes) |pass| {
                     for (placements) |member| {
                         if (!selection.accepts(member, group_id)) continue;
@@ -12907,6 +12938,11 @@ pub const MetadataHttpService = struct {
                             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                                 std.log.warn("statement discovery failed group={d} voter={d} drain={} err={s}", .{ group_id, candidate.node_id, drain, @errorName(err) });
                             if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
+                            if (selection == .create and member.record.bootstrap_mode == .quepaxa_genesis) switch (err) {
+                                error.GroupLeaderUnavailable, error.StorageBusy, error.PrefixChanged, error.Timeout => deferred = true,
+                                error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return err,
+                                else => {},
+                            };
                             // A lost freeze reply followed by a busy inspection
                             // cannot be turned into a vote for rollback. Only
                             // this probe is tied to a previously chosen signer.
@@ -12949,6 +12985,7 @@ pub const MetadataHttpService = struct {
                 }
                 if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                     std.log.warn("statement discovery exhausted group={d} placements={d} stores={d}", .{ group_id, placements.len, stores.len });
+                if (deferred) return error.StatementOwnerDeferred;
                 return null;
             }
 
@@ -12989,13 +13026,7 @@ pub const MetadataHttpService = struct {
                     dest.* = .{ .group = route.group, .shard = route.shard, .range = route.range, .bounds = route.bounds, .primary_root = 0, .placement = undefined };
                 }
                 if (base.digest) |logical| if (!std.meta.eql(logical, intent.logicalDigest())) return error.InvalidTableTransitionFence;
-                const challenge = intent.logicalDigest();
-                for (ranges) |*dest| {
-                    const found = try self.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false, .initial) orelse return error.InvalidTimelineOwner;
-                    dest.primary_root = found.primary_root;
-                    dest.placement = found.placement;
-                    dest.quepaxa = found.config();
-                }
+                try captureStatementOwners(self, name, table_id, intent.logicalDigest(), placements, stores, ranges, pending == null);
                 _ = try intent.digest(a);
                 return intent;
             }
@@ -24532,6 +24563,69 @@ test "statement recovery fences every staged hybrid page on term, request and de
             try t.expectError(error.NotLeader, stage(&host, 3, kind, 7, incarnation, "compact", rows, request));
             host.lose_after = null;
         }
+    }
+}
+
+test "statement recovery revisits only deferred mounted owners in one CREATE capture" {
+    const Service = MetadataHttpService;
+    const Activation = Service.TimelineActivation;
+    const count = statement_pages.per_page + 1;
+    const Probe = struct {
+        calls: [count]usize = @splat(0),
+        failure: ?anyerror = null,
+        canceled: bool = false,
+
+        fn checkpoint(self: *@This()) !void {
+            if (self.canceled and self.calls[count - 1] != 0) return error.Canceled;
+        }
+
+        fn discoverOwner(self: *@This(), _: []const u8, _: u64, group: u64, challenge: [32]u8, _: anytype, _: anytype, drain: bool, selection: Service.StatementActivationDriver.Selection) !?Activation.OwnerProof {
+            try std.testing.expect(!drain and selection == .create and std.mem.allEqual(u8, &challenge, 9));
+            const i: usize = @intCast(group - 1);
+            self.calls[i] += 1;
+            if (self.failure) |err| return err;
+            if ((i == count - 2 and self.calls[i] == 1) or (i == count - 1 and self.calls[i] <= 2))
+                return error.StatementOwnerDeferred;
+            // Stand in for the discovery boundary after its proof check.
+            // The collector keeps only the selected physical identity.
+            return .{
+                .placement = .{ .node = 1, .store = 2, .root = 3, .replica = 4, .version = 5 },
+                .primary_root = group,
+                .term = 0,
+                .signature = Activation.Seal.fixture(1),
+                .quepaxa = .{ .config = try Activation.QuePaxaConfig.init(1, group, &.{ 1, 2, 3 }), .index = 2, .hash = @splat(4) },
+            };
+        }
+
+        fn run(self: *@This()) !void {
+            var ranges: [count]Activation.Range = undefined;
+            for (&ranges, 1..) |*route, group| {
+                route.* = .{ .group = group, .shard = group, .range = group, .bounds = @splat(1), .primary_root = 0, .placement = undefined };
+            }
+            try Service.captureStatementOwners(self, "events", 7, @splat(9), &.{}, &.{}, &ranges, true);
+            for (ranges) |route| {
+                try std.testing.expectEqual(@as(u128, route.group), route.primary_root);
+                try std.testing.expectEqual(route.group, route.quepaxa.?.application);
+            }
+        }
+    };
+
+    var completed: Probe = .{};
+    try completed.run();
+    for (completed.calls[0 .. count - 2]) |calls| try std.testing.expectEqual(1, calls);
+    try std.testing.expectEqual(2, completed.calls[count - 2]);
+    try std.testing.expectEqual(3, completed.calls[count - 1]);
+    var stalled: Probe = .{ .failure = error.StatementOwnerDeferred };
+    try std.testing.expectError(error.InvalidTimelineOwner, stalled.run());
+    for (stalled.calls) |calls| try std.testing.expectEqual(1, calls);
+    var canceled: Probe = .{ .canceled = true };
+    try std.testing.expectError(error.Canceled, canceled.run());
+    try std.testing.expectEqual(1, canceled.calls[count - 2]);
+    for ([_]anyerror{ error.Forbidden, error.NotLeader, error.TopologyChanged, error.InvalidTimelineOwner }) |err| {
+        var denied: Probe = .{ .failure = err };
+        try std.testing.expectError(err, denied.run());
+        try std.testing.expectEqual(1, denied.calls[0]);
+        try std.testing.expectEqual(0, denied.calls[1]);
     }
 }
 
