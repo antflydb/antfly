@@ -50,21 +50,23 @@ from recovery.operations import Cursor, OperationFailed
 # native files must outlive the process that received the staging reply.
 if sys.argv[-2] == "--fixture-restore-dispatch":
     import socket
-    from recovery.operation_replica import ReplicaRestoreAdapter
+    from recovery.operations import Context
     gate = socket.socket(fileno=int(sys.argv.pop()))
     sys.argv.pop()
-    cli = ReplicaRestoreAdapter._cli
-    def dispatch(adapter, ctx, *args, read_only):
-        if not read_only and args and args[0] == "restore":
-            # Production has already observed the live quorum, checked the
-            # verified manifest and persisted the idempotent dispatch intent.
+    before_dispatch = Context.before_dispatch
+    def dispatch(ctx, **limits):
+        # This worker only runs the restore controller. Its publication
+        # hook executes after scratch setup and journals the exact request.
+        before_dispatch(ctx, **limits)
+        if ctx.phase == "publish":
             with gate:
                 gate.settimeout(10)
                 gate.sendall(b"R")
                 if gate.recv(1) != b"H":
                     raise RuntimeError("restore fixture unavailable")
-        return cli(adapter, ctx, *args, read_only=read_only)
-    ReplicaRestoreAdapter._cli = dispatch
+            # The pause consumes time within the original quorum sample.
+            ctx.check()
+    Context.before_dispatch = dispatch
 if sys.argv[-1] == "--fixture-lose-stage":
     sys.argv.pop()
     write = Cursor.save

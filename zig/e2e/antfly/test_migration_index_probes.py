@@ -114,7 +114,7 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         current.audit(target, ring)
 
 
-@pytest.mark.parametrize("mode", ["observe", "submit", "abort"])
+@pytest.mark.parametrize("mode", ["observe", "submit", "abort", "expired", "retry"])
 def test_restore_voters_pause_only_at_native_dispatch(tmp_path, mode):
     import os
     import sys
@@ -127,16 +127,27 @@ def test_restore_voters_pause_only_at_native_dispatch(tmp_path, mode):
         "from recovery.operations import Cursor, OperationFailed",
         """
 from recovery.operations import Cursor, OperationFailed
-from recovery.operation_replica import ReplicaRestoreAdapter
-def record(adapter, ctx, *args, read_only):
-    assert read_only is (args[0] == "verify")
-    Path("observed" if read_only else "published").touch()
-    return {}
-ReplicaRestoreAdapter._cli = record
+from recovery.operations import Context, ObservationUnavailable
+import time
 def observe(args):
-    ReplicaRestoreAdapter._cli(None, None, "verify", read_only=True)
-    if args[0] == "submit":
-        return ReplicaRestoreAdapter._cli(None, None, "restore", read_only=False)
+    Path("observed").touch()
+    if args[0] == "observe":
+        return {}
+    def fresh():
+        if Path("expired").exists():
+            raise ObservationUnavailable("expired restore admission")
+    retry = args[0] == "retry"
+    def persist(member, rows):
+        assert not retry and member == "restore-job" and rows is None
+        Path("intent").touch(exist_ok=False)
+    ctx = Context(
+        operation_id="restore-job", phase="publish", deadline=time.monotonic()+10,
+        max_rows=1, memory_bytes=1024, max_bytes=1024, check_current=fresh,
+        evidence={}, retry=retry, dispatch_member="restore-job" if retry else None,
+        save_dispatch=persist,
+    )
+    ctx.before_dispatch()
+    Path("published").touch()
     return {}
 encryption_operation.run = observe
 """,
@@ -148,12 +159,16 @@ encryption_operation.run = observe
         "-c",
         worker,
         SCRIPTS,
-        "observe" if mode == "observe" else "submit",
+        mode,
     ]
     pauses = []
+    if mode == "retry":
+        (tmp_path / "intent").touch()
 
     def pause():
-        assert (tmp_path / "observed").exists()
+        assert (tmp_path / "observed").exists() and (tmp_path / "intent").exists()
+        if mode == "expired":
+            (tmp_path / "expired").touch()
         assert not (tmp_path / "published").exists()
         pauses.append(True)
         if mode == "abort":
@@ -164,9 +179,12 @@ encryption_operation.run = observe
             _run_controller(command, os.environ.copy(), pause)
     else:
         result = _run_controller(command, os.environ.copy(), pause)
-        assert result.returncode == 0, result.stderr
+        if mode == "expired":
+            assert result.returncode == 1 and b"ObservationUnavailable" in result.stdout
+        else:
+            assert result.returncode == 0, result.stderr
     assert pauses == ([] if mode == "observe" else [True])
-    assert (tmp_path / "published").exists() == (mode == "submit")
+    assert (tmp_path / "published").exists() == (mode in {"submit", "retry"})
 
 
 @pytest.mark.parametrize("mode", migration.MODES)
