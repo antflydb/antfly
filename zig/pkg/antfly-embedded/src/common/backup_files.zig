@@ -1004,11 +1004,11 @@ pub fn transformArchiveControlled(alloc: Allocator, io: std.Io, input: []const u
 pub const Integrity = struct { size: u64, sha256: []const u8 };
 
 pub fn encryptArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity) !void {
-    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, null);
+    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, null, null);
 }
 
-pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: ?Cipher) !void {
-    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = cipher }, .{ .manifest = manifest, .expected = expected });
+pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: ?Cipher, cancellation: ?Publication.CancellationToken) !void {
+    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = cipher }, .{ .manifest = manifest, .expected = expected, .cancellation = cancellation });
 }
 
 pub fn rewrap(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
@@ -1116,7 +1116,7 @@ pub const ArchiveOutput = struct {
         },
     };
 
-    const Validate = *const fn (Allocator, std.Io, std.Io.File) anyerror!void;
+    const Validate = *const fn (Allocator, std.Io, std.Io.File, Token) anyerror!void;
 
     pub const Digest = union(enum) {
         none,
@@ -1220,7 +1220,7 @@ pub const ArchiveOutput = struct {
         if (self.staged.replacement_inputs != null) {
             try cancellation.check();
             const generation = try self.staged.file.stat(self.io);
-            if (self.validate) |validate| try validate(self.alloc, self.io, self.staged.file);
+            if (self.validate) |validate| try validate(self.alloc, self.io, self.staged.file, cancellation);
             try self.staged.replaceChecked(self.io, generation, cancellation);
         } else {
             const companion: ?Publication.Companion = if (self.options.companion) |bytes_| .{ .alloc = self.alloc, .bytes = bytes_ } else null;
@@ -1388,6 +1388,15 @@ test "encrypted backup stream transforms stop between frames and retry from immu
         }
     };
     const stop: Stop = .{ .dir = tmp.dir };
+    const copy = try std.fmt.allocPrint(a, "{s}.copy", .{plain});
+    defer a.free(copy);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const pin: Integrity = .{ .size = payload_len, .sha256 = &std.fmt.bytesToHex(digest, .lower) };
+    try std.testing.expectError(error.Canceled, copyPlainArchive(a, io, plain, copy, pin, "{}", .{ .ptr = &stop, .check_fn = Stop.check }));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, copy, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "plain.afb.copy.manifest.json", .{}));
+    try copyPlainArchive(a, io, plain, copy, pin, "{}", .none);
     const operations = [_]ArchiveTransform{ .{ .encrypt = null }, .{ .rewrap = new_path }, .{ .rekey = .{ .new_keyring = new_path, .cipher = null } } };
     for (operations) |op| {
         const input = if (op == .encrypt) plain else sealed;
@@ -1462,16 +1471,28 @@ test "encrypted backup stream keeps the archive as the commit point for a plain 
     const expected: Integrity = .{ .size = payload.len, .sha256 = &std.fmt.bytesToHex(digest, .lower) };
     var wrong = expected;
     wrong.sha256 = &@as([64]u8, @splat('0'));
-    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, copyPlainArchive(a, io, src, dst, wrong, manifest));
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, copyPlainArchive(a, io, src, dst, wrong, manifest, .none));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, name, .{}));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"shards\":{}}" });
-    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest));
+    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest, .none));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "export.afb", .{}));
     try tmp.dir.deleteFile(io, name);
-    // Recreate a crash after companion sync but before linking the archive.
-    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = manifest });
-    try copyPlainArchive(a, io, src, dst, expected, manifest);
-    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest));
+    // Expiry after companion sync must permit retry without ever publishing partial data.
+    const Stop = struct {
+        fn check(ptr: *const anyopaque) !void {
+            const dir: *const Dir = @ptrCast(@alignCast(ptr));
+            _ = dir.statFile(std.testing.io, name, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            return error.DeadlineExceeded;
+        }
+    };
+    try std.testing.expectError(error.DeadlineExceeded, copyPlainArchive(a, io, src, dst, expected, manifest, .{ .ptr = &tmp.dir, .check_fn = Stop.check }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "export.afb", .{}));
+    _ = try tmp.dir.statFile(io, name, .{});
+    try copyPlainArchive(a, io, src, dst, expected, manifest, .none);
+    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest, .none));
     const restored = try tmp.dir.readFileAlloc(io, "export.afb", a, .limited(payload.len + 1));
     defer a.free(restored);
     try std.testing.expectEqualSlices(u8, payload, restored);
@@ -1628,7 +1649,8 @@ pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path
 
 /// Stream a portable repository object into the requested AFB export.
 /// The manifest is the last prerequisite for linking the archive.
-pub fn copyPlainArchive(alloc: Allocator, io: std.Io, input: []const u8, destination: []const u8, expected: Integrity, manifest: []const u8) !void {
+pub fn copyPlainArchive(alloc: Allocator, io: std.Io, input: []const u8, destination: []const u8, expected: Integrity, manifest: []const u8, cancellation: Publication.CancellationToken) !void {
+    try cancellation.check();
     var source = try Dir.cwd().openFile(io, input, .{ .allow_directory = false });
     defer source.close(io);
     const stat = try source.stat(io);
@@ -1638,10 +1660,18 @@ pub fn copyPlainArchive(alloc: Allocator, io: std.Io, input: []const u8, destina
     const writer = try output.begin(alloc, io, destination, .plaintext, &buffer, .{
         .digest = .{ .verify = .{ .bytes = expected.size, .sha256 = expected.sha256 } },
         .companion = manifest,
+        .cancellation = cancellation,
     });
     defer output.deinit();
     var reader = source.reader(io, &.{});
-    try reader.interface.streamExact64(writer, stat.size);
+    var remaining = stat.size;
+    while (remaining > 0) {
+        try cancellation.check();
+        const n = @min(remaining, buffer.len);
+        try reader.interface.streamExact64(writer, n);
+        remaining -= n;
+    }
+    try cancellation.check();
     try verifySourcePath(io, input, stat);
     _ = try output.commit();
 }

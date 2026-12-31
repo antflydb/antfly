@@ -497,6 +497,7 @@ fn backupWithFileKey(file_ring: ?*Keyring, allocator: Allocator, io: std.Io, arg
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const options = try parseArchiveOptions(args, .backup);
+    const budget = try backup_files.LocalBudget.init(io, options.deadline_ms);
     const out_path = options.path;
     if (options.keyring == null and (options.cipher != null or std.mem.endsWith(u8, out_path, ".afe"))) return error.BackupKeyRequired;
     if (options.keyring != null) {
@@ -504,8 +505,10 @@ fn backupWithFileKey(file_ring: ?*Keyring, allocator: Allocator, io: std.Io, arg
     } else try requireAfbPath(out_path);
     const inputs = [_]?[]const u8{ path, if (file_ring) |ring| ring.path else null };
 
+    try budget.check();
     var lite = try LiteDb.openWithOptions(allocator, path, .query_readonly, .{ .file_key_provider = file_key });
     defer lite.close();
+    try budget.check();
     ensureOfflinePortableBackupSupported(&lite) catch |err| {
         std.debug.print("error: standalone Lite databases must use the authenticated /db/v1 backup API; use 'antfly lite snapshot' for a complete physical copy\n", .{});
         return err;
@@ -513,14 +516,17 @@ fn backupWithFileKey(file_ring: ?*Keyring, allocator: Allocator, io: std.Io, arg
 
     if (options.keyring) |keyring_path| {
         var buffer: [8192]u8 = undefined;
+        const selected = try backup_files.keyringStat(io, keyring_path);
         var keyring: Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path };
         const cipher: ?backup_encryption.Cipher = if (options.cipher) |requested| switch (requested) {
             .aes256_gcm => .aes256_gcm,
         } else null;
         var archive: backup_files.ArchiveOutput = undefined;
-        const writer = try archive.begin(allocator, io, out_path, .{ .sealed = .{ .provider = keyring.provider(), .cipher = cipher } }, &buffer, .{});
+        const writer = try archive.begin(allocator, io, out_path, .{ .sealed = .{ .provider = keyring.provider(), .cipher = cipher } }, &buffer, .{ .cancellation = budget.token() });
         defer archive.deinit();
-        try exportSingleTableArchive(allocator, &lite, writer);
+        try exportSingleTableArchive(allocator, &lite, writer, budget.token());
+        try budget.check();
+        try backup_files.verifySourcePath(io, keyring_path, selected);
         _ = try archive.commit();
         cli.writeStdout(io, "{\"format\":\"afe\",\"path\":");
     } else {
@@ -530,10 +536,10 @@ fn backupWithFileKey(file_ring: ?*Keyring, allocator: Allocator, io: std.Io, arg
             .inputs = &inputs,
             .make_path = true,
             .validate = validateLiteExport,
-        } }, &buffer, .{});
+        } }, &buffer, .{ .cancellation = budget.token() });
         defer archive.deinit();
         var limited = lite_restore_staging.LimitedWriter.init(writer, lite_restore_staging.max_afb_file_bytes);
-        exportSingleTableArchive(allocator, &lite, &limited.interface) catch |err| {
+        exportSingleTableArchive(allocator, &lite, &limited.interface, budget.token()) catch |err| {
             if (limited.exceeded) return error.BackupExpansionLimitExceeded;
             return err;
         };
@@ -544,14 +550,16 @@ fn backupWithFileKey(file_ring: ?*Keyring, allocator: Allocator, io: std.Io, arg
     cli.writeStdout(io, "}\n");
 }
 
-fn validateLiteExport(allocator: Allocator, io: std.Io, file: std.Io.File) !void {
+fn validateLiteExport(allocator: Allocator, io: std.Io, file: std.Io.File, cancellation: @import("antfly_cancellation").CancellationToken) !void {
     try portable_backup.validatePortableFileWithLimits(allocator, io, file, .{
         .max_input_bytes = lite_restore_staging.max_afb_file_bytes,
+        .cancellation = cancellation,
     });
 }
 
-fn exportSingleTableArchive(allocator: Allocator, lite: *LiteDb, writer: *std.Io.Writer) !void {
-    portable_backup.exportPortableToWriterWithOptions(allocator, lite.db.core.store, writer, .{ .require_single_embedded_table = true }) catch |err| {
+fn exportSingleTableArchive(allocator: Allocator, lite: *LiteDb, writer: *std.Io.Writer, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    try cancellation.check();
+    portable_backup.exportPortableToWriterWithOptions(allocator, lite.db.core.store, writer, .{ .require_single_embedded_table = true, .cancellation = cancellation }) catch |err| {
         if (err == error.UnsupportedEmbeddedLiteTables)
             std.debug.print("error: this Lite database contains named tables. Use 'antfly lite snapshot' to copy the complete database, or export all tables through the embedded database backup API.\n", .{});
         return err;
@@ -1466,7 +1474,7 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
     var source_sha256: ?[32]u8 = null;
     var deadline_ms: ?u64 = null;
     while (args.next()) |arg| {
-        if (operation != .backup and std.mem.eql(u8, arg, "--deadline-ms")) {
+        if (std.mem.eql(u8, arg, "--deadline-ms")) {
             try parseLocalDeadline(args, &deadline_ms);
             continue;
         }
@@ -1688,8 +1696,8 @@ fn printUsage(argv0: []const u8) void {
         \\  schema get <db.aflite>
         \\  schema set <db.aflite> --file schema.json
         \\  run-until-idle <db.aflite>
-        \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE]
-        \\  export <db.aflite> --out backup.afb
+        \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE] [--deadline-ms N]
+        \\  export <db.aflite> --out backup.afb [--deadline-ms N]
         \\  snapshot <db.aflite> --out copy.aflite [--replace] [--deadline-ms N]
         \\  encrypt <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm] [--deadline-ms N]
         \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE [--deadline-ms N]
@@ -3195,6 +3203,8 @@ test "lite snapshot deadline options reject duplicates and bound portable import
     const duplicate = [_][*:0]const u8{ "--out", "result.aflite", "--deadline-ms", "5", "--deadline-ms", "10" };
     var args = std.process.Args.Iterator.init(.{ .vector = &duplicate });
     try std.testing.expectError(error.DuplicateArgument, parseSnapshotOptions(&args));
+    var backup_args = std.process.Args.Iterator.init(.{ .vector = &duplicate });
+    try std.testing.expectError(error.DuplicateArgument, parseArchiveOptions(&backup_args, .backup));
     const rotate = [_][*:0]const u8{ "missing.aflite", "--deadline-ms", "0" };
     var rotate_args = std.process.Args.Iterator.init(.{ .vector = &rotate });
     try std.testing.expectError(error.InvalidArguments, rotateFileKey(null, std.testing.allocator, std.testing.io, &rotate_args, .encrypt));
@@ -3231,6 +3241,23 @@ test "lite portable import cancellation and encrypted restore deadlines discard 
         threadlocal var dir: std.Io.Dir = undefined;
         threadlocal var archive: std.Io.File = undefined;
         threadlocal var interrupted: bool = false;
+        threadlocal var output: []const u8 = undefined;
+        threadlocal var expire_before_commit: bool = false;
+        fn exporting() !bool {
+            const listing = try dir.openDir(std.testing.io, ".", .{ .iterate = true });
+            defer listing.close(std.testing.io);
+            var entries = listing.iterate();
+            while (try entries.next(std.testing.io)) |entry| {
+                if (std.mem.indexOf(u8, entry.name, ".partial-") != null) return true;
+            }
+            return false;
+        }
+        fn exportNow(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .awake) return clock.now(std.testing.io);
+            const expired = if (expire_before_commit) (exporting() catch false) else pathExists(std.testing.io, output);
+            if (expired) interrupted = true;
+            return .{ .nanoseconds = if (interrupted) std.time.ns_per_ms else 0 };
+        }
         fn staged() !bool {
             const listing = try dir.openDir(std.testing.io, ".", .{ .iterate = true });
             defer listing.close(std.testing.io);
@@ -3267,9 +3294,25 @@ test "lite portable import cancellation and encrypted restore deadlines discard 
         var empty = try LiteDb.create(a, target, true);
         empty.close();
         const original = try std.Io.Dir.cwd().statFile(io, target, .{});
-        const argv = [_][*:0]const u8{ source.ptr, "--out", path.ptr, "--keyring", keyring.ptr };
-        var args = std.process.Args.Iterator.init(.{ .vector = argv[0..if (encrypted) @as(usize, 5) else 3] });
-        try backup(a, io, &args);
+        const argv = [_][*:0]const u8{ source.ptr, "--out", path.ptr, "--deadline-ms", "1", "--keyring", keyring.ptr };
+        const export_args = argv[0..if (encrypted) @as(usize, 7) else 5];
+        var export_io = io;
+        var export_vtable = io.vtable.*;
+        export_vtable.now = Probe.exportNow;
+        export_io.vtable = &export_vtable;
+        Probe.interrupted = false;
+        Probe.output = path;
+        Probe.expire_before_commit = true;
+        var canceled = std.process.Args.Iterator.init(.{ .vector = export_args });
+        try std.testing.expectError(error.DeadlineExceeded, backup(a, export_io, &canceled));
+        try std.testing.expect(Probe.interrupted);
+        try std.testing.expect(!(try Probe.exporting()));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
+        // Once the new archive is linked, success must survive a late deadline.
+        Probe.interrupted = false;
+        Probe.expire_before_commit = false;
+        var args = std.process.Args.Iterator.init(.{ .vector = export_args });
+        try backup(a, export_io, &args);
         const archive_stat = try std.Io.Dir.cwd().statFile(io, path, .{});
         Probe.interrupted = false;
         var controlled = io;
