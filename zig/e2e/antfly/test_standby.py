@@ -3426,6 +3426,43 @@ def _promote_context_standby(cluster, lsn, identity):
     return _authenticated_promoted_writer(cluster, identity), receipt
 
 
+def _wait_for_promoted_primary_snapshot(
+    standby, *, timeout_s=HA_TRANSITION_RETRY_TIMEOUT_S
+):
+    # The durable write decision can precede adoption of the live primary.
+    # Only retry that startup window. The first snapshot is the proof, even
+    # if it exposes a different timeline or an unexpected WAL position.
+    deadline = time.monotonic() + timeout_s
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = standby.admin_get_response(
+                "/primary/status", request_timeout_s=min(10.0, remaining)
+            )
+        except ConnectionRefusedError:
+            pass
+        except requests.ConnectionError as error:
+            # Requests wraps urllib3's MaxRetryError. Its reason carries
+            # the underlying socket failure, not just the diagnostic text.
+            inner = error.args[0] if error.args else error
+            reason = getattr(inner, "reason", inner)
+            if not isinstance(reason, ConnectionRefusedError) and not isinstance(
+                getattr(reason, "__cause__", None), ConnectionRefusedError
+            ):
+                raise
+        else:
+            if not (
+                response.status_code == 409
+                and response.content == b"PrimaryUnavailable"
+            ):
+                document = standby._check(response)
+                assert response.status_code == 200
+                return document["snapshot"]
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(HA_TRANSITION_RETRY_INTERVAL_S, remaining))
+    raise AssertionError("promoted primary status unavailable before the deadline")
+
+
 def _restart_promoted_statement_writer(cluster, receipt, identity):
     """Reopen the persisted promotion with no upstream or warm auth cache."""
     from test_replication_conformance import _assert_recovered_writer
@@ -3440,12 +3477,22 @@ def _restart_promoted_statement_writer(cluster, receipt, identity):
     check_fence(primary)
     check_fence(standby)
     assert _primary_lsn(cluster) == tail
-    assert standby.admin_get("/primary/status")["snapshot"]["current_lsn"] == tail + 1
+
+    # The handoff is immutable. Statement work on the new timeline can
+    # advance its WAL after the switch. Reopen exactly that observed prefix.
+    def promoted_lsn(snapshot):
+        assert snapshot["identity"] == receipt["identity"]
+        current = snapshot["current_lsn"]
+        assert type(current) is int and current >= tail + 1
+        return current
+
+    before_restart = promoted_lsn(standby.admin_get("/primary/status")["snapshot"])
 
     primary.stop()
     standby.restart()
     _assert_recovered_writer(cluster, receipt["identity"], tail)
     check_fence(standby)
+    assert promoted_lsn(_wait_for_promoted_primary_snapshot(standby)) == before_restart
     return _authenticated_promoted_writer(cluster, identity)
 
 
