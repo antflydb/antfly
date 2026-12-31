@@ -31795,7 +31795,7 @@ fn launchDenseGqaRequest(self: *CudaCompute, request: *const kernels_mod.GqaAtte
 /// Every dense causal prefill (each sequence's keys are its own rows from
 /// position zero; no mask, bias or window) at head width 128 or 256 takes the `lib/tile`
 /// tensor-core tiles (`prefill_attention.PagedCausal`) over token-major F16
-/// copies of K and V, one launch per sequence. The scalar kernel walks every
+/// copies of K and V, one launch for the batch. The scalar kernel walks every
 /// key serially per query row.
 fn tryDenseCausalTiles(
     self: *CudaCompute,
@@ -31827,28 +31827,25 @@ fn tryDenseCausalTiles(
     const values = buffer_mod.DeviceBuffer{ .ptr = staged.ptr + half_bytes, .len = half_bytes };
     try self.kernels.launchF32ToF16(&self.ctx, keys, k, kv_values);
     try self.kernels.launchF32ToF16(&self.ctx, values, v, kv_values);
-    const sequence_q_bytes = try checkedMul(try checkedMul(seq_len, q_row), @sizeOf(f32));
-    const sequence_kv_bytes = try checkedMul(try checkedMul(seq_len, kv_row), @sizeOf(u16));
-    for (0..batch) |item| {
-        const request: tiles_mod.Request = .{
-            .output = .{ .ptr = dst.ptr + item * sequence_q_bytes, .len = sequence_q_bytes },
-            .query = .{ .ptr = q.ptr + item * sequence_q_bytes, .len = sequence_q_bytes },
-            .keys = .{ .ptr = keys.ptr + item * sequence_kv_bytes, .len = sequence_kv_bytes },
-            .values = .{ .ptr = values.ptr + item * sequence_kv_bytes, .len = sequence_kv_bytes },
-            .rows = seq_len,
-            .heads = heads,
-            .kv_heads = kv_heads,
-            .head_dim = head_dim,
-            .capacity = seq_len,
-            .query_start = 0,
-        };
-        // Offsets keep 16-byte alignment only for whole 8-value rows.
-        if (!tiles_mod.eligible(&request)) {
-            if (item == 0) return false;
-            return error.InvalidCudaState;
-        }
-        try self.kernels.paged_causal_tiles.launch(&self.ctx, &request);
-    }
+    // Every sequence of the right-padded batch in one launch (grid z): the
+    // per-sequence launches left most of the GPU idle at short sequences
+    // (8 x 216 tokens: 32 blocks a launch on 48 SMs).
+    const q_bytes = try checkedMul(try checkedMul(try checkedMul(batch, seq_len), q_row), @sizeOf(f32));
+    const request: tiles_mod.Request = .{
+        .output = .{ .ptr = dst.ptr, .len = q_bytes },
+        .query = .{ .ptr = q.ptr, .len = q_bytes },
+        .keys = keys,
+        .values = values,
+        .rows = seq_len,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = head_dim,
+        .capacity = seq_len,
+        .query_start = 0,
+        .batch = batch,
+    };
+    if (!tiles_mod.eligible(&request)) return false;
+    try self.kernels.paged_causal_tiles.launch(&self.ctx, &request);
     if (!self.dense_causal_tiles_logged) {
         self.dense_causal_tiles_logged = true;
         std.log.info("cuda_dense_causal_tiles: status=active batch={d} seq_len={d} heads={d} kv_heads={d} head_dim={d}", .{ batch, seq_len, heads, kv_heads, head_dim });
