@@ -162,6 +162,8 @@ pub const Checkpoints = struct {
 
 pub const Scenario = struct {
     name: []const u8,
+    /// Optional diagnostic for a single specific post-injection failure.
+    fault_diagnostic: ?*const fn (buffer: []u8, path: []const u8) anyerror![]const u8 = null,
     search_index: []const u8 = "",
     search_field: []const u8 = "",
     /// Runs the scenario's writes against a fresh database at `path` using
@@ -536,7 +538,14 @@ fn runOneCrash(allocator: Allocator, scenario: Scenario, real_io: std.Io, barrie
     var checkpoints = Checkpoints.init(allocator);
     defer checkpoints.deinit();
 
-    if (scenario.run(allocator, path, sim.io(), &checkpoints)) {
+    const result = blk: {
+        const logs = @import("antfly_test_error_logs");
+        var buf: [512]u8 = undefined;
+        if (scenario.fault_diagnostic) |format| logs.beginFaultLog(&sim.crashed, try format(&buf, path));
+        defer if (scenario.fault_diagnostic != null) logs.endFaultLog();
+        break :blk scenario.run(allocator, path, sim.io(), &checkpoints);
+    };
+    if (result) {
         // This particular (barrier, when) combination never actually
         // crashed the scenario (e.g. it has fewer barriers under this
         // path than the full discovery run). Nothing in flight; check the
@@ -1285,11 +1294,8 @@ fn runRedoIndexedCheckpointReclaim(allocator: Allocator, path: []const u8, io: s
     try file.checkpointRedoLog();
 }
 
-/// Fault injection after a successful rename logs one parent sync failure.
-/// Keep the original error so the sweep still checks its durable prefix.
-pub fn vacuumFailure(err: anyerror) anyerror {
-    if (err == error.OutcomeUnknown) @import("antfly_test_error_logs").expectErrorLogs(1);
-    return err;
+pub fn vacuumDiagnostic(buffer: []u8, path: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "Lite restore published but parent directory sync failed path={s} class=InputOutput", .{path});
 }
 
 /// Regression coverage for the vacuum redo-log-retention fix
@@ -1314,7 +1320,7 @@ fn runVacuumThenRedoWrites(allocator: Allocator, path: []const u8, io: std.Io, c
     try checkpoints.append(.{ .expectations = &.{} });
     var image = try file.prepareVacuum(null);
     defer image.deinit();
-    file.publishVacuum(&image) catch |err| return vacuumFailure(err);
+    try file.publishVacuum(&image);
 
     // First commit into the vacuumed generation's own, freshly reserved
     // (and, before this fix, never-reserved-at-all) log region.
@@ -1941,7 +1947,11 @@ test "crash sweep: redo log checkpoint with indexed reclamation retires pages" {
 }
 
 test "crash sweep: a vacuum followed by ordinary redo writes survives a crash anywhere, including right after the vacuum itself" {
-    var report = try runCrashSweep(std.testing.allocator, .{ .name = "vacuum-then-redo-writes", .run = runVacuumThenRedoWrites }, .{});
+    var report = try runCrashSweep(std.testing.allocator, .{
+        .name = "vacuum-then-redo-writes",
+        .run = runVacuumThenRedoWrites,
+        .fault_diagnostic = vacuumDiagnostic,
+    }, .{});
     defer report.deinit();
     try reportFailures(&report);
 }

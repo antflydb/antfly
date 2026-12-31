@@ -54,8 +54,17 @@ const db_mod = api.db_mod;
 pub const Scenario = crash.Scenario;
 pub const Checkpoint = crash.Checkpoint;
 pub const Expectation = crash.Expectation;
-pub const runCrashSweep = crash.runCrashSweep;
 pub const reportFailures = crash.reportFailures;
+
+pub fn runCrashSweep(allocator: Allocator, scenario: Scenario, options: crash.SweepOptions) !crash.SweepReport {
+    var relational = scenario;
+    relational.fault_diagnostic = schemaReadyDiagnostic;
+    return crash.runCrashSweep(allocator, relational, options);
+}
+
+fn schemaReadyDiagnostic(buffer: []u8, path: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "schema indexes ready but catalog state persistence failed path={s} err=OutcomeUnknown", .{path});
+}
 
 /// The full capi `Handle` plus the `.manual` `BackendRuntime` it needs,
 /// opened with injectable `io`. `capi/db.zig`'s `LiteResolvedOpenOptions`

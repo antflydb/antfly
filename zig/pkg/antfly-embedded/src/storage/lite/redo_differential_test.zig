@@ -965,7 +965,7 @@ fn makeCrashRunner(comptime use_redo_log: bool, comptime seed: u64, comptime ste
                     },
                     .vacuum => {
                         try checkpoints.append(.{ .expectations = &.{} });
-                        _ = file.vacuum() catch |err| return crash_consistency.vacuumFailure(err);
+                        _ = try file.vacuum();
                     },
                     .reopen => {
                         try checkpoints.append(.{ .expectations = &.{} });
@@ -988,6 +988,7 @@ fn runCrashSweepForMode(allocator: Allocator, comptime use_redo_log: bool, compt
     const scenario = crash_consistency.Scenario{
         .name = name,
         .run = makeCrashRunner(use_redo_log, seed, steps),
+        .fault_diagnostic = crash_consistency.vacuumDiagnostic,
     };
     var report = try crash_consistency.runCrashSweep(allocator, scenario, .{ .mode = .quick, .quick_sample = 8 });
     defer report.deinit();
