@@ -200,6 +200,7 @@ AUTHORIZATION_TESTS = (
     "retained read client search cohort counts the same bounded sparse and dense member union as ranking",
     "retained read client search cohort keeps the authorized grouped reranker projection private",
     "retained read client search cohort keeps the row and artifact grants on remote MATCH anchors",
+    "retained read client search cohort binds graph identity and reachability to the primary owner without incidental text",
     "retained read client search cohort only certifies exhausted single vector windows",
     "retained read client search cohort reserves one unambiguous text source beside a sparse list",
     "storage.db snapshot admission binds dense members and aggregation inputs to source grants",
