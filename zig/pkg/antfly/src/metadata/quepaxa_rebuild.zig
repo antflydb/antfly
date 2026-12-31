@@ -217,24 +217,37 @@ fn verifyCandidate(a: Allocator, io: std.Io, path: [:0]const u8, dir: Dir, cfg: 
     return image.verified_stat;
 }
 
-/// The online writer reuses the peer's current key. During a fenced offline
-/// replacement, bind both the compacted records and application image to the
-/// successor. Keep every recorder fact on survivors. A fresh disk imports
-/// authenticated committed decisions only, including compacted identities.
-fn stageGeneration(a: Allocator, io: std.Io, plan: Rebuild, root: []const u8, genesis: *Genesis, source: *Log, donor: *Host, anchor: Anchor, successor: [32]u8) !void {
+/// Catch-up is a repair at the current identity, before majority settlement.
+/// Only the explicit successor transition changes the peer authentication
+/// key, and it always leaves a pending intent with the selected generation.
+const Stage = union(enum) { catch_up: *Host, successor: [32]u8 };
+
+fn stageGeneration(a: Allocator, io: std.Io, plan: Rebuild, root: []const u8, genesis: *Genesis, source: *Log, donor: *Host, anchor: Anchor, phase: Stage) !void {
     const cfg = genesis.config;
-    const fresh = cfg.node != donor.log.config.node;
-    if (fresh != genesis.pending or !std.meta.eql(source.config, cfg)) return error.InvalidReplicaEnrollment;
+    const transfer = cfg.node != donor.log.config.node;
+    if (genesis.pending != (transfer and phase == .successor) or !std.meta.eql(source.config, cfg))
+        return error.InvalidReplicaEnrollment;
+    const key = switch (phase) {
+        .successor => |next| next,
+        .catch_up => |recipient| current: {
+            if (!transfer or &recipient.genesis != genesis or &recipient.log != source)
+                return error.InvalidReplicaEnrollment;
+            if (!std.meta.eql(recipient.profile.voter_generation, plan.prior) or !std.meta.eql(donor.profile.voter_generation, plan.prior))
+                return error.WrongVoterGeneration;
+            break :current recipient.voter.peer.config.key;
+        },
+    };
     const root_dir = genesis.dir;
     const previous = try voter_wal.Generation.read(io, root_dir);
-    if (fresh and previous != null) return error.InvalidVoterWalGeneration;
-    if (!fresh and (previous == null or !std.meta.eql(source.compacted_snapshot, @as(?Anchor, previous.?.snapshot))))
+    const prior_snapshot: ?Anchor = if (previous) |selected| selected.snapshot else null;
+    if ((genesis.pending and previous != null) or (!transfer and previous == null) or
+        !std.meta.eql(source.compacted_snapshot, prior_snapshot))
         return error.InvalidVoterWalGeneration;
     const captured = try snapshots.pinSnapshot(&donor.voter.catalog);
     defer captured.deinit();
     if (captured.index != anchor.index or !std.meta.eql(captured.prefix, anchor.hash))
         return error.WrongApplicationHistory;
-    const selected = if (fresh)
+    const selected = if (transfer)
         try voter_wal.Generation.stageSnapshotInstall(io, root_dir, anchor)
     else
         try voter_wal.Generation.stage(io, root_dir, anchor, anchor);
@@ -242,7 +255,7 @@ fn stageGeneration(a: Allocator, io: std.Io, plan: Rebuild, root: []const u8, ge
     errdefer if (!publishing) root_dir.deleteTree(io, &selected.name()) catch {};
     const dir = try selected.openDir(io, root_dir);
     defer dir.close(io);
-    var signing = cfg.peerKey(successor);
+    var signing = cfg.peerKey(key);
     defer std.crypto.secureZero(u8, &signing);
     {
         const file = try files.create(io, dir, voter_wal.snapshot_name, .exclusive);
@@ -262,7 +275,7 @@ fn stageGeneration(a: Allocator, io: std.Io, plan: Rebuild, root: []const u8, ge
         var writer = try replica_wal.openStaged(io, dir, path.ptr, cfg, &staged.journal);
         defer writer.close();
         const compaction: Log.Compaction = .{ .snapshot = anchor, .key = signing };
-        if (fresh) {
+        if (transfer) {
             try source.writeCaughtUpVoter(a, &writer, &donor.log, compaction);
         } else if (!std.meta.eql(try source.writeCompactedVoter(a, &writer, compaction), anchor)) {
             return error.WrongApplicationHistory;
@@ -271,9 +284,11 @@ fn stageGeneration(a: Allocator, io: std.Io, plan: Rebuild, root: []const u8, ge
     }
     try staged.journal.requireCurrent(io, dir);
     staged.snapshot = try verifyCandidate(a, io, path, dir, cfg, anchor, signing, null);
-    var intent: [288]u8 = undefined;
-    try files.replaceControl(io, dir, pending_name, try plan.intent(&intent, cfg.node, selected), null);
-    if (!try plan.pending(io, dir, cfg.node, selected)) return error.WrongVoterGeneration;
+    if (phase == .successor) {
+        var intent: [288]u8 = undefined;
+        try files.replaceControl(io, dir, pending_name, try plan.intent(&intent, cfg.node, selected), null);
+        if (!try plan.pending(io, dir, cfg.node, selected)) return error.WrongVoterGeneration;
+    }
     if (!std.meta.eql(previous, try voter_wal.Generation.read(io, root_dir))) return error.SourceFileChanged;
     try io.checkCancel();
     try selected.publishTracked(io, root_dir, &staged, &publishing);
@@ -316,7 +331,7 @@ fn seed(a: Allocator, io: std.Io, stage: []const u8, plan: Rebuild, donor: *Host
             try journal.sync(true);
             return genesis.finishReplacement(&log, anchor);
         }
-        try stageGeneration(a, io, plan, stage, &genesis, &log, donor, anchor, successor);
+        try stageGeneration(a, io, plan, stage, &genesis, &log, donor, anchor, .{ .successor = successor });
     }
     const selected = try voter_wal.Generation.read(io, genesis.dir) orelse return error.InvalidVoterWalGeneration;
     if (selected.checkpoint != .install_snapshot or !std.meta.eql(selected.snapshot, anchor))
@@ -361,6 +376,7 @@ fn rebuildPlanned(a: Allocator, io: std.Io, plan: Plan, profile: Profile, node: 
         locks[i] = try runtime.lockMetadataRoot(a, io, source.root, .quepaxa);
         survivors[i] = try operation.open(a, io, source.root, source.node, peers, key, context);
     }
+    try catchUpSurvivor(a, io, operation, plan, &survivors, peers, key, context);
     const entropy: std.Random.IoSource = .{ .io = io };
     const anchor = try survivors[0].?.log.settleOfflinePair(a, &survivors[1].?.log, entropy.interface());
     for (survivors) |host| try applyThrough(host.?, anchor);
@@ -388,7 +404,7 @@ fn rebuildPlanned(a: Allocator, io: std.Io, plan: Plan, profile: Profile, node: 
     for (plan.sources, &survivors) |source, *slot| {
         const host = slot.*.?;
         if (host.log.compacted_snapshot != null and !std.meta.eql(host.profile.voter_generation, profile.voter_generation)) {
-            try stageGeneration(a, io, operation, source.root, &host.genesis, &host.log, host, anchor, successor);
+            try stageGeneration(a, io, operation, source.root, &host.genesis, &host.log, host, anchor, .{ .successor = successor });
             slot.* = null;
             host.deinit();
             slot.* = try operation.open(a, io, source.root, source.node, peers, key, context);
@@ -399,19 +415,31 @@ fn rebuildPlanned(a: Allocator, io: std.Io, plan: Plan, profile: Profile, node: 
     std.log.info("rebuilt catalog voter {d} through verified slot {d}", .{ node, anchor.index });
 }
 
+/// Startup can prune commands while another voter is offline. Copying
+/// decisions one by one would then stop before quorum settlement. Install
+/// just the donor's applied prefix first. The usual pair protocol still
+/// settles the unpruned suffix and any outstanding recorder choice.
+fn catchUpSurvivor(a: Allocator, io: std.Io, operation: Rebuild, plan: Plan, survivors: *[2]?*Host, peers: anytype, key: [32]u8, context: ?*anyopaque) !void {
+    const behind: usize = if (survivors[0].?.log.committed < survivors[1].?.log.committed) 0 else 1;
+    const recipient = survivors[behind].?;
+    const donor = survivors[1 - behind].?;
+    const floor = donor.log.compacted_snapshot orelse return;
+    if (floor.index <= recipient.log.committed) return;
+    if (recipient.log.sealed != null or donor.log.sealed != null) return error.ConfigurationSealed;
+    const applied = try donor.voter.catalog.appliedIndex(donor.log.config.group);
+    if (applied < floor.index or applied < try recipient.log.readUpperBound()) return error.InvalidArchiveSnapshot;
+    const anchor = Anchor{ .index = applied, .hash = try donor.log.prefixHash(applied) };
+    const source = plan.sources[behind];
+    try stageGeneration(a, io, operation, source.root, &recipient.genesis, &recipient.log, donor, anchor, .{ .catch_up = recipient });
+    survivors[behind] = null;
+    recipient.deinit();
+    survivors[behind] = try operation.open(a, io, source.root, source.node, peers, key, context);
+    try applyThrough(survivors[behind].?, anchor);
+}
+
 test "file checkpoint preserves metadata snapshot through interrupted compacted catalog voter rebuild" {
     const io = std.testing.io;
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(parent);
-    const first = try std.fs.path.join(a, &.{ parent, "voter-1" });
-    defer a.free(first);
-    const second = try std.fs.path.join(a, &.{ parent, "voter-2" });
-    defer a.free(second);
-    const third = try std.fs.path.join(a, &.{ parent, "voter-3" });
-    defer a.free(third);
     const Endpoint = struct { node_id: u64, raft_url: []const u8 };
     const peers = [_]Endpoint{
         .{ .node_id = 1, .raft_url = "http://127.0.0.1:31301" },
@@ -420,8 +448,6 @@ test "file checkpoint preserves metadata snapshot through interrupted compacted 
     };
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const identity = "abcdef0123456789abcdef0123456789".*;
-    const prior = "9876543210abcdef9876543210abcdef".*;
-    const old: Profile = .{ .group = group, .incarnation = identity, .voter_generation = prior };
     const requested: Profile = .{
         .group = group,
         .incarnation = identity,
@@ -429,14 +455,6 @@ test "file checkpoint preserves metadata snapshot through interrupted compacted 
         .voter_generation = "1234567890abcdef1234567890abcdef".*,
     };
     const key: [32]u8 = @splat(77);
-    const previous = try scopedKey(old, key);
-    const successor = try scopedKey(requested, key);
-    try std.testing.expect(!std.meta.eql(previous, successor));
-    const plan: Plan = .{ .prior = prior, .sources = .{
-        .{ .node = 1, .root = first },
-        .{ .node = 2, .root = second },
-    } };
-    const operation = Rebuild{ .profile = requested, .prior = prior, .replacement = 3 };
     const activation = try storage.encodeTransitionCommand(a, .{ .initialize_metadata_incarnation = identity });
     defer a.free(activation);
     const job = try storage.encodeTransitionCommand(a, .{ .compare_and_set_job_state = .{
@@ -445,77 +463,134 @@ test "file checkpoint preserves metadata snapshot through interrupted compacted 
         .expected_hash = "",
     } });
     defer a.free(job);
-    var cut: Anchor = undefined;
-    for (plan.sources) |source| {
-        // No listener or background worker runs in this fixture. Feed two
-        // learned commands and write a real, compacted catalog and journal.
-        const host = try Host.open(a, io, .{ .group = group, .incarnation = identity, .mode = .provision }, source.node, &peers, source.root, previous, null);
-        defer host.deinit();
-        for ([_][]const u8{ activation, job }, 0..) |bytes, request| {
-            try host.log.catchUp(3, try host.log.slot(request + 1), Log.digest(request, bytes), request, bytes);
-            try std.testing.expect(try host.log.applyOne(a, &host.voter.catalog));
-        }
-        const captured = try snapshots.pinSnapshot(&host.voter.catalog);
-        defer captured.deinit();
-        cut = .{ .index = captured.index, .hash = captured.prefix };
-        const selected = try voter_wal.Generation.stage(io, host.genesis.dir, cut, cut);
-        const dir = try selected.openDir(io, host.genesis.dir);
-        defer dir.close(io);
-        const cfg = host.log.config;
-        const signing = cfg.peerKey(previous);
-        const path = try selected.walPath(a, source.root);
-        defer a.free(path);
-        var staged: voter_wal.StagedFiles = undefined;
-        {
-            const file = try files.create(io, dir, voter_wal.snapshot_name, .exclusive);
-            defer file.close(io);
-            var owner: [128]u8 = undefined;
-            try captured.writeGeneration(a, io, file, cfg.epoch, signing, Log.PeerProtocol.max_handoff_snapshot_bytes, try snapshots.protection(&owner, cfg));
-            try file.sync(io);
-        }
-        {
-            var writer = try replica_wal.openStaged(io, dir, path.ptr, cfg, &staged.journal);
-            defer writer.close();
-            try std.testing.expectEqualDeep(cut, try host.log.writeCompactedVoter(a, &writer, .{ .snapshot = cut, .key = signing }));
-            try writer.sync(true);
-        }
-        staged.snapshot = try verifyCandidate(a, io, path, dir, cfg, cut, signing, null);
-        try selected.publish(io, host.genesis.dir, &staged);
-        try publish(io, host.genesis.dir, prior);
-    }
-    {
-        const host = try operation.open(a, io, first, 1, &peers, key, null);
-        defer host.deinit();
-        try std.testing.expect(host.profile.compact_after_entries == null);
-        try std.testing.expectError(error.SnapshotRequired, host.log.next(a, 0));
-        try applyThrough(host, cut);
-        try stageGeneration(a, io, operation, first, &host.genesis, &host.log, host, cut, successor);
-        // Lose the process here, before the separate transport marker.
-    }
-    try std.testing.expectError(error.CatalogRebuildPending, peerKey(a, io, first, old, key));
-    try std.testing.expectError(error.WrongVoterGeneration, peerKey(a, io, first, requested, key));
-    var unrelated = operation;
-    unrelated.profile.voter_generation = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".*;
-    try std.testing.expectError(error.WrongVoterGeneration, unrelated.recoverProfile(a, io, first, 1));
+    const boundary = try storage.encodeTransitionCommand(a, .{ .compare_and_set_job_state = .{
+        .key = "boundary",
+        .value = "third",
+        .expected_hash = "",
+    } });
+    defer a.free(boundary);
+    const losing = try storage.encodeTransitionCommand(a, .{ .compare_and_set_job_state = .{
+        .key = "uncommitted-job",
+        .value = "losing",
+        .expected_hash = "",
+    } });
+    defer a.free(losing);
+    const losing_value = Log.digest(42, losing);
 
-    var selected_ids: [3][16]u8 = undefined;
-    for (0..2) |attempt| {
-        try rebuildPlanned(a, io, plan, requested, 3, &peers, third, key, null);
-        for ([_][]const u8{ first, second, third }, 0..) |root, i| {
-            try std.testing.expectError(error.WrongVoterGeneration, peerKey(a, io, root, old, key));
-            const active = try peerKey(a, io, root, requested, key);
-            try std.testing.expectEqual(successor, active);
-            const host = try Host.open(a, io, operation.offline(requested.voter_generation), i + 1, &peers, root, active, null);
+    for ([_]bool{ false, true }) |lagging| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(parent);
+        const first = try std.fs.path.join(a, &.{ parent, "voter-1" });
+        defer a.free(first);
+        const second = try std.fs.path.join(a, &.{ parent, "voter-2" });
+        defer a.free(second);
+        const third = try std.fs.path.join(a, &.{ parent, "voter-3" });
+        defer a.free(third);
+        const prior: ?Generation = if (lagging) null else "9876543210abcdef9876543210abcdef".*;
+        const old: Profile = .{ .group = group, .incarnation = identity, .voter_generation = prior };
+        const previous = try scopedKey(old, key);
+        const successor = try scopedKey(requested, key);
+        try std.testing.expect(!std.meta.eql(previous, successor));
+        const plan: Plan = .{ .prior = prior, .sources = .{
+            .{ .node = 1, .root = first },
+            .{ .node = 2, .root = second },
+        } };
+        const operation = Rebuild{ .profile = requested, .prior = prior, .replacement = 3 };
+        var cut: Anchor = undefined;
+        for (plan.sources) |source| {
+            // No listeners run. A startup checkpoint can cover slots a stopped
+            // peer has never learned, including its competing vote for slot two.
+            const host = try Host.open(a, io, .{ .group = group, .incarnation = identity, .mode = .provision }, source.node, &peers, source.root, previous, null);
             defer host.deinit();
-            try applyThrough(host, cut);
-            const selected = (try voter_wal.Generation.read(io, host.genesis.dir)).?;
-            try std.testing.expectEqualDeep(cut, selected.cut);
-            try std.testing.expectEqualDeep(cut, selected.snapshot);
-            try std.testing.expect((selected.checkpoint == .install_snapshot) == (i == 2));
-            if (attempt == 0) selected_ids[i] = selected.id else try std.testing.expectEqual(selected_ids[i], selected.id);
-            const value = (try host.store.getJobState(a, group, "rebuild-job")).?;
-            defer a.free(value);
-            try std.testing.expectEqualStrings("survived", value);
+            const commands = [_][]const u8{ activation, job, boundary };
+            const through: usize = if (!lagging) 2 else if (source.node == 1) 3 else 1;
+            for (commands[0..through], 0..) |bytes, request| {
+                try host.log.catchUp(3, try host.log.slot(request + 1), Log.digest(request, bytes), request, bytes);
+                try std.testing.expect(try host.log.applyOne(a, &host.voter.catalog));
+            }
+            if (through == 1) {
+                const entropy: std.Random.IoSource = .{ .io = io };
+                var proposal = try host.log.proposeWithPayload(2, losing_value, 42, losing);
+                _ = try host.log.record(try proposal.request(host.log.local, entropy.interface()));
+                try std.testing.expectEqual(2, try host.log.readUpperBound());
+                continue;
+            }
+            const captured = try snapshots.pinSnapshot(&host.voter.catalog);
+            defer captured.deinit();
+            cut = .{ .index = captured.index, .hash = captured.prefix };
+            const selected = try voter_wal.Generation.stage(io, host.genesis.dir, cut, cut);
+            const dir = try selected.openDir(io, host.genesis.dir);
+            defer dir.close(io);
+            const cfg = host.log.config;
+            const signing = cfg.peerKey(previous);
+            const path = try selected.walPath(a, source.root);
+            defer a.free(path);
+            var staged: voter_wal.StagedFiles = undefined;
+            {
+                const file = try files.create(io, dir, voter_wal.snapshot_name, .exclusive);
+                defer file.close(io);
+                var owner: [128]u8 = undefined;
+                try captured.writeGeneration(a, io, file, cfg.epoch, signing, Log.PeerProtocol.max_handoff_snapshot_bytes, try snapshots.protection(&owner, cfg));
+                try file.sync(io);
+            }
+            {
+                var writer = try replica_wal.openStaged(io, dir, path.ptr, cfg, &staged.journal);
+                defer writer.close();
+                try std.testing.expectEqualDeep(cut, try host.log.writeCompactedVoter(a, &writer, .{ .snapshot = cut, .key = signing }));
+                try writer.sync(true);
+            }
+            staged.snapshot = try verifyCandidate(a, io, path, dir, cfg, cut, signing, null);
+            try selected.publish(io, host.genesis.dir, &staged);
+            if (prior) |installed| try publish(io, host.genesis.dir, installed);
+        }
+        if (lagging) {
+            const donor = try operation.open(a, io, first, 1, &peers, key, null);
+            defer donor.deinit();
+            try std.testing.expectError(error.SnapshotRequired, donor.log.next(a, 1));
+        } else {
+            {
+                const host = try operation.open(a, io, first, 1, &peers, key, null);
+                defer host.deinit();
+                try std.testing.expect(host.profile.compact_after_entries == null);
+                try std.testing.expectError(error.SnapshotRequired, host.log.next(a, 0));
+                try applyThrough(host, cut);
+                try stageGeneration(a, io, operation, first, &host.genesis, &host.log, host, cut, .{ .successor = successor });
+                // Lose the process here, before the separate transport marker.
+            }
+            try std.testing.expectError(error.CatalogRebuildPending, peerKey(a, io, first, old, key));
+            try std.testing.expectError(error.WrongVoterGeneration, peerKey(a, io, first, requested, key));
+            var unrelated = operation;
+            unrelated.profile.voter_generation = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".*;
+            try std.testing.expectError(error.WrongVoterGeneration, unrelated.recoverProfile(a, io, first, 1));
+        }
+
+        var selected_ids: [3][16]u8 = undefined;
+        for (0..2) |attempt| {
+            try rebuildPlanned(a, io, plan, requested, 3, &peers, third, key, null);
+            for ([_][]const u8{ first, second, third }, 0..) |root, i| {
+                try std.testing.expectError(error.WrongVoterGeneration, peerKey(a, io, root, old, key));
+                const active = try peerKey(a, io, root, requested, key);
+                try std.testing.expectEqual(successor, active);
+                const host = try Host.open(a, io, operation.offline(requested.voter_generation), i + 1, &peers, root, active, null);
+                defer host.deinit();
+                try applyThrough(host, cut);
+                const selected = (try voter_wal.Generation.read(io, host.genesis.dir)).?;
+                try std.testing.expectEqualDeep(cut, selected.cut);
+                try std.testing.expectEqualDeep(cut, selected.snapshot);
+                try std.testing.expect((selected.checkpoint == .install_snapshot) == (i == 2));
+                if (attempt == 0) selected_ids[i] = selected.id else try std.testing.expectEqual(selected_ids[i], selected.id);
+                const value = (try host.store.getJobState(a, group, "rebuild-job")).?;
+                defer a.free(value);
+                try std.testing.expectEqualStrings("survived", value);
+                if (lagging and i == 1) {
+                    const retained = try host.log.fetch(a, losing_value);
+                    defer retained.deinit(a);
+                    try std.testing.expectEqualStrings(losing, retained.bytes());
+                    try std.testing.expect(try host.store.getJobState(a, group, "uncommitted-job") == null);
+                }
+            }
         }
     }
 }
