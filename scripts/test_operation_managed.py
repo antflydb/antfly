@@ -260,6 +260,46 @@ def test_migration_uses_remaining_deadline_and_ephemeral_copy_budget(
         assert field not in slot.read_text() and field not in json.dumps(h.plan)
 
 
+@pytest.mark.parametrize("expired_read", ["tables", "reservations"])
+def test_migration_validation_stops_between_catalog_reads_and_source_pin(
+    staged_copy, monkeypatch, expired_read
+):
+    from recovery import operation_managed
+
+    h = staged_copy
+    clock = [100.0]
+    reads = []
+    original = operation_managed._migration_input
+
+    def observe(which):
+        reads.append(which)
+        if which == expired_read:
+            clock[0] = 101.0
+        return []
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        yield SimpleNamespace(
+            list_tables=lambda: observe("tables"),
+            pending_plaintext_migrations=lambda **kwargs: observe("reservations"),
+        )
+
+    def source(*args):
+        reads.append("source")
+        return original(*args)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "open_offline", opened)
+        patch.setattr(operation_managed, "_migration_input", source)
+        with pytest.raises(operations.OperationFailed, match="deadline"):
+            h.turn(deadline=101.0)
+    expected = ["tables"] if expired_read == "tables" else ["tables", "reservations"]
+    assert reads == expected
+    assert h.turn("status")["phase"] == "validate" and not h.calls
+    assert h.turn(deadline=102.0)["phase"] == "prepare"
+
+
 def test_migration_retries_expired_admission_with_fresh_window(
     staged_copy, monkeypatch
 ):

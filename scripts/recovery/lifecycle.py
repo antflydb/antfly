@@ -1080,7 +1080,11 @@ def _active_inventory(
 
 def migration_reservations(db, secret):
     """Use the same reservation identities for discovery, publication and cleanup."""
+    # Validation may already have spent this turn listing the catalog. A
+    # retained stage can require a second authenticated listing before use.
+    operation_control.check()
     jobs = db.pending_plaintext_migrations(operator_secret=secret)
+    operation_control.check()
     _require(isinstance(jobs, list), "missing native migration inventory")
     seen = set()
     for job in jobs:
