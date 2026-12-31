@@ -8412,11 +8412,22 @@ pub fn attentionMatchRevision(self: *CudaCompute, storage: *kv_storage_runtime.K
     return (try attentionMatchStorage(self, storage)).revision;
 }
 
+/// Planned appends report a non-finite row only through the runner's
+/// sticky status; read it fenced where the host waits anyway.
+fn checkAttentionMatchStatus(binding: *AttentionMatchBinding) !void {
+    if (binding.invalid) return;
+    binding.runner.checkPlannedStatus() catch |err| switch (err) {
+        error.NonFiniteAttention => binding.invalid = true,
+        else => return err,
+    };
+}
+
 pub const AttentionMatchActivity = struct { attention_calls: usize, donor_appends: usize, invalid: bool };
 pub fn installedAttentionMatchActivity(self: *CudaCompute, storage: *kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId) !?AttentionMatchActivity {
     const owner = try attentionMatchStorage(self, storage);
     const binding = owner.match_binding orelse return null;
     if (binding.sequence != sequence) return error.StaleKvCompaction;
+    try checkAttentionMatchStatus(binding);
     return .{ .attention_calls = binding.attention_calls, .donor_appends = binding.donor_appends, .invalid = binding.invalid };
 }
 
@@ -8430,6 +8441,8 @@ pub fn cloneInstalledAttentionMatch(self: *CudaCompute, destination_storage: *kv
     const binding = source.match_binding orelse return null;
     if (binding.sequence != request.source_sequence) return error.StaleKvCompaction;
     if (mode == .exact_only) return error.UnsupportedCompactionQueryRoute;
+    if (self.debug_cuda_graph_capture_active or try self.ctx.streamCaptureActive()) return error.CompactionDuringGraphCapture;
+    try checkAttentionMatchStatus(binding);
     const destination = try attentionMatchStorage(self, destination_storage);
     if (source == destination or binding.invalid or
         binding.device.logical_length != request.tokens or source.dtype != destination.dtype or
@@ -8482,6 +8495,7 @@ pub fn snapshotInstalledAttentionMatch(self: *CudaCompute, storage: *kv_storage_
     const owner = try attentionMatchStorage(self, storage);
     const binding = owner.match_binding orelse return null;
     if (self.debug_cuda_graph_capture_active or try self.ctx.streamCaptureActive()) return error.CompactionDuringGraphCapture;
+    try checkAttentionMatchStatus(binding);
     if (binding.invalid or binding.sequence != request.sequence or binding.device.logical_length != request.tokens.len or owner.layers.count() != 0)
         return error.StaleKvCompaction;
     if (request.donors.len == 0 or request.donors.len > 256) return error.InvalidKvCheckpoint;
@@ -22360,8 +22374,13 @@ fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: 
     const binding = keys orelse return error.InvalidShape;
     if (values == null or !binding.samePlace(values.?) or binding.request.plane != .keys or values.?.request.plane != .values) return error.InvalidShape;
     const request = binding.request;
-    if (request.kv_storage) |storage| if (storage.device_write_hook != null)
+    if (request.kv_storage) |storage| if (storage.device_write_hook) |hook| {
+        if (hook.vtable == &CudaKvDeviceStorage.hook_vtable) {
+            const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
+            if (owner.match_binding) |match| return attentionMatchWrite(self, owner, match, request.sequence_id, request.layer_index, row, rows, k, v, request.kv_heads, request.head_dim);
+        }
         return appendDeviceKvRows(self, storage, binding.kvView(), request.layer_index, row + rows, 0, rows, k, v, request.kv_heads, request.head_dim, request.sliding_window);
+    };
     const host_k = try downloadAlloc(self, tensorFromCt(k));
     defer self.allocator.free(host_k);
     const host_v = try downloadAlloc(self, tensorFromCt(v));
@@ -32501,6 +32520,9 @@ pub fn settlePlanStepKv(self: *CudaCompute, request: ops.PagedKvViewRequest, len
     if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return error.CudaPagedKvUnsupported;
     const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
     if (owner.compute != self) return error.CudaPagedKvUnsupported;
+    // A fitted cache settles its append in its own table: the paged layers
+    // are gone (`installAttentionMatch`).
+    if (owner.match_binding) |binding| return settlePlanStepAttentionMatch(storage, owner, binding, request, length, rows);
     const settled_rows = @max(1, @min(rows, length));
     const bytes = try checkedMul(try checkedMul(try checkedMul(request.kv_heads, request.head_dim), @sizeOf(f32)), settled_rows);
     // Never read: settling launches nothing.
@@ -32732,11 +32754,88 @@ fn gqaPagedAttentionWithDeviceKv(
     return result;
 }
 
+fn attentionMatchCapturing(self: *CudaCompute) !bool {
+    return self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or try self.ctx.streamCaptureActive();
+}
+
+/// Settle one donor layer's append on the fitted cache (`Runner.settle`):
+/// the host bookkeeping of the append runs here, before its kernels, at
+/// the same point a planned step settles its paged KV (`settlePlanStepKv`).
+/// Settling again for the same append changes nothing.
+fn settleAttentionMatchLayer(owner: *CudaKvDeviceStorage, binding: *AttentionMatchBinding, layer: u32, first_position: u64, rows: usize) !*const attention_match_decode.Slot {
+    if (binding.invalid) return error.InvalidAttentionMatchCache;
+    if (binding.runner.settledSlot(&binding.device, layer, first_position, rows)) |slot| return slot;
+    if (owner.revision == std.math.maxInt(u64)) return error.StaleKvCompaction;
+    const slot = binding.runner.settle(&binding.device, layer, first_position, rows, binding.control) catch |err| {
+        if (err == error.NonFiniteAttention) binding.invalid = true;
+        return err;
+    };
+    owner.revision += 1;
+    binding.donor_appends += 1;
+    binding.attention_calls += 1;
+    return slot;
+}
+
+/// A planned step's settle of a layer on a sequence with a fitted cache:
+/// what its recorded kernels take from the layer's slot, which changes
+/// only when the cache's split count does (one per 256 kept rows).
+fn settlePlanStepAttentionMatch(storage: *kv_storage_runtime.KvStorageRuntime, owner: *CudaKvDeviceStorage, binding: *AttentionMatchBinding, request: ops.PagedKvViewRequest, length: usize, rows: usize) ![16]u64 {
+    if (binding.sequence != request.sequence_id or request.layer_index > std.math.maxInt(u32) or length == 0) return error.UnsupportedAttentionMatchRoute;
+    const settled_rows = @max(1, @min(rows, length));
+    const slot = try settleAttentionMatchLayer(owner, binding, @intCast(request.layer_index), length - settled_rows, settled_rows);
+    const facts = binding.runner.slotFacts(slot);
+    return .{
+        @intFromPtr(storage), @intFromPtr(request.manager),          request.sequence_id,  request.pool_id,
+        request.layer_index,  @intFromPtr(binding),                  facts[0],             facts[1],
+        facts[2],             facts[3],                              facts[4],             facts[5],
+        settled_rows,         @backingInt(binding.device.precision), std.math.maxInt(u64), std.math.maxInt(u64),
+    };
+}
+
+/// A planned write of `rows` rows at `row` into a layer of a sequence
+/// with a fitted cache (`kvCacheWrite` before a last-rows attention).
+fn attentionMatchWrite(self: *CudaCompute, owner: *CudaKvDeviceStorage, binding: *AttentionMatchBinding, sequence_id: kv_storage_runtime.SequenceId, layer_index: usize, row: usize, rows: usize, k_ct: CT, v_ct: CT, num_kv_heads: usize, head_dim: usize) !void {
+    if (binding.invalid) return error.InvalidAttentionMatchCache;
+    const capturing = try attentionMatchCapturing(self);
+    errdefer if (!capturing) {
+        binding.invalid = true;
+    };
+    if (owner.compute != self or sequence_id != binding.sequence or layer_index > std.math.maxInt(u32) or rows == 0 or rows > 512) return error.UnsupportedAttentionMatchRoute;
+    const layer: u32 = @intCast(layer_index);
+    const heads = try binding.device.layer(layer);
+    if (heads.len != num_kv_heads or heads[0].dim != head_dim) return error.InvalidAttentionShape;
+    const k = tensorFromCt(k_ct);
+    const v = tensorFromCt(v_ct);
+    try ensureF32(k);
+    try ensureF32(v);
+    const count = try checkedMul(try checkedMul(rows, num_kv_heads), head_dim);
+    try ensureCount(k, count);
+    try ensureCount(v, count);
+    const slot = binding.runner.settledSlot(&binding.device, layer, row, rows) orelse settled: {
+        if (capturing) return error.CompactionDuringGraphCapture;
+        break :settled try settleAttentionMatchLayer(owner, binding, layer, row, rows);
+    };
+    try binding.runner.launchAppend(binding.device.precision, slot, k.buffer, v.buffer, rows);
+    if (!capturing) try binding.runner.checkPlannedStatus();
+}
+
+/// Attention through an installed fitted cache. A donor layer's append is
+/// settled first (`settleAttentionMatchLayer`; a planned step's frame has
+/// settled it before its capture), then its kernels read only the slot's
+/// device table and position word, so a recorded step or prompt chunk
+/// repeats them. Unframed, the append's non-finite status is read back
+/// before returning; a frame's is read a settle or two later, and at
+/// export.
 fn gqaAttentionMatch(self: *CudaCompute, owner: *CudaKvDeviceStorage, binding: *AttentionMatchBinding, q_ct: CT, k_ct: CT, v_ct: CT, attn_bias_ct: ?CT, attention: ops.AttentionContext, batch: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize) !CT {
     if (binding.invalid) return error.InvalidAttentionMatchCache;
-    // Any failed forward pass must be discarded, including partial donor writes.
-    // No dense/host fallback may consume an installed fitted cache.
-    errdefer binding.invalid = true;
+    const capturing = try attentionMatchCapturing(self);
+    // Any failed unframed forward pass must be discarded, including partial
+    // donor writes. No dense/host fallback may consume an installed fitted
+    // cache. A frame changes no host state here: a failure in one declines
+    // the frame and the forward runs again over the same settled tables.
+    errdefer if (!capturing) {
+        binding.invalid = true;
+    };
     const kv = attention.kv_cache orelse return error.UnsupportedAttentionMatchRoute;
     if (owner.compute != self or batch != 1 or attention.kv_batch != null or kv.sequence_id != binding.sequence or
         attn_bias_ct != null or attention.attn_or_mask != null or attention.attention_sink.hasMetadata() or
@@ -32751,12 +32850,9 @@ fn gqaAttentionMatch(self: *CudaCompute, owner: *CudaKvDeviceStorage, binding: *
     try ensureF32(q);
     const q_count = try checkedMul(try checkedMul(attention.query_sequence_len, num_heads), head_dim);
     try ensureCount(q, q_count);
-    const shape = try dupeShape(self.allocator, q.shape);
-    errdefer self.allocator.free(shape);
-    var output = try allocDeviceBuffer(self, try checkedMul(q_count, 4));
-    errdefer discardUnpublishedDeviceBuffer(self, &output);
+    var slot: *const attention_match_decode.Slot = undefined;
+    var position_offset: u64 = 0;
     if (!attention.skip_kv_write) {
-        if (owner.revision == std.math.maxInt(u64)) return error.StaleKvCompaction;
         const k = tensorFromCt(k_ct);
         const v = tensorFromCt(v_ct);
         try ensureF32(k);
@@ -32764,18 +32860,54 @@ fn gqaAttentionMatch(self: *CudaCompute, owner: *CudaKvDeviceStorage, binding: *
         const count = try checkedMul(try checkedMul(attention.query_sequence_len, num_kv_heads), head_dim);
         try ensureCount(k, count);
         try ensureCount(v, count);
-        // Trim the preceding completed step, never the current chunk: shared
-        // consumers later in this forward pass still need its early queries.
-        try binding.device.retainLocalWindow(layer);
-        try binding.runner.append(&binding.device, layer, k.buffer, v.buffer, attention.query_sequence_len, first_position, binding.control);
-        owner.revision += 1;
-        binding.donor_appends += 1;
+        slot = binding.runner.settledSlot(&binding.device, layer, first_position, attention.query_sequence_len) orelse settled: {
+            if (capturing) return error.CompactionDuringGraphCapture;
+            break :settled try settleAttentionMatchLayer(owner, binding, layer, first_position, attention.query_sequence_len);
+        };
+        try binding.runner.launchAppend(binding.device.precision, slot, k.buffer, v.buffer, attention.query_sequence_len);
+    } else {
+        for (heads) |head| if (head.logical_length != attention.total_sequence_len) return error.InvalidAttentionMatchCache;
+        // A layer reading a donor's rows: the donor's settled append when it
+        // ends at this length (its last query rows, at a fixed offset from
+        // the append's first row), else the donor as it stands.
+        const through = if (binding.runner.settledThrough(&binding.device, layer, attention.total_sequence_len)) |settled|
+            (if (first_position >= settled.first) settled else null)
+        else
+            null;
+        if (through) |settled| {
+            slot = settled;
+            position_offset = first_position - settled.first;
+        } else {
+            if (capturing) return error.CompactionDuringGraphCapture;
+            slot = try binding.runner.settleCurrent(&binding.device, layer, first_position, binding.control);
+        }
     }
-    for (heads) |head| if (head.logical_length != attention.total_sequence_len) return error.InvalidAttentionMatchCache;
-    try binding.runner.attend(.{ .heads = heads, .precision = binding.device.precision, .queries = q.buffer, .output = output, .query_rows = attention.query_sequence_len, .query_heads = num_heads, .first_query_position = first_position, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))) }, binding.control);
+    const scratch = try binding.runner.attendScratch(slot, attention.query_sequence_len, num_heads);
+    const shape = try dupeShape(self.allocator, q.shape);
+    errdefer self.allocator.free(shape);
+    var output = try allocDeviceBuffer(self, try checkedMul(q_count, 4));
+    errdefer discardUnpublishedDeviceBuffer(self, &output);
+    var partials = try allocOperationScratch(self, scratch.partial_bytes);
+    defer releaseDeviceBuffer(self, &partials);
+    var rotated = try allocOperationScratch(self, scratch.rotated_bytes);
+    defer releaseDeviceBuffer(self, &rotated);
+    try binding.runner.launchAttend(binding.device.precision, slot, .{
+        .queries = q.buffer,
+        .output = output,
+        .query_rows = attention.query_sequence_len,
+        .query_heads = num_heads,
+        .position_offset = position_offset,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        .partials = partials,
+        .rotated = rotated,
+        .chunk_rows = scratch.chunk_rows,
+    });
+    if (!capturing) {
+        try binding.control.check();
+        try binding.runner.checkPlannedStatus();
+    }
     self.stats.device_kv_successes += 1;
     self.stats.launch_attention += 1;
-    binding.attention_calls += 1;
     return createTensor(self, output, shape, q_count);
 }
 
@@ -36746,6 +36878,125 @@ test "attention match CUDA live install preserves ownership on failure and retir
             try std.testing.expectEqual(initial_live, compute.ctx.device_allocations.snapshot().live);
         }
     }
+}
+
+test "attention match CUDA fitted attention settled per step replays one recorded graph identically to eager dispatch" {
+    const checkpoint = @import("../../runtime/kv/attention_match_checkpoint.zig");
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx = &compute.ctx;
+    const initial_live = ctx.device_allocations.snapshot().live;
+    // Layer 0: a compacted head and an exact head, full history; layer 1:
+    // a local window of three rows, trimmed at every settle.
+    const fixture: checkpoint.State = .{
+        .identity = .{ .weights = @splat(1), .tokenizer = @splat(2), .template = @splat(3), .layout = @splat(4) },
+        .logical_length = 4,
+        .tokens = &.{ 0, 0, 0, 0 },
+        .logits = &.{0},
+        .layer_donors = &.{ 0, 1 },
+        .donors = &.{
+            .{ .layer = 0, .heads = &.{
+                .{ .dim = 1, .compacted_until = 4, .positions = &.{ 0, 2 }, .coverage_ends = &.{ 2, 4 }, .bias = &.{ @log(@as(f32, 2)), @log(@as(f32, 2)) }, .keys = &.{ 0, 0 }, .values = &.{ 2, 4 } },
+                .{ .dim = 1, .positions = &.{ 0, 1, 2, 3 }, .coverage_ends = &.{ 1, 2, 3, 4 }, .bias = &.{ 0, 0, 0, 0 }, .keys = &.{ 0, 0, 0, 0 }, .values = &.{ 1, 2, 3, 4 } },
+            } },
+            .{ .layer = 1, .window = 3, .heads = &.{.{ .dim = 1, .positions = &.{ 1, 2, 3 }, .coverage_ends = &.{ 2, 3, 4 }, .keys = &.{ 0, 0, 0 }, .values = &.{ 1, 2, 3 }, .bias = &.{ 0, 0, 0 } }} },
+        },
+    };
+    const Buf = buffer_mod.DeviceBuffer;
+    for ([_]attention_match_storage.Precision{ .f16, .f32 }) |precision| {
+        const backend: attention_match_storage.Backend = .{ .allocator = a, .context = ctx, .precision = precision };
+        var eager_state = try backend.upload(fixture, std.math.maxInt(usize), .{});
+        defer eager_state.deinit();
+        var planned_state = try backend.upload(fixture, std.math.maxInt(usize), .{});
+        defer planned_state.deinit();
+        var eager = try attention_match_decode.Runner.init(ctx, std.math.maxInt(usize));
+        defer eager.deinit();
+        var planned = try attention_match_decode.Runner.init(ctx, std.math.maxInt(usize));
+        defer planned.deinit();
+        // Inputs keep their addresses across steps, as a frame's do.
+        var buffers: [10]Buf = undefined;
+        for (&buffers) |*buffer| buffer.* = try Buf.alloc(ctx, 64 * 1024);
+        defer for (&buffers) |*buffer| buffer.free(ctx);
+        const keys, const values, const queries, const eager_out0, const eager_out1, const planned_out0, const planned_out1, const partials, const rotated, _ = buffers;
+        var exec: driver_mod.CUgraphExec = null;
+        defer if (exec != null) ctx.destroyGraphExec(exec);
+        var recorded: [2][6]u64 = undefined;
+        var recordings: usize = 0;
+        for (4..604) |position| {
+            const step: f32 = @floatFromInt(position);
+            const k_rows: [2]f32 = .{ @sin(step * 0.37), @cos(step * 0.11) };
+            const v_rows: [2]f32 = .{ @as(f32, @floatFromInt(position % 16)), @as(f32, @floatFromInt(position % 7)) - 3 };
+            const q_rows: [2]f32 = .{ 0.5 + @cos(step * 0.23), @sin(step * 0.05) };
+            try keys.copyFromHost(ctx, std.mem.sliceAsBytes(&k_rows));
+            try values.copyFromHost(ctx, std.mem.sliceAsBytes(&v_rows));
+            try queries.copyFromHost(ctx, std.mem.sliceAsBytes(&q_rows));
+            // Eager: the runner's own append and attention, as before.
+            try eager.append(&eager_state, 0, keys, values, 1, position, .{});
+            try eager.attend(.{ .heads = try eager_state.layer(0), .precision = precision, .queries = queries, .output = eager_out0, .query_rows = 1, .query_heads = 2, .first_query_position = position, .scale = 1 }, .{});
+            try eager_state.retainLocalWindow(1);
+            try eager.append(&eager_state, 1, keys, values, 1, position, .{});
+            try eager.attend(.{ .heads = try eager_state.layer(1), .precision = precision, .queries = queries, .output = eager_out1, .query_rows = 1, .query_heads = 1, .first_query_position = position, .scale = 1 }, .{});
+            // Planned: settle both layers, then launch one graph recorded
+            // at the first step, recorded again only when a slot's facts
+            // (its split count) change.
+            const slots = [2]*const attention_match_decode.Slot{
+                try planned.settle(&planned_state, 0, position, 1, .{}),
+                try planned.settle(&planned_state, 1, position, 1, .{}),
+            };
+            // Settling again for the same append changes nothing.
+            try std.testing.expectEqual(slots[0], try planned.settle(&planned_state, 0, position, 1, .{}));
+            const facts = [2][6]u64{ planned.slotFacts(slots[0]), planned.slotFacts(slots[1]) };
+            if (exec == null or !std.meta.eql(facts, recorded)) {
+                if (exec != null) ctx.destroyGraphExec(exec);
+                exec = null;
+                try graph_mod.beginCapture(ctx);
+                const outputs = [2]Buf{ planned_out0, planned_out1 };
+                for (slots, outputs, [2]usize{ 2, 1 }) |slot, output, heads| {
+                    try planned.launchAppend(precision, slot, keys, values, 1);
+                    const scratch = try planned.attendScratch(slot, 1, heads);
+                    try planned.launchAttend(precision, slot, .{ .queries = queries, .output = output, .query_rows = 1, .query_heads = heads, .position_offset = 0, .scale = 1, .partials = partials, .rotated = rotated, .chunk_rows = scratch.chunk_rows });
+                }
+                var graph = try graph_mod.endRecording(ctx);
+                defer ctx.destroyGraphChecked(&graph) catch {};
+                exec = try ctx.instantiateGraph(graph);
+                recorded = facts;
+                recordings += 1;
+            }
+            try ctx.launchGraph(exec);
+            var expected: [3]f32 = undefined;
+            var actual: [3]f32 = undefined;
+            try eager_out0.copyToHost(ctx, std.mem.sliceAsBytes(expected[0..2]));
+            try eager_out1.copyToHost(ctx, std.mem.sliceAsBytes(expected[2..3]));
+            try planned_out0.copyToHost(ctx, std.mem.sliceAsBytes(actual[0..2]));
+            try planned_out1.copyToHost(ctx, std.mem.sliceAsBytes(actual[2..3]));
+            try ctx.synchronize();
+            for (expected, actual) |want, got| try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            for (eager_state.heads, planned_state.heads) |want, got| {
+                try std.testing.expectEqual(want.rows, got.rows);
+                try std.testing.expectEqual(want.start, got.start);
+                try std.testing.expectEqual(want.capacity, got.capacity);
+                try std.testing.expectEqual(want.logical_length, got.logical_length);
+                try std.testing.expectEqual(want.rollback_floor, got.rollback_floor);
+            }
+            try std.testing.expectEqual(eager_state.logical_length, planned_state.logical_length);
+        }
+        // Layer 0 passed 256 and 512 kept rows: three split counts.
+        try std.testing.expectEqual(@as(usize, 3), recordings);
+        try planned.checkPlannedStatus();
+        // A recorded append of a non-finite row is reported after the fact.
+        const bad: [2]f32 = .{ std.math.nan(f32), 0 };
+        try keys.copyFromHost(ctx, std.mem.sliceAsBytes(&bad));
+        _ = try planned.settle(&planned_state, 0, 604, 1, .{});
+        _ = try planned.settle(&planned_state, 1, 604, 1, .{});
+        try ctx.launchGraph(exec);
+        try std.testing.expectError(error.NonFiniteAttention, planned.checkPlannedStatus());
+        // Settling while capturing is refused.
+        try graph_mod.beginCapture(ctx);
+        try std.testing.expectError(error.CompactionDuringGraphCapture, planned.settle(&planned_state, 0, 605, 1, .{}));
+        graph_mod.discardRecording(ctx);
+    }
+    try std.testing.expectEqual(initial_live, ctx.device_allocations.snapshot().live);
 }
 
 test "attention match CUDA fresh restore validates sequence and preserves candidate on failure" {
