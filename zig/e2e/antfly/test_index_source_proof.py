@@ -1145,7 +1145,6 @@ def test_index_source_requires_enrolled_countersignature():
             {
                 "backend": "raft",
                 "auth_enabled": True,
-                "enroll_store_roots": True,
                 "protect_primary": True,
                 "protect_raft_transfer": True,
                 "protect_raft_wal": True,
@@ -1155,7 +1154,6 @@ def test_index_source_requires_enrolled_countersignature():
         ),
         backups._quepaxa_backend(
             auth_enabled=True,
-            enroll_store_roots=True,
             protect_quepaxa_replica=True,
             owner_volume=True,
         ),
