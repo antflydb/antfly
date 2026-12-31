@@ -468,6 +468,60 @@ extern "C" __global__ void antfly_dense_interleaved_stream_segmented_matvec_bf16
     dense_interleaved<8, 2304, 1, true>(out, input, weights, n);
 }
 
+// Two to eight input rows (`[rows, Width]`, out `[rows, n]`) over one
+// read of the weights. Each row keeps its own accumulators, lanes,
+// packet order and reduction, so its outputs are the one-row kernel's
+// bits (a verifier's or a batched step's rows equal their one-row steps).
+template<unsigned Lanes, unsigned Width, bool Stream>
+__device__ void dense_interleaved_rows(__nv_bfloat16* out, const uint4* input, PackedWeights weights, unsigned n, unsigned rows) {
+    switch (rows) {
+        case 2: dense_interleaved<Lanes, Width, 2, Stream>(out, input, weights, n); break;
+        case 3: dense_interleaved<Lanes, Width, 3, Stream>(out, input, weights, n); break;
+        case 4: dense_interleaved<Lanes, Width, 4, Stream>(out, input, weights, n); break;
+        case 5: dense_interleaved<Lanes, Width, 5, Stream>(out, input, weights, n); break;
+        case 6: dense_interleaved<Lanes, Width, 6, Stream>(out, input, weights, n); break;
+        case 7: dense_interleaved<Lanes, Width, 7, Stream>(out, input, weights, n); break;
+        case 8: dense_interleaved<Lanes, Width, 8, Stream>(out, input, weights, n); break;
+    }
+}
+
+extern "C" __global__ void antfly_dense_interleaved_matvec_rows_bf16_2304(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ PackedWeights weights, unsigned n, unsigned rows
+) {
+    dense_interleaved_rows<8, 2304, false>(out, input, weights, n, rows);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_stream_matvec_rows_bf16_2304(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ PackedWeights weights, unsigned n, unsigned rows
+) {
+    dense_interleaved_rows<8, 2304, true>(out, input, weights, n, rows);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_matvec_rows_bf16_3072(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ PackedWeights weights, unsigned n, unsigned rows
+) {
+    dense_interleaved_rows<16, 3072, false>(out, input, weights, n, rows);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_stream_matvec_rows_bf16_3072(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ PackedWeights weights, unsigned n, unsigned rows
+) {
+    dense_interleaved_rows<16, 3072, true>(out, input, weights, n, rows);
+}
+
+// Interleaved fixed-base tiles back to row-major BF16 `[rows, row_vectors * 8]`
+// from the view of their first row, for the GEMM of a wide call.
+extern "C" __global__ void antfly_restore_interleaved_bf16_tiles(
+    const __grid_constant__ PackedWeights weights, uint4* raw, unsigned rows, unsigned row_vectors, unsigned lanes
+) {
+    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= (size_t)rows * row_vectors) return;
+    const size_t row = index / row_vectors;
+    const unsigned vector = index % row_vectors;
+    const unsigned id = weights.tiles[row * (row_vectors / vectors_per_tile) + vector / vectors_per_tile];
+    raw[index] = id ? weights.spilled(id, vector % vectors_per_tile) : weights.compact(interleaved_index(row, vector, row_vectors, lanes));
+}
+
 namespace antfly_dense_bf16_matvec {
 struct Int8Weights { uint2* codes; float* scales; };
 static_assert(sizeof(Int8Weights) == 16, "INT8 weight ABI");
