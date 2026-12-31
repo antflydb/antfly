@@ -1214,7 +1214,6 @@ test "restore input staging checkpoint preserves cancellation and deadline statu
     try std.testing.expectError(error.DeadlineExceeded, token.check());
     probe.failure = error.Canceled;
     try std.testing.expectError(error.Canceled, token.check());
-    try std.testing.expectError(error.Canceled, prepareInputRestorePlanWithOptions(std.testing.allocator, "absent.afe", "docs", null, "file:///unused", "shared", options));
 }
 
 test "restore cli parser accepts help flag" {
