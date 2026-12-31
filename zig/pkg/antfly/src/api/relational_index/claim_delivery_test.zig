@@ -140,15 +140,26 @@ fn splitDelivery(authority: progress.Authority) !void {
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: local.storage_db_root_signing_identity.State = .{ .seed = seed, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
     const native_binding: @import("../../metadata/standalone_native_owner.zig").Binding = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = 7 };
+    const fixture = @import("../../metadata/consensus_proof_fixture.zig");
+    const enrollment = @import("../../metadata/store_root_enrollment.zig");
+    const registration = try fixture.hybridEnrollment(alloc, native_binding.metadata_incarnation, native_binding.node_id, native_binding.store_id, root, null);
+    defer alloc.free(registration);
+    const enrolled = try std.json.parseFromSlice(enrollment.Request, alloc, registration, .{});
+    defer enrolled.deinit();
+    try enrolled.value.validate();
+    const public = try enrolled.value.mldsa87.?.publicBytes();
+    const pq = try fixture.signer(root);
     var delivered: [2]@import("../../metadata/relational_index/source_delivery.zig").Delivered = undefined;
+    var delivered_count: usize = 0;
+    defer for (delivered[0..delivered_count]) |part| part.signed.freeCountersignature(alloc);
     for (0..plan.group_count) |i| {
         const command: control.ClaimCommand = .{ .binding = binding, .claims = try plan.groupClaims(i) };
         const outcome: control.DeliveredClaims = .{ .binding = binding, .claims_digest = try command.digest(), .position = switch (authority) {
             .native => .{ .native = .{ .namespace = binding.fence.namespace, .sequence = 8 + i } },
             .raft => .{ .raft = .{ .term = 3, .index = 8 + i } },
         }, .duplicate = false, .claims_added = 1 };
-        const signed: publication.SignedClaimDelivery = .{ .outcome = outcome, .proof = try (publication.RootProof{
-            .identity = .{ .metadata_incarnation = native_binding.metadata_incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key },
+        var signed: publication.SignedClaimDelivery = .{ .outcome = outcome, .proof = try (publication.RootProof{
+            .identity = enrolled.value.identity,
             .reporter_incarnation = 4,
             .authority = switch (authority) {
                 .native => .{ .native = try native_binding.digest() },
@@ -157,7 +168,9 @@ fn splitDelivery(authority: progress.Authority) !void {
             .root_generation = 9,
             .signature = undefined,
         }).sign(root, try outcome.deliveryDigest()) };
+        try signed.countersign(alloc, &pq);
         delivered[i] = .{ .index = @intCast(i), .signed = signed };
+        delivered_count += 1;
         try signed.verifyPartition(&plan, &cohort, i);
         // Both byte-split partitions have the same target. One target's valid
         // signature cannot acknowledge a different subset from that target.
@@ -172,10 +185,11 @@ fn splitDelivery(authority: progress.Authority) !void {
     const closure: source_delivery.Request = .{ .ordinal = 1, .batch_digest = view.header.digest(), .targets = .{ .items = &delivered } };
     var complete = try source_delivery.prepare(alloc, &read, &subset, closure, .{});
     defer complete.deinit();
-    _ = try complete.data.digest();
+    const closure_proof = try delivered[0].signed.proof.sign(root, try complete.data.digest());
+    try complete.countersign(closure_proof, &pq);
     {
-        // Qualify bounded inventory aggregation, not live owner enrollment;
-        // the metadata-store integration tests verify that independently.
+        // Keep the enrollment independent of the journal. Neither the
+        // closure nor its target signatures can supply their own verifier.
         const journal = @import("../../metadata/relational_index/delivery_journal.zig");
         const Reader = struct {
             owner_key: []const u8,
@@ -188,8 +202,18 @@ fn splitDelivery(authority: progress.Authority) !void {
             }
         };
         const Authority = struct {
-            pub fn verifyDelivery(_: @This(), _: anytype, _: u64, signed: source_delivery.Signed) !Digest {
+            identity: enrollment.Identity,
+            verifier: *const local.storage_db_root_signing_identity.PqPublicKey,
+
+            pub fn verifyDelivery(self: @This(), _: anytype, _: u64, signed: source_delivery.Signed) !Digest {
+                if (!self.identity.matchesClaim(signed.proof.identity)) return error.InvalidPrivateIndexClaimReceipt;
                 try signed.verify();
+                try signed.requireVerifier(self.verifier);
+                for (signed.data.parts.items) |part| {
+                    if (!self.identity.matchesClaim(part.target.proof.identity)) return error.InvalidPrivateIndexClaimReceipt;
+                    try part.target.verifyRecorded(part.rows);
+                    try part.target.requireVerifier(self.verifier);
+                }
                 return signed.commitment();
             }
             pub fn verifyConsumption(_: @This(), _: anytype, _: u64, _: jobs.Binding, _: journal.Consumed) !void {
@@ -204,9 +228,12 @@ fn splitDelivery(authority: progress.Authority) !void {
         state.receipts[1] = @splat(2);
         var key_buf: [192]u8 = undefined;
         var reader: Reader = .{ .owner_key = try publication.ownerKey(&key_buf, 13, owner.namespace.table_id, owner.ordinal), .owner_bytes = try state.encode() };
-        const signed: source_delivery.Signed = .{ .data = complete.data, .proof = try delivered[0].signed.proof.sign(root, try complete.data.digest()) };
-        var accepted = try journal.prepare(alloc, &reader, 13, .{ .signed = signed }, Authority{});
+        const signed = complete.signed(closure_proof);
+        const trusted: Authority = .{ .identity = enrolled.value.identity, .verifier = &public };
+        var accepted = try journal.prepare(alloc, &reader, 13, .{ .signed = signed }, trusted);
         defer accepted.deinit();
+        const required_version = @import("../../metadata/hybrid_proof.zig").Policy.index_publication.version();
+        try std.testing.expectEqual(required_version, try journal.SourceRecord.snapshotDecoderVersion(accepted.source_bytes.?));
         try std.testing.expectEqual(@as(usize, 1), accepted.targets.len);
         try std.testing.expectEqual(@as(usize, 3), reader.reads);
         const inventory = (try journal.TargetRecord.decode(&accepted.targets[0].bytes)).inventory;
@@ -219,17 +246,36 @@ fn splitDelivery(authority: progress.Authority) !void {
         try std.testing.expectEqual(expected, inventory.inventory_xor);
         var retained = try journal.SourceRecord.decode(alloc, accepted.source_bytes.?);
         defer retained.deinit();
+        try std.testing.expectEqual(accepted.head.accepted_root, try trusted.verifyDelivery(&reader, 13, retained.signed.value));
+        var stripped = signed;
+        stripped.closure_mldsa87 = null;
+        try std.testing.expectError(error.InvalidCatalogRecord, journal.SourceRecord.encode(alloc, accepted.head, stripped));
+        var parts = signed.data.parts.items[0..2].*;
+        parts[1].target.claim_mldsa87 = null;
+        stripped = signed;
+        stripped.data.parts.items = &parts;
+        try std.testing.expectError(error.InvalidCatalogRecord, journal.SourceRecord.encode(alloc, accepted.head, stripped));
         const record: Source.Consumption = .{ .accepted = accepted.head.accepted(), .header = view.header, .position = switch (authority) {
             .native => .{ .native = .{ .namespace = owner.namespace, .sequence = 10 } },
             .raft => .{ .raft = .{ .term = 3, .index = 10 } },
         }, .previous_digest = @splat(0) };
         try record.requireFor(binding);
-        const consumed = try journal.Consumed.fromRecord(record, try signed.proof.sign(root, try record.prefix().digest()));
+        var consumed = try journal.Consumed.fromRecord(record, try signed.proof.sign(root, try record.prefix().digest()));
+        try std.testing.expectError(error.InvalidCatalogRecord, journal.SourceRecord.completed(alloc, accepted.source_bytes.?, consumed));
+        try consumed.countersign(alloc, &pq);
+        defer alloc.free(consumed.consumption_mldsa87.?);
         try consumed.verify();
+        try consumed.requireVerifier(&public);
         const completed = try journal.SourceRecord.completed(alloc, accepted.source_bytes.?, consumed);
         defer alloc.free(completed);
+        try std.testing.expectEqual(required_version, try journal.SourceRecord.snapshotDecoderVersion(completed));
         const prefix_ = try journal.SourceRecord.peek(alloc, completed);
         try std.testing.expectEqualDeep(record.position, prefix_.completion.?.position);
+        var reopened = try journal.SourceRecord.decode(alloc, completed);
+        defer reopened.deinit();
+        try std.testing.expectEqual(accepted.head.accepted_root, try trusted.verifyDelivery(&reader, 13, reopened.signed.value));
+        try reopened.completion.?.requireVerifier(&public);
+        try std.testing.expectEqualDeep(consumed, reopened.completion.?);
         var wrong_cut = consumed;
         wrong_cut.position = if (authority == .raft) .{ .raft = .{ .term = 1, .index = 10 } } else .{ .native = .{ .namespace = owner.namespace, .sequence = 4 } };
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, wrong_cut.requireSource(binding, view.header));
