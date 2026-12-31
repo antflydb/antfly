@@ -10285,9 +10285,11 @@ and the process held 9.1 GB RSS for a 1.8 GB checkpoint.
     orders them by prompt length, and scores eight per forward,
     right-padded. M-RoPE positions are axis-major over all rows; DeepStack
     rows are in row order. Scores come back in the caller's order.
-  - The forward runs through a plan (`plan.runOnceStreamedAdopting`, since
-    the assembled rows are tensors of the wrapped backend). `gpt rerank
-    --eager` is the off arm.
+  - The forward can run through a plan (`plan.runOnceStreamedAdopting`,
+    since the assembled rows are tensors of the wrapped backend), and
+    `gpt rerank --eager` is the off arm. The plan is the default on Metal,
+    where it is faster. CUDA keeps the direct forward by default, because
+    its planned forward is still 3-5% slower (see below).
   - The server and the dev CLI score a request's image documents in one
     call.
   - Batched, unbatched, planned and eager scores are bit-identical on CUDA,
@@ -10397,7 +10399,10 @@ Milliseconds.
 - Qwen3-VL-Reranker images on CUDA:
   - Still 4-6x behind vLLM. Tower: 77 ms per 2,204-patch image. Decoder:
     about 75 ms for 633 tokens.
-  - The planned image path is 3-5% behind eager.
+  - The planned image forward is 3-5% behind eager, so eager remains
+    CUDA's image default. The plan statistics put the planned forward at
+    73.7 ms of host time for 547 nodes in 2 segments; the planned-only cost
+    has not been isolated yet.
   - Image score error is 0.025, against 0.011 for vLLM; the cause is the
     precision of the tower projections, see above.
   - LightOnOCR-3's end-to-end OCR text was not rerun after the attention
