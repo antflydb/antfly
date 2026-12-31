@@ -38,9 +38,6 @@ const session_decoder = @import("session_decoder.zig");
 const RuntimeContext = struct {
     allocator: std.mem.Allocator,
     cb: ops.ComputeBackend,
-    native_program: ?*@import("native_decoder_program.zig").Program = null,
-    native_program_attempted: bool = false,
-    native_program_decline: ?anyerror = null,
     definition: *session_decoder.Definition,
     kv_manager: runtime.kv.manager.KvManager,
     pool_id: runtime.kv.block.KvPoolId,
@@ -99,14 +96,6 @@ const RuntimeContext = struct {
         ctx.decode_runtime.configureForGptConfig(gpt_config);
         errdefer ctx.decode_runtime.deinit();
         try ctx.decode_runtime.state.ensureRecurrentStateCache(gpt_config);
-        if (cb.kind() == .native and kv_dtype == .f32) {
-            const program_context = @import("../graph/execution.zig").Context{ .allocator = allocator, .cb = &ctx.cb, .gpt_config = &ctx.definition.configuration.value, .session = session };
-            ctx.native_program_attempted = true;
-            switch (try @import("native_decoder_program.zig").Program.prepareWithTemplate(allocator, &program_context, definition.nativeTemplateSlot(source))) {
-                .prepared => |value| ctx.native_program = value,
-                .declined => |reason| ctx.native_program_decline = reason,
-            }
-        }
         return ctx;
     }
 
@@ -130,7 +119,6 @@ const RuntimeContext = struct {
         self.decode_runtime.configureForGptConfig(self.definition.configuration.value);
         self.decode_runtime.state.recurrent_state_cache = recurrent;
         self.decode_runtime.state.resetRecurrentStateCache();
-        if (self.native_program) |program| try program.afterStateReset(current);
     }
 
     pub fn deinit(self: *RuntimeContext) void {
@@ -139,17 +127,8 @@ const RuntimeContext = struct {
     pub fn deinitWithCleanup(self: *RuntimeContext, current: @import("cleanup_context.zig").Context) void {
         // The public raw outside close has no enclosing B. Create its actual
         // local owner before cleanup guards; seal only after those guards end.
-        if (self.native_program != null and current.boundary == null and current.outside_execution) {
-            var owner = @import("cleanup_owner.zig").Owner.beginOutsideCleanup() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-            defer owner.finishAfterUnlock();
-            self.deinitWithCleanup(.{ .boundary = owner.epoch() });
-            return;
-        }
         var cleanup = self.definition.beginCleanup();
         defer cleanup.deinit();
-        const program = self.native_program;
-        self.native_program = null;
-        if (program) |owned| owned.destroyWithCleanup(current);
         self.decode_runtime.deinitWithCleanup(current) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         self.kv_manager.deinit();
         self.cb.deinitWithCleanup(current);
@@ -252,37 +231,6 @@ fn supportsBackend(backend: backends.BackendType) bool {
         .native, .metal => true,
         else => false,
     };
-}
-
-/// Exact maintained runtime metadata; copied/custom tables are declined before
-/// any context cast. The owning caller excludes runtime destruction.
-pub fn authoredProgramStatistics(model: model_runtime.ModelRuntime) ?@import("native_decoder_program.zig").Program.Statistics {
-    if (model.vtable != &runtime_vtable) return null;
-    const context: *RuntimeContext = @ptrCast(@alignCast(model.ptr));
-    const program = context.native_program orelse return null;
-    return program.statistics();
-}
-
-/// Explicit nonblocking metadata query on the ACTUAL retaining Definition.
-/// A Program retains only Template, never a caller-owned TemplateSlot pointer.
-fn constructionSnapshot(context: *const RuntimeContext) @import("diagnostics.zig").NativeProgramConstruction {
-    return .{ .outcome = if (context.native_program != null) .prepared else if (context.native_program_attempted) .declined else .not_attempted, .error_name = if (context.native_program_decline) |err| @import("diagnostics.zig").Text.init(@errorName(err)) else null };
-}
-/// Explicit metadata query: actual retained Runtime constructor result, never
-/// a numerical invocation hit or a guessed reason for a coarse absence.
-pub fn authoredProgramConstruction(model: model_runtime.ModelRuntime) ?@import("diagnostics.zig").NativeProgramConstruction {
-    if (model.vtable != &runtime_vtable) return null;
-    const context: *RuntimeContext = @ptrCast(@alignCast(model.ptr));
-    if (context.cb.kind() != .native) return null;
-    return constructionSnapshot(context);
-}
-
-pub fn authoredDefinitionTemplateStatistics(model: model_runtime.ModelRuntime) ?@import("diagnostics.zig").NativeDefinitionTemplates {
-    if (model.vtable != &runtime_vtable) return null;
-    const context: *RuntimeContext = @ptrCast(@alignCast(model.ptr));
-    if (context.cb.kind() != .native) return null;
-    const value = context.definition.native_template.tryStatistics();
-    return .{ .availability = if (value != null) .sampled else .busy, .stats = value };
 }
 
 pub fn supportsSession(session: backends.Session) bool {
@@ -422,20 +370,13 @@ fn forwardLastLogits(
     if (selected) |binding| if (binding.diagnostics.isEnabled()) {
         var actual = binding.forBackend(runtime_ctx.cb);
         actual.capture_programs = true;
-        actual.native_definition_templates = null;
-        actual.native_program_construction = null;
-        if (runtime_ctx.cb.kind() == .native) {
-            actual.native_program_construction = constructionSnapshot(runtime_ctx);
-            const value = runtime_ctx.definition.native_template.tryStatistics();
-            actual.native_definition_templates = .{ .availability = if (value != null) .sampled else .busy, .stats = value };
-        }
         return @import("invocation_observation.zig").callOperation(actual, operation, forwardLastLogitsUnobserved, .{ runtime_ctx, allocator, input_ids, seq_len, query_seq_len, decode_context });
     };
     return forwardLastLogitsUnobserved(runtime_ctx, allocator, input_ids, seq_len, query_seq_len, decode_context);
 }
 fn forwardLastLogitsUnobserved(runtime_ctx: *RuntimeContext, allocator: std.mem.Allocator, input_ids: []const i64, seq_len: usize, query_seq_len: usize, decode_context: *const gpt_arch.DecodeContext) ![]f32 {
     std.debug.assert(query_seq_len == decode_context.query_sequence_len);
-    var decoder = decoder_forward.Runtime{ .native_program = runtime_ctx.native_program, .context = .{
+    var decoder = decoder_forward.Runtime{ .context = .{
         .allocator = allocator,
         .cb = &runtime_ctx.cb,
         .gpt_config = &runtime_ctx.definition.configuration.value,
@@ -549,11 +490,3 @@ test "native whole model recurrent state preserves chunked prefill decode and wa
     };
     try platform.allocator.checkAllAllocationFailures(a, Construction.run, .{&executor});
 }
-
-pub const Testing = if (@import("builtin").is_test) struct {
-    pub fn program(instance: model_runtime.ModelRuntime) ?*@import("native_decoder_program.zig").Program {
-        if (instance.vtable != &runtime_vtable) return null;
-        const context: *RuntimeContext = @ptrCast(@alignCast(instance.ptr));
-        return context.native_program;
-    }
-} else struct {};

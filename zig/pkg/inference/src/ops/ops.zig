@@ -5724,8 +5724,9 @@ pub const ComputeBackend = struct {
             self.traits().frames_are_recordings)
         device: {
             var stack: [256]i32 = undefined;
-            const narrow = if (total <= stack.len) stack[0..total] else std.heap.c_allocator.alloc(i32, total) catch break :device;
-            defer if (total > stack.len) std.heap.c_allocator.free(narrow);
+            const heap = platform.allocator.cOrFallback(platform.allocator.concurrentFallback());
+            const narrow = if (total <= stack.len) stack[0..total] else heap.alloc(i32, total) catch break :device;
+            defer if (total > stack.len) heap.free(narrow);
             for (narrow, ids) |*out, id| out.* = std.math.cast(i32, id) orelse break :device;
             const device_ids = (try self.fromInt32Shape(narrow, &.{std.math.cast(i32, total) orelse break :device})) orelse break :device;
             defer self.free(device_ids);

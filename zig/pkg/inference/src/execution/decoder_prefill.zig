@@ -1093,7 +1093,7 @@ pub const Runtime = struct {
         if (exact and ((if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(context.cb) == null else true) or context.kv_dtype != .f16 or
             model.family != .gemma or !model.usesGemma4Channels() or !fit_probe or !typed or
             request.has_draft or request.has_prompt_cache or request.capture_hidden or request.prefilled_tokens != 0 or
-            request.prompt_tokens > 32768 or !self.state.isPaged() or request.selected_kv or decoder_forward.cudaReplayLastLogitsEnabled()))
+            request.prompt_tokens > 32768 or !self.state.isPaged() or request.selected_kv or gpt_arch.cudaDecodeGraphReplayPrefersGraph(context.cb)))
             return error.UnsupportedCompactionQueryRoute;
         const cuda_greedy = !request.checkpoint and !fit_probe and
             (!request.execution_serialized or !request.scheduler_peers) and

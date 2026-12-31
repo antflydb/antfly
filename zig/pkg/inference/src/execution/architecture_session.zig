@@ -4305,11 +4305,11 @@ fn eagerResidentRunForPublication(ptr: *anyopaque, inputs: []const Tensor, alloc
     return archRunIncrementalEncoderResident(self, inputs, allocator, control, epoch);
 }
 
-fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, publication_epoch: ?*const @import("retirement_sink.zig").Epoch) !?ResidentOutputs {
-    if (std.meta.activeTag(self.arch_config) != .whisper or inputs.len != 1) return null;
-    const first = inputs[0];
-    if (first.dtype != .f32 or !std.mem.eql(u8, first.name, "input_features")) return null;
-    const config = self.arch_config.whisper;
+/// Whisper encoder features (`input_features`, F32 `[batch, mels, frames]`)
+/// checked against the model: the encoder's mel shape and the rows per clip
+/// it produces.
+const WhisperEncoderInput = struct { mel_shape: [3]i32, rows: usize };
+fn whisperEncoderInput(config: whisper_arch.Config, first: Tensor) !WhisperEncoderInput {
     if (first.shape.len != 3 or first.shape[0] <= 0 or first.shape[1] != config.num_mel_bins or first.shape[2] <= 0 or !first.isAlignedFor(f32)) return error.InvalidInputShape;
     const batch = std.math.cast(usize, first.shape[0]) orelse return error.ResourceLimitExceeded;
     const frames = std.math.cast(usize, first.shape[2]) orelse return error.ResourceLimitExceeded;
@@ -4318,7 +4318,38 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
     const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
     if (first.data.len != bytes) return error.InvalidInputShape;
     const mel_shape = [_]i32{ std.math.cast(i32, batch) orelse return error.ResourceLimitExceeded, std.math.cast(i32, config.num_mel_bins) orelse return error.ResourceLimitExceeded, std.math.cast(i32, frames) orelse return error.ResourceLimitExceeded };
-    const rows = (std.math.add(usize, frames, 1) catch return error.ResourceLimitExceeded) / 2;
+    return .{ .mel_shape = mel_shape, .rows = (std.math.add(usize, frames, 1) catch return error.ResourceLimitExceeded) / 2 };
+}
+
+fn isWhisperEncoderInput(first: Tensor) bool {
+    return first.dtype == .f32 and std.mem.eql(u8, first.name, "input_features");
+}
+
+/// The raw session forward of Whisper's encoder (host `last_hidden_state`)
+/// through the same plan as the resident encoder output, on the request's
+/// backend.
+fn archRunWhisperEncoderHost(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, first: Tensor) ![]Tensor {
+    const config = self.arch_config.whisper;
+    const input = try whisperEncoderInput(config, first);
+    const encoded = (try whisper_arch.plannedEncoder(cb, try planCache(self), allocator, config, first.asFloat32(), input.mel_shape)) orelse return error.PlanUnsupportedOp;
+    defer cb.free(encoded);
+    const shape = [_]i64{ first.shape[0], std.math.cast(i64, input.rows) orelse return error.ResourceLimitExceeded, config.d_model };
+    const result = try allocator.alloc(Tensor, 1);
+    errdefer allocator.free(result);
+    const hidden = try cb.toFloat32(encoded, allocator);
+    errdefer allocator.free(hidden);
+    result[0] = try Tensor.initFloat32Owned(allocator, "last_hidden_state", &shape, hidden);
+    return result;
+}
+
+fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, publication_epoch: ?*const @import("retirement_sink.zig").Epoch) !?ResidentOutputs {
+    if (std.meta.activeTag(self.arch_config) != .whisper or inputs.len != 1) return null;
+    const first = inputs[0];
+    if (!isWhisperEncoderInput(first)) return null;
+    const config = self.arch_config.whisper;
+    const input = try whisperEncoderInput(config, first);
+    const mel_shape = input.mel_shape;
+    const rows = input.rows;
     var cleanup = if (self.backend_type == .metal and publication_epoch == null)
         try @import("cleanup_owner.zig").Owner.beginResidentModel(.metal, &self.model_lifetime)
     else
@@ -4333,7 +4364,7 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
         if (!try cb.bindCleanupEpoch(epoch)) return error.BackendOperationCleanupUnavailable;
     }
     if (control) |active| try active.check();
-    const encoded = (try plannedWhisperEncoder(self, cb, allocator, config, first.asFloat32(), mel_shape)) orelse return error.PlanUnsupportedOp;
+    const encoded = (try whisper_arch.plannedEncoder(cb, try planCache(self), allocator, config, first.asFloat32(), mel_shape)) orelse return error.PlanUnsupportedOp;
     defer cb.free(encoded);
     const hidden = try cb.primReshape(encoded, &.{ first.shape[0], std.math.cast(i64, rows) orelse return error.ResourceLimitExceeded, config.d_model });
     errdefer cb.free(hidden);
@@ -8595,47 +8626,6 @@ fn runDeciderReadout(
     return result;
 }
 
-/// Whisper's encoder through a plan kept between requests (one per input
-/// shape), its output detached back to `cb`: the forward is ComputeBackend
-/// ops end to end, so any backend can take the plan. The features are
-/// uploaded before the forward and are its one per-request input, so a
-/// backend that relaunches recorded frames (CUDA) replays the whole encoder
-/// over a new clip without running its calls. It is the only encoder route
-/// on every backend (Native, Metal, CUDA). Null when the forward needs an
-/// entry plans cannot represent.
-fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, config: whisper_arch.Config, mel: []const f32, shape: [3]i32) !?ops.CT {
-    const cache = try planCache(self);
-    const Forward = struct {
-        allocator: std.mem.Allocator,
-        config: whisper_arch.Config,
-        features: ops.CT,
-        positions: ?ops.CT,
-        shape: [3]i32,
-
-        pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
-            if (f.positions) |ids| return whisper_arch.encoderForwardTensorPositioned(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]), ids);
-            return whisper_arch.encoderForwardTensor(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]));
-        }
-    };
-    const features = try cb.fromFloat32Shape(mel, &shape);
-    defer cb.free(features);
-    // The position ids go up here too, so the forward holds no upload.
-    const positions = try whisper_arch.encoderPositionIds(cb, allocator, config, @intCast(shape[0]), @intCast(shape[2]));
-    defer if (positions) |ids| cb.free(ids);
-    const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
-    const forward = Forward{ .allocator = allocator, .config = config, .features = features, .positions = positions, .shape = shape };
-    const replay_inputs = [2]ops.CT{ features, positions orelse features };
-    // The options `runDetached(.hidden)` gives a converted architecture:
-    // regions hidden, so the backend's rewrites fuse the forward (Metal's
-    // planned encoder is 52 against 189 ms on small without them), and the
-    // eager forward's row kernels.
-    var options = plan_mod.convertedOptionsFor(cb);
-    // The features are a new tensor each request: named by first use.
-    options.adopt_foreign = true;
-    options.foreign_by_order = true;
-    return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = replay_inputs[0..if (positions != null) 2 else 1], .host = 0 });
-}
-
 /// A Decider decoder forward through a plan kept between requests
 /// (one per input shape): every call is a backend op, the plan defers them
 /// into segments and replays a shape's device allocations from its arena
@@ -9329,6 +9319,8 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         return result;
     }
 
+    if (self.arch_config == .whisper and inputs.len != 0 and isWhisperEncoderInput(inputs[0]))
+        return archRunWhisperEncoderHost(self, &cb, allocator, inputs[0]);
     if (self.memorilla_profile) |profile| {
         if (memorilla_qualification.role(profile) == .encoder)
             return try runPlannedDispatch(self, &cb, allocator, inputs, control, false) orelse error.PlanUnsupportedOp;
@@ -9960,33 +9952,9 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             if (inputs.len < 1) return error.MissingInputs;
             const first = inputs[0];
 
-            if (first.dtype == .f32 and std.mem.eql(u8, first.name, "input_features")) {
-                if (first.shape.len != 3) return error.InvalidInputShape;
-                const batch: usize = @intCast(first.shape[0]);
-                const n_mels: usize = @intCast(first.shape[1]);
-                const time_steps: usize = @intCast(first.shape[2]);
-                if (n_mels != cfg.num_mel_bins) return error.InvalidInputShape;
-
-                const mel_shape = [_]i32{
-                    @intCast(batch),
-                    @intCast(n_mels),
-                    @intCast(time_steps),
-                };
-                const mel_ct = try cb.fromFloat32Shape(first.asFloat32(), &mel_shape);
-                defer cb.free(mel_ct);
-
-                const hidden = try whisper_arch.encoderForward(cb, allocator, cfg, mel_ct, batch, time_steps);
-                defer allocator.free(hidden);
-
-                const enc_seq = (time_steps + 2 * 1 - 3) / 2 + 1;
-                const shape = [_]i64{ @intCast(batch), @intCast(enc_seq), @intCast(cfg.d_model) };
-                var output_tensor = try Tensor.initFloat32(allocator, "last_hidden_state", &shape, hidden);
-                errdefer output_tensor.deinit();
-
-                const result = try allocator.alloc(Tensor, 1);
-                result[0] = output_tensor;
-                return result;
-            }
+            // `archRunImplWithContext` runs the encoder through its plan
+            // (`archRunWhisperEncoderHost`) before any dispatch.
+            if (isWhisperEncoderInput(first)) return error.PlanUnsupportedOp;
 
             if (inputs.len < 2) return error.MissingInputs;
             const input_ids_tensor = first;
@@ -12693,6 +12661,34 @@ test "native incremental same-session receiver owns private compute and keeps ze
     const logits = try decoder.step(&.{0});
     defer a.free(logits);
     try std.testing.expectEqual(@as(usize, 4), logits.len);
+}
+
+test "Whisper host encoder output runs the resident encoder's plan and matches it bit for bit" {
+    try built.skipUnlessPayload(.whisper);
+    const a = std.testing.allocator;
+    const session = try IncrementalFixture.session(a);
+    defer session.close();
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    var features = [_]Tensor{try IncrementalFixture.features(a)};
+    defer features[0].deinit();
+    var outputs = (try session.runResident(&features, a)).?;
+    defer outputs.deinit();
+    const want = try outputs.backend.toFloat32(outputs.outputs[0], a);
+    defer a.free(want);
+    const cache = self.plan_cache orelse return error.TestUnexpectedResult;
+    for (0..2) |_| {
+        const hits = cache.stats.hits;
+        const host = try session.run(&features, a);
+        defer a.free(host);
+        defer for (host) |*tensor| tensor.deinit();
+        // The resident request's plan, checked out again: no other route.
+        try std.testing.expectEqual(hits + 1, cache.stats.hits);
+        try std.testing.expectEqual(@as(usize, 1), host.len);
+        try std.testing.expectEqualStrings("last_hidden_state", host[0].name);
+        try std.testing.expectEqualSlices(i64, &.{ 1, 2, whisper_fixture.config.d_model }, host[0].shape);
+        try std.testing.expectEqual(want.len, host[0].asFloat32().len);
+        for (want, host[0].asFloat32()) |x, y| try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
 }
 
 test "native incremental host receiver retains model through actual KV steps after Session close" {
@@ -19558,393 +19554,6 @@ test "CUDA allocation architecture close keeps exact Model resources on strict t
 
 // The authored route uses the actual canonical Session/Model/FIFO and Native
 // receiver, with complete resident weights; no callback or Model stand-in.
-test "native authored Source exact additive cap current B host ownership and cancellation" {
-    try nativeAuthoredSourceCase(@import("native_decoder_program.zig").Testing.config());
-}
-
-fn nativeAuthoredSourceCase(cfg: gpt_arch.Config) !void {
-    return nativeAuthoredSourceStorageCase(cfg, false);
-}
-fn nativeAuthoredSourceStorageCase(cfg: gpt_arch.Config, packed_singles: bool) !void {
-    return nativeAuthoredSourceProjectionCase(cfg, packed_singles, false);
-}
-fn nativeAuthoredSourceProjectionCase(cfg: gpt_arch.Config, packed_singles: bool, packed_pairs: bool) !void {
-    return nativeAuthoredSourceMatrixCase(cfg, packed_singles, packed_pairs, false);
-}
-fn nativeAuthoredSourceMatrixCase(cfg: gpt_arch.Config, packed_singles: bool, packed_pairs: bool, packed_rows: bool) !void {
-    return nativeAuthoredSourceObservedCase(cfg, packed_singles, packed_pairs, packed_rows, false);
-}
-fn nativeAuthoredSourceObservedCase(cfg: gpt_arch.Config, packed_singles: bool, packed_pairs: bool, packed_rows: bool, observed: bool) !void {
-    return nativeAuthoredSourceFormatCase(cfg, packed_singles, packed_pairs, packed_rows, observed, .q4q5);
-}
-fn nativeAuthoredSourceFormatCase(cfg: gpt_arch.Config, packed_singles: bool, packed_pairs: bool, packed_rows: bool, observed: bool, mode: @import("native_decoder_program.zig").Testing.MatrixFixture) !void {
-    try built.skipUnlessPayload(.gpt);
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const authored = @import("native_decoder_program.zig");
-    const a = std.testing.allocator;
-    const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
-    defer domain.release();
-    defer std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, domain.controller.snapshot()) catch @panic("authored source quota leak");
-    var weights = if (cfg.fingerprint() == authored.Testing.config().fingerprint()) try authored.Testing.init(a) else try authored.Testing.expanded(a, cfg);
-    var weights_owned = true;
-    defer if (weights_owned) weights.data.deinitOwned();
-    if (mode != .q4q5) try weights.quantizeResidentFixture(a, mode) else if (packed_rows) try weights.quantizeAllMatrices(a) else if (packed_pairs) try weights.quantizeProjections(a) else if (packed_singles) try weights.quantizeSingles(a, cfg, false);
-    const owner = try a.create(ArchSession);
-    owner.* = .{ .allocator = a, .arch_config = .{ .gpt = cfg }, .backend_type = .native, .backend_data = .{ .native = weights.data } };
-    owner.model_lifetime.prepareFinalResources() catch |err| {
-        a.destroy(owner);
-        return err;
-    };
-    weights_owned = false;
-    var session = archSessionHandle(owner);
-    defer session.close();
-    var native_diagnostics = @import("diagnostics.zig").Diagnostics{};
-    if (observed) {
-        session.invocation_diagnostics = .{ .diagnostics = &native_diagnostics, .model_allocator = a };
-        try std.testing.expect(session.invocation_diagnostics.?.configure(true));
-    }
-    session.model_lifetime.?.admission_domain = domain.pin();
-    try session.installOwnedExecutionGate(a);
-    var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
-    session.cohort_scheduler = &scheduler;
-    session.run_admission = .{ .controller = &domain.controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 64 * 1024 * 1024 }, .static_workspace_bytes = 0, .check_live_memory = false };
-    var receiving = try getComputeBackendWithControl(session, a, .{ .native_call_policy = .in_process });
-    defer receiving.deinit();
-    const cb = &receiving.backend;
-    if (packed_singles) try authored.Testing.prepareSingles(cb, &owner.backend_data.native);
-    var context = @import("../graph/execution.zig").Context{ .allocator = a, .cb = cb, .gpt_config = &cfg, .session = session };
-    const program = if (packed_singles) try authored.Testing.requirePackedProgram(a, &context) else (try authored.Program.tryCreate(a, &context)) orelse return error.MissingAuthoredNativeProgram;
-    var program_owned = true;
-    defer if (program_owned) program.destroyWithCleanup(.{ .outside_execution = true });
-    var manager = runtime.kv.manager.KvManager.init(a);
-    defer manager.deinit();
-    const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 4, .num_kv_heads = @intCast(cfg.effectiveKVHeads()), .head_dim = @intCast(cfg.headDim()), .num_layers_packed = @intCast(cfg.num_hidden_layers) });
-    var state = @import("decode_state_runtime.zig").NativeDecodeState.initPaged(a, &manager, pool, null);
-    defer state.deinit();
-    var logical = @import("decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&state);
-    try logical.appendPrefillChunk(1);
-    var decode = logical.makeDecodeContext(1, 1);
-    var input = try Tensor.initInt64(a, "input_ids", &.{ 1, 1 }, &.{2});
-    defer input.deinit();
-    var call = try program.beginCall(&.{2}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-    defer call.close(.{ .outside_execution = true });
-    var requests = @import("prepared_storage_admission.zig").Builder{ .allocator = a };
-    defer requests.deinit();
-    try call.collectRequirements(&requests, .{ .controller = &domain.controller, .backend_class = .cpu });
-    var exact = (try session.run_admission.?.planRequest(try session.planRun(&.{input}, null), session.outputInfo())).required;
-    for (requests.items()) |request| exact.host_scratch_bytes += request.bytes;
-    var source: @import("../backends/session.zig").PreparedSource = .{};
-    defer source.deinit();
-    const host_peak = exact.host_weight_bytes + exact.host_kv_bytes + exact.host_scratch_bytes;
-    session.run_admission.?.limits.host_limit_bytes = host_peak - 1;
-    try std.testing.expectError(error.ResourceLimitExceeded, call.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process }));
-    try std.testing.expectEqual(@as(u64, 0), program.calls);
-    try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, domain.controller.snapshot());
-    source = .{}; // Failed constructor was fully retired; start a new final-address owner.
-    session.run_admission.?.limits.host_limit_bytes = host_peak;
-    try call.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process });
-    var reference = @import("decode_state_runtime.zig").NativeDecodeState.initPaged(a, &manager, pool, null);
-    defer reference.deinit();
-    var reference_logical = @import("decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&reference);
-    try reference_logical.appendPrefillChunk(1);
-    const reference_decode = reference_logical.makeDecodeContext(1, 1);
-    const expected = try gpt_arch.forward(cb, a, cfg, &.{2}, 1, 1, &reference_decode);
-    defer a.free(expected);
-    const actual_b = source.epoch().?;
-    var foreign = try @import("cleanup_owner.zig").Owner.beginOutsideCleanup();
-    defer foreign.finishAfterUnlock();
-    try source.enter();
-    try std.testing.expect(!session.execution_gate.?.tryLock());
-    try std.testing.expectError(error.MissingCurrentCleanupEpoch, call.runWithSource(&source, cb, &decode, .{}));
-    try std.testing.expectError(error.NativeProgramCleanupChanged, call.runWithSource(&source, cb, &decode, .{ .boundary = foreign.epoch() }));
-    try std.testing.expectEqual(@as(u64, 0), program.calls);
-    try call.runWithSource(&source, cb, &decode, .{ .boundary = actual_b });
-    if (observed) {
-        const report = native_diagnostics.snapshot().?.report.?;
-        try std.testing.expect(report.authored_native_programs.?.count > 0);
-        try std.testing.expectEqual(@as(u64, 1), report.authored_native_programs.?.records[0].returns);
-        try std.testing.expect(report.native_definition_templates == null);
-        const bank = report.authored_native_program_bank orelse return error.MissingNativeProgramBank;
-        try std.testing.expectEqual(call.frame.?.stats.allocations, bank.frame_allocations);
-        try std.testing.expectEqual(call.frame.?.stats.allocated_bytes, bank.frame_requested_allocation_bytes);
-        try std.testing.expectEqual(call.frame.?.stats.reused_allocations, bank.frame_reuse_accesses);
-        try std.testing.expectEqualDeep(call.frame.?.pool.accounting.?.snapshot(), bank.owned_ledger.?);
-        try std.testing.expectEqualDeep(bank.owned_ledger.?.activation, report.program_activations.?);
-        try std.testing.expectEqualDeep(bank.owned_ledger.?.workspace, report.program_workspace.?);
-    } else try std.testing.expect(native_diagnostics.snapshot() == null);
-    const source_bank_copy = if (observed) native_diagnostics.snapshot().?.report.?.authored_native_program_bank else null;
-    const pointer = call.output.?.ptr;
-    const values = try call.takeOutput();
-    var output = Tensor.initFloat32Owned(a, "logits", &.{ 1, @intCast(cfg.vocab_size) }, values) catch |err| {
-        a.free(values);
-        return err;
-    };
-    var output_owned = true;
-    errdefer if (output_owned) output.deinit();
-    call.close(.{ .boundary = source.epoch() });
-    source.finishInputLifetime();
-    source.leaveExecution();
-    const outputs = try a.alloc(Tensor, 1);
-    outputs[0] = output;
-    output_owned = false;
-    var outputs_live = true;
-    defer if (outputs_live) {
-        outputs[0].deinit();
-        a.free(outputs);
-    };
-    const attached = try source.attachSynchronousHost(outputs);
-    source.deinit();
-    try std.testing.expect(attached[0].data.ptr == @as([*]u8, @ptrCast(pointer)));
-    for (attached[0].asFloat32()) |value| try std.testing.expect(std.math.isFinite(value));
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), attached[0].data);
-    try std.testing.expect(domain.controller.snapshot().host_scratch_bytes >= values.len * 4);
-    attached[0].deinit();
-    a.free(attached);
-    outputs_live = false;
-    try std.testing.expect(program.assigned_operations > 0);
-    var warm = try program.beginCall(&.{2}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-    defer warm.close(.{ .outside_execution = true });
-    try std.testing.expect(warm.claim != null);
-    var warm_requests = @import("prepared_storage_admission.zig").Builder{ .allocator = a };
-    defer warm_requests.deinit();
-    try warm.collectRequirements(&warm_requests, .{ .controller = &domain.controller, .backend_class = .cpu });
-    try std.testing.expectEqual(@as(usize, 0), warm_requests.items().len);
-    const original = (try session.run_admission.?.planRequest(try session.planRun(&.{input}, null), session.outputInfo())).required;
-    const warm_peak = (try original.merge(try warm.claim.?.ownedDemand(.{ .controller = &domain.controller, .backend_class = .cpu }))).hostTotalBytes();
-    source = .{};
-    session.run_admission.?.limits.host_limit_bytes = warm_peak - 1;
-    try std.testing.expectError(error.ResourceLimitExceeded, warm.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process }));
-    session.run_admission.?.limits.host_limit_bytes = warm_peak;
-    try warm.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process });
-    try source.enter();
-    try warm.runWithSource(&source, cb, &decode, .{ .boundary = source.epoch() });
-    const warm_values = try warm.takeOutput();
-    warm.close(.{ .boundary = source.epoch() });
-    source.finishInputLifetime();
-    source.leaveExecution();
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(warm_values));
-    a.free(warm_values); // Payload dies outside gates before its Source floor.
-    source.deinit();
-    // Cancellation is observed before selecting Model; a healthy peer can
-    // still enter the same actual FIFO afterwards. No numerical retry occurs.
-    const Cancel = struct {
-        fn check(_: ?*anyopaque) !void {
-            return error.Cancelled;
-        }
-    };
-    source = .{};
-    var cancelled = try program.beginCall(&.{2}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-    defer cancelled.close(.{ .outside_execution = true });
-    try std.testing.expectError(error.Cancelled, cancelled.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process, .check_fn = Cancel.check }));
-    try std.testing.expectEqual(@as(u64, 2), program.calls);
-    cancelled.close(.{ .outside_execution = true });
-    source.deinit();
-    // A prepared bank may outlive its Source metadata, but that sealed Source
-    // epoch cannot authorize a later public Call.run or trigger a stale cap read.
-    source = .{};
-    var stale = try program.beginCall(&.{2}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-    defer stale.close(.{ .outside_execution = true });
-    try stale.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process });
-    var sealed_b = try source.epoch().?.retain();
-    defer sealed_b.release();
-    source.deinit();
-    try std.testing.expect(try sealed_b.isSealed());
-    try std.testing.expectError(error.RetirementEpochSealed, stale.run(cb, cfg, &decode, .{ .boundary = &sealed_b }));
-    try std.testing.expect(!stale.ran);
-    try std.testing.expectEqual(@as(u64, 2), program.calls);
-    stale.close(.{ .boundary = foreign.epoch() });
-    // The admitted Source path advances its own authoritative four-token
-    // pages with a fresh Source/B for each token; this is not repeated token-1
-    // comparison on an unchanged table.
-    if (cfg.family == .llama) for (2..7) |count| {
-        _ = try logical.appendGeneratedToken();
-        _ = try reference_logical.appendGeneratedToken();
-        decode = logical.makeDecodeContext(count, 1);
-        const ref_decode = reference_logical.makeDecodeContext(count, 1);
-        const token: i64 = @intCast(count + 1);
-        const ref_values = try gpt_arch.forward(cb, a, cfg, &.{token}, 1, count, &ref_decode);
-        defer a.free(ref_values);
-        var next_input = try Tensor.initInt64(a, "input_ids", &.{ 1, 1 }, &.{token});
-        defer next_input.deinit();
-        var step_source: @import("../backends/session.zig").PreparedSource = .{};
-        defer step_source.deinit();
-        var step_call = try program.beginCall(&.{token}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-        defer step_call.close(.{ .outside_execution = true });
-        try step_call.prepareSourceInto(&step_source, session, &.{next_input}, a, .{ .native_call_policy = .in_process });
-        try step_source.enter();
-        // An error must still close actual SDK/Frame state before unlocking B.
-        var step_entered = true;
-        defer if (step_entered) {
-            step_call.close(.{ .boundary = step_source.epoch() });
-            step_source.finishInputLifetime();
-            step_source.leaveExecution();
-        };
-        try step_call.runWithSource(&step_source, cb, &decode, .{ .boundary = step_source.epoch() });
-        const step_values = try step_call.takeOutput();
-        step_call.close(.{ .boundary = step_source.epoch() });
-        step_source.finishInputLifetime();
-        step_source.leaveExecution();
-        step_entered = false;
-        defer a.free(step_values);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_values), std.mem.sliceAsBytes(step_values));
-    };
-    const completed_source_calls = program.calls;
-    // Exercise the real createRuntime -> forwardLastLogits installed caller.
-    // This API retains its existing explicit raw allocator contract; it is not
-    // evidence of a registered Native compiled serving provider.
-    var raw = session;
-    raw.run_admission = null;
-    const live = @import("live_model_executor.zig");
-    var executor = try live.createModelExecutor(a, raw, cfg, .f32, null);
-    defer executor.deinit();
-    var decoder = try executor.createRuntime(a);
-    defer decoder.deinit();
-    if (observed) {
-        const before_templates = live.authoredDefinitionTemplateStatistics(decoder).?;
-        try std.testing.expect(before_templates.availability == .sampled);
-        try std.testing.expectEqual(@as(u64, 1), before_templates.stats.?.builds);
-        var peer_runtime = try executor.createRuntime(a);
-        defer peer_runtime.deinit();
-        const after_templates = live.authoredDefinitionTemplateStatistics(decoder).?;
-        try std.testing.expectEqual(before_templates.stats.?.hits + 1, after_templates.stats.?.hits);
-    }
-    try std.testing.expectEqual(@as(u64, 0), live.authoredProgramStatistics(decoder).?.calls);
-    var first = try decoder.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    defer first.deinit(a);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(try first.hostLogits(a)));
-    var next = try decoder.decode(a, .{ .token_id = 3, .position = 1 });
-    defer next.deinit(a);
-    // The public Runtime owns sixteen-token pages. Cross that independent
-    // physical boundary too, using a new original-GPT reference sequence.
-    if (cfg.family == .llama) {
-        var runtime_reference = @import("decode_state_runtime.zig").NativeDecodeState.initPaged(a, &manager, pool, null);
-        defer runtime_reference.deinit();
-        var runtime_logical = @import("decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&runtime_reference);
-        try runtime_logical.appendPrefillChunk(1);
-        var ref_decode = runtime_logical.makeDecodeContext(1, 1);
-        const seed = try gpt_arch.forward(cb, a, cfg, &.{2}, 1, 1, &ref_decode);
-        a.free(seed);
-        for (1..18) |position| {
-            _ = try runtime_logical.appendGeneratedToken();
-            ref_decode = runtime_logical.makeDecodeContext(position + 1, 1);
-            const token: i64 = @intCast(position + 2);
-            const ref_values = try gpt_arch.forward(cb, a, cfg, &.{token}, 1, position + 1, &ref_decode);
-            defer a.free(ref_values);
-            if (position == 1) {
-                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_values), std.mem.sliceAsBytes(try next.hostLogits(a)));
-            } else {
-                var step_result = try decoder.decode(a, .{ .token_id = @intCast(token), .position = position });
-                defer step_result.deinit(a);
-                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_values), std.mem.sliceAsBytes(try step_result.hostLogits(a)));
-            }
-        }
-    }
-    if (observed) {
-        const snapshot = native_diagnostics.snapshot() orelse return error.MissingActualNativeReport;
-        const report = snapshot.report orelse return error.MissingActualNativeReport;
-        try std.testing.expect(report.authored_native_programs.?.count > 0);
-        const lifetime = report.native_definition_templates orelse return error.MissingDefinitionLifetimeStatistics;
-        try std.testing.expect(lifetime.availability == .sampled and lifetime.stats.?.builds == 1 and lifetime.stats.?.hits >= 1);
-        try std.testing.expectEqualStrings("retained_definition_lifetime_successful_constructor_publications", @tagName(lifetime.scope));
-        const bank = report.authored_native_program_bank orelse return error.MissingNativeProgramBank;
-        try std.testing.expect(bank.owned_ledger.?.total.requested_live_bytes > 0);
-        try std.testing.expect(bank.owned_ledger.?.total.requested_peak_bytes >= bank.owned_ledger.?.total.requested_live_bytes);
-        try std.testing.expectEqualDeep(bank.owned_ledger.?.activation, report.program_activations.?);
-        try std.testing.expectEqual(bank.frame_reuse_accesses, report.program_storage_reuse_hits.?);
-        try std.testing.expectEqualStrings("latest_entered_native_call_acquire_prepare_run", @tagName(report.program_storage_counter_scope));
-    }
-    const public_bank_copy = if (observed) native_diagnostics.snapshot().?.report.?.authored_native_program_bank else null;
-    const before_reset = live.authoredProgramStatistics(decoder).?;
-    try std.testing.expectEqual(@as(u64, if (cfg.family == .llama) 18 else 2), before_reset.calls);
-    try std.testing.expect(before_reset.assigned_operations > 0 and before_reset.physical_frames == 1);
-    try decoder.reset();
-    var reset = try decoder.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    defer reset.deinit(a);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(try reset.hostLogits(a)));
-    try std.testing.expectEqual(before_reset.calls + 1, live.authoredProgramStatistics(decoder).?.calls);
-    try decoder.reset();
-    var fallback = try decoder.prefill(a, .{ .input_ids = &.{ 2, 3 }, .seq_len = 2, .query_seq_len = 2, .attention_mode = .paged_prefill });
-    defer fallback.deinit(a);
-    try std.testing.expectEqual(@as(usize, cfg.vocab_size), (try fallback.hostLogits(a)).len);
-    try std.testing.expectEqual(before_reset.calls + 1, live.authoredProgramStatistics(decoder).?.calls);
-    if (observed) {
-        const report = native_diagnostics.snapshot().?.report.?;
-        try std.testing.expectEqual(@as(u64, 1), report.authored_native_programs.?.fallback_unsupported_call);
-        try std.testing.expectEqual(@as(u8, 0), report.authored_native_programs.?.count);
-        try std.testing.expect(report.authored_native_program_bank == null);
-        try std.testing.expect(report.native_definition_templates != null);
-        // Subsequent reset/legacy publication cannot mutate a detached copy
-        // of the preceding real Runtime Call's sampled bank.
-        try std.testing.expect(public_bank_copy.?.owned_ledger.?.total.requested_live_bytes > 0);
-    }
-    // Native host BF16 is not implemented by the original KvPool. The public
-    // Runtime must retain that original refusal, without installing143.
-    if (cfg.hidden_size == 8) {
-        var unsupported_executor = try live.createModelExecutor(a, raw, cfg, .bf16, null);
-        defer unsupported_executor.deinit();
-        var unsupported_runtime = try unsupported_executor.createRuntime(a);
-        defer unsupported_runtime.deinit();
-        try std.testing.expectEqual(@as(?@import("native_decoder_program.zig").Program.Statistics, null), live.authoredProgramStatistics(unsupported_runtime));
-        try std.testing.expectError(error.UnsupportedKvDType, unsupported_runtime.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill }));
-    }
-    // The maintained replacement API frees the original named payload. A
-    // prepared Call must reject that change before dereferencing cached data.
-    source = .{};
-    var changed = try program.beginCall(&.{2}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-    defer changed.close(.{ .outside_execution = true });
-    try changed.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process });
-    // Packed Q/K/V has no dense tensor payload. Replace the real final-norm
-    // F32 source instead so this remains a same-topology pointer-change test.
-    const changed_name = if (packed_pairs) "model.norm.weight" else "model.layers.0.self_attn.q_proj.weight";
-    const old_tensor = &owner.backend_data.native.resident_weights.getPtr(changed_name).?.tensor;
-    try std.testing.expect(old_tensor.dtype == .f32 and old_tensor.data.len > 0);
-    var replacement = try Tensor.initFloat32(a, changed_name, old_tensor.shape, old_tensor.asFloat32());
-    replaceBlasResidentWeight(session, changed_name, .{ .tensor = replacement }) catch |err| {
-        replacement.deinit();
-        return err;
-    };
-    try source.enter();
-    try std.testing.expectError(error.AuthoredResidentWeightChanged, changed.runWithSource(&source, cb, &decode, .{ .boundary = source.epoch() }));
-    try std.testing.expect(!changed.ran);
-    try std.testing.expectEqual(completed_source_calls, program.calls);
-    changed.close(.{ .boundary = source.epoch() });
-    source.finishInputLifetime();
-    source.leaveExecution();
-    source.deinit();
-    // Old Source A is sealed. Retire genuine managed banks while another
-    // actual Model/current-B scope is held; payload death alone cannot refund.
-    const charged = domain.controller.snapshot().host_scratch_bytes;
-    try std.testing.expect(charged > 0);
-    var retire_waiter = @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter{};
-    try session.enterExecutionCohort(session.execution_gate, .{}, &retire_waiter);
-    program_owned = false;
-    program.destroyWithCleanup(.{ .boundary = foreign.epoch() });
-    try std.testing.expectEqual(charged, domain.controller.snapshot().host_scratch_bytes);
-    session.leaveExecutionCohort(session.execution_gate, &retire_waiter);
-    foreign.finishAfterUnlock();
-    try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, domain.controller.snapshot());
-    // The sampled Source ledger is an immutable value. Its producer's Frame
-    // and physical banks have actually died under the later B above.
-    if (source_bank_copy) |bank| {
-        try std.testing.expect(bank.owned_ledger.?.total.requested_live_bytes > 0);
-        try std.testing.expect(bank.owned_ledger.?.total.requested_peak_bytes >= bank.owned_ledger.?.total.requested_live_bytes);
-    }
-}
-
-test "native authored larger layered public Runtime and Source retain exact admission and original parity" {
-    for ([_]u32{ 128, 256 }) |hidden| {
-        var cfg = @import("native_decoder_program.zig").Testing.config();
-        cfg.hidden_size = hidden;
-        cfg.intermediate_size = hidden * 2;
-        cfg.vocab_size = 128;
-        cfg.num_hidden_layers = if (hidden == 128) 2 else 4;
-        cfg.num_attention_heads = 8;
-        cfg.num_key_value_heads = 2;
-        cfg.attention_head_dim = 32;
-        try nativeAuthoredSourceCase(cfg);
-    }
-}
-
 fn nativeGroupedEncoderCheckpointCase(comptime kind: @import("../gguf/tensor_types.zig").KnownTensorType, comptime peer_winner: bool, comptime preexisting_raw: bool) !void {
     try built.skipUnlessPayload(.deberta);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
@@ -21240,171 +20849,6 @@ test "canonical Native dense Source refuses peer-cleared grouped selection befor
     try nativeDenseEncoderCheckpointCase(false, 32 * 1024 * 1024, false, false, true);
 }
 
-test "native authored parsed Llama actual Source and public Runtime exact cap current B and original parity" {
-    for ([_]u32{ 128, 256 }) |hidden| {
-        const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaConfig(std.testing.allocator, hidden, if (hidden == 128) 2 else 4, hidden == 256);
-        try nativeAuthoredSourceCase(cfg);
-    }
-}
-
-test "native authored trace missing q k norm queries refuse maintained insertion before Source KV or output mutation" {
-    try built.skipUnlessPayload(.gpt);
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const authored = @import("native_decoder_program.zig");
-    const a = std.testing.allocator;
-    const cfg = authored.Testing.config();
-    const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
-    defer domain.release();
-    defer std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, domain.controller.snapshot()) catch @panic("query witness quota leak");
-    var weights = try authored.Testing.initWithoutQkNorms(a);
-    var weights_owned = true;
-    defer if (weights_owned) weights.data.deinitOwned();
-    const owner = try a.create(ArchSession);
-    owner.* = .{ .allocator = a, .arch_config = .{ .gpt = cfg }, .backend_type = .native, .backend_data = .{ .native = weights.data } };
-    owner.model_lifetime.prepareFinalResources() catch |err| {
-        a.destroy(owner);
-        return err;
-    };
-    weights_owned = false;
-    var session = archSessionHandle(owner);
-    defer session.close();
-    session.model_lifetime.?.admission_domain = domain.pin();
-    try session.installOwnedExecutionGate(a);
-    var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
-    session.cohort_scheduler = &scheduler;
-    session.run_admission = .{ .controller = &domain.controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 64 * 1024 * 1024 }, .static_workspace_bytes = 0, .check_live_memory = false };
-    var receiving = try getComputeBackendWithControl(session, a, .{ .native_call_policy = .in_process });
-    defer receiving.deinit();
-    const cb = &receiving.backend;
-    const context = @import("../graph/execution.zig").Context{ .allocator = a, .cb = cb, .gpt_config = &cfg, .session = session };
-    const program = (try authored.Program.tryCreate(a, &context)) orelse return error.MissingAuthoredNativeProgram;
-    defer program.destroyWithCleanup(.{ .outside_execution = true });
-    var absent: usize = 0;
-    for (program.source_queries) |query| if (query.fact.shape == null) {
-        absent += 1;
-    };
-    try std.testing.expect(absent >= 2);
-    var manager = runtime.kv.manager.KvManager.init(a);
-    defer manager.deinit();
-    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 4, .num_kv_heads = 1, .head_dim = 4 });
-    var state = @import("decode_state_runtime.zig").NativeDecodeState.initPaged(a, &manager, pool_id, null);
-    defer state.deinit();
-    var logical = @import("decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&state);
-    try logical.appendPrefillChunk(1);
-    const decode = logical.makeDecodeContext(1, 1);
-    const before = try manager.gatherLayerKv(a, decode.kv_cache.?.sequence_id, 0, 1);
-    defer a.free(before.k);
-    defer a.free(before.v);
-    var input = try Tensor.initInt64(a, "input_ids", &.{ 1, 1 }, &.{2});
-    defer input.deinit();
-    var source: @import("../backends/session.zig").PreparedSource = .{};
-    defer source.deinit();
-    var call = try program.beginCall(&.{2}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-    defer call.close(.{ .outside_execution = true });
-    try call.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process });
-    @memset(call.output.?, @as(f32, 123.5));
-    // Actual maintained named-weight insertion, while no Model is entered.
-    // Only optional names change; all prior positive source planes still match.
-    for ([_][]const u8{ "model.layers.0.self_attn.q_norm.weight", "model.layers.0.self_attn.k_norm.weight" }) |name| {
-        var tensor = try Tensor.initFloat32(a, name, &.{4}, &.{ 1.2, 0.8, 1.1, 0.9 });
-        replaceBlasResidentWeight(session, name, .{ .tensor = tensor }) catch |err| {
-            tensor.deinit();
-            return err;
-        };
-    }
-    for (program.source_queries) |query| if (query.witness) |value| {
-        _ = try native_mod.NativeCompute.authoredResidentF32Plane(cb, query.fact.name, value);
-    };
-    try source.enter();
-    var entered = true;
-    defer if (entered) {
-        call.close(.{ .boundary = source.epoch() });
-        source.finishInputLifetime();
-        source.leaveExecution();
-    };
-    try std.testing.expectError(error.AuthoredResidentTopologyChanged, call.runWithSource(&source, cb, &decode, .{ .boundary = source.epoch() }));
-    try std.testing.expect(!call.ran and !call.completed);
-    try std.testing.expectEqual(@as(u64, 0), program.calls);
-    try std.testing.expectEqual(@as(u64, 0), program.assigned_operations);
-    for (call.output.?) |value| try std.testing.expectEqual(@as(f32, 123.5), value);
-    const table = manager.blockTable(decode.kv_cache.?.sequence_id).?;
-    const row = try manager.getPoolMut(pool_id).?.readToken(table.blocks.items[0], 0, 0);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(before.k), std.mem.sliceAsBytes(row.k));
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(before.v), std.mem.sliceAsBytes(row.v));
-    call.close(.{ .boundary = source.epoch() });
-    source.finishInputLifetime();
-    source.leaveExecution();
-    entered = false;
-    source.deinit();
-    // Explicit fresh preparation sees the new topology; no private retry of
-    // the failed call. Actual Source and original GPT remain fully bitwise.
-    const fresh = (try authored.Program.tryCreate(a, &context)) orelse return error.MissingAuthoredNativeProgram;
-    defer fresh.destroyWithCleanup(.{ .outside_execution = true });
-    const reference_sequence = try manager.attachSequence(pool_id);
-    try manager.appendTokens(reference_sequence, 1);
-    var reference = decode;
-    reference.kv_cache.?.sequence_id = reference_sequence;
-    const rt = manager.blockTable(reference_sequence).?;
-    reference.kv_cache.?.logical_blocks = rt.blocks.items;
-    reference.kv_cache.?.logical_block_count = rt.len();
-    reference.kv_cache.?.tail_tokens = rt.tail_tokens;
-    const expected = try gpt_arch.forward(cb, a, cfg, &.{2}, 1, 1, &reference);
-    defer a.free(expected);
-    source = .{};
-    var fresh_call = try fresh.beginCall(&.{2}, &decode, .{ .controller = &domain.controller, .backend_class = .cpu });
-    defer fresh_call.close(.{ .outside_execution = true });
-    try fresh_call.prepareSourceInto(&source, session, &.{input}, a, .{ .native_call_policy = .in_process });
-    try source.enter();
-    var fresh_entered = true;
-    defer if (fresh_entered) {
-        fresh_call.close(.{ .boundary = source.epoch() });
-        source.finishInputLifetime();
-        source.leaveExecution();
-    };
-    try fresh_call.runWithSource(&source, cb, &decode, .{ .boundary = source.epoch() });
-    const actual = try fresh_call.takeOutput();
-    fresh_call.close(.{ .boundary = source.epoch() });
-    source.finishInputLifetime();
-    source.leaveExecution();
-    fresh_entered = false;
-    defer a.free(actual);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
-    source.deinit();
-}
-
-test "native authored maintained replacement staging metadata and payload unwind all OOM" {
-    try built.skipUnlessPayload(.gpt);
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const Case = struct {
-        fn run(a: std.mem.Allocator) !void {
-            const authored = @import("native_decoder_program.zig");
-            const weights = try authored.Testing.initWithoutQkNorms(a);
-            var owner = ArchSession{ .allocator = a, .arch_config = .{ .gpt = authored.Testing.config() }, .backend_type = .native, .backend_data = .{ .native = weights.data } };
-            defer owner.backend_data.native.deinitOwned();
-            var compute = native_mod.NativeCompute.init(a, &owner.backend_data.native, null);
-            defer compute.deinit();
-            const session = Session{ .ptr = &owner, .vtable = &arch_vtable };
-            for (0..24) |index| {
-                var name_buffer: [64]u8 = undefined;
-                const name = try std.fmt.bufPrint(&name_buffer, "model.extra.{d}.weight", .{index});
-                var tensor = try Tensor.initFloat32(a, "extra.weight", &.{4}, &.{ 1, 2, 3, 4 });
-                replaceBlasResidentWeight(session, name, .{ .tensor = tensor }) catch |err| {
-                    tensor.deinit();
-                    return err;
-                };
-                try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, owner.backend_data.native.resident_weights.getPtr(name).?.tensor.asFloat32());
-            }
-            var replacement = try Tensor.initFloat32(a, "extra.weight", &.{4}, &.{ 5, 6, 7, 8 });
-            replaceBlasResidentWeight(session, "model.extra.0.weight", .{ .tensor = replacement }) catch |err| {
-                replacement.deinit();
-                return err;
-            };
-            try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, owner.backend_data.native.resident_weights.getPtr("model.extra.0.weight").?.tensor.asFloat32());
-        }
-    };
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
-}
-
 fn nativeLayaMatrixBankCase(a: std.mem.Allocator, path: []const u8, inputs: []const Tensor, reference: []const Tensor, extra: usize, accepted: bool) !void {
     const Source = @import("../backends/session.zig").PreparedSource;
     const Domain = @import("../runtime/tier/admission_domain.zig").Domain;
@@ -21637,200 +21081,6 @@ test "actual unpacked Native Laya Q8 declared MAX preserves original outputs exa
     try nativeLayaMatrixBankCase(a, path, &inputs, reference, 0, false);
 }
 
-test "native Definition template actual two public runtimes preserve private KV and invalidate missing topology" {
-    try nativeDefinitionRuntimes148(std.testing.allocator, true);
-    try nativeDefinitionRuntimes148(std.heap.smp_allocator, true);
-    try nativeDefinitionRuntimes148(@import("program.zig").Testing.statelessAllocator(), false);
-}
-fn nativeDefinitionRuntimes148(a: std.mem.Allocator, expect_shared: bool) !void {
-    try built.skipUnlessPayload(.gpt);
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const authored = @import("native_decoder_program.zig");
-    const cfg = authored.Testing.config();
-    var weights = try authored.Testing.initWithoutQkNorms(a);
-    var weights_owned = true;
-    defer if (weights_owned) weights.data.deinitOwned();
-    const owner = try a.create(ArchSession);
-    owner.* = .{ .allocator = a, .arch_config = .{ .gpt = cfg }, .backend_type = .native, .backend_data = .{ .native = weights.data } };
-    owner.model_lifetime.prepareFinalResources() catch |err| {
-        a.destroy(owner);
-        return err;
-    };
-    weights_owned = false;
-    var session = archSessionHandle(owner);
-    var session_live = true;
-    defer if (session_live) session.close();
-    const live = @import("live_model_executor.zig");
-    var executor = try live.createModelExecutor(a, session, cfg, .f32, null);
-    var executor_live = true;
-    defer if (executor_live) executor.deinit();
-    var first = try executor.createRuntime(a);
-    defer first.deinit();
-    var second = try executor.createRuntime(a);
-    defer second.deinit();
-    const first_program = live.Testing.program(first).?;
-    const second_program = live.Testing.program(second).?;
-    try std.testing.expectEqual(expect_shared, first_program.template == second_program.template);
-    try std.testing.expect(first_program.selected.pool != second_program.selected.pool);
-    const definition: *@import("session_decoder.zig").Definition = @ptrCast(@alignCast(executor.ptr));
-    try std.testing.expectEqual(@as(u64, if (expect_shared) 1 else 0), definition.native_template.stats.builds);
-    try std.testing.expectEqual(@as(u64, if (expect_shared) 1 else 0), definition.native_template.stats.hits);
-    var first_output = try first.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    defer first_output.deinit(a);
-    var second_output = try second.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    defer second_output.deinit(a);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try first_output.hostLogits(a)), std.mem.sliceAsBytes(try second_output.hostLogits(a)));
-    var advanced = try first.decode(a, .{ .token_id = 3, .position = 1 });
-    defer advanced.deinit(a);
-    try std.testing.expectEqual(@as(u64, 2), first_program.calls);
-    try std.testing.expectEqual(@as(u64, 1), second_program.calls);
-    try second.reset();
-    var reset = try second.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    defer reset.deinit(a);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try first_output.hostLogits(a)), std.mem.sliceAsBytes(try reset.hostLogits(a)));
-    // The existing maintained insertion changes previously absent facts. New
-    // binding builds a new immutable template; the old retained programs must
-    // refuse before their first subsequent kernel, without private replay.
-    for ([_][]const u8{ "model.layers.0.self_attn.q_norm.weight", "model.layers.0.self_attn.k_norm.weight" }) |name| {
-        var tensor = try Tensor.initFloat32(a, name, &.{4}, &.{ 1.2, 0.8, 1.1, 0.9 });
-        replaceBlasResidentWeight(session, name, .{ .tensor = tensor }) catch |err| {
-            tensor.deinit();
-            return err;
-        };
-    }
-    var fresh = try executor.createRuntime(a);
-    defer fresh.deinit();
-    const fresh_program = live.Testing.program(fresh).?;
-    try std.testing.expect(fresh_program.template != first_program.template);
-    try std.testing.expectEqual(@as(u64, if (expect_shared) 2 else 0), definition.native_template.stats.builds);
-    const before = first_program.assigned_operations;
-    try std.testing.expectError(error.AuthoredResidentTopologyChanged, first.decode(a, .{ .token_id = 4, .position = 2 }));
-    try std.testing.expectEqual(before, first_program.assigned_operations);
-    try std.testing.expect(!first_program.failed);
-    // Actual Runtime and its private program pins retain Model/Definition
-    // after both publishing owners retire. No new Model-global cache exists.
-    executor.deinit();
-    executor_live = false;
-    session.close();
-    session_live = false;
-    var after_retirement = try fresh.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    defer after_retirement.deinit(a);
-    for (try after_retirement.hostLogits(a)) |value| try std.testing.expect(std.math.isFinite(value));
-}
-
-test "native authored mixed KBlock singles actual Source and public Runtime preserve caps current B page crossings cancellation and original parity" {
-    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
-    defer prepared_k.done();
-    const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
-    try nativeAuthoredSourceStorageCase(cfg, true);
-}
-
-test "native authored all packed projection matrices actual Source public Runtime preserve joint pair admission B page crossings cancellation and original parity" {
-    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
-    defer prepared_k.done();
-    const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
-    try nativeAuthoredSourceProjectionCase(cfg, true, true);
-}
-
-test "native authored natural paired activation pack actual Source and public Runtime preserve exact cap B and original parity" {
-    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
-    defer prepared_k.done();
-    const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaPackedConfig(std.testing.allocator, 1);
-    try nativeAuthoredSourceProjectionCase(cfg, true, true);
-}
-
-test "native authored natural single activation pack actual Source and public Runtime preserve exact cap B and original parity" {
-    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
-    defer prepared_k.done();
-    const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaPackedConfig(std.testing.allocator, 1);
-    try nativeAuthoredSourceStorageCase(cfg, true);
-}
-
-test "native authored complete packed embedding projection and tied head actual Source public Runtime exact cap B and original parity" {
-    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
-    defer prepared_k.done();
-    const authored = @import("native_decoder_program.zig");
-    inline for (.{ false, true }) |tied| {
-        const cfg = try authored.Testing.parsedLlamaPackedConfigWithTying(std.testing.allocator, 1, tied);
-        try nativeAuthoredSourceMatrixCase(cfg, true, true, true);
-    }
-}
-
-test "Native actual Source and public Runtime report complete quantized Call and separate Definition constructor lifetime" {
-    const T = @import("native_decoder_program.zig").Testing;
-    try nativeAuthoredSourceObservedCase(T.config(), false, false, false, true);
-    const cfg = try T.parsedLlamaPackedConfigWithTying(std.testing.allocator, 2, true);
-    try nativeAuthoredSourceObservedCase(cfg, true, true, true, true);
-}
-
-test "Native full resident Q8 Source and public Runtime exact caps current B cancellation tied and mixed retain original parity" {
-    const T = @import("native_decoder_program.zig").Testing;
-    inline for (.{ .llama, .qwen3 }) |family| inline for (.{ false, true }) |tied| {
-        const cfg = try T.parsedQ8Config(std.testing.allocator, family, tied, 2);
-        try nativeAuthoredSourceFormatCase(cfg, true, true, true, false, .q8);
-    };
-    const cfg = try T.parsedQ8Config(std.testing.allocator, .llama, false, 2);
-    try nativeAuthoredSourceFormatCase(cfg, true, true, true, false, .mixed);
-}
-
-test "Native default large resident Q8 Runtime preserves original dispatcher fallback and owned constructor decline reason" {
-    try built.skipUnlessPayload(.gpt);
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const T = @import("native_decoder_program.zig").Testing;
-    const Native = @import("../ops/native_compute.zig");
-    const a = std.testing.allocator;
-    const cfg = try T.parsedLlamaPackedConfig(a, 2);
-    if (!Native.Testing.q8NeedsTasks(1, cfg.hidden_size, cfg.intermediate_size)) return error.SkipZigTest;
-    var weights = try T.expanded(a, cfg);
-    var weights_owned = true;
-    defer if (weights_owned) weights.data.deinitOwned();
-    try weights.quantizeResidentFixture(a, .q8);
-    const owner = try a.create(ArchSession);
-    owner.* = .{ .allocator = a, .arch_config = .{ .gpt = cfg }, .backend_type = .native, .backend_data = .{ .native = weights.data } };
-    owner.model_lifetime.prepareFinalResources() catch |err| {
-        a.destroy(owner);
-        return err;
-    };
-    weights_owned = false;
-    var session = archSessionHandle(owner);
-    defer session.close();
-    try session.installOwnedExecutionGate(a);
-    var diagnostics = @import("diagnostics.zig").Diagnostics{};
-    session.invocation_diagnostics = .{ .diagnostics = &diagnostics, .model_allocator = a };
-    try std.testing.expect(session.invocation_diagnostics.?.configure(true));
-    var receiving = try getComputeBackendWithControl(session, a, .{ .native_call_policy = .in_process });
-    defer receiving.deinit();
-    const cb = &receiving.backend;
-    try T.prepareSingles(cb, &owner.backend_data.native);
-    var manager = runtime.kv.manager.KvManager.init(a);
-    defer manager.deinit();
-    const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 4, .num_layers_packed = @intCast(cfg.num_hidden_layers), .num_kv_heads = @intCast(cfg.effectiveKVHeads()), .head_dim = @intCast(cfg.headDim()) });
-    var reference = @import("decode_state_runtime.zig").NativeDecodeState.initPaged(a, &manager, pool, null);
-    defer reference.deinit();
-    var logical = @import("decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&reference);
-    try logical.appendPrefillChunk(1);
-    const decode = logical.makeDecodeContext(1, 1);
-    const expected = try gpt_arch.forward(cb, a, cfg, &.{2}, 1, 1, &decode);
-    defer a.free(expected);
-    const live = @import("live_model_executor.zig");
-    var executor = try live.createModelExecutor(a, session, cfg, .f32, null);
-    defer executor.deinit();
-    var decoder = try executor.createRuntime(a);
-    defer decoder.deinit();
-    try std.testing.expect(live.authoredProgramStatistics(decoder) == null);
-    const construction = live.authoredProgramConstruction(decoder).?;
-    try std.testing.expect(construction.outcome == .declined);
-    try std.testing.expectEqualStrings("OwnedNativeIoTaskUnavailable", construction.error_name.?.view());
-    var result = try decoder.prefill(a, .{ .input_ids = &.{2}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    defer result.deinit(a);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(try result.hostLogits(a)));
-    const report = diagnostics.snapshot().?.report.?;
-    try std.testing.expect(report.native_program_construction.?.outcome == .declined);
-    try std.testing.expectEqualStrings("OwnedNativeIoTaskUnavailable", report.native_program_construction.?.error_name.?.view());
-    try std.testing.expectEqual(@as(u64, 1), report.authored_native_programs.?.fallback_no_prepared_native_program);
-    try std.testing.expectEqual(@as(u8, 0), report.authored_native_programs.?.count);
-}
-
 test "generic CUDA Gemma owned text geometry rejects copied callback table before opaque owner access" {
     var copied = arch_vtable;
     std.mem.doNotOptimizeAway(&copied);
@@ -21852,27 +21102,6 @@ test "generic CUDA Gemma owned text geometry requires actual Model before canoni
     var missing = foreign;
     missing.model_lifetime = null;
     try std.testing.expect(gemmaCudaOwnedTextWidth(missing) == null);
-}
-
-test "actual Native Source Q6_K singles row and tied head keep exact original floor cap and current B" {
-    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
-    defer prepared_k.done();
-    try built.skipUnlessPayload(.gpt);
-    const T = @import("native_decoder_program.zig").Testing;
-    for ([_]bool{ false, true }) |tied| {
-        const cfg = try T.parsedQ8Config(std.testing.allocator, .llama, tied, 2);
-        try nativeAuthoredSourceFormatCase(cfg, true, false, true, false, .q6_rows);
-        try nativeAuthoredSourceFormatCase(cfg, true, true, true, false, .q6_mixed);
-    }
-}
-
-test "actual Native Source Q6_K active packed-input and head banks preserve exact cap floor and current B" {
-    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
-    defer prepared_k.done();
-    try built.skipUnlessPayload(.gpt);
-    const T = @import("native_decoder_program.zig").Testing;
-    const cfg = try T.parsedQ6ActivationConfig(std.testing.allocator);
-    try nativeAuthoredSourceFormatCase(cfg, true, false, true, true, .q6_rows);
 }
 
 fn nativePanelActualStageCase(a: std.mem.Allocator, cancel_during_fund: bool) !void {

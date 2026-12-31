@@ -915,7 +915,8 @@ normalization. Against the host front end the largest difference is 5e-5.
   is then one segment up to its logits readback.
 - **Decode switch.** A planned step is always the paged one: views of the
   sequence's paged KV, run through a plan. `ANTFLY_GPT_PLAIN_KV=0` keeps
-  the pipeline's own decode, and `1` takes planned steps on a backend whose
+  the pipeline's own decode (except Gemma 4 E2B, E4B and 26B-A4B on CUDA,
+  which always take planned steps where one serves, 2026-12-31), and `1` takes planned steps on a backend whose
   trait is off. Unset, a sequence decodes with planned steps when all of
   these hold:
   - the backend's `planned_decode` trait is set (native and Metal);
@@ -23915,3 +23916,750 @@ Peak RSS unchanged (Metal 1.27 / 1.92 GB, Native 1.21 / 5.08 GB).
   backend-specific branches.
 - `Config.half_precision_checkpoint` is parsed but no longer read.
 - O(1) pin membership (pinning scans the weight map at record time).
+
+## Whisper encoder callers on the plan, 2026-12-31
+
+Branch `plan-2106-whisper-tail` (plan-2106 8f1e006357). Follows "Whisper
+encoder on plans only" above, whose "Not done" listed the two raw-backend
+encoder callers and the unread config field.
+
+### What changed
+
+- **One encoder route for every caller.** The planned encoder moved from
+  the session (`plannedWhisperEncoder`) to `whisper_arch.plannedEncoder(cb,
+  cache, ...)`, so callers without an `ArchSession` take it too. Three
+  callers now run it: the resident encoder output (transcription, as
+  before), the session's raw forward with host output
+  (`archRunWhisperEncoderHost`, called from `archRunImplWithContext` before
+  any dispatch; `archDispatch`'s encoder branch is gone and its Whisper arm
+  handles decoder inputs only) and the browser runtime (`whisper_encode`
+  and `whisper_request_create` in `web/whisper_api.zig`, with a per-model
+  plan cache freed on unload). The host forward `encoderForward` is deleted;
+  `encoderForwardTensor` stays as the plan's forward and the tests'
+  reference.
+- **`Config.half_precision_checkpoint` deleted.** Nothing read it; the
+  config parser ignores `torch_dtype`/`dtype` like any other unknown key
+  (the large-v3 config test still parses `"torch_dtype": "float16"`).
+- **`MetalCompute.beginDenseLinearScope` deleted.** Only the exact F16
+  linear scope test used it, as an enclosing scope; that test keeps its
+  restore check without it.
+- **Plan slot memo keys take u64 dimensions** (`PlanCompute.slotKey`), so
+  wasm32 (32-bit `usize`) compiles the model slot generation into them.
+  64-bit keys hash the same bytes as before.
+
+### Results
+
+Each binary is a ReleaseFast pruned dev CLI (`-Ddev-architectures=whisper`)
+with a measurement-only patch (not committed) that, after `whisper
+transcribe`, runs the raw session forward (`session.run`, host output) on
+synthetic 1,000- and 3,000-frame mel input 10 times. It also compares the
+last output with the resident encoder output of the same process. Base is
+8f1e006357, where the host forward ran `encoderForward` directly on the
+backend (non-plan). Head runs the plan. Two rounds, arms interleaved, orders
+rotated. Medians of passes 2 onward, ms. Transcribe numbers are the
+resident path (plan in both arms).
+
+Metal (stinkbug M4 Max, GPU lock and timing slot):
+
+| Case | base | head |
+|---|---|---|
+| small 10 s transcribe | 252.5, 252.4 | 252.3, 252.1 |
+| small 60 s transcribe | 359.4, 359.7 | 358.9, 359.6 |
+| turbo 10 s transcribe | 341.9, 342.4 | 342.3, 341.6 |
+| turbo 60 s transcribe | 464.1, 464.8 | 464.9, 465.3 |
+| small host encoder, 1,000 frames | 116.9, 116.8 (non-plan) | 20.7, 20.8 (plan) |
+| small host encoder, 3,000 frames | 229.1, 228.8 (non-plan) | 53.2, 53.0 (plan) |
+| turbo host encoder, 1,000 frames | 283.6, 282.9 (non-plan) | 89.8, 89.8 (plan) |
+| turbo host encoder, 3,000 frames | 502.2, 501.8 (non-plan) | 248.5, 248.6 (plan) |
+
+On Metal the old host output was not the resident output: max abs
+difference 9.3e-3 / 4.9e-2 (small, 1,000 / 3,000 frames) and 4.2e-3 /
+6.8e-2 (turbo). Head's host output equals the resident output bit for bit
+at both depths. Peak RSS 1.27 to 1.28 GB (small) and 1.92 to 1.94 GB
+(turbo) in both arms.
+
+CUDA (glowworm GB10, priority exclusive lane, quiet GPU and idle gate before
+every arm):
+
+Three rounds; the third ran at host load 1.0 to 1.4 (the first two at 4.4
+to 5.8, other users' work, and round 2's last turbo 60 s arms overlapped
+this branch's test-binary build):
+
+| Case | base | head |
+|---|---|---|
+| small 10 s transcribe | 108.0, 107.6, 107.7 | 108.5, 108.9, 106.7 |
+| small 60 s transcribe | 216.9, 209.1, 207.8 | 210.3, 208.8, 207.8 |
+| turbo 10 s transcribe | 159.7, 152.7, 151.1 | 153.8, 152.7, 150.0 |
+| turbo 60 s transcribe | 357.8, 339.5, 338.1 | 348.8, 341.4, 337.2 |
+| small host encoder, 1,000 frames | 4.1, 4.1, 4.1 (non-plan) | 3.7, 3.8, 3.5 (plan) |
+| small host encoder, 3,000 frames | 12.0, 12.0, 11.9 (non-plan) | 11.9, 11.4, 11.5 (plan) |
+| turbo host encoder, 1,000 frames | 19.0, 19.2, 19.0 (non-plan) | 17.8, 17.7, 17.3 (plan) |
+| turbo host encoder, 3,000 frames | 71.3, 70.6, 68.7 (non-plan) | 69.1, 69.1, 69.2 (plan) |
+
+On CUDA the old eager host output already equalled the resident output bit
+for bit, and so does head's. Peak RSS 0.64 to 0.67 GB in both arms.
+Transcripts are identical across arms and rounds for every case on both
+backends.
+
+Browser runtime: the wasm32 build fails at base and head on errors outside
+Whisper. Parakeet features spawn threads in a single-threaded build,
+Qwen3.5's gated delta rule asks for the CPU count, T5's `embeddingLookup`
+uses `std.heap.c_allocator` and PNG decoding joins a worker. Base also had
+the `slotKey` error that head fixes. No error is in `web/whisper_api.zig`,
+`web/runtime_state.zig` or the plan, but `web/test-whisper-wasm.mjs` cannot
+run until those four are fixed.
+
+All four came in on this branch (origin/main builds `inference-wasm`
+cleanly) and are now fixed in the shared helpers, with native builds
+unchanged:
+
+- `pool.cachedCpuCount` (lib/linalg) returns 1 on single-threaded, wasm
+  and freestanding builds, so every kernel batch sized from it, the gated
+  delta rule's head split included, runs on the caller.
+- `antfly_platform.sync.can_spawn_threads` says whether a build can start
+  an OS thread; the log-mel range split is guarded by it, so the spawn is
+  not compiled where it cannot run.
+- `embeddingLookup` stages more than 256 ids through
+  `platform.allocator.cOrFallback(concurrentFallback())`: `c_allocator`
+  where libc is linked (every native build, as before), the WASM heap in
+  the browser.
+- The PNG row worker's deferred join unwraps through `if (worker)`, which
+  a comptime-null worker skips.
+
+Every WASM step of the zig-tests CI job passes (embedded `wasm-test`,
+`inference-wasm` CPU, WebGPU and wasm64, `test-wasm-compute`, the wasm32
+and wasm64 ABI builds and their node tests, and the extraction, Laya,
+Decide and backends runtime tests: 16 passed, 3 skipped for missing
+model fixtures). `web/test-whisper-wasm.mjs`, which CI does not run,
+passes against whisper-tiny: `whisper_encode` goes through
+`Model.whisper_plans`, and raw and incremental decoder logits agree.
+
+Tests: "Whisper host encoder output runs the resident encoder's plan and
+matches it bit for bit" (new; native fixture: the raw forward checks out
+the resident request's plan and returns its bits). "CUDA planned Whisper
+encoder stages each layer's Q/K/V input once ..." now calls
+`plannedEncoder`. Filtered Debug runs (`Whisper`, `whisper`, `incremental`,
+`exact F16 linear scope`) pass on Metal (stinkbug: 108 passed, 12
+skipped) and CUDA (glowworm: 101 passed, 18 skipped). The one CUDA
+failure in that run was "Whisper CUDA checkpoint transcribes English",
+because it was pointed at an audio file without the words it checks for.
+Rerun with `whisper_quality.wav`, it passes on small and large-v3-turbo. `scripts/check_pruned_builds.sh`: 68 builds, 0
+failed.
+
+### Not done
+
+- `web/test-whisper-wasm.mjs` is not in CI (it needs a whisper-tiny
+  checkpoint) and checks self-consistency, not reference transcripts.
+- `whisper_decode` and the browser runtime's decode steps still call the
+  decoder forward directly.
+- O(1) pin membership (pinning scans the weight map at record time).
+
+
+## Gemma 4 native KV checkpoints on CUDA with planned decode, 2026-12-31
+
+Branch `plan-2106-gemmackpt` (on 9d2ebe21e0, the kvwindow fix below). On the GB10,
+`qualify_native_checkpoint_http.py` on E4B failed on both routes:
+planned decode and `ANTFLY_GPT_PLAIN_KV=0`. The checkpoint
+endpoints had not worked on CUDA since d998532012 and had never worked on
+any GPU except sm_89. Plans were not the cause. There were four causes, found and fixed in order:
+
+1. **`UnsupportedCompactionQueryReplay` on every request.** d998532012 made
+   `decoder_forward.cudaReplayLastLogitsEnabled()` a constant `true` (the
+   switch went, the default stayed). `collectAttentionMatchQueries` and the
+   `ATTENTION_MATCH_EXACT_PREFILL_PROBE` both refused while it was true; the
+   qualification scripts used to set `ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS=0`.
+   Request replay capacity was not involved: `preparePagedReplay` already
+   skips checkpoint requests. Both checks now refuse only a forward that
+   prefers a graph (`gpt.cudaDecodeGraphReplayPrefersGraph`); last-row
+   logit projection starts no capture. The `TEMP_ARENA_AUTOPLAN` env check
+   is gone too: it refused only an explicit value equal to the default. The
+   forced replay KV capacity and fixed temporary slot period stay excluded,
+   because they resize or re-slot the shadow KV. The scripts now clear the
+   tuning wrapper's forced 544-row capacity (b1e10722d5).
+2. **`UnsupportedCompactionQueryRoute`.** `beginAttentionMatchRepeat` and
+   `kernels.attentionMatchRepeatEligible` admitted only sm_89 (the L4 used
+   for the original qualification). The repeat kernels are portable
+   warp-shuffle CUDA in the bundled image. The fit and fitted-decode fatbins
+   already carry sm_75 to sm_121. Both device checks are gone; kernel
+   presence and the cache/query contract admit the kernels
+   (542fb722e0, 1a3c082a99).
+3. **Resumed rows on planned steps and chunks.** A resumed checkpoint
+   decodes and appends through its fitted cache (`gqaAttentionMatch`, the
+   device KV's attention-match binding). Each call trims the local window,
+   appends donors, uploads head descriptors, reads back a finite-value
+   status and synchronizes, and advances logical lengths on the host. A
+   recorded frame can repeat none of that. Planned decode steps on a resumed
+   sequence would not replay. Its planned prompt chunks failed outright:
+   `UnsupportedAttentionMatchRoute` on the appended multi-chunk resume, and
+   `InvalidAttentionMatchCache` after a `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`
+   in `cacheAppendAttention` in the quality suite. For now resumed steps and
+   chunks run eager and reserve no planned rows (f0e51c15dc, bd81d8e3a9).
+   This is a stepping stone, not the goal; see "Still open" below.
+4. **`InvalidPagedKvState` on the request after a checkpoint. This was not
+   a checkpoint bug.** It was an ordinary planned-decode bug on the CUDA
+   default, with f16 KV, which is also the default dtype for E4B there.
+   `preparePromptState` reserves a request's device capacity for prompt plus
+   `max_tokens`, rounded up to 16 rows. That reservation sets the
+   sequence's `device_capacity_limit_tokens`. Planned steps then reserved
+   ahead to the next 256-row boundary past the prompt. The CUDA layer
+   covering the reserved blocks refuses a table longer than the limit. The
+   qualification's appended request had 9,626 prompt tokens and 16 to
+   generate, so its limit was 9,648 rows; the reserve-ahead asked for 9,728.
+   Only workers that had already served a request failed: the first planned
+   step of a fresh process is not recorded in frames (inferred, not traced).
+   The checkpoint, the windowed sliding-layer store and prefix reuse were all
+   incidental. On the old binary, max_tokens 128 (limit 9,760) passed and 16
+   failed in the same process; 8,189 + 16 (limit 8,208 against 8,192) and
+   9,707 + 16 (9,728 against 9,728) passed. Fix: `reserveCapacityTokens` caps
+   the reserve-ahead at the sequence's device capacity limit. The request
+   never writes past it. Committed as 9d2ebe21e0 on `plan-2106-kvwindow-fix`,
+   merged ahead of this branch. Test: "decode state reserves KV ahead no
+   further than a request's device capacity limit". Metal sets no device
+   capacity limit (`reserveDeviceTokenCapacity` is CUDA f16 only), so its
+   256-row reserve-ahead has nothing to collide with.
+
+Results (GB10, E4B Q4_0, ReleaseFast full dev CLI, shared GPU lane, so these
+are correctness runs, not timings):
+
+| Run | Planned decode (default) | `ANTFLY_GPT_PLAIN_KV=0` (gated, before a6aeb04ba1) |
+|---|---|---|
+| HTTP roundtrip before (5613195fa0 tree) | 500 `UnsupportedCompactionQueryReplay` | same |
+| HTTP roundtrip, 1a3c082a99 | baseline, prepare and resume pass ("violet-729"); the appended ordinary request fails `InvalidPagedKvState` (item 4) | passes: export, same-process resume, appended multi-chunk input, SSE, prefix and checksum rejection, recovery |
+| HTTP roundtrip, 9d2ebe21e0 + f0e51c15dc | the appended ordinary request passes; the appended multi-chunk resume fails 400 `UnsupportedAttentionMatchRoute` (item 3) | (not rerun) |
+| HTTP roundtrip, 01e1ea85c5 (bd81d8e3a9) | passes, every step "violet-729": baseline, prepare, same-process resume, appended baseline, appended multi-chunk resume, SSE, prefix and checksum rejection, recovery, cross-process resume and multi-chunk append; peak 3.9 GB RSS, 10.3 GB GPU | (removed) |
+| Bounded 8k f16 quality suite, 16 critical cases (suite 11b58796…) | 01e1ea85c5: full KV 13/16, compacted resume 13/16, zero regressions; peak 4.2 GB RSS | full KV 13/16, compacted resume 13/16, zero regressions |
+
+Both arms fail the same three cases: v2-code-01, v2-code-03 and
+v2-instruction-03, the same three as the L4 qualification. Per-case outcomes
+(compacted against unchanged for insufficient savings) differ between the
+arms in 4 of 16 cases, because the planned prefill's query rows differ in
+rounding from the gated prefill's.
+
+**Resumed checkpoints on plans (step 2 and 3, 2026-12-31).** Fitted
+attention is now a set of replay-safe ComputeBackend ops on CUDA, and a
+resumed sequence's decode steps and appended prompt chunks are planned.
+The eager branches from bd81d8e3a9 and f0e51c15dc are gone. The
+`checkpoint_resume` conditions in `plannedPrefillServes`, the planned-step
+reserve-ahead and the `plain_kv` decode choice were removed (71802b5bdb).
+
+- **Settle, then launch.** `attention_match_decode.Runner.settle` does
+  the host side of one donor layer's append before any kernel runs. It
+  trims the previous append's local window, grows the heads, and writes
+  three things into the layer's region of a persistent per-binding device
+  table: the head descriptors before the append, the descriptors after it,
+  and a position word. It then advances host rows and logical lengths.
+  A planned step settles in `settlePlanStepKv`, the same place paged KV
+  settles. That runs at frame begin, at relaunch, and inline when
+  unframed. A fitted cache has no paged layers, so this replaces the
+  `writeLayerKvSuffix` call that refused while a binding existed.
+  Settling again for the same append is a no-op. So a frame that is
+  refused or declined after settling reruns unframed over the same table.
+- **Kernels take only addresses and fixed shapes.** New `_word` entry
+  points of the append, partial and rotated kernels read the first
+  position from the device word, plus a fixed offset for last-row
+  queries. `launchAppend` and `launchAttend` never synchronize. Query
+  chunks reuse their scratch in stream order. Partials and rotated
+  queries come from the plan arena (`allocOperationScratch`). Partials
+  are sized for the most splits the slot can take: the admitted 32,768
+  rows, or window + 512 for a local layer. So the arena layout holds at
+  every split count. The split count is a launch argument and is part of
+  the settle facts. A frame is recorded again at each 256-row boundary
+  (the "refused, a later layer changed" lines at 8,193 rows).
+- **Shared layers and last-row chunks.** `kvCacheWrite` on a fitted cache
+  settles and appends (`attentionMatchWrite`). A layer reading a donor
+  attends over the donor's settled "after" table, at the offset of its
+  query rows from the append's first row (`settledThrough`).
+- **Non-finite rows.** The append status is sticky and is never read
+  inside a frame. The next pass's first settle reads a pinned copy that
+  was queued asynchronously at the previous settle. Export, clone and
+  activity checks read it fenced (`checkAttentionMatchStatus`). Unframed
+  calls still fence and check before returning.
+- **Own arena layouts.** On the first try, resumed steps missed arena
+  places recorded by paged attention ("arena place missed (recorded at
+  another size)", then `CudaGraphCaptureUnsafeTempAlloc`). Every step was
+  declined and ran unframed. A restored checkpoint's `PlainKvDecode` now
+  takes its own arena scope (bb229df603).
+
+No `plan_frame`, `plan_arena` or `plan_pins` change was needed. Metal
+can add the same ops later as kernels: the server-side route has no
+CUDA-only check beyond the existing checkpoint admission.
+
+Results (GB10, E4B Q4_0, ReleaseFast full dev CLI). The oracle is 01e1ea85c5
+(`bin-g2`): resumed rows eager. Head is bb229df603. These are correctness
+runs in the shared lane:
+
+| Run | Oracle (resumed rows eager) | Head (resumed rows planned) |
+|---|---|---|
+| HTTP roundtrip, 12 requests | passes, every text "violet-729" | passes, every text identical to the oracle's |
+| Roundtrip worker peak, exporter / importer | 3.96 GB RSS, 5.47 GB GPU / 3.15 GB, 3.33 GB | 3.92 GB, 5.47 GB / 3.17 GB, 3.39 GB |
+| Bounded 8k f16 quality, 16 critical cases | full KV 13/16, compacted resume 13/16, no regressions | the same; all 16 resumed and 16 baseline texts identical, same compacted/unchanged outcomes |
+| Quality worker peak | 4.22 GB RSS, 5.48 GB GPU | 4.18 GB RSS, 5.51 GB GPU |
+| Resumed 128-token decode, frames | none (eager) | 127 forwards, 123 relaunched, 0 declined |
+
+Timing A/B in the exclusive lane (`--priority`, GPU quiet before each arm,
+no gate window). One warm server per arm, arms alternated oracle, head,
+oracle, head; 4 repetitions per server, so 8 per arm. Each repetition is a
+same-process resume of the 8,189-token fact checkpoint (compacted) with 128
+tokens and `ignore_eos`, then a resume with the 1,437-token appended suffix
+(16 tokens). Times are the server's `generate_timing_ms` medians. Prefill
+covers the restore plus any appended chunks.
+
+| Medians, ms | Oracle (eager resumed rows) | Head (planned) |
+|---|---|---|
+| Resumed decode, 127 steps | 3,452 (27.2 per step) | 3,382 (26.6 per step) |
+| Restore only (prefill of the no-append resume) | 173 | 168 |
+| Appended resume prefill (restore + chunks) | 3,035 | 1,681 |
+| Appended chunks alone (difference) | 2,862 | 1,513 |
+| Decode after the appended resume | 151 | 134 |
+| Worker peak (tm runs) | 3.9 GB RSS, 5.47 GB GPU | 3.9 GB RSS, 5.47 GB GPU |
+
+Every text in both arms was "violet-729". Decode had outliers in both arms
+(oracle 25.6 s, head 5.6 s), likely other users' GPU work; the medians and
+minimums agree (minimum oracle 3,223, head 2,957). The appended chunks are
+1.9 times faster. Planned decode is no slower, but no faster either; at 8k
+the fitted-attention kernels probably dominate a resumed step (inferred).
+
+**Still open.**
+- A resumed E4B step takes about 27 ms at 8k (measured; how much of it is
+  fitted attention is inferred, not profiled). The kernels are the original
+  qualification kernels (`am_decode_partial`: one 256-row tile per block,
+  a binary search per compressed row). A faster kernel is next for
+  resumed decode.
+- Metal: the ops (`settle`, append, attend) need Metal kernels; see below.
+
+Tests on bb229df603: Debug, `-Dtest-architectures=gpt`, GB10, shared
+lane, `ANTFLY_TEST_CUDA_REPEAT=1`. 188 selected, 161 passed, 27 skipped, 0
+failed. The skips are other families' and Metal/PJRT tests whose names
+contain "attention matches". Peak 0.6 GB RSS, 0.47 GB GPU. Filters:
+"attention match", "attention_match", "checkpoint shadow queries",
+"checkpoint request admission", "request replay reaches architecture
+capture", "planned prompt chunks", "plain steps after a speculative",
+"decode state reserves KV ahead" and "CUDA prefill KV reservation". The new
+test "attention match CUDA fitted attention settled per step replays one
+recorded graph identically to eager dispatch" runs 600 steps per precision
+against the runner's eager append and attend. Its outputs and host head
+state are bit-identical at every step. It covers a compacted head, a local
+window trimmed every step and growth past 256 and 512 kept rows: three
+recordings, one per split count. It also checks a recorded non-finite
+append reported after the fact and settle refused during capture. `zig
+build check -Dstrip=true` passes with and without `-Dcuda=true`.
+`check_pruned_builds.sh --jobs 2` (68 builds, 0 failed) passes too.
+
+Metal has no native checkpoint route at all: the server refuses checkpoint
+requests off CUDA (`UnsupportedAttentionMatchRoute`), and the fit, repeat and
+fitted-decode kernels are CUDA-only. A backend fitted-attention op with a
+Metal implementation would be the way in.
+
+**Gated decode on CUDA (task 6, scoped).** `ANTFLY_GPT_PLAIN_KV=0` no longer
+selects the gated decode for Gemma 4 E2B, E4B or 26B-A4B on CUDA, nor the
+drafted gated path (`plannedSpeculationRequested` is now always true for
+them) (a6aeb04ba1). Eager CUDA decode for these models remains reachable
+from three places. Resumed checkpoints reach it (item 3 above; making
+fitted attention a replay-safe plan op would remove this). So does a step
+`plainKvStepServes` declines. So do prompt-lookup and select_v1 requests.
+The request-local whole-model graph replay (`bounded_decode_graph`, 156
+references in `cuda_compute.zig`) is reached now only when an exclusive
+greedy request's eager decode runs with request replay configured. No CUDA
+code was deleted in this round.
+
+Filtered tests on 01e1ea85c5 (Debug, `-Dtest-architectures=gpt`, GB10,
+shared lane): 138 selected, 137 passed, 1 skipped. Filters: `attention_match*`,
+"attention match repeat", "checkpoint shadow queries" (it failed under the
+constant before), "checkpoint request admission", "request replay reaches
+architecture capture", "planned prompt chunks", "plain steps after a
+speculative", "decode state reserves KV ahead" and "CUDA prefill KV
+reservation".
+
+## Native CPU kernels, round 6, 2026-12-31
+
+wolfspider M4 Max CPU (10 performance and 4 efficiency cores), ReleaseFast
+pruned dev CLI (`-Ddev-architectures=gpt`), arms interleaved under
+wolf-fifo and the timing slot, 64 generated tokens, second warm pass.
+llama.cpp is `llama-server -ngl 0 --device none -c 20000` (10 threads) in
+the same session. Every number of ours is the planned route
+(`NativeGenerationPipeline`, the dev CLI default). Base is plan-2106
+c20865ab58, hB is round 5's head (4a71976325), h2 is a7cecacc58 (the
+pool fixes), h3 is 15fcaa53e7 (h2 plus Q5_K on the GGUF-block program).
+
+### Short-prompt prefill regression: plans wider than the pool
+
+Qwen3 0.6B short prefill went 25 ms (base) -> 34 ms (hB). Most of it came
+from the round 5 pool change. `max_workers` went from 8 to 16 on macOS,
+while the pool itself was sized from the performance cores (10 workers).
+The quantized plans (`chooseQuantLinearParallelPlan`,
+`chooseQuantLinearColumnParallelPlan`, `chooseActivationQuantParallelPlan`)
+sized themselves from `std.Thread.getCpuCount()` (14) and capped at
+`max_workers`. A 24-row prefill therefore split its Q8_K activation
+quantization into 14 jobs (`ANTFLY_QUANT_PARALLEL_DEBUG`: 168 calls per
+pass). The spinning pool refuses batches larger than its helpers, so each
+of those calls fell back to the caller's parked Io group. Before the
+change, 8 jobs fitted the 7 helpers.
+
+Measured on hB with `ANTFLY_QUANT_PARALLEL_WORKERS`, 10 runs each:
+default 34 ms, 10 workers 26, 8 workers 29, 4 workers 47, 1 worker 143.
+
+Fixes:
+
+- The three plans size from `linalg.pool.cachedCpuCount()`: the pool's
+  budget, which covers performance cores, cgroup limits and
+  `ANTFLY_INFERENCE_CPU_THREADS`. Row and column splits write disjoint
+  outputs, so results do not change.
+- The spinning pool no longer refuses a batch larger than its helpers.
+  Such a batch is claimed through a counter until it is exhausted. A batch
+  that fits keeps fixed assignment (helper `i` runs job `i`, the caller
+  runs the last). A first version claimed every batch through the counter
+  and cost short decode 4% (256 against 267 tok/s). The counter and the
+  generation word sit on their own cache lines. Test: "spinning pool runs
+  batches larger than the pool once per job".
+- `ANTFLY_INFERENCE_CPU_THREADS` accepts up to `max_workers` (16) on macOS.
+- Bounding activation-quantization workers by work (16 K values each) was
+  tried and reverted: 27 ms against 26 with the split over every worker.
+
+The remaining 1-2 ms against base is a cost of the GGUF-block program
+(`KRawQ8K`). Each call widens its weights into SMMLA pair operands
+(`buildPair`). At 24 rows that is amortized over only 12 row pairs, and
+it is about a third of the projection time. Base avoided it for Qwen3's
+Q6_K matrices by reading the widened F32 copies that round 5 deleted (2.5
+GB). Closing it means repacking once at load into an interleaved layout
+that replaces the GGUF blocks, as llama.cpp's CPU repack does, and having
+both the one-row and the row-pair programs read that layout. Not done.
+
+### Q5_K: the GGUF-block program, no prepared copies
+
+Planned Qwen3 0.6B Q5_K ran at 23 tok/s decode and 4.4 GiB peak for a
+0.52 GB checkpoint. Q5_K still built its prepared copies (row-major blocks
+and 4-, 8- and 16-column panels). Its one-row projections are not in
+`singleRowPackedKColumns` (Q4_K and Q6_K only), so they ran on one core.
+They also used F32 activations: their output matched the PyTorch F32
+forward to 1e-4.
+
+`Q4Q5KRawFormat(high_bit)` now serves both Q4_K (144-byte blocks) and
+Q5_K (176-byte blocks). It uses the same scales, minimums and per-block
+program, and adds Q5_K's fifth bit from `qh` (bit `s` of byte `l`, as
+llama.cpp's `dequantize_row_q5_K`). `kReadsGgufBlocks` admits Q5_K on ARM,
+so no prepared copy is built, and one-row decode splits panels across the
+pool. Test: "K-quant GGUF-block q8_K rows match their one-row form and
+llama.cpp's product", now covering Q5_K.
+
+Qualification: first-token top-100 TVD on 12 raw prompts (`n3prompts`,
+`n4prompts` p00-p05, 250 to 5,121 tokens) against an independent PyTorch
+F32 forward over the dequantized GGUF weights (`n6ref.py`, which is
+`n4ref.py` with unit leading dimensions squeezed), and against llama.cpp.
+
+| Qwen3 0.6B Q5_K (pure) | mean TVD to PyTorch F32 | mean TVD to llama.cpp | top-1 equal to F32 |
+|---|---|---|---|
+| old (prepared panels, F32 activations) | 0.0000 | 0.1082 | 12 / 12 |
+| new (GGUF blocks, Q8_K activations) | 0.0981 | 0.1314 | 10 / 12 |
+| llama.cpp | 0.1082 | | 10 / 12 |
+
+New minus llama.cpp distance to F32: -0.0101 ± 0.0791, closer on 7 of 12.
+The new route trades the old route's F32-activation exactness for
+llama.cpp's arithmetic class, like our Q4_K and Q6_K routes.
+`--f32-activations` keeps the exact form.
+
+| Qwen3 0.6B | Prefill ms h2 / h3 / llama.cpp | Decode tok/s h2 / h3 / llama.cpp | Peak RSS GiB h2 / h3 |
+|---|---|---|---|
+| Q5_K pure, short (23) | 379 / 27 / 20-22 | 23.4 / 258 / 299-308 | 4.44 / 0.53 |
+| Q5_K pure, ~1k | 3,703 / 802 / 896-900 | 21.5 / 145.8 / 135-137 | 4.45 / 1.05 |
+| Q5_K pure, ~3k | 10,799 / 2,898 / 3,463-3,476 | 18.2 / 63.2 / 56-59 | 5.45 / 1.61 |
+| Q5_K_M, short | 311 / 29 / 20-22 | 32.5 / 229 / 299-305 | 3.37 / 0.57 |
+| Q5_K_M, ~1k | 3,239 / 782 / 897-902 | 31.4 / 145.5 / 136 | 3.82 / 1.06 |
+| Q5_K_M, ~3k | 9,689 / 2,856 / 3,468-3,476 | 24.5 / 63.1 / 58-59 | 4.05 / 1.85 |
+
+Q4_K_M token ids are identical between h2 and h3, as are prefill and decode.
+
+### The authored native decoder program is deleted
+
+`execution/native_decoder_program.zig` (2,551 lines) was reachable only
+through the live whole-model executor (`live_model_executor.zig`, with
+native and F32 KV). On native, nothing in the server or the dev CLI builds
+that executor; only `bench/unified_execution.zig` (`runDecoder`) and tests
+do. The server and the dev CLI run `NativeGenerationPipeline`, whose
+decoder never set `native_program`.
+
+Planned (dev CLI) against authored (bench `runDecoder`: prompt plus 64
+decode steps, logits copied each step) on the same session, Qwen3 0.6B,
+total ms for prompt plus 64 tokens. The bench uses synthetic token ids, so
+the totals compare cost, not outputs.
+
+| Format | short: authored / planned | ~1k: authored / planned |
+|---|---|---|
+| F32 | 1,253 / 1,343 | 2,103 / 2,003 |
+| Q8_0 | 267 / 378 | 1,415 / 1,291 |
+| Q5_K (old prepared route) | 2,968 / 3,134 | 6,689 / 6,707 |
+| Q4_K_M (authored declines; eager) | 283 / 265 | 1,621 / 1,215 |
+
+The authored program is bit-identical to the eager decoder by
+construction (its "original parity" tests). At short prompts planned took
+7% (F32) and 42% (Q8_0) longer; at 1k planned was faster. With Q5_K on the
+GGUF-block program (above), Q5_K is now declined by the authored program
+and planned is 11x faster. Planned short Q8_0 prefill (153 ms for 23
+tokens, against 26 for Q4_K_M) is the gap to close next. The bench's
+chunked-prefill check fails (`ChunkedPrefillOutputChanged`) at 1k for Q8_0,
+Q5_K_M and Q4_K_M on the live executor. That is the eager route, not
+planned.
+
+Deleted: the program, its definition template slot (`session_decoder`),
+the live executor's preparation, statistics and construction reports, the
+decoder runtime's `native_program` hook, the legacy-fallback counters
+(`nativeProgramFallback`), the 44 tests in the file, 16 in
+`architecture_session.zig` and 3 elsewhere. The one-layer F32 fixture that the
+prompt-lookup tests use moved to `execution/decoder_test_fixture.zig`.
+
+Still left after the deletion (dead but compiled lazily):
+- the `Authored*` source-query helpers in `native_compute.zig`;
+- `runtime_observation.NativePrograms` and `NativeProgramBank`;
+- the native program call storage in `physical_buffers.zig`.
+
+### Server native decode is eager by default
+
+On native, a non-streaming server request without a prompt cache runs
+with `execution_lock` set (`canIsolateGeneration`). `plainKvEnabled` then
+sees no turn-taking: only Metal with a scheduler lease counts. Such a
+request therefore decodes eagerly (`gpt_arch.forward`), a non-plan path,
+unless `ANTFLY_GPT_PLAIN_KV=1`. Streaming and prompt-cache requests take
+planned steps. Routing native server requests to planned steps under the
+scheduler's turn is still to do. It decides whether the eager decoder can
+be deleted.
+
+### Timings (two interleaved rounds, same session)
+
+Qwen3 0.6B Q4_K_M:
+
+| Prompt | Prefill ms base / hB / h2 / llama.cpp | Decode tok/s base / hB / h2 / llama.cpp | Peak RSS GiB base / hB / h2 / llama-server |
+|---|---|---|---|
+| short (23) | 24-25 / 33-34 / 26 / 16.8 | 256-257 / 261-263 / 266.7 / 335-339 | 3.35 / 0.53 / 0.52-0.84 / 3.1 |
+| ~1k | 951-954 / 800-804 / 783-784 / 799-802 | 102.7-103.1 / 147.1-147.5 / 148.5-148.8 / 140-142 | 3.88-4.30 / 1.02 / 1.01-1.02 |
+| ~3k | 3,615-3,623 / 2,876-2,877 / 2,842-2,849 / 3,168-3,177 | 40.6-40.7 / 63.2-63.4 / 63.6 / 59.1-59.5 | 5.32 / 1.81 / 1.80-1.81 |
+
+Gemma 4 E2B Q4_0:
+
+| Prompt | Prefill ms base / hB / h2 / llama.cpp | Decode tok/s base / hB / h2 / llama.cpp | Peak RSS GiB base / hB / h2 |
+|---|---|---|---|
+| short (31) | 99 / 53 / 53 / 29-31 | 92.6-92.8 / 98.8-99.1 / 98.9-99.1 / 128 | 1.64 / 1.61-1.62 / 1.62 |
+| ~1k | 1,068-1,070 / 716-718 / 714-720 / 599-609 | 77.7-77.8 / 78.6-78.7 / 79.1-79.5 / 112 | 2.36 / 1.94 / 1.93-2.07 |
+| ~3k | 3,107-3,114 / 2,116-2,128 / 2,110-2,115 / 1,927-1,935 | 67.2-67.4 / 68.9-69.3 / 69.6-69.7 / 97-98 | 3.05-3.14 / 2.62-2.63 / 2.76 |
+
+Token ids for h2 are identical to hB for both models. E2B ~3k peak RSS
+was 2.76 GiB for h2 against 2.62-2.63 for hB in both rounds. Not
+investigated.
+
+Filtered tests:
+- h2 tree, Debug `-Dtest-architectures=gpt`, filters "pool", "spinning",
+  "dispatchJobs", "quant linear parallel", "small-row quant", "K-quant
+  GGUF-block", "Q4_0", "paged decode", "native dense decoders": 199
+  selected, 164 passed, 35 skipped, 0 failed.
+- Deletion tree (dabcca5401), filters "K-quant", "Q4_K", "Q5_K", "Q6_K",
+  "Q4_0", "paged decode", "prompt lookup", "live", "session decoder",
+  "physical decoder", "decoder storage", "native dense decoders", "Qwen3",
+  "pool", "spinning", "dispatchJobs", "quant linear parallel", "small-row
+  quant", "Native Call", "authored", "Whisper constructor", "Native
+  Whisper late": 546 selected, 453 passed, 92 skipped. The one failure is
+  "actual candidate Laya refinement retires first numerical bank while
+  original output floor remains live". It hits `ArchitectureNotBuilt`
+  (modern_bert) because the binary is pruned to gpt, and it is unrelated.
+- `zig build check -Dstrip=true` passed with and without `-Dcuda=true`.
+
+### Not done
+
+- Short Qwen3 prefill is 26 ms against base's 24-25 and llama.cpp's 17;
+  this needs the load-time repack described above.
+- Qwen3 short decode is 267 tok/s against 338, and E2B decode is 1.3-1.4x
+  behind llama.cpp. Neither was profiled this round.
+- Planned F32 and Q8_0 short prompts trail the deleted authored program
+  (Q8_0 short prefill 153 ms).
+- Native server decode is eager by default (above).
+- Tasks 3-4 (Whisper F16/BF16 encoder weights; Gemma 4 vision tower and
+  Qwen3 reranker planned defaults) were not started.
+
+## Native CPU kernels, round 7, 2026-12-31
+
+wolfspider M4 Max CPU, ReleaseFast. Server arms are `bench-server`
+(`-Dmetal=false`) builds with Qwen3 0.6B Q4_K_M, interleaved in three
+rounds under wolf-fifo and the timing slot, 64 generated tokens
+(`ignore_eos`, greedy). Base is plan-2106 f1329d7b18. CLI arms are the
+pruned dev CLI (`-Ddev-architectures=gpt`), two interleaved rounds. Every
+number of ours is a planned route; the route is named per row.
+
+### Native server requests take planned steps
+
+**What round 6 said, and what was true.** A non-streaming native request
+without a prompt cache runs isolated (`canIsolateGeneration`) with the
+model's execution lock, a scheduler and a lease. `plainKvEnabled` counted
+only Metal as turn-taking, so `PlainKvDecode` was off for it
+(`plain kv: decode unplanned ... lock=true scheduler=true`). Round 6 read
+that as an eager decode. It was not: with `ANTFLY_INFERENCE_PLAN_STATS=1`
+the base server logs `plan: 64 forwards (63 guided)` from `PlannedBatch`
+for a lone 70-token request, so each step went through
+`runScheduledDecodeBatch` as a one-row planned forward. The eager decode
+(`physicalDecoder().eagerStep`) was reachable only by switch:
+`ANTFLY_GPT_PLAIN_KV=0` turned off both `PlainKvDecode` and
+`plannedBatch` on native.
+
+**Change.**
+- `plannedStepsFixed` (was `cudaGemmaStepsFixed`) is true for every model
+  on native: no process switch selects an eager decode there, and
+  `plannedStepsRequested` no longer reads `ANTFLY_GPT_PLAIN_KV` for native
+  (Gemma 4 included). The planned-step gate (`PlainKvDecode.enabled`) and
+  the scheduler's planned batch (`plannedBatch`) both take it.
+- `takesStepTurns`: a native request that shares the model claims the
+  scheduler's decode turn before each planned step, as Metal does. Lone
+  isolated requests now take `PlainKvDecode` steps in their turn.
+- With peers (`shouldCoordinateCurrentRequests`), a native greedy request
+  takes the scheduler's batched planned forward (`runScheduledDecodeBatch`,
+  `PlannedBatch`), as Metal does, after draining any planned step in
+  flight. The first version without this took turns one row at a time.
+- Test: "native shared requests take planned steps in the scheduler's turn
+  with the unshared request's tokens" (execution lock, scheduler and lease
+  against an unshared pipeline; same token ids).
+
+Routes after the change (`plain kv: decode planned ... lock=true
+scheduler=true lease=true`): non-streaming, streaming and prompt-cache
+requests all take `PlainKvDecode`; four concurrent requests log
+`PlannedBatch` stats (`64` and `128 forwards`).
+
+Server, Qwen3 0.6B Q4_K_M, three interleaved rounds (base / new):
+
+| Mode | Decode tok/s base | Decode tok/s new | TTFT ms base / new | Text |
+|---|---|---|---|---|
+| short (24), non-streaming | 256.0, 254.3, 254.3 | 255.9, 255.2, 251.8 | 25.0-25.3 / 25.2-28.1 | identical |
+| short, streaming | 255.0, 254.8, 253.8 | 254.3, 254.6, 254.2 | 29.8-30.3 / 30.0-30.3 | identical |
+| short, prompt cache warm (total ms) | 275, 277, 277 | 276, 281, 278 | | identical |
+| short, 4 concurrent (aggregate tok/s) | 204.6, 204.9, 203.6 | 203.5, 202.5, 204.8 | | identical to solo, 4/4 |
+| ~1k (1,080), non-streaming | 146.0, 143.6, 145.2 | 145.5, 143.7, 143.7 | 787-790 / 788-790 | identical |
+| ~1k, streaming | 146.7, 146.3, 145.9 | 146.7, 145.8, 145.9 | 782 / 782 | identical |
+| ~1k, prompt cache warm (total ms) | 522, 522, 523 | 522, 522, 524 | | identical |
+| ~1k, 4 concurrent (aggregate tok/s) | 103.5, 90.0, 89.7 | 90.0, 104.0, 92.7 | | as base |
+
+The new arm here is 512119e688, which also carried the load-time repack
+below (bit-identical, set aside); the branch head is the same change
+without it. Peak RSS of the server is not reported: `/usr/bin/time` sees
+the supervisor, not the worker process.
+
+Found, not fixed (same in both arms): at ~1k tokens a warm prompt-cache
+request's text differs from the cold request's (`ed821e4c` against
+`f92f01f4`), and the long prompt's text among four concurrent requests
+varies from run to run (three different hashes over six runs, base and new
+alike). Short prompts are stable.
+
+Still reaching the eager decode on native: prompt-lookup speculation
+(`lookup_stats`, opt-in), and a step whose paged view the planned step does
+not serve (`plainKvStepServes`: trimmed or selected KV). Qwen 3.5 has no
+planned step on native (`qwen35PlainStepServes` is Metal and CUDA only).
+
+### The authored native program's observations are deleted
+
+`runtime_observation.NativePrograms`, `NativeProgramBank`,
+`nativeProgram` and `nativeProgramBank` had no producer outside their own
+tests since round 6. They are gone with the telemetry and invocation-report
+fields that copied them (`authored_native_programs`,
+`authored_native_program_bank`), the report's bank-derived storage fields
+and their scope tags, and five tests. The coverage-publication test keeps
+its execution-precedence half.
+
+Unused `Authored*` helpers in `native_compute.zig` are deleted
+(`authoredResidentF32Shape`, `authoredQuantizedIdentity`,
+`validateAuthoredSourceQueries`, `validateResidentQuantizedTaskOwnership`,
+`authoredLinearPairSupported`, `validateAuthoredAttention`). Not dead, so
+kept: `authoredResidentSourceQuery` (Florence's dense decoder schedule and
+the packed-row gather recipe), `authoredQuantizedIdentityLocked`
+(packed-row gather), `authoredResidentF32Plane` (a held-weight test), and
+the native program call storage in `physical_buffers.zig`: the dense
+decoder schedule (Florence) seals program storage through
+`sealProgramStorage`, and frame execution runs the prepared calls
+(`nativeProgramCall`).
+
+### Load-time interleaved repack of Q4_K/Q5_K/Q6_K: set aside
+
+Profile of the short Qwen3 Q4_K_M prefill (`sample`, unstripped CLI):
+`buildPair` is 1,991 samples against 4,365 in the row-pair fold, about a
+third of the projection time, as round 6 estimated.
+
+Branch `plan-2106-native7-repack` (dfa35e195f) repacks ARM Q4_K, Q5_K
+and Q6_K matrices with an even column count at preparation into column
+pairs, quant bytes interleaved in eight-byte chunks (`kPairInterleave`;
+same bytes as the GGUF blocks), a prepared layout `k_pair_interleaved`,
+and releases the mapped GGUF pages (`adviseBytesDontNeed`). The row-pair
+form builds its SMMLA operands from it with loads and masks
+(`buildPairRep`); the one-row form computes four column pairs per
+activation block with the activation halves spread once (`kDupHalf`).
+Integer sums and float steps per element are the GGUF-block program's.
+Test: "K-quant pair-interleaved blocks give the GGUF-block program's bits
+at every row count" (1, 2, 3, 7, 24 and 66 rows; whole panels, a two-pair
+tail and one pair; bit-equal outputs). Token ids are identical to the
+GGUF-block route for every row below.
+
+| Arm (CLI, two rounds) | Qwen3 Q4_K_M short prefill ms | short decode tok/s | E2B ~1k decode | E2B ~3k decode |
+|---|---|---|---|---|
+| GGUF blocks (h1) | 25-27 | 263.4-265.6 | 77.7-78.3 | 68.5-69.4 |
+| repack, one pair per step (h2) | 25 | 262.3-263.4 | 76.9-77.2 | 67.4-67.7 |
+| repack, four pairs (h3) | 25-26 | 262.3-264.5 | 76.9-77.4 | 67.2-67.7 |
+
+Short prefill gains about 1 ms (llama.cpp: 13-16 ms for its 15-token
+form of the prompt). E2B decode at ~1k and ~3k loses 1-2.5% in every
+round (its K-quant tensors, not its Q4_0 projections, take the repack).
+That breaks the no-slower bar, so the branch head does not carry it. The
+cause of the E2B loss is not found.
+
+### Q8_0 short prefill: half of it is weight preparation per load
+
+The dev CLI reloads the model for every `--repeat` pass
+(`load_model=62` per pass). Q8_0 weights are lazy and build their
+prepared copies on first use (`getWeightForPreparedLazy` ->
+`ensurePreparedKBlock` -> `prepareNativeQuantizedStorage`,
+`prepareQ8_0PanelPackedStorage`), inside the first prefill. In the
+profile of the 150 ms Q8_0 short prefill, preparation is 2,364 samples
+against 2,376 in the Q8_0 projections
+(`linearQ8_0QuantizedInputPreparedPanelRange`, grouped range). The
+deleted authored program's bench measured warm iterations, so the round 6
+comparison (153 against a 267 ms authored total) mixed cold and warm. A
+resident server pays the preparation once. Not done: Q8_0 projections
+reading GGUF blocks or an interleaved one-copy layout (Q8_0 keeps prepared
+copies besides the mapped blocks), and a warm comparison.
+
+### E2B ~3k peak RSS: run-to-run, not round 6
+
+Same binary, same prompt: h2 measured 2.62 and 2.75 GiB, h1 2.61-2.63 and
+2.75, h3 2.64 and 2.76. Short Qwen3 runs show the same two levels
+(0.52-0.53 against 0.84-0.93 GiB) in every arm. The 2.62 against 2.76
+GiB of round 6 is this variation.
+
+### Timings (CLI, planned route)
+
+Qwen3 0.6B Q4_K_M, branch head route (h1 build: gate change only; the CLI
+path has no execution lock, so later commits do not change it), with
+llama.cpp (`llama-server -ngl 0 --device none -t 10`, same session; it
+tokenizes the raw short prompt to 15 tokens):
+
+| Prompt | Prefill ms ours / llama.cpp | Decode tok/s ours / llama.cpp | Peak RSS GiB ours |
+|---|---|---|---|
+| short (23) | 25-27 / 13.0-16.3 | 263.4-265.6 / 336.5-336.8 | 0.52-0.84 |
+| ~1k | 786-800 / 788-791 | 147.5-148.8 / 140.3-140.4 | 1.01 |
+| ~3k | 2,851-2,907 / 3,335-3,341 | 62.7-63.2 / 58.4-58.7 | 1.59-1.81 |
+
+Decode profile at ~2k tokens (Q4_K_M): paged decode attention
+(`PagedDecodeSplit`) 15,757 samples against 12,721 in the K-quant
+one-row projections; the short-prompt decode gap to llama.cpp (264 against
+337 tok/s) was not profiled further.
+
+### Filtered tests and checks
+
+- Head tree, Debug `-Dtest-architectures=gpt` (stinkbug): see the
+  hand-back for the final run; on 512119e688 the broad filter set
+  ("native shared requests", "K-quant", "Q4_K", "Q5_K", "Q6_K", "Native
+  full generation prefix reuse", "coverage publication", "Native Call",
+  "observation", "paged decode", "planned batch", "pool", "Qwen3",
+  "prompt lookup", "live", ...) selected 581: 483 passed, 95 skipped, 6
+  failed, all `ArchitectureNotBuilt` (modern_bert, bert) in the pruned
+  binary.
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true`, passed.
+
+### Not done
+
+- Short Qwen3 prefill 25-27 ms against llama.cpp's 13-16 (the repack
+  above recovers about 1 ms and is set aside).
+- Short decode 264 against 337 tok/s, and E2B decode, not profiled
+  further.
+- Q8_0 one-copy layout and warm Q8_0/F32 comparison.
+- Whisper native F16/BF16 encoder weights; Gemma 4 vision tower and Qwen3
+  reranker planned defaults on native: not started.
