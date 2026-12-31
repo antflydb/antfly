@@ -7005,6 +7005,10 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "antfly-storage-owner-test",
             "antfly-api-restore-owner-test",
             "antfly-retained-graph-db-test",
+            "antfly-api-mcp-auth-test",
+            "antfly-raft-storage-test",
+            '-Dtest-filter="QuePaxa slot admission rejects replaced successor"',
+            '-Dtest-filter="QuePaxa inherited statement replay"',
             "capi-cypher-test",
             "docstore-row-heap-test",
             "antfly-common-secrets-test",
@@ -7063,6 +7067,21 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         restore = build.split("const restore_owner_tests = b.addTest(", 1)[1].split(
             'b.step("antfly-api-restore-owner-test"', 1
         )[0]
+        data = (ROOT / "antfly/build/data_tests.zig").read_text()
+        defaults = data.split("const lib_data_runtime_default_filters =", 1)[1].split(
+            "const lib_data_runtime_tests =", 1
+        )[0]
+        for name in (
+            "QuePaxa inherited statement replay",
+            "QuePaxa slot admission rejects replaced successor",
+            "raft model encrypted statement replacement",
+        ):
+            self.assertIn(f'"{name}"', defaults)
+        api = (ROOT / "antfly/build/api_tests.zig").read_text()
+        auth = api.split("const mcp_auth_filters =", 1)[1].split(";", 1)[0]
+        self.assertIn('"MCP restore forwards destination policy"', auth)
+        adapter = ROOT / "antfly/src/api_http_runtime_test_root.zig"
+        self.assertIn('@import("api/protocol_adapters.zig")', adapter.read_text())
         self.assertIn('"restore owner canceled empty voter"', restore)
 
 

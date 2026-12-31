@@ -52,7 +52,7 @@ if [[ "$stage" == release ]]; then
         antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
-        antfly-api-restore-owner-test antfly-native-fk-generation-test
+        antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
         antfly-storage-db-restore-managed-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
@@ -157,6 +157,8 @@ if [[ "$stage" == release ]]; then
         "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion"
         "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain"
         "raft model encrypted statement replacement validates missed writes against the original mounted route"
+        "raft model encrypted statement replacement interrupts long suffix walks and rechecks at the cut"
+        "MCP restore forwards destination policy alternatives and rejects unbound manifest pins"
         "native backup origin releases the encoded protected manifest before restore"
         "native backup origin releases a repair name if growing the repair list fails"
         "restore materialization streams a pinned manifest and preserves the last verified copy on interruption"
@@ -599,7 +601,7 @@ if [[ "$stage" == release ]]; then
         -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/maintenance.log"
     # Exercise unfiltered recovery and scheduler suites before fault injection.
-    "${build[@]}" lib-raft-test antfly-raft-snapshot-publication-test \
+    "${build[@]}" lib-raft-test antfly-raft-snapshot-publication-test antfly-raft-storage-test \
         -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     require_tests_passed "$reports/recovery.log" \
@@ -666,6 +668,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="statement proof decoder cannot be inferred" \
     -Dtest-filter="QuePaxa policy installs reject" \
     -Dtest-filter="QuePaxa inherited statement replay" \
+    -Dtest-filter="QuePaxa slot admission rejects replaced successor" \
     -Dtest-filter="QuePaxa successor work reasserts" \
     -Dtest-filter="raft DAG" \
     -Dtest-filter="Raft logical publication rejects" \

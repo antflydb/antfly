@@ -132,6 +132,8 @@ STORAGE_TESTS = (
     "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion",
     "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain",
     "raft model encrypted statement replacement validates missed writes against the original mounted route",
+    "raft model encrypted statement replacement interrupts long suffix walks and rechecks at the cut",
+    "MCP restore forwards destination policy alternatives and rejects unbound manifest pins",
     "LEANN statement reader advances one owned record key across pages and rejects misplaced records",
     "native backup origin releases the encoded protected manifest before restore",
     "native backup origin releases a repair name if growing the repair list fails",

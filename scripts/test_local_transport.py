@@ -882,6 +882,32 @@ def catalog_snapshot_evidence():
     ]
 
 
+def rotation_receipt(row):
+    row = dict(row)
+    row.pop("receipt_sha256", None)
+    return dict(row, receipt_sha256=canonical_json_sha256(row))
+
+
+def rotation_evidence(backend):
+    cuts = ([17, 5, 2, 18, 64, 128], [17, 6, 3, 25, 64, 129], [17, 4, 3, 32, 64, 128])
+    return [
+        rotation_receipt(
+            dict(
+                catalog_backend=backend,
+                data_backend=backend,
+                managed_backend="raft",
+                incarnation_sha256=canonical_json_sha256(["cluster", backend]),
+                root_sha256=canonical_json_sha256(["root", backend, cut[1]]),
+                capture_sha256=canonical_json_sha256(["capture", backend, cut[1]]),
+                physical_sha256=canonical_json_sha256(["physical", backend, cut[1]]),
+                inventory_sha256=canonical_json_sha256(["inventory", backend, cut[1]]),
+                cut=cut,
+            )
+        )
+        for cut in cuts
+    ]
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -1006,15 +1032,14 @@ def results(path, names, *, volume=False):
                 name="quepaxa_statement_grants",
                 value="remote-warm-current-cold-both-revoked",
             )
-        if name in local.expected_cases(local.FOCUSED[local.ROTATION_FOCUS]):
+        if backend := local.ROTATION_CASES.get(name):
             props = ET.SubElement(case, "properties")
-            for observation in (
-                "[17,5,2,18,64,128]",
-                "[17,6,3,25,64,129]",
-                "[17,4,3,32,64,128]",
-            ):
+            for observation in rotation_evidence(backend):
                 ET.SubElement(
-                    props, "property", name="local_managed_rotation", value=observation
+                    props,
+                    "property",
+                    name="local_managed_rotation",
+                    value=json.dumps(observation),
                 )
         if name in local.CATALOG_CASES:
             ET.SubElement(
@@ -3491,18 +3516,32 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     else:
         assert "managed_sql_grants" not in report
     if focus == local.ROTATION_FOCUS:
-        expected_rotation = {
-            "group": 17,
-            "recovered_prefix": 64,
-            "voters": [
-                dict(voter=5, cut_term=2, cut_index=18, applied=128),
-                dict(voter=6, cut_term=3, cut_index=25, applied=129),
-                dict(voter=4, cut_term=3, cut_index=32, applied=128),
-            ],
-        }
-        assert report["local_managed_rotation"] == dict.fromkeys(
-            ("raft", "quepaxa"), expected_rotation
-        )
+        rotations = report["local_managed_rotation"]
+        assert rotations.keys() == {"raft", "quepaxa"}
+        for backend, rotation in rotations.items():
+            receipts = rotation_evidence(backend)
+            assert rotation == dict(
+                catalog_backend=backend,
+                data_backend=backend,
+                managed_backend="raft",
+                incarnation_sha256=receipts[0]["incarnation_sha256"],
+                group=17,
+                recovered_prefix=64,
+                voters=[
+                    dict(
+                        voter=row["cut"][1],
+                        cut_term=row["cut"][2],
+                        cut_index=row["cut"][3],
+                        applied=row["cut"][5],
+                        root_sha256=row["root_sha256"],
+                        capture_sha256=row["capture_sha256"],
+                        physical_sha256=row["physical_sha256"],
+                        inventory_sha256=row["inventory_sha256"],
+                        receipt_sha256=row["receipt_sha256"],
+                    )
+                    for row in receipts
+                ],
+            )
     if focus == local.REMOTE_DOCUMENT_FOCUS:
         assert report["remote_document_grants"] == {
             backend: {
@@ -3790,8 +3829,102 @@ def test_managed_rotation_requires_one_recovered_roster(tmp_path, replacement):
     props = suite[0].find("properties")
     if replacement is None:
         props.remove(props[1])
+    elif replacement.startswith("["):
+        row = json.loads(props[1].get("value"))
+        row["cut"] = json.loads(replacement)
+        props[1].set("value", json.dumps(rotation_receipt(row)))
     else:
         props[1].set("value", replacement)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid local managed rotation"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "legacy",
+        "wrong-host",
+        "catalog_backend",
+        "data_backend",
+        "managed_backend",
+        "different-cluster",
+        "duplicate-field",
+        "missing-root",
+        "empty-inventory",
+        "malformed-physical",
+        "unbound-cut",
+        "unbound-inventory",
+    ],
+)
+def test_managed_rotation_binds_selected_host_and_cold_inventory(tmp_path, change):
+    matrix = local.FOCUSED[local.ROTATION_FOCUS]
+    path = tmp_path / "results.xml"
+    selected = [
+        name for name, host in local.ROTATION_CASES.items() if host == "quepaxa"
+    ]
+    suite = results(path, selected, volume=True)
+    props = suite[0].find("properties")
+    if change == "wrong-host":
+        for prop, row in zip(props, rotation_evidence("raft"), strict=True):
+            prop.set("value", json.dumps(row))
+    else:
+        row = json.loads(props[0].get("value"))
+        if change == "legacy":
+            value = json.dumps(row["cut"])
+        elif change == "duplicate-field":
+            value = '{"managed_backend":"raft",' + json.dumps(row)[1:]
+        elif change.startswith("unbound-"):
+            if change == "unbound-cut":
+                row["cut"][-1] += 1
+            else:
+                row["inventory_sha256"] = canonical_json_sha256("other")
+            value = json.dumps(row)
+        else:
+            if change.endswith("_backend"):
+                row[change] = "quepaxa" if change == "managed_backend" else "raft"
+            elif change == "different-cluster":
+                row["incarnation_sha256"] = canonical_json_sha256("other")
+            elif change == "missing-root":
+                del row["root_sha256"]
+            elif change == "empty-inventory":
+                row["inventory_sha256"] = hashlib.sha256(b"").hexdigest()
+            else:
+                row["physical_sha256"] = []
+            value = json.dumps(rotation_receipt(row))
+        props[0].set("value", value)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid local managed rotation"):
+        local.verify_results(path, matrix, selection=selected)
+
+
+@pytest.mark.parametrize("scope", ["same-host", "across-hosts"])
+@pytest.mark.parametrize(
+    "pin", ["root_sha256", "capture_sha256", "physical_sha256", "inventory_sha256"]
+)
+def test_managed_rotation_rejects_reused_cold_pins(tmp_path, scope, pin):
+    matrix = local.FOCUSED[local.ROTATION_FOCUS]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.ROTATION_CASES, volume=True)
+    source = suite[0].find("properties")[0]
+    target = suite[0 if scope == "same-host" else 1].find("properties")[1]
+    row = json.loads(target.get("value"))
+    row[pin] = json.loads(source.get("value"))[pin]
+    target.set("value", json.dumps(rotation_receipt(row)))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid local managed rotation"):
+        local.verify_results(path, matrix)
+
+
+def test_managed_rotation_rejects_reused_cluster(tmp_path):
+    matrix = local.FOCUSED[local.ROTATION_FOCUS]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.ROTATION_CASES, volume=True)
+    source = json.loads(suite[0].find("properties")[0].get("value"))
+    for prop in suite[1].find("properties"):
+        row = json.loads(prop.get("value"))
+        row["incarnation_sha256"] = source["incarnation_sha256"]
+        prop.set("value", json.dumps(rotation_receipt(row)))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="invalid local managed rotation"):
         local.verify_results(path, matrix)
@@ -6840,7 +6973,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 223
+    assert len(_engine_results()) == 225
 
 
 @pytest.mark.parametrize(

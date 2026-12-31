@@ -45,6 +45,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_data_runtime_default_filters = [_][]const u8{
         "OCR recovery catalog",
         "QuePaxa slot admission distinguishes guarded vectors",
+        "QuePaxa slot admission rejects replaced successor",
         "QuePaxa voter WAL flushes raw blocks",
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
@@ -288,7 +289,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "standby journal readers follow the publishing primary",
         "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers",
         "statement proof decoder cannot be inferred from an activated storage marker",
-        "QuePaxa inherited statement replay requires the verified successor log and ends before mount",
+        "QuePaxa inherited statement replay",
         "QuePaxa successor work reasserts only the unsealed close at its exact parent cut",
         "online merge admission distinguishes unsupported peers and fences leader authority",
         "distributed online merge admission declines both owners and direct source proposals",

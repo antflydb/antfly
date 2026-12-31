@@ -7615,6 +7615,35 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
     assert orphan.status_code == 409, orphan.text
 
 
+def _rotation_host(cluster):
+    """Observe the actual host processes, independently of pytest's parameter ID."""
+
+    def backend(procs, flag):
+        assert len(procs) == 3 and all(proc.poll() is None for proc in procs)
+        (observed,) = {"quepaxa" if flag in proc.args else "raft" for proc in procs}
+        return observed
+
+    catalog = backend(cluster.metadata_procs, "--quepaxa-catalog")
+    data = backend(cluster.data_procs, "--quepaxa-data")
+    assert (catalog, data) == (cluster.backend, cluster.data_backend)
+    for index, proc in enumerate(cluster.data_procs):
+        args = proc.args
+        assert args[args.index("--store-id") + 1] == str(index + 4)
+        if cluster.rotation_recovery_configs:
+            # Verify the opened profile, not just the files offered to the audit.
+            config = args[args.index("--config") + 1]
+            assert config == str(cluster.rotation_recovery_configs[index])
+    return dict(
+        catalog_backend=catalog,
+        data_backend=data,
+        # The managed file cohort uses dedicated Raft voters on either host.
+        managed_backend="raft",
+        incarnation_sha256=hashlib.sha256(
+            cluster.catalog_incarnation.encode("ascii")
+        ).hexdigest(),
+    )
+
+
 @pytest.mark.parametrize(
     "managed_enrollment_cluster",
     [
@@ -7628,6 +7657,11 @@ def test_live_replica_rotation_waits_for_quorum(
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
+    host = _rotation_host(cluster)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.evidence import canonical_json_sha256, root_checkpoint_digest
+
     policy = secrets.token_hex(16)
     enrollment = secrets.token_hex(16)
     _write_keyring(
@@ -7939,6 +7973,7 @@ def test_live_replica_rotation_waits_for_quorum(
     assert set(cluster.rotation_recovery_configs) == {0, 1, 2}
     voters = (target, other, leader)
     cluster.cold_restart_data_voters()
+    assert _rotation_host(cluster) == host
     recovered_leader = cluster.checkpoint_data_leader(
         group, after_term=max(cut_terms.values())
     )
@@ -8039,6 +8074,8 @@ def test_live_replica_rotation_waits_for_quorum(
         ).raise_for_status()
     check_access(False)
 
+    receipts = {}
+
     def audit_recovered_roster():
         # Re-pin only the selected state after its committed suffix. All old
         # roots, captures, selectors and directory envelopes must still match
@@ -8051,10 +8088,45 @@ def test_live_replica_rotation_waits_for_quorum(
             )
             assert selected["sha256"] != digest
             selected["sha256"] = digest
-        audit_stopped_rotation(cluster, policy, inventories, recovered=True)
+        audit = audit_stopped_rotation(cluster, policy, inventories, recovered=True)
+        for voter, copies in inventories.items():
+            # Hash the independently reconciled cold inventory, including WAL
+            # controls. Exclude the voter label so relabeling cannot make a
+            # repeated inventory appear distinct.
+            owner = f"{voter}/"
+            pins = {
+                ref.removeprefix(owner): row["expected_sha256"]
+                for ref, row in audit.items()
+                if ref.startswith(owner)
+            }
+            assert all(pins[item["ref"]] == item["sha256"] for item in copies)
+            (state,) = (item for item in copies if item["ref"] == "ordinary-state")
+            binding = state["managed_raft_binding"]
+            assert binding["metadata_incarnation"] == cluster.catalog_incarnation
+            capture = audit[owner + "capture"]
+            assert capture["format"] == "raft_rotation_capture"
+            assert capture["donor"] == voter and capture["group"] == group
+            receipt = dict(
+                **host,
+                root_sha256=root_checkpoint_digest(binding["root_id"]),
+                capture_sha256=pins["capture"],
+                physical_sha256=pins["physical"],
+                inventory_sha256=canonical_json_sha256(pins),
+                cut=[
+                    group,
+                    voter,
+                    capture["term"],
+                    capture["index"],
+                    prefix,
+                    applied[voter],
+                ],
+            )
+            receipt["receipt_sha256"] = canonical_json_sha256(receipt)
+            receipts[voter] = receipt
 
     cluster.cold_restart_data_voters(before_start=audit_recovered_roster)
     cluster.checkpoint_data_leader(group)
+    assert _rotation_host(cluster) == host
     check_access(False)
     for membership in memberships:
         requests.post(
@@ -8065,21 +8137,7 @@ def test_live_replica_rotation_waits_for_quorum(
     # Report the audited cuts in rotation order only after the successor-only
     # roster has reopened and rechecked access. Never export key IDs or paths.
     for voter in voters:
-        (capture,) = (item for item in inventories[voter] if item["ref"] == "capture")
-        assert capture["donor"] == voter
-        record_property(
-            "local_managed_rotation",
-            json.dumps(
-                [
-                    capture["group"],
-                    voter,
-                    capture["term"],
-                    capture["index"],
-                    prefix,
-                    applied[voter],
-                ]
-            ),
-        )
+        record_property("local_managed_rotation", json.dumps(receipts[voter]))
 
 
 def _managed_sql_check(record_property, check):

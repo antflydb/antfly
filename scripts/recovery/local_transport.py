@@ -2534,30 +2534,50 @@ def checkpoint_supersession(case, catalog, unmatched):
     return row
 
 
-def managed_rotation_progress(receipts):
-    """Reconcile the three local Raft captures with the cold-roster write."""
+def managed_rotation_progress(receipts, backend, claimed):
+    """Reconcile dedicated Raft captures on one observed cold host cluster."""
     message = "invalid local managed rotation evidence"
     if len(receipts) != 3 or not all(receipts):
         raise ValueError(message)
+    host = dict(catalog_backend=backend, data_backend=backend, managed_backend="raft")
+    pins = ("root_sha256", "capture_sha256", "physical_sha256", "inventory_sha256")
+    fields = {*host, *pins, "incarnation_sha256", "cut", "receipt_sha256"}
     voters = []
     seen = set()
     previous_term = previous_index = 0
     for receipt in receipts:
         try:
-            row = json.loads(receipt)
-        except ValueError as exc:
+            row = json.loads(receipt, object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError) as exc:
             raise ValueError(message) from exc
         if (
-            not isinstance(row, list)
-            or len(row) != 6
-            or any(type(value) is not int or not 0 < value < 2**64 for value in row)
+            not isinstance(row, dict)
+            or row.keys() != fields
+            or any(row[key] != value for key, value in host.items())
+            or not valid_nonempty_pin(row["incarnation_sha256"])
+            or not all(valid_nonempty_pin(row[key]) for key in pins)
+            or not isinstance(values := row["cut"], list)
+            or len(values) != 6
+            or any(type(value) is not int or not 0 < value < 2**64 for value in values)
         ):
             raise ValueError(message)
-        group, voter, term, index, prefix, applied = row
+        checksum = row.pop("receipt_sha256")
+        if checksum != canonical_json_sha256(row):
+            raise ValueError(message)
+        group, voter, term, index, prefix, applied = values
+        incarnation = row["incarnation_sha256"]
         if not voters:
-            cut = (group, prefix)
+            if incarnation in claimed:
+                raise ValueError(message)
+            claimed.add(incarnation)
+            cut = (incarnation, group, prefix)
+        # Numerical cuts may coincide across runs. The underlying roots,
+        # captures and cold generations must never be counted twice.
+        observed = {key: row[key] for key in pins}
         if (
-            (group, prefix) != cut
+            (incarnation, group, prefix) != cut
+            or len(set(observed.values())) != len(pins)
+            or not claimed.isdisjoint(observed.values())
             or voter not in (4, 5, 6)
             or voter in seen
             or term < previous_term
@@ -2565,12 +2585,26 @@ def managed_rotation_progress(receipts):
             or applied <= max(index, prefix)
         ):
             raise ValueError(message)
+        claimed.update(observed.values())
         voters.append(
-            dict(voter=voter, cut_term=term, cut_index=index, applied=applied)
+            dict(
+                voter=voter,
+                cut_term=term,
+                cut_index=index,
+                applied=applied,
+                **observed,
+                receipt_sha256=checksum,
+            )
         )
         seen.add(voter)
         previous_term, previous_index = term, index
-    return dict(group=group, recovered_prefix=prefix, voters=voters)
+    return dict(
+        **host,
+        incarnation_sha256=incarnation,
+        group=group,
+        recovered_prefix=prefix,
+        voters=voters,
+    )
 
 
 # Only the responsible testcase can consume these properties. Index the
@@ -2734,6 +2768,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     )
     seen = set()
     timings = {}
+    rotation_identities = set()
     report = ET.parse(path)
     for node in report.iter():
         if node.tag == "testcase" and any(
@@ -2986,7 +3021,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         if name in ROTATION_CASES:
             catalog = ROTATION_CASES[name]
             timings.setdefault("local_managed_rotation", {})[catalog] = (
-                managed_rotation_progress(managed)
+                managed_rotation_progress(managed, catalog, rotation_identities)
             )
         elif managed:
             raise ValueError("misplaced local managed rotation evidence")
