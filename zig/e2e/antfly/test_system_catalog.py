@@ -1003,12 +1003,12 @@ def test_distributed_sql_document_index_update_survives_cold_majority(
         assert updated["rows_affected"] == 1, updated
         expect_state(observer, "ready", "Ready Again")
 
-        def expect_second_row(origin, expected):
+        def expect_row(origin, key, expected):
             result = _execute_distributed_sql(
                 cluster,
                 session,
                 origin,
-                f"SELECT status FROM {table} WHERE _id='doc-b'",
+                f"SELECT status FROM {table} WHERE _id='{key}'",
                 retry_precommit_read=True,
             )
             assert result["rows"] == expected, result
@@ -1028,12 +1028,40 @@ def test_distributed_sql_document_index_update_survives_cold_majority(
             allowed_error_code="23505",
         )
         assert duplicate.get("code") == "23505", duplicate
-        expect_second_row(observer, [["Pending Removal"]])
+        expect_row(observer, "doc-b", [["Pending Removal"]])
         deleted = _execute_distributed_sql(
             cluster, session, observer, f"DELETE FROM {table} WHERE _id='doc-b'"
         )
         assert deleted["rows_affected"] == 1, deleted
-        expect_second_row(reader, [])
+        expect_row(reader, "doc-b", [])
+
+        # Two gateways can both observe an absent key before either prepares.
+        # The loser may hit a serialization conflict or see the winning row.
+        ready = threading.Barrier(2, timeout=10)
+
+        def contend(origin, value):
+            statement = f"INSERT INTO {table} (_id, status) VALUES ('doc-c', '{value}')"
+            ready.wait()
+            reply = requests.post(
+                origin + "/sql", json={"statement": statement}, timeout=30
+            )
+            return value, reply.status_code, reply.json()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left = pool.submit(contend, writer, "Left")
+            right = pool.submit(contend, reader, "Right")
+            replies = [left.result(), right.result()]
+        winners = [value for value, status, _ in replies if status == 200]
+        assert len(winners) == 1, replies
+        (winner,) = winners
+        for _, status, body in replies:
+            if status == 200:
+                assert body["rows_affected"] == 1, replies
+            elif body.get("code") == "40001":
+                assert status == 409 and body.get("retryable") is True, replies
+            else:
+                assert status == 400 and body.get("code") == "23505", replies
+        expect_row(observer, "doc-c", [[winner]])
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         assert (
@@ -1043,7 +1071,8 @@ def test_distributed_sql_document_index_update_survives_cold_majority(
             cluster, session, (reader, observer), table_path, index, "full_text"
         )
         expect_state(reader, "ready", "Ready Again")
-        expect_second_row(observer, [])
+        expect_row(observer, "doc-b", [])
+        expect_row(reader, "doc-c", [[winner]])
         assert cluster.metadata_procs[0].poll() is not None
         assert cluster.data_procs[0].poll() is not None
 
