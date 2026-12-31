@@ -1,0 +1,30 @@
+{
+ "task": "T2",
+ "arm": "baseline",
+ "rep": 1,
+ "model": "sonnet",
+ "input_tokens": 16,
+ "cache_creation_tokens": 24942,
+ "cache_read_tokens": 139864,
+ "output_tokens": 2917,
+ "cost_usd": 0.14295639999999998,
+ "turns": 12,
+ "tool_calls": 11,
+ "tools": {
+  "Grep": 5,
+  "Read": 6
+ },
+ "seconds": 20.2,
+ "answer": "In `antfly/zig/pkg/antfly-embedded/src/search/analysis.zig`:\n\n**Implementation:** `applyCamelCase` (line 1164) splits each token before every ASCII uppercase letter after the first character and lowercases the parts, so `HTTPServer` becomes `h`, `t`, `t`, `p`, `server`.\n\n**Dispatcher:** `TokenFilter.applyControlled` (line 850) switches on the filter type, and its `.camel_case` arm (line 864) calls `applyCamelCase`. The public `TokenFilter.apply` (line 847) is a wrapper around it.\n\n**Analyzer functions that run `camel_case` through the dispatcher:**\n- `Analyzer.analyzeControlled` (line 1798, call at 1814) is the normal path, reached from `Analyzer.analyze` (line 1795) and `ControlledAnalyzer.analyze` (line 1911).\n- `Analyzer.analyzeWithMappedTokenOffsets` (line 1852, call at 1870) is the path that preserves source offsets.\n\n**Call sites that never apply `camel_case`:**\n- `Analyzer.analyzeWithSourceOffsetsControlled` (line 1825) has its own `applyControlled` call at 1843. If the filters include `camel_case`, it returns early at line 1829 into `analyzeWithMappedTokenOffsets`.\n- `SourceStream.next` (line 1931, call at 1976) also calls the dispatcher, but `Analyzer.sourceStream` (line 1784) returns `null` for pipelines with `camel_case`.\n\nThe configuration name `\"camel_case\"` is mapped to the `.camel_case` variant in `antfly/zig/pkg/antfly-embedded/src/introducer.zig:3459`.",
+ "total_tokens": 167739,
+ "hits": 6,
+ "items": 6,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

@@ -1,0 +1,31 @@
+{
+ "task": "T2",
+ "arm": "graph",
+ "rep": 2,
+ "model": "sonnet",
+ "input_tokens": 10,
+ "cache_creation_tokens": 8149,
+ "cache_read_tokens": 56659,
+ "output_tokens": 1425,
+ "cost_usd": 0.052531900000000006,
+ "turns": 5,
+ "tool_calls": 4,
+ "tools": {
+  "codegraph_search": 1,
+  "codegraph_impact": 1,
+  "Bash": 2
+ },
+ "seconds": 11.1,
+ "answer": "In antfly, `camel_case` is a `TokenFilter` variant applied to the token list after tokenization. All line numbers below are in `antfly/zig/pkg/antfly-embedded/src/search/analysis.zig` unless another file is named.\n\n**Implementation:** `applyCamelCase` (line 1164) splits each token before every ASCII `A`\u2013`Z` after the first byte of a part, lowercases each part and frees the original. Acronyms therefore split letter by letter (`HTTP` \u2192 `h`, `t`, `t`, `p`).\n\n**Dispatcher:** `TokenFilter.applyControlled` (line 850) switches on the filter, and `.camel_case => applyCamelCase(alloc, tokens)` is at line 864. `TokenFilter.apply` (line 847) is a wrapper around it, used in this file by tests such as `camel_case filter` (line 2594).\n\n**Analyzer functions that call the dispatcher with `camel_case`:**\n- `Analyzer.analyzeControlled` (line 1798) is the normal path, reached through `Analyzer.analyze` and `ControlledAnalyzer.analyze`.\n- `Analyzer.analyzeWithMappedTokenOffsets` (line 1852) is the path that preserves offsets into the original text.\n- `Analyzer.analyzeWithSourceOffsetsControlled` (line 1825) also calls `applyControlled`, but never for `camel_case`. If the pipeline contains it, the function returns early into `analyzeWithMappedTokenOffsets` (line 1829).\n\nThe code graph also lists `SourceStream.next` (line 1931) as a caller. It can't apply `camel_case`, because `Analyzer.sourceStream` (line 1782) returns `null` for any pipeline containing that filter.\n\n**Configuration:** the name `\"camel_case\"` is mapped to the `.camel_case` variant by `builtinTokenFilterByName` in `antfly/zig/pkg/antfly-embedded/src/introducer.zig:3455`.",
+ "total_tokens": 66243,
+ "hits": 5,
+ "items": 6,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  false
+ ]
+}

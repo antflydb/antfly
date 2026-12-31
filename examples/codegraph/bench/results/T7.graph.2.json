@@ -1,0 +1,30 @@
+{
+ "task": "T7",
+ "arm": "graph",
+ "rep": 2,
+ "model": "sonnet",
+ "input_tokens": 12,
+ "cache_creation_tokens": 19682,
+ "cache_read_tokens": 112865,
+ "output_tokens": 2959,
+ "cost_usd": 0.1196285,
+ "turns": 10,
+ "tool_calls": 9,
+ "tools": {
+  "codegraph_search": 1,
+  "Grep": 5,
+  "codegraph_explore": 1,
+  "Bash": 2
+ },
+ "seconds": 20.1,
+ "answer": "Confirmed the edge predicates and their call sites; writing up the answer now.\n\nIn the embedded engine (`antfly/zig/pkg/antfly-embedded/src/graph/`), these functions decide whether a single edge is followed. All line numbers below are non-test calls.\n\n| Used for | Function | Checks | Called from |\n|---|---|---|---|\n| Traversal | `shouldTraverseEdge`, `traversal.zig:669` | min/max weight, edge types, `edge_filter` | `traversal.zig:362` and `:395`, in `traverseWithEdgeReader` |\n| Path finding | `shouldTraverseEdge`, `paths.zig:1120` (a separate function with the same name) | same checks, using `PathFindOptions` | `paths.zig:605` and `:644` in `bfsShortestPath`; `:771` and `:809` in `dijkstraPath` |\n\n**Related per-edge predicates**\n\n- **Pattern matching:** `edgeMatchesBudgeted`, `pattern.zig:1712`, checks edge types, weights and `edge_filter`. It is called at:\n  - `pattern.zig:1256` and `:1338`, in `matchExactTwoEdgePattern`\n  - `pattern.zig:1554`, `:1588` and `:1619`, in `streamReachableNodes`\n  - Its wrapper `edgeMatches` (`pattern.zig:1708`) is only called from tests.\n- **Algebraic reachability path:** `graphEdgeTypeAllowed` (`query.zig:4232`) and `graphEdgeWeightAllowed` (`query.zig:4240`) are called at `query.zig:4121` and `:4122`, in `collectAlgebraicReachabilityEdges`. That function is used by `executeAlgebraicTraverse` (`:2890`), `executeAlgebraicShortestPath` (`:3050`) and `executeAlgebraicPattern` (`:3253`).\n\nWeight bounds are inclusive everywhere: an edge is rejected only if its weight is below `min_weight` or above `max_weight`.\n\nOutside the embedded engine, `antfly/zig/pkg/antfly/src/api/distributed_graph.zig:5434-5435` repeats the weight check inline.",
+ "total_tokens": 135518,
+ "hits": 4,
+ "items": 4,
+ "marks": [
+  true,
+  true,
+  true,
+  true
+ ]
+}

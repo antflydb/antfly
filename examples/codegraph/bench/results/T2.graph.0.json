@@ -1,0 +1,32 @@
+{
+ "task": "T2",
+ "arm": "graph",
+ "rep": 0,
+ "model": "sonnet",
+ "input_tokens": 16,
+ "cache_creation_tokens": 22156,
+ "cache_read_tokens": 127111,
+ "output_tokens": 2499,
+ "cost_usd": 0.1263571,
+ "turns": 10,
+ "tool_calls": 9,
+ "tools": {
+  "codegraph_search": 1,
+  "codegraph_impact": 1,
+  "Grep": 2,
+  "Read": 5
+ },
+ "seconds": 18.8,
+ "answer": "`camel_case` is applied by `applyCamelCase`, reached through the `TokenFilter.applyControlled` switch. All paths below are in `antfly/zig/pkg/antfly-embedded/src/search/analysis.zig`.\n\n**Implementation:** `applyCamelCase` (`analysis.zig:1164`) splits each token before every ASCII `A`\u2013`Z` after its first byte, then lowercases each part. Acronyms therefore split letter by letter: `HTTPServer` becomes `h`, `t`, `t`, `p`, `server`.\n\n**Dispatcher:** `TokenFilter.applyControlled` (`analysis.zig:850`) maps `.camel_case => applyCamelCase(alloc, tokens)` at line 864.\n\n**Analyzer functions that run `camel_case` through it:**\n- `Analyzer.analyzeControlled` (`analysis.zig:1798`, call at 1814) is the normal path, used by `Analyzer.analyze` (1795) and `ControlledAnalyzer.analyze` (1911).\n- `Analyzer.analyzeWithMappedTokenOffsets` (`analysis.zig:1852`, call at 1870) is the path when you need offsets into the original text. `Analyzer.analyzeWithSourceOffsetsControlled` (1825) redirects here at line 1829 if the filter list contains `camel_case`.\n\n**Callers of the dispatcher that never run `camel_case`:**\n- `analyzeWithSourceOffsetsControlled` has its own call at line 1843, but the redirect above means `camel_case` never reaches it.\n- `SourceStream.next` (1931, call at 1976) also calls the dispatcher, but `Analyzer.sourceStream` (1784) returns `null` for pipelines containing `camel_case`.\n\n`TokenFilter.apply` (847) is a thin public wrapper around the dispatcher, used by the `camel_case filter` test (2594).\n\n**Configuration:** the name `\"camel_case\"` is turned into the `.camel_case` variant by `builtinTokenFilterByName` (`antfly/zig/pkg/antfly-embedded/src/introducer.zig:3455`).",
+ "total_tokens": 151782,
+ "hits": 6,
+ "items": 6,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

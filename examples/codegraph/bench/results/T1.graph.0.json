@@ -1,0 +1,38 @@
+{
+ "task": "T1",
+ "arm": "graph",
+ "rep": 0,
+ "model": "sonnet",
+ "input_tokens": 10,
+ "cache_creation_tokens": 13545,
+ "cache_read_tokens": 65722,
+ "output_tokens": 2666,
+ "cost_usd": 0.0874322,
+ "turns": 6,
+ "tool_calls": 5,
+ "tools": {
+  "codegraph_explore": 1,
+  "Grep": 2,
+  "Bash": 2
+ },
+ "seconds": 19.2,
+ "answer": "`definitionDigest` in `metadata/source_control.zig:1545` has **14 direct callers outside test code**. Paths are relative to `antfly/zig/pkg/antfly/src/`.\n\n| Caller | File:line of call |\n|---|---|\n| `prepareActorWrite` | `metadata/native_source_delivery.zig:83` |\n| `replayCapturedSnapshotPage` | `metadata/native_source_delivery.zig:274` |\n| `awaitReseedRetirement` | `metadata/native_source_stream.zig:47` |\n| `reconcilePreparedReplicationSource` | `metadata/quepaxa_catalog_http.zig:2608` |\n| `requireLakeStatusTarget` | `metadata/quepaxa_replication_source_worker.zig:179` |\n| `recoverNativeReplicationSource` (worker) | `metadata/quepaxa_replication_source_worker.zig:315` |\n| `legacyIntake` | `metadata/replication_backfill.zig:1751` |\n| `requireLakeDestinationAuthority` | `metadata/replication_backfill.zig:2926` |\n| `MetadataHttpService.recoverNativeReplicationSource` | `metadata/service.zig:14558` |\n| `capture` | `metadata/source_scope_capture.zig:152` |\n| `ApplyStore.applySourceControlTxn` | `metadata/storage/apply_store.zig:47130` |\n| `ApplyStore.readProjectedReplicationSourceStatus` | `metadata/storage/apply_store.zig:49118` |\n| `ApplyStore.readScopedSnapshotActorTxn` | `metadata/storage/apply_store.zig:49263` |\n| `LocalStandaloneMetadata.checkLakeStreamOwner` | `standalone/runtime.zig:6087` |\n\nI excluded calls from `test` blocks, test files and test-only fixtures.\n\nSeveral other functions in the repo are also named `definitionDigest`, and the code graph matches calls by name. I therefore found these callers by text search and checked the enclosing functions, leaving out calls to the other definitions.",
+ "total_tokens": 81943,
+ "hits": 13,
+ "items": 13,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

@@ -1,0 +1,29 @@
+{
+ "task": "T4",
+ "arm": "baseline",
+ "rep": 1,
+ "model": "sonnet",
+ "input_tokens": 10,
+ "cache_creation_tokens": 14484,
+ "cache_read_tokens": 74055,
+ "output_tokens": 1528,
+ "cost_usd": 0.0806415,
+ "turns": 6,
+ "tool_calls": 5,
+ "tools": {
+  "Grep": 2,
+  "Read": 3
+ },
+ "seconds": 11.4,
+ "answer": "In colony, `invoice.paid` un-suspends the organization's cloud instances. All references are in `colony/go/pkg/colony/billing/webhook_handlers.go`.\n\n1. **HTTP handler:** `WebhookHandlers.HandleStripeWebhook` (line 63) serves `POST /api/v1/webhooks/stripe`; the route is registered at `billing/openapi.gen.go:1569`. It reads the body, verifies `Stripe-Signature` (returning 400 if invalid) and switches on the event type.\n2. **Event handler:** `handleInvoicePaid` (line 572), called from the `case \"invoice.paid\"` at line 95. It unmarshals the invoice and logs it. `invoice.payment_succeeded` goes to the same function.\n3. **Delegate:** `resumeOrganizationCloudInstances` (line 700), called at line 584 with the Stripe customer ID.\n4. **Database changes:** it looks up `organization_id` in `subscriptions` by `stripe_customer_id`, which is only a read. It then updates that organization's `cloud_instances` rows where `status = 'suspended'`:\n   - `status` becomes `'waking'` if `node_config->>'deployment_profile' = 'lite'`, otherwise `'ready'`.\n   - `updated_at` becomes `NOW()`.\n\n   It does not write to `subscriptions`.\n\n**Failures are not retried:** neither `handleInvoicePaid` nor the resume function returns an error. If unmarshalling, the lookup or the update fails, it is only logged and Stripe still gets a 200. Instances could then stay suspended unless something else resumes them. The payment-failed path does return errors, so Stripe retries it.",
+ "total_tokens": 90077,
+ "hits": 5,
+ "items": 5,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

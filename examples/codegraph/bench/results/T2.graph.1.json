@@ -1,0 +1,32 @@
+{
+ "task": "T2",
+ "arm": "graph",
+ "rep": 1,
+ "model": "sonnet",
+ "input_tokens": 10,
+ "cache_creation_tokens": 9304,
+ "cache_read_tokens": 56257,
+ "output_tokens": 1545,
+ "cost_usd": 0.058311699999999994,
+ "turns": 5,
+ "tool_calls": 4,
+ "tools": {
+  "codegraph_search": 1,
+  "codegraph_impact": 1,
+  "Bash": 1,
+  "Grep": 1
+ },
+ "seconds": 12.0,
+ "answer": "`camel_case` is applied as one step in an analyzer's token filter chain, after the character filters and tokenizer. All paths below are in `antfly/zig/pkg/antfly-embedded/src/`.\n\n**Implementation:** `applyCamelCase` (`search/analysis.zig:1164`) splits each token before every ASCII `A`\u2013`Z` after its first byte, lowercases each part and frees the original tokens. Because it splits at every capital, `HTTPServer` becomes `h`, `t`, `t`, `p`, `server`.\n\n**Dispatcher:** `TokenFilter.applyControlled` (`search/analysis.zig:850`), whose `.camel_case` arm at line 864 calls `applyCamelCase`.\n\n**Analyzer functions that invoke the dispatcher for `camel_case`:**\n- `Analyzer.analyzeControlled` (`search/analysis.zig:1798`, call at 1814): the normal path, reached from `Analyzer.analyze` (1795) and `ControlledAnalyzer.analyze`.\n- `Analyzer.analyzeWithMappedTokenOffsets` (`search/analysis.zig:1852`, call at 1870): the source-offset path. `Analyzer.analyzeWithSourceOffsetsControlled` (1825) sends any chain containing `camel_case` here (line 1829).\n\n**Call sites that don't apply to `camel_case`:**\n- `analyzeWithSourceOffsetsControlled` has its own call at line 1843, but the early return above means `camel_case` never reaches it.\n- `SourceStream.next` (1931, call at 1976) also calls the dispatcher, and the code graph lists it as a caller. However, `Analyzer.sourceStream` (1784) returns `null` for chains containing `camel_case`.\n\nThe public wrapper `TokenFilter.apply` (847) also calls the dispatcher. The `camel_case filter` test uses it (`search/analysis.zig:2594`).\n\n**Configuration:** the name `\"camel_case\"` is mapped to the `.camel_case` variant by `builtinTokenFilterByName` (`introducer.zig:3455`).",
+ "total_tokens": 67116,
+ "hits": 6,
+ "items": 6,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

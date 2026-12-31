@@ -1,0 +1,30 @@
+{
+ "task": "T5",
+ "arm": "graph",
+ "rep": 0,
+ "model": "sonnet",
+ "input_tokens": 14,
+ "cache_creation_tokens": 12210,
+ "cache_read_tokens": 92983,
+ "output_tokens": 2149,
+ "cost_usd": 0.07965630000000001,
+ "turns": 8,
+ "tool_calls": 7,
+ "tools": {
+  "codegraph_impact": 2,
+  "Grep": 4,
+  "Read": 1
+ },
+ "seconds": 16.3,
+ "answer": "The function has two direct non-test callers, and both paths end at `HandleStripeWebhook`. Paths are relative to `colony/go/pkg/colony/`.\n\n**Call chains**\n\nAll functions in these chains are methods on `WebhookHandlers` in `billing/webhook_handlers.go`:\n\n1. `HandleStripeWebhook` (:63) \u2192 `handleSubscriptionUpdated` (:198) \u2192 **`upsertSubscriptionFromStripeWith`** (:288)\n   - The call is at :241 and passes a transaction `tx`.\n2. `HandleStripeWebhook` (:63) \u2192 `handleSubscriptionCreated` (:118) \u2192 `upsertSubscriptionFromStripe` (:281) \u2192 **`upsertSubscriptionFromStripeWith`** (:288)\n3. `HandleStripeWebhook` (:63) \u2192 `handleCheckoutSessionCompleted` (:415) \u2192 `upsertSubscriptionFromStripe` (:281) \u2192 **`upsertSubscriptionFromStripeWith`** (:288)\n   - For chains 2 and 3, the call is at :282 and passes `h.pool`.\n\n**HTTP entry point**\n\nThe route is `POST /api/v1/webhooks/stripe`, wired like this:\n\n- `NewHTTPServer` (`app/cloudaf/platform_server.go:922`) calls `registerManagementRoutes` (`app/cloudaf/cloudaf.go:627`).\n- That function builds a `BillingServer`, which embeds `*billing.WebhookHandlers`, and passes it to `billing.HandlerWithOptions` (`cloudaf.go:661`).\n- The generated code registers the route at `billing/openapi.gen.go:1569`.\n- A request then goes through `ServerInterfaceWrapper.HandleStripeWebhook` (`openapi.gen.go:1393`), which calls `HandleStripeWebhook` at :1427.\n\n**What a signature change touches**\n\nOnly the two call sites (:241 and :282) need editing. I found no direct calls to it from tests. If the new signature also changes `upsertSubscriptionFromStripe`, update its callers at :144 and :467 too.",
+ "total_tokens": 107356,
+ "hits": 5,
+ "items": 5,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

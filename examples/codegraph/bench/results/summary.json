@@ -1,0 +1,163 @@
+[
+ {
+  "task": "T1",
+  "repo": "antfly",
+  "kind": "callers",
+  "baseline": {
+   "runs": 3,
+   "tokens": 124361,
+   "output_tokens": 3366,
+   "tool_calls": 7.7,
+   "cost_usd": 0.122,
+   "seconds": 23,
+   "score": 1.0
+  },
+  "graph": {
+   "runs": 3,
+   "tokens": 89113,
+   "output_tokens": 2911,
+   "tool_calls": 5.3,
+   "cost_usd": 0.091,
+   "seconds": 20,
+   "score": 0.95
+  }
+ },
+ {
+  "task": "T2",
+  "repo": "antfly",
+  "kind": "call path",
+  "baseline": {
+   "runs": 3,
+   "tokens": 97122,
+   "output_tokens": 2274,
+   "tool_calls": 7.7,
+   "cost_usd": 0.112,
+   "seconds": 15,
+   "score": 1.0
+  },
+  "graph": {
+   "runs": 3,
+   "tokens": 95047,
+   "output_tokens": 1823,
+   "tool_calls": 5.7,
+   "cost_usd": 0.079,
+   "seconds": 14,
+   "score": 0.94
+  }
+ },
+ {
+  "task": "T3",
+  "repo": "antfly",
+  "kind": "request flow",
+  "baseline": {
+   "runs": 3,
+   "tokens": 163846,
+   "output_tokens": 2224,
+   "tool_calls": 9,
+   "cost_usd": 0.12,
+   "seconds": 17,
+   "score": 1.0
+  },
+  "graph": {
+   "runs": 3,
+   "tokens": 136303,
+   "output_tokens": 2097,
+   "tool_calls": 7.7,
+   "cost_usd": 0.107,
+   "seconds": 17,
+   "score": 1.0
+  }
+ },
+ {
+  "task": "T4",
+  "repo": "colony",
+  "kind": "request flow",
+  "baseline": {
+   "runs": 3,
+   "tokens": 80212,
+   "output_tokens": 1377,
+   "tool_calls": 4,
+   "cost_usd": 0.079,
+   "seconds": 11,
+   "score": 1.0
+  },
+  "graph": {
+   "runs": 3,
+   "tokens": 50725,
+   "output_tokens": 1187,
+   "tool_calls": 3.7,
+   "cost_usd": 0.056,
+   "seconds": 10,
+   "score": 1.0
+  }
+ },
+ {
+  "task": "T5",
+  "repo": "colony",
+  "kind": "impact",
+  "baseline": {
+   "runs": 3,
+   "tokens": 185923,
+   "output_tokens": 2736,
+   "tool_calls": 9,
+   "cost_usd": 0.108,
+   "seconds": 23,
+   "score": 1.0
+  },
+  "graph": {
+   "runs": 3,
+   "tokens": 90226,
+   "output_tokens": 2176,
+   "tool_calls": 7.3,
+   "cost_usd": 0.068,
+   "seconds": 16,
+   "score": 1.0
+  }
+ },
+ {
+  "task": "T6",
+  "repo": "colony",
+  "kind": "usage",
+  "baseline": {
+   "runs": 3,
+   "tokens": 21817,
+   "output_tokens": 582,
+   "tool_calls": 1.7,
+   "cost_usd": 0.012,
+   "seconds": 5,
+   "score": 1.0
+  },
+  "graph": {
+   "runs": 3,
+   "tokens": 40046,
+   "output_tokens": 788,
+   "tool_calls": 3,
+   "cost_usd": 0.018,
+   "seconds": 7,
+   "score": 1.0
+  }
+ },
+ {
+  "task": "T7",
+  "repo": "antfly",
+  "kind": "concept search",
+  "baseline": {
+   "runs": 3,
+   "tokens": 126402,
+   "output_tokens": 2883,
+   "tool_calls": 6.3,
+   "cost_usd": 0.134,
+   "seconds": 24,
+   "score": 1.0
+  },
+  "graph": {
+   "runs": 3,
+   "tokens": 111961,
+   "output_tokens": 2732,
+   "tool_calls": 8.7,
+   "cost_usd": 0.123,
+   "seconds": 19,
+   "score": 1.0
+  }
+ }
+]

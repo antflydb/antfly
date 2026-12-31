@@ -1,0 +1,28 @@
+{
+ "task": "T3",
+ "arm": "baseline",
+ "rep": 2,
+ "model": "sonnet",
+ "input_tokens": 18,
+ "cache_creation_tokens": 16692,
+ "cache_read_tokens": 146249,
+ "output_tokens": 2148,
+ "cost_usd": 0.10290890000000001,
+ "turns": 10,
+ "tool_calls": 9,
+ "tools": {
+  "Grep": 6,
+  "Read": 3
+ },
+ "seconds": 16.2,
+ "answer": "`POST /tables/{table}/merge` is served by `AntflyApiHandler.linearMerge` at `antfly/zig/pkg/antfly/src/api/httpx_handler.zig:14634`.\n\n**Parse:** `linear_merge_api.parseRequest` (`antfly/zig/pkg/antfly/src/api/linear_merge.zig:54`), called at `httpx_handler.zig:14659`.\n\n**Validate, between parsing and execution:** `self.api_server.validateTableWritesAgainstSchemaWithContext` checks the parsed writes against the table schema (called at `httpx_handler.zig:14668`).\n\n**Execute:** `linear_merge_api.executeResponse` (`linear_merge.zig:218`), called at `httpx_handler.zig:14682`. The handler doesn't go through the `execute` wrapper at `linear_merge.zig:184`.\n\n**Read existing hashes:** `executeResponse` calls `TableReadSource.scanContentHashes` (`antfly/zig/pkg/antfly-embedded/src/api/table_read_source.zig:1066`) at `linear_merge.zig:235`, using `.read_index` consistency. That function runs `self.scan` with `include_content_hashes = true` and documents excluded, then parses `_id` and `_content_hash` from each NDJSON line.\n\nAfter comparing hashes, `executeResponse` applies changed upserts and any deletes with `writes.batch` (`linear_merge.zig:325`). It skips this on a dry run or when nothing changed.",
+ "total_tokens": 165107,
+ "hits": 4,
+ "items": 4,
+ "marks": [
+  true,
+  true,
+  true,
+  true
+ ]
+}

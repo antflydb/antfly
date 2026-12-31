@@ -1,0 +1,38 @@
+{
+ "task": "T1",
+ "arm": "graph",
+ "rep": 1,
+ "model": "sonnet",
+ "input_tokens": 10,
+ "cache_creation_tokens": 11246,
+ "cache_read_tokens": 66092,
+ "output_tokens": 2821,
+ "cost_usd": 0.07982319999999998,
+ "turns": 6,
+ "tool_calls": 5,
+ "tools": {
+  "codegraph_explore": 1,
+  "Grep": 2,
+  "Bash": 2
+ },
+ "seconds": 19.7,
+ "answer": "`definitionDigest` (`metadata/source_control.zig:1545`) has 14 direct callers outside test code. Paths are relative to `antfly/zig/pkg/antfly/src/`, and each line number is the call site.\n\n| Caller | File and line |\n|---|---|\n| `prepareActorWrite` | `metadata/native_source_delivery.zig:83` |\n| `replayCapturedSnapshotPage` | `metadata/native_source_delivery.zig:274` |\n| `awaitReseedRetirement` | `metadata/native_source_stream.zig:47` |\n| `reconcilePreparedReplicationSource` | `metadata/quepaxa_catalog_http.zig:2608` |\n| `requireLakeStatusTarget` (in `LakeResolver`) | `metadata/quepaxa_replication_source_worker.zig:179` |\n| `recoverNativeReplicationSource` (in `LakeResolver`) | `metadata/quepaxa_replication_source_worker.zig:315` |\n| `legacyIntake` | `metadata/replication_backfill.zig:1751` |\n| `requireLakeDestinationAuthority` | `metadata/replication_backfill.zig:2926` |\n| `MetadataHttpService.recoverNativeReplicationSource` | `metadata/service.zig:14558` |\n| `capture` | `metadata/source_scope_capture.zig:152` |\n| `ApplyStore.applySourceControlTxn` | `metadata/storage/apply_store.zig:47130` |\n| `ApplyStore.readProjectedReplicationSourceStatus` | `metadata/storage/apply_store.zig:49118` |\n| `ApplyStore.readScopedSnapshotActorTxn` | `metadata/storage/apply_store.zig:49263` |\n| `checkLakeStreamOwner` (in `LocalStandaloneMetadata`) | `standalone/runtime.zig:6087` |\n\nI left out calls from `test` blocks, test files and test fixtures, including the one inside `implementationTests()` in `api/table_writes.zig`.\n\nThe code graph listed no callers for this function, so the list comes from a text search, with each call matched to its enclosing function. Other functions also named `definitionDigest` (for example in `table_partitions.zig`) are excluded.",
+ "total_tokens": 80169,
+ "hits": 12,
+ "items": 13,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  false
+ ]
+}

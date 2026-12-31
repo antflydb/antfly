@@ -1,0 +1,30 @@
+{
+ "task": "T4",
+ "arm": "graph",
+ "rep": 0,
+ "model": "sonnet",
+ "input_tokens": 8,
+ "cache_creation_tokens": 15147,
+ "cache_read_tokens": 32698,
+ "output_tokens": 1027,
+ "cost_usd": 0.0741438,
+ "turns": 4,
+ "tool_calls": 3,
+ "tools": {
+  "codegraph_search": 1,
+  "Bash": 1,
+  "codegraph_explore": 1
+ },
+ "seconds": 11.9,
+ "answer": "**Flow:** `HandleStripeWebhook` \u2192 `handleInvoicePaid` \u2192 `resumeOrganizationCloudInstances`. All three are in `colony/go/pkg/colony/billing/webhook_handlers.go`.\n\n1. **HTTP handler:** `WebhookHandlers.HandleStripeWebhook` (line 63) reads the body, verifies the `Stripe-Signature` header and switches on the event type.\n2. **Event handler:** for `invoice.paid` (and also `invoice.payment_succeeded`) it calls `WebhookHandlers.handleInvoicePaid` (line 572), which unmarshals the invoice and logs it.\n3. **Delegate:** `handleInvoicePaid` calls `WebhookHandlers.resumeOrganizationCloudInstances` (line 700) with the invoice's customer ID.\n4. **Database change:**\n   - It first reads `organization_id` from `subscriptions` by `stripe_customer_id`.\n   - It then updates that organization's `cloud_instances` rows whose `status = 'suspended'`, setting `updated_at = NOW()`.\n   - The new `status` is `'waking'` if `node_config->>'deployment_profile'` is `'lite'`, and `'ready'` otherwise.\n   - It writes nothing to `subscriptions` or any invoice table.\n\n**Failures aren't retried:** neither `handleInvoicePaid` nor the resume function returns an error. If unmarshalling, the lookup or the update fails, it is only logged and Stripe still gets a 200. The instances could then stay suspended after payment. The `invoice.payment_failed` path does return errors, so Stripe retries it.",
+ "total_tokens": 48880,
+ "hits": 5,
+ "items": 5,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

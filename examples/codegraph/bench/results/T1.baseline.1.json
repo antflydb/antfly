@@ -1,0 +1,37 @@
+{
+ "task": "T1",
+ "arm": "baseline",
+ "rep": 1,
+ "model": "sonnet",
+ "input_tokens": 12,
+ "cache_creation_tokens": 16421,
+ "cache_read_tokens": 80014,
+ "output_tokens": 3136,
+ "cost_usd": 0.10506940000000001,
+ "turns": 8,
+ "tool_calls": 7,
+ "tools": {
+  "Grep": 4,
+  "Bash": 3
+ },
+ "seconds": 21.4,
+ "answer": "I'm confirming the enclosing function of each call site so test-only callers are left out. That check is done, so here is the list.\n\nThese are the non-test functions that call `source_control.definitionDigest` (defined at `metadata/source_control.zig:1545`) directly. Paths are relative to `antfly/zig/pkg/antfly/src/`.\n\n| Caller | File and call line |\n|---|---|\n| `applySourceControlTxn` | `metadata/storage/apply_store.zig:47130` |\n| `readProjectedReplicationSourceStatus` | `metadata/storage/apply_store.zig:49118` |\n| `readScopedSnapshotActorTxn` | `metadata/storage/apply_store.zig:49263` |\n| `prepareActorWrite` | `metadata/native_source_delivery.zig:83` |\n| `replayCapturedSnapshotPage` | `metadata/native_source_delivery.zig:274` |\n| `awaitReseedRetirement` | `metadata/native_source_stream.zig:47` |\n| `reconcilePreparedReplicationSource` | `metadata/quepaxa_catalog_http.zig:2608` |\n| `requireLakeStatusTarget` | `metadata/quepaxa_replication_source_worker.zig:179` |\n| `recoverNativeReplicationSource` (quepaxa worker) | `metadata/quepaxa_replication_source_worker.zig:315` |\n| `recoverNativeReplicationSource` (`MetadataHttpService`) | `metadata/service.zig:14558` |\n| `legacyIntake` | `metadata/replication_backfill.zig:1751` |\n| `requireLakeDestinationAuthority` | `metadata/replication_backfill.zig:2926` |\n| `capture` | `metadata/source_scope_capture.zig:152` |\n| `checkLakeStreamOwner` | `standalone/runtime.zig:6087` |\n\nI left out these test-code calls:\n- `test` blocks in `source_control.zig`, `apply_store.zig`, `replication_backfill.zig` and `standalone/runtime.zig`\n- the `source_scope_*_test.zig` files, including `run` in `source_scope_mode_test.zig`\n- `release` at `api/table_writes.zig:48331`, which sits inside `implementationTests()`\n\nOther functions named `definitionDigest`, such as the one in `antfly-embedded/src/schema/table_partitions.zig`, are unrelated and not counted. This comes from a text search, so a call made through a differently named re-export would not show up.",
+ "total_tokens": 99583,
+ "hits": 13,
+ "items": 13,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

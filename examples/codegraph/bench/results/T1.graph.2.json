@@ -1,0 +1,38 @@
+{
+ "task": "T1",
+ "arm": "graph",
+ "rep": 2,
+ "model": "sonnet",
+ "input_tokens": 12,
+ "cache_creation_tokens": 15942,
+ "cache_read_tokens": 86028,
+ "output_tokens": 3246,
+ "cost_usd": 0.1048548,
+ "turns": 7,
+ "tool_calls": 6,
+ "tools": {
+  "codegraph_explore": 1,
+  "Grep": 2,
+  "Bash": 3
+ },
+ "seconds": 22.6,
+ "answer": "I was separating production callers from test code, and that check is done.\n\n**14 non-test functions call `source_control.zig`'s `definitionDigest` (line 1545) directly.** Paths are relative to `antfly/zig/pkg/antfly/src/`.\n\n| # | Caller | Call site |\n|---|---|---|\n| 1 | `capture` | `metadata/source_scope_capture.zig:152` |\n| 2 | `legacyIntake` | `metadata/replication_backfill.zig:1751` |\n| 3 | `requireLakeDestinationAuthority` | `metadata/replication_backfill.zig:2926` |\n| 4 | `prepareActorWrite` | `metadata/native_source_delivery.zig:83` |\n| 5 | `replayCapturedSnapshotPage` | `metadata/native_source_delivery.zig:274` |\n| 6 | `MetadataHttpService.recoverNativeReplicationSource` | `metadata/service.zig:14558` |\n| 7 | `awaitReseedRetirement` | `metadata/native_source_stream.zig:47` |\n| 8 | `ApplyStore.applySourceControlTxn` | `metadata/storage/apply_store.zig:47130` |\n| 9 | `ApplyStore.readProjectedReplicationSourceStatus` | `metadata/storage/apply_store.zig:49118` |\n| 10 | `ApplyStore.readScopedSnapshotActorTxn` | `metadata/storage/apply_store.zig:49263` |\n| 11 | `reconcilePreparedReplicationSource` | `metadata/quepaxa_catalog_http.zig:2608` |\n| 12 | `requireLakeStatusTarget` (in `LakeResolver`) | `metadata/quepaxa_replication_source_worker.zig:179` |\n| 13 | `recoverNativeReplicationSource` (in `LakeResolver`) | `metadata/quepaxa_replication_source_worker.zig:315` |\n| 14 | `LocalStandaloneMetadata.checkLakeStreamOwner` | `standalone/runtime.zig:6087` |\n\n**Excluded:**\n- **Test code:** calls in `test` blocks, `*_test.zig` files and test fixtures, including those in `api/table_writes.zig` and the fake service at `replication_backfill.zig:6090`.\n- **Same name, different function:** `definitionDigest` also exists for table partitions, relational indexes and other things, and calls to those are not listed.\n\nI found these with a text search, because the code graph listed this symbol only by name among several with the same name. A call through a renamed alias would not show up.",
+ "total_tokens": 105228,
+ "hits": 12,
+ "items": 13,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  false
+ ]
+}

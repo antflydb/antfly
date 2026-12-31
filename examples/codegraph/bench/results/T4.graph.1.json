@@ -1,0 +1,29 @@
+{
+ "task": "T4",
+ "arm": "graph",
+ "rep": 1,
+ "model": "sonnet",
+ "input_tokens": 6,
+ "cache_creation_tokens": 6509,
+ "cache_read_tokens": 28805,
+ "output_tokens": 980,
+ "cost_usd": 0.0387285,
+ "turns": 3,
+ "tool_calls": 2,
+ "tools": {
+  "codegraph_search": 1,
+  "Bash": 1
+ },
+ "seconds": 7.8,
+ "answer": "When Stripe sends `invoice.paid`, Colony moves the organization's `suspended` cloud instances back into service. Paths below are relative to the repo root.\n\n1. **HTTP handler:** `WebhookHandlers.HandleStripeWebhook` (`colony/go/pkg/colony/billing/webhook_handlers.go:63`) reads the body, verifies the `Stripe-Signature` header and switches on the event type. `invoice.payment_succeeded` takes the same path as `invoice.paid`.\n2. **Event function:** `WebhookHandlers.handleInvoicePaid` (`webhook_handlers.go:572`) unmarshals the invoice and logs it.\n3. **Delegate:** `WebhookHandlers.resumeOrganizationCloudInstances`, in the same file, is called with `invoice.Customer.ID`.\n4. **Database changes:**\n   - It first looks up `organization_id` in `subscriptions` by `stripe_customer_id` (read only).\n   - It then updates that organization's `cloud_instances` rows where `status = 'suspended'`. `status` becomes `'waking'` if `node_config->>'deployment_profile'` is `'lite'`, and `'ready'` otherwise. `updated_at` is set to `NOW()`.\n\nTwo behaviors to be aware of:\n\n- **Failures are not retried:** neither `handleInvoicePaid` nor the delegate returns an error. A bad payload, a missing subscription or a failed update is only logged, and Stripe still gets a 200, so instances can stay suspended.\n- **Resume does not mirror suspension:** `suspendOrganizationCloudInstances`, which runs on `invoice.payment_failed`, also revokes the instances' inference service API keys and takes per-instance locks. The resume function does neither, so it does not reactivate those keys. I didn't check whether another process reissues them.",
+ "total_tokens": 36300,
+ "hits": 5,
+ "items": 5,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}

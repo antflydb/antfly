@@ -1,0 +1,30 @@
+{
+ "task": "T5",
+ "arm": "graph",
+ "rep": 1,
+ "model": "sonnet",
+ "input_tokens": 10,
+ "cache_creation_tokens": 6688,
+ "cache_read_tokens": 53671,
+ "output_tokens": 1918,
+ "cost_usd": 0.0513191,
+ "turns": 7,
+ "tool_calls": 6,
+ "tools": {
+  "codegraph_impact": 1,
+  "Grep": 3,
+  "Read": 2
+ },
+ "seconds": 13.8,
+ "answer": "**Call chains.** All functions are in `colony/go/pkg/colony/`. There are three routes from the HTTP endpoint, `POST /api/v1/webhooks/stripe`:\n\n```\nServerInterfaceWrapper.HandleStripeWebhook          billing/openapi.gen.go:1393\n\u2514\u2500 WebhookHandlers.HandleStripeWebhook              billing/webhook_handlers.go:63\n   \u251c\u2500 handleSubscriptionUpdated                     billing/webhook_handlers.go:198\n   \u2502  \u2514\u2500 upsertSubscriptionFromStripeWith   (call at :241, passes tx)\n   \u251c\u2500 handleSubscriptionCreated                     billing/webhook_handlers.go:118\n   \u2502  \u2514\u2500 upsertSubscriptionFromStripe               billing/webhook_handlers.go:281  (called at :144)\n   \u2502     \u2514\u2500 upsertSubscriptionFromStripeWith   (call at :282, passes h.pool)\n   \u2514\u2500 handleCheckoutSessionCompleted                billing/webhook_handlers.go:415\n      \u2514\u2500 upsertSubscriptionFromStripe               (called at :467)\n         \u2514\u2500 upsertSubscriptionFromStripeWith\n```\n\nThe target is defined at `billing/webhook_handlers.go:288`.\n\n**What you need to edit.** There are only two direct callers: `handleSubscriptionUpdated` (:241) and `upsertSubscriptionFromStripe` (:282). The others are affected only if your new parameters or return values have to be passed further up. I found no test that calls the target by name.\n\n**HTTP wiring.**\n- `registerManagementRoutes` (`app/cloudaf/cloudaf.go:627`) builds a `BillingServer` and passes it to `billing.HandlerWithOptions` at :661.\n- `BillingServer` (`app/cloudaf/platform_server.go:108`) embeds `*billing.WebhookHandlers`, so it gets `HandleStripeWebhook` by promotion.\n- `HandlerWithOptions` (`billing/openapi.gen.go:1539`) registers the route at :1569.",
+ "total_tokens": 62287,
+ "hits": 5,
+ "items": 5,
+ "marks": [
+  true,
+  true,
+  true,
+  true,
+  true
+ ]
+}
