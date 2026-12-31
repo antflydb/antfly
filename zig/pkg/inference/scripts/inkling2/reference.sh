@@ -30,6 +30,10 @@
 # the three servers do not fit the host together with other tenants, so
 # compare arms run back to back and read the `others=` column. Thinking
 # effort is 0 on every arm (the effort our CLI renders by default).
+# OURS_BODY replaces our arm's request fields (default
+# '{"reasoning_effort":0}'), e.g. to add "speculation_policy" and
+# "speculative_k": the script sets depth_bench.py's DEPTH_BODY itself, so a
+# caller's DEPTH_BODY never reaches the requests.
 #
 # ANTFLY_BIN is antfly-inference-dev (a `-Ddev-architectures=inkling2` build
 # is enough for `ids`; `depth ours` serves, so it needs the default build). MODEL is the checkpoint directory
@@ -83,7 +87,8 @@ case $cmd in
       ours)
         "$ref/server.sh" start inkling-ours 28991 ours x
         arm="ours=ours=http://127.0.0.1:28991=thinkingmachines/Inkling-2-Mini=$(cat "$WORK/srv/inkling-ours.pid")"
-        body='{"ours":{"reasoning_effort":0}}'; name=inkling-ours;;
+        ours_body=${OURS_BODY:-}; [ -n "$ours_body" ] || ours_body='{"reasoning_effort":0}'
+        body="{\"ours\":$ours_body}"; name=inkling-ours;;
       vllm)
         vllm_start || exit 1
         arm="vllm=vllm=http://127.0.0.1:28990=inkling-vllm=$(cat "$WORK/srv/inkling-vllm.pid")"
