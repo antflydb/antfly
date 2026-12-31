@@ -554,6 +554,7 @@ const TransportRecorder = struct {
     batched_group_count: usize = 0,
     heartbeats: usize = 0,
     read_heartbeat: ?[16]u8 = null,
+    heartbeat_reply: ?[16]u8 = null,
     appends: usize = 0,
 
     fn iface(self: *TransportRecorder) runtime.transport_iface.Transport {
@@ -592,6 +593,8 @@ const TransportRecorder = struct {
             if (msg.msg_type == .heartbeat or msg.msg_type == .heartbeat_response) self.heartbeats += 1;
             if (msg.msg_type == .heartbeat and msg.to == 2 and msg.context.len == 16)
                 self.read_heartbeat = msg.context[0..16].*;
+            if (msg.msg_type == .heartbeat_response and msg.context.len == 16)
+                self.heartbeat_reply = msg.context[0..16].*;
             if (msg.msg_type == .append_entries or msg.msg_type == .append_entries_response or msg.msg_type == .request_vote or msg.msg_type == .request_vote_response) self.appends += 1;
         }
     }
@@ -3745,6 +3748,52 @@ test "multi raft retryable async apply acknowledges only completed groups" {
         try std.testing.expectEqual(@as(u64, 1), host.group(51).?.status().applied_index);
         try std.testing.expectEqual(@as(usize, 1), apply.applied_count);
         try std.testing.expectEqual(@as(usize, 0), host.pending_apply.items.len);
+    }
+}
+
+test "multi raft returns read heartbeats when local apply and read delivery are blocked" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |asynchronous| {
+        var store = core.MemoryStorage.init(a);
+        defer store.deinit();
+        store.setHardState(.{ .current_term = 1, .voted_for = 2, .commit_index = 1 });
+        try store.append(&.{.{ .index = 1, .term = 1 }});
+        try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+        var storage = StorageRecorder{ .alloc = a };
+        defer storage.deinit();
+        try storage.registerStore(51, &store);
+        var transport = TransportRecorder{ .alloc = a };
+        var apply = RetryableApplyRecorder{ .failure = error.WriterBusy };
+        var host = runtime.MultiRaft.init(a, .{ .max_group_apply_tasks = 1 }, .{
+            .group_storage = storage.iface(),
+            .transport = transport.iface(),
+            .state_machine = apply.iface(),
+        });
+        defer host.deinit();
+        try host.addGroup(.{ .group_id = 51, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 51, .peers = &.{ 1, 2, 3 }, .async_storage_writes = asynchronous }, .storage = store.storage() });
+        _ = try host.processReady(51);
+        try std.testing.expectEqual(1, host.pending_apply.items.len);
+        try std.testing.expectEqual(0, host.pending_persistence.count());
+
+        // This ReadState must wait behind the committed entry. The leader's
+        // independent read-index probes must still reach a quorum.
+        try host.step(51, .{ .msg_type = .read_index_response, .from = 2, .to = 1, .log_index = 1, .context = @constCast("local") });
+        for (0..3) |i| {
+            var ctx: [16]u8 = @splat(@intCast(i + 1));
+            try host.step(51, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = 1, .commit_index = 1, .context = &ctx });
+            _ = try host.processReady(51);
+            try std.testing.expectEqual(@as(?[16]u8, ctx), transport.heartbeat_reply);
+            try std.testing.expectEqual(i + 1, transport.heartbeats);
+            try std.testing.expectEqual(0, apply.blocked_reads);
+            try std.testing.expectEqual(0, apply.applied_count);
+            try std.testing.expectEqual(1, host.pending_apply.items.len);
+        }
+        apply.failure = null;
+        for (0..6) |_| _ = try host.processReady(51);
+        try std.testing.expectEqual(1, apply.applied_count);
+        try std.testing.expectEqual(1, apply.blocked_reads);
+        try std.testing.expectEqual(3, transport.heartbeats);
+        try std.testing.expectEqual(0, host.pending_apply.items.len);
     }
 }
 

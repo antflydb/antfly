@@ -467,7 +467,7 @@ fn AdapterFor(comptime Group: type) type {
             pub const PublicProjection = struct {
                 pub const status = Adapter.status;
                 pub const adminSnapshot = Adapter.adminSnapshot;
-                pub const controlSnapshot = Adapter.adminSnapshot;
+                pub const controlSnapshot = Adapter.controlSnapshot;
                 pub const nativeOwnerDataUri = Adapter.nativeOwnerDataUri;
                 pub const linearizableSnapshot = Adapter.optionalAdminSnapshot;
                 pub const freeAdminSnapshot = Adapter.freeAdminSnapshot;
@@ -730,10 +730,10 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
-                if (ready == topology_protocol.statement_version) {
+                if (Catalog.isStatementDecoder(ready)) {
                     // Numeric activation alone does not prove statement
                     // support for this incarnation and voting membership.
-                    if (!try self.group.mountedSuccessorReady()) return error.TableTopologyProtocolUpgradeRequired;
+                    if (!try self.group.mountedSuccessorReadyFor(ready)) return error.TableTopologyProtocolUpgradeRequired;
                     return;
                 }
                 if (ready <= Catalog.table_topology_version) return;
@@ -796,11 +796,11 @@ fn AdapterFor(comptime Group: type) type {
             pub const lifecycle_activation = Catalog.lifecycle_activation;
 
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
-                if (required == topology_protocol.statement_version) {
+                if (Catalog.isStatementDecoder(required)) {
                     // The first multi-group write can precede any split. An
                     // activation may append, so acquire the mutation cut only
                     // afterwards. Never refresh an already validated cut.
-                    Catalog.prepareStatementActivation(self.group, request) catch |err| switch (err) {
+                    Catalog.prepareStatementActivation(self.group, request, required) catch |err| switch (err) {
                         error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                         error.PrefixChanged => return error.MetadataMutationNotApplied,
                         else => return err,
@@ -973,6 +973,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
                 if (!restore_binding and !@import("catalog_lifecycle.zig").supportsDecoder(required_version) and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                    required_version != topology_protocol.constraint_occupancy_decoder_version and
                     required_version != topology_protocol.split_vector_bootstrap_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_publication_journal_version and
@@ -1365,7 +1366,8 @@ fn AdapterFor(comptime Group: type) type {
                 version == control.checkpoint_authority.successor_protocol_version or
                 version == topology_protocol.source_successor_retirement_guard_version or
                 version == control.payload_prewrite_protocol_version or
-                version == control.epoch_attempt_progress_protocol_version;
+                version == control.epoch_attempt_progress_protocol_version or
+                version == control.stream_progress_protocol_version;
         }
 
         const ReplicationSourceWorker = @import("quepaxa_replication_source_worker.zig").Worker(CatalogMutation);
@@ -1843,7 +1845,7 @@ fn AdapterFor(comptime Group: type) type {
             try planner.replaceTopology(admin_view.tables, admin_view.ranges);
             const reassign = try planner.mergeRequiresDocIdentityReassignment(req.donor_group_id, req.receiver_group_id);
             const normalized = try @import("table_workflow.zig").normalizeMergeIntentDocIdentity(
-                .{ .merged_group_statuses = admin_view.merged_group_statuses },
+                .{ .ranges = admin_view.ranges, .merged_group_statuses = admin_view.merged_group_statuses },
                 merge.intent,
                 reassign,
             );
@@ -2206,6 +2208,7 @@ fn AdapterFor(comptime Group: type) type {
         const AdminCapture = struct {
             const View = union(enum) {
                 full,
+                control,
                 compact: compact_snapshot.View,
                 definition: []const u8,
             };
@@ -2246,8 +2249,11 @@ fn AdapterFor(comptime Group: type) type {
                     };
                     return;
                 }
-                if (self.view == .full) {
-                    self.result = try api.captureSnapshotProjection(a, source, capture_budget);
+                if (self.view == .full or self.view == .control) {
+                    self.result = if (self.view == .full)
+                        try api.captureSnapshotProjection(a, source, capture_budget, .full)
+                    else
+                        try api.captureSnapshotProjection(a, source, capture_budget, .control);
                     return;
                 }
                 const view = self.view.compact;
@@ -2288,6 +2294,11 @@ fn AdapterFor(comptime Group: type) type {
             return captureSnapshot(self, request, cut, .full, null);
         }
 
+        fn controlSnapshot(raw: *anyopaque) !api.AdminSnapshot {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            return captureSnapshot(self, .{}, null, .control, null);
+        }
+
         fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
             const self: *Group = @ptrCast(@alignCast(raw));
             return captureSnapshot(self, request, null, .{ .compact = view }, null);
@@ -2311,7 +2322,7 @@ fn AdapterFor(comptime Group: type) type {
                 try inputs.finish(self.peer.alloc, result);
                 try capture.budget.checkpoint();
             } else {
-                self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
+                if (view == .full) self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
                 try api.finishSnapshot(self.peer.alloc, result, capture.budget);
             }
             if (cut) |out| out.* = observed;
@@ -2385,7 +2396,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .restore_staging_authority = Adapter.restoreStagingAuthority,
             .admin_snapshot = Adapter.adminSnapshot,
             .compact_snapshot = Adapter.compactSnapshot,
-            .control_snapshot = Adapter.adminSnapshot,
+            .control_snapshot = Adapter.controlSnapshot,
             .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
             .ensure_store_root_readiness = Adapter.storeDecoderReadiness(topology_protocol.privacy_version),
             .ensure_store_root_signing_readiness = Adapter.storeDecoderReadiness(topology_protocol.store_root_signing_decoder_version),

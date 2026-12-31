@@ -92,7 +92,17 @@ def rotation_summary(before, after, *, scenario=None):
             envelope, transfer = directory(parent)
             (item,) = row["components"]
             if (
-                transfer
+                # A successor WAL can also pin the predecessor snapshot.
+                # Its WAL segments still depend on the directory envelope,
+                # never on one of the nested snapshot keys.
+                (
+                    transfer
+                    and (
+                        row["resource"]["format"]
+                        not in ("directory_wal_segment", "directory_manifest_artifact")
+                        or item["role"] != "directory"
+                    )
+                )
                 or item["role"]
                 not in ("directory", "graph_forward", "graph_reverse", "change_journal")
                 or any(
@@ -105,7 +115,10 @@ def rotation_summary(before, after, *, scenario=None):
                     )
                 )
             ):
-                raise ValueError("rotation artifact differs from directory")
+                raise ValueError(
+                    f"rotation artifact differs from directory: {ref} "
+                    f"({row['resource']['format']}, {item['role']}, {sorted(transfer)})"
+                )
             if parent["directory_use"] == "retained":
                 # Rewrapping changes only the envelope. File membership,
                 # ciphertext, index role and content identity must survive.
@@ -142,10 +155,16 @@ def rotation_summary(before, after, *, scenario=None):
         last = current[ref]
         old, previous = directory(first)
         new, current_transfer = directory(last)
+        owner = old["envelope"]["member"]
         if previous or current_transfer:
+            history = first["directory_use"] == "retained" and owner.startswith(
+                "quepaxa-history-archive/"
+            )
+            active = first["directory_use"] == "live_voter" and owner.startswith(
+                "quepaxa-wal/"
+            )
             if (
-                first["directory_use"] != "retained"
-                or not old["envelope"]["member"].startswith("quepaxa-history-archive/")
+                not (history or active)
                 or previous != current_transfer
                 or set(previous)
                 not in (
@@ -154,8 +173,9 @@ def rotation_summary(before, after, *, scenario=None):
                 )
                 or any(item["matched_retiring_keys"] for item in previous.values())
             ):
-                raise ValueError("changed or unresolved history transfer")
-        owner = old["envelope"]["member"]
+                raise ValueError(
+                    "changed or unresolved history transfer or voter snapshot"
+                )
         if (
             first["directory_use"] != last["directory_use"]
             or owner != new["envelope"]["member"]

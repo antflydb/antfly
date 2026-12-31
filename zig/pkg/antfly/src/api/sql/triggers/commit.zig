@@ -676,6 +676,19 @@ pub const Broker = struct {
         mutation.trigger_suppressed = prepared.skipped;
         return prepared.skipped;
     }
+    fn retainStageRow(a: A, row: *preparation.Row) !void {
+        // The SQL producer can recycle the candidate page before validation
+        // re-adopts this stage. OLD/NEW, update IDs and the digest are owned,
+        // but the key, null marker list and its names can all alias that page.
+        row.key = try a.dupe(u8, row.key);
+        row.json_null_fields = try local.storage_db_selected_root.db.types.cloneJsonNullFields(a, row.json_null_fields);
+        row.value = null;
+    }
+    fn registerStage(self: *Broker, stage: *Stage) !void {
+        try retainStageRow(self.a, &stage.row);
+        try self.stage_tokens.put(self.a, stage, stage);
+        try self.stages.append(self.a, stage);
+    }
     pub fn observeSql(self: *Broker, table: catalog.Table, mutation: catalog.Mutation, updated: []const []const u8) !void {
         if (mutation.predicate_only or mutation.trigger_suppressed) return;
         if (table.has_triggers) return self.selectSql(table, mutation);
@@ -685,9 +698,8 @@ pub const Broker = struct {
         const event: @FieldType(preparation.Input, "event") = if (mutation.row == null) .delete else if (mutation.unique_absence) .insert else .update;
         try self.begin(record, event, updated);
         const stage = try self.a.create(Stage);
-        stage.* = .{ .entry = entry, .row = .{ .key = try self.a.dupe(u8, mutation.key), .event = event, .old = if (mutation.previous) |row| try entry.owner.sourceTypedRow(row.*) else null, .new = if (mutation.row) |row| try entry.owner.stagedRow(mutation.key, row, mutation.json_null_fields) else null, .value = null, .json_null_fields = mutation.json_null_fields, .update_columns = try self.updateIds(entry, updated) }, .output_digest = try mutationDigest(self.a, mutation), .preimage_version = mutation.expected_version, .preimage_digest = mutation.expected_content_digest };
-        try self.stage_tokens.put(self.a, stage, stage);
-        try self.stages.append(self.a, stage);
+        stage.* = .{ .entry = entry, .row = .{ .key = mutation.key, .event = event, .old = if (mutation.previous) |row| try entry.owner.sourceTypedRow(row.*) else null, .new = if (mutation.row) |row| try entry.owner.stagedRow(mutation.key, row, mutation.json_null_fields) else null, .value = null, .json_null_fields = mutation.json_null_fields, .update_columns = try self.updateIds(entry, updated) }, .output_digest = try mutationDigest(self.a, mutation), .preimage_version = mutation.expected_version, .preimage_digest = mutation.expected_content_digest };
+        try self.registerStage(stage);
         try self.selectStage(stage);
     }
     pub fn selectSql(self: *Broker, table: catalog.Table, mutation: catalog.Mutation) !void {
@@ -757,7 +769,6 @@ pub const Broker = struct {
         };
         const stage = try self.a.create(Stage);
         stage.* = .{ .entry = entry, .row = try entry.owner.before(.{ .key = input.key, .event = input.event, .old = old, .after = input.after, .json_null_fields = input.json_null_fields, .update_columns = ids, .candidate_prepared = input.candidate_prepared, .domain_admission = input.domain_admission }) };
-        stage.row.key = try self.a.dupe(u8, input.key);
         stage.preimage_version = if (old) |value| value.version else 0;
         stage.preimage_digest = if (old) |value| value.expected_content_digest else null;
         stage.physical_bound = input.before_typed == null;
@@ -767,11 +778,7 @@ pub const Broker = struct {
             const canonical = try std.json.Stringify.valueAlloc(scratch.allocator(), value.*, .{});
             stage.output_digest = try catalog.trigger_handoff.rowDigest(input.key, canonical, stage.row.json_null_fields);
         }
-        // The candidate DOM can belong to a resettable SQL producer page.
-        // Typed OLD/NEW and the exact output digest are already owned above.
-        stage.row.value = null;
-        try self.stage_tokens.put(self.a, stage, stage);
-        try self.stages.append(self.a, stage);
+        try self.registerStage(stage);
         return .{ .skipped = stage.row.skipped, .json_null_fields = stage.row.json_null_fields, .stage = stage };
     }
     fn after(raw: *anyopaque, token: *anyopaque) !void {
@@ -787,6 +794,23 @@ pub const Broker = struct {
         return error.InvalidSqlTriggerManifest;
     }
 };
+
+test "SQL trigger adoption retains JSON null markers after producer page reuse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var key = "row-2".*;
+    var name = "value".*;
+    var markers = [_][]const u8{ &name, "extra" };
+    var row: preparation.Row = .{ .key = &key, .event = .insert, .old = null, .new = null, .value = .null, .json_null_fields = &markers, .update_columns = &.{} };
+    try Broker.retainStageRow(arena.allocator(), &row);
+    @memset(&key, 'x');
+    @memset(&name, 'y');
+    markers[1] = "reused";
+    try std.testing.expect(row.value == null);
+    try std.testing.expectEqualStrings("row-2", row.key);
+    try std.testing.expectEqualStrings("value", row.json_null_fields[0]);
+    try std.testing.expectEqualStrings("extra", row.json_null_fields[1]);
+}
 
 test "SQL trigger demanded division retains its native client error and PostgreSQL diagnostic" {
     const native = Broker.normalizeNativeError(error.SqlDivisionByZero);

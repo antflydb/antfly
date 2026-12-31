@@ -105,6 +105,8 @@ pub fn executeStorageKernelGraphExpand(
     // All frontier items share one physical scan budget and one deadline.
     // The coordinator consumes this group's actual cost before the next group.
     var remaining_scans: usize = req.max_scanned_rows;
+    var lease = try db.beginGraphExpansionLease(req.index_name);
+    defer lease.release();
     const expansions = try alloc.alloc(local_graph.GraphExpansion, req.frontier.len);
     var initialized: usize = 0;
     errdefer {
@@ -122,7 +124,7 @@ pub fn executeStorageKernelGraphExpand(
         errdefer alloc.free(frontier_key);
         const search_req = try local_graph.frontierItemToSearchRequest(alloc, scoped, item);
         defer local_graph.freeExpandSearchRequest(alloc, search_req);
-        var result = try db.search(alloc, search_req);
+        var result = (try lease.search(alloc, search_req)).result;
         defer result.deinit();
         if (item_scanned > remaining_scans) return error.InvalidGraphExpandResponse;
         remaining_scans -= item_scanned;

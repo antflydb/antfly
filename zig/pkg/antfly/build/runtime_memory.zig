@@ -481,6 +481,7 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
             .{ .name = "antfly-hosted-truncate-fk-recovery", .gib = 15 },
             .{ .name = "antfly-hosted-self-fk-recovery", .gib = 14 },
             .{ .name = "antfly-hosted-initial-fk-recovery", .gib = 14 },
+            .{ .name = "hosted-public-api", .gib = 14 },
         };
         for (floors) |floor| if (std.mem.eql(u8, name, floor.name))
             return @max(authored, floor.gib * 1024 * 1024 * 1024);
@@ -512,6 +513,7 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
         .{ .name = "standalone-runtime-owner-tests", .gib = 16 },
         .{ .name = "data-runtime-implementation-tests", .gib = 18 },
         .{ .name = "antfly-hosted-initial-fk-recovery", .gib = 14 },
+        .{ .name = "hosted-public-api", .gib = 14 },
         .{ .name = "sql-tests-local", .gib = 9 },
         // Run 40586926751: native Nix Zig 0.17.0 GNU Debug auth compiler
         // reached 15,804,899,328 bytes. Peak + 10%, rounded to whole GiB.
@@ -1000,6 +1002,9 @@ test "native Darwin Debug test reservations cover measured peaks without unsafe 
     try std.testing.expect(identity_claim >= identity_peak + identity_peak / 4);
     try std.testing.expect(identity_claim + claim > 30 * gib);
     try std.testing.expectEqual(24 * gib, testCompileMaxRss("api-docid-tests", macos, macos, .debug, 24 * gib));
+    // The linked split and non-host API fixture exceeded the generic 10 GiB reservation.
+    try std.testing.expect(testCompileMaxRss("hosted-public-api", macos, macos, .debug, 0) > 10_869_882_880);
+    try std.testing.expect(testCompileMaxRss("hosted-public-api", linux, linux, .debug, 0) > 10_869_882_880);
     try std.testing.expectEqual(12 * gib, testCompileMaxRss("api-docid-tests", macos, macos, .safe, 12 * gib));
     try std.testing.expectEqual(12 * gib, testCompileMaxRss("api-docid-tests", macos, linux, .debug, 12 * gib));
     try std.testing.expectEqual(12 * gib, testCompileMaxRss("api-docid-tests", linux, macos, .debug, 12 * gib));

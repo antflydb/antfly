@@ -84,7 +84,15 @@ pub fn Worker(comptime Session: type) type {
         }
 
         pub fn ensureTableTopologyProtocolReadyWithContext(self: *Self, context: Context, required: u16) !u16 {
-            return self.session.ensureTableTopologyProtocolReadyWithContext(context, required);
+            // A running source can first need this decoder long after its
+            // bootstrap. Enroll under the current catalog worker's fence.
+            return self.session.ensureTableTopologyProtocolReadyWithContext(context, required) catch |err| {
+                // A resumed source may predate the streaming clock. Only
+                // upgrade when its current membership lacks this proof.
+                if (err != error.TableTopologyProtocolUpgradeRequired or required != control.stream_progress_protocol_version) return err;
+                try self.session.activateNativeSourceDecoder(context, required);
+                return required;
+            };
         }
 
         pub fn commitSourceControlWithContext(self: *Self, bytes: []const u8, context: Context) !void {
@@ -161,7 +169,7 @@ pub fn Worker(comptime Session: type) type {
 
         pub fn admitFreshNativeReplicationBootstrap(self: *Self, limit: ?u64) !void {
             const request = self.boundedRequest(limit);
-            try self.session.activateNativeSourceDecoder(request, control.payload_prewrite_protocol_version);
+            try self.session.activateNativeSourceDecoder(request, control.native_bootstrap_decoder_floor);
         }
 
         pub fn legacyReplicationSourceIntakeAllowed(self: *Self, table: u64, ordinal: u32, definition: control.Digest) !bool {

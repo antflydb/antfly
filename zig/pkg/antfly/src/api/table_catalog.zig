@@ -2703,7 +2703,7 @@ pub fn decisionCatalog(catalog: CatalogSource) CatalogSource {
     return catalog;
 }
 
-fn generationGroupRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+pub fn generationGroupRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
     const session = &generation.indexed;
     const view = try session.tableRoutingView(table_name, budget);
     const fence = try session.fenceForGroup(view.table_id, group_id, budget);

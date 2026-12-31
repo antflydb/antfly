@@ -69,8 +69,9 @@ def check_directory_manifest(
             else "directory"
         )
         roles = {directory_role: key}
-        if "snapshot_index" in copy.get("quepaxa_history", {}):
-            assert ref in retained
+        history = "snapshot_index" in copy.get("quepaxa_history", {})
+        if history or "quepaxa_generation" in copy:
+            assert (ref in retained) == history
             transfer = transfers[ref]
             for role in ("payload", "witness", "primary", "frozen"):
                 if transfer[f"{role}_key_id"] is not None:
@@ -118,7 +119,18 @@ def bind_collected(copies, collected):
         bound = dict(
             row, ref=expected["ref"], recovery_profile=expected["recovery_profile"]
         )
-        assert bound == expected, expected["path"]
+        if bound != expected:
+            changed = sorted(
+                key
+                for key in bound.keys() | expected.keys()
+                if key not in bound
+                or key not in expected
+                or bound[key] != expected[key]
+            )
+            raise AssertionError(
+                f"inventory mismatch at {expected['path']} for fields {changed}, "
+                f"collected owner {bound.get('owner')!r}, expected {expected.get('owner')!r}"
+            )
         copies[index] = bound
     assert not observed
 
@@ -136,6 +148,39 @@ def extend_standalone_controls(copies):
         for control in standalone_control_inventory(key)
     ]
     copies.extend(controls)
+
+
+def pin_active_wal(copy):
+    """Check the stopped data WAL and pin its recovery base before collection."""
+    from recovery.evidence import pin_inventory_file
+    from recovery.quepaxa import parse_consensus_owner
+    from recovery.quepaxa_journals import require_transfer_coverage, resolve_generation
+    from recovery.retained_inventory import directory_envelope_members
+
+    _, _, group, _, _, role = parse_consensus_owner(copy["owner"])
+    assert role == "wal"
+    envelope = Path(copy["path"])
+    voter = envelope.parents[1]
+    if voter.name.startswith("quepaxa-wal-"):
+        voter = voter.parent
+    envelopes, required, generations, snapshots = directory_envelope_members(
+        voter, track_payloads=True
+    )
+    active = resolve_generation(voter, generations)
+    assert active.wal / "directory.key" == envelope
+    assert required <= envelopes == {envelope} and not snapshots
+    # An initial WAL can still depend on a predecessor snapshot even when
+    # no generation selector has been published.
+    package = active.snapshot
+    require_transfer_coverage(generations, [package] if package else [])
+    if package is not None:
+        _, digest = pin_inventory_file(package, generations[package], {})
+        copy.update(
+            quepaxa_generation=active.pin(
+                group, os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"]
+            ),
+            quepaxa_package_sha256=digest,
+        )
 
 
 def audit_rotation(
@@ -193,6 +238,8 @@ def audit_rotation(
         for path, owner, kind in stores:
             ring = current[voter][kind]
             ref = include(path, owner, ring)
+            if kind == "WAL" and owner.startswith("quepaxa-wal/"):
+                pin_active_wal(copies[-1])
             selected[ref] = key_id(ring)
             refs[ref] = path
         roster.append(

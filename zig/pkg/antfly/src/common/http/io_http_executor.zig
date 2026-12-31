@@ -31,6 +31,7 @@ pub const IoHttpExecutorConfig = struct {
     write_timeout_ms: u64 = 30_000,
     keep_alive: bool = false,
     tls_key_exchange: @FieldType(httpx.ClientConfig, "tls_key_exchange") = .hybrid_on_tls,
+    https_profile: @FieldType(httpx.ClientConfig, "https_profile") = .inherit,
     /// Borrowed for the lifetime of the transport, like StdHttpExecutorConfig.
     tls_ca_file: ?[]const u8 = null,
     cache_resolved_addresses: bool = true,
@@ -62,6 +63,7 @@ pub const IoHttpExecutor = struct {
             .max_response_size = std.math.maxInt(usize),
             .keep_alive = cfg.keep_alive,
             .tls_key_exchange = cfg.tls_key_exchange,
+            .https_profile = cfg.https_profile,
             .tls_ca_file = cfg.tls_ca_file,
             .pool_max_connections = cfg.pool_max_connections,
             .pool_max_per_host = cfg.pool_max_per_host,

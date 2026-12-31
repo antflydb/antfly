@@ -315,9 +315,13 @@ def _increment(amount=1):
     }
 
 
-def _committed(response):
+def _committed(response, *, ordinary=False):
     assert response.status_code == 201, response.text
-    assert response.json() == {
+    body = response.json()
+    if ordinary:
+        # A gateway can relay the owner's empty seed report.
+        assert body.pop("seeds", []) == []
+    assert body == {
         "status": "committed",
         "inserted": 0,
         "deleted": 0,
@@ -448,6 +452,23 @@ class _ConcurrentBatch:
         yield self.body[-1:]
 
 
+def _submit_concurrently(backend, url, payload, barrier, key=None):
+    headers = {"Content-Type": "application/json"}
+    if key is not None:
+        headers["Idempotency-Key"] = f"{backend.group}:{key}"
+    with requests.Session() as client:
+        client.headers.update(backend.session.headers)
+        client.auth = backend.session.auth
+        client.cookies.update(backend.session.cookies)
+        return client.post(
+            f"{url}/tables/{backend.table}/batch",
+            headers=headers,
+            data=_ConcurrentBatch(payload, barrier),
+            allow_redirects=False,
+            timeout=30,
+        )
+
+
 def _race_increments(backend, key, other_amount):
     peer = backend.api_url
     if backend.name in ("raft", "quepaxa"):
@@ -457,25 +478,56 @@ def _race_increments(backend, key, other_amount):
     barrier = threading.Barrier(2)
 
     def submit(url, amount):
-        with requests.Session() as client:
-            client.headers.update(backend.session.headers)
-            client.auth = backend.session.auth
-            client.cookies.update(backend.session.cookies)
-            return client.post(
-                f"{url}/tables/{backend.table}/batch",
-                headers={
-                    "Idempotency-Key": f"{backend.group}:{key}",
-                    "Content-Type": "application/json",
-                },
-                data=_ConcurrentBatch(_increment(amount), barrier),
-                allow_redirects=False,
-                timeout=30,
-            )
+        return _submit_concurrently(backend, url, _increment(amount), barrier, key)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(submit, backend.api_url, 1)
         second = pool.submit(submit, peer, other_amount)
         return first.result(), second.result()
+
+
+@all_backends
+def test_concurrent_ordinary_increments_survive_recovery(replication_backend):
+    """Every caller submits once, even when contenders advance the same shard."""
+    backend = replication_backend
+    clients = 16
+    backend.seed({"source": {"counter": 0, "sum": 0}})
+    gateways = [backend.api_url]
+    if backend.name in ("raft", "quepaxa"):
+        gateways = backend.owner.data_api_urls
+        for gateway in gateways:
+            assert (
+                _public_group(backend.session, gateway, backend.table) == backend.group
+            )
+
+    def burst(urls, offset):
+        barrier = threading.Barrier(clients)
+
+        def submit(i):
+            payload = _increment()
+            # Together with the count, distinct powers of two detect a lost
+            # increment even when another caller's increment was duplicated.
+            payload["transforms"][0]["operations"].append(
+                {"op": "$inc", "path": "$.sum", "value": 1 << (offset + i)}
+            )
+            return _submit_concurrently(backend, urls[i % len(urls)], payload, barrier)
+
+        with ThreadPoolExecutor(max_workers=clients) as pool:
+            responses = list(pool.map(submit, range(clients)))
+        for response in responses:
+            if response.status_code == 503 and backend.confirm_write is not None:
+                backend.confirm_write(response)
+            else:
+                _committed(response, ordinary=True)
+        count = offset + clients
+        result = backend.lookup("source")
+        assert result[0] == {"counter": count, "sum": (1 << count) - 1}
+        return result
+
+    burst([backend.api_url], 0)
+    committed = burst(gateways, clients)
+    backend.restart()
+    assert backend.lookup("source", mounting=True) == committed
 
 
 @all_backends

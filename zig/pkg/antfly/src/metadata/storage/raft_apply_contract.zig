@@ -306,6 +306,8 @@ pub const ColumnDescriptionCommand = struct {
 
 pub const SystemCatalogCommand = struct {
     pub const creation_sources_version: u16 = 8;
+    /// Highest envelope revision understood by catalog admission and apply.
+    pub const max_envelope_version: u16 = 9;
     version: u16 = 1,
     expected_revision: u64,
     mutation: system_catalog.Mutation,

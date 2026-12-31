@@ -67,7 +67,10 @@ CATALOG_ROLES = {
 }
 
 
-_SCOPED_PRIVACY = "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy"
+_SCOPED_TABLE = (
+    "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}"
+)
+_SCOPED_PRIVACY = _SCOPED_TABLE + "/privacy"
 _STORE_ROOT = (
     "test_backup_restore.py::test_store_root_enrollment_survives_cold_catalog[{engine}]"
 )
@@ -124,7 +127,41 @@ def gateway_outcome_failures(routes, cases):
 _READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
 _ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
 _REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
+_CONFORMANCE = "test_replication_conformance.py::"
 RECOVERY_ROLES = {
+    "test_joins.py::test_replicated_joins_preserve_multiplicity_after_cold_quorum[{engine}]": {
+        "data": (_BATCH, f"POST {_TABLE}/query", _READ_DOCUMENT),
+    },
+    **{
+        f"test_system_catalog.py::test_distributed_scoped_join_keeps_literal_lookalikes_separate[{count}-{{engine}}]": {
+            "data": (f"POST {_SCOPED_TABLE}/batch", f"POST {_SCOPED_TABLE}/query"),
+        }
+        for count in (1, 8)
+    },
+    **{
+        _CONFORMANCE + case: {"data": (_BATCH, _READ_DOCUMENT)}
+        for case in (
+            "test_identified_increment_survives_lost_reply_and_restart[{engine}]",
+            "test_identified_insert_replays_after_schema_change[{engine}-False]",
+            "test_concurrent_ordinary_increments_survive_recovery[{engine}]",
+            "test_concurrent_identified_increment_survives_recovery[{engine}]",
+            "test_identified_increment_across_graph_admission[{engine}]",
+        )
+    },
+    **{
+        case: {"data": (_BATCH, f"POST {_TABLE}/query")}
+        for case in (
+            _CONFORMANCE + "test_concurrent_statement_consistency[{engine}]",
+            "test_distributed_query_finalization.py::test_distributed_sorted_first_page_uses_typed_statement_window[{engine}]",
+            "test_distributed_query_finalization.py::test_distributed_sorted_snapshot_rechecks_reader_grant[{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[left-{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[right-lost-ack-{engine}]",
+        )
+    },
+    "test_graph.py::test_identified_dag_reservation_rejects_after_index_removal"
+    "[identified_graph_admission-{engine}]": {
+        "data": (f"DELETE {_INDEX}", _READ_DOCUMENT),
+    },
     # Require both the model change and a successful advance of its job.
     # Creating the original enrichment cannot stand in for the PATCH.
     **{
@@ -255,6 +292,8 @@ def scenarios(include_recovery=False, include_loopback_s3=False):
                 "aggregate",
                 "unavailable",
                 "decision_unavailable",
+                "cleanup_conflict",
+                "marker_full",
             )
             for backup_format in ("native", "portable")
         )

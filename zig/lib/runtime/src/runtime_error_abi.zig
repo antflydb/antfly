@@ -1544,6 +1544,10 @@ pub const Detail = enum(c_int) {
     timeline_row_policy_forbidden = 1403,
     timeline_row_policy_mutation_unsupported = 1404,
     timeline_row_policy_unsupported = 1405,
+    timeline_topology_busy = 1406,
+    no_space_left = 1407,
+    disk_quota = 1408,
+    timeline_unique_constraint_violation = 1409,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2089,6 +2093,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.IntentConflict => status(.conflict, .intent_conflict),
         error.VersionConflict => status(.conflict, .version_conflict),
         error.TimelineVersionConflict => status(.conflict, .timeline_version_conflict),
+        error.TimelineTopologyBusy => status(.conflict, .timeline_topology_busy),
+        error.TimelineUniqueConstraintViolation => status(.conflict, .timeline_unique_constraint_violation),
         error.TimelineArtifactEpochChanged => status(.conflict, .timeline_artifact_epoch_changed),
         error.TimelineArtifactScopeChanged => status(.conflict, .timeline_artifact_scope_changed),
         error.TimelineArtifactInvalidCommand => status(.conflict, .timeline_artifact_invalid_command),
@@ -2407,6 +2413,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.SystemFdQuotaExceeded => status(.retryable, .system_fd_quota_exceeded),
         error.StorageDescriptorPressure => status(.retryable, .storage_descriptor_pressure),
         error.InputOutput => status(.internal, .input_output),
+        // A storage callback can fail after an append. Only its caller
+        // knows whether the operation has an ordered replay receipt.
+        error.NoSpaceLeft => status(.internal, .no_space_left),
+        error.DiskQuota => status(.internal, .disk_quota),
         error.ResourceRequestTooLarge => status(.invalid_argument, .resource_request_too_large),
         error.ResourceTemporarilyUnavailable => status(.retryable, .resource_temporarily_unavailable),
         error.ConcurrencyUnavailable => status(.retryable, .concurrency_unavailable),
@@ -3649,6 +3659,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .intent_conflict => "IntentConflict",
         .version_conflict => "VersionConflict",
         .timeline_version_conflict => "TimelineVersionConflict",
+        .timeline_topology_busy => "TimelineTopologyBusy",
+        .timeline_unique_constraint_violation => "TimelineUniqueConstraintViolation",
         .timeline_artifact_epoch_changed => "TimelineArtifactEpochChanged",
         .timeline_artifact_scope_changed => "TimelineArtifactScopeChanged",
         .timeline_artifact_invalid_command => "TimelineArtifactInvalidCommand",
@@ -4033,6 +4045,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .system_fd_quota_exceeded => "SystemFdQuotaExceeded",
         .storage_descriptor_pressure => "StorageDescriptorPressure",
         .input_output => "InputOutput",
+        .no_space_left => "NoSpaceLeft",
+        .disk_quota => "DiskQuota",
         .invalid_graph_edges => "InvalidGraphEdges",
         .invalid_table_index_metadata => "InvalidTableIndexMetadata",
         .transaction_begin_failed => "TransactionBeginFailed",
@@ -4531,7 +4545,7 @@ test "durable policy rejections remain distinct from unrecorded errors" {
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {
-    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.TimelineDagCycle, error.TimelineDagCapacity, error.TimelineDagNotReady, error.TimelineDagOwnerChanged, error.TimelineDagRevisionChanged, error.TimelineDagBusy, error.TimelineDagAttemptConflict, error.TimelineDagInvalidMutation, error.MergePageRequired }) |err| {
+    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.TimelineUniqueConstraintViolation, error.TimelineTopologyBusy, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.TimelineDagCycle, error.TimelineDagCapacity, error.TimelineDagNotReady, error.TimelineDagOwnerChanged, error.TimelineDagRevisionChanged, error.TimelineDagBusy, error.TimelineDagAttemptConflict, error.TimelineDagInvalidMutation, error.MergePageRequired }) |err| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
         try std.testing.expectEqual(err, errorFromStatus(value));
@@ -5504,9 +5518,16 @@ test "descriptor exhaustion retains retryable public runtime identity" {
 }
 
 test "positional IO errors preserve identity without becoming retryable pressure" {
-    const value = statusFromError(error.InputOutput);
-    try std.testing.expectEqual(@backingInt(Code.internal), value.code);
-    try std.testing.expectEqual(error.InputOutput, errorFromStatus(value));
+    for ([_]anyerror{ error.InputOutput, error.NoSpaceLeft, error.DiskQuota }) |err| {
+        const value = statusFromError(err);
+        try std.testing.expectEqual(@backingInt(Code.internal), value.code);
+        try std.testing.expectEqual(err, errorFromStatus(value));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+        try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.retryable), .detail = value.detail }));
+    }
+    const replay = statusFromError(error.ApplyStorageFull);
+    try std.testing.expectEqual(@backingInt(Code.retryable), replay.code);
+    try std.testing.expectEqual(error.ApplyStorageFull, errorFromStatus(replay));
 }
 
 test "durable destination authorization denial survives runtime transport" {

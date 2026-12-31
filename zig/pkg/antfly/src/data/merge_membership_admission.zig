@@ -142,10 +142,44 @@ pub const Addition = struct {
 };
 
 pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor) !void {
-    try checkWithAddition(alloc, observed, context, permit, successor, null);
+    return checkStatementPermit(alloc, observed, context, permit, successor, null, &.{});
+}
+
+/// A probe result belongs to one local reconciliation round. The caller
+/// checks term and incarnation under the host lock before exposing it.
+pub const IncomingMembers = struct {
+    group: u64,
+    target: [32]u8,
+    previous: raft.ConfState,
+    change: []const u8,
+    term: u64,
+    incarnation: u64,
+
+    fn matches(self: IncomingMembers, observed: Observation, context: raft.ProposalAdmission.Context, proposal: []const u8) bool {
+        return context.origin == .local and context.proposed_entries.len == 1 and context.request_id == null and
+            self.group == context.group_id and self.previous.eql(context.conf_state) and
+            std.mem.eql(u8, &self.target, &(observed.statement_target orelse return false)) and
+            std.mem.eql(u8, self.change, proposal);
+    }
+};
+
+/// A typed history permit is issued only for an admitted drain control.
+/// Match its whole head and exact command bytes under the proposal lock.
+/// A new leader, a forwarded request or a different prefix must re-admit.
+pub fn checkStatementPermit(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor, history: ?StatementHead, incoming: []const IncomingMembers) !void {
+    return checkMembership(alloc, observed, context, permit, successor, history, incoming, null);
 }
 
 pub fn checkWithAddition(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor, addition: ?*const Addition) !void {
+    return checkMembership(alloc, observed, context, permit, successor, null, &.{}, addition);
+}
+
+pub fn checkMembership(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor, history: ?StatementHead, incoming: []const IncomingMembers, addition: ?*const Addition) !void {
+    if (history) |expected| {
+        if (successor != null or expected.seal == null or expected.seal.?.drain == null or
+            !std.meta.eql(expected, observed.statement_head orelse return error.MembershipChangeFenced))
+            return error.MembershipChangeFenced;
+    }
     if (successor != null and (context.proposed_entries.len != 1 or
         !@import("statement_route.zig").changesRoute(context.proposed_entries[0].data) or
         installs(context.proposed_entries[0].data))) return error.MembershipChangeFenced;
@@ -187,8 +221,10 @@ pub fn checkWithAddition(alloc: std.mem.Allocator, observed: Observation, contex
     for (context.proposed_entries) |entry| {
         if (entry.entry_type != .normal) {
             if (fenced or installing or draining or uncertain or changing_seal or observed.isSealed()) return error.MembershipChangeFenced;
-            // Removal and leaving joint consensus do not introduce a reader.
-            // Addition requires fresh, exact authorization for the new owner.
+            // The installation established decoder capability only for
+            // the original members. The reconciler can extend it with
+            // a fresh probe for the exact incoming voters and learners.
+            // Removal and leaving joint consensus need no new decoder.
             if (observed.installed()) switch (entry.entry_type) {
                 .normal => unreachable,
                 .conf_change => {
@@ -196,9 +232,16 @@ pub fn checkWithAddition(alloc: std.mem.Allocator, observed: Observation, contex
                     if (change.change_type != .remove_node) return error.MembershipChangeFenced;
                 },
                 .conf_change_v2 => if (!raft.ConfChangeV2.removalsOnly(entry.data)) {
-                    const allowed = addition orelse return error.MembershipChangeFenced;
-                    if (permit != null or successor != null or pending_configuration or lower != context.retained_entries.len or
-                        !allowed.admits(observed, context)) return error.MembershipChangeFenced;
+                    if (pending_configuration or context.conf_state.voters_outgoing.len != 0 or permit != null or
+                        successor != null or history != null) return error.MembershipChangeFenced;
+                    if (addition) |allowed| {
+                        if (incoming.len != 0 or lower != context.retained_entries.len or
+                            !allowed.admits(observed, context)) return error.MembershipChangeFenced;
+                    } else {
+                        for (incoming) |proof| {
+                            if (proof.matches(observed, context, entry.data)) break;
+                        } else return error.MembershipChangeFenced;
+                    }
                 },
             };
             pending_configuration = true;
@@ -237,12 +280,15 @@ pub fn checkWithAddition(alloc: std.mem.Allocator, observed: Observation, contex
             if (context.origin != .local or uncertain or pending_configuration or fenced) return error.MembershipChangeFenced;
             const action = @import("statement_entry.zig").sealAction(entry.data);
             if (action != null or @import("statement_entry.zig").sourceControl(entry.data)) {
-                if (observed.isSealed() != (action == .release) or lower != context.retained_entries.len)
+                // The handoff preflight checks the exact draining -> frozen
+                // transition before issuing a permit for the final seal.
+                const finishing = action == .freeze and observed.isSealed() and observed.statement_head.?.seal.?.drain != null;
+                if (history != null or observed.isSealed() != (action == .release or finishing) or lower != context.retained_entries.len)
                     return error.MembershipChangeFenced;
                 if (comptime @hasField(raft.ProposalAdmission.Context, "request_id")) {
                     if (context.request_id != null) return error.MembershipChangeFenced;
                 }
-            } else if (observed.isSealed()) return error.MembershipChangeFenced;
+            } else if (observed.isSealed() and (history == null or lower != context.retained_entries.len)) return error.MembershipChangeFenced;
             // Every stamped command was checked against the leader's
             // current route. Never inherit that authority for another
             // member of a batch or for a forwarded proposal.
@@ -610,6 +656,43 @@ fn checkConfigurationOrder() !void {
     try check(alloc, installed, context);
     context.proposed_entries = &.{.{ .entry_type = .conf_change, .data = add }};
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, installed, context));
+
+    var observed = installed;
+    observed.statement_target = @splat(4);
+    var changes = [_]raft.ConfChangeSingle{.{ .node_id = 3, .change_type = .add_learner_node }};
+    const incoming = try (raft.ConfChangeV2{ .changes = &changes }).encode(alloc);
+    defer alloc.free(incoming);
+    context.proposed_entries = &.{.{ .entry_type = .conf_change_v2, .data = incoming }};
+    const proofs = [_]IncomingMembers{.{
+        .group = context.group_id,
+        .target = observed.statement_target.?,
+        .change = incoming,
+        .previous = context.conf_state,
+        .term = 3,
+        .incarnation = 1,
+    }};
+    try std.testing.expectError(error.MembershipChangeFenced, check(alloc, observed, context));
+    try checkStatementPermit(alloc, observed, context, null, null, null, &proofs);
+    var stale = observed;
+    stale.statement_target = @splat(5);
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementPermit(alloc, stale, context, null, null, null, &proofs));
+    var other = context;
+    other.group_id += 1;
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementPermit(alloc, observed, other, null, null, null, &proofs));
+    other = context;
+    other.conf_state.voters = @constCast(&[_]u64{ 1, 3 });
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementPermit(alloc, observed, other, null, null, null, &proofs));
+    other = context;
+    other.origin = .forwarded;
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementPermit(alloc, observed, other, null, null, null, &proofs));
+    other = context;
+    other.pending_conf_index = other.applied_index + 1;
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementPermit(alloc, observed, other, null, null, null, &proofs));
+    changes[0].change_type = .add_node;
+    const unverified = try (raft.ConfChangeV2{ .changes = &changes }).encode(alloc);
+    defer alloc.free(unverified);
+    context.proposed_entries = &.{.{ .entry_type = .conf_change_v2, .data = unverified }};
+    try std.testing.expectError(error.MembershipChangeFenced, checkStatementPermit(alloc, observed, context, null, null, null, &proofs));
 }
 
 fn checkStatementDrain() !void {

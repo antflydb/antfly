@@ -223,6 +223,32 @@ fn writePreparedIndex(txn: anytype, group: u64, donor: u64, prepared: Prepared, 
     };
 }
 
+/// A statement merge may retain the receiver's existing identity when
+/// every successor pin on it belongs to a prepared actor of this merge.
+/// Both indexes use the same ordered table and source suffix. Check both
+/// directions without decoding or buffering any source payloads.
+pub fn statementCheckpointsReady(txn: anytype, group: u64, donor: u64, receiver: u64, merge: u64) !bool {
+    if (!try checkpointsReadyForMerge(txn, group, donor, receiver, merge)) return false;
+    var receiver_buf: [192]u8 = undefined;
+    const pins = try successorPrefix(&receiver_buf, group, receiver);
+    var donor_buf: [224]u8 = undefined;
+    const prepared = try preparedMergePrefix(&donor_buf, group, donor, .{ .merge = merge, .receiver = receiver });
+    var outgoing = try txn.openCursor();
+    defer outgoing.close();
+    var incoming = try txn.openCursor();
+    defer incoming.close();
+    var from = try outgoing.seekAtOrAfter(prepared);
+    var to = try incoming.seekAtOrAfter(pins);
+    while (from) |actor| : (from = try outgoing.next()) {
+        if (!std.mem.startsWith(u8, actor.key, prepared)) break;
+        const pin = to orelse return false;
+        if (!std.mem.startsWith(u8, pin.key, pins) or
+            !std.mem.eql(u8, actor.key[prepared.len..], pin.key[pins.len..])) return false;
+        to = try incoming.next();
+    }
+    return to == null or !std.mem.startsWith(u8, to.?.key, pins);
+}
+
 pub fn checkpointsReadyForMerge(txn: anytype, group: u64, donor: u64, receiver: u64, merge: u64) !bool {
     var pending_buffer: [160]u8 = undefined;
     if (try txn.hasPrefix(try checkpointPrefix(&pending_buffer, group, donor, true))) return false;

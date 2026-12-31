@@ -7271,6 +7271,10 @@ pub const AntflyApiHandler = struct {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
                 break :blk textResponse(ctx, 503, "group leader unavailable");
             },
+            error.CommitRequirementUnavailable => blk: {
+                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
+                break :blk textResponse(ctx, 503, internal_batch_forwarding.producer_unavailable_body);
+            },
             error.BackupDecoderUnavailable => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
                 break :blk textResponse(ctx, 503, internal_batch_forwarding.backup_decoder_unavailable_body);
@@ -9072,10 +9076,6 @@ pub const AntflyApiHandler = struct {
                 };
             },
             error.PreDecisionDeadlineExceeded => return textResponse(ctx, 504, "request deadline exceeded before commit"),
-            error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Canceled, error.Cancelled => {
-                _ = ctx.status(500);
-                return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
-            },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return self.transactionPreparationError(ctx, err),
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return ctx.status(409).json(.{ .status = "aborted", .@"error" = "graph_cycle", .code = "graph_cycle", .message = "The relationship changes would create a cycle.", .retryable = false }),
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_capacity", .code = "graph_constraint_capacity", .message = "Graph validation exceeded its work budget.", .retryable = true }),
@@ -9094,7 +9094,13 @@ pub const AntflyApiHandler = struct {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => return err,
+            else => {
+                // Once the writer has run, only its explicit outcome can
+                // justify a retry. A failed read may be a receipt lookup.
+                if (@import("../replication/write_outcome.zig").classifyBatchFailure(err) != .unknown) return err;
+                _ = ctx.status(500);
+                return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
+            },
         }) orelse {
             _ = ctx.status(404);
             return ctx.text("not found");
@@ -9689,11 +9695,12 @@ pub const AntflyApiHandler = struct {
                 if (try self.acquirePublicOperation(ctx, "commitTransactionSession")) |response| return response;
                 defer self.releasePublicOperation("commitTransactionSession");
                 const coordinator_table_name = terminal.coordinator_table_name orelse return error.InvalidTransactionSessionRecord;
-                const acknowledged = source.acknowledgeTransactionCommit(
+                const acknowledged = source.acknowledgeTransactionCommitWithLineage(
                     alloc,
                     txn_id,
                     coordinator_group_id,
                     coordinator_table_name,
+                    terminal.coordinator_lineage,
                 ) catch |err| blk: {
                     std.log.warn("stable transaction coordinator acknowledgement retry deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                     break :blk null;
@@ -10102,13 +10109,13 @@ pub const AntflyApiHandler = struct {
                     committed.visibility_retry_pending,
                     committed.visibility_repair_required,
                 );
-                _ = (self.api_server.txn_sessions.recordTerminalCommitForMutation(
+                _ = (self.api_server.txn_sessions.recordTerminalResult(
                     alloc,
-                    guard,
+                    guard.id,
                     status,
                     committed.visibility_repair_required,
-                    committed.coordinator_group_id,
-                    committed.coordinator_table_name,
+                    committed,
+                    guard,
                 ) catch |err| {
                     std.log.err("failed to persist stable transaction terminal result txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                     _ = ctx.status(503);
@@ -10121,11 +10128,12 @@ pub const AntflyApiHandler = struct {
                 if (status == .committed) {
                     if (committed.coordinator_group_id) |coordinator_group_id| {
                         const coordinator_table_name = committed.coordinator_table_name orelse return error.InvalidTransactionSessionRecord;
-                        const acknowledged = source.acknowledgeTransactionCommit(
+                        const acknowledged = source.acknowledgeTransactionCommitWithLineage(
                             alloc,
                             txn_id,
                             coordinator_group_id,
                             coordinator_table_name,
+                            committed.coordinator_lineage,
                         ) catch |err| blk: {
                             std.log.warn("stable transaction coordinator acknowledgement deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                             break :blk null;
@@ -18968,8 +18976,9 @@ test "internal routed batch preserves typed validation across the HTTP forwardin
         wire.unknown = true;
         try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
         wire.unknown = false;
+        // A contradictory HTTP status cannot prove rejection after forwarding.
         wire.status = 500;
-        try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
     }
 }
 
@@ -19683,7 +19692,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
     try std.testing.expectEqual(@as(usize, 3), writes.batch_commit_calls);
 
     writes.fail_batch_commit = false;
-    for ([_]anyerror{ error.CommitDecisionUnknown, error.AbortDecisionNotDurable }) |err| {
+    for ([_]anyerror{ error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.HttpConnectionClosing, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.DurabilityOutcomeUnknown, error.CatalogOccupancyNotReady }) |err| {
         const before = writes.batch_commit_calls;
         writes.unknown_batch_commit = err;
         var unknown = try requestWithRetry(
@@ -19834,6 +19843,7 @@ test "httpx stable transaction commit durably hands off recovery before acknowle
             _: db_mod.types.TxnId,
             coordinator_group_id: u64,
             coordinator_table_name: []const u8,
+            _: ?[16]u8,
         ) anyerror!?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledge_calls += 1;

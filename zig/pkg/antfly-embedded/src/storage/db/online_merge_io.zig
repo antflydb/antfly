@@ -1099,7 +1099,7 @@ test "relational index system online merge proves active graph footprint against
     try std.testing.expect(try Fetch.eligible(&db, request));
 }
 
-test "relational index system online merge verifies a DAG enrollment on both roots" {
+test "relational index system online merge verifies a DAG enrollment on both roots for db ordered timeline merge pages" {
     try testDagMergeEnrollment(false);
     try testDagMergeEnrollment(true);
 }
@@ -1190,6 +1190,41 @@ fn testDagMergeEnrollment(third_shard: bool) !void {
     const proof = (try Enroll.evidence(&survivor, receiver_ns, scope)).?;
     try std.testing.expect(proof.survives(donor_ns, receiver_ns));
     try std.testing.expectEqual(authority_namespace, proof.authority_namespace);
+    {
+        const Copy = @import("merge_contract.zig").TimelineCopy;
+        var copy: Copy = .{
+            .state = .{
+                .transition_id = scope.fence.transition_id,
+                .donor_group_id = 2,
+                .receiver_group_id = 3,
+                .phase = .accepting,
+                .receiver_base_range = .{ .start = "m", .end = "z" },
+                .merged_range = .{ .start = "a", .end = "z" },
+                .bootstrap_applied_index = 37,
+                .copy_attempt = .{ .donor_term = 4, .sequence = 1 },
+            },
+            .donor_namespace = donor_ns,
+            .donor_copy = @splat(88),
+            .version_floor = 1,
+        };
+        var txn = try survivor.core.store.beginWriteTxn();
+        defer txn.abort();
+        const remote = try copy.remoteDag(a, &txn, receiver_ns);
+        try std.testing.expectEqual(third_shard, remote != null);
+        if (remote) |sealed| {
+            try std.testing.expectEqual(proof.digest, sealed.enrollment);
+            try std.testing.expectError(error.MergeCopyFenced, sealed.requireCurrent(a, &txn, receiver));
+            try copy.store(a, &txn);
+            try sealed.requireCurrent(a, &txn, receiver);
+            try std.testing.expectError(error.IdentityNamespaceMismatch, sealed.requireCurrent(a, &txn, contract.namespaceBytes(donor_ns)));
+            var forged = sealed;
+            forged.enrollment[0] ^= 1;
+            try std.testing.expectError(error.MergeCopyFenced, forged.requireCurrent(a, &txn, receiver));
+            copy.state.copy_attempt.sequence += 1;
+            try copy.store(a, &txn);
+            try std.testing.expectError(error.MergeCopyFenced, sealed.requireCurrent(a, &txn, receiver));
+        }
+    }
     try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, proof), try Enroll.evidence(&donor, donor_ns, scope));
     try std.testing.expect(!std.meta.eql(proof, (try Enroll.evidence(&stale, donor_ns, scope)).?));
     var reverse = scope;
@@ -1203,6 +1238,11 @@ fn testDagMergeEnrollment(third_shard: bool) !void {
     try std.testing.expect(reversed.matchesMerge(receiver_ns, donor_ns));
     try std.testing.expect(!std.meta.eql(proof, reversed));
     try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, reversed), try Enroll.evidence(&donor, donor_ns, reverse));
+    if (!third_shard) {
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-moving", .{tmp.sub_path});
+        defer a.free(path);
+        try checkOrderedDagHandoff(Enroll, &survivor, path, reverse);
+    }
     var old_identity = receiver_ns;
     old_identity.range_id += 1;
     try std.testing.expectEqual(third_shard, reversed.matchesMerge(old_identity, donor_ns));
@@ -1322,6 +1362,123 @@ fn testDagMergeEnrollment(third_shard: bool) !void {
     try std.testing.expectError(error.OnlineSourceScopeChanged, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized));
     finalize.copy_attempt.sequence -= 1;
     try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized);
+}
+
+// Exercise the reversible parent seal with a real terminal outcome. An
+// ordinary document checkpoint must never expose the private ledger.
+fn checkOrderedDagHandoff(comptime Enroll: type, from: *DB, path: []const u8, scope: @import("online_source_contract.zig").Scope) !void {
+    const a = std.testing.allocator;
+    const dag = @import("../../graph/dag_authority.zig");
+    const move = @import("timeline_dag_handoff.zig");
+    const merge = @import("merge_contract.zig");
+    const native = @import("online_source_contract.zig").namespaceBytes;
+    const local = scope.receiver_namespace;
+    const opts: @import("antfly_source_root").antfly_sources.physical_db.OpenOptions = .{
+        .identity_namespace = local,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    const id = try dag.domain(@splat(1), 5, "g", "parents");
+    const attempt = dag.Attempt{ .id = @splat(7), .transaction = @splat(5), .candidate = @splat(11) };
+    const rejected = blk: {
+        var write = try from.core.store.beginWriteTxn();
+        errdefer write.abort();
+        const token = (try dag.Storage.begin(&write, id, 1, 0, attempt)).reserved;
+        const receipt = try dag.Storage.reject(&write, token, .semantic_rejection);
+        try write.commit();
+        break :blk receipt;
+    };
+    var read = try from.core.store.beginReadTxn();
+    defer read.abort();
+    var copy = merge.TimelineCopy{
+        .state = .{
+            .transition_id = scope.fence.transition_id,
+            .donor_group_id = scope.fence.owner_group_id,
+            .receiver_group_id = scope.fence.peer_group_id,
+            .phase = .accepting,
+            .receiver_base_range = .{ .start = "a", .end = "m" },
+            .merged_range = .{ .start = "a", .end = "z" },
+            .bootstrap_applied_index = 37,
+            .copy_attempt = .{ .donor_term = 4, .sequence = 1 },
+        },
+        .donor_namespace = scope.fence.namespace,
+        .donor_copy = @splat(88),
+        .version_floor = 1,
+    };
+    var query = merge.TimelineMergeQuery{ .scope = copy.scope(local), .incarnation = @splat(9) };
+    var snapshot = merge.TimelineCohort{};
+    defer snapshot.deinit(a);
+    try move.describeDonor(a, a, &read, query, &snapshot);
+    const expected = snapshot.ledger.?;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    {
+        var target = try DB.open(a, path, opts);
+        defer target.close();
+        try Enroll.root(&target, local, 5, native(copy.donor_namespace));
+    }
+    for (0..2) |round| {
+        copy.state.copy_attempt.sequence = round + 1;
+        for (0..2) |i| {
+            var target = try DB.open(a, path, opts);
+            defer target.close();
+            var txn = try target.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            var wanted = merge.TimelineCohort{};
+            try move.describeReceiver(scratch, &txn, query, copy, &wanted);
+            var offered = merge.TimelineCohort{};
+            query.ledger = .{ .export_page = wanted.ledger_request.? };
+            try move.describeDonor(scratch, a, &read, query, &offered);
+            query.ledger = .describe;
+            const bytes = offered.ledger_page.?;
+            try std.testing.expectError(error.InvalidMergePage, move.stage(a, &txn, copy, local, bytes[0 .. bytes.len - 1], query.incarnation));
+            try std.testing.expectError(error.InvalidMergeCheckpoint, move.stage(a, &txn, copy, local, bytes, @as([32]u8, @splat(8))));
+            const proof = try move.stage(a, &txn, copy, local, bytes, if (round == 0) query.incarnation else null);
+            if (i == 0) {
+                try std.testing.expectEqual(expected, proof.?);
+                var checked = merge.TimelineCohort{ .moving_authority = true, .graph = @as([32]u8, @splat(2)), .dag = @as([32]u8, @splat(3)), .ledger = proof };
+                const signed = try checked.bind(@splat(4));
+                try checked.requireCopy(@splat(4), signed);
+                try std.testing.expectError(error.InvalidMergeCheckpoint, checked.requireCopy(@splat(5), signed));
+                checked.ledger = @as([32]u8, @splat(6));
+                try std.testing.expectError(error.InvalidMergeCheckpoint, checked.requireCopy(@splat(4), signed));
+                checked.ledger = null;
+                try std.testing.expectError(error.InvalidMergeCheckpoint, checked.bind(@splat(4)));
+            } else try std.testing.expect(proof == null);
+            try std.testing.expectError(error.MergeCopyFenced, move.stage(a, &txn, copy, local, bytes, query.incarnation));
+            var stale = copy;
+            stale.state.copy_attempt.sequence += 1;
+            try std.testing.expectError(error.MergeCopyFenced, move.rollback(a, &txn, stale, local));
+            try std.testing.expectError(error.GraphConstraintNotReady, dag.Storage.requireActive(&txn, id));
+            if (i == 0) {
+                try std.testing.expectError(error.InvalidMergeCheckpoint, move.verified(scratch, &txn, copy, local));
+            } else {
+                try std.testing.expectEqual(expected, try move.verified(scratch, &txn, copy, local));
+            }
+            try txn.commit();
+        }
+        var target = try DB.open(a, path, opts);
+        defer target.close();
+        var txn = try target.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        if (round == 0) {
+            try std.testing.expect(try move.rollback(a, &txn, copy, local));
+        } else {
+            copy.state.bootstrap_complete = true;
+            try move.install(a, &txn, local, query.scope, copy);
+        }
+        try txn.commit();
+    }
+    var reopened = try DB.open(a, path, opts);
+    defer reopened.close();
+    var current = try reopened.core.store.beginWriteTxn();
+    defer current.abort();
+    try std.testing.expectEqualDeep(rejected, (try dag.Storage.begin(&current, id, 2, 0, attempt)).terminal);
+    const binding = (try @import("artifact_inventory.zig").boundDagDomains(scratch, &current, native(local)))[0];
+    try std.testing.expectEqual(native(local), binding.authority_namespace);
+    _ = try dag.Storage.requireActive(&read, id);
 }
 
 test "relational index system DAG authority handoff resumes on reopened LSM roots" {

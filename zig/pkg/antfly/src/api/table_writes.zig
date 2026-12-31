@@ -6441,7 +6441,10 @@ pub const ReplicatedBatcher = struct {
     ) !db_mod.types.mutation_admission.Claim {
         try fence.validate();
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
-        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        if (req.commit_requires == .direct_enrichments and
+            (fence.statement_timeline == null or identity.windowed_incarnation != null or intent != .rows))
+            return error.IdentifiedBatchUnsupported;
         if (identity.windowed_incarnation) |incarnation| {
             if (intent != .rows) return error.IdentifiedBatchUnsupported;
             const fn_ptr = self.vtable.batch_group_windowed orelse return error.IdentifiedBatchUnsupported;
@@ -6587,6 +6590,50 @@ const DocumentChildRangeDispatchContext = struct {
 
 pub const BoundTableWriteSource = @import("antfly_local_sources").api_local_table_writes.BoundTableWriteSource;
 
+/// Session recovery can run on a gateway that hosts no coordinator replica.
+/// Follow the same participant route as commit and preserve a failed reply so
+/// the session cannot retire its acknowledgement before the coordinator does.
+fn coordinatorParticipantId(alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, lineage: ?[16]u8) ![]u8 {
+    if (lineage) |id| {
+        const Member = @import("antfly_local_sources").api_local_transaction_contract.StatementMember;
+        return (Member{ .group_id = group_id, .lineage = id }).allocId(alloc);
+    }
+    return distributed_txn.participantIdForGroup(alloc, table_name, group_id);
+}
+
+test "durable transaction sessions retain terminal commit coordinator handoff with an explicit statement roster" {
+    const a = std.testing.allocator;
+    const contract = @import("antfly_local_sources").api_local_transaction_contract;
+    const ordinary = try coordinatorParticipantId(a, 7001, "docs", null);
+    defer a.free(ordinary);
+    try std.testing.expectEqualStrings("table2:00000004:docs:7001", ordinary);
+    const typed = try coordinatorParticipantId(a, 7001, "docs", @splat(7));
+    defer a.free(typed);
+    try std.testing.expectEqualDeep(contract.StatementMember{ .group_id = 7001, .lineage = @splat(7) }, contract.StatementMember.parse(typed).?);
+    try std.testing.expectError(error.InvalidTimelineOwner, coordinatorParticipantId(a, 7001, "docs", @splat(0)));
+}
+
+fn acknowledgeHostedCoordinator(
+    worker: distributed_txn.ParticipantWorker,
+    alloc: std.mem.Allocator,
+    txn_id: db_mod.types.TxnId,
+    group_id: u64,
+    table_name: []const u8,
+    lineage: ?[16]u8,
+) !?void {
+    const participant = try coordinatorParticipantId(alloc, group_id, table_name, lineage);
+    defer alloc.free(participant);
+    if (lineage != null) {
+        try worker.acknowledgeManyGroup(alloc, group_id, table_name, .{ .txn_id = txn_id, .participants = &.{participant} });
+        return {};
+    }
+    try worker.acknowledgeGroup(alloc, group_id, table_name, .{
+        .txn_id = txn_id,
+        .participant = participant,
+    });
+    return {};
+}
+
 pub const ProvisionedTableWriteSource = struct {
     pub const DroppedTableRecoveryStatus = struct {
         pending_epochs: u64,
@@ -6696,6 +6743,9 @@ pub const ProvisionedTableWriteSource = struct {
         /// admitted eventually, but observing an existing group cannot replace
         /// its exact wake generation, retry deadline, or owner backoff.
         observe_debt,
+        /// A new repair has been persisted. Protect it from the previous
+        /// owner's final audit, but do not reenter the DB from this hook.
+        enqueue_intent,
         /// The caller has released every structural and DB lease that could
         /// conflict with repair, so the runtime may admit the queued work
         /// immediately instead of waiting for its control-loop poll.
@@ -12128,7 +12178,30 @@ pub const ProvisionedTableWriteSource = struct {
         return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, .ordinary);
     }
 
-    pub const ProposalPhase = enum { ordinary, begin, decision };
+    pub const ProposalPhase = enum {
+        ordinary,
+        begin,
+        decision,
+        delivery,
+
+        pub fn classify(req: db_mod.types.BatchRequest, ordered: bool) ProposalPhase {
+            const txn = req.transaction orelse return .ordinary;
+            return switch (txn) {
+                .begin => .begin,
+                .resolve => |resolve| blk: {
+                    // Only the first retained coordinator COMMIT carries
+                    // votes. Without them, resolveRetainedStatement requires
+                    // an existing coordinator decision or a frozen follower.
+                    // A move must drain these deliveries before it can seal.
+                    if (ordered and txn.retainedOwner() != null and resolve.status == .committed and
+                        resolve.statement_time != null and resolve.completion_votes.len == 0)
+                        break :blk .delivery;
+                    break :blk .decision;
+                },
+                else => .ordinary,
+            };
+        }
+    };
 
     pub fn acquireProposalAdmission(
         self: *ProvisionedTableWriteSource,
@@ -12154,7 +12227,7 @@ pub const ProvisionedTableWriteSource = struct {
         phase: ProposalPhase,
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
-        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase == .decision, routing_out) catch |err|
+        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase, routing_out) catch |err|
             return table_catalog.catalogAdmissionFailure(phase == .begin, err);
     }
 
@@ -12165,9 +12238,13 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        decision: bool,
+        phase: ProposalPhase,
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
+        // Both paths keep the local group guard. Only a new decision
+        // requires a transition-free catalog. Delivery still validates
+        // the current route, table incarnation and participant admission.
+        const decision = phase == .decision or phase == .delivery;
         try fence.validate();
         try fence.requireStatementReady();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
@@ -12188,7 +12265,7 @@ pub const ProvisionedTableWriteSource = struct {
         errdefer admission.deinit();
         try cancellation.check();
         try fence.admission_cancellation.check();
-        if (decision) {
+        if (phase == .decision) {
             // A transition can freeze an owner without changing its range list.
             // Validate transition state and the route on one cut while holding
             // the group and table gates through Raft index assignment.
@@ -13975,12 +14052,15 @@ pub const ProvisionedTableWriteSource = struct {
                 }
                 const targeted_repair = self.fenceRuntimeStatusForRepairEdgeBestEffort(table_name, event.repair);
                 if (!targeted_repair) self.markRepairHandoffPendingBestEffort(table_name, group_id);
-                // Preserve every exact debt edge even while structural
-                // reconciliation owns the table status fence. This level
-                // observation only updates the deduplicated exact-debt queue;
-                // the structural owner emits a runnable signal after it has
-                // transferred status authority and released admission.
-                self.notifyLocalIndexRepairDebt(table_name, group_id, .observe_debt);
+                // Artifact baseline adoption can create repair work without
+                // a subsequent structural handoff. A previous audit must not
+                // consume this new intent. Keep progress and observer replay
+                // level-triggered, including replay of revision one.
+                const action: LocalIndexRepairDebtAction = if (event.repair != null and event.repair.?.created)
+                    .enqueue_intent
+                else
+                    .observe_debt;
+                self.notifyLocalIndexRepairDebt(table_name, group_id, action);
                 self.notifyLocalChange(table_name, .data);
                 return;
             },
@@ -23627,9 +23707,15 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, coordinator_group_id);
+        if (self.hosted_transaction_worker) |hosted| {
+            try enforceReplicationWriteGateOptional(self.replication_write_gate);
+            var worker = hosted;
+            return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
+        }
+        const participant = try coordinatorParticipantId(alloc, coordinator_group_id, coordinator_table_name, coordinator_lineage);
         defer alloc.free(participant);
         return try self.source().txnAcknowledgeGroupLocal(
             alloc,
@@ -25191,7 +25277,11 @@ pub const ProvisionedTableWriteSource = struct {
         if (req.source_admission != null) return error.UnsupportedOperation;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try ensurePreDecisionContextActive(context);
-        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), context.deadline_ns);
+        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), .{
+            .deadline_ns = context.deadline_ns,
+            .io = context.deadline_io,
+            .cancellation = context.cancellation,
+        });
         if ((req.range_guards.len != 0 or req.dag_domains.len != 0) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         var guarded_admission: ?RoutedWriteAdmission = null;
         defer if (guarded_admission) |*admission| admission.deinit();
@@ -28553,17 +28643,12 @@ pub const HostedProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, coordinator_group_id);
-        defer alloc.free(participant);
         var worker = distributed_txn.HostedParticipantWorker.init(self.catalog, self.router, self.source(), self.executor);
         _ = worker.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
-        try worker.worker().acknowledgeGroup(alloc, coordinator_group_id, coordinator_table_name, .{
-            .txn_id = txn_id,
-            .participant = participant,
-        });
-        return {};
+        return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
     }
 
     fn commitHostedTransaction(
@@ -35952,6 +36037,39 @@ test "distributed txn acknowledgement windows restrict local projection waits to
     }
 }
 
+test "statement proposal admission distinguishes retained delivery from a first commit" {
+    const Phase = ProvisionedTableWriteSource.ProposalPhase;
+    var req: db_mod.types.BatchRequest = .{
+        .sync_level = .write,
+        .transaction = .{ .resolve = .{
+            .txn_id = @splat(2),
+            .status = .committed,
+            .commit_version = 99,
+            .statement_time = @splat(3),
+        } },
+    };
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    const resolve = &req.transaction.?.resolve;
+    resolve.completion_owner = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .namespace = @splat(1),
+        .table_binding = @splat(2),
+        .root_generation = 0,
+        .group_id = 9,
+        .topology_epoch = 5,
+    };
+    try std.testing.expectEqual(Phase.delivery, Phase.classify(req, true));
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, false));
+    resolve.completion_votes = &.{@splat(3)};
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.completion_votes = &.{};
+    resolve.statement_time = null;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.status = .aborted;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+}
+
 test "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" {
     var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
     defer source.deinit();
@@ -37140,6 +37258,8 @@ fn consumerTests() type {
             }, .references = &.{} };
             for ([_]distributed_txn.TableCommitRequest{
                 .{ .table_name = "docs", .bound_catalog_incarnation = @splat(1) },
+                .{ .table_name = "docs", .source_producer = .legacy_cdc },
+                .{ .table_name = "docs", .source_producer = .scoped_source },
                 .{ .table_name = "docs", .document_revision_handoffs = &.{handoff} },
                 .{ .table_name = "docs", .row_policy_principal_proof = "retained-proof" },
                 protected,
@@ -43202,9 +43322,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), generations.reservations);
         }
 
-        test "hosted remote batch prefers routed Raft protocol with safe legacy fallback" {
-            const alloc = std.testing.allocator;
-
+        const RemoteCoordinatorFixture = struct {
             const Catalog = struct {
                 fn iface() table_catalog.CatalogSource {
                     return .{
@@ -43279,7 +43397,58 @@ fn consumerTests() type {
                     return try allocator.dupe(u8, "http://data-node");
                 }
             };
+        };
 
+        test "provisioned recovery routes the final acknowledgement to an unmounted coordinator" {
+            const alloc = std.testing.allocator;
+            const Catalog = RemoteCoordinatorFixture.Catalog;
+            const Router = RemoteCoordinatorFixture.Router;
+            const Executor = struct {
+                requests: usize = 0,
+
+                fn rejectLocal(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.BatchRequest) !void {
+                    return error.CoordinatorNotMounted;
+                }
+
+                fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://data-node/"));
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge"));
+                    var ack = try distributed_txn.parseTxnAcknowledgeRequest(allocator, req.body);
+                    defer distributed_txn.freeTxnAcknowledgeRequest(allocator, &ack);
+                    try std.testing.expectEqual(try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff"), ack.txn_id);
+                    const participant = try distributed_txn.participantIdForGroup(allocator, "docs", 7001);
+                    defer allocator.free(participant);
+                    try std.testing.expectEqualStrings(participant, ack.participant);
+                    self.requests += 1;
+                    return .{ .status = if (self.requests == 1) 404 else 200, .body = try allocator.dupe(u8, "{}") };
+                }
+            };
+            var executor: Executor = .{};
+            var source = ProvisionedTableWriteSource.init("unused", Catalog.iface());
+            defer source.deinit();
+            source.replicated_batcher = .{ .ptr = &executor, .vtable = &.{
+                .batch_group = Executor.rejectLocal,
+                .batch_group_local = Executor.rejectLocal,
+            } };
+            source.hosted_transaction_worker = distributed_txn.HostedParticipantWorker.init(source.catalog, Router.iface(), source.source(), .{
+                .ptr = &executor,
+                .vtable = &.{ .execute = Executor.execute },
+            });
+
+            const txn_id = try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff");
+            // A lost route must leave the terminal receipt pending. The next
+            // maintenance pass retries the same participant and transaction.
+            try std.testing.expectError(error.UnknownGroup, source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs"));
+            _ = (try source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs")) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 2), executor.requests);
+        }
+
+        test "hosted remote batch prefers routed Raft protocol with safe legacy fallback" {
+            const alloc = std.testing.allocator;
+
+            const Catalog = RemoteCoordinatorFixture.Catalog;
+            const Router = RemoteCoordinatorFixture.Router;
             const Executor = struct {
                 reject_routed: bool = false,
                 requests: usize = 0,
@@ -45583,7 +45752,7 @@ fn implementationTests() type {
                 fn onDebt(ptr: *anyopaque, _: []const u8, group_id: u64, action: ProvisionedTableWriteSource.LocalIndexRepairDebtAction) void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     switch (action) {
-                        .observe_debt => {
+                        .observe_debt, .enqueue_intent => {
                             self.notification_count += 1;
                             self.observation_count += 1;
                             if (group_id == 7003) self.unrelated_observation_count += 1;
@@ -56808,7 +56977,7 @@ fn implementationTests() type {
                         .cancel => self.cancel_count += 1,
                         .clear_cancel => self.clear_cancel_count += 1,
                         .signal_runnable => self.runnable_count += 1,
-                        .observe_debt, .remove => {},
+                        .observe_debt, .enqueue_intent, .remove => {},
                     }
                 }
             };
@@ -58362,7 +58531,7 @@ fn implementationTests() type {
                     std.debug.assert(std.mem.eql(u8, table_name, "docs"));
                     std.debug.assert(group_id == 7001);
                     switch (action) {
-                        .observe_debt => self.notification_count += 1,
+                        .observe_debt, .enqueue_intent => self.notification_count += 1,
                         .signal_runnable => {
                             self.notification_count += 1;
                             self.runnable_signal_count += 1;
@@ -59112,6 +59281,23 @@ fn implementationTests() type {
             try std.testing.expectEqual(changes_before_progress, hooks.changes);
 
             source.retireCachesAfterIndexRepairCompletion("docs", .{ .cleared_debt = true }, false);
+            try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
+
+            var pending: db_mod.QueryVisibilityEvent = .{
+                .change = .index_repair_pending,
+                .repair = .{
+                    .index_name = "semantic_idx",
+                    .revision = 1,
+                    .created = true,
+                    .previous_admission = .serviceable,
+                    .admission = .serviceable,
+                },
+            };
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.enqueue_intent, hooks.debt.?);
+            pending.repair.?.created = false;
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.observe_debt, hooks.debt.?);
             try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
         }
 

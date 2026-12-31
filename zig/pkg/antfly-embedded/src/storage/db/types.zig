@@ -278,8 +278,11 @@ pub const MergeReplicationCheckpoint = struct {
     page_source_catalogs: ?@import("artifact_inventory.zig").Catalogs = null,
     /// Statement copies carry the frozen allocator even if no row survives.
     timeline_version_floor: u64 = 0,
+    /// Private, ordered bootstrap step. Never supplied by the batch API.
+    timeline_dag_page: ?[]const u8 = null,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (std.mem.eql(u8, field, "timeline_dag_page")) return self.timeline_dag_page == null;
         return std.mem.eql(u8, field, "timeline_version_floor") and self.timeline_version_floor == 0;
     }
 };
@@ -290,6 +293,35 @@ pub const MergeReplicationCheckpoint = struct {
 pub const DagDomainPrepare = transactions_mod.DagDomainPrepare;
 
 pub const TransactionMutation = union(enum) {
+    /// Retained history coordinates these commands. An external registry
+    /// can also retain history, but remains the decision owner in that case.
+    pub fn retainedOwner(self: *const TransactionMutation) ?@import("../transaction_completion.zig").RoutedOwner {
+        if (self.externalOwner() != null) return null;
+        return self.completionOwner();
+    }
+
+    pub fn completionOwner(self: *const TransactionMutation) ?@import("../transaction_completion.zig").RoutedOwner {
+        return switch (self.*) {
+            inline .begin, .prepare, .resolve, .acknowledge_many => |op| op.completion_owner,
+            .publish_completion => |op| op.completion_owner,
+            .acknowledge, .cleanup => null,
+        };
+    }
+
+    /// Check the current route for recovery without changing the identity
+    /// in the command. Ordered apply verifies the original frozen owner.
+    pub fn completionRoutingOwner(self: *const TransactionMutation, epoch: u64) !@import("../transaction_completion.zig").RoutedOwner {
+        var owner = self.completionOwner() orelse return error.InvalidHistoryAdmission;
+        switch (self.*) {
+            .publish_completion, .acknowledge_many => owner.topology_epoch = epoch,
+            .resolve => |op| if (op.status == .aborted and op.source_scope != null) {
+                owner.topology_epoch = epoch;
+            },
+            else => {},
+        }
+        return owner;
+    }
+
     pub fn externalOwner(self: *const TransactionMutation) ?@import("../transactions.zig").ExternalDecisionOwner {
         return switch (self.*) {
             inline .begin, .prepare, .resolve, .acknowledge, .acknowledge_many => |op| op.external_decision_owner,
@@ -345,6 +377,9 @@ pub const TransactionMutation = union(enum) {
         statement_abort_group: u64 = 0,
         /// Exact registry decision on a marked participant. Independent of the external version.
         statement_time: ?[16]u8 = null,
+        // Coordinator first, then frozen admission order. Followers
+        // receive only the time from the retained terminal decision.
+        completion_votes: []const [16]u8 = &.{},
         dag_source_acceptances: []const DagSourceAcceptance = &.{},
         dag_authority_terminal_journal: bool = false,
         dag_abort_upload: ?@import("artifact_publication_transport.zig").DagCustody = null,
@@ -377,6 +412,7 @@ pub const TransactionMutation = union(enum) {
     /// A bounded coordinator acknowledgement set, replicated atomically after
     /// each member has independently proved terminal resolution.
     acknowledge_many: struct {
+        completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
         dag_receipt_release: ?DagReceiptReleaseControl = null,
         replication_source_ack: ?@import("../../api/replication_source_apply.zig").AckCompletion = null,
         external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
@@ -617,6 +653,15 @@ pub const BatchRequest = struct {
 
     /// Restrict application decisions that cover only the ordinary document
     /// mutation. Private control or effect fields must use their own path.
+    /// An identified client may require the owner to freeze a direct
+    /// enrichment packet. The packet itself and every internal effect
+    /// remain owner-only. Keep the requirement in the request fingerprint.
+    pub fn hasOnlyIdentifiedDocumentEffects(self: @This()) bool {
+        var rows = self;
+        if (rows.commit_requires == .direct_enrichments) rows.commit_requires = null;
+        return rows.hasOnlyOrdinaryDocumentEffects();
+    }
+
     pub fn hasOnlyOrdinaryDocumentEffects(self: @This()) bool {
         if (!self.containsOrdinaryRows()) return false;
         const rows: @This() = .{
@@ -755,7 +800,7 @@ pub const BatchRequest = struct {
         if (self.restore_staging_scope != null) return false;
         switch (self.transaction orelse return false) {
             .acknowledge => |ack| if (ack.external_decision_owner != null) return error.InvalidTxnRequest,
-            .acknowledge_many => |ack| if (ack.external_decision_owner != null or
+            .acknowledge_many => |ack| if (ack.external_decision_owner != null or ack.completion_owner != null or
                 ack.replication_source_ack != null or ack.dag_receipt_release != null or
                 ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidTxnRequest,
             else => return false,
@@ -2119,6 +2164,19 @@ pub const ColumnarScanStats = struct {
     primary_rows_read: u64 = 0,
 };
 
+/// Projections that have to be frozen under the primary statement fence.
+/// Text selection uses the table's primary document index and its analyzers.
+pub const StatementIndexes = struct {
+    graphs: []const []const u8 = &.{},
+    text: bool = false,
+    deadline_ns: ?u64 = null,
+    cancellation: ?CancellationToken = null,
+
+    pub fn empty(self: @This()) bool {
+        return self.graphs.len == 0 and !self.text;
+    }
+};
+
 /// Borrowed typed request for native callers. Encoded only at an archive or
 /// network boundary; fields and JSON operands must outlive the synchronous scan.
 pub const RelationalRowQuery = struct {
@@ -2158,9 +2216,18 @@ pub const RelationalRowQuery = struct {
     /// every owner before rows. No LIMIT/top-K bound is part of membership.
     pub const TextFilter = struct {
         query: []const u8,
+        format: enum { query_string, statement_pattern } = .query_string,
+
         index: ?[]const u8 = null,
         config_hash: ?u64 = null,
         memory_bytes: usize = 32 * 1024 * 1024,
+
+        pub fn digest(self: @This()) [32]u8 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            if (self.format == .statement_pattern) hash.update("antfly:statement-pattern:v1\x00");
+            hash.update(self.query);
+            return hash.finalResult();
+        }
     };
     text_filter: ?TextFilter = null,
     tenant_vector: ?TenantVector = null,

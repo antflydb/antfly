@@ -325,9 +325,7 @@ pub const Admission = struct {
                 _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, source.epoch_attempt_retirement_protocol_version);
                 // The decision read excludes the deliberately retained coordinator
                 // acknowledgment. The ordered fence requires every member settled.
-                var routed = manifest.owner;
-                routed.topology_epoch = fence.topology_epoch;
-                try recovery.participants.acknowledgeRetainedCoordinator(a, routed, fence, coordinator.locator, manifest.transaction_id, context);
+                try recovery.participants.acknowledgeSourceMember(a, manifest.owner, fence, coordinator.locator, manifest.transaction_id, null, context);
                 return true;
             }
         }
@@ -372,9 +370,7 @@ pub const Admission = struct {
         if (next_member.* > admission.participants.len) return error.SourceOutcomeUnresolved;
         if (next_member.* != 0) {
             const previous = admission.participants[next_member.* - 1];
-            var routed = manifest.owner;
-            routed.topology_epoch = fence.topology_epoch;
-            try recovery.participants.acknowledgeRetiredFollower(a, routed, fence, coordinator.locator, manifest.transaction_id, previous.locator, context);
+            try recovery.participants.acknowledgeSourceMember(a, manifest.owner, fence, coordinator.locator, manifest.transaction_id, previous.locator, context);
         }
         for (admission.participants[next_member.*..], next_member.*..) |member, index| {
             if (std.meta.eql(member.owner_fence, admission.coordinator_fence)) continue;

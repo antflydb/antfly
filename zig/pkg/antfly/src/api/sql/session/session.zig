@@ -423,6 +423,16 @@ pub const Coordinator = struct {
         const participants = try server.signCurrentRowPolicyMutationParticipants(proof_arena.allocator(), prepared.tables, commit_context);
         const signed = if (self.tenant_commit) |tenant| try tenant.seal(proof_arena.allocator(), participants) else participants;
         if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, signed, false);
+        if (self.tenant_commit) |tenant| {
+            if (server.cfg.deployment_mode != .standalone and signed.len >= 2) {
+                for (tenant.bound) |access| {
+                    if (access.table.storage_mode != .relational) continue;
+                    if (try @import("prepared_coordinator.zig").commitMixedTenant(commit_context, guard, signed, tenant)) |result|
+                        return result;
+                    break;
+                }
+            }
+        }
         var plan = (server.txn_sessions.sealExecutionPlan(alloc, guard, signed) catch |err| switch (err) {
             error.SessionWriteOutcomeUnknown => return .{ .outcome = .unknown, .reconciliation_id = id },
             else => return err,
@@ -463,11 +473,11 @@ pub const Coordinator = struct {
             },
             .committed => |committed| {
                 const status = transactions.terminalCommitStatusForOutcome(committed.propagation_pending, committed.visibility_pending, committed.visibility_retry_pending, committed.visibility_repair_required);
-                _ = (server.txn_sessions.recordTerminalCommitWithRepair(alloc, id, status, committed.visibility_repair_required, committed.coordinator_group_id, committed.coordinator_table_name) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
+                _ = (server.txn_sessions.recordTerminalResult(alloc, id, status, committed.visibility_repair_required, committed, null) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                 if (status == .committed) {
                     if (committed.coordinator_group_id) |group| {
                         const table = committed.coordinator_table_name orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
-                        _ = (source.acknowledgeTransactionCommit(alloc, id, group, table) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
+                        _ = (source.acknowledgeTransactionCommitWithLineage(alloc, id, group, table, committed.coordinator_lineage) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                         _ = (server.txn_sessions.markTerminalCoordinatorAcknowledged(alloc, id) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                     }
                 }

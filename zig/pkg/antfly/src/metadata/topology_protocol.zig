@@ -657,7 +657,12 @@ pub const native_fk_lifetime_version: u16 = 401;
 /// Require every new statement voter to understand dual-pin proofs and
 /// their paged witnesses, including the two-parent publication decision.
 pub const statement_version: u16 = 402;
-pub const current_version: u16 = statement_version;
+/// Scoped CDC checkpoints retain the provider commit time and the
+/// observation of destination completion in the same catalog transition.
+pub const stream_progress_version: u16 = @import("source_control.zig").stream_progress_protocol_version;
+/// Stateless prepared decisions spanning activated and ordinary ranges.
+pub const mixed_statement_version: u16 = 404;
+pub const current_version: u16 = mixed_statement_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
     return if (scoped) index_command_fence_version else index_publication_head_version;
@@ -992,6 +997,11 @@ test "metadata raft apply store statement frontier mounted split requires statem
     other = statement;
     other.statement_decoder_v1 = false;
     try std.testing.expect(!other.satisfies(statement));
+    other.version = stream_progress_version;
+    try std.testing.expect(!other.satisfies(statement));
+    other.statement_decoder_v1 = true;
+    try std.testing.expect(other.satisfies(statement));
+    try std.testing.expect(!statement.satisfies(other));
     other = statement;
     other.version = statement_version - 1;
     try std.testing.expect(!other.satisfies(statement));

@@ -289,10 +289,11 @@ pub const FsStore = struct {
         if (self.spool_pin) |pin| try pin.check(io);
     }
 
-    fn checkSpoolMount(raw: *anyopaque, io: std.Io, namespace: [32]u8) artifact_store.ArtifactStore.SpoolMountStatus {
+    fn checkSpoolMount(raw: *anyopaque, io: artifact_store.ArtifactStore.SpoolMountIo, namespace: [32]u8) artifact_store.ArtifactStore.SpoolMountStatus {
         const self: *FsStore = @ptrCast(@alignCast(raw));
         if (self.spool_pin) |pin| if (!std.meta.eql(pin.logical, namespace)) return .unavailable;
-        self.requireSpoolMounted(io) catch |err| return if (err == error.Canceled) .canceled else .unavailable;
+        var receiver = io.receive() catch return .unavailable;
+        self.requireSpoolMounted(receiver.io()) catch |err| return if (err == error.Canceled) .canceled else .unavailable;
         return .mounted;
     }
 

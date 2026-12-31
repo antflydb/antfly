@@ -223,6 +223,9 @@ pub const ExecuteResult = struct {
     /// record without recomputing it from mutable table routing.
     coordinator_group_id: ?u64 = null,
     coordinator_table_name: ?[]const u8 = null,
+    /// Cross-table statements use an explicit lineage-qualified member ID.
+    /// Keep it from the prepared roster through the final session handoff.
+    coordinator_lineage: ?[16]u8 = null,
     /// The commit decision is durable, but at least one participant still
     /// needs phase-two delivery by foreground retry or recovery.
     propagation_pending: bool = false,

@@ -583,7 +583,7 @@ const RemoteRepositoryCoordinator = struct {
     fn release(self: *@This()) !void {
         if (self.released) return;
         const cleanup = repositoryControl(.none);
-        if (!try self.store.deleteSuffixIfOwnedWithCancellation(
+        if (!try self.store.releaseReservationIfOwnedWithCancellation(
             self.alloc,
             repository_coordinator_path,
             &self.owner,
@@ -636,7 +636,7 @@ fn acquireRemoteRepositoryCoordinatorAt(
             defer current.deinit(store.client.allocator);
             if (std.mem.startsWith(u8, current.body, "{")) {
                 try PendingRemoteRef.recover(alloc, store, current.body, now_unix_ns);
-            } else {
+            } else if (!RemoteBackupStore.isVacantReservation(current.body)) {
                 const lease = parseClusterBackupReservationLease(current.body) catch
                     return error.BackupRepositoryBusy;
                 if (!clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns))
@@ -1279,7 +1279,7 @@ pub const RepositoryLocationBackend = struct {
                     .expected_generation = expected_generation,
                 }, &coordinator);
                 // Clear the intent only after the reference is durable. If this
-                // fails, release cannot delete the JSON record as an owner lease.
+                // fails, release cannot replace the JSON record as an owner lease.
                 try coordinator.refresh();
                 deleteRemoteRepositoryLease(self, store, lease_path, fencing_token) catch {};
                 try self.writeRemoteRepositoryEpochUnderLock(store, &coordinator, stable);
@@ -2856,7 +2856,7 @@ pub fn clusterMetadataPath(alloc: std.mem.Allocator, backup_root: []const u8, ba
     return try std.fmt.allocPrint(alloc, "{s}/{s}-cluster-metadata.json", .{ backup_root, backup_id });
 }
 
-const cluster_reservation_name = ".antfly-cluster-reservation";
+const cluster_reservation_name = RemoteBackupStore.cluster_reservation_name;
 
 fn reservationPath(
     alloc: std.mem.Allocator,
@@ -2907,12 +2907,15 @@ pub fn reserveBackupAtLocation(
                 "reserved\n",
             )) return error.BackupAlreadyExists;
         },
-        .remote => |*store| try store.writeBytesIfAbsent(
-            alloc,
-            trimLeftSlash(suffix),
-            "reserved\n",
-            "text/plain",
-        ),
+        .remote => |*store| if (cluster)
+            try store.reserveClusterSlot(alloc, "reserved\n", .none)
+        else
+            try store.writeBytesIfAbsent(
+                alloc,
+                trimLeftSlash(suffix),
+                "reserved\n",
+                "text/plain",
+            ),
     }
 }
 
@@ -4910,13 +4913,7 @@ pub fn reserveClusterBackupAttemptLeaseAtLocationWithCancellation(
                 cancellation,
             )) return error.BackupAlreadyExists;
         },
-        .remote => |*store| try store.writeBytesIfAbsentWithCancellation(
-            alloc,
-            trimLeftSlash(suffix),
-            lease,
-            "text/plain",
-            cancellation,
-        ),
+        .remote => |*store| try store.reserveClusterSlot(alloc, lease, cancellation),
     }
 }
 
@@ -4979,6 +4976,8 @@ const ClusterReservationChange = union(enum) {
         // The released existence-only reservation has no owner to retire.
         // A conflicting aggregate permits preserving the journal in
         // quarantine, but never claiming or deleting that reservation.
+        if (location.* == .remote and RemoteBackupStore.isVacantReservation(current))
+            return if (self == .claim) .replace else .done;
         if (self == .quarantine and std.mem.eql(u8, current, "reserved\n")) return .done;
         // Publication decisions and malformed leases are never evidence
         // that an owner has gone away. A publisher may still materialize.
@@ -5064,24 +5063,22 @@ fn changeClusterReservationWithRoot(
                 item.metadata.writeRevision() orelse return error.BackupReservationIdentityUnavailable
             else
                 null;
-            if (action == .remove) {
-                store.client.compareAndDelete(store.bucket, key, revision.?, .{
-                    .cancellation = objectCancellationToken(cancellation),
-                }) catch |err| switch (err) {
-                    error.FileNotFound => return true,
-                    error.PreconditionFailed => return false,
-                    else => return err,
-                };
-            } else {
-                var result = store.client.compareAndPut(store.bucket, key, replacement.?, revision, .{
-                    .content_type = "text/plain",
-                    .cancellation = objectCancellationToken(cancellation),
-                }) catch |err| switch (err) {
-                    error.FileNotFound, error.PreconditionFailed => return false,
-                    else => return err,
-                };
-                result.deinit(store.client.allocator);
-            }
+            // The cluster slot is permanent. Use a fresh vacancy revision on
+            // release even on providers that ignore a conditional DELETE.
+            var vacancy: RemoteBackupStore.VacantReservation = undefined;
+            const body = if (action == .remove) retire: {
+                vacancy = try store.vacantReservation();
+                break :retire &vacancy;
+            } else replacement.?;
+            try cancellation.check();
+            var result = store.client.compareAndPut(store.bucket, key, body, revision, .{
+                .content_type = "text/plain",
+                .cancellation = objectCancellationToken(cancellation),
+            }) catch |err| switch (err) {
+                error.FileNotFound, error.PreconditionFailed => return false,
+                else => return err,
+            };
+            result.deinit(store.client.allocator);
         },
     }
     return true;
@@ -5898,6 +5895,7 @@ fn quarantineClusterBackupAttemptHeadIfOwnedWithRoot(
     location: *BackupLocation,
     attempt_id: []const u8,
     pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
 ) !bool {
     return transitionClusterBackupAttemptHeadIfOwnedWithRoot(
         alloc,
@@ -5907,7 +5905,7 @@ fn quarantineClusterBackupAttemptHeadIfOwnedWithRoot(
         .failed,
         true,
         pinned_root,
-        .none,
+        cancellation,
     );
 }
 
@@ -8165,7 +8163,9 @@ fn deleteClusterReservationForTest(
                 relative_path,
             );
         },
-        .remote => |*store| try store.deleteSuffix(alloc, trimLeftSlash(reservation_suffix)),
+        .remote => |*store| {
+            _ = try store.releaseReservationIfOwned(alloc, trimLeftSlash(reservation_suffix), "reserved");
+        },
     }
 }
 
@@ -8234,7 +8234,7 @@ fn cleanupClusterReservationIfOwnedAtLocationWithRoot(
             try deleteFileDurablyFromBackupRoot(io, backup_dir, relative_path);
             break :blk true;
         },
-        .remote => |*store| try store.deleteSuffixIfOwnedWithCancellation(
+        .remote => |*store| try store.releaseReservationIfOwnedWithCancellation(
             alloc,
             trimLeftSlash(reservation_suffix),
             attempt_id,
@@ -8335,6 +8335,24 @@ fn clusterReservationAttemptIdAtLocationWithRoot(
     pinned_root: ?std.Io.Dir,
     cancellation: CancellationToken,
 ) !?[]u8 {
+    const observed = (try observeClusterReservation(alloc, io, location, backup_id, pinned_root, cancellation)) orelse return null;
+    return observed.attempt_id;
+}
+
+const ObservedClusterReservation = struct {
+    attempt_id: []u8,
+    owner: enum { writer, cleanup, legacy_cleanup },
+    expires_at_unix_ns: u64,
+};
+
+fn observeClusterReservation(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: *BackupLocation,
+    backup_id: []const u8,
+    pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
+) !?ObservedClusterReservation {
     try cancellation.check();
     const reservation_suffix = try reservationPath(alloc, "", backup_id, true);
     defer alloc.free(reservation_suffix);
@@ -8367,9 +8385,19 @@ fn clusterReservationAttemptIdAtLocationWithRoot(
         },
     };
     defer alloc.free(body);
+    if (location.* == .remote and RemoteBackupStore.isVacantReservation(body)) return null;
     const lease = try parseClusterBackupReservationLease(body);
     const attempt_id = try resolveClusterReservationAttempt(alloc, io, location, lease, pinned_root, cancellation);
-    return try alloc.dupe(u8, attempt_id);
+    return .{
+        .attempt_id = try alloc.dupe(u8, attempt_id),
+        .owner = if (std.mem.eql(u8, attempt_id, lease.attempt_id))
+            .writer
+        else if (std.mem.startsWith(u8, lease.attempt_id, backup_cleanup_lease_owner_prefix))
+            .cleanup
+        else
+            .legacy_cleanup,
+        .expires_at_unix_ns = lease.expires_at_unix_ns,
+    };
 }
 
 fn resolveClusterReservationAttempt(
@@ -8412,8 +8440,21 @@ fn resolveClusterReservationAttempt(
     return attempt_id;
 }
 
-/// Atomically claim an expired lease for cleanup. Returns the old owner only
-/// when the exact lease version observed as expired was removed.
+fn releaseClusterCleanupFence(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: *BackupLocation,
+    backup_id: []const u8,
+    attempt_id: []const u8,
+    pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
+) !bool {
+    var buf: [backup_cleanup_lease_owner_prefix.len + 128]u8 = undefined;
+    const owner = try clusterCleanupLeaseOwner(attempt_id, &buf);
+    return cleanupClusterReservationIfOwnedAtLocationWithRoot(alloc, io, location, backup_id, owner, pinned_root, cancellation);
+}
+
+/// Return the old owner only after retiring the exact expired lease version.
 fn takeExpiredClusterReservationAtLocation(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -8496,15 +8537,8 @@ pub fn reclaimExpiredClusterBackupAttemptAtLocation(
         defer alloc.free(suffix);
         if (try recoverClusterDecision(alloc, &location.remote, trimLeftSlash(suffix), cancellation)) return true;
     }
-    const observed_attempt_id =
-        (try clusterReservationAttemptIdAtLocationWithRoot(
-            alloc,
-            io,
-            location,
-            backup_id,
-            null,
-            cancellation,
-        )) orelse return false;
+    const observed = (try observeClusterReservation(alloc, io, location, backup_id, null, cancellation)) orelse return false;
+    const observed_attempt_id = observed.attempt_id;
     defer alloc.free(observed_attempt_id);
     var parsed = readClusterBackupAttemptMarkerWithRoot(
         alloc,
@@ -8526,49 +8560,70 @@ pub fn reclaimExpiredClusterBackupAttemptAtLocation(
                 else => return manifest_err,
             };
             if (requested_commit) |*manifest| manifest.deinit(alloc);
-            const taken = try takeExpiredClusterReservationAtLocation(
-                alloc,
-                io,
-                location,
-                backup_id,
-                now_unix_ns,
-                observed_attempt_id,
-                cancellation,
-            );
-            if (taken) |attempt_id| {
-                alloc.free(attempt_id);
-                return true;
-            }
-            return false;
+            return retireUnjournaledClusterReservation(alloc, io, location, backup_id, observed, now_unix_ns, cancellation);
         },
         else => return err,
     };
     defer parsed.deinit();
 
-    var committed = readClusterManifestFromLocationWithCancellation(
-        alloc,
-        location,
-        parsed.value.cluster_backup_id,
-        cancellation,
-    ) catch |err| switch (err) {
-        error.FileNotFound => null,
-        // A present but unreadable commit record is never proof that an
-        // attempt remained unpublished. Preserve the lease, journal, and
-        // artifacts for explicit operator repair; consuming the lease here
-        // would admit a new repository-wide mutation whose cleanup scope
-        // cannot be proven disjoint.
-        error.BackupManifestTooLarge, error.StreamTooLong => return false,
+    // A manifest with the same public name can belong to another
+    // generation. Use the maintenance path for exact writer retirement,
+    // quarantine of conflicting evidence and resumable cleanup.
+    var budget: usize = backup_attempt_reclaim_scan_budget;
+    return reconcileClusterBackupAttempt(alloc, io, location, &parsed.value, now_unix_ns, &budget, .{ .admission = observed }, cancellation) catch |err| switch (err) {
+        // An unreadable aggregate is never evidence of non-publication.
+        error.BackupManifestTooLarge, error.StreamTooLong => false,
         else => return err,
     };
-    var budget: usize = backup_attempt_reclaim_scan_budget;
-    if (committed) |*manifest| {
-        defer manifest.deinit(alloc);
-        if (!try clusterManifestMatchesAttemptMarker(alloc, manifest, &parsed.value)) return false;
-        // The aggregate is the commit point. Only an exact generation can
-        // retire this marker. Leave conflicting journals for quarantine.
-        return retireCommittedClusterAttempt(alloc, io, location, &parsed.value, &budget, null, cancellation);
+}
+
+fn retireUnjournaledClusterReservation(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: *BackupLocation,
+    backup_id: []const u8,
+    observed: ObservedClusterReservation,
+    now_unix_ns: u64,
+    cancellation: CancellationToken,
+) !bool {
+    try cancellation.check();
+    // A delayed cleaner can fill the slot after a peer retires the marker.
+    // An inferred legacy owner can locate its journal, but cannot authorize
+    // releasing a newer fence in the reserved cleanup namespace.
+    switch (observed.owner) {
+        .cleanup => return releaseClusterCleanupFence(alloc, io, location, backup_id, observed.attempt_id, null, cancellation),
+        .legacy_cleanup => return false,
+        .writer => {},
     }
-    return reclaimUnpublishedClusterAttempt(alloc, io, location, &parsed.value, now_unix_ns, &budget, null, cancellation);
+    const retired = try takeExpiredClusterReservationAtLocation(
+        alloc,
+        io,
+        location,
+        backup_id,
+        now_unix_ns,
+        observed.attempt_id,
+        cancellation,
+    ) orelse return false;
+    alloc.free(retired);
+    return true;
+}
+
+fn clusterCleanupRecordExists(
+    comptime pathFor: anytype,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: *BackupLocation,
+    id: []const u8,
+    pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
+) !bool {
+    try cancellation.check();
+    if (pinned_root) |root| {
+        const suffix = try pathFor(alloc, "", id);
+        defer alloc.free(suffix);
+        return fileExistsFromBackupRoot(io, root, trimLeftSlash(suffix));
+    }
+    return manifestRecordExistsForReconciliation(pathFor, alloc, io, location, id, cancellation);
 }
 
 pub fn cleanupClusterBackupAttemptAtLocation(
@@ -8715,6 +8770,10 @@ fn reclaimUnpublishedClusterAttempt(
     // Marker age only makes an attempt eligible for examination. The
     // renewable reservation is the authority: atomically take it only
     // after expiry, or retain the marker while this owner is still live.
+    if (location.* == .remote) {
+        if (object_budget.* < 4) return false;
+        object_budget.* -= 4;
+    }
     if (!try claimExpiredClusterReservationForCleanupWithRoot(
         alloc,
         io,
@@ -8724,6 +8783,13 @@ fn reclaimUnpublishedClusterAttempt(
         pinned_root,
         cancellation,
     )) return false;
+    // The marker or the decision may have changed while we were
+    // claiming the slot. A stale cleanup cannot delete a committed image.
+    if (!try clusterCleanupRecordExists(incompleteBackupMarkerPath, alloc, io, location, marker.attempt_id, pinned_root, cancellation)) {
+        _ = try releaseClusterCleanupFence(alloc, io, location, marker.cluster_backup_id, marker.attempt_id, pinned_root, cancellation);
+        return false;
+    }
+    if (try clusterCleanupRecordExists(clusterMetadataPath, alloc, io, location, marker.cluster_backup_id, pinned_root, cancellation)) return false;
     if (!try claimExpiredClusterTableWriterLeasesWithRoot(
         alloc,
         io,
@@ -8930,6 +8996,7 @@ fn quarantineClusterBackupAttemptMarker(
         now_unix_ns,
         object_budget,
         null,
+        .none,
     );
 }
 
@@ -8941,7 +9008,9 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
     now_unix_ns: u64,
     object_budget: *usize,
     pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
 ) !void {
+    try cancellation.check();
     if (object_budget.* < cluster_backup_attempt_quarantine_operation_cost)
         return error.BackupCleanupBudgetExceeded;
     object_budget.* -= cluster_backup_attempt_quarantine_operation_cost;
@@ -8969,16 +9038,18 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
             var root = try accessBackupRoot(io, backup_root, pinned_root, false);
             defer root.deinit(io);
             const backup_dir = root.dir;
+            try cancellation.check();
             try ensureBackupRelativeParentNoFollow(
                 io,
                 backup_dir,
                 trimLeftSlash(suffix),
             );
-            if (!try writeFileToBackupRootIfAbsent(
+            if (!try writeFileToBackupRootIfAbsentWithCancellation(
                 io,
                 backup_dir,
                 trimLeftSlash(suffix),
                 encoded,
+                cancellation,
             )) {
                 const existing = try readFileFromBackupRootAlloc(
                     alloc,
@@ -8995,22 +9066,24 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                     marker_sha256[0..],
                 )) return error.BackupPublicationConflict;
             }
-            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, backup_dir, .none))
+            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, backup_dir, cancellation))
                 return error.BackupAttemptLeaseStillOwned;
             try deleteClusterBackupAttemptMarkerFromBackupRoot(
                 alloc,
                 io,
                 backup_dir,
                 marker,
-                .none,
+                cancellation,
             );
         },
         .remote => |*store| {
             const key = try store.keyAlloc(alloc, trimLeftSlash(suffix));
             defer alloc.free(key);
             var quarantine_exists = false;
+            try cancellation.check();
             if (store.client.compareAndPut(store.bucket, key, encoded, null, .{
                 .content_type = "application/json",
+                .cancellation = objectCancellationToken(cancellation),
             })) |result_value| {
                 var result = result_value;
                 result.deinit(store.client.allocator);
@@ -9019,10 +9092,11 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                 else => return err,
             }
             if (quarantine_exists) {
-                const existing = try store.readBytesAllocLimited(
+                const existing = try store.readBytesAllocLimitedWithCancellation(
                     alloc,
                     trimLeftSlash(suffix),
                     max_backup_attempt_quarantine_bytes,
+                    cancellation,
                 );
                 defer alloc.free(existing);
                 if (!clusterBackupAttemptQuarantineMatches(
@@ -9032,7 +9106,7 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                     marker_sha256[0..],
                 )) return error.BackupPublicationConflict;
             }
-            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, pinned_root, .none))
+            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, pinned_root, cancellation))
                 return error.BackupAttemptLeaseStillOwned;
             try deleteClusterBackupAttemptMarkerWithRoot(
                 alloc,
@@ -9040,7 +9114,7 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                 location,
                 marker,
                 pinned_root,
-                .none,
+                cancellation,
             );
         },
     }
@@ -9058,32 +9132,42 @@ fn reclaimClusterBackupAttemptMarker(
     now_unix_ns: u64,
     object_budget: *usize,
 ) !bool {
-    return reclaimClusterBackupAttemptMarkerWithRoot(
+    return reconcileClusterBackupAttempt(
         alloc,
         io,
         location,
         marker,
         now_unix_ns,
         object_budget,
-        null,
+        .{ .maintenance = null },
+        .none,
     );
 }
 
-fn reclaimClusterBackupAttemptMarkerWithRoot(
+const ClusterReconciliation = union(enum) {
+    maintenance: ?std.Io.Dir,
+    admission: ObservedClusterReservation,
+};
+
+fn reconcileClusterBackupAttempt(
     alloc: std.mem.Allocator,
     io: std.Io,
     location: *BackupLocation,
     marker: *const ClusterBackupAttemptMarker,
     now_unix_ns: u64,
     object_budget: *usize,
-    pinned_root: ?std.Io.Dir,
+    origin: ClusterReconciliation,
+    cancellation: CancellationToken,
 ) !bool {
+    try cancellation.check();
+    const pinned_root = if (origin == .maintenance) origin.maintenance else null;
     var committed = readClusterManifestFromLocationWithRoot(
         alloc,
         io,
         location,
         marker.cluster_backup_id,
         pinned_root,
+        cancellation,
     ) catch |err| switch (err) {
         error.FileNotFound => return reclaimUnpublishedClusterAttempt(
             alloc,
@@ -9093,13 +9177,17 @@ fn reclaimClusterBackupAttemptMarkerWithRoot(
             now_unix_ns,
             object_budget,
             pinned_root,
-            .none,
+            cancellation,
         ),
         else => return err,
     };
     defer committed.deinit(alloc);
 
     if (!try clusterManifestMatchesAttemptMarker(alloc, &committed, marker)) {
+        // Unlike a maintenance scan, foreground admission can encounter a
+        // fresh attempt. Do not quarantine a writer with a live lease.
+        if (origin == .admission and origin.admission.owner == .writer and
+            !clusterBackupLeaseReclaimable(origin.admission.expires_at_unix_ns, now_unix_ns)) return false;
         // Any aggregate is a fail-closed payload retention boundary, but only
         // an exact aggregate proves this marker's writers finished. First
         // fence an authoritative head, then move the marker out of the active
@@ -9116,6 +9204,7 @@ fn reclaimClusterBackupAttemptMarkerWithRoot(
             location,
             marker.attempt_id,
             pinned_root,
+            cancellation,
         );
         quarantineClusterBackupAttemptMarkerWithRoot(
             alloc,
@@ -9125,13 +9214,21 @@ fn reclaimClusterBackupAttemptMarkerWithRoot(
             now_unix_ns,
             object_budget,
             pinned_root,
+            cancellation,
         ) catch |err| switch (err) {
             error.BackupCleanupBudgetExceeded, error.BackupAttemptLeaseStillOwned => return false,
             else => return err,
         };
+        // Once the quarantine is durable, retire only the reservation
+        // that blocked this admission. A concurrent replacement wins.
+        // Quarantine has already retired any matching cleanup fence under
+        // the publication lock or storage revision. Only a publisher lease
+        // needs an expiry check. A second release could hit a later claim.
+        if (origin == .admission and origin.admission.owner == .writer)
+            return retireUnjournaledClusterReservation(alloc, io, location, marker.cluster_backup_id, origin.admission, now_unix_ns, cancellation);
         return true;
     }
-    return retireCommittedClusterAttempt(alloc, io, location, marker, object_budget, pinned_root, .none);
+    return retireCommittedClusterAttempt(alloc, io, location, marker, object_budget, pinned_root, cancellation);
 }
 
 fn retireCommittedClusterAttempt(
@@ -9216,14 +9313,15 @@ fn reclaimClusterBackupAttemptByIdWithRoot(
     );
     defer parsed.deinit();
     if (!markerIsStale(&parsed.value, now_unix_ns)) return false;
-    return try reclaimClusterBackupAttemptMarkerWithRoot(
+    return try reconcileClusterBackupAttempt(
         alloc,
         io,
         location,
         &parsed.value,
         now_unix_ns,
         object_budget,
-        pinned_root,
+        .{ .maintenance = pinned_root },
+        .none,
     );
 }
 
@@ -10226,7 +10324,7 @@ fn recoverClusterDecision(alloc: std.mem.Allocator, store: *RemoteBackupStore, r
     var manifest = try parseClusterManifestBytes(alloc, encoded, backup_id);
     defer manifest.deinit(alloc);
     try materializeClusterDecision(alloc, store, backup_id, encoded, cancellation);
-    _ = try store.deleteSuffixIfOwnedWithCancellation(alloc, reservation, owner, cancellation);
+    _ = try store.releaseReservationIfOwnedWithCancellation(alloc, reservation, owner, cancellation);
     return true;
 }
 
@@ -10382,6 +10480,7 @@ fn readClusterManifestFromLocationWithRoot(
     location: *BackupLocation,
     backup_id: []const u8,
     pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
 ) !ClusterBackupManifest {
     return switch (location.*) {
         .file => |backup_root| blk: {
@@ -10399,7 +10498,7 @@ fn readClusterManifestFromLocationWithRoot(
             defer alloc.free(body);
             break :blk try parseClusterManifestBytes(alloc, body, backup_id);
         },
-        .remote => try readClusterManifestFromLocation(alloc, location, backup_id),
+        .remote => try readClusterManifestFromLocationWithCancellation(alloc, location, backup_id, cancellation),
     };
 }
 
@@ -12002,6 +12101,7 @@ pub fn backupListErrorClass(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => "not_found",
         error.AccessDenied, error.Unauthorized => "access_denied",
+        error.InsufficientStorage => "storage_full",
         error.Timeout,
         error.ConnectionTimeout,
         error.ConnectionTimedOut,
@@ -13891,6 +13991,8 @@ test "remote backup key joins canonicalize only the prefix boundary" {
     );
 
     try std.testing.expectEqualStrings("not_found", backupListErrorClass(error.FileNotFound));
+    try std.testing.expectEqualStrings("storage_full", backupListErrorClass(error.InsufficientStorage));
+    try std.testing.expect(!isSkippableBackupListManifestError(error.InsufficientStorage));
     try std.testing.expectEqualStrings("access_denied", backupListErrorClass(error.AccessDenied));
     try std.testing.expectEqualStrings("timeout", backupListErrorClass(error.Timeout));
     try std.testing.expectEqualStrings("timeout", backupListErrorClass(error.ConnectionTimeout));
@@ -14998,7 +15100,7 @@ test "remote backup reservations use captured provider generations for ownership
             const cleanup = backup_cleanup_lease_owner_prefix ++ "writer";
             return switch (action) {
                 .renew => try store.replaceBytesIfOwnedWithCancellation(a, "lease", "writer", "writer\n2", "text/plain", cancellation),
-                .release => try store.deleteSuffixIfOwnedWithCancellation(a, "lease", "writer", cancellation),
+                .release => try store.releaseReservationIfOwnedWithCancellation(a, "lease", "writer", cancellation),
                 .expire => {
                     const owner = (try store.takeExpiredReservation(a, "lease", now, "writer", cancellation)) orelse return false;
                     defer a.free(owner);
@@ -15027,13 +15129,12 @@ test "remote backup reservations use captured provider generations for ownership
     defer store.deinit();
     store.create_bucket_if_missing = false;
     for (std.enums.values(Provider.Action)) |action| {
-        const removing = action == .release or action == .expire;
         for ([_]bool{ false, true }) |stale| {
             provider = .{ .stale = stale };
             try std.testing.expectEqual(!stale, try Provider.mutate(&store, action, .none));
             try std.testing.expectEqual(1, provider.reads);
-            try std.testing.expectEqual(@as(usize, @intFromBool(removing)), provider.deletes);
-            try std.testing.expectEqual(@as(usize, @intFromBool(!removing)), provider.puts);
+            try std.testing.expectEqual(@as(usize, 0), provider.deletes);
+            try std.testing.expectEqual(@as(usize, 1), provider.puts);
             try std.testing.expectEqual(0, provider.creates);
         }
         for ([_]?[]const u8{ null, "" }) |invalid| {
@@ -15074,8 +15175,32 @@ test "remote backup reservations fence duplicate execution and can be released a
         error.BackupAlreadyExists,
         reserveBackupAtLocation(std.testing.allocator, io, &location, "cluster-snap", true),
     );
-    try deleteClusterReservationForTest(std.testing.allocator, io, &location, "cluster-snap");
-    try reserveBackupAtLocation(std.testing.allocator, io, &location, "cluster-snap", true);
+    const alloc = std.testing.allocator;
+    const store = &location.remote;
+    const key = try store.keyAlloc(alloc, cluster_reservation_name);
+    defer alloc.free(key);
+    try deleteClusterReservationForTest(alloc, io, &location, "cluster-snap");
+    var first = try store.client.getObject(store.bucket, key, .{});
+    defer first.deinit(alloc);
+    // Earlier servers can parse the slot as an ordinary expired lease.
+    const lease = try parseClusterBackupReservationLease(first.body);
+    try std.testing.expect(clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, backup_attempt_lease_clock_skew_allowance_ns + 1));
+    try std.testing.expect(RemoteBackupStore.isVacantReservation(first.body));
+    const renewed = try encodeClusterBackupReservationLease(alloc, lease.attempt_id, 2);
+    defer alloc.free(renewed);
+    try std.testing.expect(!RemoteBackupStore.isVacantReservation(renewed));
+
+    // Resume an old acquire after an entire intervening acquire/release.
+    // Both slots are vacant, but only the second ETag authorizes a writer.
+    try reserveBackupAtLocation(alloc, io, &location, "cluster-snap", true);
+    try deleteClusterReservationForTest(alloc, io, &location, "cluster-snap");
+    try std.testing.expectError(error.PreconditionFailed, store.client.putObject(store.bucket, key, "reserved\n", .{
+        .content_type = "text/plain",
+        .if_match_etag = first.metadata.etag.?,
+    }));
+    try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, "next", "next-writer", 9);
+    try deleteClusterReservationForTest(alloc, io, &location, "cluster-snap");
+    try std.testing.expect(try renewClusterBackupAttemptLeaseAtLocation(alloc, io, &location, "next", "next-writer", 10));
 }
 
 test "owned cluster manifest rejects takeover and finishes a remote publication decision" {
@@ -15119,14 +15244,18 @@ test "owned cluster manifest rejects takeover and finishes a remote publication 
         defer alloc.free(suffix);
         for (0..2) |attempt| {
             // First recover before the aggregate PUT, then after a lost reply.
-            try location.remote.writeBytesIfAbsent(alloc, trimLeftSlash(suffix), decision, "application/octet-stream");
+            try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, interrupted.backup_id, "writer", std.math.maxInt(u64));
+            try std.testing.expect(try location.remote.replaceBytesIfOwned(alloc, trimLeftSlash(suffix), "writer", decision, "application/octet-stream"));
             try std.testing.expect(!try cleanupClusterReservationIfOwnedAtLocation(alloc, io, &location, interrupted.backup_id, "writer", .none));
             if (attempt == 0) {
                 _ = try reclaimStaleClusterBackupAttempts(alloc, io, &location, 1);
             } else {
                 try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "other", 1, .none));
             }
-            try std.testing.expectError(error.FileNotFound, location.remote.readBytesAllocLimited(alloc, trimLeftSlash(suffix), 512));
+            const released = try location.remote.readBytesAllocLimited(alloc, trimLeftSlash(suffix), 512);
+            defer alloc.free(released);
+            try std.testing.expect(RemoteBackupStore.isVacantReservation(released));
+            try std.testing.expect((try clusterReservationAttemptIdAtLocation(alloc, io, &location, interrupted.backup_id)) == null);
             var visible = try readClusterManifestFromLocation(alloc, &location, interrupted.backup_id);
             defer visible.deinit(alloc);
             try std.testing.expectEqualStrings(interrupted.backup_id, visible.backup_id);
@@ -16984,6 +17113,87 @@ test "deadline-fenced cluster cleanup retires table writer tombstones" {
     );
 }
 
+test "cluster cleanup recovers a late claim after the journal was retired" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const marker: ClusterBackupAttemptMarker = .{
+        .attempt_id = "old-writer",
+        .cluster_backup_id = "interrupted",
+        .created_at_unix_ns = 1,
+        .format = .portable,
+        .writer_lease_fencing = true,
+        .writer_delivery_deadline_fencing = true,
+        .tables = &.{.{ .name = "docs", .table_backup_id = "table-old", .artifact_backup_id = "artifact-old" }},
+    };
+    const now = backup_attempt_reclaim_age_ns + 2;
+    for ([_]bool{ false, true }) |remote| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var memory = object_storage.MemoryObjectStorage.init(alloc);
+        defer memory.deinit();
+        var location: BackupLocation = if (remote)
+            .{ .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") }
+        else
+            .{ .file = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/lease", .{tmp.sub_path}) };
+        defer location.deinit(alloc);
+        try writeClusterBackupAttemptMarker(alloc, io, &location, &marker);
+        try writeClusterBackupAttemptHead(alloc, io, &location, marker.attempt_id);
+        try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, marker.cluster_backup_id, marker.attempt_id, 1);
+        try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "next", now, .none));
+        try std.testing.expectError(error.FileNotFound, readClusterBackupAttemptMarker(alloc, io, &location, marker.attempt_id));
+
+        // A second cleaner had already observed the marker and the missing
+        // manifest. It must drop its late claim without touching table state.
+        var budget: usize = backup_attempt_reclaim_object_budget;
+        try std.testing.expect(!try reclaimUnpublishedClusterAttempt(alloc, io, &location, &marker, now, &budget, null, .none));
+        try std.testing.expect((try observeClusterReservation(alloc, io, &location, "next", null, .none)) == null);
+
+        // Crash the same cleaner after the conditional PUT but before it can
+        // check the marker. A new gateway must be able to take the slot.
+        try std.testing.expect(try claimExpiredClusterReservationForCleanup(alloc, io, &location, &marker, now));
+        try std.testing.expectError(error.BackupAlreadyExists, reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, "next", "successor", now + 1));
+        try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "next", now, .none));
+        try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, "next", "successor", now + 1);
+        try std.testing.expect(!try releaseClusterCleanupFence(alloc, io, &location, "next", marker.attempt_id, null, .none));
+        try std.testing.expect(!try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "next", now, .none));
+        try std.testing.expect(try renewClusterBackupAttemptLeaseAtLocation(alloc, io, &location, "next", "successor", now + 2));
+    }
+}
+
+test "cluster cleanup rechecks aggregate publication after a late claim" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var location: BackupLocation = .{
+        .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups"),
+    };
+    defer location.deinit(alloc);
+    const marker: ClusterBackupAttemptMarker = .{
+        .attempt_id = "committed-writer",
+        .cluster_backup_id = "snapshot",
+        .created_at_unix_ns = 1,
+        .format = .portable,
+        .writer_lease_fencing = true,
+        .writer_delivery_deadline_fencing = true,
+        .tables = &.{.{ .name = "docs", .table_backup_id = "table-snap", .artifact_backup_id = "artifact-snap" }},
+    };
+    try writeClusterBackupAttemptMarker(alloc, io, &location, &marker);
+    // The aggregate became visible between the initial GET and the
+    // conditional claim. Even an unreadable aggregate protects the payload.
+    try location.remote.writeBytes(alloc, "artifact-snap.afb", "committed", "application/vnd.antfly.backup");
+    const path = try clusterMetadataPath(alloc, "", marker.cluster_backup_id);
+    defer alloc.free(path);
+    try location.remote.writeBytes(alloc, trimLeftSlash(path), "unreadable", "application/json");
+    var budget: usize = backup_attempt_reclaim_object_budget;
+    try std.testing.expect(!try reclaimUnpublishedClusterAttempt(alloc, io, &location, &marker, backup_attempt_reclaim_age_ns + 1, &budget, null, .none));
+    const payload = try location.remote.readBytesAllocLimited(alloc, "artifact-snap.afb", 64);
+    defer alloc.free(payload);
+    try std.testing.expectEqualStrings("committed", payload);
+    const journal = try readClusterBackupAttemptMarker(alloc, io, &location, marker.attempt_id);
+    defer journal.deinit();
+}
+
 test "expired recovery preserves an oversized remote commit record" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
@@ -17529,7 +17739,7 @@ test "cluster reservation transitions distinguish public owners from nonexpiring
                 defer alloc.free(observed);
                 try std.testing.expectEqualStrings(legacy, observed);
             }
-            try deleteClusterReservationForTest(alloc, io, &location, marker.cluster_backup_id);
+            try std.testing.expect(try cleanupClusterReservationIfOwnedAtLocation(alloc, io, &location, marker.cluster_backup_id, legacy, .none));
             if (expiration == never) {
                 var public = marker;
                 public.attempt_id = legacy;
@@ -17537,7 +17747,14 @@ test "cluster reservation transitions distinguish public owners from nonexpiring
             }
         }
         try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, marker.cluster_backup_id, legacy, never);
+        const prior = (try observeClusterReservation(alloc, io, &location, marker.cluster_backup_id, null, .none)).?;
+        defer alloc.free(prior.attempt_id);
+        try std.testing.expectEqualStrings(marker.attempt_id, prior.attempt_id);
+
+        // A delayed admission saw the legacy name and no journal. A second
+        // cleaner installed a new fence while that admission was suspended.
         try std.testing.expect(try claimExpiredClusterReservationForCleanup(alloc, io, &location, &marker, 2));
+        try std.testing.expect(!try retireUnjournaledClusterReservation(alloc, io, &location, marker.cluster_backup_id, prior, 2, .none));
         try std.testing.expect((try clusterReservationOwnerMatchesAtLocation(alloc, io, &location, marker.cluster_backup_id, "antfly-cleanup:attempt")) == true);
         try std.testing.expect(try changeClusterReservationWithRoot(alloc, io, &location, &marker, .quarantine, null, .none));
         // A replacement is immediately admissible. Mismatch quarantine
@@ -17573,7 +17790,7 @@ test "cluster reservation transitions retry a quarantine CAS race without deleti
             const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
             if (self.changed or self.memory.operationCount() == 0) return;
             self.changed = true;
-            try deleteClusterReservationForTest(std.testing.allocator, std.testing.io, self.location, "reused");
+            try std.testing.expect(try releaseClusterCleanupFence(std.testing.allocator, std.testing.io, self.location, "reused", "old", null, .none));
             try reserveClusterBackupAttemptLeaseAtLocation(std.testing.allocator, std.testing.io, self.location, "reused", "winner", std.math.maxInt(u64));
         }
     };
@@ -18314,151 +18531,162 @@ test "filesystem artifact cleanup rejects adversarial depth within a fixed trave
 }
 
 test "stale committed marker retires while the authoritative head is unchanged" {
-    for ([_]bool{ false, true }) |foreground| {
-        const alloc = std.testing.allocator;
-        var io_impl = std.Io.Threaded.init(alloc, .{});
-        defer io_impl.deinit();
-        const io = io_impl.io();
-        var memory = object_storage.MemoryObjectStorage.init(alloc);
-        defer memory.deinit();
-        var location: BackupLocation = .{
-            .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups"),
-        };
-        defer location.deinit(alloc);
-        const attempt_tables = [_]ClusterBackupAttemptTable{.{
-            .name = "docs",
-            .table_backup_id = "table-snap",
-            .artifact_backup_id = "artifact-snap",
-        }};
-        const marker: ClusterBackupAttemptMarker = .{
-            .attempt_id = "attempt-snap",
-            .cluster_backup_id = "cluster-snap",
-            .created_at_unix_ns = 1,
-            .format = .portable,
-            .writer_lease_fencing = true,
-            .tables = &attempt_tables,
-        };
-        try writeClusterBackupAttemptMarker(alloc, io, &location, &marker);
-        try writeClusterBackupAttemptHead(alloc, io, &location, marker.attempt_id);
-        try std.testing.expect(try commitClusterBackupAttemptHeadIfOwned(alloc, io, &location, marker.attempt_id, .none));
-        try reserveClusterBackupAttemptLeaseAtLocation(
-            alloc,
-            io,
-            &location,
-            marker.cluster_backup_id,
-            marker.attempt_id,
-            1,
-        );
-        // Simulate stale reclamation claiming the writer just before publication
-        // became visible. The artifacts cursor must not make committed-marker
-        // reconciliation skip the retained cleanup tombstone.
-        try reserveTableBackupWriterLeaseAtLocation(
+    try checkCommittedMarkerRetirement(.maintenance);
+    try checkCommittedMarkerRetirement(.admission);
+}
+
+const TestClusterReconciliation = enum { maintenance, admission };
+
+fn checkCommittedMarkerRetirement(origin: TestClusterReconciliation) !void {
+    const alloc = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(alloc, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var location: BackupLocation = .{
+        .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups"),
+    };
+    defer location.deinit(alloc);
+    const attempt_tables = [_]ClusterBackupAttemptTable{.{
+        .name = "docs",
+        .table_backup_id = "table-snap",
+        .artifact_backup_id = "artifact-snap",
+    }};
+    const marker: ClusterBackupAttemptMarker = .{
+        .attempt_id = "attempt-snap",
+        .cluster_backup_id = "cluster-snap",
+        .created_at_unix_ns = 1,
+        .format = .portable,
+        .writer_lease_fencing = true,
+        .tables = &attempt_tables,
+    };
+    try writeClusterBackupAttemptMarker(alloc, io, &location, &marker);
+    try writeClusterBackupAttemptHead(alloc, io, &location, marker.attempt_id);
+    try std.testing.expect(try commitClusterBackupAttemptHeadIfOwned(alloc, io, &location, marker.attempt_id, .none));
+    try reserveClusterBackupAttemptLeaseAtLocation(
+        alloc,
+        io,
+        &location,
+        marker.cluster_backup_id,
+        marker.attempt_id,
+        1,
+    );
+    // Simulate stale reclamation claiming the writer just before publication
+    // became visible. The artifacts cursor must not make committed-marker
+    // reconciliation skip the retained cleanup tombstone.
+    try reserveTableBackupWriterLeaseAtLocation(
+        alloc,
+        io,
+        &location,
+        attempt_tables[0].artifact_backup_id,
+        1,
+    );
+    try std.testing.expectEqual(
+        BackupLeaseFenceClaim.claimed,
+        try claimExpiredTableBackupWriterLeaseAtLocation(
             alloc,
             io,
             &location,
             attempt_tables[0].artifact_backup_id,
-            1,
-        );
-        try std.testing.expectEqual(
-            BackupLeaseFenceClaim.claimed,
-            try claimExpiredTableBackupWriterLeaseAtLocation(
-                alloc,
-                io,
-                &location,
-                attempt_tables[0].artifact_backup_id,
-                std.math.maxInt(u64),
-            ),
-        );
-        try writeClusterWriterLeaseScanCursorMonotonic(alloc, io, &location, &marker, .{
-            .phase = .artifacts,
-            .next_table_index = 0,
-        });
-        const committed_tables = [_]ClusterTableBackupEntry{.{
-            .name = "docs",
-            .table_backup_id = "table-snap",
-            .artifact_backup_id = "artifact-snap",
-        }};
-        var manifest = try createClusterManifest(
-            alloc,
-            marker.cluster_backup_id,
-            "s3://bucket/backups",
-            &committed_tables,
-        );
-        defer manifest.deinit(alloc);
-        try writeClusterManifestToLocationWithIo(alloc, io, &location, &manifest);
+            std.math.maxInt(u64),
+        ),
+    );
+    try writeClusterWriterLeaseScanCursorMonotonic(alloc, io, &location, &marker, .{
+        .phase = .artifacts,
+        .next_table_index = 0,
+    });
+    const committed_tables = [_]ClusterTableBackupEntry{.{
+        .name = "docs",
+        .table_backup_id = "table-snap",
+        .artifact_backup_id = "artifact-snap",
+    }};
+    var manifest = try createClusterManifest(
+        alloc,
+        marker.cluster_backup_id,
+        "s3://bucket/backups",
+        &committed_tables,
+    );
+    defer manifest.deinit(alloc);
+    try writeClusterManifestToLocationWithIo(alloc, io, &location, &manifest);
 
-        // A lost deadline between the writer GET and conditional delete must
-        // preserve its cleanup tombstone for the next reconciliation attempt.
-        const Deadline = struct {
-            memory: *const object_storage.MemoryObjectStorage,
-            operations: u64,
+    // A lost deadline between the writer GET and conditional delete must
+    // preserve its cleanup tombstone for the next reconciliation attempt.
+    const Deadline = struct {
+        memory: *const object_storage.MemoryObjectStorage,
+        operations: u64,
 
-            fn check(raw: *const anyopaque) !void {
-                const self: *const @This() = @ptrCast(@alignCast(raw));
-                if (self.memory.operationCount() >= self.operations) return error.DeadlineExceeded;
-            }
-        };
-        const expired: Deadline = .{ .memory = &memory, .operations = 1 };
-        memory.resetOperationCount();
-        var budget: usize = 2;
-        try std.testing.expectError(error.DeadlineExceeded, releaseTableBackupWriterStateWithRootBudget(
-            alloc,
-            io,
-            &location,
-            attempt_tables[0].artifact_backup_id,
-            &budget,
-            null,
-            .{ .ptr = &expired, .check_fn = Deadline.check },
-        ));
-        try std.testing.expectEqual(@as(u64, 1), memory.operationCount());
-        if (foreground) {
-            try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(
-                alloc,
-                io,
-                &location,
-                "next-request",
-                backup_attempt_reclaim_age_ns + 1,
-                .none,
-            ));
-        } else {
-            try std.testing.expectEqual(
-                @as(usize, 1),
-                try reclaimStaleClusterBackupAttempts(
-                    alloc,
-                    io,
-                    &location,
-                    backup_attempt_reclaim_age_ns + 1,
-                ),
-            );
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.memory.operationCount() >= self.operations) return error.DeadlineExceeded;
         }
-        try std.testing.expectError(
-            error.FileNotFound,
-            readClusterBackupAttemptMarker(alloc, io, &location, marker.attempt_id),
-        );
-        try std.testing.expect((try clusterReservationAttemptIdAtLocation(
+    };
+    const expired: Deadline = .{ .memory = &memory, .operations = 1 };
+    memory.resetOperationCount();
+    var budget: usize = 2;
+    try std.testing.expectError(error.DeadlineExceeded, releaseTableBackupWriterStateWithRootBudget(
+        alloc,
+        io,
+        &location,
+        attempt_tables[0].artifact_backup_id,
+        &budget,
+        null,
+        .{ .ptr = &expired, .check_fn = Deadline.check },
+    ));
+    try std.testing.expectEqual(@as(u64, 1), memory.operationCount());
+    if (origin == .admission) {
+        try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(
             alloc,
             io,
             &location,
-            marker.cluster_backup_id,
-        )) == null);
-        const writer_lease = try tableBackupWriterLeasePath(
-            alloc,
-            "",
-            attempt_tables[0].artifact_backup_id,
-        );
-        defer alloc.free(writer_lease);
-        try std.testing.expectError(
-            error.FileNotFound,
-            location.remote.readBytesAllocLimited(
+            "next-request",
+            backup_attempt_reclaim_age_ns + 1,
+            .none,
+        ));
+    } else {
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            try reclaimStaleClusterBackupAttempts(
                 alloc,
-                trimLeftSlash(writer_lease),
-                max_backup_attempt_lease_bytes,
+                io,
+                &location,
+                backup_attempt_reclaim_age_ns + 1,
             ),
         );
     }
+    try std.testing.expectError(
+        error.FileNotFound,
+        readClusterBackupAttemptMarker(alloc, io, &location, marker.attempt_id),
+    );
+    try std.testing.expect((try clusterReservationAttemptIdAtLocation(
+        alloc,
+        io,
+        &location,
+        marker.cluster_backup_id,
+    )) == null);
+    const writer_lease = try tableBackupWriterLeasePath(
+        alloc,
+        "",
+        attempt_tables[0].artifact_backup_id,
+    );
+    defer alloc.free(writer_lease);
+    try std.testing.expectError(
+        error.FileNotFound,
+        location.remote.readBytesAllocLimited(
+            alloc,
+            trimLeftSlash(writer_lease),
+            max_backup_attempt_lease_bytes,
+        ),
+    );
 }
 
 test "committed cluster reconciliation quarantines a different marker generation" {
+    try checkConflictingMarkerQuarantine(.maintenance);
+    try checkConflictingMarkerQuarantine(.admission_writer);
+    try checkConflictingMarkerQuarantine(.admission_cleanup);
+}
+
+fn checkConflictingMarkerQuarantine(origin: enum { maintenance, admission_writer, admission_cleanup }) !void {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
@@ -18500,7 +18728,11 @@ test "committed cluster reconciliation quarantines a different marker generation
     );
     // A stopped cleanup left a non-expiring location fence before a
     // delayed aggregate from another generation became visible.
-    try std.testing.expect(try claimExpiredClusterReservationForCleanup(alloc, io, &location, &stale_marker, 1));
+    if (origin == .admission_writer) {
+        try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, stale_marker.cluster_backup_id, stale_marker.attempt_id, 1);
+    } else {
+        try std.testing.expect(try claimExpiredClusterReservationForCleanup(alloc, io, &location, &stale_marker, 1));
+    }
     const committed_tables = [_]ClusterTableBackupEntry{.{
         .name = "docs",
         .table_backup_id = "new-table",
@@ -18542,7 +18774,7 @@ test "committed cluster reconciliation quarantines a different marker generation
         io,
         &location,
         stale_marker.cluster_backup_id,
-        "antfly-cleanup:stale-generation",
+        if (origin == .admission_writer) stale_marker.attempt_id else "antfly-cleanup:stale-generation",
     )) == true);
     var retained_marker = try readClusterBackupAttemptMarker(
         alloc,
@@ -18563,15 +18795,47 @@ test "committed cluster reconciliation quarantines a different marker generation
         ),
     );
 
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        try reclaimStaleClusterBackupAttempts(
+    const now = backup_attempt_reclaim_age_ns + 1;
+    if (origin == .admission_cleanup) {
+        // Stop after persisting the quarantine record. The next admission
+        // must resume with the original fence and marker still intact.
+        const AfterPublication = struct {
+            fn check(raw: *const anyopaque) !void {
+                const storage: *const object_storage.MemoryObjectStorage = @ptrCast(@alignCast(raw));
+                if (storage.operationCount() != 0) return error.DeadlineExceeded;
+            }
+        };
+        try std.testing.expect(try quarantineClusterBackupAttemptHeadIfOwnedWithRoot(alloc, io, &location, stale_marker.attempt_id, null, .none));
+        memory.resetOperationCount();
+        var budget: usize = cluster_backup_attempt_quarantine_operation_cost;
+        try std.testing.expectError(error.DeadlineExceeded, quarantineClusterBackupAttemptMarkerWithRoot(
             alloc,
             io,
             &location,
-            backup_attempt_reclaim_age_ns + 1,
-        ),
-    );
+            &stale_marker,
+            now,
+            &budget,
+            null,
+            .{ .ptr = &memory, .check_fn = AfterPublication.check },
+        ));
+        try std.testing.expectEqual(@as(u64, 1), memory.operationCount());
+        try std.testing.expect((try clusterReservationOwnerMatchesAtLocation(alloc, io, &location, stale_marker.cluster_backup_id, "antfly-cleanup:stale-generation")) == true);
+        var interrupted = try readClusterBackupAttemptMarker(alloc, io, &location, stale_marker.attempt_id);
+        interrupted.deinit();
+    }
+    switch (origin) {
+        .maintenance => try std.testing.expectEqual(@as(usize, 1), try reclaimStaleClusterBackupAttempts(alloc, io, &location, now)),
+        .admission_cleanup => try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "unrelated", now, .none)),
+        .admission_writer => {
+            // Admission cannot quarantine the current owner while its
+            // lease is live, even when the aggregate does not match.
+            try std.testing.expect(!try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "unrelated", 1, .none));
+            var live = try readClusterBackupAttemptMarker(alloc, io, &location, stale_marker.attempt_id);
+            live.deinit();
+            try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "unrelated", now, .none));
+        },
+    }
+    try std.testing.expect((try clusterReservationAttemptIdAtLocation(alloc, io, &location, "unrelated")) == null);
     try std.testing.expectError(
         error.FileNotFound,
         readClusterBackupAttemptMarker(alloc, io, &location, stale_marker.attempt_id),
@@ -20541,7 +20805,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
     const json = try std.fmt.allocPrint(alloc,
         \\{{
         \\  "connections": {{
-        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"sse_kms_key_id":"alias/archive","credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
+        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","endpoint":"archive.invalid","use_ssl":true,"region":"us-east-1","buckets":["prod-archive"],"sse_kms_key_id":"alias/archive","credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
         \\    "web": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"credentials":{{"source":"web_identity","role_arn":"arn:aws:iam::123456789012:role/archive","token_file":"{s}","session_name":"antfly-test","sts_endpoint":"http://sts.invalid"}}}}}}
         \\  }}
         \\}}
@@ -20558,6 +20822,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
         profile_context.?.deinit();
         alloc.destroy(profile_context.?);
     }
+    try std.testing.expect(profile_cfg.credentials.use_ssl);
     try std.testing.expect(profile_context.?.io_impl == null);
     try std.testing.expect(profile_context.?.http.io.userdata == network_io.userdata);
     try std.testing.expect(profile_context.?.filesystem_io.?.userdata == filesystem_io.userdata);

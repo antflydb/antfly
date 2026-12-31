@@ -1638,7 +1638,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa installed maintenance isolates commands", "QuePaxa policy installs reject ordinary ingress", "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa mounted delivered projection", "QuePaxa coalesces passive cancellation", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa index owner controls require current shard work", "QuePaxa data voter resumes selected snapshot", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa graph receipt decoder activation survives a linked catalog restart", "QuePaxa journaled CREATE enrolls timeline support", "QuePaxa scoped metadata voter publishes", "QuePaxa mounted ", "QuePaxa scheduled voters cannot occupy every worker", "QuePaxa two mounted groups", "QuePaxa resumes committed restore pages", "QuePaxa catalog sessions", "replica protection ", "QuePaxa backup decoder admission", "QuePaxa protected native return", "native return lineage", "QuePaxa voter snapshot keeps only confirmed bytes" },
+        .filters = &.{ "QuePaxa installed maintenance isolates commands", "QuePaxa policy installs reject ordinary ingress", "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa mounted delivered projection", "QuePaxa coalesces passive cancellation", "QuePaxa statement queue separates histories", "mounted document admission follows competing choices", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa index owner controls require current shard work", "QuePaxa data voter resumes selected snapshot", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa graph receipt decoder activation survives a linked catalog restart", "QuePaxa journaled CREATE enrolls timeline support", "QuePaxa scoped metadata voter publishes", "QuePaxa mounted ", "QuePaxa scheduled voters cannot occupy every worker", "QuePaxa two mounted groups", "QuePaxa resumes committed restore pages", "QuePaxa catalog sessions", "replica protection ", "QuePaxa backup decoder admission", "QuePaxa protected native return", "native return lineage", "QuePaxa voter snapshot keeps only confirmed bytes" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
@@ -3695,7 +3695,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "api http public sort gate accepts synthetic hierarchy child positions",
         "api http public sort capability gate validates mapped sortable fields",
         "api http public sort capability gate fails closed for uncovered observed dynamic fields",
-        "api http server create table with local writes waits for projected presence without lifecycle",
+        "api http server create table with local writes waits for projected write quorum",
         "api http server rejects oversized table definitions before parsing across public and MCP",
         "api http server reports exhausted table mutation authority consistently",
         "api http server marks every proven table mutation pre-admission failure",
@@ -4012,7 +4012,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-native-query-repository-test", "Run native query checkpoint reuse, retention and executor ownership contracts").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, native_query_repository_tests, native_query_repository_filters).step);
-    const execution_budget_filters = &.{ "system catalog NDJSON reuses one query definition", "mutation constraint plan", "distributed txn fresh graph admission", "distributed txn activation pins", "distributed txn physical table discovery", "SQL native graph fanout keeps the witness", "api http server coordinated batch outcomes retain prepared names", "ordinary batch keys", "internal transaction ingress establishes", "api http server routes table batches through the batch commit hook", "httpx multi batch route uses the batch commit hook and public response contract", "retained read ingress translates transport deadlines", "online merge ingress bounds", "public execution", "remote shard query phases propagate deadline and request cancellation", "remote scan fails closed without streaming and honors cancellation before transport", "table reads translate request deadlines into the routing clock", "scoped expiry at a read barrier preserves the deadline error", "remote scan fails closed on a canceled or partially served privacy census" };
+    const execution_budget_filters = &.{ "system catalog NDJSON reuses one query definition", "mutation constraint plan", "distributed txn routing failures need pre-dispatch", "distributed txn fresh graph admission", "distributed txn activation pins", "distributed txn physical table discovery", "SQL native graph fanout keeps the witness", "api http server coordinated batch outcomes retain prepared names", "ordinary batch keys", "internal transaction ingress establishes", "api http server routes table batches through the batch commit hook", "httpx multi batch route uses the batch commit hook and public response contract", "retained read ingress translates transport deadlines", "online merge ingress bounds", "public execution", "remote shard query phases propagate deadline and request cancellation", "remote scan fails closed without streaming and honors cancellation before transport", "table reads translate request deadlines into the routing clock", "scoped expiry at a read barrier preserves the deadline error", "remote scan fails closed on a canceled or partially served privacy census" };
     const execution_budget_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = execution_budget_filters,
@@ -5669,6 +5669,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "every catalog operation declares",
+            "catalog preparation waits for a published directory",
             "catalog delegation binds",
             "catalog delegation gates storage policy status before a replicated read",
             "SQL scope retirement population forwarding",
@@ -10620,10 +10621,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const db_restore_identity_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = db_test_mod,
-        .filters = &.{"db restore snapshot repeatedly validates run-backed doc identity metadata"},
+        .filters = &.{
+            "db restore snapshot repeatedly validates run-backed doc identity metadata",
+            "db portable restore cancellation leaves the enrichment drain resumable",
+            "db restore owner converges rediscovered dense projection intent",
+        },
     });
     const run_db_restore_identity_tests = addFilteredTestRunArtifact(b, db_restore_identity_tests);
-    const db_restore_identity_step = b.step("antfly-storage-db-restore-identity-test", "Run the focused run-backed identity restore regression");
+    const db_restore_identity_step = b.step("antfly-storage-db-restore-identity-test", "Verify restore identity and resumable enrichment and index repair");
     db_restore_identity_step.dependOn(&run_db_restore_identity_tests.step);
 
     const db_handoff_reopen_tests = b.addTest(.{
@@ -11097,8 +11102,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.logical_replication_prepare_frame.",
             "storage.db.logical_replication_request.",
             "storage.db.logical_replication_terminal_frame.",
-            "storage.db.flight.",
-            "storage.db.mutation_admission.",
             "storage.db.mutation_coalescing.",
             "storage.db.mutation_materialization.",
             "storage.db.native_empty_generation.",
@@ -11109,11 +11112,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.replication_source_apply_store.",
             "storage.db.replication_source_commit_participant.",
             "storage.db.row_policy_schema_pair_test.",
-            "storage.db.operation_metrics.",
-            "storage.db.operation_trace.",
             "storage.db.temporal_delta.",
-            "storage.db.timeline_vector_proof.",
             "storage.db.temporal_integrity_contract.",
+            "storage.db.timeline_vector_proof.",
             "storage.db.text_analysis_config.",
             "storage.db.snapshot_admission.",
             "storage.db.template_remote_stub.",
@@ -11122,7 +11123,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.transform.",
             "storage.db.mutation_commit_disposition_test.",
             "storage.db.commit_requirements.",
+            "storage.db.mutation_admission.",
             "storage.db.mutation_plan.",
+            "storage.db.operation_metrics.",
+            "storage.db.operation_trace.",
             "storage.db.transform_read_plan.",
             "storage.db.typed_doc_values_coverage.",
             "storage.db.types.",
@@ -11232,6 +11236,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.engine.",
             "storage.logical_source.",
             "storage.db.field_projection_source.",
+            "storage.db.flight.",
             "storage.source_value_identity.",
             "storage.document_projection.",
             "storage.lifetime_memory.",
@@ -11997,7 +12002,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // a dedicated source profile. Register one executable per module.
         // The metadata storage rotation test opens a checkpoint through the
         // kernel ABI. Both lane A and its storage inventory need the providers.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests, production_cluster_baseline_vopr_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, leann_replication_consumer_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests, production_cluster_baseline_vopr_tests } }) catch @panic("OOM"),
     };
 }
 

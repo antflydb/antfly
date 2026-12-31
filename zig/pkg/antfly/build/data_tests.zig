@@ -151,6 +151,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime repair failures preserve durable backoff and increase retry delay",
         "index repair fallback backoff never blocks an exact durable wake",
         "data runtime preserves tagged aggregate index repair wake semantics",
+        "data runtime preserves causal repair handoff during an active quantum",
         "index repair no-op audit stays below operator log level",
         "index repair terminal operator events are transition based",
         "repair activity without a final audit cannot clear terminal log state",

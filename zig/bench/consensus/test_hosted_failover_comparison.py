@@ -18,7 +18,9 @@ from hosted_catalog_recovery import (
     ColdReader,
     ContendedCounter,
     CrashRead,
+    PlacedTableReadiness,
     UnconfirmedIncrement,
+    assert_data_capacity_failure,
     assert_mixed_document,
     assert_storage_error_transport,
     catalog_sequence_identities,
@@ -198,6 +200,32 @@ class RelocationOutcomeTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_capacity_fault_must_match_the_group_and_storage_layer(self):
+        wal = b"warning: QuePaxa WAL full group_id=12 voter=100 available_bytes=1000\n"
+        table = (
+            b"error: lsm appendFileAbsolute finish failed "
+            b"path=/db/table-db/wal/1 bytes=1024 err=NoSpaceLeft\n"
+        )
+        assert_data_capacity_failure(wal, 12, 100, projection_only=False)
+        assert_data_capacity_failure(table, 12, 100, projection_only=True)
+        for log, group, voter, projection in (
+            (wal, 13, 100, False),
+            (wal, 12, 10, False),
+            (wal, 12, 100, True),
+            (table, 12, 100, False),
+            (table + wal, 12, 100, True),
+            (
+                b"lsm maintenance background round failed: error.NoSpaceLeft",
+                12,
+                100,
+                False,
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                assert_data_capacity_failure(
+                    log, group, voter, projection_only=projection
+                )
+
     def test_pressure_recovery_rejects_lost_callback_errors_after_fault(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root) / "voter.log"
@@ -891,6 +919,66 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 placement_intents_complete([ready[0], invalid], ids)
 
+    def test_placement_waits_for_the_enrolled_table_to_activate(self):
+        enroll = Mock()
+        gate = PlacedTableReadiness()
+        voters = (100, 101, 102)
+        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        placed = {"name": "placed", "table_id": 7, "requires_statement_timeline": True}
+        view = {"tables": [placed], "status": {"metadata_incarnation": "abc"}}
+        for _ in range(2):
+            self.assertFalse(gate.ready(view, voters, stores, enroll))
+        enroll.assert_called_once_with("abc", voters)
+        placed["statement_timeline"] = {"activation_epoch": 1}
+        self.assertTrue(gate.ready(view, voters, stores, enroll))
+        for target, change in (
+            (placed, {"table_id": 8}),
+            (placed, {"requires_statement_timeline": False}),
+            (placed, {"statement_timeline": {"activation_epoch": 0}}),
+            (view["status"], {"metadata_incarnation": "abc2"}),
+            (stores[101], {"replica_root_incarnation": 888}),
+        ):
+            with patch.dict(target, change), self.assertRaises(AssertionError):
+                gate.ready(view, voters, stores, enroll)
+        enroll.assert_called_once_with("abc", voters)
+
+    def test_public_create_enrolls_before_the_first_installation(self):
+        gate = PlacedTableReadiness()
+        voters = tuple(range(100, 105))
+        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        enroll = Mock()
+        old = {"name": "physical:prior", "table_id": 3}
+        view = {"tables": [old], "status": {"metadata_incarnation": "abc"}}
+        gate.before_public_create(view, voters, stores, enroll)
+        enroll.assert_called_once_with("abc", voters)
+        gate.before_public_create(view, voters, stores, enroll)
+        self.assertIsNone(gate.placed(view))
+        with (
+            patch.dict(stores[104], {"replica_root_incarnation": 111}),
+            self.assertRaises(AssertionError),
+        ):
+            gate.enroll_once(view, voters, stores, enroll)
+        table = {
+            "name": "physical:placed",
+            "table_id": 7,
+            "requires_statement_timeline": True,
+        }
+        with self.assertRaises(AssertionError):
+            gate.placed({"tables": [old, table, {"name": "another", "table_id": 9}]})
+        view["tables"].append(table)
+        self.assertIs(gate.placed(view), table)
+        self.assertFalse(gate.ready(view, voters, stores, enroll))
+        table["statement_timeline"] = {"activation_epoch": 2}
+        self.assertTrue(gate.ready(view, voters, stores, enroll))
+        enroll.assert_called_once_with("abc", voters)
+
+    def test_placement_without_a_statement_timeline_needs_no_proof(self):
+        enroll = Mock()
+        gate = PlacedTableReadiness()
+        view = {"tables": [{"name": "placed", "table_id": 7}]}
+        self.assertTrue(gate.ready(view, (), {}, enroll))
+        enroll.assert_not_called()
+
     def test_retained_storage_counts_offline_voters_and_excludes_process_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -961,10 +1049,8 @@ class ComparisonTests(unittest.TestCase):
                 ["quepaxa" if item == "raft" else item for item in raft], quepaxa
             )
 
-    def test_longer_trials_require_the_full_history_and_cold_count(self):
-        command = arguments("antfly", "raft", "contended", 150)
-        offset = command.index("--mixed-rows")
-        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+    @staticmethod
+    def _trial_rows():
         measured = {
             "phase": "steady",
             "data_backend": "raft",
@@ -1004,6 +1090,107 @@ class ComparisonTests(unittest.TestCase):
             "verified_expired_receipts": 0,
             "verified_receipt_endpoints": 2,
         }
+        return measured, data, catalog
+
+    def test_lifecycle_needs_all_six_operations_and_a_cold_delete_check(self):
+        profile = "row_lifecycle"
+        self.assertIn(profile, PROFILES)
+        self.assertIn("--mixed-row-lifecycle", arguments("antfly", "raft", profile))
+        self.assertNotIn("--mixed-row-lifecycle", arguments("antfly", "raft", "steady"))
+        measured, data, catalog = self._trial_rows()
+        measured.update(
+            row_lifecycle=True,
+            writers_per_key=1,
+            counter_history_verified=False,
+            longest_write_ack_gap_ms=7,
+            operations_per_s=200,
+        )
+        data.update(recovered_counters=16, verified_deleted_documents=16)
+        times = {
+            "updates": 10,
+            "inserts": 6,
+            "deletes": 8,
+            "strong_reads": 11,
+            "reads_after_insert": 12,
+            "reads_after_delete": 9,
+        }
+        for kind, latency in times.items():
+            measured[kind] = {"count": 2400, "p99_ms": latency}
+        rows = [measured, data, catalog]
+        verify(rows, "raft", profile, 150)
+        for kind in times:
+            for change in ({"count": 2399}, {"p99_ms": float("nan")}):
+                with (
+                    self.subTest(kind=kind, change=change),
+                    patch.dict(measured[kind], change),
+                    self.assertRaises(ValueError),
+                ):
+                    verify(rows, "raft", profile, 150)
+        with self.assertRaises(ValueError):
+            verify(rows, "raft", "steady", 150)
+        for record, change in (
+            (data, {"verified_deleted_documents": 15}),
+            (measured, {"row_lifecycle": False}),
+            (measured, {"longest_write_ack_gap_ms": -1}),
+        ):
+            with patch.dict(record, change), self.assertRaises(ValueError):
+                verify(rows, "raft", profile, 150)
+        measured["catalog_creates"].update(operations_per_s=5, p99_ms=70)
+        measured["voter_resources"]["cluster"].update(
+            sampled_cpu_s=5, sampled_peak_rss_bytes=99
+        )
+        metrics = trial_metrics(profile, measured, {"data": {"total_bytes": 16}})
+        self.assertEqual(metrics["insert_p99_ms"], 6)
+        self.assertEqual(metrics["delete_p99_ms"], 8)
+        self.assertEqual(metrics["update_p99_ms"], 10)
+        self.assertEqual(metrics["read_after_insert_p99_ms"], 12)
+        self.assertEqual(metrics["read_after_delete_p99_ms"], 9)
+        self.assertEqual(metrics["strong_read_p99_ms"], 11)
+        self.assertEqual(metrics["longest_write_ack_gap_ms"], 7)
+
+    def test_lifecycle_ack_gap_includes_intervening_inserts_and_deletes(self):
+        replies = []
+        gaps = []
+
+        def send(_url, _method, request, **_kwargs):
+            self.assertEqual(request["sync_level"], "write")
+            for field, outcome in (
+                ("inserts", "inserted"),
+                ("transforms", "transformed"),
+                ("deletes", "deleted"),
+            ):
+                if field in request:
+                    replies.append(outcome)
+                    return 201, json.dumps({"status": "committed", outcome: 1}), {}
+            self.fail("unexpected write")
+
+        def gap(times):
+            gaps.append(len(list(times)))
+            return gaps[-1]
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send),
+            patch("hosted_catalog_recovery.assert_mixed_document", return_value={}),
+            patch("hosted_catalog_recovery.longest_ack_gap_ms", side_effect=gap),
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            measure_public_mixed_rows(
+                "writer", ["reader"], "raft", 1, 2, row_lifecycle=True
+            )
+        row = json.loads(output.getvalue())
+        self.assertEqual(
+            replies, ["inserted"] + ["transformed", "inserted", "deleted"] * 2
+        )
+        self.assertEqual(row["updates"]["longest_ack_gap_ms"], 2)
+        self.assertEqual(row["longest_write_ack_gap_ms"], 6)
+        self.assertCountEqual(gaps, [2, 6])
+        self.assertEqual(row["reads_after_delete"]["count"], 2)
+
+    def test_longer_trials_require_the_full_history_and_cold_count(self):
+        command = arguments("antfly", "raft", "contended", 150)
+        offset = command.index("--mixed-rows")
+        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+        measured, data, catalog = self._trial_rows()
         verify([measured, data, catalog], "raft", "contended", 150)
         for record, field, short in (
             (data, "verified_increments", 2399),

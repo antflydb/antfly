@@ -5127,7 +5127,8 @@ pub fn prepareSplitIntent(
     const table = findTableByName(snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
     try group_ids.requireDataGroupId(source_group_id);
-    try validateSplitDocIdentityCompatibility(snapshot, source_group_id);
+    DocIdentityView.init(table.table_id, snapshot).validateSplit(source_group_id) catch |err|
+        return metadata_authority.beforeTopologyIntent(err);
     const active_split = findActiveSplitForSource(snapshot.split_transitions, source_group_id);
     const destination_group_id = req.destination_group_id orelse deriveGroupId(
         table_name,
@@ -5273,31 +5274,18 @@ pub const RequestedMerge = struct {
     }
 };
 
-fn validateMergeDocIdentityCompatibility(
-    snapshot: *const metadata_api.AdminSnapshot,
-    donor_group_id: u64,
-    receiver_group_id: u64,
-    allow_doc_identity_reassignment: bool,
-) !void {
-    const donor = findMergedGroupStatus(snapshot.merged_group_statuses, donor_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    const receiver = findMergedGroupStatus(snapshot.merged_group_statuses, receiver_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity_reassignment_active or receiver.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity_namespace_conflict or receiver.doc_identity_namespace_conflict) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity.rebuild_required or receiver.doc_identity.rebuild_required) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity.ordinal_capacity_exhausted or receiver.doc_identity.ordinal_capacity_exhausted) return error.DocIdentityNamespaceMismatch;
-    if (!runtimeDocIdentityHasOrdinalRows(donor.doc_identity) or !runtimeDocIdentityHasOrdinalRows(receiver.doc_identity)) return;
-    if (allow_doc_identity_reassignment) return;
-    if (!runtimeDocIdentitySameNamespace(donor.doc_identity, receiver.doc_identity)) return error.DocIdentityNamespaceMismatch;
-}
+const DocIdentityView = metadata_table_workflow.DocIdentityView;
 
 // This read runs before the first call to the mutation backend. Losing
 // authority here proves non-submission. The same failure after dispatch
 // carries no such guarantee, including while confirming a durable intent.
 fn topologyValidationSnapshot(source: AdminSource) !metadata_api.AdminSnapshot {
-    return source.adminSnapshot() catch |err| {
-        if (metadata_authority.isRetryableError(err)) return error.MetadataTopologyNotSubmitted;
-        return err;
-    };
+    return source.adminSnapshot() catch |err| return topologyValidationError(err);
+}
+
+fn topologyValidationError(err: anyerror) anyerror {
+    if (metadata_authority.isRetryableError(err)) return error.MetadataTopologyNotSubmitted;
+    return err;
 }
 
 fn validateMergeRequestDocIdentity(source: AdminSource, table_name: []const u8, req: MergeRequest) !void {
@@ -5308,18 +5296,11 @@ fn validateMergeRequestDocIdentity(source: AdminSource, table_name: []const u8, 
     // The backend still verifies the durable row before returning success.
     const merge = try RequestedMerge.init(table, req);
     if (try merge.observed(&snapshot)) return;
-    try validateMergeDocIdentityCompatibility(&snapshot, req.donor_group_id, req.receiver_group_id, req.allow_doc_identity_reassignment);
-}
-
-fn validateSplitDocIdentityCompatibility(
-    snapshot: *const metadata_api.AdminSnapshot,
-    source_group_id: u64,
-) !void {
-    const source = findMergedGroupStatus(snapshot.merged_group_statuses, source_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity_namespace_conflict) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity.rebuild_required) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity.ordinal_capacity_exhausted) return error.DocIdentityNamespaceMismatch;
+    DocIdentityView.init(table.table_id, &snapshot).validateMerge(
+        req.donor_group_id,
+        req.receiver_group_id,
+        req.allow_doc_identity_reassignment,
+    ) catch |err| return topologyValidationError(err);
 }
 
 fn validateSplitRequestDocIdentity(source: AdminSource, table_name: []const u8, req: SplitRequest) !void {
@@ -5327,31 +5308,8 @@ fn validateSplitRequestDocIdentity(source: AdminSource, table_name: []const u8, 
     defer source.freeAdminSnapshot(&snapshot);
     const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
-    try validateSplitDocIdentityCompatibility(&snapshot, source_group_id);
-}
-
-fn findMergedGroupStatus(statuses: []const metadata_reconciler.MergedGroupStatus, group_id: u64) ?metadata_reconciler.MergedGroupStatus {
-    for (statuses) |status| {
-        if (status.group_id == group_id) return status;
-    }
-    return null;
-}
-
-fn runtimeDocIdentityHasOrdinalRows(stats: metadata_table_manager.RuntimeDocIdentityStatusReport) bool {
-    return stats.next_ordinal != 1 or
-        stats.allocated_ordinals != 0 or
-        stats.state_rows != 0 or
-        stats.live_ordinals != 0 or
-        stats.tombstone_ordinals != 0;
-}
-
-fn runtimeDocIdentitySameNamespace(
-    left: metadata_table_manager.RuntimeDocIdentityStatusReport,
-    right: metadata_table_manager.RuntimeDocIdentityStatusReport,
-) bool {
-    return left.namespace_table_id == right.namespace_table_id and
-        left.namespace_shard_id == right.namespace_shard_id and
-        left.namespace_range_id == right.namespace_range_id;
+    DocIdentityView.init(table.table_id, &snapshot).validateSplit(source_group_id) catch |err|
+        return topologyValidationError(err);
 }
 
 pub fn defaultMergeTransitionId(table_name: []const u8) u64 {
@@ -8729,6 +8687,7 @@ test "metadata http server accepts internal reallocate and split merge routes" {
 
 test "metadata http server rejects split and merge during active doc identity reassignment before source mutation" {
     const FakeSource = struct {
+        reports_pending: bool = false,
         split_count: usize = 0,
         merge_count: usize = 0,
 
@@ -8754,7 +8713,8 @@ test "metadata http server rejects split and merge during active doc identity re
             return .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} };
         }
 
-        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{
                 .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
                 .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{
@@ -8781,7 +8741,7 @@ test "metadata http server rejects split and merge during active doc identity re
                 .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
                 .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                 .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
-                .merged_group_statuses = @constCast((&[_]metadata_reconciler.MergedGroupStatus{
+                .merged_group_statuses = if (self.reports_pending) &.{} else @constCast((&[_]metadata_reconciler.MergedGroupStatus{
                     .{ .group_id = 9, .doc_identity_reassignment_active = true },
                     .{ .group_id = 10, .doc_identity_reassignment_active = true },
                 })[0..]),
@@ -8816,6 +8776,20 @@ test "metadata http server rejects split and merge during active doc identity re
     defer merge.deinit();
     try std.testing.expectEqual(@as(u16, 409), merge.status.code);
     try std.testing.expectEqualStrings("doc identity namespace mismatch", merge.body.?);
+
+    // The same ranges may be published before the first store report.
+    // Missing health is retryable only before the mutation is dispatched.
+    source.reports_pending = true;
+    var pending_split = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/split", &table_params, "{\"split_key\":\"doc:m\"}", MetadataHttpServer.metadataRequestTableSplit);
+    defer pending_split.deinit();
+    try std.testing.expectEqual(@as(u16, 503), pending_split.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, pending_split.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings(http_common.metadata_mutation_not_admitted_value, pending_split.headers.get(http_common.metadata_mutation_not_admitted_header).?);
+    var pending_merge = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/merge", &table_params, "{\"donor_group_id\":10,\"receiver_group_id\":9,\"allow_doc_identity_reassignment\":true}", MetadataHttpServer.metadataRequestTableMerge);
+    defer pending_merge.deinit();
+    try std.testing.expectEqual(@as(u16, 503), pending_merge.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, pending_merge.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings(http_common.metadata_mutation_not_admitted_value, pending_merge.headers.get(http_common.metadata_mutation_not_admitted_header).?);
 
     try std.testing.expectEqual(@as(usize, 0), source.split_count);
     try std.testing.expectEqual(@as(usize, 0), source.merge_count);
@@ -9017,41 +8991,41 @@ test "metadata merge request validation rejects incompatible doc identity namesp
 
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, false),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, false),
     );
-    try validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true);
+    try DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true);
 
     statuses[0].doc_identity.rebuild_required = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[0].doc_identity.rebuild_required = false;
     statuses[1].doc_identity_namespace_conflict = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[1].doc_identity_namespace_conflict = false;
     statuses[0].doc_identity_reassignment_active = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[0].doc_identity_reassignment_active = false;
     statuses[0].doc_identity.ordinal_capacity_exhausted = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[0].doc_identity.ordinal_capacity_exhausted = false;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 93, false),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 93, false),
     );
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 93, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 93, true),
     );
 }
 
@@ -9085,12 +9059,12 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
         .merged_group_statuses = @constCast(statuses[0..]),
     };
 
-    try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false);
+    try DocIdentityView.init(10, &snapshot).validateMerge(101, 102, false);
 
     statuses[0].doc_identity_reassignment_active = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true),
+        DocIdentityView.init(10, &snapshot).validateMerge(101, 102, true),
     );
     statuses[0].doc_identity_reassignment_active = false;
 
@@ -9103,9 +9077,9 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
     };
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false),
+        DocIdentityView.init(10, &snapshot).validateMerge(101, 102, false),
     );
-    try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true);
+    try DocIdentityView.init(10, &snapshot).validateMerge(101, 102, true);
 }
 
 test "metadata merge admission acknowledges only the exact durable nomination after donor retirement" {
@@ -9347,34 +9321,34 @@ test "metadata split request validation rejects stale doc identity namespace" {
         .merged_group_statuses = @constCast(statuses[0..]),
     };
 
-    try validateSplitDocIdentityCompatibility(&snapshot, 91);
+    try DocIdentityView.init(9, &snapshot).validateSplit(91);
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 92),
+        DocIdentityView.init(9, &snapshot).validateSplit(92),
     );
 
     statuses[0].doc_identity.rebuild_required = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
     statuses[0].doc_identity.rebuild_required = false;
     statuses[0].doc_identity_namespace_conflict = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
     statuses[0].doc_identity_namespace_conflict = false;
     statuses[0].doc_identity_reassignment_active = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
     statuses[0].doc_identity_reassignment_active = false;
     statuses[0].doc_identity.ordinal_capacity_exhausted = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
 }
 

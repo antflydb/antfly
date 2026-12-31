@@ -123,7 +123,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
     var private = root.context;
     private.setting_admin = true;
     try root.context.ensureActive();
-    const bytes = root.server.source.systemCatalog(a, private, .{ .sql_routine_mutate = request }) catch null;
+    const bytes = try common.journaledReply(root.server.source.systemCatalog(a, private, .{ .sql_routine_mutate = request }));
     var outcome = if (bytes) |value| recovery.decodeOutcome(a, value, observation, cut.revision) else null;
     if (outcome == null) outcome = recovery.observe(root.server, root.identity.*, root.context, a, observation, cut.revision);
     if (outcome) |known| {

@@ -96,6 +96,10 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
             ctx.header(authority.header_name) orelse return ctx.status(403).text("setting authority grant required"),
         ) catch return ctx.status(403).text("invalid setting authority grant");
     }
+    // A signed administrator grant cannot substitute for a local
+    // scheduler's assignment. Refuse while the response still proves
+    // that no command was submitted.
+    if (input.policy().requiresLocalAssignment()) return ctx.status(403).text("local catalog work assignment required");
     const forwarding = (raft_mutation_forwarding.parseValues(
         ctx.header(routes.Routes.raft_mutation_remaining_ms_header),
         ctx.header(routes.Routes.raft_mutation_forwards_remaining_header),

@@ -47596,7 +47596,32 @@ pub const ApplyStore = struct {
         };
         var state = try source_control.parse(temporary, state_raw);
         defer state.deinit();
-        return capture.capture(a, query, applied, incarnation, activation.value.version, state.value, table.replication_sources_json);
+        const can_install = try checkpointInstallAllowedTxn(temporary, &txn, query.metadata_group_id, state.value);
+        var snapshot = try capture.capture(a, query, applied, incarnation, activation.value.version, state.value, table.replication_sources_json);
+        if (!can_install) snapshot.prepared_install = null;
+        return snapshot;
+    }
+
+    // Closing a checkpoint on the donor is irreversible. A successful merge
+    // removes its route. If parent recovery instead rolled the merge back,
+    // the same pinned receiver must finish the handoff on the unchanged cover.
+    // Authorize both the physical install and its publication from a single
+    // catalog cut, never from an absent or still-retiring rollback record.
+    fn checkpointInstallAllowedTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, state: source_control.State) !bool {
+        const id = state.checkpoint_transfer_merge_id orelse return true;
+        if (state.checkpoint_preparation == null) return false;
+        const donor = state.checkpoint_authority orelse return false;
+        const target = state.checkpoint_transfer_target orelse return false;
+        var key: [192]u8 = undefined;
+        if (try stagingGet(txn, try rangeKeyForGroup(&key, group, donor.owner.group_id)) == null) return true;
+        const raw = (try stagingGet(txn, try mergeTransitionKeyForGroup(&key, group, id))) orelse return false;
+        const merge = try decodeMergeTransitionRecord(a, raw);
+        defer metadata_table_manager.freeMergeTransitionRecord(a, merge);
+        return merge.transition_id == id and merge.online == null and merge.phase == .rolled_back and
+            merge.rollback_reason != null and merge.donor_group_id == donor.owner.group_id and
+            merge.receiver_group_id == target.owner.group_id and
+            merge.table_contract.table_id == std.mem.readInt(u64, donor.owner.namespace[0..8], .big) and
+            merge.table_contract.table_id == std.mem.readInt(u64, target.owner.namespace[0..8], .big);
     }
 
     fn checkpointOwnerCanActivateTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, owner: u64) !bool {
@@ -47708,12 +47733,25 @@ pub const ApplyStore = struct {
                 var merge_buffer: [160]u8 = undefined;
                 const merge_raw = (try stagingGet(txn, try mergeTransitionKeyForGroup(&merge_buffer, group_id, merge_id))) orelse return;
                 const merge = try decodeMergeTransitionRecord(a, merge_raw);
-                const online = merge.online orelse return;
-                if (merge.rollback_reason != null or online.phase != .tail or
+                if (merge.transition_id != merge_id or merge.rollback_reason != null or
                     merge.donor_group_id != donor.owner.group_id or merge.receiver_group_id != transfer.target.owner.group_id) return;
+                if (merge.online) |online| {
+                    if (online.phase != .tail) return;
+                } else {
+                    // Only a committed statement merge can authorize this
+                    // handoff before freeze. An ordinary queued merge cannot.
+                    const id = merge.table_contract.table_id;
+                    if (merge.phase != .prepare or id != std.mem.readInt(u64, donor.owner.namespace[0..8], .big) or
+                        id != std.mem.readInt(u64, transfer.target.owner.namespace[0..8], .big)) return;
+                    const marker = try stagingGet(txn, try statementActivationKey(&merge_buffer, group_id, id)) orelse return;
+                    const active = try StatementActivationReceipt.read(marker) orelse return;
+                    if (active.table != id or !std.meta.eql(active.incarnation, donor.owner.metadata_incarnation) or
+                        (try self.loadTableTransitionFenceTxn(txn, group_id, id)).active_count != 1) return;
+                }
             }
         }
         if (write.mutation == .adopt_checkpoint_successor) {
+            if (!try checkpointInstallAllowedTxn(a, txn, group_id, state)) return;
             const successor = new_authority.?;
             const namespace = successor.owner.namespace;
             const table_id = std.mem.readInt(u64, namespace[0..8], .big);
@@ -48777,8 +48815,7 @@ pub const ApplyStore = struct {
             !try self.tableMatchesTransitionContractTxn(txn, group, row.table_contract) or
             try self.fkGenerationTableLockedTxn(txn, group, plan.prior.table) or
             try self.pendingSourceSuccessorPinsRangeTxn(txn, group, plan.source) or
-            try self.pendingSourceSuccessorPinsRangeTxn(txn, group, plan.destination) or
-            !try @import("../source_legacy_intake.zig").checkpointsReadyForMerge(txn, group, plan.source, plan.destination, plan.transition)) return false;
+            !try @import("../source_legacy_intake.zig").statementCheckpointsReady(txn, group, plan.source, plan.destination, plan.transition)) return false;
         for (plan.prior.ranges[plan.parent_start..][0..2]) |parent| {
             if (parent.quepaxa) |config| {
                 const mount = try statementMountTxn(a, txn, group, plan.prior.incarnation, plan.prior.table, parent.group, null) orelse return false;
@@ -49860,6 +49897,13 @@ pub const ApplyStore = struct {
         status.phase = phase;
         status.checkpoint = projected;
         status.stream_checkpoint = stream;
+        if (state.last_stream_change) |change| {
+            status.last_source_commit_at_ms = change.source_commit_at_ms;
+            status.last_change_applied_at_ms = change.applied_at_ms;
+            status.last_success_at_ms = @max(status.last_success_at_ms, change.applied_at_ms);
+            status.updated_at_ms = @max(status.updated_at_ms, change.applied_at_ms);
+            status.lag_millis = if (change.source_commit_at_ms == 0) 0 else change.applied_at_ms -| change.source_commit_at_ms;
+        }
         return status;
     }
 
@@ -70610,8 +70654,9 @@ pub const ApplyStore = struct {
             !try self.committedTopologyMutationAllowedTxn(txn, group_id, table) or
             try self.fkGenerationTableLockedTxn(txn, group_id, table) or
             try self.pendingSourceSuccessorPinsRangeTxn(txn, group_id, record.receiver_group_id) or
-            !try self.mergeTransitionAdmissionMatchesTxn(txn, group_id, record, marker) or
-            !try @import("../source_legacy_intake.zig").checkpointsReadyForMerge(txn, group_id, record.donor_group_id, record.receiver_group_id, record.transition_id)) return;
+            !try self.mergeTransitionAdmissionMatchesTxn(txn, group_id, record, marker)) return;
+        // The committed prepare row authorizes the checkpoint handoff.
+        // Freeze and publication both verify its exact prepared actors.
         try record.table_contract.validateForMerge(record.allow_doc_identity_reassignment);
         const fence = try self.loadTableTransitionFenceTxn(txn, group_id, table);
         if (fence.active_count != 0 or fence.generation > std.math.maxInt(u64) - 3 or
@@ -70875,7 +70920,9 @@ pub const ApplyStore = struct {
         const existing = try decodeMergeTransitionRecord(self.alloc, encoded);
         defer metadata_table_manager.freeMergeTransitionRecord(self.alloc, existing);
         if (!transitionPhaseTerminal(existing.phase)) return;
-
+        // The rollback row is the receiver's proof until adoption commits.
+        if (existing.phase == .rolled_back and existing.online == null and
+            try mergeHasCheckpointTransferTxn(self.alloc, txn, group_id, existing)) return;
         try putOwnerMergeIndexTxn(txn, group_id, existing);
         try txn.delete(key);
         self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = key });
@@ -91258,6 +91305,9 @@ test "metadata raft apply store online merge phases persist exact attempt and re
     const alloc = std.testing.allocator;
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/online-merge", .{tmp.sub_path});
     defer alloc.free(root);
+    // The legacy online CAS protocol operates on an unmarked document
+    // table. Only a standalone catalog may restore that snapshot.
+    const group = group_ids.main_metadata_group_id;
     var contract = test_merge_transition_table_contract;
     contract.source_identity.shard_id = 31;
     contract.target_identity.shard_id = 30;
@@ -91280,17 +91330,17 @@ test "metadata raft apply store online merge phases persist exact attempt and re
     {
         var store = try ApplyStore.init(alloc, .{ .root_dir = root });
         defer store.deinit();
-        try store.applyStandaloneCommand(21, .{ .upsert_table = testTransitionTableRecord() });
-        try store.applyStandaloneCommand(21, .{ .upsert_range = testTransitionRangeRecord(31, contract.source_identity, "doc:m", "doc:z") });
-        try store.applyStandaloneCommand(21, .{ .upsert_range = testTransitionRangeRecord(30, contract.target_identity, "doc:a", "doc:m") });
+        try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .tables = &.{testTransitionTableRecord()}, .auxiliary_json = "{}" });
+        try store.applyStandaloneCommand(group, .{ .upsert_range = testTransitionRangeRecord(31, contract.source_identity, "doc:m", "doc:z") });
+        try store.applyStandaloneCommand(group, .{ .upsert_range = testTransitionRangeRecord(30, contract.target_identity, "doc:a", "doc:m") });
         const lease: metadata.ReconcileLeaseRecord = .{ .owner_node_id = 1, .expires_at_ms = 5000 };
-        try store.applyStandaloneCommand(21, .{ .upsert_reconcile_lease = lease });
+        try store.applyStandaloneCommand(group, .{ .upsert_reconcile_lease = lease });
         // Caller-chosen online records cannot bypass queued-record admission.
-        try store.applyStandaloneCommand(21, .{ .upsert_merge_transition = record });
-        try std.testing.expect((try store.getMergeTransition(alloc, 21, record.transition_id)) == null);
+        try store.applyStandaloneCommand(group, .{ .upsert_merge_transition = record });
+        try std.testing.expect((try store.getMergeTransition(alloc, group, record.transition_id)) == null);
         var queued = record;
         queued.online = null;
-        try store.applyStandaloneCommand(21, .{ .upsert_merge_transition = queued });
+        try store.applyStandaloneCommand(group, .{ .upsert_merge_transition = queued });
         const admission: OnlineMergeAdmission = .{ .expected_record_digest = try onlineMergeAdmissionDigest(alloc, queued), .next = record.online.?, .lease = lease };
         const admission_wire = try encodeTransitionCommand(alloc, .{ .admit_online_merge = admission });
         defer alloc.free(admission_wire);
@@ -91299,24 +91349,24 @@ test "metadata raft apply store online merge phases persist exact attempt and re
         try std.testing.expectEqualDeep(admission, decoded_admission.admit_online_merge);
         var stale_admission = admission;
         stale_admission.lease.?.expires_at_ms += 1;
-        try store.applyStandaloneCommand(21, .{ .admit_online_merge = stale_admission });
-        const not_admitted = (try store.getMergeTransition(alloc, 21, record.transition_id)).?;
+        try store.applyStandaloneCommand(group, .{ .admit_online_merge = stale_admission });
+        const not_admitted = (try store.getMergeTransition(alloc, group, record.transition_id)).?;
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, not_admitted);
         try std.testing.expect(not_admitted.online == null);
-        try store.applyStandaloneCommand(21, .{ .admit_online_merge = admission });
-        try store.applyStandaloneCommand(21, .{ .admit_online_merge = admission });
-        const initial = try store.listMergeTransitions(alloc, 21);
+        try store.applyStandaloneCommand(group, .{ .admit_online_merge = admission });
+        try store.applyStandaloneCommand(group, .{ .admit_online_merge = admission });
+        const initial = try store.listMergeTransitions(alloc, group);
         defer store.freeMergeTransitions(alloc, initial);
         try std.testing.expectEqual(@as(usize, 1), initial.len);
         try std.testing.expect(initial[0].online.?.eql(record.online.?));
         const previous = record.online.?;
         record.online.?.phase = .publish;
         record.online.?.revision = 2;
-        try store.applyStandaloneCommand(21, .{ .upsert_reconcile_lease = lease });
+        try store.applyStandaloneCommand(group, .{ .upsert_reconcile_lease = lease });
         // Unconditional legacy updates may request cancellation, but cannot
         // advance an online phase or bypass its scoped lease/CAS admission.
-        try store.applyStandaloneCommand(21, .{ .upsert_merge_transition = record });
-        const before = (try store.getMergeTransition(alloc, 21, record.transition_id)).?;
+        try store.applyStandaloneCommand(group, .{ .upsert_merge_transition = record });
+        const before = (try store.getMergeTransition(alloc, group, record.transition_id)).?;
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, before);
         try std.testing.expect(before.online.?.eql(previous));
         const update: OnlineMergeUpdate = .{ .expected = previous, .next = record.online.?, .expected_cancel = false, .lease = lease };
@@ -91327,17 +91377,17 @@ test "metadata raft apply store online merge phases persist exact attempt and re
         try std.testing.expectEqualDeep(update, decoded_update.compare_and_set_online_merge);
         var wrong_lease = update;
         wrong_lease.lease.?.expires_at_ms += 1;
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = wrong_lease });
-        const denied = (try store.getMergeTransition(alloc, 21, record.transition_id)).?;
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = wrong_lease });
+        const denied = (try store.getMergeTransition(alloc, group, record.transition_id)).?;
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, denied);
         try std.testing.expect(denied.online.?.eql(previous));
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = update });
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = update });
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = update });
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = update });
     }
     {
         var store = try ApplyStore.init(alloc, .{ .root_dir = root });
         defer store.deinit();
-        const recovered = try store.listMergeTransitions(alloc, 21);
+        const recovered = try store.listMergeTransitions(alloc, group);
         defer store.freeMergeTransitions(alloc, recovered);
         try std.testing.expectEqual(@as(usize, 1), recovered.len);
         try std.testing.expect(recovered[0].online.?.eql(record.online.?));
@@ -91351,15 +91401,15 @@ test "metadata raft apply store online merge phases persist exact attempt and re
         var stale = record;
         stale.online.?.phase = .admit;
         stale.online.?.revision = 1;
-        try store.applyStandaloneCommand(21, .{ .upsert_merge_transition = stale });
+        try store.applyStandaloneCommand(group, .{ .upsert_merge_transition = stale });
         var wrong_attempt = record;
         wrong_attempt.online.?.scope.copy_attempt.sequence += 1;
         wrong_attempt.online.?.revision += 1;
-        try store.applyStandaloneCommand(21, .{ .upsert_merge_transition = wrong_attempt });
+        try store.applyStandaloneCommand(group, .{ .upsert_merge_transition = wrong_attempt });
         var ordinary = record;
         ordinary.online = null;
-        try store.applyStandaloneCommand(21, .{ .upsert_merge_transition = ordinary });
-        const unchanged = try store.listMergeTransitions(alloc, 21);
+        try store.applyStandaloneCommand(group, .{ .upsert_merge_transition = ordinary });
+        const unchanged = try store.listMergeTransitions(alloc, group);
         defer store.freeMergeTransitions(alloc, unchanged);
         try std.testing.expect(unchanged[0].online.?.eql(record.online.?));
         // Actual immutable record clone + native codec retain every fixed field.
@@ -91383,15 +91433,18 @@ test "metadata raft apply store online merge phases persist exact attempt and re
         defer alloc.free(corrupted);
         corrupted[marker] ^= 1;
         try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeMergeTransitionRecord(alloc, corrupted));
-        const snapshot_bytes = try store.snapshotBuilder().buildSnapshot(alloc, 21);
+        const snapshot_bytes = try store.snapshotBuilder().buildSnapshot(alloc, group);
         defer alloc.free(snapshot_bytes);
         const target_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/online-merge-copy", .{tmp.sub_path});
         defer alloc.free(target_root);
         var restored = try ApplyStore.init(alloc, .{ .root_dir = target_root });
         defer restored.deinit();
-        try std.testing.expect(try restored.snapshotBuilder().installSnapshot(alloc, 21, 20, snapshot_bytes));
-        const transplanted = try restored.listMergeTransitions(alloc, 21);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(alloc, group, 20, snapshot_bytes));
+        try restored.updateStandaloneCatalog(group, try restored.standaloneRevision(), .{ .auxiliary_json = "{}" });
+        try std.testing.expect(try restored.snapshotBuilder().installSnapshot(alloc, group, 20, snapshot_bytes));
+        const transplanted = try restored.listMergeTransitions(alloc, group);
         defer restored.freeMergeTransitions(alloc, transplanted);
+        try std.testing.expectEqual(@as(usize, 1), transplanted.len);
         try std.testing.expect(transplanted[0].online.?.eql(record.online.?));
         const online_mod = @import("../online_merge.zig");
         const lease: metadata.ReconcileLeaseRecord = .{ .owner_node_id = 1, .expires_at_ms = 5000 };
@@ -91409,7 +91462,7 @@ test "metadata raft apply store online merge phases persist exact attempt and re
                 next.final_applied_index = 20;
                 next.final_cut_digest = @splat(3);
             }
-            try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = .{ .expected = state, .next = next, .expected_cancel = false, .lease = lease } });
+            try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = .{ .expected = state, .next = next, .expected_cancel = false, .lease = lease } });
             state = next;
         }
         var released = state;
@@ -91421,25 +91474,27 @@ test "metadata raft apply store online merge phases persist exact attempt and re
         var decoded_cutover = (try decodeTransitionCommand(alloc, cutover_wire)).?;
         defer decoded_cutover.deinit(alloc);
         try std.testing.expectEqualDeep(cutover, decoded_cutover.compare_and_set_online_merge);
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = cutover });
-        const still_donor = (try store.getRange(alloc, 21, 31)).?;
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = cutover });
+        const still_donor = (try store.getRange(alloc, group, 31)).?;
         defer metadata_table_manager.freeRange(alloc, still_donor);
-        const still_state = (try store.getMergeTransition(alloc, 21, record.transition_id)).?;
+        const still_state = (try store.getMergeTransition(alloc, group, record.transition_id)).?;
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, still_state);
         try std.testing.expect(still_state.online.?.eql(state));
         cutover.expected_cancel = false;
         var wrong_bounds = cutover;
         wrong_bounds.cutover_bounds.?.merged_digest[0] ^= 1;
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = wrong_bounds });
-        const range_denied = (try store.getMergeTransition(alloc, 21, record.transition_id)).?;
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = wrong_bounds });
+        const range_denied = (try store.getMergeTransition(alloc, group, record.transition_id)).?;
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, range_denied);
         try std.testing.expect(range_denied.online.?.eql(state));
 
         const incarnation = "11111111111111111111111111111111".*;
         const actor: source_control.Scope = .{ .table_id = record.table_contract.table_id, .source_id = @splat(1), .source_ordinal = 0, .generation = 1, .definition = @splat(2), .provider = @splat(3), .destination = .native, .destination_binding = @splat(4) };
-        const prior: source_control.checkpoint_authority.Spec = .{ .binding = actor.identity(), .table_name = "docs", .owner = .{ .metadata_group_id = 21, .metadata_incarnation = incarnation, .namespace = @splat(1), .table_binding = @splat(5), .root_generation = 0, .group_id = 31, .topology_epoch = 99 } };
+        var prior: source_control.checkpoint_authority.Spec = .{ .binding = actor.identity(), .table_name = "docs", .owner = .{ .metadata_group_id = group, .metadata_incarnation = incarnation, .namespace = @splat(1), .table_binding = @splat(5), .root_generation = 0, .group_id = 31, .topology_epoch = 99 } };
+        std.mem.writeInt(u64, prior.owner.namespace[0..8], record.table_contract.table_id, .big);
         var successor = prior;
         successor.owner.namespace = @splat(2);
+        std.mem.writeInt(u64, successor.owner.namespace[0..8], record.table_contract.table_id, .big);
         successor.owner.group_id = 30;
         const scope_native = @import("antfly_local_sources").storage_source_scope;
         const native_donor: scope_native.Record = .{
@@ -91459,20 +91514,20 @@ test "metadata raft apply store online merge phases persist exact attempt and re
             .checkpoint_transfer_merge_id = record.transition_id,
         };
         var actor_buffer: [256]u8 = undefined;
-        const actor_key = try source_control.keyForGroup(&actor_buffer, 21, actor.table_id, actor.source_id);
+        const actor_key = try source_control.keyForGroup(&actor_buffer, group, actor.table_id, actor.source_id);
         {
             var writer = try store.store.beginWriteTxn();
             errdefer writer.abort();
             const bytes_no_capture = try source_control.encode(alloc, actor_state);
             defer alloc.free(bytes_no_capture);
             try writer.put(actor_key, bytes_no_capture);
-            try @import("../source_legacy_intake.zig").indexTransition(&writer, 21, .{}, actor_state);
+            try @import("../source_legacy_intake.zig").indexTransition(&writer, group, .{}, actor_state);
             try writer.commit();
         }
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = cutover });
-        const retained_donor = (try store.getRange(alloc, 21, 31)).?;
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = cutover });
+        const retained_donor = (try store.getRange(alloc, group, 31)).?;
         defer metadata_table_manager.freeRange(alloc, retained_donor);
-        const unchanged_receiver = (try store.getRange(alloc, 21, 30)).?;
+        const unchanged_receiver = (try store.getRange(alloc, group, 30)).?;
         defer metadata_table_manager.freeRange(alloc, unchanged_receiver);
         try std.testing.expectEqualStrings("doc:m", unchanged_receiver.end_key.?);
         const unprepared_actor = actor_state;
@@ -91484,27 +91539,60 @@ test "metadata raft apply store online merge phases persist exact attempt and re
             var writer = try store.store.beginWriteTxn();
             errdefer writer.abort();
             try writer.put(actor_key, captured_actor);
-            try index.indexTransition(&writer, 21, unprepared_actor, actor_state);
-            try std.testing.expect(try index.checkpointsReadyForMerge(&writer, 21, 31, 30, record.transition_id));
-            try std.testing.expect(!(try index.checkpointsReadyForMerge(&writer, 21, 31, 30, record.transition_id + 1)));
-            try std.testing.expect(!(try index.checkpointsReadyForMerge(&writer, 21, 31, 32, record.transition_id)));
+            try index.indexTransition(&writer, group, unprepared_actor, actor_state);
+            try std.testing.expect(try index.checkpointsReadyForMerge(&writer, group, 31, 30, record.transition_id));
+            try std.testing.expect(try index.statementCheckpointsReady(&writer, group, 31, 30, record.transition_id));
+            try std.testing.expect(!try index.statementCheckpointsReady(&writer, group, 32, 30, record.transition_id));
+            try std.testing.expect(!try index.statementCheckpointsReady(&writer, group, 31, 30, record.transition_id + 1));
+            try std.testing.expect(!try ApplyStore.checkpointInstallAllowedTxn(alloc, &writer, group, actor_state));
+            try std.testing.expect(!(try index.checkpointsReadyForMerge(&writer, group, 31, 30, record.transition_id + 1)));
+            try std.testing.expect(!(try index.checkpointsReadyForMerge(&writer, group, 31, 32, record.transition_id)));
             try writer.commit();
         }
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = cutover });
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = cutover });
-        try std.testing.expect((try store.getRange(alloc, 21, 31)) == null);
-        const merged = (try store.getRange(alloc, 21, 30)).?;
+        {
+            // Exercise the opposite terminal outcome in a discarded transaction.
+            var writer = try store.store.beginWriteTxn();
+            defer writer.abort();
+            var key_buf: [160]u8 = undefined;
+            const key = try mergeTransitionKeyForGroup(&key_buf, group, record.transition_id);
+            var rollback = record;
+            rollback.online = null;
+            rollback.rollback_reason = "statement merge cancelled";
+            inline for (.{ metadata.TransitionPhase.rolling_back, metadata.TransitionPhase.rolled_back }) |phase| {
+                rollback.phase = phase;
+                const encoded = try encodeMergeTransitionRecord(alloc, rollback);
+                defer alloc.free(encoded);
+                try writer.put(key, encoded);
+                try std.testing.expectEqual(phase == .rolled_back, try ApplyStore.checkpointInstallAllowedTxn(alloc, &writer, group, actor_state));
+            }
+            var wrong_owner = actor_state;
+            wrong_owner.checkpoint_transfer_target.?.owner.group_id += 2;
+            try std.testing.expect(!try ApplyStore.checkpointInstallAllowedTxn(alloc, &writer, group, wrong_owner));
+            try store.applyMergeTransitionRemovalTxn(&writer, group, record.transition_id);
+            try std.testing.expect(try ApplyStore.checkpointInstallAllowedTxn(alloc, &writer, group, actor_state));
+            try writer.delete(key);
+            try std.testing.expect(!try ApplyStore.checkpointInstallAllowedTxn(alloc, &writer, group, actor_state));
+        }
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = cutover });
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = cutover });
+        try std.testing.expect((try store.getRange(alloc, group, 31)) == null);
+        {
+            var read = try store.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(try ApplyStore.checkpointInstallAllowedTxn(alloc, &read, group, actor_state));
+        }
+        const merged = (try store.getRange(alloc, group, 30)).?;
         defer metadata_table_manager.freeRange(alloc, merged);
         try std.testing.expectEqualStrings("doc:a", merged.start_key);
         try std.testing.expectEqualStrings("doc:z", merged.end_key.?);
-        const after_cutover = (try store.getMergeTransition(alloc, 21, record.transition_id)).?;
+        const after_cutover = (try store.getMergeTransition(alloc, group, record.transition_id)).?;
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, after_cutover);
         try std.testing.expect(after_cutover.online.?.eql(released));
         var complete = released;
         complete.phase = .complete;
         complete.revision += 1;
-        try store.applyStandaloneCommand(21, .{ .compare_and_set_online_merge = .{ .expected = released, .next = complete, .expected_cancel = false, .lease = lease } });
-        const terminal = (try store.getMergeTransition(alloc, 21, record.transition_id)).?;
+        try store.applyStandaloneCommand(group, .{ .compare_and_set_online_merge = .{ .expected = released, .next = complete, .expected_cancel = false, .lease = lease } });
+        const terminal = (try store.getMergeTransition(alloc, group, record.transition_id)).?;
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, terminal);
         try std.testing.expectEqual(metadata.TransitionPhase.finalized, terminal.phase);
         try std.testing.expect(terminal.online.?.eql(complete));
@@ -100274,7 +100362,8 @@ test "metadata raft apply store snapshot installation receipts fence retries and
     defer a.free(path);
     var store = try ApplyStore.init(a, .{ .root_dir = path });
     defer store.deinit();
-    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "before", .schema_json = "{}" } });
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = @splat('8') });
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "before", .requires_statement_timeline = true, .schema_json = "{}" } });
     const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
     const Capture = struct {
@@ -116357,6 +116446,7 @@ test "metadata source control snapshot installs pending source authority and ret
     var target = try ApplyStore.init(a, .{ .root_dir = target_root });
     defer target.deinit();
     const group_id = group_ids.main_metadata_group_id;
+    try source.applyStandaloneCommand(group_id, .{ .initialize_metadata_incarnation = @splat('7') });
     const table: metadata.TableRecord = .{
         .table_id = 19,
         .name = "source-snapshot",
@@ -116908,7 +116998,7 @@ test "metadata source control artifact debt survives reopening and keeps table r
         const group = group_ids.main_metadata_group_id;
         const incarnation = "01010101010101010101010101010101".*;
         try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
-        const table: metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}", .replication_sources_json = "[{\"type\":\"postgres\",\"postgres_table\":\"users\"}]" };
+        const table: metadata.TableRecord = .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .schema_json = "{}", .replication_sources_json = "[{\"type\":\"postgres\",\"postgres_table\":\"users\"}]" };
         try store.applyStandaloneCommand(group, .{ .upsert_table = table });
         const scope: source_control.Scope = .{ .table_id = 7, .source_id = @splat(1), .source_ordinal = 0, .generation = 1, .definition = try source_control.definitionDigest(a, table.replication_sources_json, 0), .provider = @splat(2), .destination = .native, .destination_binding = @splat(3) };
         const Actor = struct {

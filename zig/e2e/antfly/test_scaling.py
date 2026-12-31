@@ -889,6 +889,7 @@ class MultiNodeScalingCluster:
         )
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.process_env = dict(os.environ)
+        self.catalog_incarnation = None
         if backend == "quepaxa":
             self.catalog_incarnation = secrets.token_hex(16)
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
@@ -1238,18 +1239,47 @@ class MultiNodeScalingCluster:
         )
 
     def enroll_topology_voters(self, nodes) -> None:
-        if self.backend != "quepaxa":
-            return
         from test_backup_restore import _enroll_internal_store_root, _store_root_proof
+
+        # Both statement engines require an enrolled verifier for every owner.
+        # Raft assigns the catalog incarnation during bootstrap. Pin that
+        # identity before signing and reuse it for subsequent scale-out.
+        if self.catalog_incarnation is None:
+
+            def read_incarnation():
+                for index in range(len(self.metadata_urls)):
+                    try:
+                        response = self.metadata_snapshot_response(
+                            index, request_timeout_s=3
+                        )
+                    except (requests.ConnectionError, requests.Timeout):
+                        continue
+                    if response.status_code == 503:
+                        continue
+                    response.raise_for_status()
+                    value = response.json()["status"]["metadata_incarnation"]
+                    if isinstance(value, str) and value.strip():
+                        return value
+                return None
+
+            self.catalog_incarnation = wait_until(read_incarnation, timeout_s=30)
+            assert self.catalog_incarnation, self.debug_logs()
+
+        def authorities():
+            if self.backend == "quepaxa":
+                return self.metadata_urls
+            leader = metadata_quorum_leader_id(
+                [entry.get("status") for entry in self.metadata_statuses()],
+                cluster_size=len(self.metadata_urls),
+            )
+            return [] if leader is None else [self.metadata_urls[leader - 1]]
 
         cli = self.cli_binary
         for node in nodes:
             proof = _store_root_proof(
                 cli, self.root, int(node["id"]), self.catalog_incarnation
             )
-            _enroll_internal_store_root(
-                proof, lambda: self.metadata_urls, self.debug_logs
-            )
+            _enroll_internal_store_root(proof, authorities, self.debug_logs)
 
     def add_data_node(self) -> dict[str, int]:
         node = self._new_data_node(
@@ -1272,7 +1302,8 @@ class MultiNodeScalingCluster:
             max_timeout_s=60.0,
             label="Added data node public API",
         )
-        self.enroll_topology_voters([node])
+        if self.catalog_incarnation is not None:
+            self.enroll_topology_voters([node])
         return node
 
     def _wait_for_data_nodes_http(

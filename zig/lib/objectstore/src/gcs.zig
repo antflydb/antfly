@@ -2014,6 +2014,7 @@ fn mapUnexpectedStatus(status: u16) anyerror {
         412 => error.PreconditionFailed,
         429 => error.RateLimited,
         500, 502, 503, 504 => error.RemoteUnavailable,
+        507 => error.InsufficientStorage,
         else => error.UnexpectedHttpStatus,
     };
 }
@@ -3442,6 +3443,7 @@ test "gcs conditional media creates retry ambiguous responses without widening o
         .{ .create_only = false, .truncate = true, .expected = error.UnexpectedEof, .attempts = 1 },
         .{ .first_status = 503 },
         .{ .first_status = 403, .expected = error.AccessDenied, .attempts = 1 },
+        .{ .first_status = 507, .expected = error.InsufficientStorage, .attempts = 1 },
         .{ .first_status = 503, .retries = 0, .expected = error.RemoteUnavailable, .attempts = 1 },
         .{ .first_status = 503, .second_status = 503, .retries = 1, .expected = error.RemoteUnavailable },
         .{ .first_status = 503, .timeout_ms = 1000, .retry_delay_ms = 10000, .expected = error.Timeout, .attempts = 1 },
