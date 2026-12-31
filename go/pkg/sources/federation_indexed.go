@@ -18,7 +18,10 @@ package sources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -174,6 +177,118 @@ func rankedTextMethods(b Binding) []string {
 	return methods
 }
 
+// Only emit fixed categories for failed indexed operations. Never attach
+// source identities, queries, upstream messages, or proof material.
+func indexedWarning(ctx context.Context, phase string, err error, failure *SearchFailure) {
+	id, ok := management.RankedRequestID(ctx)
+	if !ok {
+		return
+	}
+	reason := "unavailable"
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		reason = "timeout"
+	case ctx.Err() != nil || errors.Is(err, context.Canceled):
+		reason = "canceled"
+	case failure.Code == "timeout":
+		reason = "timeout"
+	case failure.Code == "access_changed":
+		reason = "access_changed"
+	case errors.Is(err, errSearchIndexIncomplete):
+		reason = "index_incomplete"
+	case transientSearchObservation(err):
+		reason = "index_changed"
+	case failure.Code == "throttled":
+		reason = "throttled"
+	case failure.RetryAfter > 0:
+		reason = "cooldown"
+	}
+	slog.WarnContext(ctx, "indexed source search failed", "request_id", id, "phase", phase, "reason", reason)
+}
+
+// A viewer failure and a native read failure carry the same retry policy.
+// Preserve cancellation even when a provider wraps a transport status.
+func indexedFailure(ctx context.Context, phase string, err error) *SearchFailure {
+	failure := &SearchFailure{Code: "unavailable"}
+	var reported *SearchFailure
+	switch {
+	case ctx.Err() != nil, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		failure.Code = "timeout"
+	case errors.As(err, &reported):
+		switch reported.Code {
+		case "throttled", "unavailable", "timeout", "needs_consent", "unsupported":
+			failure.Code = reported.Code
+			failure.RetryAfter = rankedRetryAfter(reported)
+		}
+	default:
+		status := indexedStatus(err)
+		if status == http.StatusTooManyRequests {
+			failure.Code = "throttled"
+		}
+		failure.RetryAfter = indexedCooldown(err, status, time.Now())
+	}
+	indexedWarning(ctx, phase, err, failure)
+	return failure
+}
+
+// Some providers report quota exhaustion as a 403 with a typed reason.
+func indexedStatus(err error) int {
+	if IsRateLimited(err) {
+		return http.StatusTooManyRequests
+	}
+	var remote interface{ HTTPStatus() int }
+	var local *PublishHTTPError
+	var google *GoogleHTTPError
+	var provider *ProviderHTTPError
+	switch {
+	case errors.As(err, &remote):
+		return remote.HTTPStatus()
+	case errors.As(err, &local):
+		return local.Status
+	case errors.As(err, &google):
+		return google.Status
+	case errors.As(err, &provider):
+		return provider.Status
+	}
+	return 0
+}
+
+// Without a transport status require a positive retry decision. Neither
+// authorization errors nor arbitrary headers can turn into a delay.
+func indexedCooldown(err error, status int, now time.Time) int {
+	var decision interface{ AntflyRetryability() (bool, bool) }
+	var retry, known bool
+	if errors.As(err, &decision) {
+		retry, known = decision.AntflyRetryability()
+		if known && !retry {
+			return 0
+		}
+	}
+	switch status {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+	case 0:
+		if !known || !retry {
+			return 0
+		}
+	default:
+		return 0
+	}
+	var until time.Time
+	var remote interface{ AntflyRetryAfter() time.Time }
+	var local *PublishHTTPError
+	switch {
+	case errors.As(err, &remote):
+		until = remote.AntflyRetryAfter()
+	case errors.As(err, &local):
+		until = local.RetryAt
+	}
+	delay := until.Sub(now)
+	if delay <= 0 || delay > 24*time.Hour {
+		return 0
+	}
+	return int((delay + time.Second - 1) / time.Second)
+}
+
 func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage, error) {
 	r := SearchRequest{Mode: q.Method, Text: q.Text, Limit: q.Limit, Matches: 1, RequireSnapshot: q.RequireSnapshot}
 	if r.Mode == "" && len(p.methods) > 0 {
@@ -182,19 +297,28 @@ func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage,
 	if !slices.Contains(p.methods, r.Mode) {
 		return RankedPage{}, &SearchFailure{Code: "unsupported"}
 	}
-	raw, err := SearchIndexed(ctx, p.client, p.binding, r)
+	read, err := readIndexed(ctx, p.client, p.binding, r)
 	if err != nil {
-		return RankedPage{}, err
+		phase := "compatibility_read"
+		if read.stream == nil {
+			phase = "stream_selection"
+		} else if read.published {
+			phase = "published_read"
+		}
+		return RankedPage{}, indexedFailure(ctx, phase, err)
 	}
-	stream, err := selectRankedStream(p.binding, r)
-	if err != nil {
-		return RankedPage{}, err
-	}
-	field := stream.Field
+	field := read.stream.Field
 	if r.Mode == "semantic" {
-		field = stream.Retrieval.Semantic.MemberField
+		field = read.stream.Retrieval.Semantic.MemberField
 	}
-	return viewerPage(ctx, raw, r, p.binding.Fields, field, p.viewer)
+	page, err := viewerPage(ctx, read.raw, r, p.binding.Fields, field, p.viewer)
+	if err != nil {
+		// The viewer check records its own phase.
+		if _, reported := err.(*SearchFailure); !reported {
+			return RankedPage{}, indexedFailure(ctx, "ranked_response", err)
+		}
+	}
+	return page, err
 }
 
 // Native projections may return a field either as a literal dotted key or
@@ -232,23 +356,29 @@ type viewerProof struct {
 	items []ViewerItem
 }
 
+// An authority lookup can fail before the first item or during a later
+// recheck. Apply the same rules to both and never release a partial page.
+func checkViewers(ctx context.Context, phase string, check ViewerAuthorizer, items []ViewerItem) ([]bool, *SearchFailure) {
+	if ctx.Err() != nil {
+		return nil, indexedFailure(ctx, phase, ctx.Err())
+	}
+	allowed, err := check(ctx, items)
+	if err == nil && ctx.Err() == nil && len(allowed) == len(items) {
+		return allowed, nil
+	}
+	return nil, indexedFailure(ctx, phase, err)
+}
+
 func (p RankedPage) verifyViewers(ctx context.Context) *SearchFailure {
 	for _, proof := range p.proofs {
-		if ctx.Err() != nil {
-			return &SearchFailure{Code: "timeout"}
-		}
-		allowed, err := proof.check(ctx, proof.items)
-		if ctx.Err() != nil {
-			return &SearchFailure{Code: "timeout"}
-		}
-		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
-			return &SearchFailure{Code: "throttled", RetryAfter: max(0, min(86400, failure.RetryAfter))}
-		}
-		if err != nil || len(allowed) != len(proof.items) {
-			return &SearchFailure{Code: "unavailable"}
+		allowed, failure := checkViewers(ctx, "viewer_recheck", proof.check, proof.items)
+		if failure != nil {
+			return failure
 		}
 		if slices.Contains(allowed, false) {
-			return &SearchFailure{Code: "access_changed"}
+			failure := &SearchFailure{Code: "access_changed"}
+			indexedWarning(ctx, "viewer_recheck", nil, failure)
+			return failure
 		}
 	}
 	return nil
@@ -309,13 +439,10 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 			}
 			items[i] = ViewerItem{Provider: get("provider"), FileID: get("file_id"), DriveID: drive, Revision: projectedString(h.Source, fields.Revision), ContentRevision: get("content_revision"), ETag: get("viewer_etag")}
 		}
-		var err error
-		allowed, err = viewer(ctx, items)
-		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
+		var failure *SearchFailure
+		allowed, failure = checkViewers(ctx, "viewer_check", viewer, items)
+		if failure != nil {
 			return RankedPage{}, failure
-		}
-		if err != nil || len(allowed) != len(items) || ctx.Err() != nil {
-			return RankedPage{}, &SearchFailure{Code: "unavailable"}
 		}
 		var admitted []ViewerItem
 		for i, ok := range allowed {

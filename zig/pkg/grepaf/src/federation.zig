@@ -66,6 +66,24 @@ fn laggingShards(a: A, scalar: ?Freshness, shards: []const Freshness) !usize {
     return lagging;
 }
 
+const max_retry_seconds = 86_400;
+
+// An optional advisory must not discard hits or change the raw JSON output.
+// The response is already buffered, so borrow the number from the scanner.
+const RetryHint = struct {
+    seconds: u32 = 0,
+
+    pub fn jsonParse(_: A, source: *std.json.Scanner, _: std.json.ParseOptions) !RetryHint {
+        if (try source.peekNextTokenType() != .number) {
+            try source.skipValue();
+            return .{};
+        }
+        const raw = (try source.next()).number;
+        const seconds = std.fmt.parseInt(u32, raw, 10) catch return .{};
+        return .{ .seconds = if (seconds <= max_retry_seconds) seconds else 0 };
+    }
+};
+
 const Outcome = struct {
     source_id: Str,
     status: Str,
@@ -73,7 +91,7 @@ const Outcome = struct {
     freshness: ?Freshness = null,
     shard_freshness: []const Freshness = &.{},
     truncated: bool = false,
-    retry_after: u32 = 0,
+    retry_after: RetryHint = .{},
     method: Str = "",
 
     fn checkFreshness(self: Outcome, a: A) !usize {
@@ -95,6 +113,19 @@ const Response = struct {
     truncated: bool,
 };
 
+// Only print a parsed delay. Never echo the header or the error body, or
+// replay a query that may have already reached a live provider.
+fn reportRetryAfter(io: std.Io, headers: *const httpx.Headers) void {
+    var value: ?Str = null;
+    for (headers.iterator()) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "retry-after")) continue;
+        if (value != null) return;
+        value = h.value;
+    }
+    const seconds = @import("http_date.zig").retrySeconds(value orelse return, std.Io.Clock.real.now(io).toSeconds()) orelse return;
+    if (seconds > 0 and seconds <= max_retry_seconds) std.debug.print("Retry in {d}s\n", .{seconds});
+}
+
 fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, timeout: u64, body: ?Str) !Str {
     for (0..2) |attempt| {
         const token = session.token();
@@ -107,10 +138,15 @@ fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, ti
             continue;
         }
         if (result.status.code == 409) return error.DiscoveryChanged;
-        if (result.status.code == 429) return error.SourceRateLimited;
         if (result.status.code == 422) return error.RankedStreamUnavailable;
-        if (!result.ok()) {
+        // Both endpoints return a complete page under HTTP 200. Only the
+        // envelope can mark individual sources as partial.
+        if (result.status.code != 200) {
             std.debug.print("source service returned HTTP {d}\n", .{result.status.code});
+            if (result.status.code == 429 or result.status.code == 503) {
+                reportRetryAfter(session.io, &result.headers);
+            }
+            if (result.status.code == 429) return error.SourceRateLimited;
             return error.SourceServiceUnavailable;
         }
         return a.dupe(u8, result.body orelse return error.InvalidSourceResponse);
@@ -282,7 +318,9 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
             if (s.freshness) |f| {
                 if (!f.caught_up) std.debug.print("{s} is catching up (revision {d} of {d}).\n", .{ try clean(a, try label(rows, s.source_id)), f.read_revision, f.target_revision });
             }
-            if (s.retry_after > 0) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
+            if (s.retry_after.seconds > 0 and (eq(s.status, "throttled") or eq(s.status, "unavailable"))) {
+                std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after.seconds });
+            }
             if (!eq(s.status, "ok") or s.truncated or eq(s.method, "keyword")) std.debug.print("{s}: {s} {s}{s}\n", .{ try clean(a, try label(rows, s.source_id)), try clean(a, s.status), try clean(a, s.method), if (s.truncated) " (truncated)" else "" });
         }
         if (response.truncated and !source_truncated) std.debug.print("Combined ranked results truncated.\n", .{});

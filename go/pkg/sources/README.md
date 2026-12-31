@@ -284,6 +284,20 @@ Ownership of up to 1,000,000 potentially written rows is retained across interru
 inventories; active inventory limits still apply. Reconciliation
 checks deletion visibility before publishing a searchable catalog.
 
+Hosted workers can use `SyncWriter.ReadPublicationText` to recover unchanged text
+from an earlier generation. Bind each `Item.RecordKey` and proof to the old
+inventory, owner, account and acquisition settings. Verify the current provider
+selection before reading and again before publication. The reader returns at
+most 64 rows and 8 MiB of text, checking the stored identity, projection and
+actual text together. Missing or changed rows must be fetched from the provider.
+The read never renews a grant, marks the new inventory verified or permits
+deletion. Checkpoint restoration also rejects text that disagrees with its digest.
+
+For Gmail, a failed message read alone does not prove that the selection has
+changed. A `SelectionChangeError` requires a live listing of the same account
+and labels. Use `Confirms` to check each missing parent, including attachments.
+An unrelated deletion cannot confirm a 404. Never publish the incomplete run.
+
 Gmail persists history IDs and Calendar persists per-calendar sync tokens after a
 successful publication. Expired cursors trigger a complete rebuild. Successful
 inventory pages are checkpointed privately so rate-limited backfills can resume;
@@ -442,6 +456,17 @@ The `--vector` file accepts a JSON object up to 1 MiB containing `vector`,
 control source selection, verification scans and their budgets.
 The federated service takes text input. It does not generate external vectors.
 
+Published reads execute once. A 429 means the source was throttled. A
+temporary 503 can include a delay. For a single source, the search endpoint
+forwards a valid positive `Retry-After` of at most one day. For mixed results,
+only affected sources carry a `retry_after` in seconds. grepaf keeps healthy
+hits, reports partial success with exit code 2 and leaves retry timing to the
+caller. A delay never substitutes for consent or a current permission check.
+
+To diagnose an indexed failure, correlate the response `X-Request-ID` with
+the indexed search warning. The record names the failed phase and reason.
+It excludes query text, source identities, access evidence and provider bodies.
+
 The [management API](../../../specs/openapi/sources/management.yaml) advertises
 `federated_search`. On the authenticated source service mount, page through
 `GET /search/catalog?limit=100` using `next_cursor`. Pass selected IDs and the
@@ -556,7 +581,8 @@ cleanup merges. Partial selections, failed reads and failed writes never
 reconcile missing rows. No-op results include verified rows in `Skipped`, with
 no mutation cursor or range acknowledgement.
 
-Read-only data-plane GETs and POST queries retry transient transport failures
+Published queries get one attempt within the read deadline. Other read-only
+data-plane GETs and POST queries retry transient transport failures
 and HTTP 408/425/429/500/502/503/504 up to three total attempts, within a shared
 30-second budget or the caller's earlier deadline. Backoff is cancellable and
 honors a supported `Retry-After`; a cooldown longer than the remaining budget

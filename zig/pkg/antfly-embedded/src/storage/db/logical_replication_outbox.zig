@@ -255,7 +255,7 @@ pub fn stage(a: A, txn: anytype, input: Preparation, transaction_id: [16]u8, int
     }
     // Stable order independent of insertion order in the schema cache.
     const versions = try a.dupe(u32, retained_schemas.keys());
-    stable_sort.sort(u32, versions, {}, std.sort.asc(u32));
+    stable_sort.ids(u32, versions);
     var schemas_hash = std.crypto.hash.Blake3.init(.{});
     schemas_hash.update("antfly/logical-outbox-schemas/v1\x00");
     for (versions) |version| {

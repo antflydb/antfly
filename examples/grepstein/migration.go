@@ -194,12 +194,9 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	provider := f.String("caption-provider", "antfly", "Caption provider")
 	revision := f.String("caption-revision", "", "External deployment revision")
 	tokens := f.Int("caption-tokens", 1024, "Caption output budget per page")
-	contentAware := f.Bool("content-aware", false, "Use native content-aware OCR routing for a new PDF stage")
+	var options corpusIndexOptions
+	reader := options.bindReaderFlags(f)
 	preserve := f.String("preserve-from", "", "Explicitly retain v1 as a fallback during grounded migration")
-	grounding := f.Bool("grounding", false, "Request grounded literal text and separate descriptions")
-	detector := f.String("detector-model", "", "Pinned Antfly detector for a new PDF stage")
-	reader := f.String("reader-config", "", "Primary reader configuration")
-	recovery := f.String("recovery-model", "", "Pinned alternate OCR reader")
 	connection := f.String("source-connection", "", "Source connection")
 	inference := f.String("inference-url", "", "Inference endpoint")
 	secret := f.String("inference-secret", "", "Server secret reference name")
@@ -222,7 +219,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		case "grounding", "content-aware", "detector-model", "preserve-from":
 			if *action != "stage" || strings.HasPrefix(*suffix, "captions_") {
 				errFlag = fmt.Errorf("--%s requires a literal PDF stage", option.Name)
-			} else if option.Name == "detector-model" && !pinnedReader(*detector) {
+			} else if option.Name == "detector-model" && !pinnedReader(options.DetectorModel) {
 				errFlag = fmt.Errorf("--detector-model requires a pinned Antfly detector")
 			}
 		case "batch-size", "from-key", "to-key":
@@ -355,20 +352,19 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	var result json.RawMessage
 	switch *action {
 	case "stage":
-		if !p.visual() && (*reader == "" || *recovery == "") {
+		if !p.visual() && (*reader == "" || options.RecoveryModel == "") {
 			return fmt.Errorf("stage requires --reader-config and --recovery-model")
 		}
 		var reference corpusPipeline
 		if *preserve != "" {
 			reference, err = selectPipeline(*preserve)
-			if err != nil || reference != originalPipeline || reference == p || !*grounding {
+			if err != nil || reference != originalPipeline || reference == p || !options.Grounding {
 				return fmt.Errorf("--preserve-from only supports v1 as a separate fallback with --grounding")
 			}
 		}
 		var comparisons []string
-		detail := p.units == correctedUnits
-		if detail {
-			if !*grounding {
+		if p.units == correctedUnits {
+			if !options.Grounding {
 				return fmt.Errorf("v3_preserved requires --grounding")
 			}
 			// Neither frozen transcript is ground truth. Automatic retention
@@ -378,21 +374,24 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 			}
 			comparisons = append(comparisons, secondaryUnits)
 		}
-		primary, alternate := *reader, *recovery
+		primary, alternate := *reader, options.RecoveryModel
 		if p.visual() {
-			alternate = ""
+			options.RecoveryModel = ""
 			if *caption != "primary" {
 				primary = ""
 			}
 		}
-		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, CompareWith: comparisons, RecoveryDetail: detail})
+		options.InferenceSecret, options.SourceConnection = *secret, *connection
+		options.PreserveFrom, options.CompareWith = reference.units, comparisons
+		options.RecoveryDetail = p.units == correctedUnits
+		indexes, e := corpusIndexes("", "", *inference, primary, false, false, options)
 		if e != nil {
 			return e
 		}
 		defs := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)
 		units, chunks := defs[0].(map[string]any), defs[1].(map[string]any)
 		if p.visual() {
-			if e = configureCaptions(units, *caption, *recovery, *inference, *secret, *executor, *format, *provider, *revision, *tokens); e != nil {
+			if e = configureCaptions(units, *caption, alternate, *inference, *secret, *executor, *format, *provider, *revision, *tokens); e != nil {
 				return e
 			}
 		}

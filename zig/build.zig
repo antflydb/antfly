@@ -100,6 +100,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         .root_module = b.createModule(.{
             .root_source_file = b.path("pkg/antfly-embedded/src/memory_policy_test_root.zig"),
             .imports = &.{
+                .{ .name = "antfly-json", .module = shared.json_mod },
                 // Native memory also exercises shared query-policy attachment.
                 // Use the real deterministic core; no model/runtime is linked.
                 .{ .name = "antfly_resolver", .module = shared.resolver_mod },
@@ -1352,7 +1353,8 @@ pub fn create(b: *std.Build) ?Artifacts {
         6 * 1024 * 1024 * 1024,
     );
 
-    const server_map = b.option(bool, "server-link-map", "Install a private address map from the stripped server link") orelse false;
+    const analysis_map = b.option(bool, "server-analysis-map", "Keep private raw linker input ranges and paths for size analysis") orelse false;
+    const server_map = (b.option(bool, "server-link-map", "Install a private address map from the stripped server link") orelse false) or analysis_map;
     if (server_map and (!strip or !link_libc or (target.result.os.tag != .macos and target.result.os.tag != .linux)))
         std.process.fatal("-Dserver-link-map requires a stripped Linux or macOS server with libc", .{});
     const native_debug = target.result.os.tag == .macos and optimize == .debug and target.result.cpu.arch == b.graph.host.result.cpu.arch;
@@ -1374,12 +1376,13 @@ pub fn create(b: *std.Build) ?Artifacts {
         object.entry = if (target.result.os.tag == .linux) .{ .symbol_name = "main" } else .enabled;
         object.bundle_compiler_rt = false;
         object.bundle_ubsan_rt = false;
-        const image = native.executableLink(b, object, "antfly", server_map);
+        const image = native.executableLink(b, object, "antfly", server_map, analysis_map);
         // Lite CLI commands open storage on the main thread. Match the 32 MiB
         // Debug stack used by embedded runtime-open workers for dense indexes.
         if (native_debug) image.link.addArgs(&.{ "-stack_size", "0x2000000" });
         native.addNativeExecutableLinks(b, image, object, antfly_main.root_module);
         const install = b.addInstallFileWithDir(image.binary, .bin, antfly_bin_name);
+        if (image.analysis) |map| install.step.dependOn(&b.addInstallFile(map, "antfly.analysis.map").step);
         if (image.map) |map| install.step.dependOn(&b.addInstallFile(map, "antfly.map").step);
         break :external &install.step;
     } else &b.addInstallArtifact(antfly_main, .{ .dest_sub_path = antfly_bin_name }).step;
@@ -1542,7 +1545,10 @@ pub fn create(b: *std.Build) ?Artifacts {
         var it = steps.keyIterator();
         while (it.next()) |step| {
             const artifact = step.*.cast(std.Build.Step.Compile) orelse continue;
-            if (artifact.kind == .lib or artifact.kind == .obj) artifact.link_function_sections = true;
+            if (artifact.kind == .lib or artifact.kind == .obj) {
+                artifact.link_function_sections = true;
+                if (analysis_map) artifact.link_data_sections = true;
+            }
         }
     }
     if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly);

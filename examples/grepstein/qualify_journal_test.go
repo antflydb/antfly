@@ -95,3 +95,47 @@ func TestAvailableJournalDoesNotHideErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedAIHeadScan(t *testing.T) {
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
+	t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", `["agent"]`)
+	const table = "https://db/tables/source"
+	_, _, scope, err := reviewLocation(table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := aiVerificationKey(scope, reviewHash([]byte("page")))
+	event := reviewHash([]byte("decision"))
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		var req struct{ From, To string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Fatal("invalid scan")
+		}
+		data := ""
+		if req.From < key && key < req.To {
+			data = fmt.Sprintf(`{"_id":%q,"event":%q}`, key, event)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
+	})}
+	heads, err := scanReviewHeads(t.Context(), client, table, true)
+	if err != nil || heads.absent(key) || !heads.trustedAI["agent"] {
+		t.Fatal("missing AI decision", err)
+	}
+	if err := heads.recheck(t.Context(), client, table); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", `["other"]`)
+	if err := heads.recheck(t.Context(), client, table); err == nil {
+		t.Fatal("policy changed during scan")
+	}
+	t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", `["agent"]`)
+	event = reviewHash([]byte("revoked"))
+	if err := heads.recheck(t.Context(), client, table); err == nil {
+		t.Fatal("AI revocation missed")
+	}
+	t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", "")
+	heads, err = scanReviewHeads(t.Context(), client, table, true)
+	if err != nil || !heads.absent(key) {
+		t.Fatal("default read AI head", err)
+	}
+}

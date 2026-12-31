@@ -91,7 +91,7 @@ pub fn prepare(a: A, original: triggers.State, source_columns: ?attributes.State
             const source = (source_columns orelse return error.CatalogGenerationChanged).columnById(id) orelse return error.CatalogGenerationChanged;
             target.* = (try destinationColumn(source, destination)).id;
         }
-        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.ids(u64, ids);
         entry.update_columns = ids;
         if (entry.predicate) |predicate| entry.predicate = try rewritePredicate(a, predicate, source_columns, destination);
         entry.generation = std.math.add(u32, entry.generation, 1) catch return error.SqlProgramLimitExceeded;

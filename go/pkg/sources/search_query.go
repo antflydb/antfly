@@ -248,30 +248,41 @@ func publishedStream(p IndexedSearchClient, request SearchRequest) bool {
 
 // SearchIndexed shares the native generation and publication checks with hosted clients.
 func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
+	read, err := readIndexed(ctx, p, binding, request)
+	return read.raw, err
+}
+
+// Keep the selected stream and actual read mode with the response. Ranked
+// projection and failure diagnostics must use the same choice as execution.
+type indexedRead struct {
+	stream    *SearchStream
+	published bool
+	raw       []byte
+}
+
+func readIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) (indexedRead, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return indexedRead{}, err
 	}
 	selected, err := validatedRankedStream(binding, request)
 	if err != nil {
-		return nil, err
+		return indexedRead{}, err
 	}
-	if publishedStream(p, request) {
-		// Do not downgrade a failed native read or retry normal index advancement.
-		return searchIndexedOnce(ctx, p, binding, request, selected, true)
+	read := indexedRead{stream: selected, published: publishedStream(p, request)}
+	read.raw, err = searchIndexedOnce(ctx, p, binding, request, selected, read.published)
+	if err == nil || read.published || !transientSearchObservation(err) {
+		return read, err
 	}
 	// A concurrent write can invalidate the observation or race the query.
 	// Retry a single full read under the same deadline, never a partial result.
-	response, err := searchIndexedOnce(ctx, p, binding, request, selected, false)
-	if err == nil || !transientSearchObservation(err) {
-		return response, err
-	}
 	timer := time.NewTimer(75 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return read, ctx.Err()
 	case <-timer.C:
-		return searchIndexedOnce(ctx, p, binding, request, selected, false)
+		read.raw, err = searchIndexedOnce(ctx, p, binding, request, selected, false)
+		return read, err
 	}
 }
 
@@ -279,7 +290,7 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx = scopedSearchContext(ctx, binding)
+	ctx = scopedSearchContext(ctx, binding, published)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
 	}

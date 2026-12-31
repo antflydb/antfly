@@ -146,28 +146,26 @@ func (c *CollaborationConnector) authorizeInventoryOnce(ctx context.Context, r R
 		// A mailbox grant alone cannot renew deleted or de-selected mail.
 		// Check parent IDs (also for attachments) against a live listing
 		// with exactly the ingestion label filters. New mail is harmless.
-		if err := c.checkGmailContentAccess(ctx); err != nil {
-			return err
-		}
-		live := *c
-		live.Cache = nil
-		config.preview = false
-		refs, err := live.workspaceRefs(ctx, config)
-		if err != nil {
-			return err
-		}
-		selected := make(map[string]string, len(refs))
-		for _, ref := range refs {
-			selected[ref.ID] = ref.Container
-		}
+		var account string
+		// Check every retained identity before reporting a changed selection,
+		// including when the mailbox or selected label is now empty.
+		parents := make(map[string]struct{}, len(inventory.Objects))
 		for _, item := range inventory.Objects {
 			var ref collaborationRef
 			if json.Unmarshal([]byte(configString(item.Metadata, "acquisition")), &ref) != nil ||
-				ref.Resource != "gmail" || ref.Container == "" || selected[ref.ID] != ref.Container {
-				return fmt.Errorf("%w: retained Gmail message outside current selection", ErrInvalidInput)
+				ref.Resource != "gmail" || ref.Container == "" || (account != "" && ref.Container != account) || !googleFileID(ref.ID) {
+				return ErrInvalidInput
 			}
+			if r.SourceNamespace != "" {
+				id, _ := c.collaborationIdentity(r.SourceNamespace, ref)
+				if item.ID != id {
+					return ErrInvalidInput
+				}
+			}
+			account = ref.Container
+			parents[ref.ID] = struct{}{}
 		}
-		return nil
+		return c.checkGmailParents(ctx, config, account, parents)
 	}
 	for _, item := range inventory.Objects {
 		var ref collaborationRef
@@ -236,6 +234,42 @@ func (c *CollaborationConnector) checkedAuthority(key string, check func() error
 	}
 	c.scopeChecks[key] = time.Now()
 	return nil
+}
+
+// checkGmailParents consumes a private set of required message IDs. Both
+// discovery and publication audits need a live, complete view of the same
+// account, labels and content grant. No acquisition cache or preview limit
+// applies. A partial listing can never establish that a message disappeared.
+func (c *CollaborationConnector) checkGmailParents(ctx context.Context, config CollaborationConfig, account string, parents map[string]struct{}) error {
+	live := *c
+	live.Cache = nil
+	live.scopeChecks = nil
+	config.preview = false
+	if err := live.checkGmailContentAccess(ctx); err != nil {
+		return err
+	}
+	current, err := live.gmailAccount(ctx)
+	if err != nil {
+		return err
+	}
+	if account == "" || current != account {
+		return ErrInvalidInput
+	}
+	refs, err := live.gmailRefs(ctx, config, current)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		delete(parents, ref.ID)
+	}
+	if len(parents) == 0 {
+		return nil
+	}
+	missing := make(map[string]struct{}, len(parents))
+	for id := range parents {
+		missing[gmailSelectionKey(account, id)] = struct{}{}
+	}
+	return &SelectionChangeError{missing: missing}
 }
 
 // Gmail search is unavailable to gmail.metadata credentials. A one-result,

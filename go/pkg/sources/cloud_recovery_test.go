@@ -129,6 +129,129 @@ type sourceBrokenBody struct{}
 
 func (sourceBrokenBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 func (sourceBrokenBody) Close() error             { return nil }
+
+func TestPublisherPublishedQueryNeverReplays(t *testing.T) {
+	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	binding := Binding{ID: testSourceID, Filter: SourceFilter(testSourceID), Table: "docs", Status: "searchable", ValidUntil: &until, SearchVersion: SearchVersion, Streams: []SearchStream{stream}}
+	request := SearchRequest{Mode: "full_text", Text: "private", RequirePublished: true}
+	body, err := BuildSearchQuery(binding, request)
+	require.NoError(t, err)
+	for _, scenario := range []string{"reset", "truncated", "unavailable", "canceled"} {
+		for _, direct := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/direct=%t", scenario, direct), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					deadline, ok := r.Context().Deadline()
+					require.True(t, ok)
+					require.LessOrEqual(t, time.Until(deadline), 30*time.Second)
+					if scenario == "canceled" {
+						cancel()
+					}
+					if scenario == "reset" || scenario == "canceled" {
+						return nil, syscall.ECONNRESET
+					}
+					if scenario == "truncated" {
+						return &http.Response{StatusCode: 200, Body: sourceBrokenBody{}}, nil
+					}
+					return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+				})}}
+				var err error
+				if direct {
+					_, err = p.Query(ctx, binding.Table, body)
+				} else {
+					_, err = p.Search(ctx, binding, request)
+				}
+				require.Error(t, err)
+				require.Equal(t, 1, calls)
+				if scenario == "canceled" {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		}
+	}
+}
+
+func TestPublisherQueryNamedResourcesKeepWriteSemantics(t *testing.T) {
+	p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody}, nil
+	})}}
+	_, err := p.call(t.Context(), http.MethodPost, tablePath("query"), map[string]any{})
+	require.NoError(t, err)
+	require.NoError(t, p.CreateSearchIndex(t.Context(), "docs", "query", map[string]any{}))
+}
+
+func TestPublisherRequiresCompleteIndexObservation(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusPartialContent} {
+		calls := 0
+		p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: status, Body: sourceBrokenBody{}}, nil
+		})}}
+		raw, err := p.InspectSearchIndex(t.Context(), "docs", "text")
+		require.Empty(t, raw)
+		var failure *PublishHTTPError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, status, failure.Status)
+		require.Equal(t, 1, calls)
+	}
+}
+
+func TestPublisherCompatibilityReadRespectsLongEmbargo(t *testing.T) {
+	for _, delay := range []string{"86401", "4294967296", "184467440737095516160", time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat)} {
+		t.Run(delay, func(t *testing.T) {
+			calls := 0
+			p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": {delay}}, Body: http.NoBody}, nil
+			})}}
+			ctx := scopedSearchContext(t.Context(), Binding{ID: testSourceID}, false)
+			_, err := p.InspectSearchIndex(ctx, "docs", "text")
+			require.Error(t, err)
+			require.Equal(t, 1, calls)
+			require.Zero(t, indexedCooldown(err, indexedStatus(err), time.Now()))
+		})
+	}
+}
+
+func TestPublisherCompatibilityReadRetryPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		headers    []string
+		calls      int
+	}{
+		{"transient", `{"retryable":true}`, nil, 2},
+		{"permanent", `{"retryable":false}`, []string{"60"}, 1},
+		{"ambiguous_header", `{}`, []string{"60", "120"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": tc.headers}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+				}
+				return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+			})}}
+			ctx := scopedSearchContext(t.Context(), Binding{ID: testSourceID}, false)
+			_, err := p.InspectSearchIndex(ctx, "docs", "text")
+			require.Equal(t, tc.calls, calls)
+			if tc.calls == 1 {
+				var status *PublishHTTPError
+				require.ErrorAs(t, err, &status)
+				require.True(t, status.RetryAt.IsZero())
+				require.False(t, retryableSourceRead(err))
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestPublisherRetriesTruncatedReadResponseAndTransientHTTP(t *testing.T) {
 	for _, scenario := range []string{"truncated", "unavailable"} {
 		t.Run(scenario, func(t *testing.T) {

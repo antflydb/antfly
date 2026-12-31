@@ -896,8 +896,35 @@ pub const Function = enum {
     set_bit,
     bit_count,
 
+    // The binder has already resolved the name. Classify the ordinal
+    // without formatting and looking it up again on every evaluated row.
+    fn effect(self: Function, comptime T: type) ?T {
+        const table = comptime blk: {
+            var entries: [std.meta.tags(Function).len]?T = @splat(null);
+            for (std.meta.tags(T)) |tag| {
+                const id = @field(Function, @tagName(tag));
+                entries[@backingInt(id)] = tag;
+            }
+            break :blk entries;
+        };
+        return table[@backingInt(self)];
+    }
+
+    pub fn decisionDescriptor(self: Function) ?decisions.Descriptor {
+        const decision = self.effect(decisions.Function) orelse return null;
+        return decisions.describeFunction(decision);
+    }
+
+    pub fn advisoryEffect(self: Function) ?@import("advisory_effects.zig").Function {
+        return self.effect(@import("advisory_effects.zig").Function);
+    }
+
+    pub fn sequenceEffect(self: Function) ?@import("sequence_effects.zig").Function {
+        return self.effect(@import("sequence_effects.zig").Function);
+    }
+
     pub fn volatility(self: Function) Volatility {
-        if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
+        if (self.advisoryEffect() != null) return .@"volatile";
         return switch (self) {
             .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .fips_mode, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
@@ -1554,7 +1581,7 @@ pub const Program = struct {
     pub fn externalEffects(self: Program) bool {
         if (self.bound_external_effects) |effects| return effects;
         if (self.orderedEffects() or self.uses_nested_effects) return true;
-        for (self.instructions) |instruction| if (instruction.operation == .call and decisions.descriptor(@tagName(instruction.operation.call.function)) != null) return true;
+        for (self.instructions) |instruction| if (instruction.operation == .call and instruction.operation.call.function.decisionDescriptor() != null) return true;
         return false;
     }
     /// Bound once with the immutable instruction vector. Hand-built programs
@@ -2752,7 +2779,7 @@ fn bindDescriptors(alloc: Allocator, expression: *const ast.Scalar, columns: []c
     for (parameter_types, parameter_descriptors) |*kind, descriptor| kind.* = descriptor.kind;
     const required_columns = try binder.dependencies.toOwnedSlice(binder.alloc);
     const external_effects = binder.uses_sequences or binder.uses_advisory or binder.uses_nested_effects or for (instructions) |instruction| {
-        if (instruction.operation == .call and decisions.descriptor(@tagName(instruction.operation.call.function)) != null) break true;
+        if (instruction.operation == .call and instruction.operation.call.function.decisionDescriptor() != null) break true;
     } else false;
     var program: Program = .{
         .bound_external_effects = external_effects,
@@ -3826,6 +3853,27 @@ pub fn builtinFunction(name: []const u8) bool {
     return true;
 }
 
+// Only the field ordinal crosses the private native-unit boundary.
+// Aliases, catalog rules and errors stay with the binder.
+pub fn exactFunction(name: []const u8) ?Function {
+    const root = @import("root");
+    if (@hasDecl(root, "antfly_shared_functions") and root.antfly_shared_functions and !@inComptime()) {
+        const native_lookup = @extern(*const fn ([*]const u8, usize) callconv(.c) u16, .{ .name = "antfly_sql_function_v1", .visibility = .hidden });
+        const id = native_lookup(name.ptr, name.len);
+        return if (id == std.math.maxInt(u16)) null else @fromBackingInt(@intCast(id));
+    }
+    return std.meta.stringToEnum(Function, name);
+}
+
+fn lookupNativeFunction(ptr: [*]const u8, len: usize) callconv(.c) u16 {
+    const function = exactFunction(ptr[0..len]) orelse return std.math.maxInt(u16);
+    return @backingInt(function);
+}
+
+pub fn provideNativeLookup() void {
+    @export(&lookupNativeFunction, .{ .name = "antfly_sql_function_v1", .visibility = .hidden });
+}
+
 fn functionId(name: []const u8) !Function {
     // PostgreSQL has starts_with(text,text), not a symmetric ends_with
     // builtin. Do not accidentally promise a nonstandard overload.
@@ -3845,7 +3893,7 @@ fn functionId(name: []const u8) !Function {
         return builtin;
     }
     if (std.mem.eql(u8, name, "$regex_operator")) return .regexp_like;
-    inline for (@typeInfo(Function).@"enum".field_names, @typeInfo(Function).@"enum".field_values) |reflected_name, field_value| if (std.mem.eql(u8, name, reflected_name)) return @fromBackingInt(field_value);
+    if (exactFunction(name)) |function| return function;
     if (std.mem.eql(u8, name, "char_length") or std.mem.eql(u8, name, "character_length")) return .length;
     if (std.mem.eql(u8, name, "ceiling")) return .ceil;
     if (std.mem.eql(u8, name, "substr")) return .substring;
@@ -4281,7 +4329,7 @@ test "SQL scalar regex functions preserve PostgreSQL values OIDs NULLs and error
 }
 
 pub fn validateFunctionArity(function: Function, count: usize) !void {
-    if (@import("advisory_effects.zig").function(@tagName(function))) |advisory| {
+    if (function.advisoryEffect()) |advisory| {
         if (!advisory.validArity(count)) return error.SqlUndefinedFunction;
         return;
     }
@@ -4719,7 +4767,7 @@ const Binder = struct {
                     break :blk (try self.resolveCallable(call.name, call.args, call.operator, depth + 1)).output;
                 };
                 try validateFunctionArity(function, call.args.len);
-                if (@import("advisory_effects.zig").function(@tagName(function))) |advisory| {
+                if (function.advisoryEffect()) |advisory| {
                     for (call.args) |arg| {
                         const input = try self.infer(arg, depth + 1);
                         const unknown = arg.* == .literal and arg.literal == .string;
@@ -4728,7 +4776,7 @@ const Binder = struct {
                     }
                     break :blk .{ .kind = if (advisory.booleanResult()) .boolean else .void, .nullable = call.args.len != 0 };
                 }
-                if (@import("sequence_effects.zig").function(@tagName(function)) != null) {
+                if (function.sequenceEffect() != null) {
                     for (call.args, 0..) |arg, ordinal| {
                         const input = try self.infer(arg, depth + 1);
                         const unknown = arg.* == .literal and arg.literal == .string;
@@ -5099,7 +5147,7 @@ const Binder = struct {
                         else => return error.SqlTypeMismatch,
                     }
                 };
-                if (decisions.descriptor(@tagName(function))) |desc| {
+                if (function.decisionDescriptor()) |desc| {
                     for (call.args, 0..) |arg, i| {
                         const actual = try self.infer(arg, depth + 1);
                         if (i > 0 and !statementConstant(arg)) return error.UnsupportedSqlShape;
@@ -5527,7 +5575,7 @@ const Binder = struct {
                 }
                 break :blk .{ .call = .{ .function = .@"$routine", .args = args, .routine = routine } };
             };
-            if (@import("advisory_effects.zig").function(@tagName(function)) != null) {
+            if (function.advisoryEffect() != null) {
                 const args = try self.alloc.alloc(u32, call.args.len);
                 for (call.args, args) |arg, *out| {
                     const coercion = try self.alloc.create(ast.Scalar);
@@ -5536,7 +5584,7 @@ const Binder = struct {
                 }
                 break :blk .{ .call = .{ .function = function, .args = args } };
             }
-            if (@import("sequence_effects.zig").function(@tagName(function)) != null) {
+            if (function.sequenceEffect() != null) {
                 try validateFunctionArity(function, call.args.len);
                 const args = try self.alloc.alloc(u32, call.args.len);
                 for (call.args, args, 0..) |arg, *out, ordinal| {
@@ -6102,9 +6150,10 @@ const Binder = struct {
         instruction.input_function = instruction.type.domainView() == null and expression.* == .cast and expression.cast.operand.* == .literal and expression.cast.operand.literal == .string;
         const index: u32 = @intCast(self.instructions.items.len);
         try self.instructions.append(self.alloc, instruction);
-        if (instruction.operation == .call and @import("sequence_effects.zig").function(@tagName(instruction.operation.call.function)) != null) self.uses_sequences = true;
-        if (instruction.operation == .call and @import("advisory_effects.zig").function(@tagName(instruction.operation.call.function)) != null) self.uses_advisory = true;
-        if (!self.allow_unresolved and self.uses_sequences and instruction.operation == .call and @import("sequence_effects.zig").function(@tagName(instruction.operation.call.function)) != null and expression.* == .call and expression.call.args.len != 0) {
+        const sequence_call = instruction.operation == .call and instruction.operation.call.function.sequenceEffect() != null;
+        if (sequence_call) self.uses_sequences = true;
+        if (instruction.operation == .call and instruction.operation.call.function.advisoryEffect() != null) self.uses_advisory = true;
+        if (!self.allow_unresolved and sequence_call and expression.* == .call and expression.call.args.len != 0) {
             const name = expression.call.args[0];
             if (name.* == .literal and name.literal == .string) {
                 const invocation = self.limits.invocation orelse return error.SequenceProviderUnavailable;
@@ -6872,7 +6921,7 @@ const Evaluator = struct {
                     break :blk try callee.runDatum(routine.program.root, depth + 1);
                 }
                 if (call.function == .@"$routine") return error.InvalidSqlProgram;
-                if (@import("advisory_effects.zig").function(@tagName(call.function))) |advisory| {
+                if (call.function.advisoryEffect()) |advisory| {
                     if (self.limits.advisory_values) |values| if (values[index]) |value| break :blk value;
                     for (call.args) |arg| if (self.literalNull(arg)) break :blk .{};
                     const args = try self.alloc.alloc(Datum, call.args.len);
@@ -6885,7 +6934,7 @@ const Evaluator = struct {
                     if (self.limits.advisory_demand) |pending| pending.* = .{ .instruction = index, .destination = if (self.limits.advisory_values) |values| &values[index] else null, .function = advisory, .args = args };
                     return error.AdvisoryNotEvaluated;
                 }
-                if (@import("sequence_effects.zig").function(@tagName(call.function))) |sequence_function| {
+                if (call.function.sequenceEffect()) |sequence_function| {
                     if (self.limits.sequence_values) |values| if (values[index]) |value| break :blk value;
                     // PostgreSQL simplifies strict calls with a constant NULL
                     // before executing volatile siblings. A row/parameter NULL
@@ -7319,7 +7368,7 @@ const Evaluator = struct {
                     } else 6;
                     break :blk Datum.typedTemporal(if (call.function == .@"$current_date") &frame.transaction_date else try frame.value(function, precision));
                 }
-                if (decisions.descriptor(@tagName(call.function))) |desc| {
+                if (call.function.decisionDescriptor()) |desc| {
                     if (self.limits.decision_values) |values| if (index < values.len) if (values[index]) |value| break :blk value;
                     const args = try self.alloc.alloc(Json, call.args.len);
                     for (call.args, args) |arg, *out| {

@@ -482,6 +482,16 @@ type corpusIndexOptions struct {
 	TranscriberConfig string
 }
 
+// Loading and staging use the same model references. Only migration may
+// supply comparison artifacts or retain evidence from a previous producer.
+func (o *corpusIndexOptions) bindReaderFlags(f *flag.FlagSet) *string {
+	f.StringVar(&o.RecoveryModel, "recovery-model", "", "Pinned alternate Antfly OCR reader")
+	f.BoolVar(&o.ContentAware, "content-aware", false, "Enable content-aware PDF routing with pinned readers")
+	f.BoolVar(&o.Grounding, "grounding", false, "Separate literal PDF text and descriptions with pinned readers")
+	f.StringVar(&o.DetectorModel, "detector-model", "", "Optional pinned Antfly text detector for PDF routing")
+	return f.String("reader-config", "", "Primary OCR reader JSON file")
+}
+
 func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string, graph, semantic bool, overrides ...corpusIndexOptions) (map[string]any, error) {
 	var options corpusIndexOptions
 	if len(overrides) > 0 {
@@ -502,6 +512,14 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 	profile, err := processingProfile(options.Profile)
 	if err != nil {
 		return nil, err
+	}
+	if options.RecoveryModel != "" || options.ContentAware || options.Grounding || options.DetectorModel != "" {
+		if profile.Name != "pdf" || language == "" || !pinnedReader(options.RecoveryModel) {
+			return nil, fmt.Errorf("PDF routing requires the pdf profile, --reader-config and a pinned --recovery-model")
+		}
+		if options.DetectorModel != "" && !pinnedReader(options.DetectorModel) {
+			return nil, fmt.Errorf("--detector-model requires a pinned Antfly detector")
+		}
 	}
 	if profile.Name == "transcription" && language != "" {
 		return nil, fmt.Errorf("reader-config belongs to the pdf or images profile")
@@ -557,7 +575,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
 		if options.RecoveryModel != "" {
 			primary, _ := reader["model"].(string)
-			if profile.Name != "pdf" || reader["provider"] != "antfly" || !pinnedReader(primary) || !pinnedReader(options.RecoveryModel) {
+			if reader["provider"] != "antfly" || !pinnedReader(primary) {
 				return nil, fmt.Errorf("PDF recovery requires pinned Antfly primary and recovery readers")
 			}
 			ocr["recovery_model"] = options.RecoveryModel
@@ -918,10 +936,17 @@ func corpusLoadCmd(args []string) error {
 	embedderPath := flags.String("embedder-config", "", "Native embedder JSON including provider, model, project/location and dimension")
 	extractorModel := flags.String("artifact-extractor-model", DefaultAutographModel, "Registered inference model for relation extraction")
 	transcriberConfig := flags.String("transcriber-config", "", "Native STT JSON for the transcription profile (default: hosted Whisper-small)")
-	language := flags.String("reader-config", "", "Native OCR reader JSON file (lightonocr-reader.example.json for hosted inference); empty disables OCR")
+	var options corpusIndexOptions
+	language := options.bindReaderFlags(flags)
 	numShards := flags.Int("num-shards", 1, "Number of shards when creating the table")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("load accepts only named flags")
+	}
+	if (flagChanged(flags, "recovery-model") && options.RecoveryModel == "") || (flagChanged(flags, "detector-model") && options.DetectorModel == "") {
+		return fmt.Errorf("provide a pinned model for each selected PDF reader or detector")
 	}
 	if *substring && !*create {
 		return fmt.Errorf("--substring-index requires --create-table; use grepstein plan-search to preview an existing table")
@@ -967,7 +992,12 @@ func corpusLoadCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	indexes, err := corpusIndexes(*model, *extractorModel, *inference, *language, *graph, *semantic, corpusIndexOptions{Embedder: embedder, InferenceSecret: *inferenceSecret, SourceConnection: *sourceConnection, Profile: sourceConfig.Profile, TranscriberConfig: *transcriberConfig})
+	options.Embedder, options.InferenceSecret, options.SourceConnection = embedder, *inferenceSecret, *sourceConnection
+	options.Profile, options.TranscriberConfig = sourceConfig.Profile, *transcriberConfig
+	// Reconstruct the same producer on create, resume and append. A fresh
+	// grounded table can render detailed crops without a historical baseline.
+	options.RecoveryDetail = options.Grounding
+	indexes, err := corpusIndexes(*model, *extractorModel, *inference, *language, *graph, *semantic, options)
 	if err != nil {
 		return err
 	}

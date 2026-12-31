@@ -6782,7 +6782,7 @@ pub fn stageDeadVersionsAlloc(
 ) !void {
     if (versions.len == 0) return;
     const sorted = try a.dupe(u64, versions);
-    stable_sort.sort(u64, sorted, {}, std.sort.asc(u64));
+    stable_sort.ids(u64, sorted);
     var i: usize = 0;
     while (i < sorted.len) {
         const high: u32 = @intCast(sorted[i] >> 32);
