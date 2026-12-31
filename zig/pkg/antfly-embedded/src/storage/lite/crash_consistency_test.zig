@@ -1285,6 +1285,13 @@ fn runRedoIndexedCheckpointReclaim(allocator: Allocator, path: []const u8, io: s
     try file.checkpointRedoLog();
 }
 
+/// Fault injection after a successful rename logs one parent sync failure.
+/// Keep the original error so the sweep still checks its durable prefix.
+pub fn vacuumFailure(err: anyerror) anyerror {
+    if (err == error.OutcomeUnknown) @import("antfly_test_error_logs").expectErrorLogs(1);
+    return err;
+}
+
 /// Regression coverage for the vacuum redo-log-retention fix
 /// (`native.zig`'s `prepareVacuum`/`replaceWithPreparedGeneration`): a
 /// vacuum used to always rebuild a plain, non-redo compacted image,
@@ -1304,9 +1311,10 @@ fn runVacuumThenRedoWrites(allocator: Allocator, path: []const u8, io: std.Io, c
     try file.putDocument("seed", "seed-value");
     try file.commitTransaction();
 
+    try checkpoints.append(.{ .expectations = &.{} });
     var image = try file.prepareVacuum(null);
     defer image.deinit();
-    try file.publishVacuum(&image);
+    file.publishVacuum(&image) catch |err| return vacuumFailure(err);
 
     // First commit into the vacuumed generation's own, freshly reserved
     // (and, before this fix, never-reserved-at-all) log region.

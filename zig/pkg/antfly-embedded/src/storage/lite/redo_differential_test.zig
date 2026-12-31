@@ -965,13 +965,7 @@ fn makeCrashRunner(comptime use_redo_log: bool, comptime seed: u64, comptime ste
                     },
                     .vacuum => {
                         try checkpoints.append(.{ .expectations = &.{} });
-                        _ = file.vacuum() catch |err| {
-                            // Injecting a directory sync failure after the
-                            // rename logs once and surfaces the uncertain
-                            // durability outcome. Keep all other errors visible.
-                            if (err == error.OutcomeUnknown) @import("antfly_test_error_logs").expectErrorLogs(1);
-                            return err;
-                        };
+                        _ = file.vacuum() catch |err| return crash_consistency.vacuumFailure(err);
                     },
                     .reopen => {
                         try checkpoints.append(.{ .expectations = &.{} });
