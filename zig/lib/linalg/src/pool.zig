@@ -88,6 +88,10 @@ var pool_initialized: std.atomic.Value(bool) = .init(false);
 var pool_init_mutex: std.Io.Mutex = .init;
 
 pub inline fn cachedCpuCount() usize {
+    // Single-threaded and browser builds run every kernel batch on the
+    // caller; there is no CPU count to ask for (wasm32-freestanding has
+    // none) and no worker to give a share.
+    if (comptime builtin.single_threaded or builtin.cpu.arch.isWasm() or builtin.os.tag == .freestanding) return 1;
     const Once = struct {
         var value: std.atomic.Value(usize) = .{ .raw = 0 };
     };
