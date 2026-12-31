@@ -1104,6 +1104,47 @@ work or establish that every same-named function is identical. The profile
 workflow retains this report for all production owners. Native CPU observations
 do not lower the separately qualified GPU, Linux or cross-SDK reservations.
 
+#### Compare independent archives without linking a server
+
+The profile workflow also saves `archive-costs.json`. For a small local check,
+run this from `zig/` with the pinned Zig on each host. The table probe always
+uses stripped objects. Replace its build step and glob with matching production
+archives for owner measurements. Use only the libraries from the measured build.
+
+```sh
+set -eo pipefail
+mkdir -p .zig-cache
+for mode in debug fast; do
+  log=".zig-cache/tables-$mode.log"
+  python3 tools/run_bounded_zig_build.py -- build \
+    --build-file build_support/runtime_tables.build.zig archives \
+    --cache-dir "$PWD/.zig-cache" --prefix "$PWD/zig-out" \
+    -Doptimize="$mode" -Dshared=true --summary all 2>&1 | tee "$log"
+  python3 ../scripts/report_zig_archive_costs.py zig-out/lib/libtable-*.a \
+    --target "$(uname -sm)" --mode "$mode" --profile "zig$(zig version)-native-strip-shared" \
+    --summary "$log" --output ".zig-cache/tables-$mode.json"
+done
+```
+
+Save each baseline before rerunning. Add `--baseline path/to/before.json` to
+compare the same host, toolchain, features, mode and owner set. The report
+records deltas and exits unsuccessfully for any unit exceeding its budget.
+Defaults allow zero growth in archive or attributed code bytes and 20% growth
+in time or RSS. Override them with `--size-growth`, `--time-growth` and
+`--rss-growth` in percent. Cached steps appear under `unmeasured`. Omit the
+summary on both runs for size-only comparisons. A measurement on just one side
+fails comparison. Pass `--memory build.memory.json` with the summary to include
+process samples. Suggested reservations use the larger peak plus 20%, rounded
+up to 256 bytes. Confirm with repeated native measurements before changing
+scheduler limits because compiler summaries round down and sampling misses spikes.
+
+The reader supports little-endian 64-bit Mach-O and ELF objects. It counts
+named code ranges, including Mach-O padding. Data-only units still contribute
+archive bytes. Repeated bytes include every occurrence matching another unit
+before relocation. Different references can have the same bytes. Family names
+and categories are hints for profiling and cannot attribute inlined safety
+checks or predict linked savings.
+
 Backend exclusion must cover implementation owners, including cleanup, runtime
 backend dispatch and shared dry-run entry points. A runtime null check in cleanup
 still instantiates the disabled backend's destructor; a CLI-only capability

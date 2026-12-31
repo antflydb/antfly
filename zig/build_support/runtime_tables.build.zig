@@ -24,6 +24,7 @@ pub fn build(b: *std.Build) void {
     const llvm: ?bool = if (target.result.os.tag == .linux) true else null;
     const exe = b.addExecutable(.{ .name = "table-probe", .root_module = root, .use_llvm = llvm, .use_lld = llvm });
     const grapheme = b.createModule(.{ .root_source_file = b.path("../lib/tokenizer/src/grapheme.zig") });
+    const archives = b.step("archives", "Install the static libraries for cost comparisons");
     inline for (0..5) |id| {
         const options = b.addOptions();
         options.addOption(usize, "id", id);
@@ -31,11 +32,15 @@ pub fn build(b: *std.Build) void {
         const unit = b.createModule(.{ .root_source_file = b.path("../lib/runtime_tables_probe.zig"), .target = target, .optimize = mode, .pic = true, .strip = true });
         unit.addOptions("options", options);
         unit.addImport("antfly_grapheme", grapheme);
-        root.linkLibrary(b.addLibrary(.{ .name = b.fmt("table-user-{d}", .{id}), .linkage = .static, .use_llvm = llvm, .root_module = unit }));
+        const library = b.addLibrary(.{ .name = b.fmt("table-user-{d}", .{id}), .linkage = .static, .use_llvm = llvm, .root_module = unit });
+        root.linkLibrary(library);
+        archives.dependOn(&b.addInstallArtifact(library, .{}).step);
     }
     if (shared) {
         const owner = b.createModule(.{ .root_source_file = b.path("../lib/runtime_tables_owner.zig"), .target = target, .optimize = mode, .pic = true, .strip = true });
-        root.linkLibrary(b.addLibrary(.{ .name = "table-owner", .linkage = .static, .use_llvm = llvm, .root_module = owner }));
+        const library = b.addLibrary(.{ .name = "table-owner", .linkage = .static, .use_llvm = llvm, .root_module = owner });
+        root.linkLibrary(library);
+        archives.dependOn(&b.addInstallArtifact(library, .{}).step);
     }
     b.installArtifact(exe);
 }
