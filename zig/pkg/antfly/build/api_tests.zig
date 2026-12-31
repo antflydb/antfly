@@ -1333,6 +1333,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "internal transaction HTTP responses prove not-proposed only before decision",
             "source owner visibility wait bounds descriptor acquisition",
+            "owner descriptor admission verifies installed timelines",
             "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
             "retained read client search cohort bounds completed prefix refresh to one Raft mount",
             "retained read client search cohort keeps one pin when its completed prefix advances",

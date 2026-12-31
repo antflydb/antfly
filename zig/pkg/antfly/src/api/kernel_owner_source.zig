@@ -12843,17 +12843,30 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
         };
 
-        /// The receipt is already committed. Recovery or replay can briefly
-        /// own apply exclusive while the read-only verifier probes its latch.
-        /// Drop the lease before yielding and revalidate the same descriptor,
-        /// entry and range on every attempt. Never retry a failed proof.
+        const SuccessorProbe = struct {
+            parents: []const visibility.Progress,
+            receiver: visibility.Receiver,
+
+            fn verify(cut: SuccessorProbe, timeline: anytype, entry: visibility.Entry, bounds: [32]u8) !void {
+                try timeline.checkOrderedTimelineSuccessor(entry, bounds, cut.parents, cut.receiver);
+            }
+        };
+
         fn verifyInstalled(verifier: anytype, entry: visibility.Entry, bounds: [32]u8, cut: InstalledCut) !visibility.InstalledBaseline {
+            return verifyReady(visibility.InstalledBaseline, verifier, entry, bounds, cut);
+        }
+
+        /// Both the abort-only successor probe and the committed receipt
+        /// check compete with recovery for the apply lock. Release the lease
+        /// before yielding and revalidate the exact descriptor and entry.
+        /// No submission happens here. A changed proof fails immediately.
+        fn verifyReady(comptime Result: type, verifier: anytype, entry: visibility.Entry, bounds: [32]u8, cut: anytype) !Result {
             const controls = verifier.readControls();
             const budget = verifier.budget;
             var delay: u64 = std.time.ns_per_ms;
             while (true) {
                 try controls.check();
-                const result: ?visibility.InstalledBaseline = probe: {
+                const result: ?Result = probe: {
                     var held = try verifier.acquireOwner();
                     defer held.deinit();
                     const timeline = try held.owner().timelineOwner(verifier.table, verifier.group);
@@ -12876,11 +12889,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         pub fn checkOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !void {
-            var held = try self.acquireOwner();
-            defer held.deinit();
-            const timeline = try held.owner().timelineOwner(self.table, self.group);
-            try timeline.checkOrderedTimelineSuccessor(entry, bounds, parents, receiver);
-            try self.readControls().check();
+            return verifyReady(void, self, entry, bounds, SuccessorProbe{ .parents = parents, .receiver = receiver });
         }
 
         pub fn verifyOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
@@ -22341,6 +22350,12 @@ test "owner descriptor admission verifies installed timelines without holding a 
             try std.testing.expectEqualDeep(@as([]const V.Progress, &.{self.expected.progress}), parents);
             return self.verify(installed, range);
         }
+        fn checkOrderedTimelineSuccessor(self: *Self, installed: V.Entry, range: [32]u8, parents: []const V.Progress, receiver: V.Receiver) !void {
+            try std.testing.expect(receiver == .retained and receiver.retained == 0);
+            try std.testing.expectEqualDeep(@as([]const V.Progress, &.{self.expected.progress}), parents);
+            _ = try self.verify(installed, range);
+        }
+
         fn verify(self: *Self, installed: V.Entry, range: [32]u8) !V.InstalledBaseline {
             try std.testing.expectEqualDeep(self.entry, installed);
             try std.testing.expectEqualDeep(self.bounds, range);
@@ -22354,39 +22369,44 @@ test "owner descriptor admission verifies installed timelines without holding a 
     const entry: V.Entry = .{ .owner = .{ .lineage = @splat(4), .incarnation = binding.domain().? }, .term = 1, .index = 2, .predecessor = 0 };
     const instant = Time.tick(4);
     const expected: V.InstalledBaseline = .{ .binding = binding, .progress = .{ .owner = entry.owner, .position = .{ .term = entry.term, .index = entry.index }, .last = instant, .closed = instant } };
-    for ([_]Scenario{ .baseline, .successor, .changed, .missing, .expired, .busy, .canceled, .unbounded }) |mode| {
-        var canceled = std.atomic.Value(bool).init(false);
-        var clock: PublicationWaitTest = .{ .cancel = if (mode == .canceled) &canceled else null };
-        var vtable: std.Io.VTable = undefined;
-        var fixture: Fixture = .{
-            .budget = .initIo(if (mode == .unbounded) null else 2 * std.time.ns_per_ms, clock.io(&vtable)),
-            .clock = &clock,
-            .mode = mode,
-            .entry = entry,
-            .expected = expected,
-        };
-        fixture.budget.cancellation = .fromAtomic(&canceled);
-        const cut: Verifier.InstalledCut = if (mode == .successor)
-            .{ .successor = .{ .parents = &.{expected.progress}, .receiver = .{ .retained = 0 } } }
-        else
-            .{ .baseline = instant };
-        const result = Verifier.verifyInstalled(&fixture, entry, fixture.bounds, cut);
-        switch (mode) {
-            .baseline, .successor => try std.testing.expectEqualDeep(expected, try result),
-            .changed => try std.testing.expectError(error.InvalidTimelineOwner, result),
-            .missing => try std.testing.expectError(error.MissingTimelineBaseline, result),
-            .expired => try std.testing.expectError(error.Timeout, result),
-            .busy, .unbounded => try std.testing.expectError(error.RaftApplyWriterUnavailable, result),
-            .canceled => try std.testing.expectError(error.Cancelled, result),
+    inline for (.{ false, true }) |preflight| {
+        for ([_]Scenario{ .baseline, .successor, .changed, .missing, .expired, .busy, .canceled, .unbounded }) |mode| {
+            var canceled = std.atomic.Value(bool).init(false);
+            var clock: PublicationWaitTest = .{ .cancel = if (mode == .canceled) &canceled else null };
+            var vtable: std.Io.VTable = undefined;
+            var fixture: Fixture = .{
+                .budget = .initIo(if (mode == .unbounded) null else 2 * std.time.ns_per_ms, clock.io(&vtable)),
+                .clock = &clock,
+                .mode = mode,
+                .entry = entry,
+                .expected = expected,
+            };
+            fixture.budget.cancellation = .fromAtomic(&canceled);
+            const cut: Verifier.InstalledCut = if (mode == .successor)
+                .{ .successor = .{ .parents = &.{expected.progress}, .receiver = .{ .retained = 0 } } }
+            else
+                .{ .baseline = instant };
+            const result = if (preflight)
+                Verifier.verifyReady(void, &fixture, entry, fixture.bounds, Verifier.SuccessorProbe{ .parents = &.{expected.progress}, .receiver = .{ .retained = 0 } })
+            else
+                Verifier.verifyInstalled(&fixture, entry, fixture.bounds, cut);
+            switch (mode) {
+                .baseline, .successor => if (preflight) try result else try std.testing.expectEqualDeep(expected, try result),
+                .changed => try std.testing.expectError(error.InvalidTimelineOwner, result),
+                .missing => try std.testing.expectError(error.MissingTimelineBaseline, result),
+                .expired => try std.testing.expectError(error.Timeout, result),
+                .busy, .unbounded => try std.testing.expectError(error.RaftApplyWriterUnavailable, result),
+                .canceled => try std.testing.expectError(error.Cancelled, result),
+            }
+            const waits: usize = switch (mode) {
+                .expired, .missing, .unbounded => 0,
+                else => 1,
+            };
+            try std.testing.expectEqual(waits, clock.sleeps);
+            try std.testing.expectEqual(@as(usize, if (mode == .canceled) 1 else waits + 1), fixture.attempts);
+            try std.testing.expectEqual(fixture.attempts - @as(usize, @intFromBool(mode == .changed)), fixture.releases);
+            try std.testing.expect(!fixture.slept_with_lease);
         }
-        const waits: usize = switch (mode) {
-            .expired, .missing, .unbounded => 0,
-            else => 1,
-        };
-        try std.testing.expectEqual(waits, clock.sleeps);
-        try std.testing.expectEqual(@as(usize, if (mode == .canceled) 1 else waits + 1), fixture.attempts);
-        try std.testing.expectEqual(fixture.attempts - @as(usize, @intFromBool(mode == .changed)), fixture.releases);
-        try std.testing.expect(!fixture.slept_with_lease);
     }
 }
 
