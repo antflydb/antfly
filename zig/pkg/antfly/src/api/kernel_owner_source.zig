@@ -12396,6 +12396,80 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.applyNativeRestoreControl(alloc, group, table, expected, .{ .fence = fence, .action = if (cancel) .cancel else .begin }, context);
     }
 
+    pub fn applyNativeGenerationDonor(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group: u64,
+        table: []const u8,
+        expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor,
+        command: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Command,
+        context: request_operation.RequestContext,
+    ) !void {
+        if (command.fence.role != .rewrite_source or command.fence.owner_group_id != group) return error.RestoreStagingScopeChanged;
+        try @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.validateTimelineTopologyBatch(db_types.BatchRequest{ .relational_topology = command });
+        try self.applyNativeRestoreControl(alloc, group, table, expected, command, context);
+    }
+
+    /// Keep the hidden image pinned from the identity check through the
+    /// receipt read. Reopening by name after cutover could select a newer
+    /// generation and turn a lost response into a second installation.
+    pub fn nativeGenerationTarget(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor,
+        plan_id: [16]u8,
+        fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence,
+        mapped: @import("../metadata/restore_staging.zig").MappedEmptyGenerationHandoff,
+        install: bool,
+        context: request_operation.RequestContext,
+    ) !void {
+        const normalized = try platformDeadlineContext(context);
+        if (fence.role != .rewrite_destination) return error.RestoreStagingScopeChanged;
+        var opts: db_types.LookupOptions = .{
+            .relational_topology_json = "{\"mode\":\"generation_handoff_identity\"}",
+            .restore_staging_scope = mapped.command.scope,
+            .restore_staging_plan_id = plan_id,
+            .execution_deadline_ns = normalized.deadline_ns,
+            .cancellation = normalized.cancellation,
+        };
+        var lease = try self.acquireRestoreReadLease(alloc, fence.owner_group_id, table, "", opts, null);
+        defer lease.deinit();
+        const descriptor = lease.entry.sql_persistence orelse return error.SqlRelationOwnerChanged;
+        if (!descriptor.eql(expected)) return error.SqlRelationOwnerChanged;
+        const encoded = try table_reads.encodeStorageKernelLookupRequest(alloc, "", opts);
+        defer alloc.free(encoded);
+        var identity = try lease.owner().lookupJson(table, encoded);
+        defer identity.deinit();
+        const parsed = try record_json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, alloc, identity.bytes(), .{});
+        if (!parsed.namespace.eql(fence.namespace)) return error.RestoreStagingScopeChanged;
+        if (parsed.generation_handoff_receipt_authority != .native) {
+            if (install) return error.UnsupportedEmptyGenerationRecoveryAuthority;
+            return error.UnsupportedEmptyGenerationAuthority;
+        }
+        if (!install) return;
+
+        const body = try table_writes.encodeStorageKernelBatchRequest(alloc, .{
+            .restore_staging_scope = mapped.command.scope,
+            .restore_staging_plan_id = plan_id,
+            .relational_topology = .{ .action = .install_generation_handoff, .fence = fence, .generation_handoff_install = mapped.command },
+        });
+        defer alloc.free(body);
+        try normalized.ensureActive();
+        if (self.replication_write_gate) |gate| try gate.check();
+        var result = try lease.owner().batchJson(table, body);
+        defer result.deinit();
+        opts.relational_topology_json = "{\"mode\":\"generation_handoff_install\"}";
+        const query = try table_reads.encodeStorageKernelLookupRequest(alloc, "", opts);
+        defer alloc.free(query);
+        var stored = try lease.owner().lookupJson(table, query);
+        defer stored.deinit();
+        const Receipt = @import("antfly_local_sources").storage_db_restore_staging_contract.GenerationAdmissionReceipt;
+        const installed = (try record_json.parseFromSliceLeaky(?Receipt, alloc, stored.bytes(), .{})) orelse return error.RestoreValidationPending;
+        if (installed.native_position == null) return error.RestoreSourceProofMissing;
+        _ = try mapped.requireReceipt(fence.namespace, installed);
+    }
+
     fn applyNativeRestoreControl(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, command: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Command, context: request_operation.RequestContext) !void {
         const normalized = try platformDeadlineContext(context);
         if (self.replication_write_gate) |gate| try gate.check();
@@ -16471,7 +16545,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return error.SqlRelationOwnerChanged;
     }
 
-    fn lookupRestoreStaging(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, key: []const u8, opts: db_types.LookupOptions, fence: ?metadata_api.CatalogRouteFence) !?table_read_source.LookupResponse {
+    fn acquireRestoreReadLease(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, key: []const u8, opts: db_types.LookupOptions, fence: ?metadata_api.CatalogRouteFence) !Lease {
         const scope = opts.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
         const handoff_identity = std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}");
         const handoff_receipt = handoff_identity or std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}");
@@ -16510,7 +16584,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         });
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         defer alloc.free(path);
-        var lease = try self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, controls);
+        return self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, controls);
+    }
+
+    fn lookupRestoreStaging(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, key: []const u8, opts: db_types.LookupOptions, fence: ?metadata_api.CatalogRouteFence) !?table_read_source.LookupResponse {
+        var lease = try self.acquireRestoreReadLease(alloc, group_id, table_name, key, opts, fence);
         defer lease.deinit();
         const encoded = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
         defer alloc.free(encoded);

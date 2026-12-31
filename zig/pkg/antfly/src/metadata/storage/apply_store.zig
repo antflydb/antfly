@@ -59451,12 +59451,10 @@ pub const ApplyStore = struct {
     /// tombstone jointly bind plan, group, and node; no whole-plan decode or
     /// retained-history scan is needed for each owner progress poll.
     /// Replicated predecessors use the ordinary topology batch route. A live
-    /// native UNLOGGED predecessor can request only its exact schema-only
-    /// overwrite control while the old table is reserved for cutover or
-    /// cancellation. An unchanged external FK parent may request its
-    /// exact owner group while it still has a live placement. That scope is
-    /// intentionally not kept after placement removal, unlike a new target's
-    /// historical placement grant needed for terminal status reads.
+    /// native predecessor can request only its exact overwrite or generation
+    /// handoff control while both images are reserved. An unchanged FK
+    /// parent may request its exact owner group only while its placement is
+    /// live. New targets retain a historical grant for terminal status reads.
     pub fn restoreStagingAuthorityAllowed(self: *ApplyStore, alloc: std.mem.Allocator, metadata_group_id: u64, id: restore_staging.Id, node_id: u64, owner_group: ?u64) !bool {
         if (node_id == 0) return false;
         var txn = try self.store.beginReadTxn();
@@ -59469,7 +59467,7 @@ pub const ApplyStore = struct {
             const reservation = (try stagingGet(&txn, try restore_staging.identityKey(&key, metadata_group_id, .group, requested_group))) orelse
                 (try stagingGet(&txn, try restore_staging.identityKey(&key, metadata_group_id, .parent_group, requested_group)));
             if (reservation == null or !std.mem.eql(u8, reservation.?, &id))
-                return self.nativeSnapshotPredecessorAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, requested_group);
+                return self.nativePredecessorAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, requested_group);
         }
         if (try self.restoreStagingRaftAuthorityAllowedTxn(&txn, metadata_group_id, id, node_id, owner_group)) return true;
         if (owner_group) |group| {
@@ -59478,7 +59476,7 @@ pub const ApplyStore = struct {
         return self.restoreStagingNativeAuthorityAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, owner_group);
     }
 
-    fn nativeSnapshotPredecessorAllowedTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, id: restore_staging.Id, node: u64, requested: u64) !bool {
+    fn nativePredecessorAllowedTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, id: restore_staging.Id, node: u64, requested: u64) !bool {
         var key: [320]u8 = undefined;
         const bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, group, requested))) orelse return false;
         const range = try decodeRangeRecord(alloc, bytes);
@@ -59493,16 +59491,24 @@ pub const ApplyStore = struct {
         const a = arena.allocator();
         const raw_progress = (try stagingGet(txn, try restore_staging.progressKey(&key, group, id))) orelse return false;
         const progress = try std.json.parseFromSliceLeaky(restore_staging.Progress, a, raw_progress, .{});
-        if (progress.revision == 0 or (progress.state != .cutover and progress.state != .canceling)) return false;
+        if (progress.revision == 0 or (progress.state != .validating and progress.state != .cutover and progress.state != .canceling)) return false;
         const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, id))) orelse return false;
         if (raw.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreStaging;
         const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
         if (!std.meta.eql(job.plan.id, id)) return false;
         try job.validateRetained(a);
-        const old = (try job.plan.nativeSnapshotPredecessor(requested)) orelse return false;
+        const generation = job.plan.nativeGenerationPredecessor(requested);
+        const old = generation orelse blk: {
+            if (progress.state == .validating) return false;
+            break :blk (try job.plan.nativeSnapshotPredecessor(requested)) orelse return false;
+        };
+        const incarnation = if (generation != null)
+            job.plan.nativeGenerationIncarnation(group) orelse return false
+        else
+            job.plan.expected_incarnation orelse return false;
         const descriptor = old.table.sql_persistence.?;
         if (descriptor.owner_node_id != node or !metadata_table_manager.rangeRecordsEqual(old.range, range) or
-            !try metadataIncarnationMatchesTxn(txn, group, job.plan.expected_incarnation.?)) return false;
+            !try metadataIncarnationMatchesTxn(txn, group, incarnation)) return false;
         const next = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .table, old.target.table.table_id))) orelse return false;
         if (!std.mem.eql(u8, next, &id)) return false;
         const target_group = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .group, old.target.ranges[0].group_id))) orelse return false;
@@ -59516,6 +59522,7 @@ pub const ApplyStore = struct {
             boot.generation != image.boot_generation or boot.reporter_incarnation != image.reporter_incarnation or
             !std.meta.eql(boot.identity, image.identity) or !std.meta.eql(boot.instance, image.binding.native_instance) or
             !entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor)) return false;
+        if (generation != null and !std.meta.eql(boot.instance, old.target.table.sql_persistence.?.generation_instance)) return false;
         return image.binding.table_id == range.table_id and image.binding.shard_id == metadata_table_manager.rangeDocIdentityShardId(range) and
             image.binding.range_id == metadata_table_manager.rangeDocIdentityRangeId(range);
     }
@@ -115749,7 +115756,7 @@ fn exerciseNativeSnapshotPredecessor(a: std.mem.Allocator, store: *ApplyStore, g
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
             try txn.put(try restore_staging.identityKey(&key, group, .group, 44), &previous);
-            try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+            try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
         }
         try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, 2, request.owner_group));
         try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, request.node_id, null));
@@ -115784,13 +115791,13 @@ fn exerciseNativeSnapshotPredecessor(a: std.mem.Allocator, store: *ApplyStore, g
         var txn = try store.store.beginWriteTxn();
         defer txn.abort();
         try txn.put(try restore_staging.jobKey(&key, group, plan.id), "malformed");
-        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
         try txn.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Progress{ .state = .cutover }, .{}));
         try txn.put(try restore_staging.identityKey(&key, group, .old_table, table.table_id), &previous);
-        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
         try txn.put(try restore_staging.identityKey(&key, group, .old_table, table.table_id), &plan.id);
         try txn.delete(try rangeKeyForGroup(&key, group, range.group_id));
-        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
     }
 }
 

@@ -30818,12 +30818,51 @@ pub const DataServer = struct {
         };
     }
 
+    fn nativeGenerationControl(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        group_id: u64,
+        input: antfly.public_api.restore_parent_activation.Request,
+        context: antfly.public_api.operation.RequestContext,
+    ) !antfly.public_api.restore_parent_activation.Response {
+        const staging = @import("../metadata/restore_staging.zig");
+        const descriptor = input.native_owner orelse return error.RestoreStagingScopeChanged;
+        const action = input.generation_control orelse return error.RestoreStagingScopeChanged;
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        if (registration.node_id != descriptor.owner_node_id or registration.store_id != descriptor.owner_store_id)
+            return error.SqlRelationOwnerChanged;
+
+        const request: staging.AuthorityRequest = .{ .node_id = registration.node_id, .plan_id = input.plan_id, .include_plan = true, .owner_group = group_id };
+        var authority = try self.status_source.getRestoreStagingAuthority(alloc, request, context);
+        defer authority.deinit(alloc);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var job = try authority.nativeGenerationControl(a, request, table_name, descriptor, input.fence, action);
+        defer job.deinit();
+        try context.ensureActive();
+        const source = try self.ensureKernelOwnerSource();
+        if (action.donor()) |step| {
+            const donor = staging.RewriteDonorAuthority;
+            const command = try donor.generationCommand(a, job.value, input.fence, step);
+            const digest = try donor.controlDigest(a, command);
+            try source.applyNativeGenerationDonor(a, group_id, table_name, descriptor, command, context);
+            return .{ .receipt = digest };
+        }
+        const mapped = (try staging.mappedEmptyGenerationHandoffForGroup(a, job.value.plan, job.value.plan_digest, group_id)) orelse
+            return error.RestoreSourceProofMissing;
+        try source.nativeGenerationTarget(a, table_name, descriptor, input.plan_id, input.fence, mapped, action == .install, context);
+        return .{ .receipt = if (action == .install) mapped.expected_receipt_digest else job.value.plan_digest };
+    }
+
     fn restoreParentActivationControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, input: antfly.public_api.restore_parent_activation.Request, context: antfly.public_api.operation.RequestContext) !antfly.public_api.restore_parent_activation.Response {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const staging = @import("../metadata/restore_staging.zig");
         const retirement = @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement;
         try context.ensureActive();
         try input.validate(group_id);
+        if (input.generation_control != null) return self.nativeGenerationControl(alloc, table_name, group_id, input, context);
         const native = if (input.native_owner) |descriptor| blk: {
             const source = try self.ensureKernelOwnerSource();
             const proof = (try source.nativeGroupProofAtRoot(alloc, group_id, table_name, context)) orelse return error.SqlRelationOwnerChanged;
