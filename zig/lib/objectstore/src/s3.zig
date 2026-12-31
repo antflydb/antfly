@@ -2448,7 +2448,28 @@ fn unexpectedStatusError(status: u16) anyerror {
     };
 }
 
-fn parseListResponse(alloc: Allocator, xml: []const u8) !types.ListResult {
+// A 200 status alone does not prove this is a listing. In particular,
+// treating an encoded or truncated body as the last page hides backups.
+fn listBucketBody(response: []const u8) ![]const u8 {
+    var xml = std.mem.trim(u8, response, &std.ascii.whitespace);
+    if (std.mem.startsWith(u8, xml, "\xef\xbb\xbf")) xml = std.mem.trimStart(u8, xml[3..], &std.ascii.whitespace);
+    if (xml.len > 5 and std.mem.startsWith(u8, xml, "<?xml") and std.ascii.isWhitespace(xml[5])) {
+        const end = std.mem.indexOf(u8, xml, "?>") orelse return error.InvalidListResponse;
+        xml = std.mem.trimStart(u8, xml[end + 2 ..], &std.ascii.whitespace);
+    }
+    const root = "<ListBucketResult";
+    const close = "</ListBucketResult>";
+    if (!std.mem.startsWith(u8, xml, root) or !std.mem.endsWith(u8, xml, close))
+        return error.InvalidListResponse;
+    const element = xml[root.len .. xml.len - close.len];
+    if (element.len == 0 or (element[0] != '>' and !std.ascii.isWhitespace(element[0])))
+        return error.InvalidListResponse;
+    const start = std.mem.indexOfScalar(u8, element, '>') orelse return error.InvalidListResponse;
+    return element[start + 1 ..];
+}
+
+fn parseListResponse(alloc: Allocator, response: []const u8) !types.ListResult {
+    const xml = try listBucketBody(response);
     var entries = std.ArrayListUnmanaged(types.ListEntry).empty;
     errdefer {
         for (entries.items) |*entry| entry.deinit(alloc);
@@ -2509,7 +2530,16 @@ fn parseListResponse(alloc: Allocator, xml: []const u8) !types.ListResult {
         for (owned_prefixes) |prefix| alloc.free(prefix);
         alloc.free(owned_prefixes);
     }
-    const next_token = try optionalTagAlloc(alloc, xml, "NextContinuationToken");
+    const next_token = if (findBlock(xml, "NextContinuationToken", 0) != null)
+        try decodeXmlAlloc(alloc, xml, "NextContinuationToken")
+    else
+        null;
+    errdefer if (next_token) |token| alloc.free(token);
+    if (next_token) |token| if (token.len == 0) return error.InvalidListResponse;
+    if (findBlock(xml, "IsTruncated", 0)) |flag| {
+        const expected = if (next_token == null) "false" else "true";
+        if (!std.mem.eql(u8, flag.inner, expected)) return error.InvalidListResponse;
+    }
     return .{
         .entries = owned_entries,
         .common_prefixes = owned_prefixes,
@@ -2797,6 +2827,44 @@ test "s3 GET signing ownership survives every allocation failure" {
         }.run,
         .{},
     );
+}
+
+test "s3 list parser rejects unreadable and incomplete successful replies" {
+    const alloc = std.testing.allocator;
+    // A proxy that strips Content-Encoding can leave a gzip body behind.
+    // Returning an empty list would hide backups during cold recovery.
+    for ([_][]const u8{
+        "",
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00",
+        "<Error><Code>InternalError</Code></Error>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated>",
+        "<ListBucketResults></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>x</NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>invalid</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+    }) |body| try std.testing.expectError(error.InvalidListResponse, parseListResponse(alloc, body));
+
+    var empty = try parseListResponse(alloc,
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+        \\  <IsTruncated>false</IsTruncated>
+        \\</ListBucketResult>
+        \\
+    );
+    defer empty.deinit(alloc);
+    try std.testing.expectEqual(0, empty.entries.len);
+    try std.testing.expectEqual(0, empty.common_prefixes.len);
+    try std.testing.expect(empty.next_continuation_token == null);
+
+    var page = try parseListResponse(alloc,
+        \\<ListBucketResult>
+        \\  <IsTruncated>true</IsTruncated>
+        \\  <NextContinuationToken>two&amp;more</NextContinuationToken>
+        \\</ListBucketResult>
+    );
+    defer page.deinit(alloc);
+    try std.testing.expectEqualStrings("two&more", page.next_continuation_token.?);
 }
 
 test "s3 list parser extracts entries and prefixes" {

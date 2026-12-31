@@ -15,6 +15,7 @@
 
 """Interrupt real conditional S3 writes at the public backup boundary."""
 
+import gzip
 import http.client
 import json
 import os
@@ -97,10 +98,12 @@ def test_publication_proxy_propagates_handler_assertions():
 
 # Retain the object metadata consumed by the S3 transport, including
 # Content-Length on HEAD, server time for lease decisions and opaque ETags.
+# http.client removes chunk framing but leaves compressed list bodies intact.
 _PUBLICATION_HEADERS = {
     name.lower(): name
     for name in (
         "Content-Length",
+        "Content-Encoding",
         "Content-Range",
         "Content-Type",
         "Date",
@@ -144,12 +147,17 @@ def _publication_headers(headers):
 
 
 def test_publication_proxy_preserves_only_single_line_object_metadata():
-    selected = [("etag", '"part-1"'), ("Content-Length", "23")]
+    selected = [
+        ("etag", '"part-1"'),
+        ("Content-Length", "23"),
+        ("content-encoding", "gzip"),
+    ]
     assert _publication_headers(
         [*selected, ("Transfer-Encoding", "chunked"), ("X-Other", "unrelated")]
-    ) == {"ETag": '"part-1"', "Content-Length": "23"}
+    ) == {"ETag": '"part-1"', "Content-Length": "23", "Content-Encoding": "gzip"}
     for invalid in (
         [*selected, ("ETag", '"part-2"')],
+        [*selected, ("Content-Encoding", "deflate")],
         [("ETag", "one\rtwo")],
         [("ETag", "one\ntwo")],
         [("Content-Length", "unknown")],
@@ -254,7 +262,14 @@ def _seed_cleanup_fence(endpoint, location, tmp_path, owner):
 
 
 @pytest.fixture
-def lost_publication_reply(monkeypatch, request, publication_endpoint, tmp_path):
+def strip_listing_encoding():
+    return threading.Event()
+
+
+@pytest.fixture
+def lost_publication_reply(
+    monkeypatch, request, publication_endpoint, tmp_path, strip_listing_encoding
+):
     target = request.param
     location = _remote_backup_location("s3")
     endpoint = urlsplit(publication_endpoint)
@@ -346,6 +361,21 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint, tmp_path)
                 upstream.request(self.command, self.path, body, dict(self.headers))
                 response = upstream.getresponse()
                 payload = response.read()
+                if (
+                    strip_listing_encoding.is_set()
+                    and self.command == "GET"
+                    and "list-type=2" in self.path
+                ):
+                    # Reproduce a proxy losing Content-Encoding even when
+                    # this MinIO build sends small lists uncompressed.
+                    assert response.status == 200
+                    if response.getheader("Content-Encoding") != "gzip":
+                        payload = gzip.compress(payload)
+                    strip_listing_encoding.clear()
+                    _send_publication_reply(
+                        self, 200, [("Content-Length", str(len(payload)))], payload
+                    )
+                    return
                 if cleanup:
                     if lost.is_set():
                         assert recovered.is_set() and response.status == 200
@@ -479,7 +509,10 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
     indirect=True,
 )
 def test_distributed_s3_publication_after_cold_catalog(
-    lost_publication_reply, three_by_three_backup_cluster, backup_format
+    lost_publication_reply,
+    three_by_three_backup_cluster,
+    backup_format,
+    strip_listing_encoding,
 ):
     location, lost, decision, observed, target, recovered = lost_publication_reply
     cluster = three_by_three_backup_cluster
@@ -573,6 +606,14 @@ def test_distributed_s3_publication_after_cold_catalog(
             assert not observed
             assert decision and decision[0][0]
             assert json.loads(decision[0][1])["backup_id"] == "next"
+        if target == "aggregate":
+            # Losing the response metadata must not make both backups
+            # disappear. Retry the read through the intact proxy below.
+            strip_listing_encoding.set()
+            broken = session.get(f"{gateway}/backups", params=repository, timeout=30)
+            assert broken.status_code == 500, broken.text
+            assert broken.text == "backup list failed"
+            assert not strip_listing_encoding.is_set()
         listing = session.get(f"{gateway}/backups", params=repository, timeout=30)
         entries = backups._check_response(listing)["backups"]
         expected = ["interrupted", "next"] if authorized else ["next"]
