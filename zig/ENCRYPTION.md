@@ -3530,9 +3530,24 @@ recover either AFSE version using the recorded wrapping key.
 [AWS KMS symmetric key specifications](https://docs.aws.amazon.com/kms/latest/developerguide/symm-asymm-choose-key-spec.html)
 
 Grant `kms:Encrypt` for wrapping and `kms:Decrypt` for unwrapping on the
-specific keys needed by each operation. To rotate, supply the new ARN in a
-new keyring to `rewrap` or `rekey` and verify that the recovery identity can
-open the resulting file. Retained originals still need the previous key.
+specific keys needed by each operation. An initial export can use a
+wrap-only identity. For `backup rewrap` and `backup rekey`, grant the
+rotation worker decrypt access to the source and both encrypt and
+decrypt access to the replacement. Supply the new ARN in a new keyring.
+The worker reopens the issued envelope once and checks the exact data
+key and wrapping reference before copying frames. Independently verify
+that the recovery identity can open the resulting file. Retained
+originals still need the previous key.
+
+`backup encrypt`, `backup rewrap` and `backup rekey` accept an optional
+`--deadline-ms MS` with a positive decimal millisecond count. One
+monotonic budget covers input inspection, streaming and private file
+sync. Expiration is cooperative. An in-flight provider or filesystem
+operation can return after the deadline. If a checkpoint detects
+expiration before publication, the CLI discards its staging file.
+Retry against the same immutable input with `--source-sha256`. The CLI
+starts a fresh stream. After an uncertain publication outcome, inspect
+the destination before retrying.
 Archive verification with a KMS key requires KMS connectivity. For
 disconnected recovery, retain a separately verified copy wrapped to a local
 hex-key entry. Upgrade readers and recovery tools before
