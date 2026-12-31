@@ -23165,3 +23165,116 @@ re-run here). Peak RSS unchanged (E2B 2.7 GB, E4B 3.2 GB).
 - Flash as Whisper's default encoder attention (equal speed, identical
   transcripts; held with the flip).
 - O(1) pin membership (pinning scans the weight map at record time).
+
+## Whisper encoder on plans only: one Q/K/V staging, CUDA flip, 2026-12-31
+
+Branch `plan-2106-whisper-qkv` (plan-2106 3f1746c86f). Timings: glowworm
+GB10, ReleaseFast pruned dev CLIs (`-Ddev-architectures=whisper`),
+exclusive priority lane, quiet GPU and idle gate before every arm, arms
+interleaved in one session; stinkbug M4 Max for Metal and Native. Medians
+of passes 2 to 9, ms.
+
+### What failed, and the fix
+
+- **Verified cause of the large-v3-turbo gap.** The eager encoder projects
+  Q, K and V through the decoder slot route (`decoderRuntimeApplyLinearQkv`,
+  CUDA `reducedRowsLinearQkv`): the shared input is narrowed to F16 once and
+  read by three F16 GEMMs. The planned encoder hides regions, so it ran
+  `linear`, `linearNoBias` (K has no bias) and `linear`, each staging the
+  same 1,500 x d_model input again; `resident-linear-triple` only matches a
+  `linearTriple` node, which takes three biases. New test "CUDA planned
+  Whisper encoder stages each layer's Q/K/V input once and matches the eager
+  encoder bit for bit" (two layers, reduced policy): before the fix the
+  planned recording made 14 activation stagings against the eager forward's
+  10 (two extra per layer), after it 10 and 10, bits identical over a
+  recording and two replays. Two extra stagings of 7.7 MB per layer over 32
+  layers matched the measured +3 ms.
+- **Fix (plan side).** `ComputeBackend.linearQkv`: Q/K/V projections of one
+  input with an optional bias each, one recordable entry. CUDA implements it
+  with the slot route's arithmetic over plain weights (`reducedRowsQkv`,
+  shared with `reducedRowsLinearQkv`; declines before staging anywhere that
+  route declines); other backends fall back to the three projections the
+  encoder made before, so Metal's and Native's planned encoders record the
+  same calls as before.
+- **Decode "gap" was instrumentation.** Planned arms with
+  `ANTFLY_INFERENCE_PLAN_STATS=1` decoded 1.5 to 4 ms slower than eager
+  (small 10 s decode 88.4 against 86.8); the flag times every entry of the
+  planned decoder steps. Without it the planned arm decodes at 86.5 to 86.9.
+  The previous section's small-model numbers carry that cost.
+
+### CUDA: planned against eager
+
+Same binary (pre-flip, `--encoder eager|planned`), flash in the planned arm,
+plan stats off, two rounds (r1 / r2), ms (total):
+
+| Case | eager, cuDNN (non-plan) | planned, flash, replay |
+|---|---|---|
+| small 10 s | 108.1 / 107.1 | 108.1 / 107.6 |
+| small 60 s | 210.0 / 208.8 | 209.2 / 209.1 |
+| turbo 10 s | 153.3 / 153.3 | 153.5 / 153.7 |
+| turbo 60 s | 341.6 / 341.4 | 339.9 / 342.1 |
+
+After the flip, head binary's default route (planned, flash) against the
+pre-flip binary's eager encoder (cuDNN), whisper.cpp v1.9.6 CUDA `-fa`
+(total minus load) in the same session:
+
+| Case | eager, cuDNN (non-plan) | head default (plan) | whisper.cpp |
+|---|---|---|---|
+| small 10 s | 108.4 / 108.2 | 107.8 / 107.7 | 283 / 283 |
+| small 60 s | 209.5 / 210.0 | 210.4 / 209.2 | 1,000 / 1,030 |
+| turbo 10 s | 153.2 / 153.7 | 152.8 / 153.4 | 331 / 326 |
+| turbo 60 s | 339.6 / 340.8 | 341.7 / 342.5 | 1,217 / 1,209 |
+
+Turbo again, four interleaved rounds (orders rotated), all rounds' passes:
+
+| Case | eager, cuDNN | eager, flash | head default (plan) |
+|---|---|---|---|
+| turbo 10 s | 153.2 | 153.1 | 152.4 |
+| turbo 60 s | 339.0 | 338.9 | 337.6 |
+
+Transcripts identical across all arms. The planned encoder replays every
+request (`plan replay: 1 replays, 0 misses`); its host time is 0.1 ms
+against 1.8 ms eager. Peak RSS 0.62 GB in every arm; MemAvailable fell 1.5
+to 3.1 GB during each turbo run in all three arms alike (GB10 device memory
+is unified and `nvidia-smi` reports none per process). The planned arena for
+turbo is 61 MB.
+
+### Flip and deletion
+
+- `plannedWhisperEncoder` is the only encoder route on every backend; a
+  forward it cannot represent fails with `PlanUnsupportedOp`. Deleted: the
+  eager fallback, `WhisperEncoderRoute`, the dev CLI's `--encoder` arms, and
+  the encoder code only a raw backend reached: the Metal encoder frame,
+  dense-linear and host-norm scopes, `EncoderProfile`, encoder stream
+  layers, deferred encoder wait, model encoder slots
+  (`prepareModelEncoderSlots`; the planned Metal encoder was 52.3 / 247.3
+  ms with and without them), the half-precision FFN tiles, the slot-routed
+  Q/K/V and the slot-routed unfolded convolutions. Test "CUDA optional
+  convolution preflight ... composes the unfolded dense linear" no longer
+  counts slots.
+- Flash is CUDA Whisper's default encoder attention
+  (`ANTFLY_CUDA_WHISPER_CUDNN=1` restores cuDNN, which refuses a capture, so
+  the planned encoder would not replay).
+
+Metal and Native, base (plan-2106) against head, two rounds, ms (total /
+encoder), transcripts identical:
+
+| Case | base | head |
+|---|---|---|
+| Metal small 10 s | 252.1 / 52.2, 253.0 / 52.3 | 252.5 / 52.2, 252.5 / 52.3 |
+| Metal small 60 s | 358.9 / 52.4, 360.0 / 52.4 | 359.4 / 52.6, 360.2 / 52.4 |
+| Metal turbo 10 s | 342.2 / 247.5, 341.9 / 247.3 | 341.3 / 247.3, 342.1 / 247.4 |
+| Metal turbo 60 s | 464.7 / 247.3, 465.1 / 247.4 | 464.5 / 247.4, 465.5 / 247.4 |
+| Native small 10 s | 912.8 / 393.3, 908.6 / 393.3 | 908.7 / 393.5, 908.2 / 392.1 |
+| Native turbo 10 s | 2,516 / 2,064, 2,516 / 2,062 | 2,513 / 2,064, 2,518 / 2,065 |
+
+Peak RSS unchanged (Metal 1.27 / 1.92 GB, Native 1.21 / 5.08 GB).
+
+### Not done
+
+- The raw-backend encoder callers outside the session (`archDispatch`'s
+  host-output Whisper branch, `web/whisper_api.zig`) still call the same
+  forward on the backend directly; the forward itself no longer has
+  backend-specific branches.
+- `Config.half_precision_checkpoint` is parsed but no longer read.
+- O(1) pin membership (pinning scans the weight map at record time).
