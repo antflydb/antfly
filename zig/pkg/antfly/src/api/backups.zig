@@ -150,6 +150,7 @@ const current_go_backup_attempt_max_artifacts: usize = 1_000_000;
 const backup_list_max_pages: usize = 10_000;
 const table_backup_attempt_reservation_version: u32 = 1;
 const max_table_backup_attempt_reservation_bytes: usize = 4 * 1024;
+pub const backup_wal_budget_body = backup_contract.backup_wal_budget_body;
 pub const manifest_too_large_message = "backup manifest exceeds 16 MiB limit";
 pub const backup_decoder_unavailable_body =
     \\{"code":"backup_decoder_unavailable","error":"backup decoder unavailable","message":"Backup activation requires all voters to be reachable and support the required decoder. Check voter health and versions before retrying."}
