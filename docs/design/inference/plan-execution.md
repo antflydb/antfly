@@ -10196,15 +10196,21 @@ on the GB10 with an unsupported PTX toolchain, `--no-enable-prefix-caching`:
 with the cache on, a repeated request reads its prefix back and reports
 125 ms for 8 x 8k); PyTorch 2.14 BF16 (batch 8). Milliseconds.
 
-| Set | ours, before (no CUDA profile; then scalar attention) | ours now (plan = eager) | llama.cpp | vLLM | PyTorch |
-|---|---|---|---|---|---|
-| 1 x 128 | unsupported; 619 | 102 | 15.0 | 11.2 | 20.6 |
-| 8 x 128 | 4,846 | 724 | 110 | 39.4 | 82 |
-| 32 x 256 | 44,836 | 4,694 | 632 | 217 | 606 |
-| 8 x 1k | 85,933 | 3,622 | 330 | 184 | 568 |
-| 8 x 4k | - | 13,041 | 1,379 | 870 | 2,939 |
-| 8 x 8k | - | 24,994 | 3,599 | 2,472 | 15,689 (min) |
-| 1 x 8k | - | 3,048 | 455 | 314 | 1,261 |
+| Set | ours, before (no CUDA profile; then scalar attention) | ours, r8 (plan = eager) | ours, r11 (plan) | llama.cpp | vLLM | PyTorch |
+|---|---|---|---|---|---|---|
+| 1 x 128 | unsupported; 619 | 102 | 16.9 | 15.0 | 11.2 | 20.6 |
+| 8 x 128 | 4,846 | 724 | 94.8 | 110 | 39.4 | 82 |
+| 32 x 256 | 44,836 | 4,694 | 667 | 632 | 217 | 606 |
+| 8 x 1k | 85,933 | 3,622 | 554 | 330 | 184 | 568 |
+| 8 x 4k | - | 13,041 | 2,569 | 1,379 | 870 | 2,939 |
+| 8 x 8k | - | 24,994 | 4,082 | 3,599 | 2,472 | 15,689 (min) |
+| 1 x 8k | - | 3,048 | 493 | 455 | 314 | 1,261 |
+
+The r11 column (2026-12-30, same harness, peak RSS 0.58 GB) has the int8
+Q8_0 projections on the lib/tile `dense_q8_0_i8_projection` tiles over one
+packed weight copy, and every dense causal prefill on the PagedCausal
+tiles. Scores against torch FP32: max |Δ| 0.048 (llama.cpp Q8_0: 0.055).
+CUDA is still 1.6-3.1x behind vLLM above one short pair.
 
 Scores match Metal's and llama.cpp's (8 x 4k: 0.000447, 0.98593, 0.7938,
 0.5073, ...), planned and eager bit for bit. Each fix, at 8 x 1k: the D128
@@ -10216,21 +10222,196 @@ CUDA is 10-20x behind vLLM, the bar there. The per-kernel profile
 3072 -> 1024 projections have no packed tensor-core copy and run the SIMT
 tiled kernel.
 
+### Qwen3-VL-Reranker on CUDA and Metal, 2026-12-31
+
+`Qwen/Qwen3-VL-Reranker-2B-GGUF` (Q8_0 decoder and mmproj, converted with
+llama.cpp 1.2) loaded and scored on CUDA after b2d8a03f1b but was far off
+the bar: 8 x 1k text took 23.0 s warm (the 0.6B text model takes 0.55 s),
+one image (633 tokens) took 30 s per warm pass, eight images took 233 s,
+and the process held 9.1 GB RSS for a 1.8 GB checkpoint.
+
+#### Causes and fixes
+
+- **Padded GGUF dimensions.** llama.cpp 1.2's gguf-py writes every tensor
+  as four dimensions (`[2048, 2048, 1, 1]`, a norm as `[2048, 1, 1, 1]`).
+  Because of that, the 2-D checks missed every decoder matrix:
+  - the host loaded them through `materializeDense` (F32 copies, 2.9 s of
+    `host_prepare`);
+  - the CUDA upload skipped the packed tensor-core layout;
+  - the projections ran the SIMT `fast_r4c4` and fused QKV kernels (12.5 s
+    and 3.9 s of one 8 x 1k forward in the sync profile).
+
+  The GGUF parser now keeps llama.cpp's logical dimensions (`ggml_n_dims`):
+  in headers of more than two dimensions it drops the trailing unit
+  dimensions. This replaces the config refinement's own rule for the
+  embedding table (f16cc7469c). 8 x 1k text went from 23.0 s to 1.07 s.
+- **No CUDA session projector.** Each image request reopened the mmproj,
+  widened every Q8_0 matrix to F32 on the host (with a host transpose) and
+  uploaded it again. The tower took 20 s per image, about 3 s of it on the
+  GPU. These per-request reloads, after the page cache dropped the file,
+  were also why warm passes were 12x slower than the first. A Qwen3-VL
+  reranker's projector now loads once into the CUDA session
+  (`SharedGgufWeights.loadForCuda`, through `PreparedCudaWeights.projector_path`),
+  and the file is read ahead first. A cold load had faulted the file in
+  4 KiB at a time (27 s); with the read-ahead it takes 0.08 s.
+- **F32 host copies.** The quantized-only host policy covered family qwen3
+  but not qwen3_vl, so every Q8_0 matrix also stayed on the host as F32.
+  Peak RSS went from 9.13 GB to 0.91 GB.
+- **DeepStack tower on a plan.** The tower used to read each DeepStack tap
+  back to the host mid-forward, so it ran eagerly. The planned forward now
+  keeps each tap's merged features on the device, returns them under the
+  projected tokens, and brings them to the host once (`plannedTower` with
+  `deepstack`).
+- **Tower projections and attention.** After the reload fix the tower still
+  took 520 ms for 2,204 patches:
+  - Its 96 biased Q8_0 linears ran the F16 tensor-core kernel at about
+    3 ms each (about 5 TFLOP/s). The matrices are now held as BF16, one
+    copy, and run through the vendor GEMM.
+  - Vision attention took 4.75 ms per layer in the BF16 m32n16 kernel.
+    Pages of one geometry now take the F16 flash tiles (the long schedule
+    from 2,048 keys); m32n16 is kept for shapes the tiles decline.
+  - Tower times: 2,204 patches 520 to 77 ms, 1,672 patches 120 to 73 ms,
+    960 patches 47 to 34 ms.
+  - Against F32 attention (the generic kernel), the tiles' tower output is
+    1.25e-2 relative L2 against m32n16's 1.88e-2. On a LightOnOCR-3-0.8B
+    letter page (2,992 patches) it is 1.16e-2 against 2.04e-2, so LightOnOCR
+    gains the same accuracy and speed.
+  - Two attempts were reverted: packing the Q8_0 vision matrices for the
+    int8 activation tiles, and routing biased linears to them. Neither made
+    the tower faster (the planned tower takes the LightOnOCR
+    prepared-projection rewrites), and both moved the scores further off.
+- **Image documents batched on plans.**
+  - `Pipeline.scoreDocuments` prepares a window of up to 32 documents,
+    orders them by prompt length, and scores eight per forward,
+    right-padded. M-RoPE positions are axis-major over all rows; DeepStack
+    rows are in row order. Scores come back in the caller's order.
+  - The forward runs through a plan (`plan.runOnceStreamedAdopting`, since
+    the assembled rows are tensors of the wrapped backend). `gpt rerank
+    --eager` is the off arm.
+  - The server and the dev CLI score a request's image documents in one
+    call.
+  - Batched, unbatched, planned and eager scores are bit-identical on CUDA,
+    and equal to 1e-6 on Metal.
+- The Q8_0 GGUF bundle now also scores images on Metal. Before, only the
+  safetensors bundle loaded there.
+
+#### Results on CUDA
+
+Setup:
+- Host: glowworm (GB10).
+- Ours: ReleaseFast pruned dev CLI `gpt rerank`, one process per arm, warm
+  median of four after one pass, GPU held exclusively and quiet, on
+  plan-2106 5c68b88de7 plus this branch.
+- vLLM 0.35: offline `LLM.classify` on the BF16 checkpoint
+  (`Qwen3VLForSequenceClassification` with the yes/no tokens), all
+  documents in one call, the same prompts and token counts.
+  - `TRITON_ATTN`, and ViT attention `TORCH_SDPA` (FlashAttention's PTX
+    fails on the GB10).
+  - Prefix caching off. Its multimodal processor cache stays on.
+
+Milliseconds.
+
+| Set (tokens) | ours before | ours planned | ours eager | vLLM |
+|---|---|---|---|---|
+| 1 image (633) | 30,039 | 157 | 149 | 40.3 |
+| 8 images (4,142) | 233,225 | 1,289 | 1,246 | 226 |
+| 1 x 128 text (210) | - | 33.3 | 29.5 | 22.8 |
+| 8 x 128 text (1,500) | - | 186 | 174 | 80.3 |
+| 8 x 1k text (7,602) | 23,000 | 1,070 | 1,576 | 368 |
+| 8 x 4k text (27,601) | - | 3,951 | 10,236 | 1,601 |
+
+Memory and remaining gap:
+- Peak memory, planned process: 1.02 GB RSS and 7.3 GB GPU. vLLM
+  preallocates: 36.9 GB GPU at `gpu_memory_utilization=0.3`, 5.9 GB RSS.
+- Images are 4-6x behind vLLM, and the planned image path is 3-5% behind
+  its own eager arm. Each image's tower (77 ms at 2,204 patches) still
+  costs about vLLM's whole request.
+- Text is 1.4-3x behind vLLM, like the 0.6B model.
+
+Scores against the BF16 transformers oracle (CPU), max |Δ|:
+
+| Set | ours CUDA | vLLM BF16 | llama.cpp Q8_0 |
+|---|---|---|---|
+| 8 images, before the tower change (Q8_0 matrices, m32n16) | 0.011 | 0.011 | - (no image reranking) |
+| 8 images, BF16 matrices and flash tiles | 0.025 | | |
+| 8 x 1k text | 0.061 (0.073 on the earlier base) | 0.011 | 0.070 (its own prompt template, against torch BF16 on that prompt) |
+
+Rankings agree, except near-ties already swapped by the Q8_0 path (images
+3, 5 and 4, 7, within 0.006 in the oracle).
+
+Where the image error comes from:
+- On the m32n16 kernel, the BF16 matrices alone give 0.030.
+- F16 matrices on the vendor F16 GEMM gave 0.034.
+- So the change comes from the projections' precision (Q8_0-derived weights
+  with BF16 or F16 activations), not from the attention tiles, which are
+  closer to F32 than the kernel they replace.
+
+Where the text error comes from:
+- With `--q8-tc` (F16 activations) text gives 0.020.
+- Leaving out one projection role at a time locates the error at the down
+  projection's input (the SwiGLU product, with its outlier channels).
+  Keeping down on F16 activations gives 0.029, and down plus gate/up gives
+  0.015.
+- But the F16 tensor-core kernel tripled the forward (1.06 s to 3.20 s at
+  8 x 1k).
+- The int8 tiles are level with llama.cpp's own Q8_0 error (0.069 against
+  torch BF16 on the GPU, 0.070 for llama.cpp), so they stay the default.
+- A finer activation scale, or a dequantized BF16 vendor GEMM for the down
+  projection, needs a new kernel (lib/tile).
+
+#### Results on Metal
+
+Setup:
+- Host: stinkbug (M4 Max, 36 GB), GGUF bundle.
+- Ours: ReleaseFast dev CLI, warm median of three after one pass, under
+  `mac-build-slot.sh --timing`. This was the tree before the CUDA tower
+  change; the change touches CUDA only.
+- PyTorch 2.16 MPS: fp16, the BF16 checkpoint, all documents in one
+  left-padded batch, the same prompts and token counts.
+
+Milliseconds.
+
+| Set | ours planned | ours eager | PyTorch MPS |
+|---|---|---|---|
+| 1 image | 463 | 571 | 460 |
+| 8 images | 3,115 | 3,622 | 3,030 |
+| 1 x 128 text | 89.5 | 173 | 98.7 |
+| 8 x 128 text | 499 | 727 | 577 |
+| 8 x 1k text | 2,486 | 3,324 | 2,986 |
+| 8 x 4k text | 9,855 | 12,575 | - |
+
+- Peak footprint: 6.7 GB over the whole process.
+- Scores, max |Δ| against the oracle: text 0.019 (Metal's Q8_0 projections
+  keep F16 activations), images 0.032.
+- llama.cpp has no image reranking, and its Metal text numbers for this
+  model were not measured.
+
 ### Not done
 
-- CUDA: the per-kernel profile and the remaining projection and attention
-  kernels, to reach vLLM.
+- CUDA text reranker: the gap to vLLM (activations quantized once and
+  shared across q/k/v and gate/up, fewer kernels per layer).
 - Metal: padding. A batch pads every pair to its longest (8 x 1,062 rows for
   7,652 tokens); packing pairs (per-row positions, per-sequence causal
   attention) would remove it. One short pair (1 x 128) is 40 ms against
   llama.cpp's 26.7.
-- Qwen3-VL-Reranker: the text path is on the same plans (family qwen3_vl,
-  explicit M-RoPE positions); image documents still score one at a time on
-  the eager backend, and the VL vision tower move to towerForward
-  (eb4223cd49) is not on plan-2106 yet. CUDA has no profile for the VL
-  reranker (qwen3_vl_generation admits generation bundles only). The Q8
-  bundle converts with llama.cpp 1.2 (Qwen/Qwen3-VL-Reranker-2B-GGUF on
-  glowworm and wolfspider); its bytes differ from the promoted receipt's.
+- Qwen3-VL-Reranker images on CUDA:
+  - Still 4-6x behind vLLM. Tower: 77 ms per 2,204-patch image. Decoder:
+    about 75 ms for 633 tokens.
+  - The planned image path is 3-5% behind eager.
+  - Image score error is 0.025, against 0.011 for vLLM; the cause is the
+    precision of the tower projections, see above.
+  - LightOnOCR-3's end-to-end OCR text was not rerun after the attention
+    change; only its tower output was compared against F32 attention.
+- Qwen3-VL-Reranker text on CUDA: the int8 tiles' down-projection error
+  (0.061).
+- Qwen3-VL-Reranker on Metal: the image score error (0.032).
+- Server admission still charges image documents as if they ran one at a
+  time, but a batch holds up to 32 prepared prompts and eight in one
+  forward.
+- The safetensors bundle still has no image path in the dev CLI or the
+  server; both need the GGUF projector.
+- vLLM's image numbers were taken with its multimodal processor cache on
+  (the same images repeat across passes).
 - Qwen3-Reranker 4B and 8B: downloaded to glowworm, not measured.
 - BF16 safetensors Qwen3-Reranker-0.6B on CUDA fails with WeightNotFound.
 
