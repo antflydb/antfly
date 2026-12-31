@@ -123,6 +123,8 @@ STORAGE_TESTS = (
     "QuePaxa data voter resumes selected snapshot after interrupted protected staging",
     "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen",
     "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn",
+    "relational index publication claim delivery splits actual target bytes and proves exact coverage",
+    "relational index publication snapshot key registry requires the QuePaxa delivery decoder",
     "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt",
     "relational index publication hybrid proof policy follows the accepted delivery through completion",
     "schema validation publication durable ledger atomic ACKs decisions evidence and cold recovery",
@@ -268,6 +270,8 @@ AUTHORIZATION_TESTS = (
     # The grants check covers every referenced input. Projection and join
     # costing can change physical reads only after that admission succeeds.
     "SQL relation access authorizes each alias before projecting live managed fields",
+    "SQL relation access intersects managed aggregate filters with a fully public scoped WHERE",
+    "SQL relation access managed aggregate intersection preserves nullable inputs and SQL residuals",
     "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages",
     "SQL derived demand keeps set output separate from correlated lexical inputs",
     "SQL derived demand preserves existence after set comparisons grouping and paging",
