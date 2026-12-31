@@ -9133,11 +9133,18 @@ fn runDistributedQuery(
         };
         var page = response;
         errdefer if (page) |*owned| owned.deinit(alloc);
-        // Retain ownership through the final policy lookup. Empty results
-        // must also pass the grant check before a caller can try a fallback.
-        if (retained and page != null) requireLiveStatementPolicy(alloc, source.catalog, table, timed) catch |err|
-            return query_authorization.coordinatorFailure(&timed, err);
-        try query_authorization.checkCoordinator(&timed);
+        if (page == null or page.?.delivered_bytes == null) {
+            // Retain ownership through the final policy lookup. Empty results
+            // must also pass the grant check before a caller can try a fallback.
+            if (retained and page != null) requireLiveStatementPolicy(alloc, source.catalog, table, timed) catch |err|
+                return query_authorization.coordinatorFailure(&timed, err);
+            try query_authorization.checkCoordinator(&timed);
+        } else {
+            // A synchronous sink already spent the grant. Require an admitted
+            // sink and no second buffered representation as in queryPage.
+            // Release.finish checks actual consumption and exact wire length.
+            if (delivery == null or page.?.json.len != 0) return error.QueryDeliveryFailed;
+        }
         return page;
     }
     unreachable;
@@ -13058,6 +13065,82 @@ test "retained read client search cohort rechecks cancellation and standby tenur
             const expected = if (mode == .grant_fences) error.HAReadRequiresPrimary else error.Canceled;
             try std.testing.expectError(expected, query_api.encodeValidatedQueryResponses(a, "docs", req, .{}, result, target, .{ .ptr = &probe, .check = Probe.owner }));
             try std.testing.expectEqual(0, probe.consumers);
+        }
+    }
+}
+
+test "retained read client search cohort spends a distributed release once at synchronous delivery" {
+    const Output = @import("antfly_local_sources").api_query_response;
+    const Mode = enum { rows, graph, wire, unexpected, mixed, unconsumed, short };
+    const Probe = struct {
+        mode: Mode,
+        attempts: usize = 0,
+        consumers: usize = 0,
+        io_impl: ?FanoutIo = null,
+        join_statement: ?*JoinStatement = null,
+        catalog: table_catalog.CatalogSource = undefined,
+
+        pub fn revalidate(_: *@This()) !void {}
+
+        fn record(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.consumers += 1;
+        }
+        fn start(raw: *anyopaque, _: usize) !void {
+            record(raw);
+        }
+        fn write(_: *anyopaque, _: []const u8) !void {}
+        fn rows(raw: *anyopaque, _: Output.ResultView) !void {
+            record(raw);
+        }
+        fn graph(raw: *anyopaque, _: []const db_mod.types.GraphSearchResult) !void {
+            record(raw);
+        }
+
+        fn queryAttempt(self: *@This(), a: std.mem.Allocator, table: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, delivery: ?Output.Delivery, _: usize) !?query_api.QueryResponse {
+            self.attempts += 1;
+            switch (self.mode) {
+                .rows, .graph => return try query_api.encodeQueryResponsesWithDelivery(a, table, req, .{}, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, delivery),
+                .wire, .short => {
+                    try query_authorization.checkCoordinator(&req);
+                    try delivery.?.start(2);
+                    try delivery.?.write(if (self.mode == .short) "{" else "{}");
+                    return .{ .json = &.{}, .delivered_bytes = 2 };
+                },
+                .unexpected, .unconsumed => return .{ .json = &.{}, .delivered_bytes = 0 },
+                .mixed => return .{ .json = try a.dupe(u8, "{}"), .delivered_bytes = 0 },
+            }
+        }
+    };
+    const alloc = std.testing.allocator;
+    for (std.enums.values(Mode)) |mode| {
+        var probe = Probe{ .mode = mode };
+        var release = query_authorization.Release(*Probe){ .grant = &probe };
+        const delivery = release.wrap(if (mode == .unexpected) null else .{
+            .ptr = &probe,
+            .start_fn = Probe.start,
+            .write_fn = Probe.write,
+            .typed_result = if (mode == .rows) .{ .ptr = &probe, .consume = Probe.rows } else null,
+            .native_graph_result = if (mode == .graph) .{ .ptr = &probe, .consume = Probe.graph } else null,
+        });
+        const req = db_mod.types.SearchRequest{
+            .derived_release = release.checkpoint(),
+            .graph_queries = if (mode == .graph) &.{.{
+                .name = "walk",
+                .query = .{ .query_type = .neighbors, .index_name = "graph", .start_nodes = .{ .keys = &.{"doc:a"} } },
+            }} else &.{},
+        };
+        const result = runDistributedQuery(&probe, alloc, "docs", req, .read_index, delivery);
+        try std.testing.expectEqual(1, probe.attempts);
+        switch (mode) {
+            .unexpected, .mixed => try std.testing.expectError(error.QueryDeliveryFailed, result),
+            .unconsumed, .short => try std.testing.expectError(error.QueryDeliveryFailed, release.finish(alloc, (try result).?)),
+            .rows, .graph, .wire => {
+                var page = try release.finish(alloc, (try result).?);
+                defer page.deinit(alloc);
+                try std.testing.expectEqual(1, probe.consumers);
+                try std.testing.expectError(error.Forbidden, query_authorization.checkCoordinator(&req));
+            },
         }
     }
 }

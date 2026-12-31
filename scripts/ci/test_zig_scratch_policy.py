@@ -9755,9 +9755,92 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         failure = body.index("tryquery_authorization.checkCoordinator(&timed)", denial)
         retry = body.index("if(attempt+1<limit)continue", failure)
         guard = body.index("errdeferif(page)|*owned|owned.deinit(alloc)", retry)
-        release = body.index("tryquery_authorization.checkCoordinator(&timed)", guard)
-        self.assertLess(release, body.index("returnpage;"))
+        buffered = body.index("if(page==nullorpage.?.delivered_bytes==null){", guard)
+        policy = body.index("requireLiveStatementPolicy(", buffered)
+        release = body.index("tryquery_authorization.checkCoordinator(&timed)", policy)
+        synchronous = body.index(
+            "}else{if(delivery==nullorpage.?.json.len!=0)"
+            "returnerror.QueryDeliveryFailed;}",
+            release,
+        )
+        self.assertLess(synchronous, body.index("returnpage;"))
+        self.assertIn("constdelivery=if(retained)nullelseDelivery.forQuery(", body)
         self.assertNotIn("orelsereturnnull", body[attempt:release])
+
+    def test_standby_query_handoff_checks_the_same_tenure_at_every_sink(self):
+        source = (ROOT / "antfly/src/api/table_reads.zig").read_text()
+        start = source.index("const ProvisionedTableReadSource = struct")
+        provisioned = source[start:]
+        dispatch = function_flow(provisioned, "queryWithDelivery")
+        admit = dispatch.index("trygate.admitDelivery(consistency)")
+        wrap = dispatch.index("handoff.wrap(requested_delivery)", admit)
+        finish = dispatch.index("returnhandoff.finish(alloc,response)", wrap)
+        self.assertEqual(dispatch[wrap:finish].count("req,consistency,sink)"), 2)
+        scope = provisioned[provisioned.index("const ReadHandoff = struct") :]
+        install = function_flow(scope, "wrap")
+        self.assertIn("self.target=sink;", install)
+        self.assertIn(
+            "sink.authorization=Delivery.Authorization.init(self,check)", install
+        )
+        self.assertIn(
+            "tryparent.revalidate();tryself.admission.validate();",
+            function_flow(scope, "check"),
+        )
+        self.assertIn(
+            "tryself.admission.validate();return&self.target;",
+            function_flow(scope, "admitted"),
+        )
+        for name, binding, target in (
+            ("start", "sink.start_fn=start;", "start"),
+            ("write", "sink.write_fn=write;", "write"),
+            ("rows", "sink.typed_result=.{.ptr=self,.consume=rows}", "typed_result"),
+            (
+                "graph",
+                "sink.native_graph_result=.{.ptr=self,.consume=graph}",
+                "native_graph_result",
+            ),
+        ):
+            self.assertIn(binding, install)
+            self.assertIn(
+                "consttarget=tryadmitted(raw);returntarget." + target,
+                function_flow(scope, name),
+            )
+
+    def test_query_delivery_rechecks_activity_after_grants_and_between_writes(self):
+        api = ROOT / "antfly-embedded/src/api"
+        contract = (api / "query_contract.zig").read_text()
+        validation = function_flow(contract, "validateHandoff")
+        owner = validation.index("tryowner.validate();")
+        sink = validation.index("tryauth.revalidate();", owner)
+        grant = validation.index(".checkCoordinator(req);", sink)
+        self.assertIn(
+            "if(validation!=nullordelivery!=null)trycheckResponseActivity(req.*);",
+            validation[grant:],
+        )
+        native = function_flow(contract, "encodeValidatedQueryResponses")
+        gate = "tryvalidateHandoff(&req,validation,delivery);"
+        self.assertIn(gate + "trytarget.deliver(result.graph_results)", native)
+        self.assertIn(gate + "target.deliver(.{.result=query_results[0]", native)
+        wire = function_flow(contract, "encodeColumnWire")
+        start = wire.index(gate + "trysink.start(plan.length);")
+        emit = wire.index("plan.emit(&output.writer,req)", start)
+        self.assertIn(
+            ".progress=.{.ptr=&plan,.check=ColumnWirePlan.checkpoint}",
+            wire[start:emit],
+        )
+        plan = contract[contract.index("const ColumnWirePlan = struct") :]
+        checkpoint = function_flow(plan, "checkpoint")
+        self.assertIn("trycheckResponseActivity(self.req);", checkpoint)
+        self.assertNotIn("checkCoordinator(", checkpoint)
+        writer = (api / "query_response.zig").read_text()
+        send = function_flow(writer, "send")
+        check = send.index("if(self.progress)|guard|guard.validate()catch")
+        write = send.index("self.sink.write(bytes)")
+        self.assertIn("self.failure=err;returnerror.WriteFailed;", send[check:write])
+        drain = function_flow(writer, "drain")
+        self.assertNotIn("sink.write(", drain)
+        for data in ("w.buffered()", "bytes", "pattern"):
+            self.assertIn(f"tryself.send({data});", drain)
 
     def test_filter_and_ranked_producers_follow_the_physical_read(self):
         scope = (ROOT / "antfly/src/api/context_index_access.zig").read_text()
