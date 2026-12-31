@@ -2597,7 +2597,7 @@ fn runResidentGenerate(
     if (opts.mode == .compiled or opts.compiled_target != null or opts.raw_prompt or opts.no_bos or
         opts.raw_decode_bench or opts.no_chat_template or opts.print_prompt or opts.print_prompt_token_ids or
         opts.print_chat_template_status or opts.prefill_chunk_size != 0 or opts.draft_model != null or
-        opts.video_path != null or opts.audio_count != 0 or opts.pipeline_stage != null) return error.InvalidArguments;
+        opts.video_path != null or opts.audio_count != 0 or opts.pipeline_stage != null or opts.prefill_logits_path != null) return error.InvalidArguments;
     var config = requested;
     config.cache_dtype = opts.cache_dtype;
     var pipeline = try Pipeline.init(allocator, resident, model.session, model.getTokenizer(), .{ .io = io, .native_call_policy = .in_process }, messages, config, null);
