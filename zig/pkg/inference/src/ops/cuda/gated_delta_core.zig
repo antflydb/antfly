@@ -45,7 +45,6 @@ const allocRetainedDeviceBuffer = cuda_compute.allocRetainedDeviceBuffer;
 const copyFromDeviceTracked = cuda_compute.copyFromDeviceTracked;
 const createTensor = cuda_compute.createTensor;
 const freeTensor = cuda_compute.freeTensor;
-const VerifiedPair = CudaCompute.VerifiedPair;
 const recurrentLayerOutput = CudaCompute.recurrentLayerOutput;
 const stageBufferOverlap = CudaCompute.stageBufferOverlap;
 const supportsRaggedCoreRows = CudaCompute.supportsRaggedCoreRows;
@@ -156,8 +155,7 @@ pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const 
 
 pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, lengths: []const usize, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
-    const verified: ?*VerifiedPair = if (@hasField(@TypeOf(request), "verified_transaction")) request.verified_transaction else null;
-    if (!supportsRaggedCoreRows(cb, states.len) or (states.len == 1 and verified == null)) return null;
+    if (!supportsRaggedCoreRows(cb, states.len) or states.len == 1) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeTempAlloc;
     if (lengths.len != states.len) return error.InvalidTensorShape;
@@ -177,11 +175,6 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
         rows += n;
         current_packet_rows += n;
         largest_packet_rows = @max(largest_packet_rows, current_packet_rows);
-    }
-    if (verified) |pair| {
-        if (pair.owner != self or pair.rows != states.len or pair.value_heads != vh or pair.phase != .encoding or
-            pair.bound >= pair.states.len) return error.InvalidExecutionPlan;
-        for (lengths) |length| if (length != 2) return error.InvalidExecutionPlan;
     }
     const inputs = [_]CT{ request.mixed, request.z, request.beta, request.a };
     const counts = [_]usize{ rows * channels, rows * width, rows * vh, rows * vh };
@@ -218,7 +211,7 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
     const only_decode = fused_decode and rows == states.len;
     // Packets submit in stream order. Each packet consumes its own
     // intermediate results before the next can overwrite the bank.
-    const scratch_layout = if (only_decode or verified != null) null else try @import("gated_delta.zig").PacketScratch.init(largest_packet_rows, channels, width);
+    const scratch_layout = if (only_decode) null else try @import("gated_delta.zig").PacketScratch.init(largest_packet_rows, channels, width);
     try self.lighton.recurrent.init(&self.ctx);
     const pre_admitted = if (@hasField(@TypeOf(request), "device_state_admitted")) request.device_state_admitted else false;
     for (states) |state| try self.prepareLightOnRecurrentState(state, weights, weight_counts, kh, vh, pre_admitted);
@@ -266,21 +259,9 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
         row_offset += group_rows;
         first = end;
     }
-    const layer_records = if (verified) |pair| try pair.bindLayer(states) else null;
     for (states) |state| state.failed = true;
-    const page_bytes = @sizeOf(@import("gated_delta.zig").BatchPage);
-    var page_offset: usize = 0;
     for (packets[0..packet_count], packet_rows[0..packet_count]) |*params, count| {
-        if (layer_records) |records| {
-            const page_index = page_offset / page_bytes;
-            const stride = verified.?.page_record_bytes;
-            try self.lighton.recurrent.runVerifiedPair(&self.ctx, params, try records.borrowRange(page_index * stride, @as(usize, params.base.items) * stride));
-            page_offset += @as(usize, params.base.items) * page_bytes;
-        } else try self.lighton.recurrent.runRaggedWithDecodeFusion(&self.ctx, params, count, fused_decode);
-    }
-    if (verified) |pair| {
-        pair.submitted = pair.bound;
-        return output;
+        try self.lighton.recurrent.runRaggedWithDecodeFusion(&self.ctx, params, count, fused_decode);
     }
     for (states) |state| {
         std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);

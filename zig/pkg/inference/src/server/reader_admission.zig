@@ -148,10 +148,7 @@ pub const CohortMemory = struct {
         var retained_decoder = transient_decoder;
         if (self.share_decoder_scratch) {
             // A single GPU gate owns prefill and decode. Their frame
-            // resources retire after their last queued consumer. CUDA may
-            // release the gate during a retained readback: all subsequent
-            // scratch reuse remains ordered on that same model stream.
-            // Keep a full prompt hidden tensor and logits additive in case
+            // resources retire after their last queued consumer. Keep a full prompt hidden tensor and logits additive in case
             // a final-row view or sampling output outlives that gate.
             const logits = try product(&.{ cfg.vocab_size, @sizeOf(f32) });
             const hidden = try product(&.{ prompt_tokens, cfg.hidden_size, @sizeOf(f32) });
@@ -169,20 +166,16 @@ pub const CohortMemory = struct {
             // Batched prefill returns only independent host logit rows;
             // all combined device intermediates drain before it returns.
             // Static cohorts retain two complete maximum-sized working
-            // sets. CUDA epochs use the per-item plan below, growing for
-            // admitted pages while preserving both queued working sets.
+            // sets.
             if (self.packed_mixed and working_rows == 0) return error.ResourceLimitExceeded;
-            var plan = try @import("reader_workspace.zig").Decoder.forPrefill(
+            const plan = try @import("reader_workspace.zig").Decoder.forPrefill(
                 working_scratch,
                 working_rows,
                 self.decoder_rows,
                 logits,
                 self.max_prefill_batch_items,
                 self.packed_mixed,
-                self.backend == .cuda and @import("../ops/cuda/recurrent_device_policy.zig").EagerGemmRows.enabled(),
             );
-            if (self.backend == .cuda and self.packed_mixed)
-                plan.scheduled_query_rows = decoder_routes.max_positioned_prefill_rows;
             self.decoder_workspace = if (self.decoder_workspace.per_item == 0) plan else try self.decoder_workspace.merge(plan);
             const target = try self.decoder_workspace.requiredBytes(@max(self.max_prefill_batch_items, self.decoder_rows));
             const envelope = std.math.ceilPowerOfTwo(usize, @max(target, 1)) catch return error.ResourceLimitExceeded;
@@ -291,11 +284,11 @@ pub const CohortMemory = struct {
         return error.InvalidBatchDecodeState;
     }
     pub fn visionBatchPeak(self: @This(), max_items: usize) !usize {
-        if (max_items == 0 or max_items > qwen3vl_projector.maxResidentVisionBatchItems(if (self.backend == .cuda) .cuda else .metal)) return error.ResourceLimitExceeded;
+        if (max_items == 0 or max_items > qwen3vl_projector.maxResidentVisionBatchItems(.metal)) return error.ResourceLimitExceeded;
         return std.math.mul(usize, self.vision_backend_peak, max_items) catch error.ResourceLimitExceeded;
     }
     pub fn visionFrameHostPeak(self: @This(), blocks: usize, max_items: usize) !usize {
-        if (blocks == 0 or blocks > 4 or max_items == 0 or max_items > qwen3vl_projector.maxResidentVisionBatchItems(if (self.backend == .cuda) .cuda else .metal)) return error.ResourceLimitExceeded;
+        if (blocks == 0 or blocks > 4 or max_items == 0 or max_items > qwen3vl_projector.maxResidentVisionBatchItems(.metal)) return error.ResourceLimitExceeded;
         // Page leases already cover one complete host working set each,
         // including overlapping CPU image preparation. Only host scratch
         // that can recur within a block adds to the shared gate peak.

@@ -385,7 +385,6 @@ def run(args, model, label, mode, concurrency, output):
         ANTFLY_BENCH_LIGHTONOCR3="1",
         ANTFLY_INFERENCE_PREFERRED_BACKEND=args.backend,
         ANTFLY_INFERENCE_REQUIRED_BACKEND=args.backend,
-        ANTFLY_LIGHTONOCR3_CUDA_BATCH="1" if args.cuda_batch else "0",
     )
     # Omitted means exercise the serving default, not the old CPU baseline.
     # Clear inherited benchmark controls so the report's null records a real
@@ -436,7 +435,6 @@ def run(args, model, label, mode, concurrency, output):
             key: env.get(key)
             for key in (
                 "ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE",
-                "ANTFLY_LIGHTONOCR3_CUDA_BATCH",
                 "ANTFLY_LIGHTONOCR3_PREPARED_DECODE",
                 "ANTFLY_LIGHTONOCR3_EXTENDED_EPOCH",
                 "ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE",
@@ -1781,7 +1779,6 @@ def main():
         action="store_true",
         help="Require matching model-load placement diagnostics for every CUDA recurrent session",
     )
-    parser.add_argument("--cuda-batch", action="store_true")
     parser.add_argument(
         "--model", action="append", required=True, help="LABEL=CHECKPOINT_DIRECTORY"
     )
@@ -2116,10 +2113,6 @@ def main():
         parser.error("--require-recurrent-placement requires --backend=cuda")
     if args.cuda_recurrent_core and args.backend != "cuda":
         parser.error("--cuda-recurrent-core requires --backend=cuda")
-    if args.cuda_batch and (
-        args.backend != "cuda" or args.cuda_recurrent_core is False
-    ):
-        parser.error("--cuda-batch requires the CUDA recurrent core")
     if args.bf16_projection_rounds and (
         not args.policy_rounds
         or len(args.bf16_projection_rounds) != len(args.policy_rounds)
@@ -2292,10 +2285,7 @@ def main():
             parser.error("--require-model-graph-replay-rows must fit --batch-rows")
     if args.require_declared_model_graph_replay_rows is not None:
         if not (
-            args.backend == "cuda"
-            and args.cuda_batch
-            and args.policy_rounds
-            and "batch" in args.modes
+            args.backend == "cuda" and args.policy_rounds and "batch" in args.modes
         ):
             parser.error(
                 "--require-declared-model-graph-replay-rows requires timed CUDA batch --policy-rounds"
@@ -2306,10 +2296,7 @@ def main():
             )
     if args.require_rebound_model_graph_replay_rows is not None:
         if not (
-            args.backend == "cuda"
-            and args.cuda_batch
-            and args.policy_rounds
-            and "batch" in args.modes
+            args.backend == "cuda" and args.policy_rounds and "batch" in args.modes
         ):
             parser.error(
                 "--require-rebound-model-graph-replay-rows requires timed CUDA batch --policy-rounds"
@@ -2323,13 +2310,10 @@ def main():
     if args.require_physical128 and not args.physical128:
         parser.error("--require-physical128 requires --physical128")
     if args.physical128 and not (
-        args.backend == "cuda"
-        and args.cuda_batch
-        and args.packed_mixed
-        and args.extended_epoch
+        args.backend == "cuda" and args.packed_mixed and args.extended_epoch
     ):
         parser.error(
-            "--physical128 requires CUDA batching, packed mixed execution and an extended epoch"
+            "--physical128 requires CUDA, packed mixed execution and an extended epoch"
         )
     if not 1 <= args.pages_per_request <= 64 or not 1 <= args.batch_rows <= (
         128 if args.physical128 else 64
@@ -2345,10 +2329,8 @@ def main():
         parser.error(
             "more than sixteen physical rows requires --physical32 or --physical64"
         )
-    if (args.physical32 or args.physical64 or args.physical128) and not (
-        args.continuous or args.cuda_batch
-    ):
-        parser.error("physical row overrides require --continuous or --cuda-batch")
+    if (args.physical32 or args.physical64 or args.physical128) and not args.continuous:
+        parser.error("physical row overrides require --continuous")
     if args.share_decoder_scratch and (
         not args.device_recurrent_state or not args.continuous
     ):
@@ -2424,7 +2406,6 @@ def main():
         "hardware": hardware(),
         "backend": args.backend,
         "cuda_recurrent_core": args.cuda_recurrent_core,
-        "cuda_batch": args.cuda_batch,
         "runtime_commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True
         ).strip(),

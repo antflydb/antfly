@@ -1064,9 +1064,6 @@ pub const DecodeContext = struct {
 
     /// Set only by a reader whose admission includes retained decode plans.
     prepared_lighton_decode: bool = false,
-    /// The executor retains the transaction across the packed forward and
-    /// commits only the second inputs verified by greedy target selection.
-    verified_greedy_transaction: ?*anyopaque = null,
     dense_ffn_program: ?*@import("../ops/cuda/cuda_compute.zig").CudaCompute.DenseFfnProgram = null,
     /// Identity of the target backend lending read-only KV to a draft model.
     read_only_kv_owner: ?*anyopaque = null,
@@ -4905,7 +4902,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     if (!is_freestanding and prefillTraceEnabled() and decode_context != null and decode_context.?.attention_mode == .paged_prefill) {
         debugPrint("prefill-trace: gpt final norm start\n", .{});
     }
-    const final_hidden = if (final_norm) try applyFinalNormInternal(cb, allocator, config, hidden, null, trace_sink == null and decode_context != null and decode_context.?.prepared_lighton_decode) else hidden;
+    const final_hidden = if (final_norm) try applyFinalNormInternal(cb, allocator, config, hidden, null) else hidden;
     if (reserved_hidden) |*carrier| {
         carrier.deinit(cb);
         reserved_hidden = null;
@@ -8046,7 +8043,7 @@ fn decoderBlockImpl(
             false;
         const attn_out = try qwen35LinearAttentionWithResidual(cb, allocator, config, normed, batch, query_seq_len, layer, decode_context, &name_buf, if (fuse_residual) hidden else null);
         defer if (!fuse_residual) freeTensorWithCleanup(cb, attn_out, raw_overrides.cleanup);
-        const attn_res = if (fuse_residual) attn_out else try layerResidual(cb, attn_out, hidden, .attention);
+        const attn_res = if (fuse_residual) attn_out else try layerResidual(cb, attn_out, hidden);
         errdefer freeTensorWithCleanup(cb, attn_res, raw_overrides.cleanup);
 
         compute_region_scope.deinit();
@@ -8064,7 +8061,7 @@ fn decoderBlockImpl(
         defer freeTensorWithCleanup(cb, ffn_out, raw_overrides.cleanup);
         debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - ffn_started_at);
 
-        const result = try layerResidual(cb, ffn_out, attn_res, .layer_output);
+        const result = try layerResidual(cb, ffn_out, attn_res);
         freeTensorWithCleanup(cb, attn_res, raw_overrides.cleanup);
         try dumpLayerLastRowStats(cb, allocator, layer, result, hidden_size);
         return result;
@@ -8394,12 +8391,6 @@ fn decoderBlockImpl(
             q_projected_owned = false;
             break :transfer_q .{ q_projected, null };
         } else split_q: {
-            if (cb.decoderWorkspace()) |workspace| {
-                if (config.hasQwen35VisionArchitectureContract()) {
-                    if (try workspace.splitQueryGate(cb, q_projected, total, num_heads, head_dim)) |assigned|
-                        break :split_q .{ assigned[0], assigned[1] };
-                }
-            }
             const split = try cb.splitPerHeadGate(q_projected, total, num_heads, head_dim);
             break :split_q .{ split.query, split.gate };
         };
@@ -8449,7 +8440,7 @@ fn decoderBlockImpl(
                 else => return err,
             };
             errdefer cb.free(base);
-            weights[i] = try adjustDecoderNormWeight(cb, allocator, config, base, head_dim, if (i == 0) .query else .key);
+            weights[i] = try maybeAdjustNormWeight(cb, allocator, config, base, head_dim);
             if (weights[i] != base) cb.free(base);
             count += 1;
         }
@@ -8481,7 +8472,7 @@ fn decoderBlockImpl(
                 else => return err,
             };
             defer cb.free(q_base);
-            const q_w = try adjustDecoderNormWeight(cb, allocator, config, q_base, head_dim, .query);
+            const q_w = try maybeAdjustNormWeight(cb, allocator, config, q_base, head_dim);
             defer if (q_w != q_base) cb.free(q_w);
             const k_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer}) catch return error.NameTooLong;
             const k_base = getModelWeight(cb, config, k_name) catch |err| switch (err) {
@@ -8489,7 +8480,7 @@ fn decoderBlockImpl(
                 else => return err,
             };
             defer cb.free(k_base);
-            const k_w = try adjustDecoderNormWeight(cb, allocator, config, k_base, head_dim, .key);
+            const k_w = try maybeAdjustNormWeight(cb, allocator, config, k_base, head_dim);
             defer if (k_w != k_base) cb.free(k_w);
             const fused = (try cb.rmsNormQkvHeadsRope(&.{
                 .q = Q,
@@ -8877,9 +8868,6 @@ fn decoderBlockImpl(
             defer if (selected_gate.owned) freeTensorWithCleanup(cb, selected_gate.tensor, raw_overrides.cleanup);
             const gate = selected_gate.tensor;
             try maybeDumpGatedLayerStageStats(cb, allocator, layer, "gate", gate, num_heads * head_dim);
-            if (cb.decoderWorkspace()) |workspace| {
-                if (try workspace.applyAttentionGate(cb, attn_out, gate, projected.gate_sigmoid)) break :blk_gate attn_out;
-            }
             const sigmoid_gate = if (projected.gate_sigmoid) gate else try cb.sigmoid(gate);
             defer if (sigmoid_gate != gate) freeTensorWithCleanup(cb, sigmoid_gate, raw_overrides.cleanup);
             break :blk_gate try cb.multiply(attn_out, sigmoid_gate);
@@ -9152,7 +9140,7 @@ fn decoderBlockImpl(
         }
 
         // Residual
-        break :blk try layerResidual(cb, proj, residual.tensor, .attention);
+        break :blk try layerResidual(cb, proj, residual.tensor);
     };
     var attn_res_owned = true;
     errdefer if (attn_res_owned) freeTensorWithCleanup(cb, attn_res, raw_overrides.cleanup);
@@ -9340,7 +9328,7 @@ fn decoderBlockImpl(
     const result = if (ffn_out_includes_residual) blk: {
         free_ffn_out = false;
         break :blk ffn_out;
-    } else try layerResidual(cb, ffn_out, attn_res, .layer_output);
+    } else try layerResidual(cb, ffn_out, attn_res);
     errdefer freeTensorWithCleanup(cb, result, raw_overrides.cleanup);
     freeTensorWithCleanup(cb, attn_res, raw_overrides.cleanup);
     attn_res_owned = false;
@@ -9492,9 +9480,9 @@ fn tryLightOnAttentionInputs(
         else => return err,
     };
     defer cb.free(k_base);
-    const qw = try adjustDecoderNormWeight(cb, allocator, config, q_base, head_dim, .query);
+    const qw = try maybeAdjustNormWeight(cb, allocator, config, q_base, head_dim);
     defer if (qw != q_base) cb.free(qw);
-    const kw = try adjustDecoderNormWeight(cb, allocator, config, k_base, head_dim, .key);
+    const kw = try maybeAdjustNormWeight(cb, allocator, config, k_base, head_dim);
     defer if (kw != k_base) cb.free(kw);
     return cuda.lightOnAttentionInputs(cb, query_gate, key, qw, kw, positions, rows, heads, kv_heads);
 }
@@ -9539,7 +9527,7 @@ fn maybeApplyQKHeadNormWithCleanup(
         else => return err,
     };
     defer freeTensorWithCleanup(cb, base_weight, cleanup);
-    const adjusted_weight = try adjustDecoderNormWeight(cb, allocator, config, base_weight, head_dim, if (std.mem.eql(u8, proj, "q")) .query else .key);
+    const adjusted_weight = try maybeAdjustNormWeight(cb, allocator, config, base_weight, head_dim);
     defer if (adjusted_weight != base_weight) freeTensorWithCleanup(cb, adjusted_weight, cleanup);
 
     const num_heads_for_norm = total_dim / head_dim;
@@ -9596,7 +9584,7 @@ pub fn maybeApplyQKHeadNormRope(
         else => return err,
     };
     defer cb.free(base_weight);
-    const adjusted_weight = try adjustDecoderNormWeight(cb, allocator, config, base_weight, head_dim, if (std.mem.eql(u8, proj, "q")) .query else .key);
+    const adjusted_weight = try maybeAdjustNormWeight(cb, allocator, config, base_weight, head_dim);
     defer if (adjusted_weight != base_weight) cb.free(adjusted_weight);
 
     return try cb.rmsNormHeadsRope(
@@ -9699,15 +9687,6 @@ pub fn lookupScaledTokenEmbeddingsTensor(
     if (try cb.embeddingLookupTensorScaled(embed_w, input_token, total, hidden_size, scale)) |scaled| return scaled;
     const embedded = (try cb.embeddingLookupTensor(embed_w, input_token, total, hidden_size)) orelse return null;
     return try maybeScaleTokenEmbeddings(cb, allocator, config, embedded, total, hidden_size);
-}
-
-fn adjustDecoderNormWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, weight: CT, dim: usize, kind: ops.DecoderWorkspace.NormWeight) !CT {
-    if (cb.decoderWorkspace()) |workspace| {
-        if (config.hasQwen35VisionArchitectureContract() and !std.math.approxEqAbs(f32, config.norm_weight_offset, 0, 1e-6)) {
-            if (try workspace.adjustNormWeight(cb, weight, dim, config.norm_weight_offset, kind)) |assigned| return assigned;
-        }
-    }
-    return maybeAdjustNormWeight(cb, allocator, config, weight, dim);
 }
 
 pub fn maybeAdjustNormWeight(
@@ -10398,15 +10377,12 @@ fn qwen35OutputProjection(cb: *const ComputeBackend, core: CT, weight: CT, resid
         }
         const projected = try layerAttentionProjection(cb, core, weight, rows, in_dim, hidden);
         defer cb.free(projected);
-        return layerResidual(cb, projected, prior, .attention);
+        return layerResidual(cb, projected, prior);
     }
     return layerAttentionProjection(cb, core, weight, rows, in_dim, hidden);
 }
 
-fn recurrentInputProjection(cb: *const ComputeBackend, input: CT, weight: CT, rows: usize, hidden: usize, width: usize, kind: ops.DecoderWorkspace.RecurrentProjection) !CT {
-    if (cb.decoderWorkspace()) |workspace| {
-        if (try workspace.inputProjection(cb, input, weight, rows, hidden, width, .{ .recurrent = kind })) |result| return result;
-    }
+fn recurrentInputProjection(cb: *const ComputeBackend, input: CT, weight: CT, rows: usize, hidden: usize, width: usize) !CT {
     return cb.linearNoBias(input, weight, rows, hidden, width);
 }
 
@@ -10477,16 +10453,16 @@ fn qwen35LinearAttentionWithResidual(
     else
         null;
     defer if (fused_projections) |projections| for (projections) |projection| cb.free(projection);
-    const mixed = if (fused_projections) |projections| projections[0] else try recurrentInputProjection(cb, input, mixed_w, total, hidden_size, conv_dim, .mixed);
+    const mixed = if (fused_projections) |projections| projections[0] else try recurrentInputProjection(cb, input, mixed_w, total, hidden_size, conv_dim);
     defer if (fused_projections == null) cb.free(mixed);
 
-    const z = if (fused_projections) |projections| projections[1] else try recurrentInputProjection(cb, input, z_w, total, hidden_size, value_dim, .gate);
+    const z = if (fused_projections) |projections| projections[1] else try recurrentInputProjection(cb, input, z_w, total, hidden_size, value_dim);
     defer if (fused_projections == null) cb.free(z);
 
-    const beta_proj = if (fused_projections) |projections| projections[2] else try recurrentInputProjection(cb, input, b_w, total, hidden_size, value_heads, .beta);
+    const beta_proj = if (fused_projections) |projections| projections[2] else try recurrentInputProjection(cb, input, b_w, total, hidden_size, value_heads);
     defer if (fused_projections == null) cb.free(beta_proj);
 
-    const a_proj = if (fused_projections) |projections| projections[3] else try recurrentInputProjection(cb, input, a_w, total, hidden_size, value_heads, .decay);
+    const a_proj = if (fused_projections) |projections| projections[3] else try recurrentInputProjection(cb, input, a_w, total, hidden_size, value_heads);
     defer if (fused_projections == null) cb.free(a_proj);
 
     if (comptime build_options.enable_metal) {
@@ -10793,7 +10769,6 @@ fn qwen35PackedProjectedCore(
     const caches = context.qwen35_linear_batch orelse return error.InvalidPackedQueryShape;
     if (comptime build_options.enable_cuda) {
         const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-        const verified: ?*CudaCompute.VerifiedPair = if (context.verified_greedy_transaction) |ptr| @ptrCast(@alignCast(ptr)) else null;
         if (config.recurrent_device_only_state and CudaCompute.lightOnRaggedCoreEnabled(cb)) ragged: {
             if (caches.len != lengths.len) return error.InvalidPackedQueryShape;
             var states: [max_packed_qwen_items]*@import("../ops/cuda/gated_delta.zig").State = undefined;
@@ -10804,7 +10779,6 @@ fn qwen35PackedProjectedCore(
             }
             if (try CudaCompute.gatedDeltaLinearCoreRaggedBatch(cb, states[0..lengths.len], lengths, .{
                 .device_state_admitted = true,
-                .verified_transaction = verified,
                 .mixed = mixed,
                 .z = z,
                 .beta = beta,
@@ -10828,7 +10802,6 @@ fn qwen35PackedProjectedCore(
             }
         }
     }
-    if (context.verified_greedy_transaction != null) return error.InvalidExecutionPlan;
     const output = (try cb.allocUninitF32Shape(&.{ @intCast(total), @intCast(width) })) orelse return error.UnsupportedTensorType;
     errdefer cb.free(output);
     var index: usize = 0;
@@ -12297,20 +12270,11 @@ fn runPackedQwenAttention(
         if (view.per_item_query_len != len or view.per_item_total_len == null or view.per_item_kv_len == null or
             view.per_item_kv_position_offset == null or view.per_item_mode == null) return error.InvalidPackedQueryShape;
     }
-    if (context) |dc| if (dc.verified_greedy_transaction) |raw| {
-        if (comptime !build_options.enable_cuda) return error.UnsupportedOperation;
-        if (sink.hasMetadata() or terminal != null) return error.InvalidExecutionPlan;
-        const cuda = @import("../ops/cuda/cuda_compute.zig");
-        const transaction: *cuda.CudaCompute.VerifiedPair = @ptrCast(@alignCast(raw));
-        return cuda.runVerifiedPairAttention(transaction.attention orelse return error.InvalidExecutionPlan, cb, Q, K, V, attention, num_heads, num_kv_heads, head_dim);
-    };
     const a = std.heap.page_allocator;
     const width = num_heads * head_dim;
     const kv_width = num_kv_heads * head_dim;
-    const workspace = if (sink.hasMetadata()) null else cb.decoderWorkspace();
-    const assigned_output = if (workspace) |owner| try owner.packedAttentionOutput(cb, total, width) else null;
     const compact = if (comptime build_options.enable_cuda)
-        assigned_output == null and terminal != null and terminal.?.narrow_attention and !sink.hasMetadata() and !attention.skip_kv_write and
+        terminal != null and terminal.?.narrow_attention and !sink.hasMetadata() and !attention.skip_kv_write and
             attention.forward_kv_reuse == null and attention.sliding_window == 0 and
             @import("../ops/cuda/cuda_compute.zig").supportsTerminalPagedQueries(cb, views, attention.layer_index, num_heads, num_kv_heads, head_dim)
     else
@@ -12320,7 +12284,7 @@ fn runPackedQwenAttention(
         try terminal.?.validate(lengths, total);
         try @import("../ops/cuda/cuda_compute.zig").validatePackedQueryOperands(Q, K, V, total, width, kv_width);
     };
-    const result = assigned_output orelse if (output_rows == 0)
+    const result = if (output_rows == 0)
         try cb.sliceRows2D(a, Q, 0, 0, width)
     else
         (try cb.allocUninitF32Shape(&.{ @intCast(output_rows), @intCast(width) })) orelse return error.UnsupportedTensorType;
@@ -12335,9 +12299,7 @@ fn runPackedQwenAttention(
         const len = lengths[index];
         var count: usize = 1;
         if (len == 1 and view.per_item_mode == .paged_decode) {
-            // An admitted output owns the complete cohort. Its provider
-            // partitions attention by the stable physical page-table plan.
-            while ((assigned_output != null or cb.kind() != .cuda or count < max_cuda_packet_rows) and index + count < lengths.len and lengths[index + count] == 1 and views[index + count].per_item_mode == .paged_decode) : (count += 1) {}
+            while ((cb.kind() != .cuda or count < max_cuda_packet_rows) and index + count < lengths.len and lengths[index + count] == 1 and views[index + count].per_item_mode == .paged_decode) : (count += 1) {}
         }
         const rows = if (count > 1) count else len;
         var item = attention;
@@ -12394,10 +12356,7 @@ fn runPackedQwenAttention(
                 continue;
             }
         }
-        const assigned = !compact and count > 1 and workspace != null and
-            try workspace.?.packedAttentionInto(cb, Q, K, V, item, num_heads, num_kv_heads, head_dim, result, offset);
-        if (!assigned) {
-            if (assigned_output != null) return error.InvalidExecutionPlan;
+        {
             const q = try cb.sliceRows2D(a, Q, offset, rows, width);
             defer cb.free(q);
             const k = try cb.sliceRows2D(a, K, offset, rows, kv_width);
@@ -14521,16 +14480,10 @@ fn runGroupedExpertBatchTensor(
 // --- Normalization helpers ---
 
 fn layerAttentionProjection(cb: *const ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
-    if (cb.decoderWorkspace()) |workspace| {
-        if (try workspace.attentionProjection(cb, input, weight, rows, in_dim, out_dim)) |assigned| return assigned;
-    }
     return cb.linearNoBias(input, weight, rows, in_dim, out_dim);
 }
 
-fn layerResidual(cb: *const ComputeBackend, projected: CT, hidden: CT, kind: ops.DecoderWorkspace.Residual) !CT {
-    if (cb.decoderWorkspace()) |workspace| {
-        if (try workspace.residual(cb, projected, hidden, kind)) |assigned| return assigned;
-    }
+fn layerResidual(cb: *const ComputeBackend, projected: CT, hidden: CT) !CT {
     return cb.residualAdd(projected, hidden);
 }
 
@@ -14568,13 +14521,8 @@ fn applyNormAt(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: 
             const name = std.fmt.bufPrint(buf, "model.layers.{d}.{s}", .{ layer, suffix }) catch return error.NameTooLong;
             const base_w = try getModelWeight(cb, config, name);
             defer cb.free(base_w);
-            const w = try adjustDecoderNormWeight(cb, allocator, config, base_w, dim, .hidden);
+            const w = try maybeAdjustNormWeight(cb, allocator, config, base_w, dim);
             defer if (w != base_w) cb.free(w);
-            if (cb.decoderWorkspace()) |workspace| {
-                if (config.hasQwen35VisionArchitectureContract()) {
-                    if (try workspace.layerNorm(cb, hidden, w, dim, config.norm_eps)) |assigned| return assigned;
-                }
-            }
             return cb.rmsNorm(hidden, w, dim, config.norm_eps);
         },
         .gpt2 => {
@@ -14650,7 +14598,7 @@ pub fn applyFinalNormWithCleanup(
     hidden: CT,
     cleanup: ?*const @import("../execution/cleanup_context.zig").Context,
 ) !CT {
-    return applyFinalNormInternal(cb, allocator, config, hidden, cleanup, false);
+    return applyFinalNormInternal(cb, allocator, config, hidden, cleanup);
 }
 
 fn applyFinalNormInternal(
@@ -14659,7 +14607,6 @@ fn applyFinalNormInternal(
     config: Config,
     hidden: CT,
     cleanup: ?*const @import("../execution/cleanup_context.zig").Context,
-    reuse_graph_input: bool,
 ) !CT {
     const dim = config.hidden_size;
     switch (config.family) {
@@ -14676,13 +14623,8 @@ fn applyFinalNormInternal(
         .llama, .mistral, .qwen2, .qwen3, .qwen3_vl, .qwen3_5, .gemma, .bitnet => {
             const base_w = try getModelWeight(cb, config, "model.norm.weight");
             defer freeTensorWithCleanup(cb, base_w, cleanup);
-            const w = try adjustDecoderNormWeight(cb, allocator, config, base_w, dim, .hidden);
+            const w = try maybeAdjustNormWeight(cb, allocator, config, base_w, dim);
             defer if (w != base_w) freeTensorWithCleanup(cb, w, cleanup);
-            if (cb.decoderWorkspace()) |workspace| {
-                if (reuse_graph_input) {
-                    if (try workspace.finalNorm(cb, hidden, w, dim, config.norm_eps)) |assigned| return assigned;
-                }
-            }
             const result = try cb.rmsNorm(hidden, w, dim, config.norm_eps);
             return result;
         },
@@ -15109,13 +15051,6 @@ fn attnProject(
             const name = std.fmt.bufPrint(buf, "model.layers.{d}.self_attn.{s}_proj.weight", .{ layer, proj }) catch return error.NameTooLong;
             const w = try getModelWeight(cb, config, name);
             defer cb.free(w);
-            if (cb.decoderWorkspace()) |workspace| {
-                if (config.hasQwen35VisionArchitectureContract()) {
-                    const projection: ops.DecoderWorkspace.AttentionProjection =
-                        if (std.mem.eql(u8, proj, "q")) .query else if (std.mem.eql(u8, proj, "k")) .key else .value;
-                    if (try workspace.inputProjection(cb, input, w, total, in_dim, out_dim, .{ .attention = projection })) |assigned| return assigned;
-                }
-            }
             return cb.linearNoBias(input, w, total, in_dim, out_dim);
         },
         .gpt2 => {

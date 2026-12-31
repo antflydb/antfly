@@ -200,7 +200,6 @@ pub const Executor = struct {
     planned_batch: ?*@import("planned_batch.zig").PlannedBatch = null,
     prepared_qwen_prefill_chunk_rows: u16 = 0,
     replay_last_logits_fallbacks: u64 = 0,
-    packed_host_preparations: u64 = 0,
     tail_steps: usize = 0,
 
     /// Result publication executes under the same lane and autorelease scope
@@ -378,13 +377,11 @@ pub const Executor = struct {
         max_query_seq_len: usize,
         last_rows_only: bool = false,
         host_permit: ?@import("../backends/session.zig").RunPermit = null,
-        host_loan: ?@import("packed_host_loan.zig").Loan = null,
 
         pub fn deinit(self: *StepForwardResult, allocator: std.mem.Allocator) void {
             self.deinitWithCleanup(allocator, .{}) catch platform.inference_process_supervisor.restartWorker();
         }
-        pub fn deinitWithCleanup(self: *StepForwardResult, allocator: std.mem.Allocator, current: @import("cleanup_context.zig").Context) !void {
-            if (self.host_loan) |*loan| try loan.validateCleanup(current);
+        pub fn deinitWithCleanup(self: *StepForwardResult, allocator: std.mem.Allocator, _: @import("cleanup_context.zig").Context) !void {
             if (self.verified_greedy) |values| allocator.free(values);
             self.verified_greedy = null;
             if (self.second_greedy_tokens) |values| allocator.free(values);
@@ -397,11 +394,6 @@ pub const Executor = struct {
             self.logits = null;
             if (self.host_permit) |*permit| permit.deinit();
             self.host_permit = null;
-            // Publication/CPU copies are complete. A host-read pause may have
-            // rotated B: only the actual caller's dynamically supplied NOW B
-            // can hold this pure charge after its arrays are gone.
-            if (self.host_loan) |*loan| try loan.finishWithCleanup(current);
-            self.host_loan = null;
             self.* = undefined;
         }
     };
@@ -598,31 +590,6 @@ pub const Executor = struct {
         if (self.claimed_batch_budget) |budget| scope.bindDecodeBatch(budget, self.claimed_batch_rows);
     }
 
-    fn preparePackedHostLoan(self: *Executor, bytes: usize) !@import("packed_host_loan.zig").Loan {
-        const before = self.context.before_owned_forward orelse return error.MissingPackedHostPreparation;
-        const control: execution_control.InferenceExecutionControl = self.context.execution_control orelse .{};
-        var wait: ?@import("reader_pool.zig").AdmissionWait = null;
-        while (true) {
-            try control.check();
-            return before.prepare_fn(before.ptr, self.context.cb, bytes, control) catch |err| switch (err) {
-                error.ReaderAdmissionWindowBusy => {
-                    const now = platform.time.monotonicNs();
-                    if (wait == null) wait = .{ .last_progress_ns = now };
-                    if (wait.?.expired(now, null)) return error.ResourceTemporarilyUnavailable;
-                    const scope = self.claimed_execution_scope orelse return error.ResourceTemporarilyUnavailable;
-                    // Another page may already own the outside turn and be
-                    // waiting for our step. Keep the packet claimed and give
-                    // that page room to finish before retrying preparation.
-                    scope.deinit();
-                    platform.time.sleepNs(wait.?.nextRetryDelayNs());
-                    self.reacquireClaimedExecution(scope);
-                    continue;
-                },
-                else => return err,
-            };
-        }
-    }
-
     /// Validate every chunk against its original immutable visual prompt before
     /// reserving any peer KV or modifying any recurrent history.
     pub fn preparedQwenPrefillStart(work: *const PendingPrefillBatchWork, item: runtime.scheduler.native_generate.StepItem) !usize {
@@ -648,8 +615,7 @@ pub const Executor = struct {
         var reserved: [gpt_arch.max_packed_qwen_items]usize = @splat(0);
         var total: usize = 0;
         var prefill_count: usize = 0;
-        const cuda_packed = cb.kind() == .cuda;
-        var all_decode_greedy = cb.kind() == .metal or cuda_packed;
+        var all_decode_greedy = cb.kind() == .metal;
         // Validate the entire claim before reserving or updating any page.
         for (claimed, 0..) |item, index| {
             lengths[index] = item.query_sequence_len;
@@ -692,9 +658,9 @@ pub const Executor = struct {
             if (work.wants_greedy) greedy_prefills += 1;
         };
         const has_device_choices = all_decode_greedy and (prefill_count < claimed.len or greedy_prefills != 0);
-        const gpu_choices = has_device_choices and (cuda_packed or (build_options.enable_metal and
+        const gpu_choices = has_device_choices and build_options.enable_metal and
             !cb.decoderRuntimeHasActiveFrame() and
-            @import("../ops/metal_compute.zig").MetalCompute.reserveLightOnFrameArgmax(cb, claimed.len, cfg.vocab_size)));
+            @import("../ops/metal_compute.zig").MetalCompute.reserveLightOnFrameArgmax(cb, claimed.len, cfg.vocab_size);
         const prefix_logits_layout: PrefixLogitsLayout = if (gpu_choices) .final_host_rows else .all_host_rows;
         var host_prefills: usize = 0;
         var active_heads: [packed_head_rows.capacity]bool = @splat(true);
@@ -705,7 +671,7 @@ pub const Executor = struct {
         };
         const head_rows = try packed_head_rows.Plan.init(active_heads[0..claimed.len]);
         const needs_logits = scheduledStepNeedsLogits(claimed);
-        const shared_frame = !cuda_packed and self.packed_shared_frame and gpu_choices;
+        const shared_frame = self.packed_shared_frame and gpu_choices;
         const trace_frame = platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3");
         const before_submits = if (trace_frame) cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits else 0;
         // Device-greedy rows return token IDs. Only host-sampled prefixes
@@ -722,23 +688,15 @@ pub const Executor = struct {
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 packed_step_prefill_starts={d} packed_step_prefill_finishes={d} prepared_prefill_chunk_rows={d}\n", .{ prefix_starts, prefix_finishes, self.prepared_qwen_prefill_chunk_rows });
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 packed_recurrent_groups={d} packed_recurrent_rows={d}\n", .{ recurrent_groups, recurrent_rows });
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 packed_attention_groups={d} packed_attention_rows={d}\n", .{ attention_groups, attention_rows });
-            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 packed_input_frames={d} packed_cuda_steps={d}\n", .{ @intFromBool(!cuda_packed), @intFromBool(cuda_packed) });
+            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 packed_input_frames=1\n", .{});
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 packed_gpu_decode_rows={d} packed_cpu_logit_rows={d} packed_standalone_wide_heads={d}\n", .{ if (needs_logits and gpu_choices) claimed.len - prefill_count else 0, host_rows, @intFromBool(needs_logits and !gpu_choices and claimed.len > 16) });
             if (trace_frame) std.debug.print("LIGHTONOCR3 packed_shared_frame={d} packed_forward_submissions={d}\n", .{ @intFromBool(shared_frame), cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits -| before_submits });
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 packed_gpu_prefill_rows={d} packed_skipped_prefix_heads={d}\n", .{ if (needs_logits and gpu_choices) greedy_prefills else 0, if (!needs_logits) prefill_count else claimed.len - head_rows.count });
         };
         const session = self.context.session orelse return error.InvalidBatchDecodeState;
         var host_lease: @import("../backends/session.zig").RunPermit = .{ .session = session, .lease = null };
-        var host_loan: ?@import("packed_host_loan.zig").Loan = null;
-        errdefer {
-            if (host_loan) |*loan| loan.finishWithCleanup(.{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
-            host_lease.deinit();
-        }
-        if (cuda_packed and session.run_admission != null) {
-            host_loan = try self.preparePackedHostLoan(host_bytes);
-            try host_loan.?.validateBound(session, .{ .context = cb.ptr, .table = cb.vtable }, host_bytes, .{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() });
-            self.packed_host_preparations +|= 1;
-        } else if (!covered: {
+        errdefer host_lease.deinit();
+        if (!covered: {
             // Only the synchronized Reader worker can borrow PAGE credit.
             // Its claim pins each distinct state through CPU publication and
             // result teardown before the active execution scope unlocks.
@@ -793,11 +751,7 @@ pub const Executor = struct {
             // With no consumer the complete K/V write is unchanged and no
             // floating-point result is selected. Other query/FFN shapes need
             // release-model output and timing qualification before selection.
-            if (cuda_packed) {
-                terminal.narrow_attention = (!needs_logits);
-                if (terminal.narrow_attention)
-                    owned.context.packed_terminal_rows = &terminal;
-            } else if (cb.kind() == .metal and !needs_logits) {
+            if (cb.kind() == .metal and !needs_logits) {
                 owned.context.packed_terminal_rows = &terminal;
             }
         }
@@ -806,7 +760,7 @@ pub const Executor = struct {
         // lends that frame to the model and closes it after the F32 head.
         try cb.decoderRuntimeWaitSubmittedFrame();
         const Submission = @import("submission.zig").Scope;
-        var input_frame = if (cuda_packed) null else try Submission.begin(cb);
+        var input_frame: ?Submission = try Submission.begin(cb);
         defer if (input_frame) |*frame| frame.deinit();
         if (input_frame) |frame| if (!frame.owns) {
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -856,7 +810,7 @@ pub const Executor = struct {
         if (trace_frame and terminal.attention_applied)
             std.debug.print("LIGHTONOCR3 packed_terminal_kv_rows={d} evaluated_query_rows={d} output_rows={d}\n", .{ total, terminal.attention_rows, terminal.indices.len });
         forward_completed = true;
-        if (!needs_logits) return .{ .logits = null, .max_query_seq_len = total, .last_rows_only = true, .host_permit = host_lease, .host_loan = host_loan };
+        if (!needs_logits) return .{ .logits = null, .max_query_seq_len = total, .last_rows_only = true, .host_permit = host_lease };
 
         // Intermediate prefix rows update KV/state but never produce a
         // choice. Exclude them from the head and restore scheduler order
@@ -874,7 +828,7 @@ pub const Executor = struct {
         // path transfers ownership instead of opening a separate head frame.
         var head_frame: ?Submission = null;
         defer if (head_frame) |*frame| frame.deinit();
-        if (gpu_choices and !cuda_packed) {
+        if (gpu_choices) {
             if (shared_frame) {
                 // Transfer the producer/model frame's sole cancellation owner.
                 // The head still uses F32 inputs under the decode regime.
@@ -904,19 +858,13 @@ pub const Executor = struct {
         var tokens: ?[]u32 = null;
         errdefer if (tokens) |choices| a.free(choices);
         if (comptime build_options.enable_metal) {
-            if (gpu_choices and !cuda_packed) {
+            if (gpu_choices) {
                 try @import("../ops/metal_compute.zig").MetalCompute.ensureFrameArgmaxScope(cb);
                 const compact = try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return residentOperationUnavailable(3);
                 tokens = try head_rows.restoreOwned(a, compact, cfg.vocab_size);
                 if (cb.decoderRuntimeHasActiveFrame()) return residentOperationUnavailable(4);
                 head_frame = null;
             }
-        }
-        if (cuda_packed and gpu_choices) {
-            // Greedy prefix and decode rows share the existing suppressed
-            // device argmax. Sampled prefixes retain admitted F32 logits.
-            const compact = try cb.argmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return residentOperationUnavailable(5);
-            tokens = try head_rows.restoreOwned(a, compact, cfg.vocab_size);
         }
         // A fully device-greedy packet has no vocabulary rows for the CPU.
         // Keep an owned empty slice for the existing publication contract;
@@ -933,7 +881,7 @@ pub const Executor = struct {
             break :blk try cb.toFloat32(prefix_logits, a);
         } else try cb.toFloat32(logits, a);
         gpt_arch.applyFinalLogitSoftcapInPlace(cfg, host);
-        return .{ .logits = host, .packed_greedy_tokens = tokens, .prefix_logits_layout = prefix_logits_layout, .max_query_seq_len = total, .last_rows_only = true, .host_permit = host_lease, .host_loan = host_loan };
+        return .{ .logits = host, .packed_greedy_tokens = tokens, .prefix_logits_layout = prefix_logits_layout, .max_query_seq_len = total, .last_rows_only = true, .host_permit = host_lease };
     }
 
     fn packedQwenStepSelected(self: *const Executor, claimed: []const runtime.scheduler.native_generate.StepItem) bool {
@@ -1347,52 +1295,6 @@ pub const Executor = struct {
         }
     }
 };
-
-test "packed host preparation retries only reader contention under the claimed step" {
-    const Loan = @import("packed_host_loan.zig").Loan;
-    const Probe = struct {
-        gate: *const execution_control.ExecutionLane,
-        calls: usize = 0,
-        cancel_after_busy: bool = false,
-
-        fn prepare(raw: *anyopaque, _: *const ComputeBackend, bytes: usize, _: execution_control.InferenceExecutionControl) !Loan {
-            const probe: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expect(probe.gate.owned);
-            try std.testing.expectEqual(@as(usize, 35028), bytes);
-            probe.calls += 1;
-            if (probe.calls == 1) return error.ReaderAdmissionWindowBusy;
-            return error.ResourceTemporarilyUnavailable;
-        }
-
-        fn check(raw: ?*anyopaque) !void {
-            const probe: *@This() = @ptrCast(@alignCast(raw.?));
-            if (probe.cancel_after_busy and probe.calls != 0) return error.Cancelled;
-        }
-    };
-    for ([_]bool{ false, true }) |cancel| {
-        var mutex: std.atomic.Mutex = .unlocked;
-        var gate = execution_control.ExecutionLane{};
-        var probe = Probe{ .gate = &gate, .cancel_after_busy = cancel };
-        const backend: ComputeBackend = undefined;
-        var executor = Executor{
-            .context = .{
-                .allocator = std.testing.allocator,
-                .cb = &backend,
-                .gpt_config = undefined,
-                .execution_control = .{ .ptr = &probe, .check_fn = Probe.check },
-                .before_owned_forward = .{ .ptr = &probe, .prepare_fn = Probe.prepare },
-            },
-            .access = .{ .mutex = &mutex, .gate = &gate },
-        };
-        var scope = (try executor.access.acquireScope()).?;
-        defer scope.deinit();
-        executor.claimed_execution_scope = &scope;
-        const expected: anyerror = if (cancel) error.Cancelled else error.ResourceTemporarilyUnavailable;
-        try std.testing.expectError(expected, executor.preparePackedHostLoan(35028));
-        try std.testing.expectEqual(@as(usize, if (cancel) 1 else 2), probe.calls);
-        try std.testing.expect(scope.active and gate.owned);
-    }
-}
 
 test "physical decoder step cancellation publishes once before borrowing backend or work" {
     const Probe = struct {

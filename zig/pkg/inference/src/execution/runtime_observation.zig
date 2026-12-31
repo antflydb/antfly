@@ -385,8 +385,6 @@ pub const KernelScope = struct {
     cuda_audio_workspace: ?CudaAudioWorkspace = null,
     cuda_vendor_convolution: ?CudaVendorConvolution = null,
     cuda_decoder_workspace: ?CudaDecoderWorkspace = null,
-    cuda_decoder_declines: ?CudaDecoderDeclines = null,
-    cuda_decoder_retirements: ?CudaDecoderRetirements = null,
     attached: bool = false,
     /// Must be called only after the owner reaches final address-stable storage.
     pub fn begin(self: *KernelScope) void {
@@ -621,78 +619,6 @@ pub inline fn cudaDecoderWorkspace(workspace: CudaDecoderWorkspace) void {
             scope.cuda_decoder_workspace.?.submit_host_ns +|= previous.submit_host_ns;
             scope.cuda_decoder_workspace.?.capture_instantiate_host_ns +|= previous.capture_instantiate_host_ns;
             scope.cuda_decoder_workspace.?.readback_host_ns +|= previous.readback_host_ns;
-        }
-    }
-}
-
-/// Declines before a bounded decoder graph takes ownership of execution.
-pub const CudaDecoderDeclines = struct {
-    unsupported_geometry: u64 = 0,
-    missing_kv_binding: u64 = 0,
-    unsupported_lane_state: u64 = 0,
-    context_or_page_capacity: u64 = 0,
-    unbacked_kv_pages: u64 = 0,
-    unstable_weight_or_workspace: u64 = 0,
-    incompatible_layer_state: u64 = 0,
-    unstable_recurrent_state: u64 = 0,
-    admission_or_revalidation: u64 = 0,
-    workspace_admission: u64 = 0,
-    insufficient_replay_horizon: u64 = 0,
-
-    pub const Reason = @import("std").meta.FieldEnum(CudaDecoderDeclines);
-    pub const Counts = [@typeInfo(CudaDecoderDeclines).@"struct".field_names.len]u64;
-};
-
-pub inline fn cudaDecoderDeclined(reason: CudaDecoderDeclines.Reason) void {
-    if (active_kernels != null) cudaDecoderDeclinedEnabled(reason);
-}
-
-noinline fn cudaDecoderDeclinedEnabled(reason: CudaDecoderDeclines.Reason) void {
-    var active = active_kernels;
-    while (active) |scope| : (active = scope.previous) {
-        if (scope.cuda_decoder_declines == null) scope.cuda_decoder_declines = .{};
-        switch (reason) {
-            inline else => |tag| @field(scope.cuda_decoder_declines.?, @tagName(tag)) +|= 1,
-        }
-    }
-}
-
-/// Successful destruction of a previously bound decoder cohort.
-pub const CudaDecoderRetirements = struct {
-    before_recording: u64 = 0,
-    before_replay: u64 = 0,
-    after_replay: u64 = 0,
-    unavailable: u64 = 0,
-    last: Event,
-
-    pub const Reason = enum {
-        state_mutation,
-        reader_epoch,
-        foreground_step,
-        foreground_vision,
-        foreground_prefill,
-        page_state_cleanup,
-        mixed_prefill,
-        eager_decode,
-        binding_changed,
-        epoch_finished,
-    };
-    pub const Stage = enum { before_recording, before_replay, after_replay, unavailable };
-    pub const Event = struct { reason: Reason, stage: Stage, rows: usize };
-};
-
-pub inline fn cudaDecoderRetired(event: CudaDecoderRetirements.Event) void {
-    if (active_kernels != null) cudaDecoderRetiredEnabled(event);
-}
-
-noinline fn cudaDecoderRetiredEnabled(event: CudaDecoderRetirements.Event) void {
-    var active = active_kernels;
-    while (active) |scope| : (active = scope.previous) {
-        if (scope.cuda_decoder_retirements == null) scope.cuda_decoder_retirements = .{ .last = event };
-        const result = &scope.cuda_decoder_retirements.?;
-        result.last = event;
-        switch (event.stage) {
-            inline else => |stage| @field(result, @tagName(stage)) +|= 1,
         }
     }
 }

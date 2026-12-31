@@ -18,7 +18,6 @@ const context = @import("context.zig");
 const driver = @import("driver.zig");
 
 pub const max_packet_rows = @import("../kernel_geometry.zig").cuda_paged_decode_packet_rows;
-pub const max_verified_pair_pages = 16;
 pub const max_blocks = 4096;
 // Native decoder KV pages contain 16 tokens. The packet bounds aggregate
 // table ownership; individual request/context ceilings remain independent.
@@ -132,12 +131,6 @@ pub fn graphPackets(ends: []const usize, page_size: usize, counts: []usize) ?Pac
     return planPackets(ends, page_size, counts);
 }
 
-/// A single verified page still supplies two causal query positions.
-pub fn verifiedPairPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
-    if (ends.len > max_verified_pair_pages) return null;
-    return planPackets(ends, page_size, counts);
-}
-
 fn planPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
     if (page_size == 0 or ends.len == 0 or ends.len > 2 * max_packet_rows or counts.len != ends.len) return null;
     for (ends, counts) |end, *count| {
@@ -149,17 +142,6 @@ fn planPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRo
     const plan = PacketRows.init(ends.len, livePacketRows(counts)) catch return null;
     if (plan.tail != 0 and livePacketRows(counts[plan.first..]) != plan.tail) return null;
     return plan;
-}
-
-test "verified pair packet admits one page through its declared KV extent" {
-    var counts: [1]usize = undefined;
-    const one = verifiedPairPackets(&.{4033}, 16, &counts).?;
-    try std.testing.expectEqual(@as(usize, 1), one.count());
-    try std.testing.expectEqual(@as(usize, 1), one.at(0));
-    try std.testing.expectEqual(@as(usize, 253), counts[0]);
-    try std.testing.expect(verifiedPairPackets(&.{0}, 16, &counts) == null);
-    try std.testing.expect(verifiedPairPackets(&.{max_native_context_tokens + 1}, 16, &counts) == null);
-    try std.testing.expect(graphPackets(&.{4033}, 16, &counts) == null);
 }
 
 test "captured packet checks a bounded prefix without enlarging its fixed block table" {
@@ -324,13 +306,6 @@ pub const Params = extern struct {
     }
 };
 
-/// Check all packets together before the first write. Each writable logical
-/// block must be the sole occurrence of its physical ID, including within its
-/// own table. A two-token suffix can straddle two independently owned blocks.
-pub fn pairSuffixesDisjoint(packets: []const Params, capacity_tokens: usize) bool {
-    return suffixesDisjoint(2, 2, packets, capacity_tokens);
-}
-
 fn suffixesDisjoint(comptime positions: usize, comptime max_packets: usize, packets: []const Params, capacity_tokens: usize) bool {
     if (packets.len == 0 or packets.len > max_packets) return false;
     const Index = struct {
@@ -403,18 +378,6 @@ const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = @import("embedded_module.zig").profile(catalog.paged_attention_bf16).image;
 }, catalog.paged_attention_bf16_entries);
 
-test "verified pair attention protects both writable blocks across packet boundaries" {
-    var packets: [2]Params = @splat(.{ .items = 1, .page_size = 16 });
-    try std.testing.expect(packets[0].appendPage(0, 17, 16, &.{ 1, 2 }));
-    try std.testing.expect(packets[1].appendPage(0, 33, 32, &.{ 0, 3, 4 }));
-    try std.testing.expect(pairSuffixesDisjoint(&packets, 80));
-    try std.testing.expect(!pairSuffixesDisjoint(&packets, 79));
-    for ([_]u32{ 1, 2 }) |shared| {
-        try std.testing.expect(packets[1].appendPage(0, 33, 32, &.{ shared, 3, 4 }));
-        try std.testing.expect(!pairSuffixesDisjoint(&packets, 80));
-    }
-}
-
 pub const Module = struct {
     program: Program = .{},
     calls: usize = 0,
@@ -442,22 +405,6 @@ pub const Module = struct {
         try self.program.launch(ctx, .write_suffix, (params.row_values + 127) / 128, params.items, 128, &args);
         self.suffix_write_calls += 1;
     }
-    /// Inputs and outputs are [item][2 consecutive positions][head][256].
-    /// Page metadata names the second position of each independently owned row.
-    pub fn writePairSuffix(self: *Module, ctx: *context.CudaContext, params: *Params) !void {
-        var args = [_]?*anyopaque{@ptrCast(params)};
-        try self.program.launch(ctx, .write_pair_suffix, (params.row_values + 127) / 128, params.items * 2, 128, &args);
-        self.suffix_write_calls += 1;
-    }
-
-    pub fn runPair(self: *Module, ctx: *context.CudaContext, params: *Params) !void {
-        var args = [_]?*anyopaque{@ptrCast(params)};
-        try self.program.launch(ctx, .grouped_pair_chunks32_d256, params.kv_heads, params.items * params.chunks, 256, &args);
-        try self.combine(ctx, params, 2 * params.items * params.heads);
-        self.calls += 1;
-        self.items += params.items;
-    }
-
     fn combine(self: *Module, ctx: *context.CudaContext, params: *const Params, rows: u32) !void {
         var merge = CombineParams{ .out = params.out, .partials = params.partials, .statistics = params.statistics, .rows = rows, .chunks = params.chunks };
         var args = [_]?*anyopaque{@ptrCast(&merge)};

@@ -178,7 +178,6 @@ pub const GatedDeltaStepRequest = struct {
 };
 pub const kernel_descriptor = @import("kernel_descriptor.zig");
 pub const physical_storage = @import("physical_storage.zig");
-pub const DecoderWorkspace = @import("kernel_backend.zig").DecoderWorkspace;
 pub const KernelBackend = @import("kernel_backend.zig").VTable;
 
 /// Result of an optional backend lookup for immutable scalar model metadata.
@@ -3338,12 +3337,6 @@ pub const ComputeBackend = struct {
         const op = self.vtable.boundaryDownload orelse return error.UnsupportedGlinerBoundaryDevice;
         try op(self.ptr, tensor, output);
         try self.checkExecutionControl();
-    }
-
-    pub fn decoderWorkspace(self: *const ComputeBackend) ?*const DecoderWorkspace {
-        const kernels = self.vtable.kernels orelse return null;
-        const workspace = kernels.decoderWorkspace orelse return null;
-        return if (kernels.accepts(self.vtable)) workspace else null;
     }
 
     pub fn kind(self: *const ComputeBackend) BackendKind {

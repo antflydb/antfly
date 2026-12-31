@@ -46,16 +46,7 @@ pub const Weights = struct {
 /// compilation. Backend/weight adapters are explicit borrows; task publication
 /// is outside this interface. The backend owner must outlive cache bindings
 /// and resident outputs.
-/// One mandatory packed CPU packet.
-/// The real Reader owns the synchronous outside-window transition; no loan
-/// or borrowed phase can confer Model/provider/step authority by itself.
-pub const PackedHostPreparation = struct {
-    ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, *const ops.ComputeBackend, usize, InferenceExecutionControl) anyerror!@import("../execution/packed_host_loan.zig").Loan,
-};
-
 pub const Context = struct {
-    before_owned_forward: ?PackedHostPreparation = null,
     allocator: std.mem.Allocator,
     cb: *const ops.ComputeBackend,
     gpt_config: *const @import("../models/gpt.zig").Config,
