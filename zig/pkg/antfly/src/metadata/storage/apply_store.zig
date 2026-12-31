@@ -10926,6 +10926,32 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         // the separate clone above exercises committed acceptance and reopen.
     }
 
+    fn expectDeliveryAdmission(
+        alloc: std.mem.Allocator,
+        clone: *ApplyStore,
+        group: u64,
+        bytes: []const u8,
+        floor: u16,
+        comptime validate: anytype,
+    ) !void {
+        // Checkpointable journals already require paired evidence. Simulate
+        // losing the decoder floor separately from replaying a valid image.
+        const active = (try clone.topologyActivation(group)).?;
+        try std.testing.expect(floor >= ProofPolicy.index_publication.version() and active.version >= floor);
+        try std.testing.expect((try validate(clone, group, bytes)).submit);
+        var key_buf: [160]u8 = undefined;
+        const key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
+        const original = try std.json.Stringify.valueAlloc(alloc, active, .{});
+        defer alloc.free(original);
+        var lowered = active;
+        lowered.version = floor - 1;
+        const stale = try std.json.Stringify.valueAlloc(alloc, lowered, .{});
+        defer alloc.free(stale);
+        try clone.store.put(key, stale);
+        defer clone.store.put(key, original) catch unreachable;
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, validate(clone, group, bytes));
+    }
+
     fn testDurableSourceCompletion(alloc: std.mem.Allocator, group: u64, initial: []const u8, first: index_delivery.Request, second: index_delivery.Request, request: index_delivery.CompletionRequest, signing_root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
         var ack_arena = std.heap.ArenaAllocator.init(alloc);
         defer ack_arena.deinit();
@@ -10957,7 +10983,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 defer alloc.free(entries);
                 try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = entries });
             }
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, clone.validateRelationalIndexSourceCompletion(group, bytes));
+            try expectDeliveryAdmission(alloc, &clone, group, bytes, request.decoderVersion(), ApplyStore.validateRelationalIndexSourceCompletion);
             {
                 var read = try clone.store.beginReadTxn();
                 defer read.abort();
@@ -12294,7 +12320,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var clone = try ApplyStore.init(alloc, .{ .root_dir = path });
             defer clone.deinit();
             try std.testing.expect(try clone.snapshotBuilder().installSnapshot(alloc, group, 100, initial));
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, clone.validateRelationalIndexSourceAcceptance(group, bytes));
+            try expectDeliveryAdmission(alloc, &clone, group, bytes, request.decoderVersion(), ApplyStore.validateRelationalIndexSourceAcceptance);
             const entries = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 101, .entry_type = .normal, .data = encoded }});
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 101, .entries_bytes = entries });
@@ -89429,7 +89455,7 @@ test "relational index publication snapshot key registry requires the QuePaxa de
     var activation_buffer: [160]u8 = undefined;
     const activation_key = try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group);
     try values.put(a, try metadataIncarnationKeyForGroup(&incarnation_buffer, group), &incarnation);
-    var activation: topology_protocol.Activation = .{ .version = topology_protocol.quepaxa_index_receipt_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
+    var activation: topology_protocol.Activation = .{ .version = topology_protocol.quepaxa_index_delivery_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
     const old = try std.json.Stringify.valueAlloc(a, activation, .{});
     defer a.free(old);
     try values.put(a, activation_key, old);
@@ -89438,14 +89464,18 @@ test "relational index publication snapshot key registry requires the QuePaxa de
     // The decoder floor reads only the retained wire marker. The snapshot
     // record validator separately authenticates the canonical delivery row.
     const header: [index_delivery.SourceRecord.prefix_len]u8 = @splat(0);
-    var retained = header ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
+    var retained = header ++ "{\"proof\":{\"quepaxa_prefix\":{}},\"closure_mldsa87\":\"proof\"}".*;
     const rows = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = &retained }};
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
-    activation.version = topology_protocol.quepaxa_index_delivery_version;
+    activation.version = ProofPolicy.index_publication.version();
     const upgraded = try std.json.Stringify.valueAlloc(a, activation, .{});
     defer a.free(upgraded);
     try values.put(a, activation_key, upgraded);
     try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
+    // Even a current decoder cannot admit a source without its PQ proof.
+    var unpaired = header ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
+    const invalid = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = &unpaired }};
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &invalid, &values, null));
 }
 
 test "relational index publication terminal ACK snapshot key registry includes exact lock retirement" {
