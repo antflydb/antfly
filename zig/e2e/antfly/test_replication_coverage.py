@@ -741,6 +741,7 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
         "scale_out_scaling_cluster",
         "split_scaling_cluster",
         "manual_merge_cluster",
+        "resolution_cluster",
     ],
 )
 def test_scaling_report_pairs_only_replicated_listeners(tmp_path, monkeypatch, fixture):
