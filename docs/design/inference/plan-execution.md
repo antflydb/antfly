@@ -915,7 +915,8 @@ normalization. Against the host front end the largest difference is 5e-5.
   is then one segment up to its logits readback.
 - **Decode switch.** A planned step is always the paged one: views of the
   sequence's paged KV, run through a plan. `ANTFLY_GPT_PLAIN_KV=0` keeps
-  the pipeline's own decode, and `1` takes planned steps on a backend whose
+  the pipeline's own decode (except Gemma 4 E2B, E4B and 26B-A4B on CUDA,
+  which always take planned steps where one serves, 2026-12-31), and `1` takes planned steps on a backend whose
   trait is off. Unset, a sequence decodes with planned steps when all of
   these hold:
   - the backend's `planned_decode` trait is set (native and Metal);
@@ -23165,3 +23166,128 @@ re-run here). Peak RSS unchanged (E2B 2.7 GB, E4B 3.2 GB).
 - Flash as Whisper's default encoder attention (equal speed, identical
   transcripts; held with the flip).
 - O(1) pin membership (pinning scans the weight map at record time).
+
+
+## Gemma 4 native KV checkpoints on CUDA with planned decode, 2026-12-31
+
+Branch `plan-2106-gemmackpt` (now on 9d2ebe21e0, the kvwindow fix below). On the GB10,
+`qualify_native_checkpoint_http.py` on E4B failed on both routes:
+planned decode and `ANTFLY_GPT_PLAIN_KV=0`. The checkpoint
+endpoints had not worked on CUDA since d998532012 and had never worked on
+any GPU except sm_89. Plans were not the cause. There were four causes, found and fixed in order:
+
+1. **`UnsupportedCompactionQueryReplay` on every request.** d998532012 made
+   `decoder_forward.cudaReplayLastLogitsEnabled()` a constant `true` (the
+   switch went, the default stayed). `collectAttentionMatchQueries` and the
+   `ATTENTION_MATCH_EXACT_PREFILL_PROBE` both refused while it was true; the
+   qualification scripts used to set `ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS=0`.
+   Request replay capacity was not involved: `preparePagedReplay` already
+   skips checkpoint requests. Both checks now refuse only a forward that
+   prefers a graph (`gpt.cudaDecodeGraphReplayPrefersGraph`); last-row
+   logit projection starts no capture. The `TEMP_ARENA_AUTOPLAN` env check
+   is gone too: it refused only an explicit value equal to the default. The
+   forced replay KV capacity and fixed temporary slot period stay excluded,
+   because they resize or re-slot the shadow KV. The scripts now clear the
+   tuning wrapper's forced 544-row capacity (b1e10722d5).
+2. **`UnsupportedCompactionQueryRoute`.** `beginAttentionMatchRepeat` and
+   `kernels.attentionMatchRepeatEligible` admitted only sm_89 (the L4 used
+   for the original qualification). The repeat kernels are portable
+   warp-shuffle CUDA in the bundled image. The fit and fitted-decode fatbins
+   already carry sm_75 to sm_121. Both device checks are gone; kernel
+   presence and the cache/query contract admit the kernels
+   (542fb722e0, 1a3c082a99).
+3. **Resumed rows on planned steps and chunks.** A resumed checkpoint
+   decodes and appends through its fitted cache (`gqaAttentionMatch`, the
+   device KV's attention-match binding). Each call trims the local window,
+   appends donors, uploads head descriptors, reads back a finite-value
+   status and synchronizes, and advances logical lengths on the host. A
+   recorded frame can repeat none of that. Planned decode steps on a resumed
+   sequence would not replay. Its planned prompt chunks failed outright:
+   `UnsupportedAttentionMatchRoute` on the appended multi-chunk resume, and
+   `InvalidAttentionMatchCache` after a `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`
+   in `cacheAppendAttention` in the quality suite. For now resumed steps and
+   chunks run eager and reserve no planned rows (f0e51c15dc, bd81d8e3a9).
+   This is a stepping stone, not the goal; see "Still open" below.
+4. **`InvalidPagedKvState` on the request after a checkpoint. This was not
+   a checkpoint bug.** It was an ordinary planned-decode bug on the CUDA
+   default, with f16 KV, which is also the default dtype for E4B there.
+   `preparePromptState` reserves a request's device capacity for prompt plus
+   `max_tokens`, rounded up to 16 rows. That reservation sets the
+   sequence's `device_capacity_limit_tokens`. Planned steps then reserved
+   ahead to the next 256-row boundary past the prompt. The CUDA layer
+   covering the reserved blocks refuses a table longer than the limit. The
+   qualification's appended request had 9,626 prompt tokens and 16 to
+   generate, so its limit was 9,648 rows; the reserve-ahead asked for 9,728.
+   Only workers that had already served a request failed: the first planned
+   step of a fresh process is not recorded in frames (inferred, not traced).
+   The checkpoint, the windowed sliding-layer store and prefix reuse were all
+   incidental. On the old binary, max_tokens 128 (limit 9,760) passed and 16
+   failed in the same process; 8,189 + 16 (limit 8,208 against 8,192) and
+   9,707 + 16 (9,728 against 9,728) passed. Fix: `reserveCapacityTokens` caps
+   the reserve-ahead at the sequence's device capacity limit. The request
+   never writes past it. Committed as 9d2ebe21e0 on `plan-2106-kvwindow-fix`,
+   merged ahead of this branch. Test: "decode state reserves KV ahead no
+   further than a request's device capacity limit". Metal sets no device
+   capacity limit (`reserveDeviceTokenCapacity` is CUDA f16 only), so its
+   256-row reserve-ahead has nothing to collide with.
+
+Results (GB10, E4B Q4_0, ReleaseFast full dev CLI, shared GPU lane, so these
+are correctness runs, not timings):
+
+| Run | Planned decode (default) | `ANTFLY_GPT_PLAIN_KV=0` (gated, before a6aeb04ba1) |
+|---|---|---|
+| HTTP roundtrip before (5613195fa0 tree) | 500 `UnsupportedCompactionQueryReplay` | same |
+| HTTP roundtrip, 1a3c082a99 | baseline, prepare and resume pass ("violet-729"); the appended ordinary request fails `InvalidPagedKvState` (item 4) | passes: export, same-process resume, appended multi-chunk input, SSE, prefix and checksum rejection, recovery |
+| HTTP roundtrip, 9d2ebe21e0 + f0e51c15dc | the appended ordinary request passes; the appended multi-chunk resume fails 400 `UnsupportedAttentionMatchRoute` (item 3) | (not rerun) |
+| HTTP roundtrip, 01e1ea85c5 (bd81d8e3a9) | passes, every step "violet-729": baseline, prepare, same-process resume, appended baseline, appended multi-chunk resume, SSE, prefix and checksum rejection, recovery, cross-process resume and multi-chunk append; peak 3.9 GB RSS, 10.3 GB GPU | (removed) |
+| Bounded 8k f16 quality suite, 16 critical cases (suite 11b58796…) | 01e1ea85c5: full KV 13/16, compacted resume 13/16, zero regressions; peak 4.2 GB RSS | full KV 13/16, compacted resume 13/16, zero regressions |
+
+Both arms fail the same three cases: v2-code-01, v2-code-03 and
+v2-instruction-03, the same three as the L4 qualification. Per-case outcomes
+(compacted against unchanged for insufficient savings) differ between the
+arms in 4 of 16 cases, because the planned prefill's query rows differ in
+rounding from the gated prefill's.
+
+**Still open: resumed checkpoints on plans.** The resumed sequence's chunks
+and steps are eager. The goal is fitted attention as a replay-safe plan op:
+- `gqaAttentionMatch` and `Runner.append`/`attend` must record in a CUDA
+  frame:
+  - per-layer head descriptors in persistent device memory, written before
+    the frame (as `settlePlanStepKv` does for paged KV);
+  - row counts, starts and logical lengths read from device words, not
+    kernel arguments;
+  - the finite-value status checked after the frame instead of read back
+    per call;
+  - no synchronize inside;
+  - head growth and `retainLocalWindow` done at settle time.
+- The splits count (one per 256 kept rows) may re-record at its boundaries,
+  as the reserve-ahead chunks do.
+- Then flip resumed chunks and steps to planned, delete the eager branches
+  from bd81d8e3a9 and f0e51c15dc, and show text identical to the rows above
+  with timing no slower.
+
+Metal has no native checkpoint route at all: the server refuses checkpoint
+requests off CUDA (`UnsupportedAttentionMatchRoute`), and the fit, repeat and
+fitted-decode kernels are CUDA-only. A backend fitted-attention op with a
+Metal implementation would be the way in.
+
+**Gated decode on CUDA (task 6, scoped).** `ANTFLY_GPT_PLAIN_KV=0` no longer
+selects the gated decode for Gemma 4 E2B, E4B or 26B-A4B on CUDA, nor the
+drafted gated path (`plannedSpeculationRequested` is now always true for
+them) (a6aeb04ba1). Eager CUDA decode for these models remains reachable
+from three places. Resumed checkpoints reach it (item 3 above; making
+fitted attention a replay-safe plan op would remove this). So does a step
+`plainKvStepServes` declines. So do prompt-lookup and select_v1 requests.
+The request-local whole-model graph replay (`bounded_decode_graph`, 156
+references in `cuda_compute.zig`) is reached now only when an exclusive
+greedy request's eager decode runs with request replay configured. No CUDA
+code was deleted in this round.
+
+Filtered tests on 01e1ea85c5 (Debug, `-Dtest-architectures=gpt`, GB10,
+shared lane): 138 selected, 137 passed, 1 skipped. Filters: `attention_match*`,
+"attention match repeat", "checkpoint shadow queries" (it failed under the
+constant before), "checkpoint request admission", "request replay reaches
+architecture capture", "planned prompt chunks", "plain steps after a
+speculative", "decode state reserves KV ahead" and "CUDA prefill KV
+reservation".
+
