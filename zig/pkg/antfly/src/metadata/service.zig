@@ -12547,7 +12547,7 @@ pub const MetadataHttpService = struct {
     /// activation or DROP retires it. A new leader can start from zero.
     pub const ActivationCursor = struct {
         after: u64 = 0,
-        yield_after_progress: bool = false,
+        short_yield: bool = false,
         sibling_due_ns: u64 = 0,
 
         const batch_limit = 8;
@@ -12558,22 +12558,27 @@ pub const MetadataHttpService = struct {
         // can still mean a blocked restore, so require confirmed completion
         // before admitting another table. Never wrap in the same turn.
         fn drain(self: *@This(), task: anytype) !void {
-            self.yield_after_progress = false;
+            self.short_yield = false;
             const deadline = task.now() +| batch_ns;
-            for (0..batch_limit) |_| {
+            for (0..batch_limit) |i| {
                 const previous = self.after;
                 const completed = try task.step(self);
+                // A deferred tail item already waited for its next turn.
+                // Yield once after an empty exclusive seek resets the cursor
+                // instead of paying a second full backoff before the head.
+                // A genuinely idle queue and every blocked item still wait.
+                if (i == 0 and previous != 0 and self.after == 0 and !completed) self.short_yield = true;
                 if (!completed or self.after == 0 or self.after == previous) return;
                 // This bounds admission only. A started installation keeps
                 // its original per-range deadline and shutdown cancellation.
                 if (task.now() >= deadline) break;
             }
-            self.yield_after_progress = true;
+            self.short_yield = true;
         }
 
         pub fn takeRetryDelayNs(self: *@This()) u64 {
-            defer self.yield_after_progress = false;
-            return if (self.yield_after_progress) yield_ns else std.time.ns_per_s;
+            defer self.short_yield = false;
+            return if (self.short_yield) yield_ns else std.time.ns_per_s;
         }
 
         // Yielding to other executor work during a CREATE burst must not
@@ -24848,7 +24853,7 @@ test "statement recovery uses the owner clock for metadata and installation atte
 test "statement recovery drains only completed fresh activations and yields on a bounded budget" {
     const Cursor = MetadataHttpService.ActivationCursor;
     const Worker = struct {
-        const Action = enum { completed, blocked, repeated, empty, canceled };
+        const Action = enum { completed, blocked, deferred, repeated, empty, canceled };
         actions: []const Action = &.{},
         calls: usize = 0,
         elapsed: u64 = 0,
@@ -24869,8 +24874,9 @@ test "statement recovery drains only completed fresh activations and yields on a
                     return false;
                 },
                 .canceled => return error.Canceled,
-                .completed, .blocked => {
+                .completed, .blocked, .deferred => {
                     cursor.after += 1;
+                    if (action == .deferred) return error.StatementOwnerDeferred;
                     return action == .completed;
                 },
             }
@@ -24896,6 +24902,20 @@ test "statement recovery drains only completed fresh activations and yields on a
     try cursor.drain(&waiting);
     try std.testing.expectEqual(4, waiting.calls);
     try std.testing.expectEqual(0, cursor.after);
+    try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
+
+    // No retry in this turn, even when one deferred table is the entire
+    // queue. Only the empty seek following that backoff gets a short yield.
+    var tail = Worker{ .actions = &.{ .deferred, .empty, .empty } };
+    try std.testing.expectError(error.StatementOwnerDeferred, cursor.drain(&tail));
+    try std.testing.expectEqual(1, tail.calls);
+    try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
+    try cursor.drain(&tail);
+    try std.testing.expectEqual(2, tail.calls);
+    try std.testing.expectEqual(0, cursor.after);
+    try std.testing.expectEqual(Cursor.yield_ns, cursor.takeRetryDelayNs());
+    try cursor.drain(&tail);
+    try std.testing.expectEqual(3, tail.calls);
     try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
 
     var repeated = Worker{ .actions = &.{ .completed, .repeated } };
