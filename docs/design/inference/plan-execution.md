@@ -22123,3 +22123,158 @@ Still not done:
   prefill; speculative CUDA timing is deferred under the GPU triage.
 - A4B on CUDA, the KV checkpoint port onto the planned route, and deleting
   the gated decoder are not started.
+
+## Native CPU kernels on macOS and Qwen 3.5 planned prompt chunks, 2026-12-30
+
+### Native kernels: what was serial and why
+
+A per-kernel profile (`sample` on a non-stripped ReleaseFast dev CLI,
+Gemma 4 E2B decode at 1k tokens, M4 Max) showed about 3.6 of 14 cores
+busy. Most of the main thread's time was work that ran on one core while
+the other threads waited:
+
+| Main-thread share | Kernel | Cause |
+|---|---|---|
+| 36% | `gqaPagedAttentionDirect` (paged decode attention) | serial loop over query heads |
+| 16% | `linearQ6KPreparedQ8KActivationRange` (Q6_K head) | the one-row Q4_K/Q6_K column split was gated to Linux |
+| 13% | `dotQ4_0Block` via `linearNoBiasQuantizedTyped` (per-layer input gates and projections) | below the shared plan's 512-column / 16k-unit floor |
+| all | quantized worker hand-off | the spinning kernel pool was Linux-only; macOS went through Io groups (parked workers) or ran serially without an Io |
+
+Qwen3 0.6B Q4_K_M prefill (18 s for 1k tokens): `linearNoBiasQ4Q5KPreparedPanel`
+(the F32-activation Q4_K panel kernel, 40% of the main thread, no parallel
+form) and the per-key paged attention for prompt chunks (35%, every key read
+once per query row; only Gemma took the tiled schedule).
+
+Fixes (all bit-identical to the serial programs unless noted):
+
+- `linalg.pool.supports_spin_pool` (Linux and macOS); quantized projection
+  workers dispatch through `dispatchKernelJobs`.
+- `singleRowPackedKColumns` on every ARM host (columns split on panel
+  boundaries).
+- `typedColumnParallelPlan`: the typed path dots each column alone, so small
+  one-row projections split at 32 columns and 8k units per worker.
+- Paged decode attention over F32 pages splits query heads over the pool
+  (F16/FP8 rows widen into one shared scratch row and stay serial).
+- `linearNoBiasQ4Q5KPreparedPanel` splits rows into ranges starting on even
+  rows, so the two-row tiles pair as in one serial pass.
+- `linalg.attention.flashCausalAttentionHostIntoParallel(WithGemm)`: query
+  blocks round-robin over up to 8 lanes, each with its own workspace;
+  validated bit-identical to the serial schedule and against an F64
+  reference (GQA, offsets, sliding window). The native
+  `flashCausalAttentionHost` (rerankers, host fallbacks) uses it.
+- Native prompt chunks of 64 rows or more take `tryGqaTiledPagedPrefill`
+  (gathered pages, Accelerate GEMM tiles, lanes). Not bit-identical to the
+  per-key loop it replaces (tiled reduction order, the same program Gemma 4
+  already used); Qwen3 0.6B ids were unchanged. Its scratch cap rose from 16
+  to 64 MiB (reserved against the run budget; a budget too small for all
+  lanes runs one lane) so 16k-token E2B and 8k-token Qwen3 chunks stay tiled.
+- The gated delta recurrence splits value heads over the pool on every host
+  (was Linux with an Io only); unmasked flash attention head lanes run on the
+  pool with or without an Io.
+
+### Results (wolfspider M4 Max CPU, ReleaseFast pruned dev CLI)
+
+Base is plan-2106 d6ff01e08d, head is this branch, built the same way; two
+interleaved rounds under wolf-fifo and the timing slot; llama.cpp is
+`llama-server -ngl 0 --device none` (`~/ref/llama.cpp-build`), same prompts,
+64 tokens, its own timings, same session. Every row's token ids (or reranker
+score hash) are identical between base and head. All our rows are the
+planned route (planned steps; planned prompt chunks where the gate admits).
+
+Gemma 4 E2B Q4_0, decode tok/s:
+
+| Prompt tokens | Base | Head | llama.cpp CPU |
+|---|---|---|---|
+| 31-55 | 36.0 | 46.7 | 128.2 |
+| ~1k | 24.4 | 42.6 | 112.0 |
+| ~3k | 19.3 | 38.9 | 99.3 |
+
+Gemma 4 E2B prefill, ms: ~1k 2,330 -> 2,050 (llama.cpp 599); ~3k 6,150 ->
+5,110 (llama.cpp 1,932). Peak RSS unchanged (7.7 to 9.7 GiB).
+
+Qwen3 0.6B Q4_K_M at ~1k tokens: prefill 17,170 -> 3,250 ms (llama.cpp 800),
+decode 18.1 -> 32.7 tok/s (llama.cpp 141.6).
+
+Qwen3-Reranker-0.6B (BF16), warm medians: 16 documents (254 tokens
+longest) 4,320 -> 1,810 to 1,890 ms; 8 documents (511 tokens) 7,690 ->
+2,610 to 2,720 ms. Planned against eager in the same process is still 0.1 to
+1.5% slower, so native rerankers stay eager.
+
+Gemma 4 E2B image prompt (receipt): `multimodal_prepare` (the eager vision
+tower) 1,726 to 1,740 base, 1,721 to 1,798 head; image-prompt prefill 809 to
+877 -> 745 to 868; decode 32 -> 46 tok/s. The tower's planned form stays off.
+
+Whisper small, jfk.wav (11 s): encoder 394 to 404 ms base, 392 to 395 head
+(its attention lanes already ran with an Io); whisper.cpp CPU (`-ng -t 10`)
+encode 274 to 286 ms, total 598 to 636 against our 752 ms. Large-v3-turbo:
+whisper.cpp encode 1,212 to 1,227 ms; ours not rerun this round.
+
+### Qwen 3.5 planned prompt chunks (backend-neutral)
+
+Qwen 3.5 prompts (LightOnOCR-3, the Decider's text model) prefilled eagerly
+on every backend: `plannedPrefillServes` excluded the family because a
+chunk's rerun would advance the recurrent state twice. Prompt chunks now
+run through `plannedPrefillChunk` with the slot pair planned steps use
+(`gpt.PlainRecurrentState`): the forward over rows `[start, end)` reads slot
+`slot(start)` and writes the other, and `commit(start, end)` runs only after
+`plan.end()` succeeds, so a declined or diverged chunk reruns from the same
+input. A chunk of an even number of rows leaves its state in the slot its
+first row read; `shift` records that, and later chunks and steps read
+`(position + shift) % 2`. Chunk recordings are keyed by the slot they read.
+The positioned route (M-RoPE rows of a LightOnOCR-3 page) takes the same
+chunks (`plannedQwen3VlPrefillServes` admits Qwen 3.5 vision prompts without
+DeepStack).
+
+- A sequence with no state yet starts from zeroed slots, so a planned prompt
+  does not need the eager core to have run. The last chunk writes the
+  committed slot back (`writeBack`) for eager steps, prompt caches and later
+  requests; planned steps go on from the slots. Metal makes the sequence's
+  device history on that write-back (`MetalCompute.ensureRecurrentState`);
+  native copies its host slices directly.
+- The gate is `plannedRecurrentPrefillEnabled`: `BackendTraits.planned_prefill`
+  and `planned_recurrent_prefill`, `qwen35PlainStepServes`; it does not depend
+  on planned steps. `ANTFLY_GPT_PLAIN_KV=1` turns the chunks on where the
+  trait is off, `=0` off. `planned_recurrent_prefill` is on for Metal; native
+  stays off (below). CUDA opts in (LightOnOCR-3 owner) by setting it and
+  making a fresh sequence's device state in `writeBack`.
+- `gpt generate --prefill-chunk-size N` sets the chunk rows.
+
+Identity: every arm gives the eager prefill's output.
+
+| Model / input | Backend | Chunk rows | Result |
+|---|---|---|---|
+| LightOnOCR-3 0.8B, letter page (767 rows), `gpt generate` | native | 767 | same token ids |
+| LightOnOCR-3 0.8B, 1k-token text | Metal | 256, 301, 4096 | same ids, planned chunks with eager or planned steps |
+| LightOnOCR-3 0.8B, 1k-token text | native | 301 | same ids |
+| LightOnOCR-3 0.8B and 4B, letter and shipping pages, reader route ("LightOnOCR3 real checkpoint" test, stinkbug, Debug test binary) | Metal | whole page | same page text |
+
+Timing, eager chunks against planned chunks (wolfspider, ReleaseFast, warm
+passes of two interleaved rounds):
+
+| Input | Backend | Eager prefill (ms) | Planned prefill (ms) |
+|---|---|---|---|
+| LightOnOCR-3 0.8B, 3k-token text, 301-row chunks | Metal | 573 to 583 | 553 to 572 |
+| same, one 4,096-row chunk | Metal | 444 to 456 | 449 to 453 |
+| LightOnOCR-3 0.8B, letter page | native | 902 to 956 | 934 to 955 |
+
+Reader-route pages on stinkbug (whole request, eager steps in both arms,
+Debug host code): 0.8B letter 677 to 683 -> 663 to 668 ms, shipping 721 to
+744 -> 703 to 717; 4B letter 2,546 to 2,565 -> 2,513 to 2,531, shipping
+2,657 to 2,701 -> 2,636 to 2,652.
+
+Metal is no slower, so its trait is on. Native is within noise in one round
+and about 4% slower in the other, so native keeps eager chunks.
+
+### Not done
+
+- Native is still 2.5 to 2.7x behind llama.cpp's CPU decode on E2B and 3.4
+  to 4x behind its prefill; Qwen3 0.6B decode 4.3x and prefill 4x. The next
+  per-kernel profile (head) is needed: the Q4_0 GEMV kernel itself, the
+  remaining serial ops between projections, and the gathered-page copy.
+- Native reranker planned arm 0.1 to 1.5% slower than eager; not the default.
+- Whisper encoder: 394 ms against whisper.cpp's 280 (small); the F16-weight
+  option was not tried. Large-v3-turbo not re-timed.
+- Gemma 4 vision tower unchanged on native (planned stays off).
+- `gpt generate --image` on Metal fails with ProcessIsolationRequired (base
+  too); pages were checked through the reader test instead.
+- Maximum context depths (16k E2B, 32k+) not re-run this round.
