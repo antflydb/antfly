@@ -30054,6 +30054,70 @@ fn activationMultiply(ctx: *anyopaque, gate: CT, up: CT, activation: ops.Decoder
     return result;
 }
 
+/// An EmbeddingGemma 2 layer norm by weight kind, as one kernel. Alone it
+/// writes the F32 rows and a BF16 copy, which the projection that follows
+/// reads instead of converting the rows itself. With a residual it is the
+/// residual add (`r + rmsNorm(x)`), times the layer's scalar when `scale` is
+/// not 1 (`scale` is that scalar's value, read before the forward).
+fn embeddingWorkspaceNorm(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingModelWeight, input: CT, residual: ?CT, dim: usize, eps: f32, scale: f32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    var name_buffer: [192]u8 = undefined;
+    const name = switch (kind) {
+        .final_norm, .ple_norm => kind.suffix(),
+        else => try std.fmt.bufPrint(&name_buffer, "language_model.layers.{d}.{s}", .{ layer, kind.suffix() }),
+    };
+    const weight = try getWeight(ctx, name);
+    if (tensorFromCt(weight).dtype != .f32) return null;
+    if (residual) |sum_with| {
+        if (scale == 1) return rmsNormAddTensor(ctx, input, weight, sum_with, dim, eps);
+        const scalar = try getWeight(ctx, try std.fmt.bufPrint(&name_buffer, "language_model.layers.{d}.layer_scalar", .{layer}));
+        if (tensorFromCt(scalar).dtype != .f32 or tensorFromCt(scalar).elem_count != 1) return null;
+        return rmsNormAddOutputScaleTensor(ctx, input, weight, sum_with, scalar, dim, eps);
+    }
+    const input_tensor = tensorFromCt(input);
+    try ensureF32(input_tensor);
+    if (dim == 0 or input_tensor.elem_count % dim != 0) return error.InvalidShape;
+    try ensureCount(tensorFromCt(weight), dim);
+    const rows = input_tensor.elem_count / dim;
+    if (rows < 2 or self.kernels.rms_norm_f32_bf16 == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or self.cublaslt == null) return null;
+    const shape = try dupeShape(self.allocator, input_tensor.shape);
+    errdefer self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    var mirror = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16));
+    errdefer discardUnpublishedDeviceBuffer(self, &mirror);
+    var norm_profile_scope = beginPrefillProfile(self, .norm, rows);
+    defer if (norm_profile_scope) |*scope| scope.end();
+    try self.kernels.launchRmsNormF32Bf16(&self.ctx, device, mirror, input_tensor.buffer, tensorFromCt(weight).buffer, rows, dim, eps);
+    self.stats.launch_norm += 1;
+    self.stats.launch_norm_rms += 1;
+    self.stats.rms_norm_bf16_mirror_hits += 1;
+    const result = try createTensorWithDTypeAndBf16Mirror(self, device, mirror, shape, input_tensor.elem_count, .f32);
+    tensorFromCt(result).owns_bf16_mirror = true;
+    return result;
+}
+
+/// `gelu(x[:, :width]) * x[:, width:]` over packed gate/up rows in one pass,
+/// the same arithmetic as two `sliceLastDim` copies and `activationMultiply`
+/// (`.gelu`) without materializing the halves.
+fn packedGeluMultiply(ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const input_tensor = tensorFromCt(input);
+    try ensureF32(input_tensor);
+    if (rows == 0 or width == 0) return error.InvalidShape;
+    try ensureCount(input_tensor, try checkedMul(try checkedMul(rows, width), 2));
+    if (self.kernels.activation_multiply_fused_gate_up_f32 == null) return null;
+    var output = try OwnedF32Output.alloc2(self, rows, width, try checkedMul(rows, width));
+    defer output.deinit();
+    var elementwise_profile_scope = beginPrefillProfile(self, .elementwise, rows);
+    defer if (elementwise_profile_scope) |*scope| scope.end();
+    try self.kernels.launchActivationMultiplyFusedGateUpF32(&self.ctx, output.buffer, input_tensor.buffer, rows, width, @backingInt(ops.DecoderRuntimeActivationKind.gelu));
+    self.stats.launch_elementwise += 1;
+    self.stats.activation_multiply_fused += 1;
+    return output.intoTensor();
+}
+
 fn activationMultiplySliceLastDim(ctx: *anyopaque, gate: CT, source: CT, start: usize, stop: usize, activation: ops.DecoderRuntimeActivationKind) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const gate_tensor = tensorFromCt(gate);
@@ -35797,6 +35861,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .siluMultiply = &siluMultiply,
     .activationMultiply = &activationMultiply,
     .activationMultiplySliceLastDim = &activationMultiplySliceLastDim,
+    .packedGeluMultiply = &packedGeluMultiply,
+    .embeddingWorkspaceNorm = &embeddingWorkspaceNorm,
     .linearNoBiasActivationSliceLastDim = &linearNoBiasActivationSliceLastDim,
     .addMultiplyScalarTensor = &addMultiplyScalarTensor,
     .addWeightedScalars = &addWeightedScalars,
