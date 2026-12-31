@@ -35423,7 +35423,11 @@ fn conv1dOutputWidth(time_steps: usize, kernel_size: usize, stride: usize, paddi
 fn conv1dIm2colReady(ctx: *anyopaque, request: *const ops.Conv1dUnfoldRequest) anyerror!bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .transformer_seq2seq or !self.runtime_policy.seq2seq.im2col) return false;
-    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
+    // Inside a recorded frame too: the unfold is one kernel into an output
+    // the arena places, and the projection after it is an ordinary linear.
+    // Declining while recording sent a planned Whisper encoder's framed run
+    // down the direct convolution, which parted from its guide
+    // (`PlanDiverged at conv1dIm2col`), so the encoder never relaunched.
     if (self.kernels.im2colFunction(request.kernel, request.stride, request.padding, request.time_major) == null) return false;
     _ = try kernels_mod.KernelModule.planIm2col(request.batch, request.channels, request.time, request.kernel, request.stride, request.padding);
     return true;
@@ -35435,7 +35439,6 @@ fn conv1dIm2colOp(ctx: *anyopaque, input: CT, batch: usize, channels: usize, tim
     const tensor = tensorFromCt(input);
     try ensureF32(tensor);
     try ensureCount(tensor, try checkedMul(try checkedMul(batch, channels), time));
-    try requireUncapturedDenseCross(self);
     const plan = try kernels_mod.KernelModule.planIm2col(batch, channels, time, kernel, stride, padding);
     var output = try OwnedF32Output.alloc2(self, try checkedMul(batch, plan.output_time), try checkedMul(channels, kernel), plan.output_elements);
     defer output.deinit();
@@ -56337,6 +56340,25 @@ test "CUDA typed residual norm sum preserves both outputs and all precommit meta
         defer a.free(original);
         try std.testing.expectEqualSlices(f32, x, original);
     };
+}
+
+test "CUDA im2col stays available while a plan frame records, so a framed run takes the recording's calls" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    compute.capability_profile = .transformer_seq2seq;
+    try compute.configureSeq2seqPolicy(.{ .im2col = true });
+    const cb = compute.computeBackend();
+    const req = ops.Conv1dUnfoldRequest{ .batch = 1, .channels = 2, .time = 4, .kernel = 3, .stride = 1, .padding = 1, .time_major = false };
+    const unframed = (try cb.conv1dIm2colAvailability(&req)).?;
+    if (!unframed) return error.SkipZigTest;
+    compute.debug_cuda_graph_capture_active = true;
+    defer compute.debug_cuda_graph_capture_active = false;
+    try std.testing.expect((try cb.conv1dIm2colAvailability(&req)).?);
 }
 
 test "CUDA typed im2col uses existing Tile layouts for both batches and stride policies" {
