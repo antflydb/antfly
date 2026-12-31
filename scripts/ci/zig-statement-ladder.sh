@@ -53,6 +53,7 @@ if [[ "$stage" == release ]]; then
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         antfly-api-restore-owner-test antfly-native-fk-generation-test
+        antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
@@ -79,6 +80,8 @@ if [[ "$stage" == release ]]; then
         "SQL pgwire native full rollback has bounded capacity independent of query preparation and execution"
         "statement recovery never rebinds a rejected installation batch to another voter"
         "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction"
+        "db context sources evaluate antfly filter trees with storage row filters"
+        "metadata raft apply store atomically fences table replacement during a range transition"
         "graph read ownership fences detached encrypted roots through final storage close"
         "graph read ownership drains before the manager and its resource budget disappear"
         "core close retires cached text readers before draining a recovery-fenced store"

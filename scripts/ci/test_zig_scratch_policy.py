@@ -1151,6 +1151,28 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("inlineelse=>|receipt|tryreceipt.requireLiveEncoding(),", control)
         self.assertIn(".outbox_page=>{},", control)
 
+    def test_remote_subscription_proof_checks_current_assignment_and_hybrid_key(self):
+        fixture = (
+            ROOT
+            / "antfly/src/api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig"
+        )
+        verify = function_flow(fixture.read_text(), "verifyRemoteSubscriptionSigner")
+        # The two extra calls in the signer inventory are refusal tests.
+        # Only the assigned operation may issue the positive proof.
+        cursor = 0
+        for step in (
+            "expectError(error.Forbidden,signer.proof(ctx.alloc,expected,.{.setting_admin=true}))",
+            "varassigned=trypublicationWork(ctx)",
+            "varstale=assigned;stale.metadata_work.?.generation+=1",
+            "expectError(error.Forbidden,signer.proof(ctx.alloc,expected,stale))",
+            "constproof=signer.proof(ctx.alloc,expected,assigned)",
+            "tryproof.verify(expected)",
+            "tryproof.verifyPq(&public)",
+            "tryhybrid.verify(expected);tryhybrid.verifyPq(&public)",
+            "expectEqualDeep(proof.identity,hybrid.identity)",
+        ):
+            cursor = verify.index(step, cursor) + len(step)
+
     def test_loaded_root_signer_inventory(self):
         # Counting primitive KeyPair references alone misses new proof issuance
         # via an existing signing identity. Pin the calling adapter as well
@@ -1593,7 +1615,8 @@ class HybridProofPolicy(unittest.TestCase):
             ],
             server
             + "api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig": [
-                ("verifyRemoteSubscriptionSigner", "signer.proof", 3, 1),
+                # Reject unassigned and stale work before signing the assigned cut.
+                ("verifyRemoteSubscriptionSigner", "signer.proof", 3, 3),
             ],
             server + "data/fk_retirement_worker.zig": [
                 ("fetch", "SignedPageRequest", 6, 1),
@@ -3381,14 +3404,29 @@ class HybridProofPolicy(unittest.TestCase):
             "intent.trigger!=.catalog_admission",
             ".dense_vector,.sparse_vector=>{if(intent.source_replay_state!=.pending)returnfalse",
             "cfg.kind!=intent.kind",
-            "graph.ttl_duration_ns!=0",
-            "edge.topology!=.graphoredge.field_name!=null",
+            ".graph=>if(intent.trigger!=.catalog_admissionandintent.trigger!=.replay_artifact_unavailable)returnfalse",
+            "intent.work_class!=.initial_build",
+            "graph.artifact_sources.len==0or!ordinaryReplicaAdjacency(&graph)",
+            "authority(&read))orelsereturnfalse",
+            "cfg.coverage_generation==0",
+            "activeSourceGraphGeneration(alloc,&read,authority,intent.index_name)",
+            "generation!=cfg.coverage_generationor!tryorderedIndexRepairSummaryClean(alloc,&read,intent.index_name)",
             "types.indexConfigHash(cfg.*)!=intent.config_hash",
             ".authority(&read)==null",
             ".replicaSourcesComplete(alloc,&read,plan.plan(),self.root_incarnation,sources)",
             "plan.generation()==self.core.index_manager.writePlanGeneration()",
         ):
             self.assertIn(guard, proof)
+        # Field adjacency can be projected when the same committed source
+        # ledger proves its generation. TTL and special topologies still need
+        # the owner, as does an invalid field binding.
+        ordinary = function_flow(source, "ordinaryReplicaAdjacency")
+        for guard in (
+            "if(graph.ttl_duration_ns!=0)returnfalse",
+            "if(edge.topology!=.graph)returnfalse",
+            "if(edge.field_name)|field|if(field.len==0)returnfalse",
+        ):
+            self.assertIn(guard, ordinary)
         repair = function_flow(source, "advanceIndexRepairIntentOwned")
         replica = repair.split("if(effective_options.replica_local_only){", 1)[1]
         self.assertLess(
@@ -4984,10 +5022,31 @@ class HybridProofPolicy(unittest.TestCase):
         membership = function_flow(runtime, "admitMembership")
         self.assertLess(
             membership.index("!item.current(server)"),
-            membership.index("admission.checkWithAddition("),
+            membership.index("admission.checkMembership("),
         )
         policy = (root / "data/merge_membership_admission.zig").read_text()
-        self.assertIn("!allowed.admits(", function_flow(policy, "checkWithAddition"))
+        self.assertIn("self.incoming_members,addition)", membership)
+        check = function_flow(policy, "checkMembership")
+        self.assertIn(
+            "if(incoming.len!=0orlower!=context.retained_entries.lenor"
+            "!allowed.admits(observed,context))returnerror.MembershipChangeFenced;",
+            check,
+        )
+        self.assertIn(
+            "for(incoming)|proof|{if(proof.matches(observed,context,entry.data))break;"
+            "}elsereturnerror.MembershipChangeFenced;",
+            check,
+        )
+        incoming = function_flow(policy, "matches")
+        for binding in (
+            "context.origin==.localandcontext.proposed_entries.len==1",
+            "context.request_id==null",
+            "self.group==context.group_id",
+            "self.previous.eql(context.conf_state)",
+            "std.mem.eql(u8,&self.target,&(observed.statement_targetorelsereturnfalse))",
+            "std.mem.eql(u8,self.change,proposal)",
+        ):
+            self.assertIn(binding, incoming)
         exact = function_flow(policy, "admits")
         self.assertIn("context.origin!=.local", exact)
         self.assertIn("!self.conf.eql(conf)", exact)
@@ -6207,6 +6266,10 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "antfly-common-secrets-test",
             "vector-migration-test",
             "antfly-graph-metric-contract-test",
+            "antfly-storage-protection-test",
+            "antfly-metadata-relational-topology-test",
+            "db context sources evaluate antfly filter trees with storage row filters",
+            "metadata raft apply store atomically fences table replacement during a range transition",
             "graph read ownership fences detached encrypted roots through final storage close",
             "graph read ownership drains before the manager and its resource budget disappear",
             "core close retires cached text readers before draining a recovery-fenced store",
@@ -10578,9 +10641,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                         "testPerShardSnapshotsAcrossGraphPhases",
                     ): 1,
                     ("table_writes.zig", "implementationTests"): 3,
-                    # Includes the four mainline hierarchy and vector
-                    # routing fixtures in consumerTests, not live callers.
-                    ("table_reads.zig", "consumerTests"): 36,
+                    # Includes hierarchy and vector routing fixtures and
+                    # the per-operation graph anchor grant test.
+                    ("table_reads.zig", "consumerTests"): 37,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
                     ("local_search_cohort_test.zig", "checkOwnerPair"): 2,
@@ -10935,7 +10998,9 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "tryself.apply.requireProposalJournalReaders(req);",
             ".work_token=work_token,",
             ".control=private_control,",
-            "tryself.submitQueuedRows(",
+            "if(!tryself.write_queue.acquire(&waiter))return;",
+            "deferself.write_queue.release(self.peer.io);",
+            "tryself.write_queue.submit(a,table,waiter.work,self.max_local_batch,self,submitRows);",
         )
         peer = (self.server / "quepaxa/peer.zig").read_text()
         self.assertIn(
@@ -12890,6 +12955,12 @@ class StorageKeyPolicy(unittest.TestCase):
         close = function_flow(cut, "deinit")
         self.assertIn("self.primary.abort()", close)
         edges = function_flow(cut, "edges")
+        self.assertEqual(1, edges.count("entry.apply_mutex.tryLock()"))
+        self.assertEqual(1, edges.count("entry.apply_mutex.unlock()"))
+        self.assertLess(
+            edges.index("deferentry.apply_mutex.unlock()"),
+            edges.index("if(!self.published)"),
+        )
         self.assertLess(
             edges.index("entry.apply_mutex.tryLock()"),
             edges.index("source.requireProjection(&self.primary,entry)"),
@@ -13027,7 +13098,22 @@ class StorageKeyPolicy(unittest.TestCase):
             delivery.index(
                 "trystatement.reader.db.requireRecordedContextAudience(audience)"
             ),
-            delivery.index("if(!statement.unprotected_primary)"),
+            delivery.index(
+                "if(!statement.check_primary_policy)returnstatement.validateCurrent();"
+            ),
+        )
+        self.assertIn(".vector_only=true,.check_primary_policy=true", capture)
+        self.assertIn("trystatement.checkPrimaryAuthority(", delivery)
+        privacy = function_flow(db, "checkPrimaryAuthority")
+        self.assertIn("trystatement.validateCurrent();constprivacy=", privacy)
+        self.assertIn(
+            "tryprivacy.requireExpected(arena,version,tryprivacy.capture(statement.reader.db,arena))",
+            privacy,
+        )
+        self.assertIn(
+            "elsetryprivacy.requireUnprotectedPrimary(statement.reader.db,arena);"
+            "trystatement.validateCurrent();",
+            privacy,
         )
         stamp = function_flow(db, "stampResult")
         self.assertLess(
@@ -13065,9 +13151,12 @@ class StorageKeyPolicy(unittest.TestCase):
         descriptor = function_flow(owner, "statementApplyDescriptor")
         self.assertLess(
             descriptor.index(
-                "ordered.lsm_root_generation==table_reads.backend_current_root_generation"
+                "if(route.lsm_root_generation!=table_reads.backend_current_root_generation)"
+                "returnerror.InvalidTimelineOwner;"
             ),
-            descriptor.index("self.visibleRootGeneration(group)"),
+            descriptor.index(
+                "local_descriptor.lsm_root_generation=self.visibleRootGeneration(group)"
+            ),
         )
         for method in (
             "verifyStatementPredecessor",
@@ -13208,7 +13297,15 @@ class StorageKeyPolicy(unittest.TestCase):
             (data / "quepaxa_replica.zig").read_text(), "replayInherited"
         )
         self.assertLess(
-            replay.index("deferbinding.inherited=null"),
+            replay.index("!std.meta.eql(tryself.log.prefixHash(cut.index),cut.hash)"),
+            replay.index(
+                "binding.inherited=.{.ptr=self,.require=requireInheritedEntry}"
+            ),
+        )
+        self.assertLess(
+            replay.index(
+                "defer{binding.inherited=null;binding.predecessor_history=null;}"
+            ),
             replay.index("tryreplaySuccessor("),
         )
         check = function_flow(
@@ -16916,6 +17013,24 @@ class DatabaseFilePolicy(unittest.TestCase):
         self.assertLess(
             transport.index(".is_test)@compileError"), transport.index("sendSnapshot")
         )
+
+    def test_voter_capacity_probe_is_private_ephemeral_and_data_independent(self):
+        # This inventory exception exercises allocation under disk pressure.
+        # It can carry a count but never WAL or snapshot contents.
+        wal = (ROOT / "antfly/src/quepaxa/voter_wal.zig").read_text()
+        probe = function_flow(wal, "probeWritable")
+        self.assertIn("path:[]constu8,bytes:usize)!void", probe)
+        self.assertIn(".follow_symlinks=false", probe)
+        self.assertIn(
+            'dir.createFileAtomic(io,"quepaxa-capacity-probe",'
+            ".{.permissions=snapshot_files.permissions});defertmp.deinit(io);",
+            probe,
+        )
+        self.assertIn("std.math.clamp(bytes,1,64*1024)", probe)
+        self.assertIn("io.random(page);trytmp.file.writeStreamingAll(io,page);", probe)
+        self.assertIn("trytmp.file.sync(io);", probe)
+        self.assertNotIn("tmp.link(", probe)
+        self.assertNotIn("tmp.replace(", probe)
 
     def test_storage_and_replica_writers_require_review(self):
         # Review every new sink, including a second invocation inside an
