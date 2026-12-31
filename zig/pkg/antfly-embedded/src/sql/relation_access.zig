@@ -1187,6 +1187,7 @@ test "SQL relation access authorizes each alias before projecting live managed f
             .pruned = true,
         },
         .{ .sql = "SELECT EXISTS(SELECT 1 FROM reports WHERE balance>0) FROM reports r", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT r.visits FROM reports r WHERE EXISTS (SELECT DISTINCT s.notes FROM reports s WHERE s.visits=r.visits)", .grants = &.{ 0, 1 }, .last_scan_fields = &.{"visits"} },
         .{ .sql = "SELECT q.* FROM (SELECT a.visits,EXISTS(SELECT 1 FROM reports b WHERE b.visits=a.balance) AS present FROM reports a) q", .grants = &.{ 2, 0 }, .public_star = true },
         .{ .sql = "SELECT q.* FROM (SELECT a.visits,coalesce(b.visits,0) AS matched FROM reports a LEFT JOIN reports b ON a.balance=b.visits) q", .grants = &.{ 2, 0 }, .public_star = true },
         // Scalar membership binds a distinct-value scan and a second

@@ -987,6 +987,7 @@ test "SQL derived demand checks scalar cardinality after DISTINCT and pagination
         .{ .sql = "SELECT coalesce((SELECT DISTINCT d.v FROM (VALUES (3),(3)) d(v) WHERE d.v>3),-1)", .expected = &.{-1} },
         .{ .sql = "SELECT (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2)) d(v) ORDER BY d.v LIMIT 1 OFFSET 1)", .expected = &.{2} },
         .{ .sql = "SELECT (SELECT DISTINCT count(*) FROM (VALUES (1),(1),(2),(2)) d(v) GROUP BY d.v)", .expected = &.{2} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE EXISTS (SELECT DISTINCT 1/(d.v-d.v) FROM (VALUES (1),(1)) d(v) WHERE d.v=r.k)", .expected = &.{1} },
         .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE EXISTS (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2)) d(v) WHERE d.v=r.k OFFSET 1)", .expected = &.{} },
     });
     var backend: SetTestBackend = .{};

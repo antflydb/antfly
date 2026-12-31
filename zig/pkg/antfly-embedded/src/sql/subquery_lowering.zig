@@ -1183,14 +1183,29 @@ const Builder = struct {
         if (input.* == .call and input.call.subquery != null) {
             if (std.mem.eql(u8, input.call.name, "$array_subquery")) return error.UnsupportedSqlShape;
             if (std.mem.eql(u8, input.call.name, "$row_scalar")) return self.rowProducer(input, demand);
+            var operation = input;
             if (std.mem.eql(u8, input.call.name, "$exists")) {
                 const query = input.call.subquery.?;
-                if (scalarBoundary(query.*) or query.count_all or @import("aggregate_binding.zig").accepts(query.*))
+                // Plain DISTINCT cannot change emptiness without a further
+                // boundary. Keep the projections for $validate so the binder
+                // checks their grants without evaluating discarded values.
+                var probe = query.*;
+                if (probe.distinct) |keys| {
+                    if (keys.len == 0) probe.distinct = null;
+                }
+                if (scalarBoundary(probe) or probe.count_all or @import("aggregate_binding.zig").accepts(probe))
                     return self.existsProducer(query, demand);
+                if (query.distinct != null) {
+                    const child = try self.alloc.create(ast.Select);
+                    child.* = probe;
+                    var copy = input.call;
+                    copy.subquery = child;
+                    operation = try self.scalar(.{ .call = copy });
+                }
             }
             if (std.mem.eql(u8, input.call.name, "$scalar") and (demand != null or try self.scalarNeedsApply(input.call.subquery.?.*)))
                 return self.scalarProducer(input.call.subquery.?, demand);
-            return if (demand != null) self.produce(input, demand) else self.subquery(input);
+            return if (demand != null) self.produce(operation, demand) else self.subquery(operation);
         }
         return self.scalar(switch (input.*) {
             .call => |part| blk: {
