@@ -527,6 +527,12 @@ fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2se
         policy.cross_schedule = if (enabled) .split_kv_128 else .legacy;
         policy.encoder_attention = if (enabled) .f16 else .f32;
     }
+    // The encoder attention is the flash kernel, which runs inside the
+    // planned encoder's recorded frames; cuDNN refuses a capture, so the
+    // encoder could not replay (planned flash 156.5/158.2 against cuDNN
+    // 157.5/159.0 ms on large-v3-turbo, plan-execution.md "Whisper encoder
+    // replay on CUDA"). `ANTFLY_CUDA_WHISPER_CUDNN=1` restores cuDNN.
+    policy.vendor_attention = false;
     if (platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null) {
         policy.vendor_attention = platform.env.getenvBool("ANTFLY_CUDA_WHISPER_CUDNN");
         if (policy.vendor_attention)
@@ -1675,12 +1681,14 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
     try std.testing.expect(!a4bPartitionedDecode(false, 12, 1, true));
 }
 
-test "CUDA Whisper takes the reduced seq2seq route unless a switch keeps F32" {
+test "CUDA Whisper takes the reduced seq2seq route with flash encoder attention unless a switch says otherwise" {
     try built.skipUnlessPayload(.whisper);
     if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
-        false) return error.SkipZigTest;
+        platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null) return error.SkipZigTest;
     const Config = @import("whisper.zig").Config;
     const cfg = Config{ .d_model = 384, .encoder_layers = 4, .decoder_layers = 4, .encoder_attention_heads = 6, .decoder_attention_heads = 6, .encoder_ffn_dim = 1536, .decoder_ffn_dim = 1536 };
     const policy = resolveSeq2seqPolicy(.{ .whisper = cfg }, .{});
-    try std.testing.expectEqualDeep(seq2seq_policy.Seq2seq.reduced(), policy);
+    var expected = seq2seq_policy.Seq2seq.reduced();
+    expected.vendor_attention = false;
+    try std.testing.expectEqualDeep(expected, policy);
 }

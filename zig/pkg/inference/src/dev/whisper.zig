@@ -15,9 +15,6 @@
 
 //! `whisper transcribe --model <dir> <audio>`: Whisper transcription through
 //! the architecture session (encoder and decoder on one backend).
-//! `--encoder eager` runs the encoder on the backend directly, `--encoder
-//! planned` through its plan on any backend (CUDA's default is eager): the
-//! qualification arms of the planned encoder.
 
 const std = @import("std");
 const direct = @import("direct.zig");
@@ -27,21 +24,7 @@ const whisper_prompt = @import("../pipelines/whisper_prompt.zig");
 const c_file = @import("../util/c_file.zig");
 
 pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
-    var rest: std.ArrayList([]const u8) = .empty;
-    defer rest.deinit(allocator);
-    var encoder: session_factory.WhisperEncoderRoute = .default;
-    var i: usize = 0;
-    while (i < args.rest.len) : (i += 1) {
-        const arg = args.rest[i];
-        if (!std.mem.eql(u8, arg, "--encoder")) {
-            try rest.append(allocator, arg);
-            continue;
-        }
-        i += 1;
-        if (i >= args.rest.len) return error.MissingArgument;
-        encoder = std.meta.stringToEnum(session_factory.WhisperEncoderRoute, args.rest[i]) orelse return error.InvalidArguments;
-    }
-    var common = try direct.Common.parse(rest.items);
+    var common = try direct.Common.parse(args.rest);
     const positional = common.positionals();
     if (positional.len != 1) {
         std.debug.print("whisper transcribe needs <audio>\n", .{});
@@ -52,7 +35,6 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
     const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
     const config = session_factory.getWhisperConfig(model.session) orelse return error.InvalidModelForTranscription;
-    if (!session_factory.setWhisperEncoderRoute(model.session, encoder)) return error.InvalidModelForTranscription;
     var prompt = try whisper_prompt.PromptCache.init(allocator, args.model, model.tokenizer());
     defer prompt.deinit();
     var scratch: [3]whisper_prompt.ForcedDecoderId = undefined;
@@ -70,7 +52,7 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
         .no_timestamps_id = prompt.no_timestamps_id,
     });
     pipeline.execution_control = .{ .io = io, .native_call_policy = .in_process };
-    std.debug.print("whisper: backend={s} encoder={s} load_ms={d:.1}\n", .{ @tagName(model.session.backend()), @tagName(encoder), @as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms });
+    std.debug.print("whisper: backend={s} load_ms={d:.1}\n", .{ @tagName(model.session.backend()), @as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms });
     for (0..common.repeat) |pass| {
         const started = std.Io.Clock.awake.now(io);
         var result = try pipeline.transcribe(audio);

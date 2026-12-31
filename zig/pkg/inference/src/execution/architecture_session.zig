@@ -3001,10 +3001,6 @@ const ArchSession = struct {
     /// A planned forward needed an entry plans cannot represent: this
     /// model's requests run eagerly from then on.
     plans_unsupported: std.atomic.Value(bool) = .init(false),
-    /// The dev CLI's `whisper transcribe --encoder eager|planned` arms: the
-    /// Whisper encoder on the backend directly, or through its plan on any
-    /// backend (CUDA's default stays eager until it is no slower).
-    whisper_encoder_route: WhisperEncoderRoute = .default,
     model_lifetime: Session.ModelLifetime = .{ .owner = undefined, .destroy_fn = archClose, .destroy_with_boundary_fn = archCloseWithBoundary, .quiesce_fn = archQuiesce },
     // Independent of the model execution lane: preparation can overlap model
     // work. Session close follows worker shutdown, like the borrowed device.
@@ -4337,11 +4333,7 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
         if (!try cb.bindCleanupEpoch(epoch)) return error.BackendOperationCleanupUnavailable;
     }
     if (control) |active| try active.check();
-    const encoded = (if (whisperEncoderPlanned(self)) try plannedWhisperEncoder(self, cb, allocator, config, first.asFloat32(), mel_shape) else null) orelse eager: {
-        const mel = try cb.fromFloat32Shape(first.asFloat32(), &mel_shape);
-        defer cb.free(mel);
-        break :eager try whisper_arch.encoderForwardTensor(cb, allocator, config, mel, batch, frames);
-    };
+    const encoded = (try plannedWhisperEncoder(self, cb, allocator, config, first.asFloat32(), mel_shape)) orelse return error.PlanUnsupportedOp;
     defer cb.free(encoded);
     const hidden = try cb.primReshape(encoded, &.{ first.shape[0], std.math.cast(i64, rows) orelse return error.ResourceLimitExceeded, config.d_model });
     errdefer cb.free(hidden);
@@ -5390,15 +5382,6 @@ pub fn getWhisperConfig(session: Session) ?whisper_mod.Config {
         .whisper => |cfg| cfg,
         else => null,
     };
-}
-
-/// The qualification arms of the dev CLI (`whisper transcribe --encoder
-/// eager|planned`). False when the session is not an architecture session.
-pub fn setWhisperEncoderRoute(session: Session, route: WhisperEncoderRoute) bool {
-    if (session.vtable != &arch_vtable) return false;
-    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    self.whisper_encoder_route = route;
-    return true;
 }
 
 pub fn getFlorenceConfig(session: Session) ?florence_mod.Config {
@@ -7680,11 +7663,10 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     const published = try whisper_arch.PreparedDecoderWeights.prepareModelQkvSlots(&receiver.backend, owner.allocator, config.d_model, slots);
     if (!platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS"))
         _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
-    _ = try whisper_arch.prepareModelEncoderSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
     const Metal = @import("../ops/metal_compute.zig").MetalCompute;
     // A float16 checkpoint's triples are float16 slots: their pack is made
-    // now, as the encoder's is, and is the three weights' only device copy.
+    // now and is the three weights' only device copy.
     for (slots[0..published]) |group| {
         if (!Metal.linearSlotStoresF32(&receiver.backend, group[0]))
             _ = Metal.packModelQkvSlots(&receiver.backend, group, config.d_model, config.d_model, config.d_model);
@@ -8613,28 +8595,14 @@ fn runDeciderReadout(
     return result;
 }
 
-/// Whether Whisper's encoder runs through a plan on this backend. Native is
-/// equal planned; Metal's planned encoder (regions hidden, so the backend's
-/// rewrites fuse it) takes 53.5 against 92 ms on small and 250 against 362
-/// ms on large-v3-turbo with the same transcripts (docs/design/inference/
-/// plan-execution.md, "Whisper encoder on native plans").
-fn whisperEncoderPlanned(self: *const ArchSession) bool {
-    return switch (self.whisper_encoder_route) {
-        .eager => false,
-        .planned => plan_mod.requested(),
-        .default => (self.backend_type == .native or self.backend_type == .metal) and plan_mod.requested(),
-    };
-}
-
-pub const WhisperEncoderRoute = enum { default, eager, planned };
-
 /// Whisper's encoder through a plan kept between requests (one per input
 /// shape), its output detached back to `cb`: the forward is ComputeBackend
 /// ops end to end, so any backend can take the plan. The features are
 /// uploaded before the forward and are its one per-request input, so a
 /// backend that relaunches recorded frames (CUDA) replays the whole encoder
-/// over a new clip without running its calls. Null when the forward needs
-/// an entry plans cannot represent; the caller then runs it on `cb`.
+/// over a new clip without running its calls. It is the only encoder route
+/// on every backend (Native, Metal, CUDA). Null when the forward needs an
+/// entry plans cannot represent.
 fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, config: whisper_arch.Config, mel: []const f32, shape: [3]i32) !?ops.CT {
     const cache = try planCache(self);
     const Forward = struct {
