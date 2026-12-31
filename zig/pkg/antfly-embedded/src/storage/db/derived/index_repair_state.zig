@@ -395,7 +395,7 @@ pub const ExpectedTransition = struct {
 
 const checkpoint_alloc = std.heap.page_allocator;
 var checkpoint_registry_mutex: std.atomic.Mutex = .unlocked;
-var checkpoint_locks: std.StringHashMapUnmanaged(*CheckpointLock) = .empty;
+var checkpoint_locks: @import("../../../common/string_pointer_map.zig").StringPointerMap(CheckpointLock) = .empty;
 
 const CheckpointLock = struct {
     path: []u8,
@@ -440,9 +440,9 @@ fn acquire(path: []const u8) !Guard {
         };
         lock.* = .{ .path = owned_path };
         gop.key_ptr.* = owned_path;
-        gop.value_ptr.* = lock;
+        gop.set(lock);
     }
-    const lock = gop.value_ptr.*;
+    const lock = gop.value();
     lock.refs += 1;
     checkpoint_registry_mutex.unlock();
     platform_sync.lockYielding(&lock.mutex);

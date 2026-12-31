@@ -36026,15 +36026,16 @@ pub const IndexManager = struct {
         defer persistent_session.deinit();
         if (!entry.leann_transient and elided_artifacts.items.len > 0) {
             // Resolve pending writes once; only owners with work get batches.
-            var owners: std.StringHashMapUnmanaged(*DenseIndex) = .empty;
+            const Owners = @import("../../../common/string_pointer_map.zig").StringPointerMap(DenseIndex);
+            var owners: Owners = .empty;
             defer owners.deinit(self.alloc);
             for (self.dense_indexes.items) |*owner| {
                 if (!owner.leann_transient or owner.dims != entry.dims) continue;
                 const name = owner.embedding_name orelse continue;
                 const result = try owners.getOrPut(self.alloc, name);
-                if (!result.found_existing) result.value_ptr.* = owner;
+                if (!result.found_existing) result.set(owner);
             }
-            var sources: std.StringHashMapUnmanaged(*DenseIndex) = .empty;
+            var sources: Owners = .empty;
             defer sources.deinit(self.alloc);
             for (entry.embedding_names) |name| {
                 if (owners.get(name)) |owner| try sources.put(self.alloc, name, owner);

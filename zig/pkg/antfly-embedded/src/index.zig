@@ -3456,7 +3456,7 @@ pub const IndexSnapshot = struct {
             try self.ensureSegments(alloc, snapshot.segments.len);
             const sorted = try alloc.dupe(u32, ordinals);
             defer alloc.free(sorted);
-            stable_sort.sort(u32, sorted, {}, std.sort.asc(u32));
+            stable_sort.ids(u32, sorted);
             var wanted: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer wanted.deinit(alloc);
             var newest_scanned: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -3554,7 +3554,7 @@ pub const IndexSnapshot = struct {
                 }
                 if (cache) |run| {
                     const pairs = run.pairs[0..run.used];
-                    stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+                    stable_sort.ids(u64, pairs);
                     try readCachedOrdinals(pairs, sorted, .{
                         .target = &out,
                         .shared = segment.shared,

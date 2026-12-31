@@ -56,6 +56,51 @@ fn rotate(bytes: []u8, split: usize, tmp: []u8) void {
     }
 }
 
+const root = @import("root");
+const shared = @hasDecl(root, "antfly_shared_functions") and root.antfly_shared_functions;
+
+fn byteLess(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+pub fn strings(items: [][]const u8) void {
+    if (shared and !@inComptime()) {
+        const run = @extern(*const fn ([*][]const u8, usize) callconv(.c) void, .{ .name = "antfly_sort_strings_v1", .visibility = .hidden });
+        return run(items.ptr, items.len);
+    }
+    sort([]const u8, items, {}, byteLess);
+}
+
+// Use the shared path for runtime-length ID lists. Fixed-size arrays
+// retain local specialization through sort.
+pub fn ids(comptime T: type, items: []T) void {
+    if (T != u32 and T != u64) @compileError("unsupported ID type");
+    if (shared and !@inComptime()) {
+        const run = @extern(*const fn ([*]T, usize) callconv(.c) void, .{ .name = "antfly_sort_" ++ @typeName(T) ++ "_v1", .visibility = .hidden });
+        return run(items.ptr, items.len);
+    }
+    sort(T, items, {}, std.sort.asc(T));
+}
+
+fn sortStrings(ptr: [*][]const u8, len: usize) callconv(.c) void {
+    strings(ptr[0..len]);
+}
+
+fn sortU32(ptr: [*]u32, len: usize) callconv(.c) void {
+    sort(u32, ptr[0..len], {}, std.sort.asc(u32));
+}
+
+fn sortU64(ptr: [*]u64, len: usize) callconv(.c) void {
+    sort(u64, ptr[0..len], {}, std.sort.asc(u64));
+}
+
+pub fn provideNativeSorts() void {
+    comptime std.debug.assert(!shared);
+    @export(&sortStrings, .{ .name = "antfly_sort_strings_v1", .visibility = .hidden });
+    @export(&sortU32, .{ .name = "antfly_sort_u32_v1", .visibility = .hidden });
+    @export(&sortU64, .{ .name = "antfly_sort_u64_v1", .visibility = .hidden });
+}
+
 pub const sort = if (@import("builtin").mode == .debug) debugSort else std.mem.sort;
 
 fn debugSort(comptime T: type, items: []T, context: anytype, comptime less: fn (@TypeOf(context), T, T) bool) void {

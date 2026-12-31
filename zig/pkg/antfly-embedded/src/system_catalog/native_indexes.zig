@@ -165,11 +165,7 @@ fn addWithGin(a: A, encoded: []const u8, name: []const u8, binding: ?GinBinding)
     @memcpy(result[0..selected.len], selected);
     for (selected) |prior| if (std.mem.eql(u8, prior, name)) return error.SqlIndexAlreadyExists;
     result[selected.len] = name;
-    stable_sort.sort([]const u8, result, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.less);
+    stable_sort.strings(result);
     var gin: std.ArrayList(GinBinding) = .empty;
     try gin.appendSlice(scratch.allocator(), record.gin orelse &.{});
     if (binding) |item| {

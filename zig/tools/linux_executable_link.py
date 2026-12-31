@@ -38,6 +38,9 @@ def linker_args(line, paths):
 
 
 def main(zig, target, optimize, output, link_map, *inputs):
+    analysis = None
+    if inputs[:1] == ("--analysis-map",):
+        analysis, *inputs = inputs[1:]
     # Zig selects the correct CRT, compiler runtime, libc, interpreter and
     # target flags. The 0.17 driver does not forward -Map to the bundled LLD.
     # Keep the driver's provisional image private. Only ship LLD's mapped link.
@@ -78,7 +81,7 @@ def main(zig, target, optimize, output, link_map, *inputs):
         argv[argv.index("-o") + 1] = output
         raw = str(Path(tmp) / "link.map")
         subprocess.run([zig, *argv, "-Map=" + raw], check=True)
-        save_map(output, raw, link_map, elf_functions)
+        save_map(output, raw, link_map, elf_functions, analysis)
 
 
 if __name__ == "__main__":

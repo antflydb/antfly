@@ -18,11 +18,7 @@ const stable_sort = @import("../common/stable_sort.zig");
 
 // Keep a single stable block-sort specialization for bytewise storage keys.
 pub fn sort(items: [][]const u8) void {
-    stable_sort.sort([]const u8, items, {}, less);
-}
-
-fn less(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
+    stable_sort.strings(items);
 }
 
 // Storage digests sort by bytes, independently of the host's integer order.

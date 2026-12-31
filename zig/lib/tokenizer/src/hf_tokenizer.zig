@@ -242,8 +242,8 @@ pub const HfTokenizer = struct {
     };
 
     const ByteLevelDirectIds = struct {
-        single: [256]i32 = @splat(-1),
-        pair: [65536]i32 = @splat(-1),
+        single: [256]i32,
+        pair: [65536]i32,
     };
 
     const bpe_cache_shard_count = 64;
@@ -461,8 +461,7 @@ pub const HfTokenizer = struct {
 
     const BpeCache = struct {
         owner: *HfTokenizer,
-        shards: [bpe_cache_shard_count]BpeCacheShard =
-            @as([bpe_cache_shard_count]BpeCacheShard, @splat(.{})),
+        shards: [bpe_cache_shard_count]BpeCacheShard,
         max_bytes: usize = default_bpe_cache_max_bytes,
         bulk_slots: ?[]std.atomic.Value(usize) = null,
         bulk_slots_per_shard: usize = 0,
@@ -1059,7 +1058,9 @@ pub const HfTokenizer = struct {
             // tokenization remain available when process memory pressure
             // prevents allocating its fixed table.
             if (allocator.create(BpeCache)) |cache| {
-                cache.* = .{ .owner = self };
+                // Fill in place instead of embedding a 1 MiB initializer in each Debug unit.
+                cache.* = .{ .owner = self, .shards = undefined };
+                @memset(&cache.shards, .{});
                 cache.used_bytes.store(@sizeOf(BpeCache), .monotonic);
                 self.bpe_cache = cache;
             } else |_| {}
@@ -1484,7 +1485,8 @@ pub const HfTokenizer = struct {
             self.byte_level_direct_ids == null)
         {
             const direct_ids = try self.allocator.create(ByteLevelDirectIds);
-            direct_ids.* = .{};
+            @memset(&direct_ids.single, -1);
+            @memset(&direct_ids.pair, -1);
             self.byte_level_direct_ids = direct_ids;
             allocated_direct_ids = true;
         }

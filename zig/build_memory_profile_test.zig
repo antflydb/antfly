@@ -118,6 +118,10 @@ fn expectReservation(profile: Remote, name: []const u8, mode: std.lang.Optimize,
 test "stripped server compilers reserve twenty percent rounded to scheduler units" {
     try expectReservation(.darwin_debug, "antfly-runtime-api_kernel", .debug, 11_895_603_200);
     try expectReservation(.darwin_debug, "antfly-storage-engine", .debug, 11_000_000_000);
+    try expectReservation(.darwin_debug, "antfly-unicode-slug-tables", .debug, 117_000_000);
+    try expectReservation(.darwin_fast, "antfly-unicode-slug-tables", .fast, 115_000_000);
+    try expectReservation(.darwin_debug, "antfly-runtime-tables", .debug, 231_000_000);
+    try expectReservation(.darwin_fast, "antfly-runtime-tables", .fast, 242_000_000);
     try expectReservation(.darwin_debug, "antfly-debug-entry", .debug, 442_000_000);
     try expectReservation(.darwin_debug, "antfly-native-executable-runtime", .fast, 169_000_000);
     try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 25_020_006_400);
