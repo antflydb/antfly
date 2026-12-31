@@ -2292,7 +2292,7 @@ fn OpenApiScanner(comptime Source: type) type {
                         return error.UnexpectedToken;
                     },
                 };
-                const index: ?usize = if (@TypeOf(slots) != void and slots.len != 0) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
+                const index: ?usize = if (@TypeOf(slots) != void) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
                     if ((@import("builtin").mode != .debug or name.len == field.name.len) and std.mem.eql(u8, name, field.name)) break i;
                 } else null;
                 openApiFreeAllocatedToken(allocator, token);
@@ -2368,6 +2368,12 @@ fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {
 }
 
 inline fn openApiFieldIndex(fields: anytype, slots: []const u8, name: []const u8) ?usize {
+    if (@import("builtin").mode == .fast and slots.len == 0) {
+        for (fields, 0..) |field, i| {
+            if (std.mem.eql(u8, name, field.name)) return i;
+        }
+        return null;
+    }
     const mask = slots.len - 1;
     var slot = openApiBucket(name, mask);
     while (slots[slot] != 0) : (slot = (slot + 1) & mask) {
@@ -2464,7 +2470,7 @@ noinline fn openApiReadValueFields(fields: []const OpenApiValueField, slots: any
     if (source != .object) return error.UnexpectedToken;
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        if (@TypeOf(slots) == void or slots.len == 0) {
+        if (@TypeOf(slots) == void) {
             for (fields, 0..) |field, i| {
                 if ((@import("builtin").mode == .debug and field.name.len != entry.key_ptr.len) or !std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
                 if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
