@@ -27,7 +27,8 @@ const adaptive = @import("tenant_adaptive.zig");
 const grants = @import("tenant_grant.zig");
 const quota = @import("tenant_quota.zig");
 const profile = local.common_config.TenantProfile;
-const scope = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
+const authority = @import("../../../usermgr/mod.zig").row_policy_authority;
+const scope = authority.tenant_scope;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Json = std.json.Value;
@@ -60,6 +61,17 @@ pub const Route = struct {
     }
     pub fn sqlWrite(self: Route) bool {
         return self.op == .insert or self.op == .update or self.op == .delete;
+    }
+
+    /// Set DML and the point fast path both observe the visible preimage.
+    /// Only the SQL planner can create these operations.
+    pub fn sqlRequirement(self: Route) !authority.MutationRequirement {
+        return switch (self.op) {
+            .insert => .insert_select,
+            .update => .update_select,
+            .delete => .delete_select,
+            else => error.Forbidden,
+        };
     }
 };
 pub const Response = struct {
@@ -110,7 +122,7 @@ pub const Access = struct {
 
     /// Signing can replace the proof captured earlier in the SQL session.
     /// Keep its database and admission time together through prepare and replay.
-    pub fn bindWriteProof(self: *const Access, a: A, target: *local.api_distributed_txn_contract.TableCommitRequest, purpose: @import("../../../usermgr/mod.zig").row_policy_authority.Purpose) !void {
+    pub fn bindWriteProof(self: *const Access, a: A, target: *local.api_distributed_txn_contract.TableCommitRequest, purpose: authority.Purpose) !void {
         const database = "default";
         if (!std.mem.eql(u8, target.table_name, self.table.physical_name)) return error.Forbidden;
         const admission = try self.server.rowPolicyWriteAdmission(a, self.context, self.table.id, self.table.physical_name, database, self.table.schema_version, purpose) orelse return error.Forbidden;
@@ -388,6 +400,7 @@ pub fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch 
     var data: Batch = .{};
     var doc: Json = .{ .object = .empty };
     guard.* = .{ .key = req.key, .expected_version = 0, .unique_absence = req.op == .insert };
+    if (req.sqlWrite()) guard.row_policy_requirement = try req.sqlRequirement();
     if (req.op != .insert) {
         const row = (try x.server.lookupVisibleDocument(x.a, x.server.table_reads orelse return error.ReadUnavailable, x.table.physical_name, req.key, .{
             .row_policy_principal_proof = x.proof,
@@ -590,6 +603,53 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
 // The caller owns publication. Build one guarded data participant and
 // append the corresponding private stream, log and posting mutations.
 pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) !local.api_distributed_txn_contract.TableCommitRequest {
+    const purpose = try writerPurpose(cuts, x.table.id, if (req.sqlWrite() or req.op == .transaction) .sql_dml else .document);
+    const writes = try stageChanges(x, cuts, req, data, stream, prepared, tx);
+    var target: local.api_distributed_txn_contract.TableCommitRequest = .{
+        .source_producer = .ordinary,
+        .table_name = x.table.physical_name,
+        .schema_version = x.table.schema_version,
+        .writes = if (req.op == .reindex) &.{} else writes,
+        .deletes = data.deletes,
+        .predicates = guards,
+    };
+    try x.bindWriteProof(x.a, &target, purpose);
+    return target;
+}
+
+/// The permanent barrier applies to every SQL entry point, even after the
+/// migration is complete. Never grant SQL intent to a raw document batch.
+pub fn writerPurpose(cuts: *const sql.Adapter.TenantPolicies, id: u64, origin: enum { sql_dml, document }) !authority.Purpose {
+    const cut = cuts.cuts.get(id) orelse return error.Forbidden;
+    return switch (cut.writer_version) {
+        0 => if (origin == .sql_dml) .sql_write else .ordinary,
+        1 => if (origin == .sql_dml) .tenant_sql_v1 else error.Forbidden,
+        else => error.Forbidden,
+    };
+}
+
+test "mounted SQL writer barrier uses the recorded policy cut and refuses untyped mutations" {
+    const a = std.testing.allocator;
+    var cuts: sql.Adapter.TenantPolicies = .{ .allocator = a };
+    defer cuts.cuts.deinit(a);
+    for ([_]u8{ 0, 1, 2 }) |version| {
+        try cuts.record(version, .{ .generation = 4, .epoch = 7, .schema = 3, .writer_version = version });
+    }
+    try std.testing.expectEqual(.ordinary, try writerPurpose(&cuts, 0, .document));
+    try std.testing.expectEqual(.sql_write, try writerPurpose(&cuts, 0, .sql_dml));
+    try std.testing.expectEqual(.tenant_sql_v1, try writerPurpose(&cuts, 1, .sql_dml));
+    try std.testing.expectError(error.Forbidden, writerPurpose(&cuts, 1, .document));
+    try std.testing.expectError(error.Forbidden, writerPurpose(&cuts, 2, .sql_dml));
+    try std.testing.expectError(error.Forbidden, writerPurpose(&cuts, 3, .sql_dml));
+    for ([_]Operation{ .insert, .update, .delete }, [_]authority.MutationRequirement{ .insert_select, .update_select, .delete_select }) |op, expected| {
+        try std.testing.expectEqual(expected, try (Route{ .op = op, .table = "docs" }).sqlRequirement());
+    }
+    try std.testing.expectError(error.Forbidden, (Route{ .op = .batch, .table = "docs" }).sqlRequirement());
+}
+
+/// A block already owns its final row images and predicates. Stage the
+/// corresponding private changes without issuing a second unused proof.
+pub fn stageChanges(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Route, data: Batch, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) ![]const local.storage_db_types.BatchWrite {
     if (data.inserts != .object) return error.InvalidQueryRequest;
     const n = data.inserts.object.count();
     const limit: usize = if (req.program != null or req.op == .transaction) sql_mutation_limit else event_keys;
@@ -647,16 +707,7 @@ pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Rou
         head.search = try adaptive.prepare(x, stream, tx, data, seq, try wholeTenant(x, cuts));
     } else if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
     try tx.writes.append(x.a, .{ .key = stream.head, .value = try std.json.Stringify.valueAlloc(x.a, head, .{ .emit_null_optional_fields = false }) });
-    var target: local.api_distributed_txn_contract.TableCommitRequest = .{
-        .source_producer = .ordinary,
-        .table_name = x.table.physical_name,
-        .schema_version = x.table.schema_version,
-        .writes = if (req.op == .reindex) &.{} else writes,
-        .deletes = data.deletes,
-        .predicates = guards,
-    };
-    try x.bindWriteProof(x.a, &target, if (req.program != null or req.op == .transaction) .sql_write else .ordinary);
-    return target;
+    return writes;
 }
 
 const Poll = struct {

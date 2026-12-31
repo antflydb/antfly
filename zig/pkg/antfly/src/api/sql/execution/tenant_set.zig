@@ -162,12 +162,7 @@ pub const State = struct {
             if (self.route.op == .insert) {
                 if (!item.unique_absence or item.expected_version != 0 or item.row == null) return error.Forbidden;
             } else if (item.unique_absence or item.expected_version == 0 or (x.table.storage_mode == .document and item.expected_content_digest == null) or (item.row == null) != (self.route.op == .delete)) return error.Forbidden;
-            guard.* = .{ .key = item.key, .unique_absence = item.unique_absence, .expected_version = item.expected_version, .expected_content_digest = item.expected_content_digest, .expected_mutation_revision = item.expected_mutation_revision, .row_policy_requirement = switch (self.route.op) {
-                .insert => .insert_select,
-                .update => .update_select,
-                .delete => .delete_select,
-                else => unreachable,
-            } };
+            guard.* = .{ .key = item.key, .unique_absence = item.unique_absence, .expected_version = item.expected_version, .expected_content_digest = item.expected_content_digest, .expected_mutation_revision = item.expected_mutation_revision, .row_policy_requirement = try self.route.sqlRequirement() };
             if (item.row) |row| {
                 if (data.inserts.object.contains(item.key)) return error.VersionConflict;
                 try data.inserts.object.put(a, item.key, row);
@@ -219,9 +214,9 @@ pub const State = struct {
                 parts[0].row_policy_principal_proof.len == 0) return error.Forbidden;
             target = parts[0];
         }
-        const cut = self.cuts.cuts.get(table.id) orelse return error.Forbidden;
-        if (table.storage_mode == .document or cut.writer_version == 1) {
-            try x.bindWriteProof(a, &target, if (cut.writer_version == 1) .tenant_sql_v1 else .sql_write);
+        const purpose = try docs.writerPurpose(self.cuts, table.id, .sql_dml);
+        if (table.storage_mode == .document or purpose == .tenant_sql_v1) {
+            try x.bindWriteProof(a, &target, purpose);
         }
         try authorizeNative(self.adapter, x, self.route.op);
         if (checkpoint != null) try authorizeNative(self.adapter, x, .delete);

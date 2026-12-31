@@ -214,7 +214,8 @@ pub const Commit = struct {
         const name = try grants.controlTable(a, root.server, root.context, root.server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
         var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
         var total: usize = 0;
-        for (tables) |table| {
+        var result: ?[]Request = null;
+        for (tables, 0..) |table, position| {
             if (table.transforms.len != 0 or table.graph_writes.len != 0 or table.graph_deletes.len != 0 or std.mem.eql(u8, table.table_name, name)) return error.Forbidden;
             if (table.writes.len == 0 and table.deletes.len == 0) continue;
             const index = for (self.bound, 0..) |x, i| {
@@ -244,31 +245,24 @@ pub const Commit = struct {
                 try @import("tenant_replica.zig").admit(x, stream, &control);
                 // Preserve the executor's normalized writes and integrity
                 // witnesses. Only the private log and index updates are new.
-                _ = try docs.prepareParticipant(x, cuts, .{ .op = .transaction, .table = before.name }, batch, table.predicates, stream, &.{}, &control);
+                _ = try docs.stageChanges(x, cuts, .{ .op = .transaction, .table = before.name }, batch, stream, &.{}, &control);
             }
+            if (result == null) {
+                result = try a.alloc(Request, tables.len + 1);
+                @memcpy(result.?[0..tables.len], tables);
+            }
+            const purpose = try docs.writerPurpose(cuts, x.table.id, .sql_dml);
+            if (purpose == .tenant_sql_v1) try x.bindWriteProof(a, &result.?[position], purpose);
         }
-        if (total == 0) {
+        const sealed = result orelse {
             try self.validateSeal(a);
             return tables;
-        }
+        };
         try self.block.pinSources(a, &control, name, &seen);
-        const result = try a.alloc(Request, tables.len + 1);
-        @memcpy(result[0..tables.len], tables);
-        for (result[0..tables.len]) |*part| {
-            if (part.writes.len == 0 and part.deletes.len == 0) continue;
-            for (self.bound) |x| {
-                if (!std.mem.eql(u8, part.table_name, x.table.physical_name)) continue;
-                const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
-                if (cut.writer_version == 1) {
-                    try x.bindWriteProof(a, part, .tenant_sql_v1);
-                }
-                break;
-            }
-        }
         // The private participant is part of this same SQL transaction.
         // Match its origin before sealing so routing and recovery see one
         // producer even when the control table contains only predicates.
-        result[tables.len] = .{
+        sealed[tables.len] = .{
             .source_producer = try local.api_distributed_txn_contract.transactionProducer(tables),
             .table_name = name,
             .writes = control.writes.items,
@@ -278,7 +272,7 @@ pub const Commit = struct {
         // A follow-policy table can advance while a replacement proof
         // is being signed. Validate the original cut after the last signer.
         try self.validateSeal(a);
-        return result;
+        return sealed;
     }
 
     fn validateSeal(self: *Commit, a: A) !void {
