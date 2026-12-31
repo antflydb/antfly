@@ -26735,7 +26735,7 @@ fn consumerTests() type {
             const fence = group.catalog_fence;
             try t.expectError(error.Timeout, seen.resolve(a, catalog, router.withBudget(.{ .clock = .{ .deadline_ns = 0 } }), fence));
             stop.store(true, .release);
-            try t.expectError(error.Cancelled, seen.resolve(a, catalog, router, fence));
+            try t.expectError(error.Canceled, seen.resolve(a, catalog, router, fence));
             stop.store(false, .release);
             var changed = fence;
             changed.topology_epoch += 1;
