@@ -39709,7 +39709,10 @@ pub const DB = struct {
             writes: std.ArrayList(types.GraphEdgeWrite) = .empty,
             deletes: std.ArrayList(types.GraphEdgeDelete) = .empty,
         };
-        var groups: std.StringHashMapUnmanaged(*Group) = .empty;
+        var groups: @import("../../common/string_pointer_map.zig").StringPointerMap(Group) = .empty;
+        // Reserve for likely owners without sizing from unrelated intents.
+        // Other documents still enter the map for duplicate detection.
+        try groups.ensureTotalCapacity(a, @intCast(@min(intents.len, writes.len + deletes.len)));
         for (intents) |*intent| {
             if (intent.prepared_graph_effects != null) return error.InvalidPreparedGraphEffects;
             if (intent.value == null or isMetadataKey(intent.key)) continue;
@@ -39717,7 +39720,7 @@ pub const DB = struct {
             if (entry.found_existing) return error.InvalidPreparedGraphEffects;
             const group = try a.create(Group);
             group.* = .{ .intent = intent };
-            entry.value_ptr.* = group;
+            entry.set(group);
         }
         var bindings: std.StringHashMapUnmanaged(effects.Index) = .empty;
         inline for (.{ writes, deletes }) |operations| for (operations) |operation| {
@@ -39748,7 +39751,7 @@ pub const DB = struct {
         };
         var iterator = groups.iterator();
         while (iterator.next()) |entry| {
-            const group = entry.value_ptr.*;
+            const group = entry.value;
             if (group.writes.items.len == 0 and group.deletes.items.len == 0) continue;
             const indexes = try a.alloc(effects.Index, group.indexes.count());
             var index_iterator = group.indexes.valueIterator();
@@ -39766,8 +39769,8 @@ pub const DB = struct {
                 narrow.indexes = definitions;
                 break :selected narrow;
             } else null;
-            const prepared: effects.Effects = .{ .admission = selected_admission, .owner = entry.key_ptr.*, .indexes = indexes, .writes = group.writes.items, .deletes = group.deletes.items };
-            group.intent.prepared_graph_effects = try prepared.encode(alloc, entry.key_ptr.*);
+            const prepared: effects.Effects = .{ .admission = selected_admission, .owner = entry.key, .indexes = indexes, .writes = group.writes.items, .deletes = group.deletes.items };
+            group.intent.prepared_graph_effects = try prepared.encode(alloc, entry.key);
         }
     }
 

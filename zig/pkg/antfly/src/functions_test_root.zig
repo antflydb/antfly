@@ -182,6 +182,25 @@ test "decision functions graph evaluation preserves vector hit offset restrictio
     ));
 }
 
+test "api query contract decision options preserve JSON keys, ordering and optional fields" {
+    const std = @import("std");
+    const Options = @import("antfly_local_sources").functions_decisions.EmbeddingOptions;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Options{
+        .{},
+        .{ .task_type = .CLASSIFICATION, .dimensions = 128, .calibration_id = "v1" },
+        .{ .min_similarity = -0.125, .min_margin = 0.0 },
+        .{ .min_similarity = 1.0, .min_margin = 2.0 },
+    }) |opts| {
+        const raw = try std.json.Stringify.valueAlloc(a, opts, .{ .emit_null_optional_fields = false });
+        const reference = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const expected = try std.json.Stringify.valueAlloc(a, reference, .{});
+        try std.testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(a, try opts.wireValue(a), .{}));
+    }
+}
+
 test "api query contract SQL builtin lookup preserves exact names and catalog rules" {
     const std = @import("std");
     const sql = @import("antfly_local_sources").sql_scalar;
@@ -190,6 +209,7 @@ test "api query contract SQL builtin lookup preserves exact names and catalog ru
         const sources = @import("antfly_local_sources");
         try std.testing.expectEqual(sources.sql_advisory_effects.function(@tagName(tag)), tag.advisoryEffect());
         try std.testing.expectEqual(sources.sql_sequence_effects.function(@tagName(tag)), tag.sequenceEffect());
+        try std.testing.expectEqualDeep(sources.functions_decisions.descriptor(@tagName(tag)), tag.decisionDescriptor());
     }
     try std.testing.expect(sql.exactFunction("ABS") == null);
     try std.testing.expect(sql.exactFunction("char_length") == null);

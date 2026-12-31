@@ -31,6 +31,10 @@ pub fn StringPointerMap(comptime T: type) type {
             self.storage.deinit(alloc);
         }
 
+        pub inline fn ensureTotalCapacity(self: *Self, alloc: Allocator, count_hint: u32) !void {
+            try self.storage.ensureTotalCapacity(alloc, count_hint);
+        }
+
         pub inline fn clearRetainingCapacity(self: *Self) void {
             self.storage.clearRetainingCapacity();
         }
@@ -109,6 +113,7 @@ test "string pointer map preserves borrowed values through growth and reuse" {
     const alloc = std.testing.allocator;
     var map: StringPointerMap(u64) = .empty;
     defer map.deinit(alloc);
+    try map.ensureTotalCapacity(alloc, 8);
     var values: [100]u64 = undefined;
     var keys: [100][2]u8 = undefined;
     for (&values, &keys, 0..) |*value, *key, i| {

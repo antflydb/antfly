@@ -910,6 +910,11 @@ pub const Function = enum {
         return table[@backingInt(self)];
     }
 
+    pub fn decisionDescriptor(self: Function) ?decisions.Descriptor {
+        const decision = self.effect(decisions.Function) orelse return null;
+        return decisions.describeFunction(decision);
+    }
+
     pub fn advisoryEffect(self: Function) ?@import("advisory_effects.zig").Function {
         return self.effect(@import("advisory_effects.zig").Function);
     }
@@ -1576,7 +1581,7 @@ pub const Program = struct {
     pub fn externalEffects(self: Program) bool {
         if (self.bound_external_effects) |effects| return effects;
         if (self.orderedEffects() or self.uses_nested_effects) return true;
-        for (self.instructions) |instruction| if (instruction.operation == .call and decisions.descriptor(@tagName(instruction.operation.call.function)) != null) return true;
+        for (self.instructions) |instruction| if (instruction.operation == .call and instruction.operation.call.function.decisionDescriptor() != null) return true;
         return false;
     }
     /// Bound once with the immutable instruction vector. Hand-built programs
@@ -2774,7 +2779,7 @@ fn bindDescriptors(alloc: Allocator, expression: *const ast.Scalar, columns: []c
     for (parameter_types, parameter_descriptors) |*kind, descriptor| kind.* = descriptor.kind;
     const required_columns = try binder.dependencies.toOwnedSlice(binder.alloc);
     const external_effects = binder.uses_sequences or binder.uses_advisory or binder.uses_nested_effects or for (instructions) |instruction| {
-        if (instruction.operation == .call and decisions.descriptor(@tagName(instruction.operation.call.function)) != null) break true;
+        if (instruction.operation == .call and instruction.operation.call.function.decisionDescriptor() != null) break true;
     } else false;
     var program: Program = .{
         .bound_external_effects = external_effects,
@@ -5142,7 +5147,7 @@ const Binder = struct {
                         else => return error.SqlTypeMismatch,
                     }
                 };
-                if (decisions.descriptor(@tagName(function))) |desc| {
+                if (function.decisionDescriptor()) |desc| {
                     for (call.args, 0..) |arg, i| {
                         const actual = try self.infer(arg, depth + 1);
                         if (i > 0 and !statementConstant(arg)) return error.UnsupportedSqlShape;
@@ -7363,7 +7368,7 @@ const Evaluator = struct {
                     } else 6;
                     break :blk Datum.typedTemporal(if (call.function == .@"$current_date") &frame.transaction_date else try frame.value(function, precision));
                 }
-                if (decisions.descriptor(@tagName(call.function))) |desc| {
+                if (call.function.decisionDescriptor()) |desc| {
                     if (self.limits.decision_values) |values| if (index < values.len) if (values[index]) |value| break :blk value;
                     const args = try self.alloc.alloc(Json, call.args.len);
                     for (call.args, args) |arg, *out| {
