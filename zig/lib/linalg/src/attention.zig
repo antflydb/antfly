@@ -512,12 +512,38 @@ pub fn flashCausalAttentionHostIntoParallel(
     output: []f32,
     workspaces: []const []align(64) f32,
 ) !void {
+    return flashCausalAttentionHostIntoParallelWithGemm(SequentialGemm, io, Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+}
+
+/// `flashCausalAttentionHostIntoParallel` with each lane's tiles on a host
+/// GEMM provider: every block's values are those of
+/// `flashCausalAttentionHostIntoWithGemm` with the same provider.
+pub fn flashCausalAttentionHostIntoParallelWithGemm(
+    comptime Gemm: type,
+    io: ?std.Io,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    bias: ?[]const f32,
+    attn_or_mask: ?[]const u8,
+    sliding_window: usize,
+    batch: usize,
+    q_seq_len: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+    workspaces: []const []align(64) f32,
+) !void {
     if (workspaces.len == 0 or workspaces.len > flash_causal_max_lanes) return error.InvalidAttentionWorkspace;
     const problem = try FlashCausalProblem.init(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
     const items = problem.items();
     const lanes = @min(workspaces.len, items);
     if (lanes <= 1) {
-        for (0..items) |item| problem.runItem(SequentialGemm, item, workspaces[0]);
+        for (0..items) |item| problem.runItem(Gemm, item, workspaces[0]);
         return;
     }
     const Lane = struct {
@@ -528,7 +554,7 @@ pub fn flashCausalAttentionHostIntoParallel(
         fn run(raw: *anyopaque) void {
             const self: *const @This() = @ptrCast(@alignCast(raw));
             var item = self.first;
-            while (item < self.problem.items()) : (item += self.stride) self.problem.runItem(SequentialGemm, item, self.workspace);
+            while (item < self.problem.items()) : (item += self.stride) self.problem.runItem(Gemm, item, self.workspace);
         }
     };
     var contexts: [flash_causal_max_lanes]Lane = undefined;

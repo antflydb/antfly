@@ -17755,6 +17755,11 @@ fn processKPreparedRowPair(
     }
 }
 
+/// F32-activation Q4_K/Q5_K panel projection. Several rows split into
+/// contiguous row ranges on the kernel pool; each range starts on an even
+/// row, so the rows pair (two-row tiles) as in one serial pass and every
+/// value is the serial one. (Qwen3 0.6B Q4_K_M prefill ran these on one
+/// core: 40% of its main-thread time at 1k tokens, M4 Max.)
 fn linearNoBiasQ4Q5KPreparedPanel(
     input: []const f32,
     prepared_blocks: []const u8,
@@ -17770,6 +17775,54 @@ fn linearNoBiasQ4Q5KPreparedPanel(
     const prepared_row_stride = row_blocks * prepared_q4_k_block_bytes;
     if (prepared_blocks.len != out_dim * prepared_row_stride) return error.InvalidQuantizedDataSize;
     if (panel_blocks.len != preparedKPanelByteSize(out_dim, row_blocks)) return error.InvalidQuantizedDataSize;
+    if (input.len < rows * in_dim or output.len < rows * out_dim) return error.InvalidQuantizedLinearShape;
+    const pairs = rows / 2;
+    const work = std.math.mul(usize, std.math.mul(usize, rows, out_dim) catch 0, row_blocks) catch 0;
+    const workers = if (quantParallelEnabled() and pairs >= 2 and work >= 2 * quantParallelMinWorkUnitsPerWorker())
+        @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), pairs)
+    else
+        1;
+    if (workers <= 1) return linearQ4Q5KPreparedPanelRows(input, prepared_blocks, panel_blocks, output, rows, in_dim, out_dim);
+    const Range = struct {
+        input: []const f32,
+        prepared_blocks: []const u8,
+        panel_blocks: []const u8,
+        output: []f32,
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+        err: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            linearQ4Q5KPreparedPanelRows(self.input, self.prepared_blocks, self.panel_blocks, self.output, self.rows, self.in_dim, self.out_dim) catch |err| {
+                self.err = err;
+            };
+        }
+    };
+    var ranges: [max_q4_k_parallel_workers]Range = undefined;
+    var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+    for (ranges[0..workers], jobs[0..workers], 0..) |*range, *job, i| {
+        // Even starts; the last range takes the odd row, if any.
+        const first = 2 * (i * pairs / workers);
+        const end = if (i + 1 == workers) rows else 2 * ((i + 1) * pairs / workers);
+        range.* = .{ .input = input[first * in_dim .. end * in_dim], .prepared_blocks = prepared_blocks, .panel_blocks = panel_blocks, .output = output[first * out_dim .. end * out_dim], .rows = end - first, .in_dim = in_dim, .out_dim = out_dim };
+        job.* = .{ .fn_ptr = Range.job, .ctx = range };
+    }
+    try dispatchAndCheckQuantWorkers(null, jobs[0..workers], ranges[0..workers]);
+}
+
+fn linearQ4Q5KPreparedPanelRows(
+    input: []const f32,
+    prepared_blocks: []const u8,
+    panel_blocks: []const u8,
+    output: []f32,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+) !void {
+    const values_per_block: usize = 256;
+    const row_blocks = in_dim / values_per_block;
+    const prepared_row_stride = row_blocks * prepared_q4_k_block_bytes;
 
     var r: usize = 0;
     while (r + 1 < rows) : (r += 2) {
@@ -38185,7 +38238,11 @@ fn gqaPagedAttentionDirect(
     const sink_scores = try attentionSinkScores(attention.attention_sink, num_heads);
     const output = try self.allocator.alloc(f32, q_seq_len * H_q);
     errdefer self.allocator.free(output);
-    const prefer_tiled = self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
+    // Prompt chunks of 64 rows or more take the tiled flash schedule over
+    // the gathered pages: the per-key online softmax below reads every key
+    // once per query row (Qwen3 0.6B Q4_K_M prefill spent 35% of its
+    // main-thread time there at 1k tokens, M4 Max).
+    const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 64 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
     if (!tiled and attention.query_sequence_len == 1 and attention.kv_sequence_len >= 256 and self.io != null and
@@ -38227,7 +38284,10 @@ fn tryGqaTiledPagedPrefill(
     const width = try std.math.mul(usize, kv_heads, head_dim);
     const key_values = try std.math.mul(usize, keys, width);
     const packed_elements = try std.math.mul(usize, 2, key_values);
-    const max_scratch = 16 * 1024 * 1024;
+    // Gathered pages plus lane workspaces, reserved against the run budget:
+    // 64 MiB keeps a 16k-token Gemma 4 E2B or 8k-token Qwen3 0.6B chunk on
+    // the tiled schedule (16 MiB sent both to the per-key loop).
+    const max_scratch = 64 * 1024 * 1024;
     if (packed_elements > max_scratch / @sizeOf(f32)) return false;
     const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
     // The BF16 schedule admits only the full causal prefix. Offsets,
@@ -38239,7 +38299,12 @@ fn tryGqaTiledPagedPrefill(
         (try linalg.attention_bf16.scratchBytes(256, keys, self.io != null)) / @sizeOf(f32)
     else
         0;
-    const f32_elements = (try linalg.FlashCausalWorkspace.init(queries, keys, head_dim)).floats;
+    // The F32 schedule's query blocks run on lanes of the kernel pool, each
+    // with its own workspace (`flashCausalAttentionHostIntoParallelWithGemm`).
+    const lane_plan = try linalg.FlashCausalWorkspace.init(queries, keys, head_dim);
+    const lane_stride = std.mem.alignForward(usize, lane_plan.floats, 16);
+    const lanes = linalg.attention.flashCausalLanes(1, queries, keys, heads, head_dim);
+    const f32_elements = try std.math.mul(usize, lane_stride, lanes);
     var use_bf16 = false;
     const scratch = for ([_]usize{ bf16_elements, f32_elements }, 0..) |workspace, index| {
         if (workspace == 0 or workspace > max_scratch / @sizeOf(f32) - workspace_offset) continue;
@@ -38275,7 +38340,9 @@ fn tryGqaTiledPagedPrefill(
         try linalg.attention_bf16.causalGrouped256(storage.allocator(), self.io, query, k, v, keys, heads, kv_heads, output);
         return true;
     }
-    try linalg.flashCausalAttentionHostIntoWithGemm(native.SegmentAttentionGemm, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, @alignCast(scratch[workspace_offset..]));
+    var workspaces: [linalg.attention.flash_causal_max_lanes][]align(64) f32 = undefined;
+    for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[workspace_offset + lane * lane_stride ..][0..lane_plan.floats]);
+    try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
     return true;
 }
 
