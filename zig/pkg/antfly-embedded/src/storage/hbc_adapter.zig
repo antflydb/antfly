@@ -10300,14 +10300,49 @@ pub const HBCIndex = struct {
         alloc: Allocator,
         expected_source_sequence: u64,
     ) !?NativeBackupGeneration {
+        return self.nativeBackupGenerationForSeal(alloc, expected_source_sequence, null);
+    }
+
+    /// The caller excludes replay and checkpoint publication. Rotate the
+    /// live writer, never an independent copy of its append cursor.
+    pub fn nativeBackupGenerationForSeal(
+        self: *HBCIndex,
+        alloc: Allocator,
+        expected_source_sequence: u64,
+        copy_budget: ?u64,
+    ) !?NativeBackupGeneration {
         if (!self.nativeBackupUsesPostingFiles()) return null;
         if (self.experimentalPostingMutationCaptureActive() or self.write_session_depth != 0)
             return error.NativeBackupProjectionNotQuiescent;
-        var store = try self.openExperimentalPostingStore();
-        defer store.deinit();
+        var cold: ?posting_segment_store_mod.Store = null;
+        defer if (cold) |*opened| opened.deinit();
+        const store = if (self.experimental_posting_write_store) |*writer| writer else blk: {
+            cold = try self.openExperimentalPostingStore();
+            break :blk &cold.?;
+        };
+        if (store.poisoned) return error.PostingStoreRequiresReopen;
         if (self.leann == null and store.covered_source_sequence != expected_source_sequence)
             return error.NativeBackupProjectionNotQuiescent;
         var checkpoint = store.checkpoint orelse return error.MissingPostingCheckpoint;
+        const active = store.wal_committed_bytes - checkpoint.sealedWalBytes();
+        var wire = active;
+        if (copy_budget) |limit| if (wire > limit) {
+            const live = self.retainCurrentExperimentalPostingReadGeneration();
+            defer if (live) |generation| generation.release();
+            if (live) |generation| {
+                if (generation.wal_generation.load(.acquire) != store.wal_generation or
+                    generation.wal_committed_bytes.load(.acquire) != store.wal_committed_bytes or
+                    generation.covered_source_sequence.load(.acquire) != store.covered_source_sequence)
+                    return error.NativeBackupProjectionNotQuiescent;
+            }
+            const path = try posting_segment_store_mod.checkpointWalPathAlloc(alloc, store.root_dir, store.wal_generation);
+            defer alloc.free(path);
+            if (try store.storage.fileSize(path) != wire) return error.InvalidPostingWalBoundary;
+            if (!try store.sealWalForCheckpoint()) return error.BackupSealWalBudgetExceeded;
+            if (live) |generation| generation.advanceDurableBoundary(store.covered_source_sequence, store.wal_generation, store.wal_committed_bytes);
+            checkpoint = store.checkpoint.?;
+            wire = 0;
+        };
         checkpoint.wal_committed_bytes = store.wal_committed_bytes;
         // The manifest sequence describes the base, not the tip represented
         // by its WAL. Raising it would make retained older WAL batches overlap
@@ -10328,7 +10363,7 @@ pub const HBCIndex = struct {
             .current_bytes = current_bytes,
             .segment_generations = segment_generations,
             .wal_generation = store.wal_generation,
-            .wal_committed_bytes = store.wal_committed_bytes - checkpoint.sealedWalBytes(),
+            .wal_committed_bytes = wire,
             .sealed_wal_count = checkpoint.sealed_wal_count,
             .sealed_wals = checkpoint.sealed_wals,
         };
@@ -14971,7 +15006,11 @@ pub const HBCIndex = struct {
         // A bounded chain alone is not a reason to rewrite it; measured dead
         // serving rows, however, must eventually be reclaimed even if no new
         // WAL traffic arrives. That build still yields to foreground work.
-        const idle_wal = shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
+        const extent_pressure = if (posting_store.checkpoint) |checkpoint|
+            checkpoint.sealed_wal_count + 1 >= vectorindex_posting_wal.Checkpoint.max_sealed_wals
+        else
+            false;
+        const idle_wal = extent_pressure or shouldStartExperimentalPostingIdleCheckpoint(posting_store.wal_committed_bytes, posting_store.deltaSegmentCount());
         if (!self.experimentalPostingCheckpointBuildPresent()) {
             const trigger: ?CheckpointTrigger = if (compact_obsolete_scans)
                 .obsolete
@@ -37493,6 +37532,16 @@ test "native posting initial acceleration is distinct from later consolidation" 
         }
         try std.testing.expect(try idx.tryPublishForNativeAcceleration() == .deferred);
         try std.testing.expect(queued.pacing.forced.load(.acquire));
+    }
+    {
+        var active = (try idx.nativeBackupGeneration(alloc, 1)).?;
+        defer active.deinit();
+        try std.testing.expect(active.wal_committed_bytes > 0);
+        var rotated = (try idx.nativeBackupGenerationForSeal(alloc, 1, active.wal_committed_bytes - 1)).?;
+        defer rotated.deinit();
+        try std.testing.expectEqual(active.wal_generation + 1, rotated.wal_generation);
+        try std.testing.expectEqual(@as(u64, 0), rotated.wal_committed_bytes);
+        try std.testing.expectEqual(@as(u8, 1), rotated.sealed_wal_count);
     }
     try std.testing.expect(try idx.requestInitialNativePostingBase());
     const build = idx.experimental_posting_checkpoint_build orelse return error.TestUnexpectedResult;

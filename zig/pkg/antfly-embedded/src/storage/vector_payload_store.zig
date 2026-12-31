@@ -1990,7 +1990,10 @@ pub const Store = struct {
     }
 
     fn walAtCheckpointTarget(self: *const Store) bool {
-        return self.opened.store.wal_has_mutations and self.opened.store.wal_committed_bytes >= self.wal_admission_bytes;
+        // Repeated seals with a small remaining budget can exhaust the
+        // extent directory well before the normal byte watermark.
+        return self.opened.store.walExtentPressure() or
+            (self.opened.store.wal_has_mutations and self.opened.store.wal_committed_bytes >= self.wal_admission_bytes);
     }
 
     fn walNeedsAdmissionCheckpoint(self: *const Store) bool {
