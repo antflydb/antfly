@@ -339,6 +339,11 @@ pub const Intent = struct {
         defer groups.deinit(a);
         var domains: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
         defer domains.deinit(a);
+        // Validation runs in short-lived request and replay arenas. Growing
+        // two interleaved maps there strands every earlier allocation until
+        // the whole turn ends. The cover has a checked, exact upper bound.
+        try groups.ensureTotalCapacity(a, @intCast(self.ranges.len));
+        try domains.ensureTotalCapacity(a, @intCast(self.ranges.len));
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/statement-prepare/v2");
         hash.update(&self.incarnation);
@@ -350,8 +355,8 @@ pub const Intent = struct {
         for (self.ranges) |r| {
             const p = r.placement;
             const domain = try r.domain(self.table);
-            if ((try groups.getOrPut(a, r.group)).found_existing or
-                (try domains.getOrPut(a, domain)).found_existing)
+            if (groups.getOrPutAssumeCapacity(r.group).found_existing or
+                domains.getOrPutAssumeCapacity(domain).found_existing)
                 return error.InvalidTableTransitionFence;
             number(&hash, @intFromBool(r.quepaxa != null));
             if (r.quepaxa) |config| try config.bind(&hash);
@@ -3141,6 +3146,25 @@ test "metadata raft apply store statement frontier bounds mounted split receipts
         .placement_epoch = 1,
         .previous = @splat(3),
     };
+    // The 4,096-range preparation must fit the same validation budget at
+    // the admitting leader and on replay. Exercise collisions at the very
+    // last slot so the budget also covers the full rejection path.
+    {
+        const scratch = try a.alloc(u8, 256 * 1024);
+        defer a.free(scratch);
+        var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        try t.expectEqualDeep(try prior.digest(a), try prior.digest(fixed.allocator()));
+        const last = &routes[count - 1];
+        const original = last.*;
+        defer last.* = original;
+        fixed.reset();
+        last.group = routes[0].group;
+        try t.expectError(error.InvalidTableTransitionFence, prior.digest(fixed.allocator()));
+        fixed.reset();
+        last.* = routes[0];
+        last.group = original.group;
+        try t.expectError(error.InvalidTableTransitionFence, prior.digest(fixed.allocator()));
+    }
     // Only apply can validate the certificate and signatures. Here one
     // structurally complete fixture suffices for all four wire formats.
     const evidence = try a.alloc(u8, Split.Publication.max_evidence);
