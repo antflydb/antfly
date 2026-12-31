@@ -5765,18 +5765,16 @@ _RAFT_SCALE = {
     "compact_bytes": 1278064,
     "partial_snapshot_bytes": 32014455,
     "issuers": 3,
-    "prepare_wire_bytes": 1170000,
-    "page_wire_bytes": 462089,
-    "activation_wire_bytes": 1278080,
+    "prepare_wire_bytes": 1041867,
+    "page_wire_bytes": 462083,
+    "activation_wire_bytes": 1278074,
 }
 _ACTIVATION_SCALE = {
     "raft": _RAFT_SCALE,
     "quepaxa": {
         **_RAFT_SCALE,
-        "compact_bytes": 2014922,
-        "activation_wire_bytes": 2014932,
-        "partial_snapshot_bytes": 38517210,
-        "prepare_wire_bytes": 1814322,
+        "partial_snapshot_bytes": 37908503,
+        "prepare_wire_bytes": 1792801,
     },
 }
 
@@ -5887,6 +5885,11 @@ def test_release_ladder_matches_inline_and_delayed_outcomes_in_one_pass(tmp_path
         "compact_bytes",
         "largest_page_bytes",
         "undersized_page",
+        "lost_page_framing",
+        "lost_activation_framing",
+        "truncated_cover",
+        "missing_prepare_ranges",
+        "unexpected_issuer",
         "partial_snapshot_bytes",
         "oversized_snapshot",
     ],
@@ -5915,6 +5918,27 @@ def test_encryption_release_requires_bounded_frames_in_the_proof_case(change, ba
         replacement = scale_line.replace(
             "largest_page_bytes=462073", "largest_page_bytes=462072"
         )
+    elif change == "truncated_cover":
+        # Remove one 312-byte receipt and adjust both lengths together.
+        # The framing is still consistent but one owner is unaccounted for.
+        replacement = scale_line.replace(
+            "compact_bytes=1278064", "compact_bytes=1277752"
+        ).replace("activation_wire_bytes=1278074", "activation_wire_bytes=1277762")
+    elif change == "missing_prepare_ranges":
+        replacement = scale_line.replace(
+            f"prepare_wire_bytes={_ACTIVATION_SCALE[backend]['prepare_wire_bytes']}",
+            "prepare_wire_bytes=131081",
+        )
+    elif change == "lost_page_framing":
+        replacement = scale_line.replace(
+            "page_wire_bytes=462083", "page_wire_bytes=462082"
+        )
+    elif change == "lost_activation_framing":
+        replacement = scale_line.replace(
+            "activation_wire_bytes=1278074", "activation_wire_bytes=1278073"
+        )
+    elif change == "unexpected_issuer":
+        replacement = scale_line.replace("issuers=3", "issuers=4")
     elif change == "oversized_snapshot":
         replacement = scale_line.replace(
             f"partial_snapshot_bytes={_ACTIVATION_SCALE[backend]['partial_snapshot_bytes']}",

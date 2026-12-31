@@ -61,15 +61,25 @@ def _activation_scale(line, backend):
     # header defined in metadata/storage/statement_evidence.zig. A tiny
     # measurement cannot demonstrate cold recovery of the staged vector.
     full_page = 57 + 64 * (2592 + 4627)
+    # This is the first SAP1 activation (no predecessor). Its header is
+    # followed by one range, position, compact seal and prefix slot per
+    # owner. An unmounted range still has a zero-filled prefix slot.
+    compact_header = 4 + 32 + 32 + 5 * 8 + 4
+    receipt = 168 + 2 * 8 + (64 + 32) + 32
+    compact = compact_header + 4096 * receipt
+    # afmd1, command tag and counted payload. PREPARE uses variable-size
+    # JSON, but commits at least the 32-byte bounds of every range.
+    frame = 5 + 1 + 4
     if not (
         sizes["ranges"] == 4096
         and sizes["pages"] == 64
-        and 3 <= sizes["issuers"] <= sizes["ranges"]
+        and sizes["issuers"] == 3
         and sizes["largest_page_bytes"] == full_page <= 512 << 10
         and (sizes["pages"] - 1) * full_page <= sizes["partial_snapshot_bytes"] < 2**64
-        and sizes["prepare_wire_bytes"] <= limit
-        and sizes["largest_page_bytes"] < sizes["page_wire_bytes"] <= limit
-        and sizes["compact_bytes"] < sizes["activation_wire_bytes"] <= limit
+        and frame + sizes["ranges"] * 32 <= sizes["prepare_wire_bytes"] <= limit
+        and sizes["page_wire_bytes"] == frame + full_page <= limit
+        and sizes["compact_bytes"] == compact
+        and sizes["activation_wire_bytes"] == frame + compact <= limit
     ):
         raise ValueError("invalid activation scale evidence")
     return sizes
