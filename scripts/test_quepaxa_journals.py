@@ -28,8 +28,10 @@ from recovery.quepaxa_journals import (
     check_result_journals,
     confirmed_learner_progress,
     live_checkpoint,
+    live_generation_checkpoint,
     require_transfer_coverage,
     resolve_generation,
+    stopped_generation_checkpoint,
     transfer_member,
 )
 from recovery.replica_directories import Directory
@@ -381,6 +383,13 @@ def test_result_verification_follows_published_cursor(voter, magic):
     directory, other = (voter, selected) if magic == b"QWG1" else (selected, voter)
     write_results(directory)
     (other / "quepaxa-applied.v1").write_bytes(b"stale")
+    pins = walk(voter)
+    expected = (
+        resolve_generation(voter, pins),
+        (directory / "quepaxa-applied.v1").read_bytes(),
+    )
+    assert live_generation_checkpoint(voter, 13, {}) == expected
+    assert stopped_generation_checkpoint(voter, 13, pins) == expected
     owner = SHARDS[1].wal_owner(4, SCOPE.encode().hex())
     target = Directory("wal", str((selected / "wal").relative_to(voter)), owner)
     check_result_journals(voter, walk(voter), [target])
@@ -389,6 +398,45 @@ def test_result_verification_follows_published_cursor(voter, magic):
     (directory / "quepaxa-results-prefix.v1").unlink()
     with pytest.raises(ValueError, match="missing"):
         check_result_journals(voter, walk(voter), [target])
+
+
+def test_stopped_generation_cursor_cannot_switch_to_a_newer_checkpoint(voter):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    selected = select(voter, selector_bytes(b"QWG3"))
+    write_results(selected)
+    pins = walk(voter)
+    path = selected / "quepaxa-applied.v1"
+    path.rename(voter.parent / "previous")
+    write_results(selected, b"QPC6")
+    # Live reads can follow normal application progress within this WAL.
+    assert live_generation_checkpoint(voter, 13, {})[1] == path.read_bytes()
+    with pytest.raises(ValueError, match="changed"):
+        stopped_generation_checkpoint(voter, 13, pins)
+
+
+@pytest.mark.parametrize(
+    "group,app,epoch", [(13, 92, 2), (12, 92, 2), (13, 91, 2), (13, 92, 1)]
+)
+def test_stopped_generation_checks_unselected_successor_identity(
+    voter, group, app, epoch
+):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    if epoch == 2:
+        voter = voter.rename(voter.with_name("node-4-quepaxa-epoch-2"))
+    write_results(voter)
+    package = voter / "quepaxa-compaction-snapshot.v1"
+    package.write_bytes(
+        b"AFQASNP4" + struct.pack(">QQQ", group, app, 20) + b"h" * 32 + bytes(25)
+    )
+    if (group, app, epoch) != (13, 92, 2):
+        with pytest.raises(ValueError, match="successor snapshot identity"):
+            stopped_generation_checkpoint(voter, 13, walk(voter))
+    else:
+        selected, raw = stopped_generation_checkpoint(voter, 13, walk(voter))
+        assert selected.snapshot == package and selected.checkpoint == "successor"
+        assert raw == (voter / "quepaxa-applied.v1").read_bytes()
 
 
 def test_copied_archive_must_cover_snapshot(voter):
@@ -443,3 +491,5 @@ def test_installed_snapshot_claim_binds_package_tag(voter, fault):
         check_result_journals(voter, walk(voter), [target])
     with pytest.raises(ValueError, match=message):
         live_checkpoint(voter, 13, {})
+    with pytest.raises(ValueError, match=message):
+        stopped_generation_checkpoint(voter, 13, walk(voter))

@@ -26,6 +26,7 @@ from . import operation_control
 from .authority import pin_file, read_bytes
 from .evidence import file_generation
 from .generations import path_absent
+from .replica_directories import replica_wal_path
 from .quepaxa import (
     CheckpointPrefixes,
     Shard,
@@ -246,26 +247,9 @@ def _pin_live(path, generations, *, directory=False):
         generations[path] = file_generation(info)
 
 
-def live_checkpoint(voter_root, group, generations):
-    """Sample a settled cursor. Recheck generations after the catalog observation."""
-    operation_control.check()
-    root = Path(voter_root).absolute()
-    if root.resolve(strict=True) != root:
-        raise ValueError("expected a physical QuePaxa voter root")
-    selector = root / SELECTOR_NAME
-    selected = None
-    directory = root
-    if path_absent(selector):
-        generations[selector] = None
-    else:
-        selected = _selected_generation(root, generations, pin=_pin_live)
-        directory = selected.checkpoint_dir
-    pins = pin_file(directory / "quepaxa-applied.v1")
-    if len(pins) != 1:
-        raise ValueError("expected physical QuePaxa checkpoint")
-    raw = read_bytes(pins, limit=132)
-    _, index = applied_checkpoint(raw, group)
-    if selected is not None:
+def _check_cursor(selected, group, raw):
+    app, index = applied_checkpoint(raw, group)
+    if selected.snapshot_index is not None:
         if (
             index < selected.snapshot_index
             or (
@@ -276,7 +260,36 @@ def live_checkpoint(voter_root, group, generations):
         ):
             raise ValueError("QuePaxa checkpoint differs from selected generation")
         require_install_claim(raw, selected.snapshot_index, selected.install_tag)
-    return raw
+    return app, index
+
+
+def live_generation_checkpoint(voter_root, group, generations):
+    """Sample a live WAL and cursor. Recheck generations after the observation.
+
+    An unselected root may retain a successor image. Only a stopped inventory
+    identifies all such packages and their independent key dependencies.
+    """
+    operation_control.check()
+    root = Path(voter_root).absolute()
+    if root.resolve(strict=True) != root:
+        raise ValueError("expected a physical QuePaxa voter root")
+    selector = root / SELECTOR_NAME
+    if path_absent(selector):
+        generations[selector] = None
+        selected = WalGeneration(wal=root / "wal", checkpoint_dir=root)
+    else:
+        selected = _selected_generation(root, generations, pin=_pin_live)
+    pins = pin_file(selected.checkpoint_dir / "quepaxa-applied.v1")
+    if len(pins) != 1:
+        raise ValueError("expected physical QuePaxa checkpoint")
+    cursor = read_bytes(pins, limit=132)
+    _check_cursor(selected, group, cursor)
+    return selected, cursor
+
+
+def live_checkpoint(voter_root, group, generations):
+    """Sample a settled cursor. Recheck generations after the catalog observation."""
+    return live_generation_checkpoint(voter_root, group, generations)[1]
 
 
 def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
@@ -326,6 +339,37 @@ def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
         return selected
     except (OSError, RuntimeError) as exc:
         raise ValueError("missing or inaccessible QuePaxa generation member") from exc
+
+
+def _check_successor(selected, generations, group, app, index, epoch):
+    header, _ = _read_member(selected.snapshot, generations, 88)
+    if (
+        epoch <= 1
+        or index < selected.snapshot_index
+        or int.from_bytes(header[8:16], "big") != group
+        or int.from_bytes(header[16:24], "big") != app
+    ):
+        raise ValueError("wrong QuePaxa successor snapshot identity")
+
+
+def stopped_generation_checkpoint(voter_root, group, generations):
+    """Read the selected cursor from the same physical cut as its stopped WAL."""
+    operation_control.check()
+    root = Path(voter_root)
+    selected = resolve_generation(root, generations)
+    path = selected.checkpoint_dir / "quepaxa-applied.v1"
+    cursor, _ = _read_member(path, generations, 133)
+    app, index = _check_cursor(selected, group, cursor)
+    if selected.checkpoint == "successor":
+        location = replica_wal_path(selected.wal)
+        epoch = int(location["epoch"]) if location and location["epoch"] else 1
+        _check_successor(selected, generations, group, app, index, epoch)
+    if selected.snapshot is not None:
+        _pinned(selected.snapshot, generations)
+    _pinned(path, generations)
+    _pinned(root, generations, directory=True)
+    operation_control.check()
+    return selected, cursor
 
 
 def _archive_end(path, generations, cursor):
@@ -397,14 +441,7 @@ def check_result_journals(root, generations, targets, *, prefixes=None):
             if anchor is not None:
                 prefixes.observe(shard, anchor, prefix)
         if selected.checkpoint == "successor":
-            header, _ = _read_member(selected.snapshot, generations, 88)
-            if (
-                epoch <= 1
-                or index < selected.snapshot_index
-                or int.from_bytes(header[8:16], "big") != group
-                or int.from_bytes(header[16:24], "big") != app
-            ):
-                raise ValueError("wrong QuePaxa successor snapshot identity")
+            _check_successor(selected, generations, group, app, index, epoch)
         require_install_claim(cursor, selected.snapshot_index, selected.install_tag)
         tail = legacy if cursor[:4] in (b"QPC2", b"QPC3") else compact
         width = 256 if tail == legacy else 128

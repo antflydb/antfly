@@ -114,7 +114,7 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_raft_snapshot_inventory as raft_inventory
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
-    from recovery.authority import pin_file
+    from recovery.authority import pin_file, read_bytes
     from recovery import envelope_rotation
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
@@ -125,6 +125,8 @@ with pytest.MonkeyPatch.context() as patch:
         DATA_JOBS,
         add_catalog_jobs,
         job_directory,
+        replica_wal_path,
+        voter_walk_root,
     )
     from recovery.retained_inventory import (
         restore_primary_envelopes,
@@ -134,6 +136,11 @@ with pytest.MonkeyPatch.context() as patch:
     )
     from recovery.quepaxa_history import collect_archive
     from recovery.quepaxa_inventory import generation_fields, select_data_wals
+    from recovery.quepaxa_journals import (
+        SELECTOR_NAME as QUEPAXA_SELECTOR,
+        live_generation_checkpoint,
+        stopped_generation_checkpoint,
+    )
     from recovery.quepaxa import (
         Shard as QuePaxaShard,
         data_directories as quepaxa_data_directories,
@@ -214,11 +221,150 @@ def _frozen_read(db, query, expected, retries=None):
     return True
 
 
+def _live_quepaxa_checkpoint(voter, group, *, observed=None):
+    """Hold the selector and image stable without pinning a moving WAL."""
+    pins = {}
+    selected, cursor = live_generation_checkpoint(voter, group, pins)
+    assert current_generations(pins.items()), (
+        "QuePaxa selection changed during sampling"
+    )
+    if observed is not None:
+        observed.update(pins.items())
+    return selected, *applied_checkpoint(cursor, group)
+
+
+def _stopped_quepaxa_checkpoint(voter, group, *, generations=None, allow_restored=True):
+    """Bind the cursor and WAL to one immutable stopped inventory."""
+    if generations is None:
+        generations = directory_envelope_members(voter, track_payloads=True)[2]
+    selected, cursor = stopped_generation_checkpoint(voter, group, generations)
+    return selected, *applied_checkpoint(cursor, group, allow_restored=allow_restored)
+
+
 def _quepaxa_application(wal, group):
-    """Read an applied or restored cursor. Pending installation cannot qualify."""
-    cursor = (wal.parent / "quepaxa-applied.v1").read_bytes()
-    application, _ = applied_checkpoint(cursor, group)
-    return application
+    """Resolve the membership path and reject stale explicit generation paths."""
+    location = replica_wal_path(wal)
+    assert location and not location["raft"]
+    selected, app, _ = _live_quepaxa_checkpoint(voter_walk_root(wal), group)
+    if location["generation"]:
+        assert selected.wal == wal, "QuePaxa WAL is no longer selected"
+    return app
+
+
+def _wait_quepaxa_publication(voter, previous, *, timeout_s):
+    # A lagging receiver can publish the WAL selector before recovery has
+    # installed the application image. Check the cursor once the voter serves.
+    selector = voter / QUEPAXA_SELECTOR
+
+    def published():
+        if not os.path.lexists(selector):
+            return False
+        pins = pin_file(selector)
+        assert len(pins) == 1, "expected a physical QuePaxa selector"
+        raw = read_bytes(pins, limit=132)
+        return hashlib.sha256(raw).hexdigest() != previous.selector_sha256
+
+    return wait_until(published, timeout_s=timeout_s)
+
+
+@pytest.mark.parametrize("magic", [None, b"QWG1", b"QWG2", b"QWG3"])
+def test_quepaxa_fixture_selected_wal_and_recovery_cut(tmp_path, monkeypatch, magic):
+    """Exercise fixture routing using the same disks as the offline inventory tests."""
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from test_collect_quepaxa_data_inventory import (
+        SHARDS,
+        SCOPE,
+        compact_voter,
+        replica,
+        write_results,
+    )
+    from test_quepaxa_journals import select, selector_bytes
+
+    node, shard = 4, SHARDS[1]
+    group = shard.group
+    disk = replica(tmp_path, node)
+    root = disk[1].rename(tmp_path.resolve() / "data-4-replicas")
+    logical = root / QuePaxaShard.wal_path(group, node, shard.epoch)
+    voter = logical.parent
+    (voter.parent / "table-directory-key.enrolled").touch()
+    journal = logical
+    if magic is None:
+        write_results(voter, b"QPC2")
+    else:
+        selected, _ = compact_voter((disk[0], root, *disk[2:]), shard, magic)
+        journal = selected / "wal"
+        stale = selected if magic == b"QWG1" else voter
+        write_results(stale, b"QPC2", shard=QuePaxaShard(group, 999))
+    assert _quepaxa_application(logical, group) == shard.application
+    assert _quepaxa_application(journal, group) == shard.application
+    with pytest.raises(AssertionError, match="no longer selected"):
+        _quepaxa_application(voter / ("quepaxa-wal-" + "ff" * 16) / "wal", group)
+    before, app, index = _stopped_quepaxa_checkpoint(voter, group)
+    assert before.wal == journal and app == shard.application and index == 20
+    if magic == b"QWG2":
+        with pytest.raises(ValueError, match="settled QuePaxa checkpoint"):
+            _stopped_quepaxa_checkpoint(voter, group, allow_restored=False)
+
+    ring = tmp_path / "ring"
+    ring.write_text(json.dumps({"active": "test"}))
+    cluster = SimpleNamespace(
+        cli_binary=None,
+        catalog_incarnation=SCOPE,
+        data_node_ids=[node],
+        additional_data_ports={},
+        voter_primary_keyrings={},
+        voter_consensus_keyrings={},
+        _data_volume=lambda _: root.parent,
+        process_env={
+            "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE": "23" * 16,
+            **{
+                f"ANTFLY_QUEPAXA_{name}_KEYRING": str(ring)
+                for name in ("PRIMARY", "DATA", "WAL")
+            },
+        },
+    )
+    opened = {}
+
+    def verify(binary, path, owner, keyring, expected_id):
+        assert keyring == ring and expected_id == "test" and path.is_dir()
+        opened[path] = owner
+        return {"store_id": owner}
+
+    monkeypatch.setitem(globals(), "_verify_directory_key", verify)
+    _assert_quepaxa_table_protection(cluster, [group], [b"absent-canary"])
+    assert opened[journal] == shard.wal_owner(node, SCOPE.encode().hex())
+    inventory = list(_restored_consensus_inventory(cluster, root, group, node))
+    ((row, walk_root),) = [
+        pair for pair in inventory if pair[0]["recovery_profile"] == "wal"
+    ]
+    assert walk_root == voter and Path(row["path"]).parent == journal
+    assert row["owner"] == opened[journal]
+    if magic is None:
+        assert "quepaxa_generation" not in row
+    else:
+        assert row["quepaxa_generation"]["selector_sha256"] == before.selector_sha256
+        assert row["quepaxa_package_sha256"] == file_sha256(before.snapshot).hex()
+    controls = list(standalone_control_inventory(row))
+    assert {item["kind"] for item in controls} == {"wal_protection", "wal_current"}
+    _assert_replica_wal_controls([row, *controls])
+    with pytest.raises(AssertionError):
+        _assert_replica_wal_controls([row, *controls[:-1]])
+
+    if magic == b"QWG3":
+
+        def switch_generation(binary, path, owner, keyring, expected_id):
+            receipt = verify(binary, path, owner, keyring, expected_id)
+            if path == journal:
+                (voter / QUEPAXA_SELECTOR).rename(voter / "superseded")
+                select(voter, selector_bytes(magic, generation_id=b"z" * 16))
+            return receipt
+
+        monkeypatch.setitem(globals(), "_verify_directory_key", switch_generation)
+        with pytest.raises(AssertionError, match="selection changed"):
+            _assert_quepaxa_table_protection(cluster, [group], [b"absent-canary"])
+        assert _wait_quepaxa_publication(voter, before, timeout_s=2)
 
 
 def _pin_quepaxa_archives(cluster, nodes, ready):
@@ -397,9 +543,8 @@ def _check_frozen_roster(
             (dict.fromkeys(historical_groups, 1) | epochs).items()
         ):
             wal = replica / QuePaxaShard.wal_path(placed, node, epoch)
-            shards.append(
-                QuePaxaShard(placed, _quepaxa_application(wal, placed), epoch)
-            )
+            _, app, _ = _stopped_quepaxa_checkpoint(wal.parent, placed)
+            shards.append(QuePaxaShard(placed, app, epoch))
         inventory = quepaxa_inventory.collect(
             cluster.catalog_incarnation,
             [node],
@@ -3370,14 +3515,18 @@ class ThreeByThreeBackupCluster:
 
     def _activation_handoff(self, group, original, successors, roots, epoch):
         applications = set()
+        observed = set()
         for node in successors:
             root = self._data_volume(node) / f"data-{node}-replicas"
             wal = root / QuePaxaShard.wal_path(group, node, epoch + 1)
-            applications.add(_quepaxa_application(wal, group))
+            _, app, _ = _live_quepaxa_checkpoint(wal.parent, group, observed=observed)
+            applications.add(app)
         (application,) = applications
         assert self._replacement_roots(successors) == {n: roots[n] for n in successors}
+        records = self._activation_records(group, epoch)
+        assert current_generations(observed), "QuePaxa selection changed during handoff"
         return dict(
-            records=self._activation_records(group, epoch),
+            records=records,
             shard=QuePaxaShard(group, application, epoch),
             predecessor={node: roots[node] for node in original},
             successor={node: roots[node] for node in successors},
@@ -6965,6 +7114,7 @@ def _assert_quepaxa_table_protection(
     default_ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     incarnation = cluster.catalog_incarnation.encode().hex()
     applications = {}
+    observed = set()
     # Keep the owner binding so a restart cannot silently swap two stores.
     stores = {}
 
@@ -7011,9 +7161,12 @@ def _assert_quepaxa_table_protection(
                 verify_text_segments(cluster.cli_binary, *table_stores[0], keyring)
             # Resolve the expected generation from membership, never by
             # selecting whichever predecessor or successor file is present.
-            journal = root / QuePaxaShard.wal_path(group, node, epoch)
+            voter = (root / QuePaxaShard.wal_path(group, node, epoch)).parent
+            selected, application, _ = _live_quepaxa_checkpoint(
+                voter, group, observed=observed
+            )
+            journal = selected.wal
             assert (journal / "wal.protection").is_file()
-            application = _quepaxa_application(journal, group)
             assert (
                 application
                 and applications.setdefault(group, application) == application
@@ -7032,6 +7185,9 @@ def _assert_quepaxa_table_protection(
                 expected_id=projection_key_id,
             )
         _assert_markers_absent(root, markers)
+    assert current_generations(observed), (
+        "QuePaxa selection changed during key verification"
+    )
     assert len(stores) == len(set(stores.values())), "duplicate directory store ID"
     return stores
 
@@ -7225,7 +7381,7 @@ def _is_replica_store(directory):
         directory.name == "data-apply-store"
         or directory.parent.name == "data-apply-groups"
         or directory.parts[-2:] == ("raft-log", "state-wal")
-        or (directory.name == "wal" and directory.parent.name.startswith("node-"))
+        or replica_wal_path(directory) is not None
     )
 
 
@@ -7456,9 +7612,7 @@ def _audit_index_inventory(
                 ]
             )
         else:
-            app, _ = applied_checkpoint(
-                (voter / "quepaxa-applied.v1").read_bytes(), group
-            )
+            _, app, _ = _stopped_quepaxa_checkpoint(voter, group)
             command.extend(
                 [
                     "--voter",
@@ -7477,7 +7631,10 @@ def _audit_index_inventory(
             )
             roots.append(root)
     candidate = subprocess.run(
-        [sys.executable, "-B", *command, *common], capture_output=True, timeout=90
+        [sys.executable, "-B", *command, *common],
+        env=cluster.process_env if not raft else None,
+        capture_output=True,
+        timeout=90,
     )
     if interrupted:
         assert candidate.returncode == 2 and not candidate.stdout, candidate.stderr
@@ -7617,6 +7774,7 @@ def _audit_index_inventory(
             active_key,
             *(arg for path in roots for arg in ("--directory-envelope-root", path)),
         ],
+        env=cluster.process_env if not raft else None,
         capture_output=True,
         timeout=180,
     )
@@ -12590,9 +12748,8 @@ def _collect_quepaxa_replacement(
         disk = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
         identity = (disk / "root_identity.checkpoint").read_bytes()[12:28].hex()
         wal = disk / QuePaxaShard.wal_path(group, node, 2)
-        placements.append(
-            (disk, QuePaxaShard(group, _quepaxa_application(wal, group), 2))
-        )
+        _, app, _ = _stopped_quepaxa_checkpoint(wal.parent, group)
+        placements.append((disk, QuePaxaShard(group, app, 2)))
         voters.append((str(node), disk, identity, "WAL", "DATA", "PRIMARY"))
     archives = _pin_quepaxa_archives(cluster, successors, activation)
     assert archives and archives.keys() <= original
@@ -17495,29 +17652,25 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     for node in sorted(original):
                         index = cluster.data_node_ids.index(node)
                         process = cluster.data_procs[index]
-                        root = cluster.root / f"data-{node}-replicas" / f"group-{group}"
-                        (cursor,) = root.rglob("quepaxa-applied.v1")
-                        application, _ = applied_checkpoint(cursor.read_bytes(), group)
+                        disk = cluster._data_volume(node) / f"data-{node}-replicas"
+                        voter = (disk / QuePaxaShard.wal_path(group, node, 1)).parent
+                        before, application, _ = _live_quepaxa_checkpoint(voter, group)
                         process.kill()
                         process.wait(timeout=10)
                         cluster.restart_crashed_node(metadata=False, index=index)
-                        assert wait_until(
-                            lambda: any(root.rglob("quepaxa-voter-wal.v1")),
-                            timeout_s=60,
-                        ), cluster.debug_logs()
-                        (selected,) = root.rglob("quepaxa-voter-wal.v1")
-                        generation = selected.read_bytes()[4:20].hex()
-                        image = (
-                            selected.parent
-                            / f"quepaxa-wal-{generation}"
-                            / "quepaxa-compaction-snapshot.v1"
+                        assert _wait_quepaxa_publication(voter, before, timeout_s=60), (
+                            cluster.debug_logs()
                         )
-                        assert image.stat().st_size > 0
+                        observed = set()
+                        selected, app, _ = _live_quepaxa_checkpoint(
+                            voter, group, observed=observed
+                        )
+                        assert app == application and selected.generation_id is not None
                         audit = [
                             binary,
                             "storage",
                             "verify-quepaxa-compaction",
-                            selected.parent,
+                            voter,
                             cluster.catalog_incarnation.encode().hex(),
                             str(application),
                             str(group),
@@ -17528,7 +17681,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                                 audit, env=cluster.process_env, timeout=30
                             )
                         )
-                        assert receipt["id"] == generation
+                        assert receipt["id"] == selected.generation_id.hex()
                         assert (
                             receipt["transfer"]["transfer_scope"]
                             == (
@@ -17549,6 +17702,9 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                                 timeout=30,
                             )
                             assert rejected.returncode != 0 and not rejected.stdout
+                        assert current_generations(observed), (
+                            "QuePaxa selection changed during compaction verification"
+                        )
 
             # The SQL catalog can place additional tables on this disk.
             # Every initial shard has three voters out of four. A group
@@ -19219,15 +19375,19 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             receipts = {}
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
-                journal = root / f"group-{group}" / f"node-{node}" / "wal"
+                voter = (root / QuePaxaShard.wal_path(group, node, 1)).parent
+                # This case qualifies replay of the original write cohort.
+                # A donor-installed checkpoint belongs to the install fixture.
+                selected, app, _ = _stopped_quepaxa_checkpoint(
+                    voter, group, allow_restored=False
+                )
+                journal = selected.wal
                 assert (journal / "directory.key").is_file()
                 assert (journal / "wal.protection").is_file()
                 projection = root / "data-apply-groups" / f"group-{group}"
                 identity = (root / "root_identity.checkpoint").read_bytes()
                 assert identity.startswith(b"AFROOTI1") and len(identity) == 32
                 owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
-                cursor = (journal.parent / "quepaxa-applied.v1").read_bytes()
-                app, _ = applied_checkpoint(cursor, group, allow_restored=False)
                 applications.add(app)
                 inventory_args.extend(
                     [
@@ -20696,12 +20856,12 @@ def _check_restored_data_inventory(target, rosters, markers):
         )
         for group, voters in rosters.items():
             if node in voters:
-                cursor = (
-                    root / f"group-{group}/node-{node}/quepaxa-applied.v1"
-                ).read_bytes()
-                app, _ = applied_checkpoint(cursor, group)
+                voter = (root / QuePaxaShard.wal_path(group, node, 1)).parent
+                _, app, _ = _stopped_quepaxa_checkpoint(voter, group)
                 command.extend(["--disk-shard", root, str(group), str(app), "1"])
-    candidate = json.loads(subprocess.check_output(command, timeout=30))
+    candidate = json.loads(
+        subprocess.check_output(command, env=target.process_env, timeout=30)
+    )
     expected = {
         path / "directory.key": (owner, ring, receipt)
         for path, owner, ring, receipt in receipts
@@ -21028,7 +21188,11 @@ def _restored_consensus_inventory(cluster, root, group, node):
     """Include the restored WAL and both projections in the cold audit."""
     identity = data_root_id((root / "root_identity.checkpoint").read_bytes()).hex()
     wal = root / QuePaxaShard.wal_path(group, node, 1)
-    shard = QuePaxaShard(group, _quepaxa_application(wal, group), 1)
+    cut = directory_envelope_members(root, track_payloads=True)
+    generation, application, _ = _stopped_quepaxa_checkpoint(
+        wal.parent, group, generations=cut[2]
+    )
+    shard = QuePaxaShard(group, application)
     targets = [
         (target.path, target, target.role)
         for target in quepaxa_data_directories(
@@ -21038,10 +21202,14 @@ def _restored_consensus_inventory(cluster, root, group, node):
     ]
     assert len(targets) == 3
     scope = cluster.process_env["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"]
-    cut = directory_envelope_members(root, track_payloads=True)
     selected = select_data_wals(root, targets, cut[2], scope)
     for label, target, profile in targets:
         key = root / target.path / "directory.key"
+        if profile == "wal":
+            assert key.parent == generation.wal
+            assert selected.get(target.path) == (
+                generation if generation.snapshot else None
+            )
         item = dict(
             ref=f"voter-{node}-{label}",
             format="directory_key",
@@ -21333,9 +21501,7 @@ def _install_quepaxa_rotation_snapshot(
         documents.update(update)
 
     stop(2)
-    application, old_index = applied_checkpoint(
-        (roots[2] / "quepaxa-applied.v1").read_bytes(), group
-    )
+    receiver, application, old_index = _stopped_quepaxa_checkpoint(roots[2], group)
     # Each donor must see both peers to drain safely. Take a cold image
     # on the encrypted fixture volume, then let all three voters advance.
     replica = roots[2].parents[1]
@@ -21349,6 +21515,8 @@ def _install_quepaxa_rotation_snapshot(
     command = cluster._data_command
     for i in (0, 1):
         stop(i)
+        prior, app, _ = _stopped_quepaxa_checkpoint(roots[i], group)
+        assert app == application
         with monkeypatch.context() as patch:
             patch.setattr(
                 cluster,
@@ -21356,10 +21524,13 @@ def _install_quepaxa_rotation_snapshot(
                 lambda index: [*command(index), "--quepaxa-compact-group", str(group)],
             )
             cluster.restart_crashed_node(metadata=False, index=i)
-        selector = roots[i] / "quepaxa-voter-wal.v1"
-        assert wait_until(selector.is_file, timeout_s=30), cluster.debug_logs()
-        assert int.from_bytes(selector.read_bytes()[60:68], "little") > old_index + 1
+        assert _wait_quepaxa_publication(roots[i], prior, timeout_s=30), (
+            cluster.debug_logs()
+        )
         _assert_group_local_rows(cluster, topology, documents, voters={i})
+        donor, app, _ = _live_quepaxa_checkpoint(roots[i], group)
+        assert app == application and donor.generation_id is not None
+        assert donor.snapshot_index > old_index + 1
 
     # Restore only the isolated receiver. Keep both donors and their
     # committed history online throughout recovery.
@@ -21368,20 +21539,20 @@ def _install_quepaxa_rotation_snapshot(
     replica.rename(displaced)
     saved.rename(replica)
     cluster.restart_crashed_node(metadata=False, index=2)
-    selector = roots[2] / "quepaxa-voter-wal.v1"
-    assert wait_until(selector.is_file, timeout_s=60), cluster.debug_logs()
-    selected = selector.read_bytes()
-    assert selected[:4] == b"QWG2"
+    assert _wait_quepaxa_publication(roots[2], receiver, timeout_s=60), (
+        cluster.debug_logs()
+    )
     _assert_group_local_rows(cluster, topology, documents)
+    installed, app, _ = _live_quepaxa_checkpoint(roots[2], group)
+    assert installed.checkpoint == "install_snapshot" and app == application
     write("after-install")
     _assert_group_local_rows(cluster, topology, documents)
-    generation = roots[2] / ("quepaxa-wal-" + selected[4:20].hex())
-    cursor = (generation / "quepaxa-applied.v1").read_bytes()
-    app, index = applied_checkpoint(cursor, group)
-    assert app == application and index > int.from_bytes(selected[60:68], "little")
-    with (generation / "quepaxa-compaction-snapshot.v1").open("rb") as package:
-        package.seek(-32, os.SEEK_END)
-        assert cursor[68:100] == package.read(32)
+    selected, app, index = _live_quepaxa_checkpoint(roots[2], group)
+    assert (
+        selected == installed
+        and app == application
+        and index > installed.snapshot_index
+    )
     # Drop the fixture-only copy before starting the retirement audit.
     shutil.rmtree(displaced)
 
@@ -21435,17 +21606,9 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, instal
             for index, node in enumerate(cluster.data_node_ids):
                 disk = cluster._data_volume(node) / f"data-{node}-replicas"
                 root_id = (disk / "root_identity.checkpoint").read_bytes()[12:28].hex()
-                wal = disk / QuePaxaShard.wal_path(group, node, 1)
-                selector = wal.parent / "quepaxa-voter-wal.v1"
-                if installed:
-                    selection = selector.read_bytes()
-                    if selection[:4] != b"QWG1":
-                        wal = (
-                            wal.parent
-                            / ("quepaxa-wal-" + selection[4:20].hex())
-                            / "wal"
-                        )
-                shard = QuePaxaShard(group, _quepaxa_application(wal, group))
+                voter = (disk / QuePaxaShard.wal_path(group, node, 1)).parent
+                selection, app, _ = _live_quepaxa_checkpoint(voter, group)
+                shard = QuePaxaShard(group, app)
                 if placement is not None:
                     assert shard == placement
                 placement = shard
@@ -21496,6 +21659,11 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, instal
                         consistency="read_index",
                     )
                     if not compact:
+                        stopped, app, _ = _stopped_quepaxa_checkpoint(voter, group)
+                        assert (
+                            stopped == selection and stopped.generation_id is not None
+                        )
+                        assert app == shard.application
                         pin, _ = _rewrap_consensus_disk(
                             cluster, disk, node, root_id, [shard], {}, replacement
                         )
@@ -21512,9 +21680,8 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, instal
                                 ],
                             )
                         cluster.restart_crashed_node(metadata=False, index=index)
-                    assert wait_until(selector.is_file, timeout_s=30)
-                    if installed:
-                        assert selector.read_bytes() == selection
+                    if compact:
+                        assert _wait_quepaxa_publication(voter, selection, timeout_s=30)
                     assert wait_until(
                         lambda: (
                             cluster.fully_replicated_topology(table, shard_count=1)
@@ -21523,6 +21690,14 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, instal
                         timeout_s=60,
                     )
                     _assert_group_local_rows(cluster, topology, documents)
+                    reopened, app, _ = _live_quepaxa_checkpoint(voter, group)
+                    assert app == shard.application
+                    if compact:
+                        assert reopened.generation_id is not None
+                        assert reopened.generation_id != selection.generation_id
+                    else:
+                        assert reopened == selection
+                    selection = reopened
 
             # Capture a consistent offline audit. Reopen all voters, then
             # qualify each restart from a separately verified progress cut.
