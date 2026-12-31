@@ -10149,13 +10149,13 @@ fn qualifyReleasedProjectorAudio(comptime checkpoint: []const u8, width: usize) 
         }
     }
     try std.testing.expect(reference[0].len == reference[1].len and !std.mem.eql(f32, reference[0], reference[1]));
-    // The default planned forward, alternating inputs of one shape, gives the
-    // eager rows on every request. Replay is not asserted here: with a
-    // request reset before each request (as the generation receiver does)
-    // two kernel arguments of the frame alternate between two addresses per
-    // request, so its recordings never agree and it neither relaunches nor
-    // replays (plan-execution.md, "Forward replay", not done). The counters
-    // are printed for that work.
+    // The default planned forward, alternating inputs of one shape with a
+    // request reset before each (as the generation receiver serves them),
+    // gives the eager rows on every request, and its frame verifies and the
+    // forward replays: the two host paths leave different bytes on the
+    // stack, which cuBLASLt's packed launch parameters picked up until
+    // captured submissions zeroed it (plan-execution.md, "Forward replay on
+    // the served path").
     const plans = audioLayerPlans();
     // `ANTFLY_INFERENCE_PLAN_STATS=1` shows the plan's and frames' reasons.
     if (platform.env.getenvBool("ANTFLY_INFERENCE_PLAN_STATS")) std.testing.log_level = .info;
@@ -10174,17 +10174,18 @@ fn qualifyReleasedProjectorAudio(comptime checkpoint: []const u8, width: usize) 
         plans.lock.unlock();
     }
     std.debug.print("released audio: {d} replays, {d} relaunched frames over 10 requests\n", .{ replays, relaunched });
+    try std.testing.expect(replays > 0 and relaunched > 0);
     compute.deinit();
     owned = false;
     try std.testing.expectEqualDeep(@import("../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot());
 }
 
-test "CUDA released GGUF conformer audio E2B planned forward gives the eager rows over changed prompt inputs" {
+test "CUDA released GGUF conformer audio E2B planned forward replays and gives the eager rows over changed prompt inputs" {
     try built_architectures.skipUnless(.gpt);
     try qualifyReleasedProjectorAudio("E2B", 1536);
 }
 
-test "CUDA released GGUF conformer audio E4B planned forward gives the eager rows over changed prompt inputs" {
+test "CUDA released GGUF conformer audio E4B planned forward replays and gives the eager rows over changed prompt inputs" {
     try built_architectures.skipUnless(.gpt);
     try qualifyReleasedProjectorAudio("E4B", 2560);
 }
