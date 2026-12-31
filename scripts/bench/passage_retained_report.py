@@ -18,11 +18,14 @@
 import math
 
 from passage_retained_pressure import (
+    DEVICE_STAGES,
     KINDS,
-    posting_profile,
-    stage_totals,
+    ORDINAL_COUNTS,
+    ORDINAL_TIMERS,
     lookup_totals,
+    posting_profile,
     stage_layout,
+    stage_totals,
     validate_admission,
     validate_memory,
     validate_navigation,
@@ -79,6 +82,62 @@ def posting_counts(pass_data):
         if not counts["frontiers"] or bool(counts["calls"]) != bool(counts["bytes"]):
             raise ValueError("invalid ordered reads")
     return posting
+
+
+def verified_layout(sample):
+    groups = sample.get("layout")
+    if groups is None:
+        return None
+    if not isinstance(groups, dict) or groups.keys() != {"pair", "triple"}:
+        raise ValueError("incomplete posting layout")
+    summed = {
+        stage: dict.fromkeys(("bytes", "reads", "spans"), 0) for stage in DEVICE_STAGES
+    }
+    residuals = tuple("over_without_" + k for k in ORDINAL_TIMERS)
+    fields = (
+        *ORDINAL_COUNTS,
+        *ORDINAL_TIMERS,
+        *residuals,
+        "requests",
+        "leaves",
+        "reranked",
+        "p95_ns",
+        "over_795_ms",
+    )
+    safe = {}
+    for name, g in groups.items():
+        if (
+            not isinstance(g, dict)
+            or g.keys() != {*fields, "stage_io"}
+            or any(type(g[k]) is not int or g[k] < 0 for k in fields)
+            or g["requests"] < 10
+            or g["leaves"] < g["requests"]
+            or g["p95_ns"] <= 0
+            or g["over_795_ms"] > g["requests"]
+            or any(g[k] > g["over_795_ms"] for k in residuals)
+            or g["hits"] + g["ranges"] > g["positions"]
+            or g["windows"] > g["positions"]
+            or stage_layout(g) != DEVICE_STAGES
+        ):
+            raise ValueError("invalid posting layout counters")
+        for stage, counts in g["stage_io"].items():
+            if not isinstance(counts, dict) or counts.keys() != summed[stage].keys():
+                raise ValueError("invalid layout stage")
+            for key, value in counts.items():
+                if (
+                    type(value) is not int
+                    or value < 0
+                    or (value and not counts["spans"])
+                ):
+                    raise ValueError("invalid layout stage value")
+                summed[stage][key] += value
+        safe[name] = {key: g[key] for key in fields} | {"stage_io": g["stage_io"]}
+    if (
+        sum(g["requests"] for g in groups.values()) != sample["requests"]
+        or summed != sample["stage_io"]
+    ):
+        raise ValueError("inconsistent layout totals")
+    return safe
 
 
 def summarize_probe(probe):
@@ -232,6 +291,7 @@ def summarize_probe(probe):
                 request_io={
                     k: p["io"][k] for k in ("reads", "bytes", "writes", "written")
                 },
+                layout=verified_layout(p),
                 stage_io=stage_totals([p]),
                 lookup_stats=lookup_totals([p]),
                 posting_requests=posting_counts(p),
@@ -334,6 +394,11 @@ def comparison(probes):
     for item in probes:
         if (
             item["stamp"] != first["stamp"]
+            or item.get("layout_digest") != first.get("layout_digest")
+            or any(
+                (p.get("layout") is not None) != bool(item.get("layout_digest"))
+                for p in item["passes"]
+            )
             or item["stride"] != first["stride"]
             or item["idle_s"] != first["idle_s"]
             or item["page_size"] != first["page_size"]
@@ -345,6 +410,15 @@ def comparison(probes):
         ):
             raise ValueError("different tree, observation schedule or results")
     reports = [summarize_probe(p) for p in probes]
+    populations = {
+        tuple(p["layout"][key]["requests"] for key in ("pair", "triple"))
+        if p["layout"]
+        else None
+        for r in reports
+        for p in r["passes"]
+    }
+    if len(populations) != 1:
+        raise ValueError("inconsistent posting layouts")
     # A primary scope scan can dominate a posting experiment even when all
     # pages are warm and its physical read count is zero. Keep the original
     # probe for diagnosis, but don't rank policies on this access path.

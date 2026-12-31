@@ -414,6 +414,25 @@ pub fn normalizedVector(comptime width: usize, id: usize, cycle: usize) [width]f
 const predicates = [_][]const u8{ "cohortalpha", "cohortbravo", "cohortcharlie", "cohortdelta", "cohortecho", "cohortfoxtrot" };
 const period = 5120;
 
+// Optional matched-query fixture. A source contributes either two tenant
+// views and one distractor, or one tenant view and one distractor. Only
+// coordinates are shared. Keys, filter membership and projections differ.
+const Layout = enum {
+    original,
+    matched,
+    replicated,
+
+    fn payload(self: Layout, id: usize) usize {
+        if (self != .replicated) return id;
+        const local = id % period;
+        return id - local % (if (local < 3072) @as(usize, 3) else 2);
+    }
+
+    fn query(self: Layout, rows: usize, q: usize) usize {
+        return rows + if (self == .original) q else q / predicates.len;
+    }
+};
+
 fn cohort(id: usize) ?usize {
     const local = id % period;
     if (local < 3072) {
@@ -447,11 +466,11 @@ const ExactProbe = struct {
 
 // Generate each row once, regardless of the number of held-out queries.
 // Only query vectors and ten candidates per query survive the iteration.
-fn exhaustive(probes: []ExactProbe, rows: usize, cycle: usize, mixed: bool) void {
+fn exhaustive(probes: []ExactProbe, rows: usize, cycle: usize, mixed: bool, layout: Layout) void {
     const stride: usize = if (mixed) predicates.len else 1;
     for (0..rows) |id| {
         var q = if (mixed) cohort(id) orelse continue else @as(usize, 0);
-        const row = vector(id, cycle);
+        const row = vector(layout.payload(id), cycle);
         var squared: f64 = 0;
         for (row) |x| squared += @as(f64, x) * x;
         const norm = @sqrt(squared);
@@ -461,7 +480,7 @@ fn exhaustive(probes: []ExactProbe, rows: usize, cycle: usize, mixed: bool) void
 
 fn exactTopTen(rows: usize, cycle: usize, query_id: usize) [10]usize {
     var probes = [_]ExactProbe{.{ .query = vector(query_id, cycle) }};
-    exhaustive(&probes, rows, cycle, false);
+    exhaustive(&probes, rows, cycle, false, .original);
     return probes[0].ids;
 }
 
@@ -469,7 +488,7 @@ test "ordinal transition recall agrees with individual searches for every cohort
     var probes: [2 * predicates.len]ExactProbe = undefined;
     for ([_]bool{ false, true }) |mixed| {
         for (&probes, 0..) |*p, q| p.* = .{ .query = vector(period + q, 7) };
-        exhaustive(&probes, period, 7, mixed);
+        exhaustive(&probes, period, 7, mixed, .original);
         for (&probes, 0..) |*p, q| {
             var single = ExactProbe{ .query = p.query };
             for (0..period) |id| {
@@ -606,6 +625,12 @@ const OrdinalWork = struct {
     ranges: u64 = 0,
     resolution_ns: u64 = 0,
     hbc_ns: u64 = 0,
+    leaf_lookup_ns: u64 = 0,
+    leaf_score_ns: u64 = 0,
+    leaves: u64 = 0,
+    reranked: u64 = 0,
+    rerank_ns: u64 = 0,
+    artifact_ns: u64 = 0,
     // Nested profile counters. Compare phases independently, never sum
     // constraints and their ordinal or filtered-document subphases.
     constraint_ns: u64 = 0,
@@ -637,6 +662,7 @@ const Search = struct {
 const Transition = struct {
     reference: []Search,
     mixed: bool,
+    layout: Layout = .original,
 
     // Device counters cover the entire container. Process counters include
     // the storage workers. Neither attributes a read to one query or thread.
@@ -698,8 +724,8 @@ const Transition = struct {
         if (self.reference.len == 0) return;
         const probes = try std.heap.page_allocator.alloc(ExactProbe, self.reference.len);
         defer std.heap.page_allocator.free(probes);
-        for (probes, 0..) |*p, q| p.* = .{ .query = vector(rows + q, seed) };
-        exhaustive(probes, rows, seed, self.mixed);
+        for (probes, 0..) |*p, q| p.* = .{ .query = vector(self.layout.query(rows, q), seed) };
+        exhaustive(probes, rows, seed, self.mixed, self.layout);
         var matches: usize = 0;
         for (self.reference, probes) |result, *probe| {
             for (result.rows, 0..) |maybe_id, rank| {
@@ -723,6 +749,10 @@ const Transition = struct {
         if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PRESSURED")) {
             try std.testing.expectEqual(8 * 1024 * 1024, fixture.manager.lifetimes.limit);
         }
+        // Do not print between timed searches. Keep the expected results
+        // in canonical query order even when reversing each six-filter wave.
+        const details = if (self.layout != .original) try std.heap.page_allocator.alloc(OrdinalWork, self.reference.len) else null;
+        defer if (details) |slice| std.heap.page_allocator.free(slice);
         const start = platform.process_memory.snapshot();
         const io = platform.process_memory.processDiskBytes();
         const faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
@@ -732,7 +762,12 @@ const Transition = struct {
         const primary = if (self.mixed) db.core.primary_store_owner.lsmBackend() else null;
         const before = if (primary) |lsm| lsm.snapshotReadStats() else null;
         const window = try Interval.start();
-        for (self.reference, 0..) |*ref, q| {
+        for (0..self.reference.len) |turn| {
+            const q = if (fixture.reverse)
+                turn / predicates.len * predicates.len + (predicates.len - 1 - turn % predicates.len)
+            else
+                turn;
+            const ref = &self.reference[q];
             const result = try fixture.runQuery(db, cycle, fixture.rows + q, 0.50) orelse return error.NoDenseFixtureHits;
             if (phase == .indexed) {
                 ref.* = result;
@@ -740,11 +775,7 @@ const Transition = struct {
                 try std.testing.expectEqualDeep(ref.rows, result.rows);
                 try std.testing.expectEqualDeep(ref.scores, result.scores);
             }
-            for (result.rows) |row| {
-                var buf: [8]u8 = undefined;
-                std.mem.writeInt(u64, &buf, row orelse return error.IncompleteDenseFixtureHits, .little);
-                digest.update(&buf);
-            }
+            if (details) |slice| slice[q] = result.work;
             times[q] = result.us;
             if (self.mixed) {
                 try std.testing.expectEqual(fixture.rows / 10, result.work.positions);
@@ -753,12 +784,34 @@ const Transition = struct {
                     @field(work, field) += @field(result.work, field);
             }
         }
+        // Each rank and score must match before producing a digest in
+        // canonical order, independent of the measured execution order.
+        for (self.reference) |ref| {
+            for (ref.rows) |row| {
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &buf, row orelse return error.IncompleteDenseFixtureHits, .little);
+                digest.update(&buf);
+            }
+        }
         try window.finish(@tagName(phase));
         const n = self.reference.len;
-        const first = times[0];
+        const first = times[if (fixture.reverse) predicates.len - 1 else 0];
         const end_faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
         const end_io = platform.process_memory.processDiskBytes();
         const end = platform.process_memory.snapshot();
+        if (details) |slice| {
+            for (slice, 0..) |item, q| {
+                std.debug.print("memory_layout {f}\n", .{std.json.fmt(.{
+                    .phase = @tagName(phase),
+                    .layout = @tagName(self.layout),
+                    .cursor = fixture.manager.ordinal_interleaved,
+                    .reverse = fixture.reverse,
+                    .query = q,
+                    .us = times[q],
+                    .work = item,
+                }, .{})});
+            }
+        }
         stable_sort.sort(u64, times[0..n], {}, std.sort.asc(u64));
         const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
         if (self.mixed) std.debug.print("memory_filtered {f}\n", .{std.json.fmt(.{
@@ -805,6 +858,8 @@ const Fixture = struct {
     text: bool,
     search_mode: SearchMode,
     mixed: bool,
+    layout: Layout = .original,
+    reverse: bool = false,
 
     fn sample(self: Fixture, db: anytype, cycle: usize, phase: []const u8, search: ?Search) !void {
         const text_stats = db.snapshotTextMemoryAttributionStats();
@@ -902,7 +957,7 @@ const Fixture = struct {
                     try std.fmt.allocPrint(a, "{s} {s}", .{ base, if (cohort(id)) |g| predicates[g] else "unselected" })
                 else
                     base;
-                const values = vector(id, self.seed_offset + cycle);
+                const values = vector(self.layout.payload(id), self.seed_offset + cycle);
                 const embeddings = if (self.dense) .{ .vec = &values } else null;
                 w.* = .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, .{
                     .body = body,
@@ -1150,7 +1205,7 @@ const Fixture = struct {
             try std.testing.expectEqual(cycle, stored.value.revision);
         }
         if (!self.dense) return null;
-        const query = vector(query_id, self.seed_offset + cycle);
+        const query = vector(if (held_out) self.layout.query(self.rows, query_id - self.rows) else self.layout.payload(query_id), self.seed_offset + cycle);
         // Same request arena and predicate in the control and each treatment.
         // The synthetic allocation counter remains the owner of database state.
         const filtered = self.search_mode != .unfiltered;
@@ -1190,6 +1245,12 @@ const Fixture = struct {
                 .ranges = p.ordinal_range_lookups,
                 .resolution_ns = p.constraint_ordinals_ns,
                 .hbc_ns = p.hbc_search_ns,
+                .leaf_lookup_ns = p.hbc_native_leaf_lookup_ns,
+                .leaf_score_ns = p.hbc_leaf_score_ns,
+                .leaves = p.hbc_leaves_explored,
+                .reranked = p.hbc_rerank_candidate_count,
+                .rerank_ns = p.hbc_rerank_ns,
+                .artifact_ns = p.hbc_rerank_artifact_read_ns,
                 .constraint_ns = p.constraint_ns,
                 .constraint_docs_ns = p.constraint_docs_ns,
                 .constraint_keys_ns = p.constraint_keys_ns,
@@ -1443,6 +1504,8 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     const mixed = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_INTERLEAVED");
     const freeze = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FREEZE");
     const replay = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_REPLAY");
+    const layout = std.meta.stringToEnum(Layout, platform.env.getenv("ANTFLY_BENCH_MEMORY_LAYOUT") orelse "original") orelse return error.InvalidFixture;
+    if (layout != .original and (!mixed or !truth or freeze or replay or release or transient)) return error.InvalidFixture;
     if (freeze or replay) {
         if ((freeze and replay) or !truth or !mixed or transition_count == 0 or
             seed_offset != 0 or rows < 513 or transient or release) return error.InvalidFixture;
@@ -1452,7 +1515,7 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     if (mixed and (transition_count == 0 or transition_count % predicates.len != 0 or rows % period != 0)) return error.InvalidFixture;
     const mapping_slots = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_MAPPING_SLOTS") orelse 0;
     if (mapping_slots != 0 and (!mixed or mapping_slots < 2 or mapping_slots > 2048 or !std.math.isPowerOfTwo(mapping_slots))) return error.InvalidFixture;
-    const transition: Transition = .{ .reference = try std.heap.page_allocator.alloc(Search, transition_count), .mixed = mixed };
+    const transition: Transition = .{ .reference = try std.heap.page_allocator.alloc(Search, transition_count), .mixed = mixed, .layout = layout };
     defer std.heap.page_allocator.free(transition.reference);
     std.debug.print("memory_config rows={} cycles={} dims={} dense={} text={} wait_ms={}\n", .{ rows, cycles, dims, dense, text, wait });
     var initial: Sample = .{ .phase = "baseline", .cycle = 0 };
@@ -1474,7 +1537,7 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
         var cache = Cache.init(a, cache_mib * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
-        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed };
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed, .layout = layout };
         if (freeze) try std.Io.Dir.cwd().createDir(std.testing.io, path, .default_dir);
         if (replay) try std.Io.Dir.cwd().access(std.testing.io, path, .{});
         const recovery = if (replay) try transition.begin() else null;
@@ -1610,11 +1673,15 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
         };
         try released.emit(&counter);
     }
-    if (transition_count != 0) {
+    const opens: usize = if (transition_count == 0) 0 else if (layout == .original) 1 else 4;
+    for (0..opens) |arm| {
         // Drop every DB handle and the cache and manager, preserving the
         // process allocator and kernel cache. This is an embedded reopen.
         var manager = initCycleManager(a);
         defer manager.deinit(a);
+        // ABBA on the same database. Both policies see each order once.
+        if (layout != .original and (arm == 1 or arm == 2))
+            manager.ordinal_interleaved = !manager.ordinal_interleaved;
         if (mapping_slots != 0) {
             const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
             mappings.test_mapping_slots = mapping_slots;
@@ -1622,7 +1689,7 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
         var cache = Cache.init(a, cache_mib * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
-        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed };
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed, .layout = layout, .reverse = arm >= 2 };
         var db = try DB.open(a, path, .{
             .resource_manager = &manager,
             .lsm_cache = &cache,
