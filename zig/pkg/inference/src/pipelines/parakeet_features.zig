@@ -293,7 +293,7 @@ pub const LogMelPlan = struct {
         const out = try allocator.alloc(f32, count * n_mels);
         errdefer allocator.free(out);
         const n = workers(count);
-        if (n > 1) {
+        if (platform.sync.can_spawn_threads and n > 1) {
             if (control) |active| try active.check();
             try self.rangeParallel(allocator, pcm, pcm_start, total, first, count, out, n);
             if (control) |active| try active.check();

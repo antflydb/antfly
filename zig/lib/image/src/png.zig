@@ -559,9 +559,9 @@ fn decodeParsedRgb8(alloc: Allocator, parsed: *const Parsed) !DecodedRgb {
     var adler = Adler32.init();
     var checksummed: usize = 0;
     var worker_joined = worker == null;
-    defer if (!worker_joined) {
+    defer if (!worker_joined) if (worker) |thread| {
         rows.finished.store(true, .release);
-        worker.?.join();
+        thread.join();
     };
 
     var in: std.Io.Reader = .fixed(parsed.idat.items);

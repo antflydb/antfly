@@ -23828,6 +23828,31 @@ the `slotKey` error that head fixes. No error is in `web/whisper_api.zig`,
 `web/runtime_state.zig` or the plan, but `web/test-whisper-wasm.mjs` cannot
 run until those four are fixed.
 
+All four came in on this branch (origin/main builds `inference-wasm`
+cleanly) and are now fixed in the shared helpers, with native builds
+unchanged:
+
+- `pool.cachedCpuCount` (lib/linalg) returns 1 on single-threaded, wasm
+  and freestanding builds, so every kernel batch sized from it, the gated
+  delta rule's head split included, runs on the caller.
+- `antfly_platform.sync.can_spawn_threads` says whether a build can start
+  an OS thread; the log-mel range split is guarded by it, so the spawn is
+  not compiled where it cannot run.
+- `embeddingLookup` stages more than 256 ids through
+  `platform.allocator.cOrFallback(concurrentFallback())`: `c_allocator`
+  where libc is linked (every native build, as before), the WASM heap in
+  the browser.
+- The PNG row worker's deferred join unwraps through `if (worker)`, which
+  a comptime-null worker skips.
+
+Every WASM step of the zig-tests CI job passes (embedded `wasm-test`,
+`inference-wasm` CPU, WebGPU and wasm64, `test-wasm-compute`, the wasm32
+and wasm64 ABI builds and their node tests, and the extraction, Laya,
+Decide and backends runtime tests: 16 passed, 3 skipped for missing
+model fixtures). `web/test-whisper-wasm.mjs`, which CI does not run,
+passes against whisper-tiny: `whisper_encode` goes through
+`Model.whisper_plans`, and raw and incremental decoder logits agree.
+
 Tests: "Whisper host encoder output runs the resident encoder's plan and
 matches it bit for bit" (new; native fixture: the raw forward checks out
 the resident request's plan and returns its bits). "CUDA planned Whisper
@@ -23842,8 +23867,8 @@ failed.
 
 ### Not done
 
-- The browser runtime's Whisper path is compiled but not run (wasm32 build
-  failures above).
+- `web/test-whisper-wasm.mjs` is not in CI (it needs a whisper-tiny
+  checkpoint) and checks self-consistency, not reference transcripts.
 - `whisper_decode` and the browser runtime's decode steps still call the
   decoder forward directly.
 - O(1) pin membership (pinning scans the weight map at record time).
