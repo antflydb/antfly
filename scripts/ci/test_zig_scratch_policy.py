@@ -5506,6 +5506,16 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("status.hard.commit_index!=applied", stable)
         self.assertIn("core.log.stable_index<applied", stable)
         suffix = function_flow(receipt, "matches")
+        active = function_flow(receipt.split("const Budget = struct", 1)[1], "active")
+        self.assertIn("background_jobs_shutdown.load(.acquire)", active)
+        self.assertIn(
+            "dataRaftProtocolProbeActive(self.deadline,self.cancellation)", active
+        )
+        self.assertLess(
+            suffix.index("!budget.active()"),
+            suffix.index("continuesAppliedRoute(entry.data,route)"),
+        )
+        self.assertIn("returnadded==(learner!=null)andbudget.active()", suffix)
         self.assertIn("self.receipt.applied<base", suffix)
         self.assertIn("head.term!=self.head_term", suffix)
         self.assertIn("self.head_index==baseandself.head_term!=base_term", suffix)
@@ -5531,13 +5541,13 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn("self.dataRaftBatchProtocolPreflight(", compact)
         self.assertLess(
-            compact.index("!source.current(group,applied,conf.learners[0])"),
+            compact.index("!source.current(group,applied,conf.learners[0],budget)"),
             compact.index(
                 "group.admitLearnerSnapshotTransfer(term,conf,source.receipt.applied)"
             ),
         )
         self.assertLess(
-            compact.index("!source.current(group,applied,conf.learners[0])"),
+            compact.index("!source.current(group,applied,conf.learners[0],budget)"),
             compact.index("group.admitSnapshotTransfer("),
         )
 
@@ -14221,7 +14231,16 @@ class StorageKeyPolicy(unittest.TestCase):
             projection,
         )
         self.assertIn("field.len!=prefix.len+name.len", projection)
-        self.assertIn("std.mem.eql(u8,list.index_name,name)", projection)
+        pinned = function_flow(db, "requirePinnedEmbeddingProjection")
+        for check in (
+            "if(entry.memberBacked())returnerror.UnsupportedQueryRequest",
+            "entry.embedding_names.len!=1orpins.len!=1orreq.dense_queries.len!=1",
+            "if(entry.external)entry.config.nameelseentry.embedding_names[0]",
+            "if(!std.mem.eql(u8,name,producer))continue",
+            "if(matched)returnerror.UnsupportedQueryRequest",
+            "if(!matched)returnerror.UnsupportedQueryRequest",
+        ):
+            self.assertIn(check, pinned)
         capture = function_flow(db, "captureRankedStatement")
         self.assertIn("constvector_only=fence!=nullandhybrid", capture)
         self.assertIn(
@@ -14232,6 +14251,10 @@ class StorageKeyPolicy(unittest.TestCase):
             capture.index(
                 "tryself.requireRankedAudience(req,&input.reader,input.pins,"
             ),
+            capture.index("tryrequirePinnedEmbeddingProjection(req,input.pins)"),
+        )
+        self.assertLess(
+            capture.index("tryrequirePinnedEmbeddingProjection(req,input.pins)"),
             capture.index("input.reader.request.defer_stored_projection=false"),
         )
         self.assertLess(
