@@ -191,6 +191,10 @@ fn exerciseStagedColdOwnerBatch(comptime scenario: ColdBatchScenario) !void {
             return true;
         }
 
+        fn refusePublication(_: *anyopaque) bool {
+            return false;
+        }
+
         // Pause a real scoped query after owner admission. Model one recovery
         // turn per observed refusal without depending on wall time or slow I/O.
         fn inspectWhilePinned(ptr: *anyopaque) anyerror!void {
@@ -198,7 +202,7 @@ fn exerciseStagedColdOwnerBatch(comptime scenario: ColdBatchScenario) !void {
             if (f.inspections != 0) return;
             const source = f.source.pairedWriteSource();
             const options: db_types.ArtifactRepairRunOptions = .{
-                .startup_publication = .{ .ptr = f, .try_begin = admitInspection },
+                .startup_publication = .{ .ptr = f, .try_begin = refusePublication, .try_inspect = admitInspection },
             };
             const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
             while (f.inspections < 67) {
@@ -370,6 +374,10 @@ fn exerciseStagedColdOwnerBatch(comptime scenario: ColdBatchScenario) !void {
                 try expectDenseCatchUp(&owner);
                 owner.test_apply_control_hooks.?.before_kernel_query = null;
                 try std.testing.expectEqual(@as(usize, 67), f.inspections);
+                // Even the sole owner must use shared inspection admission.
+                try f.expectLiveInspection(src, .{
+                    .startup_publication = .{ .ptr = &f, .try_begin = Fixture.refusePublication, .try_inspect = Fixture.admitInspection },
+                }, platform_time.monotonicNs() + 5 * std.time.ns_per_s);
                 var held = owner.tryPinStartupOwner(2, "docs", binding.view()) orelse return error.MissingReaderPin;
                 defer held.deinit();
                 // Repeating startup discovery under a retained reader must
@@ -4264,7 +4272,6 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const StartupOwnerPublication = struct {
         reader_conflict: bool = false,
-        inspect_configured: bool = false,
         source: *ProvisionedKernelOwnerSource,
         group: u64,
         table: []const u8,
@@ -4323,11 +4330,27 @@ pub const ProvisionedKernelOwnerSource = struct {
             return true;
         }
 
+        // A successful whole-catalog turn is a structural proof, never a
+        // cached progress result. Exclusive admission invalidates the proof.
+        // A shared pin keeps the owner alive through the fresh status read.
+        fn canInspect(self: *const @This(), pin: *const Lease) ?bool {
+            if (!self.source.mutex.tryLock()) return null;
+            defer self.source.mutex.unlock();
+            const e = pin.entry;
+            if (e.exclusive_active or e.exclusive_pending or e.retired or e.closing or e.transient_retirement_pending) return null;
+            if (e.catalog_deferred or e.opened_for_historical_apply or e.repair_target != null or
+                self.descriptor.catalog_observation == null or
+                !std.meta.eql(e.repair_catalog, self.descriptor.catalog_observation) or
+                !exactApplyDescriptor(e, self.descriptor.view())) return false;
+            const prior = e.repair_configuration orelse return false;
+            return prior.indexes_pending == 0 and prior.restore_repair_pending == 0 and
+                (prior.state == .complete or prior.state == .repair_pending);
+        }
+
         // Capture the decision under the registry lock and log after releasing
         // it. Tracing must not extend admission waits for unrelated groups.
         fn tryPromote(self: *@This(), pin: *Lease) ?[]const u8 {
             self.reader_conflict = false;
-            self.inspect_configured = false;
             const source = self.source;
             if (!source.mutex.tryLock()) return "owner_registry";
             defer source.mutex.unlock();
@@ -4341,17 +4364,6 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // current primary through the next inspection. No prepared
                 // state transfers and the next attempt repeats every fence.
                 self.reader_conflict = !e.catalog_deferred and !e.opened_for_historical_apply;
-                // Never authorize publishing the prepared candidate under
-                // shared access. Reuse only the structural proof, and only
-                // while this pin still fences the exact inspected owner.
-                if (self.reader_conflict and self.descriptor.catalog_observation != null and
-                    std.meta.eql(e.repair_catalog, self.descriptor.catalog_observation) and e.repair_target == null)
-                {
-                    if (e.repair_configuration) |prior| {
-                        self.inspect_configured = prior.indexes_pending == 0 and prior.restore_repair_pending == 0 and
-                            (prior.state == .complete or prior.state == .repair_pending);
-                    }
-                }
                 return "other_owner_leases";
             }
             e.repair_configuration = null;
@@ -4425,30 +4437,42 @@ pub const ProvisionedKernelOwnerSource = struct {
                 opened_transient = shared != null;
             }
         }
+        var inspected = false;
         if (shared) |*pin| {
             publication.lease = pin;
-            report(trace_id, group_id, "prepare_schema");
-            staged_result = pin.owner().reconcileWithPublication(table_name, descriptor.schema_json, descriptor.indexes_json, null, false, .{
-                .context = &publication,
-                .activation_allowed = StartupOwnerPublication.admit,
-            }) catch |err| {
-                if (pin.exclusive) pin.retireAfterConfigurationFailure();
-                return err;
-            };
-            if (publication.failure) |err| return err;
-            if (publication.inspect_configured) {
-                std.debug.assert(staged_result.?.state == .busy and !pin.exclusive);
+            inspected = publication.canInspect(pin) orelse return .{ .result = .{ .state = .busy } };
+            if (inspected) {
+                // No prepared changes may cross this path. The shared owner
+                // and group pins fence lifecycle changes while batches run.
                 if (repair_options.cancelled()) return error.Canceled;
                 if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
-                // The admission callback checked group and catalog but refused
-                // promotion. Preparation is discarded. Sample live debt rather
-                // than replaying the previous turn's counters or completion.
+                const fence = repair_options.startup_publication.?;
+                const admit = fence.try_inspect orelse fence.try_begin;
+                if (!admit(fence.ptr)) return .{ .result = .{ .state = .busy } };
+                if (!try publication.currentCatalog()) return .{ .result = .{ .state = .busy } };
                 report(trace_id, group_id, "inspect_configured");
                 if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
                     if (hooks.entered_inspection) |entered| entered.* = true;
                 };
                 staged_result = try pin.owner().inspectConfigured(table_name, descriptor.schema_json);
-                if (staged_result.?.state == .busy) report(trace_id, group_id, "inspect_configured_busy");
+                if (staged_result == null or staged_result.?.restore_repair_pending != 0) {
+                    // An older kernel or a newly discovered restore needs a
+                    // structural turn. Keep the shared pin read-only.
+                    if (staged_result == null) staged_result = .{ .state = .busy };
+                    lock(&self.mutex.state);
+                    pin.entry.repair_configuration = null;
+                    self.mutex.unlock();
+                }
+            } else {
+                report(trace_id, group_id, "prepare_schema");
+                staged_result = pin.owner().reconcileWithPublication(table_name, descriptor.schema_json, descriptor.indexes_json, null, false, .{
+                    .context = &publication,
+                    .activation_allowed = StartupOwnerPublication.admit,
+                }) catch |err| {
+                    if (pin.exclusive) pin.retireAfterConfigurationFailure();
+                    return err;
+                };
+                if (publication.failure) |err| return err;
             }
             if (staged_result.?.state == .busy) {
                 retry_preparation = if (publication.reader_conflict) .reader_conflict else .busy;
@@ -4456,7 +4480,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (opened_transient and pin.exclusive) report(trace_id, group_id, "retry_prepared_owner");
                 return .{ .result = .{ .state = .busy } };
             }
-            std.debug.assert(pin.exclusive or publication.inspect_configured);
+            std.debug.assert(pin.exclusive or inspected);
         } else if (repair_options.startup_publication != null and !try publication.begin()) {
             return .{ .result = .{ .state = .busy } };
         }
@@ -4500,7 +4524,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             lease.retireAfterConfigurationFailure();
             return err;
         };
-        const shared_configuration = configured != null or publication.inspect_configured;
+        const shared_configuration = configured != null or inspected;
         if (!shared_configuration) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
         const advance_repair = advance_index_repair and result.state != .busy and result.restore_repair_pending == 0;
         // A successful whole-table inspection already provisioned every named

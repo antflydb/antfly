@@ -5593,6 +5593,8 @@ pub const DB = struct {
         resource_manager: ?*resource_manager_mod.ResourceManager,
     ) !void {
         const async_resources = self.core.asyncResources();
+        if (self.start_index_workers and self.start_independent_maintenance)
+            async_resources.index_manager.vector_block_checkpoint_wake = .{ .ptr = self.local_execution, .notify = wakeSourceCheckpoint };
         self.async_context.* = .{
             .alloc = self.runtime_alloc,
             .resource_manager = resource_manager,
@@ -24127,6 +24129,7 @@ pub const DB = struct {
             capture_target_sequence,
             cancellation,
             selected_indexes,
+            if (backup_seal_only) @import("native_backup_seal.zig").wal_budget_bytes else null,
         );
         defer generated_checkpoints.deinit();
         const generated_metadata_pin_root = try std.fmt.allocPrint(self.alloc, "{s}/.generated-metadata-pin", .{staging_root});
@@ -24153,7 +24156,10 @@ pub const DB = struct {
             const vector_root = try std.fs.path.join(self.alloc, &.{ staging_root, "source-vectors" });
             defer self.alloc.free(vector_root);
             var remaining_wal = seal.wal_budget_bytes - wal_bytes;
-            vector_bytes = try source.sealQuerySnapshot(io, vector_root, &remaining_wal, cancellation);
+            vector_bytes = source.sealQuerySnapshot(io, vector_root, &remaining_wal, cancellation) catch |err| switch (err) {
+                error.QueryCandidateBudgetExceeded => return if (backup_seal_only) error.BackupSealWalBudgetExceeded else err,
+                else => return err,
+            };
         };
         if (seal_only) {
             if (wal_bytes > seal.wal_budget_bytes) return error.BackupSealWalBudgetExceeded;
@@ -36587,6 +36593,18 @@ pub const DB = struct {
             .source_checkpoint => {
                 if (independentSourceRecoveryCancelled(self)) return false;
                 if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
+                if (self.core.index_manager.vectorBlockCheckpointPending() and !independentSourceRecoveryCancelled(self)) {
+                    var lease = self.tryAcquireIndexCatalogReadLease() orelse return false;
+                    defer lease.release();
+                    _ = try self.core.index_manager.checkpointVectorBlockWalOnline(.{
+                        .ptr = self,
+                        .is_cancelled_fn = struct {
+                            fn cancelled(raw: *const anyopaque) bool {
+                                return independentSourceRecoveryCancelled(@constCast(raw));
+                            }
+                        }.cancelled,
+                    });
+                }
                 return false;
             },
             .source_consolidation => {
@@ -36662,7 +36680,8 @@ pub const DB = struct {
             .indexes = self.local_execution.relational_index_maintenance_sweep.isPending() and platform_time.monotonicNs() >= self.local_execution.relational_index_retry_after_ns.load(.acquire),
             .columns = self.relational_column_maintenance.pending.load(.acquire) and !self.relational_column_maintenance.backing_off.load(.acquire),
             .scan_pause_ns = if (source) |value| value.activeScanPauseNs() else null,
-            .background_checkpoint = if (source) |value| !independentSourceRecoveryCancelled(self) and value.checkpointPending() else false,
+            .background_checkpoint = !independentSourceRecoveryCancelled(self) and
+                (self.core.index_manager.vectorBlockCheckpointPending() or (if (source) |value| value.checkpointPending() else false)),
         };
     }
 
@@ -105311,13 +105330,29 @@ test "source vector table reuses unchanged enrichment source hash" {
 }
 
 test "source vector table rejects delayed enrichment after source update deletion or recreation" {
-    const alloc = std.testing.allocator;
+    // Twelve independent DB lifetimes. Keep leak and ownership checks
+    // without collecting a stack trace on each allocation in every case.
+    var fixture: @import("../test_allocator.zig").TestAllocator = .{};
+    defer fixture.deinit();
+    const alloc = fixture.allocator();
     const Mutation = enum { update, delete, recreate };
     const Provider = struct {
         db: ?*DB = null,
         mutation: Mutation,
         changed: bool = false,
         calls: usize = 0,
+        expires: i128 = 0,
+
+        fn expired(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return platform_time.monotonicNs() >= self.expires;
+        }
+
+        fn embedControlled(ptr: *anyopaque, allocator: Allocator, name: []const u8, text: []const u8, dims: u32, context: @import("antfly_inference_execution_context").RequestContext) ![]f32 {
+            try context.check();
+            return embed(ptr, allocator, name, text, dims);
+        }
+
         fn embed(ptr: *anyopaque, allocator: Allocator, _: []const u8, text: []const u8, dims: u32) ![]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -105349,8 +105384,19 @@ test "source vector table rejects delayed enrichment after source update deletio
                 var provider = Provider{ .mutation = mutation };
                 var db = try DB.open(alloc, std.mem.span(path), .{
                     .table_storage = settings,
+                    // The provider creates the interleaving. An independent
+                    // worker would race the caller for the same replay capture.
                     .start_index_workers = false,
-                    .enrichment = .{ .owner_id = "fenced-provider", .dense_embedder = .{ .ptr = &provider, .dense_embed_fn = Provider.embed } },
+                    .start_optional_runtime_workers = false,
+                    .enrichment = .{
+                        .owner_id = "fenced-provider",
+                        .dense_embedder = .{
+                            .ptr = &provider,
+                            .dense_embed_fn = Provider.embed,
+                            .dense_embed_with_context_fn = Provider.embedControlled,
+                            .foreground_bounded = true,
+                        },
+                    },
                 });
                 defer db.close();
                 provider.db = &db;
@@ -105360,7 +105406,16 @@ test "source vector table rejects delayed enrichment after source update deletio
                     .config_json = if (chunked) "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"chunk_name\":\"body_chunks_v1\",\"chunk_size\":64,\"chunk_overlap\":0,\"embedding_name\":\"body_dense_v1\"}}" else "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense_v1\"}}",
                 });
                 try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"old source\"}" }}, .sync_level = .write });
-                try db.runUntilIdle();
+                // A replay loop should fail at the offending case, even if
+                // every pass appears to make progress by writing a new chunk.
+                provider.expires = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+                db.runUntilIdleWithReplayDrainOptions(.{
+                    .wait_for_enrichment_retries = true,
+                    .cancellation = .{ .ptr = &provider, .is_cancelled_fn = Provider.expired },
+                }) catch |err| {
+                    std.debug.print("delayed enrichment chunked={} storage={s} mutation={s}\n", .{ chunked, @tagName(settings.dense_embeddings), @tagName(mutation) });
+                    return err;
+                };
                 try std.testing.expect(provider.changed);
                 if (db.core.index_manager.densePostingWalAuthoritativeByName("dv_v1")) {
                     const covered = db.core.index_manager.denseIndex("dv_v1").?.index.experimentalPostingDurableAppliedSequence().?;
@@ -167377,6 +167432,25 @@ test "source vector sealed backup retains exact payloads across writes and porta
     defer source.close();
     try source.addIndex(.{ .name = "model", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}" });
     try source.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"text\":\"before\",\"_embeddings\":{\"model\":[1,0,0]}}" }}, .sync_level = .full_index });
+    // Exercise the actual pin and hardlink paths with an exhausted
+    // aggregate copy budget. A later cohort must still open these files.
+    {
+        const pin_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/zero-budget-pin", .{tmp.sub_path});
+        defer a.free(pin_root);
+        const sealed = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/zero-budget-indexes", .{tmp.sub_path});
+        defer a.free(sealed);
+        var checkpoints = try source.core.index_manager.pinSelectedNativeBackupCheckpoints(
+            std.testing.io,
+            pin_root,
+            source.core.nextDerivedSequence(),
+            .none,
+            null,
+            0,
+        );
+        defer checkpoints.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try checkpoints.walPrefixBytes());
+        try std.testing.expect(try checkpoints.seal(std.testing.io, sealed, .none, 0) > 0);
+    }
     const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc", "model");
     defer a.free(key);
     // Retention must not depend on fitting a still-active vector WAL into

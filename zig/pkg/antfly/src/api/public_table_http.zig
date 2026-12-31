@@ -248,6 +248,7 @@ pub const TableApi = struct {
         BackupAlreadyExists,
         BackupOutcomeAmbiguous,
         MethodNotAllowed,
+        BackupSealWalBudgetExceeded,
         BackupManifestTooLarge,
         UnsupportedBackupFormat,
         UnsupportedBackupMigrationState,
@@ -2393,6 +2394,11 @@ pub fn handleTableBackupExpectedFence(
                 parsed_req.value.backup_id,
                 execution_receipt.artifactBackupId(),
             ),
+            .json = true,
+        },
+        error.BackupSealWalBudgetExceeded => return .{
+            .status = 409,
+            .body = try alloc.dupe(u8, backups_api.backup_wal_budget_body),
             .json = true,
         },
         error.BackupManifestTooLarge => return .{ .status = 400, .body = try alloc.dupe(u8, backups_api.manifest_too_large_message) },
@@ -6164,6 +6170,7 @@ test "public table backup handler exposes non-retryable fenced outcomes" {
 
     const cases = [_]struct { failure: TableApi.ExecuteBackupError, status: u16 = 409, expected: []const u8 }{
         .{ .failure = error.CatalogChanged, .expected = backups_api.catalog_changed_body },
+        .{ .failure = error.BackupSealWalBudgetExceeded, .expected = backups_api.backup_wal_budget_body },
         .{
             .failure = error.BackupOutcomeAmbiguous,
             .expected = "{\"code\":\"backup_outcome_ambiguous\",\"error\":\"backup outcome is ambiguous; inspect the backup id before retrying\",\"message\":\"backup outcome is ambiguous; inspect the backup id and artifact id before retrying\",\"retryable\":false,\"backup_id\":\"snap\",\"artifact_backup_id\":\"artifact-123\"}",

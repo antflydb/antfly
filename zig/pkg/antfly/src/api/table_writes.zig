@@ -11294,6 +11294,10 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
+        return self.tryBeginDocumentBatchLocked(table_name, group_id);
+    }
+
+    fn tryBeginDocumentBatchLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
         if (self.tryJoinDocumentBatchLocked(table_name, group_id)) return true;
         if (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)) return false;
         self.activityEntryLocked(table_name, group_id).document_batch_users = 1;
@@ -11306,6 +11310,15 @@ pub const ProvisionedTableWriteSource = struct {
         group_id: u64,
         advance_index_repairs: bool,
     ) bool {
+        return self.tryBeginStartupGroup(table_name, group_id, if (advance_index_repairs) .repair else .publish);
+    }
+
+    fn tryBeginStartupGroup(
+        self: *ProvisionedTableWriteSource,
+        table_name: []const u8,
+        group_id: u64,
+        mode: enum { repair, publish, inspect },
+    ) bool {
         // Repair mutates an unpublished candidate while reads continue against
         // immutable published generations. Treating the setup phase as a
         // generic write lets frequent status polling starve the edge-triggered
@@ -11314,11 +11327,12 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        const admitted = if (advance_index_repairs)
-            self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)
-        else
-            self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name);
-        if (!advance_index_repairs) {
+        const admitted = switch (mode) {
+            .repair => self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name),
+            .publish => self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name),
+            .inspect => self.tryBeginDocumentBatchLocked(table_name, group_id),
+        };
+        if (mode != .repair) {
             // Registration and admission share one lock, so the conflicting
             // owner's release cannot race between a failed try and the keyed
             // wake becoming visible.
@@ -14445,6 +14459,13 @@ pub const ProvisionedTableWriteSource = struct {
             self.held = false;
         }
 
+        fn tryInspect(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!self.held and !self.repair);
+            self.held = self.source.tryBeginStartupGroup(self.table, self.group, .inspect);
+            return self.held;
+        }
+
         fn tryBegin(ptr: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             std.debug.assert(!self.held);
@@ -14480,7 +14501,7 @@ pub const ProvisionedTableWriteSource = struct {
         // candidate, but this outer group slot still excludes writers.
         // Honor both scheduling fences at durable repair page boundaries.
         var options = metadata.index_repair_options;
-        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .abandon = StartupPublication.abandon, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
+        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .try_inspect = StartupPublication.tryInspect, .abandon = StartupPublication.abandon, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
         var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
         // Ordinary startup inspection also checks this fence before loading
         // the descriptor and before opening the owner. A batch can arrive
@@ -33758,6 +33779,15 @@ test "cold serving document batch acknowledges during startup preparation" {
             var checks: usize = 0;
             try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &checks, .check_fn = detectBlocked });
             try std.testing.expect(f.acknowledged);
+            {
+                try std.testing.expect(f.source.tryBeginDocumentBatch(table, group));
+                defer f.source.endGroupOperation(table, group);
+                try std.testing.expect(publication.try_inspect.?(publication.ptr));
+                defer publication.abandon.?(publication.ptr);
+                try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
+                try std.testing.expect(f.source.tryBeginDocumentBatch(table, group));
+                f.source.endGroupOperation(table, group);
+            }
             try std.testing.expect(publication.try_begin(publication.ptr));
             try std.testing.expect(!f.source.tryBeginDocumentBatch(table, group));
             return .{ .result = .{ .state = .complete } };

@@ -40,6 +40,7 @@ pub const ClusterApi = struct {
         BackupAlreadyExists,
         BackupRepositoryBusy,
         BackupOutcomeAmbiguous,
+        BackupSealWalBudgetExceeded,
         BackupManifestTooLarge,
         MethodNotAllowed,
         InternalFailure,
@@ -224,6 +225,11 @@ pub fn handleClusterBackup(
         error.BackupOutcomeAmbiguous => return .{
             .status = 409,
             .body = try backups_api.encodeBackupOutcomeAmbiguousBody(alloc, req.backup_id, null),
+            .json = true,
+        },
+        error.BackupSealWalBudgetExceeded => return .{
+            .status = 409,
+            .body = try alloc.dupe(u8, backups_api.backup_wal_budget_body),
             .json = true,
         },
         error.BackupManifestTooLarge => return .{ .status = 400, .body = try alloc.dupe(u8, backups_api.manifest_too_large_message) },

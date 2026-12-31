@@ -198,6 +198,54 @@ OCR failure block qualification, even when full-text search is ready. Run it
 before semantic/graph enrichment; a successful receipt measures extraction
 coverage, not OCR transcription accuracy, source authorization or public readiness.
 
+### Start a fresh PDF table with grounded recovery
+
+To process a sealed PDF publication directly with the pinned 0.8B reader
+and selective 4B recovery, use a fresh state directory and table. The
+first generation owns `document_units_v1`, `document_chunks_v1` and
+`document_text`. It has no dependency on historical readings or decisions.
+The reader file and recovery model below are the same pins used for
+migration. Supply the server's source connection and inference settings
+for your deployment.
+
+```bash
+load_pdf() {
+  ./grepstein load --state "$STATE" --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+    --source-connection "$GCS_SOURCE_CONNECTION" \
+    --inference-url "$ANTFLY_INFERENCE_URL" \
+    --inference-secret antfly.antfly_inference.api_key \
+    --reader-config migration-reader.example.json --grounding \
+    --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a \
+    "$@"
+}
+load_pdf --create-table --create-only
+load_pdf
+./grepstein wait --url "$ANTFLY_URL" --table "$PDF_TABLE"
+./grepstein qualify --state "$STATE" --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+  --concurrency 2 --output "$STATE/extraction-qualification.json"
+```
+
+Run `load_pdf` again after an interruption. Keep the same model revisions,
+connections and routing flags on resume and when loading a new publication
+with `--append-only`. The client checks the recipe before inserting records.
+Keep the original publication and checkpoint together.
+
+Grounding enables content-aware routing and separates literal text from
+generated descriptions. For this recipe the primary render is bounded at
+150 dpi, 1,600 pixels on the long edge and 2 MP. Recovery uses 240 dpi,
+2,880 pixels and 6 MP. Execution allows one image per batch, 8,192 output
+tokens per item and up to four recovery regions. The optional
+`--detector-model` takes a pinned detector. For content-aware routing
+without grounding, replace `--grounding` with `--content-aware`. All of
+these routing options require pinned Antfly readers and the PDF profile.
+
+Measure the first pass before reviewing any pages. Save the source hashes,
+window boundaries, model revisions, execution settings and qualification
+receipt alongside the search and citation results. Use a separate
+comparison against frozen readings for historical quality checks.
+
+### Single-reader PDF settings
+
 The PDF OCR profile uses revision-pinned LightOnOCR-3-4B on shared Antfly
 inference. For a throughput pilot, pass
 `--reader-config lightonocr-0.8b-reader.example.json` to select the revision-pinned
@@ -210,8 +258,7 @@ the [reader admission preflight](../../docs/reference/inference-runtime.md#quali
 before starting the pilot. Use the pilot's model revision, render size and
 output allowance. The reported scratch floor is for one page; measure throughput
 and transcription quality separately.
-The native `/read` contract uses
-an image-only prompt; the extraction producer sends no prompt to readers.
+The single-reader example sends an image to `/read` with no prompt.
 The profile permits up to 8192 output tokens per page, matching the native
 reader's dense-page ceiling. Redacted DOJ call-detail tables can exceed 2048
 because their HTML table structure and repeated redaction cells are part of the
@@ -838,7 +885,7 @@ Build both binaries from the same checkout, then run the real PDF-to-grep path:
 (cd examples/grepstein && GOWORK=off GOEXPERIMENT=simd \
   ANTFLY_GREPSTEIN_E2E_BINARY="$PWD/../../zig/zig-out/bin/antfly" \
   ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/antfly-grep" \
-  go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy)$' -count=1 -v)
+  go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy|GroundedLoad)$' -count=1 -v)
 ```
 
 This starts a standalone Antfly server and a loopback GCS protocol fixture,
@@ -1572,7 +1619,11 @@ receipt or promote an alias.
 
 Qualification retries an interrupted manifest or unit read at most twice
 with the same cursor and snapshot. It stops on a changed generation or a
-conflict. It never replays an export, review or write.
+conflict. It never replays an export, review or write. All workers share
+one credential. HTTP 401 stops the scan and cancels outstanding reads.
+Refresh the credential and rerun with a new private queue file. Discard
+the partial queue. A record-specific denial (HTTP 403) still appears as
+an unverified record in the diagnostic queue.
 
 A failed page can include `error_code`, `recovery_result` and
 `v1_text_change`. The last field compares fallback bytes to the frozen
@@ -1604,8 +1655,12 @@ For a four-column numeric ledger, the old export can put its first data
 row in the header and number the remaining rows from zero. Compare that
 layout to an empty header followed by all the data rows only when both
 machine readings retain the same PDF rows. Check every digit against both
-tables, including leading zeroes, and require the exact footer. Never
-project these comparison rules into a transcript or a human decision.
+tables, including leading zeroes, and require the exact footer. A sibling
+correction can mark an otherwise completed ledger's OCR task `partial`.
+The same comparison applies when the only reason is `unverified_text_layer`
+and the native layer has complete run and glyph diagnostics. Keep the
+warning and the comparison against both readings in review. Never project
+these comparison rules into a transcript or a human decision.
 
 Private review distinguishes exact readings, matching grids and grids
 with different headings. Inspect each suggestion against the original.
@@ -2025,6 +2080,40 @@ structure and redactions. Wait for indexing, reload, and verify the entire
 new generation. If it differs from either reading, explicitly confirm the
 differences. Human verification can resolve an incorrect historical
 reading. It never edits the frozen producer.
+
+**Optional AI verification for preserved v3.** Human review remains the
+default. Keep the private advisor’s suggestions separate from verification.
+A delegated reviewer must compare the entire visible original with the
+current transcript and both frozen readings. Leave incomplete, ambiguous
+and conflicting readings pending. Never reconstruct a covered field.
+
+On a private reviewer endpoint, set `GREPSTEIN_AI_REVIEWERS` to a JSON map
+of reviewer names to SHA-256 token digests. Use unique names and tokens
+of at least 32 random bytes, separate from human credentials. The reviewer
+name is an operator-assigned identity. It does not prove model lineage.
+Keep bearer credentials off public and IAP services. An AI token can
+record a decision and retract its own decision. It cannot change text,
+publish fragments, call an advisor or issue human verification.
+
+Use the same page GET and POST for `v3_preserved`. Send `verify_ai` with
+the unchanged `verification`, `version`, `row_version`, `previous` from
+`decision.event`, and `previous_ai` from `ai_decision.event` (empty when
+absent). Set `acknowledge_difference` only when `verification.change` is
+present. Read back `ai_verified` and the reviewer in `ai_decision`.
+A human can use **Revoke AI review** or submit `revoke_ai` with the same
+guards and no acknowledgment. Revocation blocks another AI decision on
+that binding. A human can still review the transcript.
+
+The journal uses a separate AI head and immutable events. Previous
+versions ignore these heads. Human decisions take precedence. Changes to
+the source, generation, correction, fragments or comparison evidence
+invalidate the AI decision. It can never clear a failed extraction.
+For an operator-approved qualification run, set
+`GREPSTEIN_TRUSTED_AI_REVIEWERS='["review-bot"]'` only on the process
+running qualification. Use the same list for validation and promotion
+if authorized. Omitting it ignores AI decisions. The queue footer counts
+`ai_verified_literal_pages` separately from `verified_literal_pages`.
+Neither AI decisions nor the trust list set a human verification flag.
 
 An `unverified_text_layer` flag means the visible scan may disagree with
 its invisible text. Check dates, identifiers and addresses even if both

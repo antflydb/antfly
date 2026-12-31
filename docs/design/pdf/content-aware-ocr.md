@@ -278,7 +278,13 @@ the comparison holds only one previous payload at a time. If literal evidence
 is lost, stop with `OcrEvidenceRegression` and retain the prior generation.
 When two terminal native fallbacks for the same PDF and geometry differ
 only in the placement of detached marks, keep the original failed page
-and its geometry. Never count that as a successful transcription.
+and its span geometry. Carry a fresh review suggestion with its own
+render, reader, failure and recovery receipt. Never count that as a
+successful transcription. On a failed retry, a corroborated reference
+can replace the fallback only if it covers that fallback. Otherwise
+keep the native page available for review. The final check against the
+published transcript still rejects any loss, including changes to
+identifiers, cell order and row boundaries.
 
 For local extraction, commit a terminal rejection with its repair debt in
 the accepted request's bounded receipt. A published generation can have
