@@ -25140,7 +25140,10 @@ fn consumerTests() type {
             // routing uses a clock with a substantially different epoch.
             const vopr = @import("vopr");
             const now = platform_time.monotonicNs();
-            var routing_io = try vopr.vopr_io.VoprIo.init(.{ .monotonic_ns = @intCast(now + 1000 * std.time.ns_per_s) });
+            var routing_io = try vopr.vopr_io.VoprIo.init(.{
+                .monotonic_ns = @intCast(now + 1000 * std.time.ns_per_s),
+                .required = .of(&.{ .clock_read, .task_scheduling, .sleep }),
+            });
             defer routing_io.deinit();
             routed.catalog.io = @import("antfly_runtime_abi").io_abi.Borrow.init(&routing_io.io());
             fixture.persistently_unavailable = false;
@@ -25160,8 +25163,34 @@ fn consumerTests() type {
             var later = timed_input;
             later.opts.execution_deadline_ns = fixture.expected_execution_deadline.? +| 5 * std.time.ns_per_s;
             const before_retry = fixture.captures;
-            const longer = try routed.source().openRelationalStatement(std.testing.allocator, &.{ later, timed_input }, .stale);
-            longer.deinit();
+            // A retried capture sleeps on the catalog clock. VOPR only
+            // parks a scheduled task, never the root test driver.
+            const Retry = struct {
+                fn run(source: *ProvisionedTableReadSource, scans: []const table_read_source.RelationalStatementScan) !void {
+                    const longer = try source.source().openRelationalStatement(std.testing.allocator, scans, .stale);
+                    longer.deinit();
+                }
+            };
+            const aliases = [_]table_read_source.RelationalStatementScan{ later, timed_input };
+            const started = routing_io.monotonic_ns;
+            var future = try routing_io.io().concurrent(Retry.run, .{ &routed, &aliases });
+            errdefer _ = routing_io.cancelAndDrainTasksForTeardown(std.testing.allocator, 16) catch {};
+            const scheduler = routing_io.scheduler();
+            var enabled: vopr.transition.List = .{};
+            defer enabled.deinit(std.testing.allocator);
+            var events: vopr.event.Sink = .{};
+            defer events.deinit(std.testing.allocator);
+            for (0..16) |_| {
+                if (scheduler.quiescent()) break;
+                enabled.items.clearRetainingCapacity();
+                try scheduler.enumerateReady(&enabled, std.testing.allocator);
+                try std.testing.expectEqual(1, enabled.items.items.len);
+                try scheduler.executeReady(enabled.items.items[0].id, &events, std.testing.allocator);
+            }
+            try std.testing.expect(scheduler.quiescent());
+            try future.await(routing_io.io());
+            try routing_io.ensureNoCapabilityViolation();
+            try std.testing.expectEqual(started + std.time.ns_per_ms, routing_io.monotonic_ns);
             try std.testing.expectEqual(before_retry + 2, fixture.captures);
 
             // Cancellation of the second alias during the final shared
