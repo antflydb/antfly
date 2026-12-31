@@ -614,9 +614,6 @@ pub const Client = struct {
     fn callWithCancellation(self: *Client, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken) !http.HttpResponse {
         return self.callAllocWithCancellation(self.alloc, request, token);
     }
-    fn callAlloc(self: *Client, a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
-        return self.callAllocWithCancellation(a, request, null);
-    }
     fn sqlAdmissionDeadline(self: *const Client) u64 {
         return @min(self.deadline_ns, self.sql_admission_deadline_ns orelse self.deadline_ns);
     }
@@ -1047,13 +1044,21 @@ pub const Client = struct {
     fn captureGraph(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphInput) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
         const self: *Client = @ptrCast(@alignCast(ptr));
         const fork = try self.acquireChild(alloc, .{ .operation = .graph_snapshot, .schema_version = self.schema_version, .graph = input }, self.deadline_ns, self.fence_cancellation);
-        return .{ .ptr = fork.client, .vtable = &.{ .invoke = invokeGraph, .release = close, .open_sql = openGraphSql } };
+        return .{ .ptr = fork.client, .vtable = &.{ .invoke = invokeGraph, .invoke_with_cancellation = invokeGraphWithCancellation, .release = close, .open_sql = openGraphSql } };
     }
     fn invokeGraph(ptr: *anyopaque, alloc: std.mem.Allocator, body: []const u8) ![]u8 {
+        return invokeGraphWithCancellation(ptr, alloc, body, .none);
+    }
+    fn invokeGraphWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, body: []const u8, signal: @import("antfly_cancellation").CancellationToken) ![]u8 {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        var response = try self.callAlloc(alloc, .{ .operation = .graph_invoke, .schema_version = self.schema_version, .token = self.token, .graph_body = body });
+        const cancellation = if (signal.ptr != null) signal else null;
+        var response = self.callAllocWithCancellation(alloc, .{ .operation = .graph_invoke, .schema_version = self.schema_version, .token = self.token, .graph_body = body }, cancellation) catch |err| {
+            if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return err;
+            try signal.check();
+            return err;
+        };
         defer response.deinit(alloc);
-        try self.checkDelivery(self.deadline_ns, null);
+        try self.checkDelivery(self.deadline_ns, cancellation);
         const owner = response.owner_allocator orelse alloc;
         if (owner.ptr == alloc.ptr and owner.vtable == alloc.vtable) {
             const bytes = response.body;
@@ -2321,6 +2326,83 @@ fn consumerTests() type {
             try std.testing.expectError(error.ConnectionResetByPeer, Client.invokeGraph(client, a, "{}"));
             try std.testing.expect(client.alloc.ptr == std.testing.allocator.ptr);
             try std.testing.expect(client.poisoned.load(.acquire));
+        }
+
+        test "retained graph RPCs borrow cancellation per call and preserve definitive owner denial" {
+            const Fixture = struct {
+                capture: std.atomic.Value(bool) = .init(false),
+                current: std.atomic.Value(bool) = .init(false),
+                invokes: usize = 0,
+                closes: usize = 0,
+                const child = registry.Token{ .incarnation = 1, .sequence = 2, .slot = 1 };
+                fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    var parsed = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
+                    defer parsed.deinit();
+                    var status: u16 = 200;
+                    const body = switch (parsed.value.operation) {
+                        .graph_snapshot => snapshot: {
+                            const signal = request.cancellation orelse return error.MissingCancellation;
+                            try std.testing.expect(!signal.isCancelled());
+                            break :snapshot try std.json.Stringify.valueAlloc(a, rpc.Response{ .token = child }, .{});
+                        },
+                        .graph_invoke => invoked: {
+                            try std.testing.expectEqual(child, parsed.value.token.?);
+                            self.invokes += 1;
+                            if (self.invokes == 2) {
+                                // An ordinary invocation cannot inherit either
+                                // the fork's request or the previous call.
+                                try std.testing.expect(request.cancellation == null);
+                            } else {
+                                const signal = request.cancellation orelse return error.MissingCancellation;
+                                try std.testing.expect(!signal.isCancelled());
+                                self.current.store(true, .release);
+                                try std.testing.expect(signal.isCancelled());
+                            }
+                            if (self.invokes == 3) status = 403;
+                            break :invoked try a.dupe(u8, if (status == 403) "RowPolicyDenied" else "{}");
+                        },
+                        .close => closed: {
+                            try std.testing.expect(request.cancellation == null);
+                            try std.testing.expectEqual(child, parsed.value.token.?);
+                            self.closes += 1;
+                            break :closed try a.dupe(u8, "{}");
+                        },
+                        else => return error.UnexpectedOperation,
+                    };
+                    errdefer a.free(body);
+                    const headers = try a.alloc(http.Header, 1);
+                    errdefer a.free(headers);
+                    const name = try a.dupe(u8, metadata.catalog_route_fence_ack_header);
+                    errdefer a.free(name);
+                    headers[0] = .{ .name = name, .value = try a.dupe(u8, metadata.catalog_route_fence_ack_value) };
+                    return .{ .status = status, .body = body, .headers = headers };
+                }
+            };
+            const a = std.testing.allocator;
+            var fixture: Fixture = .{};
+            const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } };
+            const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } };
+            const parent = try Client.create(a, executor, "http://peer", "docs", route, 5, null);
+            defer parent.destroy();
+            parent.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+            parent.fence_cancellation = .fromAtomic(&fixture.capture);
+            {
+                const graph = try Client.captureGraph(parent, a, .{ .table = "docs", .table_id = 2, .catalog_json = "{}", .cut_id = @splat('a'), .ttl_now_ns = 1, .expires_ms = std.math.maxInt(u64) });
+                defer graph.deinit();
+                fixture.capture.store(true, .release);
+                const current = @import("antfly_cancellation").CancellationToken.fromAtomic(&fixture.current);
+                try std.testing.expectError(error.Canceled, graph.invokeWithCancellation(a, "{}", current));
+                try std.testing.expectError(error.Canceled, graph.invokeWithCancellation(a, "{}", current));
+                try std.testing.expectEqual(1, fixture.invokes);
+                const response = try graph.invoke(a, "{}");
+                defer a.free(response);
+                try std.testing.expectEqualStrings("{}", response);
+                fixture.current.store(false, .release);
+                try std.testing.expectError(error.RowPolicyDenied, graph.invokeWithCancellation(a, "{}", current));
+                try std.testing.expectEqual(3, fixture.invokes);
+            }
+            try std.testing.expectEqual(1, fixture.closes);
         }
 
         test "retained read client search cohort cancels only the unacknowledged snapshot fork" {

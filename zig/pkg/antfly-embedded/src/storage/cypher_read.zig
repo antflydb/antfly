@@ -19,6 +19,7 @@ const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const rpc = @import("cypher").rpc;
 const callbacks = @import("../runtime_callback_abi.zig");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 pub const Input = struct {
     /// Internal cohort capture: the first operation MUST be validate while
     /// every owner's mutation fence remains held. Other operations fail closed.
@@ -55,7 +56,7 @@ pub const Statement = struct {
     expires_ms: u64,
     ttl_now_ns: u64,
     deadline_ns: ?u64 = null,
-    cancellation: @import("antfly_cancellation").CancellationToken = .none,
+    cancellation: CancellationToken = .none,
 };
 pub const Read = struct {
     ptr: *anyopaque,
@@ -66,10 +67,23 @@ pub const Read = struct {
         invoke_typed: ?*const fn (*anyopaque, std.mem.Allocator, std.mem.Allocator, rpc.Request) anyerror!rpc.Reply = null,
         release: *const fn (*anyopaque) void,
         open_sql: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8, @import("db/types.zig").ScanOptions) anyerror!@import("relational_read_view.zig").View = null,
+        invoke_with_cancellation: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, CancellationToken) anyerror![]u8 = null,
     };
     const Abi = callbacks.Boundary(VTable);
     pub fn invoke(self: Read, a: std.mem.Allocator, request: []const u8) ![]u8 {
         return Abi.call("invoke", self.boundary_dispatch, self.vtable.invoke, .{ self.ptr, a, request });
+    }
+    /// Borrow the current caller's signal for this RPC only. Local owners
+    /// without a transport still have to withhold late successful replies.
+    pub fn invokeWithCancellation(self: Read, a: std.mem.Allocator, request: []const u8, cancellation: CancellationToken) ![]u8 {
+        try cancellation.check();
+        const response = if (self.vtable.invoke_with_cancellation) |callback|
+            try Abi.call("invoke_with_cancellation", self.boundary_dispatch, callback, .{ self.ptr, a, request, cancellation })
+        else
+            try self.invoke(a, request);
+        errdefer a.free(response);
+        try cancellation.check();
+        return response;
     }
     pub fn invokeTyped(self: Read, a: std.mem.Allocator, request: rpc.Request) !rpc.Reply {
         return self.invokeTypedWithScratch(a, @import("cypher").backend.reclaimingAllocator(a), request);
