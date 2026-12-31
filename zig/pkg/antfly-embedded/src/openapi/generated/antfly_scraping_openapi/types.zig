@@ -242,7 +242,7 @@ fn OpenApiScanner(comptime Source: type) type {
                     },
                 };
                 const index: ?usize = for (fields, 0..) |field, i| {
-                    if (std.mem.eql(u8, name, field.name)) break i;
+                    if ((@import("builtin").mode != .debug or name.len == field.name.len) and std.mem.eql(u8, name, field.name)) break i;
                 } else null;
                 openApiFreeAllocatedToken(allocator, token);
                 const i = index orelse {
@@ -279,10 +279,29 @@ fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, alloca
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
     try Scanner.parse(&fields, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
+    return result;
+}
+
+// Debug emits a branch for each missing field. Start small records from
+// their declared defaults and check only required fields after decoding.
+// Avoid large constant initializers and leave optimized stores to LLVM.
+fn openApiPreloadDefaults(comptime T: type) bool {
+    return @import("builtin").mode == .debug and @sizeOf(T) <= 1024;
+}
+
+fn openApiInitialValue(comptime T: type) T {
+    @setEvalBranchQuota(100_000);
+    var result: T = undefined;
+    if (openApiPreloadDefaults(T)) {
+        const info = @typeInfo(T).@"struct";
+        for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+            if (attrs.defaultValue(F)) |value| @field(result, name) = value;
+        }
+    }
     return result;
 }
 
@@ -355,7 +374,7 @@ noinline fn openApiReadValueFields(fields: []const OpenApiValueField, dest: [*]u
     var it = source.object.iterator();
     while (it.next()) |entry| {
         for (fields, 0..) |field, i| {
-            if (!std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
+            if ((@import("builtin").mode == .debug and field.name.len != entry.key_ptr.len) or !std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
             if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
             try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
             seen[i] = true;
@@ -376,7 +395,7 @@ fn openApiParseObjectFromValue(comptime T: type, comptime openapi_fields: anytyp
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
     try openApiReadValueFields(&fields, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
@@ -388,6 +407,7 @@ fn openApiFillDefaultStructValues(comptime T: type, comptime openapi_fields: any
     const struct_info = @typeInfo(T).@"struct";
     inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
         if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
+        if (comptime openApiPreloadDefaults(T) and field_attrs.defaultValue(Field) != null) continue;
         if (!fields_seen[i]) {
             if (field_attrs.defaultValue(Field)) |default| @field(result, field_name_zig) = default else return error.MissingField;
         }

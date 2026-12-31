@@ -3964,6 +3964,7 @@ test "uslug normalizes Unicode identities without changing legacy ASCII keys" {
         .{ "CAFÉ", "café" },
         .{ "Cafe\u{301}", "café" },
         .{ "한글", "한글" },
+        .{ "a\u{315}\u{300}", "à\u{315}" },
         .{ "हिन्दी", "हिन्दी" },
         .{ "العَرَبِيَّة", "العَرَبِيَّة" },
         .{ "ภาษาไทย น้ำ", "ภาษาไทย_น้ํา" },

@@ -34241,7 +34241,8 @@ pub const DB = struct {
         // a recipient whose rows still refer to a donor-only physical base.
         if (opts.frozen_directory_key != null and (try validation.transferableFrozenBase()) != null)
             return error.UnsupportedBackupFormat;
-        try validation.classifyNativeProjectionCatalogCompatibility(alloc, native_generation);
+        var catalog = try validation.classifyNativeProjectionCatalogCompatibility(alloc, native_generation);
+        defer catalog.deinit(alloc);
     }
 
     pub fn finishMaterializedNativeGenerationWithIo(
@@ -34465,11 +34466,23 @@ pub const DB = struct {
         }
     }
 
+    // The lookup borrows keys and values from one owned snapshot. Physical
+    // validation must use the same catalog that classified the projections.
+    const NativeProjectionCatalog = struct {
+        configs: []types.IndexConfig,
+        by_name: std.StringHashMapUnmanaged(*const types.IndexConfig),
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            self.by_name.deinit(alloc);
+            types.freeIndexConfigs(alloc, self.configs);
+        }
+    };
+
     fn classifyNativeProjectionCatalogCompatibility(
         self: *DB,
         alloc: Allocator,
         native_generation: *native_backup.LoadedManifest,
-    ) !void {
+    ) !NativeProjectionCatalog {
         const manifest = native_generation.value();
         const primary_sequence = self.core.nextDerivedSequence();
         if (primary_sequence != manifest.capture_target_sequence) {
@@ -34480,9 +34493,9 @@ pub const DB = struct {
             return error.NativeBackupPrimaryCheckpointMismatch;
         }
         const configs = try self.core.listIndexes(alloc);
-        defer types.freeIndexConfigs(alloc, configs);
+        errdefer types.freeIndexConfigs(alloc, configs);
         var configs_by_name = std.StringHashMapUnmanaged(*const types.IndexConfig).empty;
-        defer configs_by_name.deinit(alloc);
+        errdefer configs_by_name.deinit(alloc);
         try configs_by_name.ensureTotalCapacity(alloc, @intCast(configs.len));
         for (configs) |*cfg| {
             const entry = configs_by_name.getOrPutAssumeCapacity(cfg.name);
@@ -34528,23 +34541,15 @@ pub const DB = struct {
                 continue;
             }
         }
+        return .{ .configs = configs, .by_name = configs_by_name };
     }
 
     fn validateNativeBackupGeneration(self: *DB, alloc: Allocator, native_generation: *native_backup.LoadedManifest) !void {
-        try self.classifyNativeProjectionCatalogCompatibility(alloc, native_generation);
-        const configs = try self.core.listIndexes(alloc);
-        defer types.freeIndexConfigs(alloc, configs);
-        var configs_by_name = std.StringHashMapUnmanaged(*const types.IndexConfig).empty;
-        defer configs_by_name.deinit(alloc);
-        try configs_by_name.ensureTotalCapacity(alloc, @intCast(configs.len));
-        for (configs) |*cfg| {
-            const entry = configs_by_name.getOrPutAssumeCapacity(cfg.name);
-            if (entry.found_existing) return error.InvalidIndexCatalog;
-            entry.value_ptr.* = cfg;
-        }
+        var catalog = try self.classifyNativeProjectionCatalogCompatibility(alloc, native_generation);
+        defer catalog.deinit(alloc);
         for (native_generation.value().projections) |projection| {
             if (native_generation.projectionInvalid(projection.name)) continue;
-            const cfg = configs_by_name.get(projection.name) orelse continue;
+            const cfg = catalog.by_name.get(projection.name) orelse continue;
             if (self.core.index_manager.loadFailure(projection.name)) |err_name| {
                 if (nativeBackupProjectionLoadFailureIsRepairable(err_name)) {
                     try native_generation.invalidateProjection(projection.name, .unreadable);
