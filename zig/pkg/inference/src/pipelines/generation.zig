@@ -2297,9 +2297,12 @@ fn traceTopLogits(step: usize, logits: []const f32) void {
     std.debug.print("\n", .{});
 }
 
-/// Gemma 4 E2B, E4B and 26B-A4B on CUDA always take planned steps where a
-/// step serves; no process switch selects their gated decode.
-fn cudaGemmaStepsFixed(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
+/// Models that always take planned steps where a step serves; no process
+/// switch selects an eager decode for them. Every model on native, whose
+/// planned steps replace its eager decoder (plan-execution.md, "Native CPU
+/// kernels, round 7"), and Gemma 4 E2B, E4B and 26B-A4B on CUDA.
+fn plannedStepsFixed(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
+    if (backend == .native) return true;
     return backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*));
 }
 
@@ -2313,13 +2316,11 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // tokens: 25.0 against 25.4 ms a token at 130,902; plan-execution.md,
     // "Gemma 4 26B-A4B planned decode on CUDA").
     // `ANTFLY_GPT_PLAIN_KV=0` no longer turns them off there: the gated
-    // decode is not an arm for these models on CUDA (`cudaGemmaStepsFixed`).
-    if (cudaGemmaStepsFixed(backend, config)) return true;
+    // decode is not an arm for these models on CUDA (`plannedStepsFixed`).
     // On native E2B decodes 34.9 tok/s planned against 30.5 through the
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
-    if (backend == .native and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null) and
-        !std.mem.eql(u8, choice, "0")) return true;
+    if (plannedStepsFixed(backend, config)) return true;
     return config.family != .gemma or
         std.mem.eql(u8, choice, "1") or
         (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
@@ -9358,12 +9359,19 @@ pub const NativeGenerationPipeline = struct {
     /// A request that shares the model takes the planned step only where it
     /// can claim the scheduler's decode turn for each step: on Metal, whose
     /// server requests otherwise decode eagerly (about 13 against 357 tok/s
-    /// on Qwen3-0.6B). CUDA's shared requests keep one numeric path while
-    /// peers come and go (cooperative decode).
+    /// on Qwen3-0.6B), and on native, whose isolated server requests share
+    /// the model's execution lock. CUDA's shared requests keep one numeric
+    /// path while peers come and go (cooperative decode).
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
-        const turn_taking = self.execution_lock == null or
-            (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
-        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking, cudaGemmaStepsFixed(self.cb.kind(), &self.gpt_config));
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.takesStepTurns(), plannedStepsFixed(self.cb.kind(), &self.gpt_config));
+    }
+
+    /// Whether this request has the backend to itself for each planned step:
+    /// it owns it outright, or it shares the model and claims the
+    /// scheduler's decode turn before each step (Metal and native).
+    fn takesStepTurns(self: *const NativeGenerationPipeline) bool {
+        return self.execution_lock == null or
+            ((self.cb.kind() == .metal or self.cb.kind() == .native) and self.scheduler != null and self.scheduler_lease != null and self.io != null);
     }
 
     /// Whether Qwen 3.5's prompt chunks run planned (`plannedPrefillChunk`)
@@ -9379,8 +9387,7 @@ pub const NativeGenerationPipeline = struct {
         const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
         if (std.mem.eql(u8, choice, "0")) return false;
         if (!self.cb.traits().planned_recurrent_prefill and !std.mem.eql(u8, choice, "1")) return false;
-        return self.execution_lock == null or
-            (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
+        return self.takesStepTurns();
     }
 
     /// Whether a greedy planned step takes the backend's fused head and
@@ -9742,7 +9749,7 @@ pub const NativeGenerationPipeline = struct {
     /// this does not ask for it alone.
     fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
         if (self.planned_batch) |batch| return batch;
-        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true, cudaGemmaStepsFixed(self.cb.kind(), &self.gpt_config))) return null;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true, plannedStepsFixed(self.cb.kind(), &self.gpt_config))) return null;
         self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
         return self.planned_batch;
     }
