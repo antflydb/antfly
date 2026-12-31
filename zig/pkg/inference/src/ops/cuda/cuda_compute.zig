@@ -16863,6 +16863,13 @@ fn evictTempBufferUnlockedUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
 }
 
 const projector_constant_max_entries = 512;
+/// Device bytes the Gemma 4 projector constants may hold. A4B's 27-layer
+/// vision tower alone is about 1.09 GB of compact matrices (each layer's
+/// attention and gated MLP in BF16, plus the F32 input projection); under a
+/// 1 GiB cap its last layer's MLP and the input projection stayed ordinary
+/// uploads every request, so the planned tower read them in place and kept
+/// no replay program.
+const projector_constant_max_bytes: usize = 2 * 1024 * 1024 * 1024;
 
 pub fn borrowModelConstant(self: *CudaCompute, parent: *CudaTensor) !CT {
     const shape = try self.allocator.dupe(i64, parent.shape);
@@ -16906,7 +16913,7 @@ pub fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?C
     if (!compact) try ensureF32(source);
     const bytes = try checkedMul(source.elem_count, if (compact) @sizeOf(u16) else @sizeOf(f32));
     const entry_limit = if (projector_key) projector_constant_max_entries else policy.prepared_max_entries;
-    const byte_limit = if (projector_key) 1024 * 1024 * 1024 else policy.prepared_max_bytes;
+    const byte_limit = if (projector_key) projector_constant_max_bytes else policy.prepared_max_bytes;
     if (bytes == 0 or bytes > byte_limit -| self.embedding_gemma2.constant_bytes.load(.acquire) or
         self.embedding_gemma2.constant_count.load(.acquire) >= entry_limit or try self.ctx.streamCaptureActive()) return null;
     var lease = @import("prepared_cache.zig").acquire(&self.ctx, try @import("prepared_cache.zig").Request.constantSpan(key, bytes), .{ .backend_scratch_bytes = bytes }) catch return null;
