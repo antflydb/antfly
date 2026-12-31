@@ -2314,6 +2314,31 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
             gemma4_runtime.hasQualifiedA4bDecoder(config.*)));
 }
 
+/// Whether a model's prompt chunks (`media`: its prepared media prompts)
+/// run as planned forwards over its paged KV views: where the backend
+/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B
+/// and E4B text takes them, the models whose planned chunks were measured
+/// at least as fast as the gated prefill with the same tokens (GB10,
+/// served, 4k and 18k); other models and media prompts keep their prefill
+/// there until they are measured.
+pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
+    if (!traits.planned_prefill) return false;
+    if (backend != .cuda) return true;
+    return !media and config.family == .gemma and !config.usesMoe() and
+        (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null);
+}
+
+test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4 E2B and E4B text" {
+    const llama: gpt_mod.Config = .{ .family = .llama, .hidden_size = 64, .num_hidden_layers = 1, .num_attention_heads = 1, .intermediate_size = 128, .vocab_size = 2 };
+    const metal = ops.BackendTraits.forKind(.metal);
+    const cuda = ops.BackendTraits.forKind(.cuda);
+    try std.testing.expect(plannedPrefillRequested(metal, .metal, &llama, false));
+    try std.testing.expect(plannedPrefillRequested(metal, .metal, &llama, true));
+    try std.testing.expect(!plannedPrefillRequested(.{}, .metal, &llama, false));
+    try std.testing.expect(cuda.planned_prefill);
+    try std.testing.expect(!plannedPrefillRequested(cuda, .cuda, &llama, false));
+}
+
 /// Whether a request's draft belongs to the planned route: a Gemma 4
 /// assistant drafting plain greedy text for a target that decodes through
 /// planned steps on Metal or CUDA (the static half of
@@ -7033,7 +7058,7 @@ pub const NativeGenerationPipeline = struct {
     /// sequence's paged KV (the text route's `plannedPrefillServes`), and
     /// then planned decode steps.
     fn plannedMediaPrefillServes(self: *const NativeGenerationPipeline, prepared: *const gemma3_mm.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, capture_last_hidden: bool, config: GenerationConfig) bool {
-        if (!self.cb.traits().planned_prefill or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
+        if (!plannedPrefillRequested(self.cb.traits(), self.cb.kind(), &self.gpt_config, true) or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
         if (self.draft_cb != null and !plannedRoundsRequested(config)) return false;
         if (capture_last_hidden or prepared.attn_or_mask != null or prepared.input_embeddings == null) return false;
         if (prepared.token_ids.len < seq_len or (prepared.ple_token_ids != null and prepared.ple_token_ids.?.len < seq_len)) return false;
@@ -7049,11 +7074,11 @@ pub const NativeGenerationPipeline = struct {
     /// Whether a prompt chunk runs as a planned forward over the sequence's
     /// paged KV views (`plannedPrefillChunk`): where its decode steps will be
     /// planned, for chunks whose output is the KV, the last row's logits or
-    /// its greedy token, on Metal. A request with a draft model takes it
+    /// its greedy token (`plannedPrefillRequested`). A request with a draft model takes it
     /// when its rounds are planned (`planned_rounds`): they seed themselves
     /// and read the target's KV through the same views.
     fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest, planned_rounds: bool) bool {
-        if (!self.cb.traits().planned_prefill) return false;
+        if (!plannedPrefillRequested(self.cb.traits(), self.cb.kind(), &self.gpt_config, false)) return false;
         if (!self.plainKvEnabled() or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
         // A recurrent model's slots would advance over a chunk's rerun.
         if (self.gpt_config.family == .qwen3_5 or decode_state.recurrent_state_cache != null) return false;
