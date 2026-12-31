@@ -5122,8 +5122,8 @@ Track post-quantum-only enforcement for each family independently.
 | Initial foreign-key retirement discovery and acknowledgments | Decoder 369 and an enrolled ML-DSA-87 verifier are required before discovery. The worker loads the ML-DSA-87 key and checks any existing pin before requesting a page. The signer checks both keys against the same root incarnation and returns both signatures together. Each request binds the metadata group, root, reporter, cursor and page limit. The worker checks the returned key fingerprint before unlinking or replaying a journal, then countersigns the acknowledgment with the same key. Metadata checks enrollment again at apply. Classical receipts can only confirm work already acknowledged in both indexes. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs require ML-DSA-87 with metadata decoder 340. Hosted foreign-key child provisioning and release require hybrid root receipts and decoder 355 or later. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
-| SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. Once the metadata protocol gate and root enrollment are active, claims, drains and group reports require an ML-DSA-87 boot countersignature. Focused metadata tests reject stripped and spliced signatures and allow a correctly signed claim after a drain. Stripped Debug CLI `ab30f0c7315a` retained enrollment across clean and forced standalone restarts with both legacy and hybrid relation images. A different physical replica root failed to start under that pin. Stripped Debug CLI `27e2ffdaa758` passed three consecutive Raft clean restart cases with separate data and metadata processes. The data process answered an enrollment challenge before proposal, advanced its boot generation and adopted the signed image without changing its physical root or row. A six-process Raft test also verified the pin and signed image on a new metadata leader while the original leader stayed offline through owner restart. Stripped Debug CLI `324cb04d208f` passed all four [enrollment tests](e2e/antfly/test_sql_boot_enrollment.py), including six-process Raft and QuePaxa clusters. After enrollment, each QuePaxa voter advertised registration decoder 341 while ordinary table admission stayed at its previous version. With one metadata voter offline, another verified the pin and signed UNLOGGED image across a clean owner restart. The row and physical root survived. The [protected cluster drill](#encrypted-unlogged-relations) also exercises owner crash reset. Membership replacement and mixed-version rollout remain separate gates. For an unpublished SQL target, repeat cancellation staging and cold retirement lookup verify the detached ML-DSA-87 signature on hybrid images. Cancellation capture and cold lookup recompute the stored plan digest and check the plan ID. The image must come from the same metadata incarnation and cannot postdate cancellation. For the same boot, the instance must match and capture also checks the registered root and reporter. A later boot can still cancel an earlier image. The cold test rejects missing and damaged signatures and permits historical version 1 images after later enrollment. Before superseding an empty-target restore receipt, reservation and cold verification check its plan, origin, previous image, attempt and original enrollment. The same boot must have the same reporter, instance and initialized image digest. A later adoption cannot reuse the original instance, even after intervening boots. The metadata tests reject both inconsistencies with valid hybrid signatures. Invalid evidence leaves the previous attempt intact. [Target images](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig) [Cancellation proof](pkg/antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig) Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
-| Native empty-target restore acceptance | New receipts require an enrolled ML-DSA-87 countersignature from the first restore. The coordinator rejects classical-only replies from older owners. Activate metadata decoder 339 and upgrade owners to capability 4 before restoring. The first verified hybrid receipt makes the requirement durable for that store. Any replacement physical root for the same store must enroll its own verifier before it can acknowledge a restore. Previously admitted receipts retain their format, and hybrid receipts can be reverified against the historical root after rotation. [Restore acceptance](pkg/antfly/src/metadata/native_restore_acceptance.zig) |
+| SQL relation lifecycle and restore authorization | Every SQL boot claim, drain and group report requires an ML-DSA-87 countersignature. Each initialized or adopted image requires its own signed version 2 binding. The [boot decoder](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) enforces the same requirement during replay. [Cancellation](pkg/antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig) and [target image recovery](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig) use the original enrollment. Keep the detached signatures and enrollment history for every retained image. Repeat [enrollment and owner replacement](e2e/antfly/test_sql_boot_enrollment.py) after changing the admission policy. |
+| Native empty-target restore acceptance | Activate metadata decoder 339 and upgrade owners to capability 4 before restoring. The [acceptance receipt](pkg/antfly/src/metadata/native_restore_acceptance.zig) must include an ML-DSA-87 signature. The owner of a replacement physical root must enroll its own verifier. Reopen with the historical verifier for the original root. The released digest-only completion record cannot authorize an empty SQL image. |
 | Managed relational index and foreign-key generation | Enrolled owners countersign index receipts at decoder 371 and native foreign-key generation evidence at decoder 373. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
 | Replication source-apply and acknowledgement | Decoder 372 supports ML-DSA-87 countersignatures over the signed stage and physical acknowledgement commitments. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
 | Managed table-file offers, work requests and acknowledgments | Fresh managed reads, cohort attestations, reservation offers, installation receipts and rotation confirmations require topology protocol 368 or later and an enrolled ML-DSA-87 verifier. Replicas countersign the first request, including checkpoint authority reads. Missing or stale keys stop the operation. The coordinator checks the assigned verifier and metadata rechecks enrollment at commit. Observing an existing installation requires exact agreement with the durable evidence. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
@@ -20305,8 +20305,8 @@ The failure observer checked that no replacement appeared before cleanup.
 Standalone, Raft and QuePaxa SQL boot submissions require an ML-DSA-87
 countersignature on the process action. An accompanying initialized or
 adopted binding also requires its own countersignature. Metadata verifies
-both against enrollment before publication. Retained commands replay under
-the policy at their original log position. Remote native routes select a
+both against enrollment before publication. Ordered replay requires the
+same signatures. Remote native routes select a
 healthy data endpoint using both the captured node and store IDs, even if
 a session issuer shares the node.
 
@@ -20647,17 +20647,21 @@ The live owner returns a signed validation acknowledgment. Standalone
 physical audit signatures have unit coverage only. These local drills
 also leave deployed peer transport to the deployment qualification.
 
-Native SQL relation initialization, empty replacement and adoption use
-[version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)
-when metadata has activated topology version 370, the store reports native
-restore capability 5 and the physical root has enrolled its ML-DSA-87 key.
-Re-enroll roots staged during a rolling upgrade to advance activation.
-The first accepted hybrid binding pins the requirement for that store
-across reporter and physical-root changes. Earlier version 1 receipts keep
-their Ed25519 verification policy. Clean adoption and restore image
-replacement also check the signed predecessor. A version 1 predecessor
-can advance to a hybrid binding. Once a chain reaches version 2, a
-version 1 successor fails even when its Ed25519 signature is valid.
+#### SQL boot and restore receipts
+
+Before initializing, replacing or adopting a native SQL image, activate
+topology version 370, advertise native restore capability 5 and enroll
+the physical root's ML-DSA-87 key. Lost-image settlement requires decoder
+394. All durable SQL images use [version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig).
+Clean adoption and restore image replacement must name the signed
+predecessor. Re-enroll staged roots to advance activation during rollout.
+
+Released plaintext restores retain the [32-byte owner completion digest](pkg/antfly/src/metadata/restore_staging.zig).
+Their records do not include a SQL image acceptance. Classical-only SQL
+boot requests, version 1 image bindings and unsigned empty-image receipts
+from development builds cannot be submitted, replayed or reopened. Finish
+any affected development restore on its original build and export its
+data before switching builds.
 
 The 4 KiB relation lifetime row cannot hold a 4,627-byte ML-DSA signature.
 Metadata stores the raw signature separately under the binding digest.
@@ -20665,10 +20669,9 @@ The signature covers the verifier fingerprint, versioned binding digest
 and Ed25519 signature. Keep these rows and the original root enrollment
 with the metadata. Snapshot replacement and standby replay preserve the
 pins. The [restore terminal](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig)
-checks the historical evidence on cold reads. The focused restore test
-accepts a classical receipt after enrollment and rejects hybrid receipts
-when the original activation row is missing or points to the successor's
-fingerprint, even if the original public key is present. Detached signatures currently
+checks the historical evidence on cold reads. A missing activation row
+or one containing the successor's fingerprint invalidates the receipt,
+even if the original public key is present. Detached signatures currently
 accumulate with binding history. Qualify reclamation and mixed-version
 cluster recovery before depending on bounded retention.
 
@@ -20685,23 +20688,21 @@ the archive test even after its enclosing digest was recomputed.
 
 Terminal restore evidence also binds the image at publication to the
 image recorded before irreversible loss. The signer and creation scope
-must agree. A clean adoption can advance the boot generation and proof
-version. A directly succeeding boot must name the published predecessor.
-The stripped Debug metadata suite reopened classical and hybrid images
-with a successor root enrolled. It rejected a different root's valid
-signature, a changed predecessor and a proof downgrade. The tests use
-durable enrollment records. The [local owner replacement drill](../docs/plans/encryption-follow-up.md#restoring-a-schema-only-unlogged-table)
+must agree. A clean adoption can advance the boot generation. A directly
+succeeding boot must name the published predecessor. Cold reads must reject
+a different root's valid signature, a changed predecessor or a missing
+countersignature after a successor root enrolls. The [local owner replacement drill](../docs/plans/encryption-follow-up.md#restoring-a-schema-only-unlogged-table)
 also checked the retained proof after replacing the native owner and
 restarting every metadata process. [Cancellation checks](../docs/plans/encryption-follow-up.md#cancelling-an-overwrite-at-the-old-owner)
 cover loss of the decision read and loss of the installed fence reply.
 This exercise keeps the metadata voter set fixed.
 
 SQL target retry and directory reads apply the same continuity checks.
-The 82 stripped Debug metadata tests included two hybrid adoptions of a
-cold-reopened classical image. Five independently signed ML-DSA-87
-receipts failed the retry read for an incorrect predecessor, a changed
-descriptor fingerprint, a reused process identity, a conflicting receipt
-for the same boot or a missing adoption. Across nonconsecutive boots
+The [retry fixture](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig)
+reopens a signed image and exercises two adoptions. It requires refusal
+for an incorrect predecessor, a changed descriptor fingerprint, a reused
+process identity, a conflicting receipt for the same boot or a missing
+adoption. Across nonconsecutive boots
 the check compares retained identities, physical pins and versions.
 Overwritten intermediate receipts cannot be reconstructed.
 

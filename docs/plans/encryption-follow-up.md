@@ -80,6 +80,32 @@ for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
 
+### December 31 UTC managed SQL and retirement verification
+
+The merged branch includes `origin/main` through `93b513adb6` in
+`20bb69a995`. This merge changed only the Go sources module. Its
+`go test -p=1 -count=1 ./...` run passed with offline dependencies.
+
+The stripped Debug package from `f51c3d852c` used CLI `330ff341ff1e`
+and library `247cbe1867f7`, with local inference disabled. The six-process
+[managed range test](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed in 916.68 seconds on encrypted APFS. It admitted a 384 KiB plain
+filter, rejected an escaped filter exceeding the wire budget, and
+refused the plain request after revocation. It also checked 256 sparse
+keys, mixed and composite mappings, protected projections and joins,
+leader replacement, public reads after revocation and spill cleanup.
+
+All 2,457 [retirement evidence tests](../../scripts/test_verify_key_retirement_evidence.py)
+passed with that package after `ea7a7f84cc`. The controller now rechecks
+exact directory listings through publication and charges retained paths
+against the memory budget. Coarse timestamps cannot conceal a new
+transfer or a pending archive from this check. The provider fixtures
+use offline inputs.
+
+These results precede the stricter [SQL boot and restore policy](../../zig/ENCRYPTION.md#sql-boot-and-restore-receipts)
+and the grouped standby delivery checks. They do not qualify a hosted
+deployment.
+
 ### December 31 UTC encrypted statement and controller checks
 
 The release checks now cover enrolled schema and index receipts, read
