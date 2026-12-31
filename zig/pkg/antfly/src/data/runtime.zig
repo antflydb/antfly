@@ -40185,24 +40185,37 @@ pub const DataServer = struct {
         self: *DataServer,
         alloc: std.mem.Allocator,
         scope: context_reader_admission.Scope,
+        deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) !context_reader_admission.Pin {
         if (comptime !linked_storage) return error.LeaderUnavailable;
         const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
         const store = raft.host.owned_data_store orelse return error.LeaderUnavailable;
-        const pin = blk: {
-            if (!self.data_raft_mutex.tryLock()) return error.LeaderUnavailable;
-            defer self.data_raft_mutex.unlock();
-            const history = context_reader_admission.History.capture(raft.host.http_host.host, scope.group) orelse return error.LeaderUnavailable;
-            break :blk history.candidate(scope) orelse return error.LeaderUnavailable;
-        };
         const durable = try self.durableDataRaftBatchProtocolVersion(scope.group);
-        var retained = store.committedNormalEntry(scope.group, pin.term, pin.index, context_reader_admission.max_intent_bytes) catch |err| switch (err) {
-            error.NotFound => return error.LeaderUnavailable,
-            else => return err,
-        };
-        defer retained.deinit();
-        if (!try pin.verify(alloc, durable, retained.bytes())) return error.LeaderUnavailable;
-        return pin;
+        var search: context_reader_admission.History.Search = .{};
+        while (self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) {
+            const pin = blk: {
+                if (!self.data_raft_mutex.tryLock()) return error.LeaderUnavailable;
+                defer self.data_raft_mutex.unlock();
+                const history = context_reader_admission.History.capture(raft.host.http_host.host, scope.group) orelse return error.LeaderUnavailable;
+                break :blk history.nextCandidate(scope, &search) orelse return error.LeaderUnavailable;
+            };
+            var retained = store.committedNormalEntry(scope.group, pin.term, pin.index, context_reader_admission.max_intent_bytes) catch |err| switch (err) {
+                error.NotFound => return error.LeaderUnavailable,
+                else => return err,
+            };
+            defer retained.deinit();
+            const bytes = retained.bytes();
+            if (@import("statement_entry.zig").looksLikeEntry(bytes)) {
+                // Use the same admission route as apply. A predecessor covered
+                // by a successor cut is not evidence for the mounted owner.
+                const projected = try store.statementRouteForEntry(alloc, scope.group, pin.term, pin.index, bytes);
+                defer projected.route.deinit();
+                if (projected.predecessor != null) return error.LeaderUnavailable;
+                if (try pin.verify(alloc, durable, bytes, projected.route.value.target())) return pin;
+            } else if (try pin.verify(alloc, durable, bytes, null)) return pin;
+        }
+        return error.LeaderUnavailable;
     }
 
     fn probeArtifactReaders(
@@ -40247,7 +40260,7 @@ pub const DataServer = struct {
             const scope = plan.statement_scope orelse return error.LeaderUnavailable;
             if (!scope.eligible(minimum_version, minimum_effect, affirmative) or
                 !self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
-            const pin = try self.retainedStatementReader(alloc, scope);
+            const pin = try self.retainedStatementReader(alloc, scope, deadline_ns, cancellation);
             if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
             return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = minimum_version, .statement_pin = pin };
         }
