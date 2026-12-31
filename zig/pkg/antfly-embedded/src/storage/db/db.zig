@@ -36578,7 +36578,14 @@ pub const DB = struct {
                 if (self.core.index_manager.vectorBlockCheckpointPending() and !independentSourceRecoveryCancelled(self)) {
                     var lease = self.tryAcquireIndexCatalogReadLease() orelse return false;
                     defer lease.release();
-                    _ = try self.core.index_manager.checkpointVectorBlockWalOnline();
+                    _ = try self.core.index_manager.checkpointVectorBlockWalOnline(.{
+                        .ptr = self,
+                        .is_cancelled_fn = struct {
+                            fn cancelled(raw: *const anyopaque) bool {
+                                return independentSourceRecoveryCancelled(@constCast(raw));
+                            }
+                        }.cancelled,
+                    });
                 }
                 return false;
             },
