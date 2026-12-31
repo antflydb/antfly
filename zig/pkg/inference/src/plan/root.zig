@@ -252,7 +252,7 @@ pub fn runOnceUncaptured(allocator: std.mem.Allocator, backend: ops.ComputeBacke
             Forward.discard(ctx, result);
         }
     };
-    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, false);
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, false, false);
 }
 
 /// `runOnceUncaptured` for one long forward (a prefill of many layers):
@@ -272,7 +272,26 @@ pub fn runOnceStreamed(allocator: std.mem.Allocator, backend: ops.ComputeBackend
             Forward.discard(ctx, result);
         }
     };
-    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, true);
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, true, false);
+}
+
+/// `runOnceStreamed` for a forward whose inputs are tensors the caller made
+/// on `backend` (`Options.adopt_foreign`, named by the order it reads
+/// them): a multimodal prompt's assembled embedding rows. The forward must
+/// not free them; copy one first to consume it.
+pub fn runOnceStreamedAdopting(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const Finish = struct {
+        fn keep(_: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: anytype) !@TypeOf(result) {
+            _ = ctx;
+            _ = forward;
+            return result;
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: anytype) void {
+            _ = forward;
+            Forward.discard(ctx, result);
+        }
+    };
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, true, true);
 }
 
 /// `runDetached` with options the caller chose (from `optionsFor`): a
@@ -331,10 +350,10 @@ pub fn runDetachedReplayable(backend: ops.ComputeBackend, cache: *Cache, plan_ke
 }
 
 fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
-    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true, false);
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true, false, false);
 }
 
-fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool, streamed: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool, streamed: bool, foreign: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     _ = allocator;
     var options = optionsFor(&backend);
     if (!frames and backend.vtable.regions.plan_segment.begin != null) options.frames = false;
@@ -344,6 +363,10 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = true;
     options.regions = regions;
     options.absorb_eval_tensor = streamed;
+    // Inputs a caller made on the wrapped backend, named by the order the
+    // forward reads them, so every request replays one recording.
+    options.adopt_foreign = foreign;
+    options.foreign_by_order = foreign;
     // The resident encoders run here, and their eager forwards take no
     // parallel row kernels: a planned one-text all-MiniLM-L6-v2 request on
     // Metal (15 rows) otherwise took the four-row GEMV and differed from the

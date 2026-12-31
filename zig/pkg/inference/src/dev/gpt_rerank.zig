@@ -108,7 +108,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
             if (input.documents.len == 0 and input.image_documents.len == 0) return error.InvalidArguments;
             std.debug.print("arm={s} input={s}\n", .{ @tagName(arm), path });
             if (input.image_documents.len != 0) {
-                try rerankImages(allocator, io, model, input, common.repeat);
+                try rerankImages(allocator, io, model, input, common.repeat, batch, arm == .planned);
             } else {
                 try rerankTexts(allocator, io, model, input, batch, common.repeat, vary);
             }
@@ -176,9 +176,10 @@ fn rerankTexts(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, i
     std.debug.print("\n", .{});
 }
 
-/// Image documents, scored one at a time through the Qwen3-VL multimodal
-/// reranking pipeline, as the server scores a request's image documents.
-fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, input: Input, repeat: usize) !void {
+/// Image documents, scored through the Qwen3-VL multimodal reranking
+/// pipeline as the server scores a request's image documents: `--batch` to
+/// a forward, ordered by prompt length.
+fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, input: Input, repeat: usize, batch: usize, planned: bool) !void {
     const man = &model.manifest;
     const projector_path = man.gguf_projector_path orelse return error.MissingQwen3VlProjector;
     const gpt_config = session_factory.getGptConfig(model.session) orelse return error.MissingDecoderConfig;
@@ -211,7 +212,14 @@ fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, 
     cb.execution_control = .{ .native_call_policy = .in_process, .io = io };
     var pipeline = try multimodal.Pipeline.init(allocator, &cb, model.tokenizer(), gpt_config, projector_path, .{
         .max_length = @min(man.maxTextSequenceLength(), qwen3vl_reranker.default_max_length),
+        .batch_size = batch,
+        .planned = planned,
     });
+    const documents = try allocator.alloc(multimodal.Document, input.image_documents.len);
+    defer allocator.free(documents);
+    for (documents, contents.items, spans) |*document, content, span| document.* = .{ .content = content, .images = images[span[0]..][0..span[1]] };
+    const results = try allocator.alloc(multimodal.ScoreResult, input.image_documents.len);
+    defer allocator.free(results);
     const scores = try allocator.alloc(f32, input.image_documents.len);
     defer allocator.free(scores);
     var times: std.ArrayListUnmanaged(f64) = .empty;
@@ -220,8 +228,8 @@ fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, 
     for (0..repeat) |pass| {
         const started = std.Io.Clock.awake.now(io);
         tokens = 0;
-        for (contents.items, spans, scores) |content, span, *score| {
-            const result = try pipeline.scoreDocument(input.query, content, images[span[0]..][0..span[1]]);
+        try pipeline.scoreDocuments(input.query, documents, results);
+        for (results, scores) |result, *score| {
             score.* = result.score;
             tokens += result.prompt_tokens;
         }
