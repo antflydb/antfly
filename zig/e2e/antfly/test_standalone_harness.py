@@ -1197,6 +1197,121 @@ def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch
     ) == (8, {81, 82, 83})
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "document",
+        "relational",
+        "replaced",
+        "stale",
+        "no_timeline",
+        "pending",
+        "source_group",
+        "other_groups",
+        "missing_catalog",
+        "missing_placement",
+        "unhealthy",
+    ],
+)
+def test_mixed_restore_requires_reserved_owner_and_every_catalog(monkeypatch, case):
+    source = (7, {71, 72, 73})
+    reserved = (8, {81, 82, 83})
+    snapshots = [
+        _replicated_cluster_snapshot(table_id=8, groups=(81, 82, 83)) for _ in range(3)
+    ]
+    if case == "source_group":
+        reserved = (8, {71, 82, 83})
+    elif case == "other_groups":
+        reserved = (8, {81, 82, 84})
+    elif case == "missing_catalog":
+        snapshots[1] = None
+    elif case == "missing_placement":
+        snapshots[1]["placement_intents"].pop()
+    elif case == "unhealthy":
+        snapshots[2]["merged_group_statuses"][1]["healthy_voter_reports"] = 2
+
+    reads, probes = [], []
+
+    def get(url, *, timeout):
+        assert timeout == (1, 5)
+        reads.append(url)
+        # Gateway one is stale at first publication. The reserved target
+        # can be visible through gateway two before its timeline is ready.
+        table_id = 7 if len(reads) == 1 or case == "stale" else 8
+        body = {"table_id": 9 if case == "replaced" else table_id}
+        if case not in ("no_timeline", "relational"):
+            body["statement_ready"] = len(reads) > 2 and case != "pending"
+        return SimpleNamespace(
+            status_code=200, raise_for_status=lambda: None, json=lambda: body
+        )
+
+    def metadata_snapshots(*, request_timeout_s, annotate_names):
+        assert request_timeout_s == 3 and not annotate_names
+        probes.append(cluster.table_ids["docs"])
+        cluster.last_metadata_snapshots = snapshots
+        return snapshots
+
+    cluster = _topology_cluster(
+        data_api_urls=["http://one", "http://two"],
+        last_metadata_snapshots=[],
+        table_ids={"docs": 7},
+        metadata_snapshots=metadata_snapshots,
+    )
+    for name in ("refresh_table_identity", "fully_replicated_topology"):
+        method = getattr(backups.ThreeByThreeBackupCluster, name)
+        setattr(cluster, name, method.__get__(cluster))
+
+    def wait(probe, *, timeout_s, interval_s):
+        return probe() or probe()
+
+    monkeypatch.setattr(backups, "wait_until", wait)
+
+    def observe():
+        return backups._mixed_restore_topology(
+            cluster,
+            SimpleNamespace(get=get),
+            "docs",
+            source,
+            reserved,
+            document=case != "relational",
+        )
+
+    if case in ("document", "relational"):
+        assert observe() == reserved
+        assert probes == [8]
+        assert len(reads) == (3 if case == "document" else 2)
+    elif case in ("replaced", "no_timeline", "source_group", "other_groups"):
+        with pytest.raises(AssertionError):
+            observe()
+        assert probes == ([8] if case == "other_groups" else [])
+    else:
+        with pytest.raises(pytest.fail.Exception, match="not ready"):
+            observe()
+        assert probes == ([] if case in ("stale", "pending") else [8, 8])
+
+
+def test_restore_topology_diagnostics_are_bounded_and_redacted():
+    secret = "retained://private/path"
+    snapshot = _replicated_cluster_snapshot()
+    snapshot["tables"][0]["name"] = secret
+    snapshot["stores"] = [
+        {"node_id": 4, "endpoint": secret, "group_statuses": [{"group_id": 71}]}
+    ] * 100
+    snapshot["ranges"] *= 100
+    snapshot["merged_group_statuses"][0]["voter_count"] = secret
+    cluster = SimpleNamespace(
+        last_metadata_snapshots=[snapshot] * 100,
+        last_table_identity_observations=[dict(status=200, error=secret)] * 100,
+    )
+    observed = backups._restore_topology_observation(cluster, 7, {71, 72, 73})
+    assert len(observed["public"]) == len(observed["catalogs"]) == 3
+    first = observed["catalogs"][0]
+    assert first["ranges"] == [71, 72, 73]
+    assert first["groups"][0]["voters"] is None
+    assert first["groups"][0]["reporting"] == [4, 4, 4]
+    assert secret not in repr(observed) and len(repr(observed)) < 3000
+
+
 def test_cluster_restore_identity_requires_a_successful_read():
     cluster = _topology_cluster(
         data_api_urls=[f"http://data-{i}/db/v1" for i in range(3)],

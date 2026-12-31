@@ -3492,7 +3492,12 @@ class ThreeByThreeBackupCluster:
         return self.data_backend == "quepaxa"
 
     def refresh_table_identity(
-        self, table_name: str, session: requests.Session | None = None
+        self,
+        table_name: str,
+        session: requests.Session | None = None,
+        *,
+        previous_id: int | None = None,
+        reserved_id: int | None = None,
     ) -> bool:
         # Restore publishes a fresh physical owner behind the logical name.
         # Capture its authoritative public binding before topology convergence.
@@ -3517,7 +3522,19 @@ class ThreeByThreeBackupCluster:
             if response.status_code in (404, 503, 504):
                 continue
             response.raise_for_status()
-            self.table_ids[table_name] = int(response.json()["table_id"])
+            table = response.json()
+            table_id = int(table["table_id"])
+            assert 0 < table_id < 1 << 64
+            observation["table_id"] = table_id
+            if type(table.get("statement_ready")) is bool:
+                observation["statement_ready"] = table["statement_ready"]
+            # A recovering gateway can still name the deleted incarnation.
+            # Never pin that ID or silently switch to an unrelated publication.
+            if table_id == previous_id:
+                continue
+            if reserved_id is not None:
+                assert table_id == reserved_id, "restored table identity changed"
+            self.table_ids[table_name] = table_id
             return True
         return False
 
@@ -3529,6 +3546,7 @@ class ThreeByThreeBackupCluster:
         replica_count: int | None = None,
         node_ids: Iterable[int] | None = None,
         offline_data: tuple[int, ...] = (),
+        physical_only: bool = False,
     ) -> tuple[int, set[int]] | None:
         # Cold-quorum recovery intentionally leaves a minority down.
         # Still require the complete voter roster on every metadata replica.
@@ -3543,7 +3561,13 @@ class ThreeByThreeBackupCluster:
         expected_count = (
             len(expected_node_ids) if replica_count is None else replica_count
         )
-        snapshots = self.metadata_snapshots()
+        if physical_only:
+            assert table_name in self.table_ids
+            snapshots = self.metadata_snapshots(
+                request_timeout_s=3.0, annotate_names=False
+            )
+        else:
+            snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return None
 
@@ -24115,6 +24139,142 @@ def _assert_mixed_restore_result(job):
     assert job["durability_pending_table_count"] == 0, job
 
 
+def _restore_topology_observation(cluster, target_id, groups):
+    """Only numeric identities and readiness gates from the last probe."""
+
+    def number(value):
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+            value = int(value)
+        return value if type(value) is int and 0 <= value < 1 << 64 else None
+
+    def rows(snapshot, key):
+        return (row for row in snapshot.get(key) or () if isinstance(row, dict))
+
+    public = [
+        (
+            number(probe.get("status")),
+            number(probe.get("table_id")),
+            probe.get("statement_ready") is True,
+        )
+        for probe in cluster.last_table_identity_observations[:3]
+    ]
+    catalogs = []
+    for index, snapshot in enumerate(cluster.last_metadata_snapshots[:3]):
+        if snapshot is None:
+            probes = getattr(cluster, "last_metadata_snapshot_observations", [])
+            probe = probes[index] if index < len(probes) else {}
+            error = probe.get("error")
+            catalogs.append(
+                dict(
+                    unavailable=True,
+                    status=error
+                    if error in ("HTTP 502", "HTTP 503", "HTTP 504")
+                    else None,
+                    elapsed_ms=number(probe.get("elapsed_ms")),
+                )
+            )
+            continue
+        metadata = snapshot.get("status") or {}
+        ranges = [
+            number(row.get("group_id"))
+            for row in rows(snapshot, "ranges")
+            if number(row.get("table_id")) == target_id
+        ]
+        placed = {group: set() for group in groups}
+        for intent in rows(snapshot, "placement_intents"):
+            record = intent.get("record")
+            if isinstance(record, dict):
+                group = number(record.get("group_id"))
+                node = number(record.get("local_node_id"))
+                if group in placed and node is not None:
+                    placed[group].add(node)
+        merged = {
+            group: row
+            for row in rows(snapshot, "merged_group_statuses")
+            if (group := number(row.get("group_id"))) in groups
+        }
+        details = []
+        for group in sorted(groups)[:3]:
+            status = merged.get(group, {})
+            reporting = [
+                number(store.get("node_id"))
+                for store in rows(snapshot, "stores")
+                if any(
+                    number(row.get("group_id")) == group
+                    for row in rows(store, "group_statuses")
+                )
+            ]
+            details.append(
+                dict(
+                    group=number(group),
+                    placements=sorted(placed[group])[:3],
+                    reporting=reporting[:3],
+                    leader=status.get("leader_known") is True,
+                    voters=number(status.get("voter_count")),
+                    known=status.get("voter_count_known") is True,
+                    healthy=number(status.get("healthy_voter_reports")),
+                )
+            )
+        catalogs.append(
+            dict(
+                decoder=number(metadata.get("table_topology_protocol_version")),
+                leader=number(metadata.get("metadata_raft_leader_id")),
+                commit=number(metadata.get("metadata_raft_commit_index")),
+                present=any(
+                    number(row.get("table_id")) == target_id
+                    for row in rows(snapshot, "tables")
+                ),
+                ranges=ranges[:3],
+                groups=details,
+            )
+        )
+    return dict(target=number(target_id), public=public, catalogs=catalogs)
+
+
+def _mixed_restore_topology(cluster, session, table, source, reserved, *, document):
+    source_id, source_groups = source
+    expected_id = reserved[0] if reserved else None
+    if reserved:
+        assert expected_id != source_id
+        assert len(reserved[1]) == 3 and reserved[1].isdisjoint(source_groups)
+
+    def discover():
+        if not cluster.refresh_table_identity(
+            table, session, previous_id=source_id, reserved_id=expected_id
+        ):
+            return False
+        if reserved and document:
+            # Current publication promotes a released document plan onto
+            # its statement timeline. Relational definitions have no flag.
+            observed = cluster.last_table_identity_observations[-1]
+            assert "statement_ready" in observed, "missing statement readiness"
+            return observed["statement_ready"]
+        return True
+
+    if not wait_until(discover, timeout_s=30, interval_s=0.25):
+        pytest.fail(
+            "restore binding not ready: "
+            f"{_restore_topology_observation(cluster, expected_id, set())}"
+        )
+    target_id = cluster.table_ids[table]
+    current = wait_until(
+        lambda: cluster.fully_replicated_topology(table, physical_only=True),
+        timeout_s=90,
+        interval_s=0.5,
+    )
+    if current is None:
+        groups = reserved[1] if reserved else set()
+        pytest.fail(
+            "restore topology not ready: "
+            f"{_restore_topology_observation(cluster, target_id, groups)}"
+        )
+    assert current[0] == target_id != source_id
+    assert current[1].isdisjoint(source_groups)
+    if reserved:
+        assert current == reserved
+    return current
+
+
 def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
     if upgrade_to:
         assert cluster.backend == "raft" and cluster.catalog_incarnation
@@ -24540,20 +24700,17 @@ def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
         if upgrade_to:
             _assert_restore_continuity(recovered, completed, pending=False)
         for table in tables:
-            assert wait_until(
-                lambda table=table: cluster.refresh_table_identity(table), timeout_s=30
-            )
-            current = wait_until(
-                lambda table=table: cluster.fully_replicated_topology(table),
-                timeout_s=90,
-                interval_s=0.5,
-            )
-            assert current is not None and current[1].isdisjoint(
-                source_topologies[table][1]
+            source = source_topologies[table]
+            reserved = released_plan["targets"][source[0]][:2] if upgrade_to else None
+            current = _mixed_restore_topology(
+                cluster,
+                session,
+                table,
+                source,
+                reserved,
+                document=table == document_table,
             )
             if upgrade_to:
-                source_id = source_topologies[table][0]
-                assert current == released_plan["targets"][source_id][:2]
                 rows = documents if table == document_table else relational_rows
                 _assert_group_local_rows(cluster, current, rows)
 
