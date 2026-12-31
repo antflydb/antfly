@@ -270,11 +270,21 @@ test "QuePaxa slot admission distinguishes sealed history from live placement ac
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
     test "QuePaxa inherited statement replay requires the verified successor log and ends before mount" {
+        try replayInheritedStatement(false);
+    }
+
+    test "QuePaxa inherited statement replay binds a replaced voter ordinal to its certified installation" {
+        try replayInheritedStatement(true);
+    }
+
+    fn replayInheritedStatement(comptime replace_selected: bool) !void {
         const a = std.testing.allocator;
         const io = std.testing.io;
         const Log = qp.ReplicaLog(1, wal.WAL);
         const local = @import("antfly_local_sources");
         const command = @import("statement_entry.zig");
+        const route_codec = @import("statement_route.zig");
+        const activation = @import("../metadata/storage/statement_activation.zig");
         const realm: [32]u8 = @splat('a');
         const fence: metadata.CatalogRouteFence = .{
             .metadata_group_id = 1,
@@ -290,8 +300,29 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
             .fence = &fence,
             .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
         };
-        const close = try command.encode(a, target, .{ .close = local.storage_statement_timeline.Time.tick(10) }, null);
-        defer a.free(close);
+        const prior = try activation.QuePaxaConfig.init(1, 91, &.{1});
+        const intent = activation.Intent{
+            .metadata_group = 1,
+            .incarnation = realm,
+            .table = 1,
+            .generation = 2,
+            .definition = @splat(3),
+            .baseline = 10,
+            .ranges = &.{.{
+                .group = 83,
+                .shard = 2,
+                .range = 3,
+                .bounds = @splat(11),
+                .primary_root = 41,
+                .placement = .{ .node = 1, .store = 1, .replica = 1, .version = 9, .root = 16 },
+                .quepaxa = prior,
+            }},
+        };
+        const payload = if (replace_selected)
+            try route_codec.encodeInstall(a, intent, try intent.digest(a), target, 0)
+        else
+            try command.encode(a, target, .{ .close = local.storage_statement_timeline.Time.tick(10) }, null);
+        defer a.free(payload);
         const different = try command.encode(a, target, .{ .close = local.storage_statement_timeline.Time.tick(11) }, null);
         defer a.free(different);
         var dir = std.testing.tmpDir(.{});
@@ -317,7 +348,7 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         };
         var rng = std.Random.DefaultPrng.init(83);
         const plan: [32]u8 = @splat(47);
-        try std.testing.expectEqual(1, try peer.submit(82, close, rng.random(), 32));
+        try std.testing.expectEqual(1, try peer.submit(82, payload, rng.random(), 32));
         const last = try peer.reconfigurePlanned(&.{2}, plan, rng.random(), 32);
         const cut: qp.membership.Anchor = .{ .index = last, .hash = try old.prefixHash(last) };
         var journal = try wal.WAL.open(new_path.ptr, wal.WalOptions{ .backend = .lsm });
@@ -337,12 +368,24 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
             .configuration = 2,
             .statement_config = try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(2, 91, &.{2}),
             .member = .{ .node = 2, .store = 2, .replica = 1, .version = 2, .root = 17 },
+            .predecessor_history = if (replace_selected) .{
+                .log = &voter.log,
+                .epochAt = Replica(1).inheritedEpoch,
+                .seal = last,
+                .predecessor = prior,
+                .slot = .{
+                    .ordinal = 1,
+                    .before = .{ .node_id = 1, .store_id = 1, .root_incarnation = 16, .root_public_key = @splat(1) },
+                    .after = .{ .node_id = 2, .store_id = 2, .root_incarnation = 17, .root_public_key = @splat(2) },
+                },
+            } else null,
         };
         const Sink = struct {
             binding: *TableApply.CheckpointBinding,
             route: metadata.CatalogRouteFence,
             other: []u8,
             index: u64 = 0,
+            borrowed_slot: ?activation.InheritedSlot = null,
 
             pub fn appliedIndex(self: *@This(), _: u64) !u64 {
                 return self.index;
@@ -356,7 +399,8 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
                 const entry = committedEntry(decided);
                 if (decided.disposition == .execute) {
                     try std.testing.expectEqual(1, entry.term);
-                    try self.binding.requireStatementReplay(83, entry, self.route);
+                    const checked = try self.binding.requireStatementReplay(83, entry, self.route);
+                    try std.testing.expectEqual(replace_selected, checked != null);
                     var wrong = entry;
                     wrong.data = self.other;
                     try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, wrong, self.route));
@@ -372,6 +416,13 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
                     const other_binding = self.binding.*;
                     try std.testing.expectError(error.InvalidTimelineOwner, other_binding.requireStatementReplay(83, entry, self.route));
                     try std.testing.expectError(error.InvalidTimelineOwner, self.binding.placementFor(83, entry.term, self.route));
+                    if (checked) |verified| {
+                        try std.testing.expectError(error.InvalidTimelinePosition, verified.decodeInstallation(std.testing.allocator, .{ .term = entry.term, .index = entry.index + 1 }));
+                        const install = try verified.decodeInstallation(std.testing.allocator, .{ .term = entry.term, .index = entry.index });
+                        defer install.deinit();
+                        try checkReplacedInstallation(self.binding, &install);
+                        self.borrowed_slot = install.inherited_slot.?;
+                    }
                 }
                 self.index = entry.index;
             }
@@ -383,11 +434,14 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         try std.testing.expectError(error.ApplyBudgetExhausted, voter.replayInherited(&sink, io, cut, 1, .{}));
         try std.testing.expectEqual(1, sink.index);
         try std.testing.expect(sink.binding.inherited == null);
+        if (sink.borrowed_slot) |slot| {
+            try std.testing.expectError(error.InvalidTimelineOwner, slot.require(slot.ptr, intent, slot.original, sink.binding.member, slot.position));
+        }
         try voter.replayInherited(&sink, io, cut, 1, .{});
         try std.testing.expectEqual(last, sink.index);
         try std.testing.expect(sink.binding.inherited == null);
-        try std.testing.expectError(error.InvalidTimelineOwner, sink.binding.requireStatementReplay(83, .{ .term = 1, .index = 1, .data = close }, fence));
-        try sink.binding.requireStatementReplay(83, .{ .term = 2, .index = last + 1, .data = different }, fence);
+        try std.testing.expectError(error.InvalidTimelineOwner, sink.binding.requireStatementReplay(83, .{ .term = 1, .index = 1, .data = payload }, fence));
+        try std.testing.expect(try sink.binding.requireStatementReplay(83, .{ .term = 2, .index = last + 1, .data = different }, fence) == null);
 
         // A second replacement may finish before the first mounted owner gets
         // to submit a work claim. Only the two certified control slots can be
@@ -419,6 +473,85 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         try std.testing.expect(!second.immediatelyPrecedesHandoffs(2, 1));
         try std.testing.expect(!second.immediatelyPrecedesHandoffs(3, terminal));
         try std.testing.expect(!second.immediatelyPrecedesHandoffs(0, 0));
+    }
+
+    fn checkReplacedInstallation(binding: *TableApply.CheckpointBinding, install: *const @import("statement_route.zig").Installation) !void {
+        const t = std.testing;
+        const visibility = @import("antfly_local_sources").storage_db_apply_receipts.visibility;
+        const Owner = struct {
+            table: []const u8 = "docs",
+            group: u64 = 83,
+            binding: visibility.Binding = .{ .root = 42, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+            applied: ?visibility.Entry = null,
+
+            pub fn replayHead(_: *@This(), _: [16]u8, _: [32]u8) anyerror!?visibility.Progress {
+                return null;
+            }
+
+            pub fn applyOrderedTimelineBaseline(self: *@This(), entry: visibility.Entry, instant: @FieldType(visibility.Progress, "closed"), _: [32]u8) !visibility.InstalledBaseline {
+                self.applied = entry;
+                return .{ .binding = self.binding, .progress = .{
+                    .owner = entry.owner,
+                    .position = .{ .term = entry.term, .index = entry.index },
+                    .last = instant,
+                    .closed = instant,
+                } };
+            }
+
+            pub fn applyOrderedTimelineSuccessor(_: *@This(), _: visibility.Entry, _: [32]u8, _: []const visibility.Progress, _: visibility.Receiver) !visibility.InstalledBaseline {
+                return error.UnexpectedSuccessor;
+            }
+        };
+        var owner: Owner = .{};
+        const member = binding.member;
+        const selected = install.intent.ranges[0];
+        const prior = selected.quepaxa.?;
+        const slot = install.inherited_slot orelse return error.MissingInheritedSlot;
+        // Neither an unsigned placement substitution nor a live request
+        // can use the older membership. Raft has no such replay authority.
+        var ordinary = install.*;
+        ordinary.inherited_slot = null;
+        try t.expectError(error.InvalidTimelineOwner, ordinary.replayOrderedReplica(t.allocator, member, &owner, prior));
+        try t.expectError(error.InvalidTimelineOwner, install.replayReplica(t.allocator, member, &owner));
+        try t.expectError(error.InvalidTimelineOwner, install.replayOrderedReplica(t.allocator, member, &owner, binding.statement_config));
+        try t.expectError(error.InvalidTimelineOwner, install.intent.mountedRange(83, member, owner.binding.root, prior));
+        for (0..5) |i| {
+            var alias = member;
+            switch (i) {
+                0 => alias.node = selected.placement.node,
+                1 => alias.store = selected.placement.store,
+                2 => alias.root = selected.placement.root,
+                3 => alias.replica += 1,
+                else => alias.version += 1,
+            }
+            try t.expectError(error.InvalidTimelineOwner, install.replayOrderedReplica(t.allocator, alias, &owner, prior));
+        }
+        owner.binding.root = selected.primary_root;
+        try t.expectError(error.InvalidTimelineOwner, install.replayOrderedReplica(t.allocator, member, &owner, prior));
+        owner.binding.root = 42;
+        var wrong = selected;
+        wrong.group += 1;
+        try t.expectError(error.InvalidTimelineOwner, slot.require(slot.ptr, install.intent, wrong, member, slot.position));
+        try t.expectError(error.InvalidTimelineOwner, slot.require(slot.ptr, install.intent, selected, member, .{ .term = 2, .index = 1 }));
+        try t.expectError(error.InvalidTimelineOwner, slot.require(slot.ptr, install.intent, selected, member, .{ .term = 1, .index = 2 }));
+        var foreign = install.*;
+        foreign.intent.incarnation[0] ^= 1;
+        try t.expectError(error.InvalidTimelineOwner, foreign.replayOrderedReplica(t.allocator, member, &owner, prior));
+        const history = binding.predecessor_history;
+        binding.predecessor_history.?.slot.?.before.root_incarnation += 1;
+        try t.expectError(error.InvalidTimelineOwner, install.replayOrderedReplica(t.allocator, member, &owner, prior));
+        binding.predecessor_history = history;
+        binding.predecessor_history.?.slot = null;
+        try t.expectError(error.InvalidTimelineOwner, install.replayOrderedReplica(t.allocator, member, &owner, prior));
+        binding.predecessor_history = history;
+        try t.expect(owner.applied == null);
+        // A new store's lower placement version never advances or borrows
+        // the departed owner's primary domain.
+        try install.replayOrderedReplica(t.allocator, member, &owner, prior);
+        try t.expectEqual(slot.position.term, owner.applied.?.term);
+        try t.expectEqual(slot.position.index, owner.applied.?.index);
+        try t.expectEqual(owner.binding.domain().?, owner.applied.?.owner.incarnation);
+        try t.expectEqual((try install.intent.timeline()).lineage, owner.applied.?.owner.lineage);
     }
 };
 comptime {
@@ -1590,6 +1723,11 @@ pub fn Replica(comptime voters: usize) type {
                         .epochAt = inheritedEpoch,
                         .seal = input.cut.index,
                         .predecessor = try Config.init(input.plan.predecessor_epoch, config.application, &nodes),
+                        .slot = .{
+                            .ordinal = record.replica_id,
+                            .before = input.plan.predecessor[@intCast(record.replica_id - 1)],
+                            .after = input.plan.successor[@intCast(record.replica_id - 1)],
+                        },
                     };
                 } else null,
                 .member = .{ .node = local.node_id, .store = local.store_id, .replica = record.replica_id, .version = record.metadata_version, .root = local.root_incarnation },

@@ -2889,7 +2889,7 @@ pub const RaftTableApplyStateMachine = struct {
             .quepaxa => |binding| binding orelse return error.InvalidTimelineOwner,
         };
         stage = .replay;
-        if (checkpoint) |mounted| try mounted.requireStatementReplay(group_id, entry, record.value.fence);
+        const inherited_install = if (checkpoint) |mounted| try mounted.requireStatementReplay(group_id, entry, record.value.fence) else null;
         if (projected_entry.predecessor) |prior| {
             stage = .predecessor;
             try owner.verifyStatementPredecessor(self.alloc, &record.value, prior);
@@ -2898,7 +2898,10 @@ pub const RaftTableApplyStateMachine = struct {
         const control = @import("statement_route.zig");
         if (control.changesRoute(entry.data)) {
             stage = .route;
-            const install = try control.decodeInstall(self.alloc, group_id, record.value.installed, entry.data);
+            const install = if (inherited_install) |verified|
+                try verified.decodeInstallation(self.alloc, record.value.installed)
+            else
+                try control.decodeInstall(self.alloc, group_id, record.value.installed, entry.data);
             defer install.deinit();
             const expected = try install.record.encode(self.alloc, group_id);
             defer self.alloc.free(expected);
@@ -3697,6 +3700,8 @@ pub const RaftTableApplyStateMachine = struct {
         predecessor_history: ?Inherited = null,
 
         const Activation = @import("../metadata/storage/statement_activation.zig");
+        const Member = @import("../metadata/initial_placement.zig").Genesis.Member;
+        const Position = @import("antfly_local_sources").storage_db_apply_receipts.OrderedApplyReceipt;
 
         // A successor replays the original slot epochs. This proof is
         // private to ordered apply. placementFor still requires the live
@@ -3706,7 +3711,65 @@ pub const RaftTableApplyStateMachine = struct {
             epochAt: *const fn (*const anyopaque, u64) anyerror!u64,
             seal: u64,
             predecessor: Activation.QuePaxaConfig,
+            slot: ?struct {
+                ordinal: u64,
+                before: Member,
+                after: Member,
+            } = null,
         };
+
+        // Placement versions belong to one physical store. An incoming
+        // voter can reuse an ordinal, but only while replaying an exact
+        // installation from the sealed predecessor WAL. Never give live
+        // requests or signing paths this capability.
+        const VerifiedInstallation = struct {
+            binding: *const CheckpointBinding,
+            entry: raft_engine.core.Entry,
+
+            pub fn decodeInstallation(self: @This(), a: std.mem.Allocator, position: Position) !@import("statement_route.zig").Installation {
+                const binding = self.binding;
+                if (binding.inherited == null or binding.predecessor_history == null) return error.InvalidTimelineOwner;
+                if (position.term != self.entry.term or position.index != self.entry.index) return error.InvalidTimelinePosition;
+                var install = try @import("statement_route.zig").decodeInstall(a, binding.group, position, self.entry.data);
+                errdefer install.deinit();
+                try binding.requireScope(binding.group, install.record.fence);
+                for (install.intent.ranges) |selected| {
+                    if (selected.group != binding.group) continue;
+                    const previous = selected.placement;
+                    if (previous.replica != binding.member.replica or
+                        (previous.node == binding.member.node and previous.store == binding.member.store)) break;
+                    try requireInheritedSlot(binding, install.intent, selected, binding.member, position);
+                    install.inherited_slot = .{ .ptr = binding, .original = selected, .position = position, .require = requireInheritedSlot };
+                    break;
+                }
+                return install;
+            }
+        };
+
+        fn requireInheritedSlot(ptr: *const anyopaque, intent: Activation.Intent, selected: Activation.Range, member: antfly.raft.ReadSafetyBarrier.Placement, position: Position) !void {
+            const binding: *const CheckpointBinding = @ptrCast(@alignCast(ptr));
+            const history = binding.predecessor_history orelse return error.InvalidTimelineOwner;
+            const slot = history.slot orelse return error.InvalidTimelineOwner;
+            const active = binding.statement_config orelse return error.InvalidTimelineOwner;
+            const original = selected.quepaxa orelse return error.InvalidTimelineOwner;
+            const previous = selected.placement;
+            if (binding.inherited == null or binding.group != selected.group or !std.meta.eql(binding.member, member) or
+                binding.table != intent.table or binding.metadata_group != intent.metadata_group or !std.meta.eql(binding.incarnation, intent.incarnation) or
+                member.replica != slot.ordinal or previous.replica != slot.ordinal or
+                member.node != slot.after.node_id or member.store != slot.after.store_id or member.root != slot.after.root_incarnation or
+                member.node == previous.node or member.store == previous.store or member.root == previous.root or
+                active.epoch != binding.configuration or active.epoch < 2 or history.predecessor.epoch != active.epoch - 1 or
+                active.application != history.predecessor.application or active.application != original.application or
+                original.epoch != position.term or position.index >= history.seal) return error.InvalidTimelineOwner;
+            try binding.requireReplayPosition(position.term, position.index);
+            // For older epochs the verified command and original WAL
+            // position carry the earlier placement. The immediate plan
+            // can independently corroborate its own predecessor only.
+            if (original.epoch == history.predecessor.epoch and
+                (!std.meta.eql(original, history.predecessor) or
+                    previous.node != slot.before.node_id or previous.store != slot.before.store_id or previous.root != slot.before.root_incarnation))
+                return error.InvalidTimelineOwner;
+        }
 
         pub fn requireReplayPosition(binding: *const @This(), epoch: u64, index: u64) !void {
             if (epoch == 0 or index == 0) return error.InvalidTimelinePosition;
@@ -3750,21 +3813,23 @@ pub const RaftTableApplyStateMachine = struct {
             return binding.member;
         }
 
-        pub fn requireStatementReplay(binding: *const @This(), group: u64, entry: raft_engine.core.Entry, fence: antfly.metadata_api.CatalogRouteFence) !void {
+        pub fn requireStatementReplay(binding: *const @This(), group: u64, entry: raft_engine.core.Entry, fence: antfly.metadata_api.CatalogRouteFence) !?VerifiedInstallation {
             try binding.requireScope(group, fence);
             const inherited = binding.inherited orelse {
                 if (entry.term != binding.configuration or entry.index == 0) return error.InvalidTimelineOwner;
-                return;
+                return null;
             };
             if (entry.term == 0 or entry.term >= binding.configuration or entry.index == 0 or entry.entry_type != .normal)
                 return error.InvalidTimelineOwner;
             // A historical installation needs the exact configuration from
             // the certified handoff as well as the original command bytes.
             if (binding.predecessor_history != null) try binding.requireReplayPosition(entry.term, entry.index);
-            if (@import("statement_route.zig").changesRoute(entry.data)) {
+            const changes_route = @import("statement_route.zig").changesRoute(entry.data);
+            if (changes_route) {
                 if (binding.predecessor_history == null) return error.InvalidTimelineOwner;
             } else if (!@import("statement_entry.zig").looksLikeEntry(entry.data)) return error.InvalidTimelineOwner;
             try inherited.require(inherited.ptr, binding, entry.term, entry.index, entry.data);
+            return if (changes_route) .{ .binding = binding, .entry = entry } else null;
         }
 
         pub fn stateMachine(binding: *@This()) raft_engine.runtime.storage_iface.StateMachine {
