@@ -9056,7 +9056,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        // Q8_0 rows are checked against the weight's dtype below.
+        // Q8_0 rows are checked against the weight's dtype below; the packed
+        // format, row slices and input segments are CUDA's.
+        if (request.weight_format == .bf16_packed) return null;
+        if (request.weight_first_row != 0 or request.segment_second != null or request.segment_third != null) return null;
         if (request.softcap > 0 and !request.f32_output) return null;
         if (request.f32_output and request.activation != .none) return null;
         const input = metalTensorOf(request.input) orelse return null;

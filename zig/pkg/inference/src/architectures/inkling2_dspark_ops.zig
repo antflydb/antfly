@@ -289,6 +289,8 @@ pub const Draft = struct {
             // A Q8_0 head is only a weight operand: project `hidden_out^T`
             // by it (`[rank, padded]`) and transpose its rows on the host.
             .q8_0 => try foldThroughWeight(cb, allocator, latent_weight, self.unembed, padded),
+            // The head is never packed (`inkling2.Model.unembed_format`).
+            .bf16_packed => return error.UnsupportedInkling2Checkpoint,
         });
         self.fold_bias = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = latent_bias, .weight = self.unembed, .weight_format = self.unembed_format, .rows = 1, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation);
 

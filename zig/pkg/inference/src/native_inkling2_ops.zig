@@ -550,9 +550,9 @@ const Generated = struct {
 /// choose from them even where the backend has a greedy head (the off arm).
 var logits_head = false;
 
-/// `--attention-format <bf16|q8_0>`: how the attention projections are
+/// `--attention-format <bf16_packed|bf16|q8_0>`: how the attention projections are
 /// stored (`inkling2.Model.LoadOptions.attention_format`).
-var attention_format: ops.DenseWeightFormat = .bf16;
+var attention_format: ops.DenseWeightFormat = .bf16_packed;
 
 /// `--gguf <dir>`: the decoder's weights come from the GGUF in `<dir>`
 /// (`inkling2.Model.loadGguf`); `--model` still supplies the tokenizer and
