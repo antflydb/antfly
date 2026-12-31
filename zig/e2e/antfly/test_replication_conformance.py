@@ -179,26 +179,76 @@ def _public_group(session, api_url, table):
     return int(group)
 
 
-def _promote_applied_standby(cluster, table):
-    primary, standby = cluster.primary, cluster.standby
-    lsn = ha._primary_lsn(cluster)
-    ha._wait_for_standby_applied(cluster, lsn)
-    ha._wait_for_primary_slot_applied(cluster, "standby-a", lsn)
-    gate = primary.admin_post(
+def _assert_remote_apply(cluster, lsn):
+    ha._wait_for_primary_slot_applied(cluster, cluster.standby.node_id, lsn)
+    policy = ha._sync_policy("remote_apply", standby_name=cluster.standby.node_id)
+    gate = cluster.primary.admin_post(
         "/commit/check",
-        {"target_lsn": lsn, "sync_policy": ha._sync_policy("remote_apply")},
+        {"target_lsn": lsn, "sync_policy": policy},
     )["gate"]
     assert gate["action"] == "acknowledge", gate
-    assert gate["durability"]["mode"] == "remote_apply"
-    assert gate["durability"]["progress_lsn"] >= lsn
+    durability = gate["durability"]
+    assert gate["target_lsn"] == durability["target_lsn"] == lsn
+    assert durability["status"] == "satisfied" and durability["mode"] == "remote_apply"
+    assert durability["satisfied_count"] == durability["required_count"] == 1
+    assert durability["progress_lsn"] >= lsn
+
+
+def _assert_promotion_fence(record, request):
+    parent = request["identity"]
+    assert record["identity"] == {
+        **parent,
+        "timeline_id": request["new_timeline_id"],
+        "epoch": request["new_epoch"],
+    }
+    assert record["parent_timeline_id"] == parent["timeline_id"]
+    assert record["parent_epoch"] == parent["epoch"]
+    for field in (
+        "old_primary_id",
+        "promoted_node_id",
+        "generation",
+        "new_timeline_id",
+        "new_epoch",
+        "required_lsn",
+        "observed_lsn",
+    ):
+        assert record[field] == request[field], field
+    assert record["forced"] is False and record["token"]
+
+
+def _promote_applied_standby(cluster, table, *, acknowledged_lsn=0):
+    primary, standby = cluster.primary, cluster.standby
+    lsn = ha._primary_lsn(cluster)
+    assert lsn >= acknowledged_lsn
+    ha._wait_for_standby_applied(cluster, lsn)
+    _assert_remote_apply(cluster, lsn)
     standby.restart()
     ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
     fence = ha._promotion_fence_request(cluster, lsn)
-    primary.admin_post("/fence", fence)
-    standby.admin_post("/fence", fence)
-    promotion = standby.admin_post("/promotion/current-fence", {})["promotion"]
+    # Primary fence acquisition serializes with WAL append and acknowledgement.
+    # A delayed write during restart can advance the tail beyond our observation.
+    receipt = primary.admin_post("/fence", fence)["receipt"]
+    tail = receipt["required_lsn"]
+    assert tail >= lsn and tail == ha._primary_lsn(cluster)
+    fence = ha._promotion_fence_request(cluster, tail)
+    _assert_promotion_fence(receipt, fence)
+    ha._wait_for_standby_applied(cluster, tail)
+    _assert_remote_apply(cluster, tail)
+    assert standby.admin_post("/fence", fence)["receipt"] == receipt
+    result = standby.admin_post("/promotion/current-fence", {})
+    assert result["fence_generation"] == receipt["generation"]
+    assert result["fence_token"] == receipt["token"] and result["forced"] is False
+    assessment = result["assessment"]
+    assert assessment["required_lsn"] == tail
+    assert assessment["received_lsn"] == assessment["applied_lsn"] == tail
+    assert assessment["fencing_confirmed"] is True and assessment["safe"] is True
+    assert assessment["force"] is False and assessment["data_loss_possible"] is False
+    promotion = result["promotion"]
+    assert promotion["node_id"] == standby.node_id
+    assert promotion["old_identity"] == fence["identity"]
+    assert promotion["new_identity"] == receipt["identity"]
     assert promotion["forced"] is False and promotion["data_loss_possible"] is False
-    assert promotion["switch_lsn"] == lsn + 1
+    assert promotion["switch_lsn"] == tail + 1
     ha._wait_for_promoted_primary_missing_lookup(cluster, table, "absent")
     rejected = primary.admin_post(
         "/write/check", {"role": "primary", "expected_identity": ha._identity(cluster)}
@@ -1010,20 +1060,7 @@ def _restart_promoted_receipt(
     def check_receipt(held):
         assert held["held"] is True
         record = held["receipt"]
-        assert record["identity"] == promoted
-        assert record["parent_timeline_id"] == parent["timeline_id"]
-        assert record["parent_epoch"] == parent["epoch"]
-        for field in (
-            "old_primary_id",
-            "promoted_node_id",
-            "generation",
-            "new_timeline_id",
-            "new_epoch",
-            "required_lsn",
-            "observed_lsn",
-        ):
-            assert record[field] == request[field]
-        assert record["forced"] is False and record["token"]
+        _assert_promotion_fence(record, request)
         return ha._canonical_json_sha256(record)
 
     distributed._assert_archive_device(
