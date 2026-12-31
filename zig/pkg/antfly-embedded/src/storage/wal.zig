@@ -2709,6 +2709,74 @@ test "wal modeled storage survives crash before close after acknowledged append"
     try std.testing.expectEqualStrings("committed-before-crash", entries[0].data);
 }
 
+test "wal modeled power loss preserves compacted payloads, cursor and retry identities together" {
+    var runtime = storage_sim.Runtime.init(std.testing.allocator);
+    defer runtime.deinit();
+    var device = storage_sim.ModeledDevice.init(std.testing.allocator);
+    defer device.deinit();
+    const path = "/wal-compacted-power-loss";
+    const options: WalOptions = .{
+        .storage = device.storage(),
+        .clock = runtime.clock(),
+        .commit_scheduler = runtime.completionScheduler(),
+        .model_commit_backend_completions = true,
+    };
+    const count = 96;
+    {
+        var wal = try WAL.open(path, options);
+        defer wal.abandonAfterCrash();
+        for (1..count + 1) |lsn| {
+            const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
+            const ack = try wal.appendIdempotent(&key, &key, &key);
+            try std.testing.expect(ack.appended);
+            try std.testing.expectEqual(lsn, ack.lsn);
+        }
+        try std.testing.expect(wal.store_owner.lsm.backend.snapshotWriteStats().compactions > 0);
+        try wal.truncate(count / 2);
+        device.injectSyncFailure();
+        try std.testing.expectError(error.InjectedSyncFault, wal.appendIdempotent("last", "digest", "pending"));
+        try device.device().crash();
+    }
+
+    // The failed sync may have published its entire transaction or none
+    // of it. Check the physical payload before resolving the original key.
+    {
+        var wal = try WAL.open(path, options);
+        defer wal.abandonAfterCrash();
+        const pending = try wal.readAt(std.testing.allocator, count + 1);
+        if (pending) |entry| {
+            defer std.testing.allocator.free(entry.data);
+            try std.testing.expectEqualStrings("pending", entry.data);
+        }
+        try std.testing.expectEqual(@as(u64, count + 1) + @intFromBool(pending != null), wal.nextLsn());
+        const result = try wal.appendIdempotent("last", "digest", "pending");
+        try std.testing.expectEqual(pending == null, result.appended);
+        try std.testing.expectEqual(count + 1, result.lsn);
+        try device.device().crash();
+    }
+    var recovered = try WAL.open(path, options);
+    defer recovered.close();
+    for (1..count + 1) |lsn| {
+        const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
+        const retry = try recovered.appendIdempotent(&key, &key, &key);
+        try std.testing.expect(!retry.appended);
+        try std.testing.expectEqual(lsn, retry.lsn);
+        const entry = try recovered.readAt(std.testing.allocator, lsn);
+        if (entry) |item| {
+            defer std.testing.allocator.free(item.data);
+            try std.testing.expectEqualSlices(u8, &key, item.data);
+        }
+        try std.testing.expectEqual(lsn > count / 2, entry != null);
+    }
+    const last = try recovered.appendIdempotent("last", "digest", "pending");
+    try std.testing.expect(!last.appended);
+    try std.testing.expectEqual(count + 1, last.lsn);
+    try std.testing.expectEqual(count + 2, recovered.nextLsn());
+    const entry = (try recovered.readAt(std.testing.allocator, last.lsn)).?;
+    defer std.testing.allocator.free(entry.data);
+    try std.testing.expectEqualStrings("pending", entry.data);
+}
+
 test "wal modeled storage preserves acknowledged append across segment rotation crash" {
     var runtime = storage_sim.Runtime.init(std.testing.allocator);
     defer runtime.deinit();
