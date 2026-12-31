@@ -67,6 +67,7 @@ from .operations import Step, require
 from .operation_observer import Observer, plan_digest
 from .operation_observer import SAMPLE_NS as _SAMPLE_NS, mailbox as _mailbox  # noqa: F401
 from .quepaxa import DataProgress, Shard, applied_checkpoint
+from .quepaxa_journals import live_checkpoint
 from .rolling import group_quorums
 from .replica_directories import data_auth_path
 
@@ -182,6 +183,7 @@ def capture_voters(
     group_quorums(dict(groups=groups), set(processes["data"]))
     roots = {}
     checkpoints = {}
+    selections = {}
     if epochs is None:
         epochs = {group: 1 for group in groups} if backend == "quepaxa" else {}
     for node in cluster.data_node_ids:
@@ -192,10 +194,12 @@ def capture_voters(
             for group, config in groups.items():
                 if str(node) in config["voters"]:
                     wal = path / Shard.wal_path(int(group), node, epochs[group])
-                    cursor = wal.parent / "quepaxa-applied.v1"
-                    rows[group] = read_bytes(pin_file(cursor), limit=132).hex()
+                    rows[group] = live_checkpoint(
+                        wal.parent, int(group), selections
+                    ).hex()
             checkpoints[str(node)] = rows
 
+    operation_control.check()
     cancelled = cancelled_authority() if cancelled_authority else None
     snapshots = cluster.metadata_snapshots(
         request_timeout_s=operation_control.request_timeout(timeout),
@@ -249,6 +253,7 @@ def capture_voters(
         catalog = [r["metadata_raft_applied_index"] for r in statuses]
     else:
         require(callable(quepaxa_samples), "missing QuePaxa catalog observer")
+        operation_control.check()
         catalog = list(
             roster.quepaxa_catalog_cut(
                 quepaxa_samples(cluster, incarnation),
@@ -256,6 +261,11 @@ def capture_voters(
                 incarnation,
                 generation,
             )
+        )
+        operation_control.check()
+        require(
+            current_generations(selections.items()),
+            "changed QuePaxa checkpoint generation during observation",
         )
     require(
         _processes(cluster, offline) == processes, "voter changed during observation"

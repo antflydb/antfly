@@ -27,6 +27,7 @@ from recovery.quepaxa_journals import (
     TRANSFER_NAMES,
     check_result_journals,
     confirmed_learner_progress,
+    live_checkpoint,
     require_transfer_coverage,
     resolve_generation,
     transfer_member,
@@ -259,6 +260,9 @@ def test_selected_snapshot_may_precede_committed_cut(voter, magic):
     ],
 )
 def test_invalid_generation_never_reverts_to_original(voter, fault, monkeypatch):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    write_results(voter, b"QPC2")
     raw = selector_bytes()
     if fault == "short":
         raw = raw[:-1]
@@ -281,6 +285,38 @@ def test_invalid_generation_never_reverts_to_original(voter, fault, monkeypatch)
     select(voter, raw)
     with pytest.raises(ValueError, match="QuePaxa"):
         resolve_generation(voter, walk(voter))
+    with pytest.raises(ValueError, match="QuePaxa"):
+        live_checkpoint(voter, 13, {})
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "symlink", "unsettled", "older", "snapshot", "cut"]
+)
+def test_live_checkpoint_requires_settled_selected_cursor(voter, fault):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    write_results(voter, b"QPC2")
+    # The fixture's applied index is 20 with prefix h. It can legitimately
+    # lag the committed cut but must agree with every overlapping anchor.
+    cut = 20 if fault == "cut" else 21
+    snapshot = {"older": 21, "snapshot": 20}.get(fault, 17)
+    selected = select(
+        voter,
+        selector_bytes(
+            b"QWG3",
+            cut_index=cut,
+            cut_hash=b"x" * 32,
+            snapshot_index=snapshot,
+            snapshot_hash=b"x" * 32,
+        ),
+    )
+    path = selected / "quepaxa-applied.v1"
+    if fault == "symlink":
+        path.symlink_to(voter / path.name)
+    elif fault != "missing":
+        write_results(selected, b"QPR2" if fault == "unsettled" else b"QPC6")
+    with pytest.raises((ValueError, FileNotFoundError)):
+        live_checkpoint(voter, 13, {})
 
 
 @pytest.mark.parametrize("member", ["selector", "generation", "wal", "snapshot"])
@@ -398,10 +434,12 @@ def test_installed_snapshot_claim_binds_package_tag(voter, fault):
     )
     package = selected / "quepaxa-compaction-snapshot.v1"
     package.write_bytes(bytes(120) if fault == "truncated" else bytes(100) + b"d" * 32)
-    with pytest.raises(
-        ValueError,
-        match="truncated QuePaxa installation package"
+    message = (
+        "truncated QuePaxa installation package"
         if fault == "truncated"
-        else "installed snapshot claim",
-    ):
+        else "installed snapshot claim"
+    )
+    with pytest.raises(ValueError, match=message):
         check_result_journals(voter, walk(voter), [target])
+    with pytest.raises(ValueError, match=message):
+        live_checkpoint(voter, 13, {})
