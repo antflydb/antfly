@@ -110,7 +110,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             for (graphs, guards) |entry, *guard| guard.* = try cypher.catalog_guard.Guard.init(owned, entry, copied.table);
             self.* = .{ .catalog_guards = guards, .a = a, .arena = arena, .source = db, .db = readonly, .population_upper_bound = population, .input = copied, .graph = graph, .graphs = graphs, .policy = authority, .tables = undefined, .adapter = undefined };
             self.tables = .{.{ .name = self.input.table, .db = &self.db }};
-            self.adapter = .{ .tables = &self.tables, .ttl_now_ns = copied.ttl_now_ns, .partitioned = true, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_stored = projectStored, .project_relationship = projectRelationship, .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata, .read_authorization = readAuthorization, .population_upper_bound = populationUpperBound, .search = search, .storage_projection = true, .ordered_projection = true } };
+            self.adapter = .{ .tables = &self.tables, .ttl_now_ns = copied.ttl_now_ns, .partitioned = true, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_stored = projectStored, .project_relationship = projectRelationship, .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata, .read_authorization = readAuthorization, .population_upper_bound = populationUpperBound, .search = search, .term_anchor = if (durable) termAnchor else null, .storage_projection = true, .ordered_projection = true } };
             const backend = self.adapter.backend();
             stage = "bind";
             // Every allowed immutable binding is checked once. Switching an
@@ -299,6 +299,32 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             try checkpoint(ptr);
             const examined = @max(membership.examined, seeds.items.len);
             return .{ .seeds = try seeds.toOwnedSlice(a), .examined = examined, .approximate = request.dense != null or request.dense_queries.len != 0 or request.query == .dense_knn or result.total_hits_relation != .exact };
+        }
+        /// Serve `property = value` on a document table from the exact-value
+        /// search path. That path uses a keyword index only when every document
+        /// schema proves it covers the stored value, and verifies candidates
+        /// against the stored document. It never falls back to a scan here.
+        fn termAnchor(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, property: []const u8, value: []const u8, maximum: usize) !?[]const *const cypher.value.Node {
+            const self = cast(ptr);
+            if (!std.mem.eql(u8, table, self.input.table)) return error.Forbidden;
+            const limit = @min(maximum, 1024);
+            if (limit < 2) return null;
+            {
+                var schema = self.db.core.acquireSchemaView() orelse return null;
+                defer schema.release();
+                if (schema.storageMode() != .document) return null;
+            }
+            const body = try std.json.Stringify.valueAlloc(a, .{ .filter_query = .{ .equals = value, .field = property }, .limit = limit }, .{});
+            var usage: cypher.backend.SearchUsage = .{};
+            const page = search(ptr, a, table, .{ .parameters = .null, .prepared_json = body, .usage = &usage }) catch |err| switch (@as(anyerror, err)) {
+                error.ValueSearchRequiresScan, error.ValueSearchLimitExceeded, error.CypherAnchorBudgetExceeded, error.UnsupportedQueryRequest, error.InvalidQueryRequest => return null,
+                else => return err,
+            };
+            // A full page cannot prove that no further candidate exists.
+            if (@max(usage.examined orelse 0, page.examined) >= limit) return null;
+            const nodes = try a.alloc(*const cypher.value.Node, page.seeds.len);
+            for (nodes, page.seeds) |*node, seed| node.* = seed.node;
+            return nodes;
         }
         fn producerVisible(self: *Self, a: std.mem.Allocator, key: []const u8) !bool {
             if (self.adapter.work) |work| try work.charge(work.ptr, 1);

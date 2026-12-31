@@ -174,6 +174,42 @@ fn searchTarget(expr: *const ast.Expr) ?SearchTarget {
     }
     return if (seen & 1 != 0) result else null;
 }
+/// True when a node pattern or predicate compares a property for equality.
+/// Such a read can start from a secondary value index, which only a full
+/// statement cut retains.
+pub fn hasPropertyEquality(query: ast.Query) bool {
+    const Walk = struct {
+        fn property(expr: *const ast.Expr) bool {
+            return expr.value == .property;
+        }
+        fn any(value: anytype) bool {
+            const T = @TypeOf(value);
+            if (T == ast.Node and value.properties.len != 0) return true;
+            if (T == ast.Expr) switch (value.value) {
+                .binary => |binary| if (binary.op == .eq and (property(binary.left) or property(binary.right))) return true,
+                .comparison => |chain| for (chain.operators, 0..) |op, index| {
+                    if (op == .eq and (property(chain.operands[index]) or property(chain.operands[index + 1]))) return true;
+                },
+                else => {},
+            };
+            switch (@typeInfo(T)) {
+                .pointer => |p| {
+                    if (p.size == .one) return any(value.*);
+                    if (p.size == .slice and p.child != u8) for (value) |item| if (any(item)) return true;
+                },
+                .@"struct" => |fields| inline for (fields.field_names) |name| if (any(@field(value, name))) return true,
+                .@"union" => switch (value) {
+                    inline else => |payload| return any(payload),
+                },
+                .optional => if (value) |item| return any(item),
+                else => {},
+            }
+            return false;
+        }
+    };
+    return Walk.any(query);
+}
+
 /// Null means unknown: capture the entire cohort. Names are physical tables.
 pub fn required(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph) !?[]const []const u8 {
     var plan: Plan = .{ .a = a, .graph = graph };
@@ -188,6 +224,23 @@ pub fn required(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph) !?
 pub fn contains(tables: ?[]const []const u8, name: []const u8) bool {
     for (tables orelse return true) |table| if (std.mem.eql(u8, name, table)) return true;
     return false;
+}
+
+test "property equality is found in patterns and predicates only" {
+    const a = std.testing.allocator;
+    const Case = struct { query: []const u8, found: bool };
+    for ([_]Case{
+        .{ .query = "MATCH (n:A {name: 'x'}) RETURN n", .found = true },
+        .{ .query = "MATCH (n:A) WHERE n.name = $name RETURN n", .found = true },
+        .{ .query = "MATCH (n:A)-[:R]->(m:B) WHERE 1 < m.rank AND 'x' = m.name RETURN n", .found = true },
+        .{ .query = "MATCH (n:A) WHERE antfly.documentKey(n) = $key RETURN n.name", .found = false },
+        .{ .query = "MATCH (n:A)-[:R*1..2]->(m:B) WHERE n.rank > 2 RETURN m", .found = false },
+    }) |case| {
+        var diagnostic: @import("compiler.zig").Diagnostic = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.query, .{}, &diagnostic);
+        defer compiled.deinit();
+        try std.testing.expectEqual(case.found, hasPropertyEquality(compiled.query));
+    }
 }
 
 test "dependencies retain nested patterns, unions, procedures and write cohorts" {

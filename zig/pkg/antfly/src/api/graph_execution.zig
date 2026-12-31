@@ -106,6 +106,14 @@ pub fn executeForContext(a: std.mem.Allocator, scratch: std.mem.Allocator, serve
     return .{ .body = delivery.body, .footprint = capture.footprint };
 }
 
+/// Document is the default storage mode. Missing or unreadable schemas keep
+/// the adjacency-only snapshot.
+fn documentStorage(scratch: std.mem.Allocator, schema_json: []const u8) bool {
+    if (schema_json.len == 0) return false;
+    const schema = std.json.parseFromSliceLeaky(struct { storage_mode: []const u8 = "" }, scratch, schema_json, .{ .ignore_unknown_fields = true }) catch return false;
+    return schema.storage_mode.len == 0 or std.mem.eql(u8, schema.storage_mode, "document");
+}
+
 fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, diagnostic: *cypher.compiler.Diagnostic, write_outcome: *WriteOutcome, capture: ?*ContextCapture) !Delivery {
     try context.ensureActive();
     var arena = std.heap.ArenaAllocator.init(a);
@@ -168,10 +176,16 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
     channel.attribution_allocator = scratch;
     const needed = try cypher.dependencies.required(scratch, compiled.query, graph);
     const domains = try readDomains(scratch, graph, compiled.query, request.parameters, context);
+    const anchored = !writes and cypher.dependencies.hasPropertyEquality(compiled.query);
     var read_tables: std.ArrayList(port.GraphTable) = .empty;
     for (tables.items) |table| if (cypher.dependencies.contains(needed, table.name)) {
         var selected = table;
-        selected.indexes = if (writes) null else try cypher.dependencies.indexesForTable(scratch, compiled.query, graph, table.name);
+        // A property equality on a document table can start from its value
+        // index. Only the full statement cut retains search generations.
+        const value_anchor = anchored and for (resolved) |candidate| {
+            if (candidate.id == table.table_id) break documentStorage(scratch, candidate.schema_json);
+        } else false;
+        selected.indexes = if (writes or value_anchor) null else try cypher.dependencies.indexesForTable(scratch, compiled.query, graph, table.name);
         if (!writes) if (domains.table(table.name)) |key_domain| {
             selected.keys = key_domain.keys;
         };

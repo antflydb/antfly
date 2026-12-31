@@ -25,6 +25,16 @@ deduplicated equality seeks, with the selected branch retained in the cursor.
 Mixed or rounding-sensitive operands stay residual. Without a usable index,
 execution keeps a budgeted primary scan.
 
+On a document-mode table, an equality between a top-level property and a string
+starts from the table's exact-value search instead. The search uses a keyword
+representation only when every document schema maps the property to it, and
+verifies each candidate against the stored document; the original predicate
+stays a residual check. Such a statement reads from the full statement cut, like
+`antfly.search`, so it sees the search index at the statement's read point. The
+anchor serves at most 1,023 candidates. A less selective value, a property
+without a keyword mapping, a non-string operand, or an owner-side `count`
+keeps the primary scan.
+
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees
 its physical buffers instead of merely decrementing a counter while the host

@@ -165,6 +165,57 @@ test "native entity null properties are absent while nested user map nulls survi
     try std.testing.expect(row[3].map[0].value == .null);
 }
 
+test "native string equality anchors on index candidates and keeps the residual filter" {
+    const Anchor = struct {
+        native: *Native = undefined,
+        keys: ?[]const []const u8 = null,
+        calls: usize = 0,
+        authority: Authority = .{},
+        fn find(ptr: *anyopaque, a: A, table: []const u8, property: []const u8, value: []const u8, maximum: usize) !?[]const *const v.Node {
+            const authority: *Authority = @ptrCast(@alignCast(ptr));
+            const self: *@This() = @fieldParentPtr("authority", authority);
+            self.calls += 1;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("title", property);
+            try std.testing.expectEqualStrings("Beta", value);
+            try std.testing.expect(maximum > 1);
+            const keys = self.keys orelse return null;
+            const backend = self.native.backend();
+            var nodes: std.ArrayList(*const v.Node) = .empty;
+            for (keys) |key| if (try backend.vtable.get(backend.ptr, a, .{ .table = table, .key = key })) |node| try nodes.append(a, node);
+            return try nodes.toOwnedSlice(a);
+        }
+    };
+    const selected: root.catalog.Graph = .{ .name = "documents", .incarnation = 2, .revision = 1, .labels = &.{.{ .name = "Document", .table = "docs" }}, .relationships = &.{} };
+    const Case = struct { keys: ?[]const []const u8, rows: usize, anchors: usize };
+    for ([_]Case{
+        // The index is exact: one candidate is read.
+        .{ .keys = &.{"b"}, .rows = 1, .anchors = 1 },
+        // A candidate superset is narrowed by the original predicate.
+        .{ .keys = &.{ "b", "a" }, .rows = 1, .anchors = 2 },
+        // No candidate proves an empty match without a scan.
+        .{ .keys = &.{}, .rows = 0, .anchors = 0 },
+        // No covering index: the table scan still answers.
+        .{ .keys = null, .rows = 1, .anchors = 2 },
+    }) |case| {
+        var docs: Database = .{ .name = "docs" };
+        var anchor: Anchor = .{ .keys = case.keys };
+        var callbacks = anchor.authority.callbacks();
+        callbacks.term_anchor = Anchor.find;
+        var native: Native = .{ .tables = &.{.{ .name = "docs", .db = &docs }}, .authority = callbacks, .ttl_now_ns = 1 };
+        anchor.native = &native;
+        var diagnostic: root.compiler.Diagnostic = .{};
+        var compiled = try root.compiler.compile(std.testing.allocator, "MATCH (n:Document) WHERE n.title = 'Beta' RETURN n.title", .{}, &diagnostic);
+        defer compiled.deinit();
+        var result = try root.runtime.execute(std.testing.allocator, native.backend(), selected, &compiled, &.{}, .{});
+        defer result.deinit();
+        try std.testing.expect(anchor.calls != 0);
+        try std.testing.expectEqual(case.rows, result.rows.len);
+        if (case.rows == 1) try std.testing.expectEqualStrings("Beta", result.rows[0][0].string);
+        try std.testing.expectEqual(case.anchors, result.stats.scanned_anchors);
+    }
+}
+
 test "native virtual labels exclude nonmembers from anchors while retaining authorized producer lookup" {
     var docs: Database = .{ .name = "docs" };
     var authority: Authority = .{};

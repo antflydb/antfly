@@ -109,6 +109,11 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             prepare_metadata: ?*const fn (*anyopaque, A, []const u8) anyerror!root.read_fields.PreparedMetadata = null,
             project_relationship: *const fn (*anyopaque, A, *const v.Relationship) anyerror!?*const v.Relationship,
             search: ?*const fn (*anyopaque, A, []const u8, b.SearchInput) anyerror!b.SearchPage = null,
+            /// Every authorized node of the table whose stored property may
+            /// equal the string, read from a secondary index captured with the
+            /// statement cut. Null when no index proves complete coverage or
+            /// the candidates exceed the given maximum; the caller then scans.
+            term_anchor: ?*const fn (*anyopaque, A, []const u8, []const u8, []const u8, usize) anyerror!?[]const *const v.Node = null,
             read_authorization: ?*const fn (*anyopaque, A, []const u8) anyerror!ReadAuthorization = null,
             /// Physical owners can supply metadata captured with a retained cut
             /// even when their DB adapter has no population method.
@@ -394,7 +399,7 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             try checkpoint(ptr);
             return .{ .items = try nodes.toOwnedSlice(a), .next = next, .examined = found.documents.len, .unfiltered = true };
         }
-        const PropertyCursor = struct { branch: usize = 0, index: ?[]const u8 = null, after: ?[]const u8 = null, key: ?[]const u8 = null, schema_version: ?u32 = null, primary: bool = false, planned: bool = false, domain_filter: ?usize = null, domain_length: usize = 0, prefix_filters: []const usize = &.{}, prefix_lengths: []const usize = &.{} };
+        const PropertyCursor = struct { term: ?usize = null, branch: usize = 0, index: ?[]const u8 = null, after: ?[]const u8 = null, key: ?[]const u8 = null, schema_version: ?u32 = null, primary: bool = false, planned: bool = false, domain_filter: ?usize = null, domain_length: usize = 0, prefix_filters: []const usize = &.{}, prefix_lengths: []const usize = &.{} };
         fn propertyFallback(ptr: *anyopaque, a: A, table: []const u8, cursor: PropertyCursor, limit: usize) !b.Page(*const v.Node) {
             const page = try scan(ptr, a, table, cursor.key, limit);
             return .{ .items = page.items, .examined = page.examined, .unfiltered = page.unfiltered, .next = if (page.next) |key| try std.json.Stringify.valueAlloc(a, PropertyCursor{ .key = key, .primary = true }, .{}) else null };
@@ -956,10 +961,48 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                 if (index_only) return 0;
                 return .{ .items = &.{} };
             };
+            if (try termAnchored(ptr, a, table, filters, encoded, limit)) |page| return if (index_only) page.items.len else page;
             if (comptime @hasDecl(DB, "openRelationalReadSession") and @hasDecl(DB, "cypherDocumentScanOptions")) {
                 if (comptime @hasDecl(DB.RelationalReadSession, "seekPrefix")) return scanPlanned(ptr, a, table, filters, encoded, limit, index_only, false, null);
             }
             return scanLegacy(ptr, a, table, filters, encoded, limit, index_only);
+        }
+        /// An equality on a string property can start from an exact-value
+        /// index of a document table. The page is a candidate superset in key
+        /// order; consumers keep applying every property filter.
+        const term_anchor_candidates = 1024;
+        fn termAnchored(ptr: *anyopaque, a: A, table: []const u8, filters: []const b.PropertyFilter, encoded: ?[]const u8, limit: usize) anyerror!?b.Page(*const v.Node) {
+            const self = cast(ptr);
+            const anchor = self.authority.term_anchor orelse return null;
+            var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
+            defer scratch.deinit();
+            const cursor = if (encoded) |bytes| try std.json.parseFromSliceLeaky(PropertyCursor, scratch.allocator(), bytes, .{}) else PropertyCursor{};
+            if (encoded != null and cursor.term == null) return null;
+            if (cursor.term) |ordinal| if (ordinal >= filters.len) return error.CypherInvalidBackendCursor;
+            var attempts: usize = 0;
+            for (filters, 0..) |filter, ordinal| {
+                if (cursor.term) |resumed| if (resumed != ordinal) continue;
+                if (filter.op != .eq or filter.value != .string or filter.property.len == 0 or std.mem.indexOfScalar(u8, filter.property, '.') != null) continue;
+                attempts += 1;
+                if (attempts > 4) break;
+                const found = (try anchor(self.authority.ptr, a, table, filter.property, filter.value.string, term_anchor_candidates)) orelse continue;
+                if (self.work) |work| try work.charge(work.ptr, found.len);
+                const nodes = try a.dupe(*const v.Node, found);
+                std.mem.sort(*const v.Node, nodes, {}, struct {
+                    fn less(_: void, l: *const v.Node, r: *const v.Node) bool {
+                        return std.mem.lessThan(u8, l.identity.key, r.identity.key);
+                    }
+                }.less);
+                var start: usize = 0;
+                if (cursor.after) |after| while (start < nodes.len and !std.mem.lessThan(u8, after, nodes[start].identity.key)) : (start += 1) {};
+                const end = @min(nodes.len, start +| limit);
+                const next = if (end < nodes.len and end > start) try std.json.Stringify.valueAlloc(a, PropertyCursor{ .term = ordinal, .after = nodes[end - 1].identity.key }, .{}) else null;
+                try checkpoint(ptr);
+                return .{ .items = nodes[start..end], .next = next, .examined = end - start };
+            }
+            // A continuation must not silently restart as a full scan.
+            if (cursor.term != null) return error.CypherInvalidBackendCursor;
+            return null;
         }
         fn scanLegacy(ptr: *anyopaque, a: A, table: []const u8, filters: []const b.PropertyFilter, encoded: ?[]const u8, limit: usize, comptime index_only: bool) anyerror!WhereResult(index_only) {
             if (comptime !@hasDecl(DB, "openRelationalReadSession") or !@hasDecl(DB, "cypherDocumentScanOptions")) return if (index_only) null else try scan(ptr, a, table, encoded, limit);
