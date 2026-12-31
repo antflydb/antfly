@@ -26,14 +26,18 @@ Mixed or rounding-sensitive operands stay residual. Without a usable index,
 execution keeps a budgeted primary scan.
 
 On a document-mode table, an equality between a top-level property and a string
-starts from the table's exact-value search instead. The search uses a keyword
-representation only when every document schema maps the property to it, and
-verifies each candidate against the stored document; the original predicate
-stays a residual check. Such a statement reads from the full statement cut, like
-`antfly.search`, so it sees the search index at the statement's read point. The
-anchor serves at most 1,023 candidates. A less selective value, a property
-without a keyword mapping, a non-string operand, or an owner-side `count`
-keeps the primary scan.
+starts from the table's keyword index instead. A read-only graph statement
+retains the default search index beside its primary snapshot when that index is
+fully built and has replayed every write the snapshot holds, then reads term
+candidates from the retained generation; no full statement cut is opened. The
+keyword representation is used only when every document schema maps the
+property to it. Candidates are loaded at the statement's snapshot and the
+original predicate stays a residual check. Statements that already run on a
+full statement cut, such as those calling `antfly.search`, use that cut's
+exact-value search. The anchor serves at most 1,023 candidates. A less
+selective value, a property without a keyword mapping, a non-string operand, a
+search index that is still catching up, or an owner-side `count` keeps the
+primary scan.
 
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees

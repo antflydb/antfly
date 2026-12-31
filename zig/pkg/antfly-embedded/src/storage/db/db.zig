@@ -45891,8 +45891,89 @@ pub const DB = struct {
         }
         var cut = try @import("cypher_pinned_read.zig").captureSelected(self, alloc, fence, names, now);
         errdefer cut.deinit();
+        try self.pinCypherTextSnapshot(alloc, &cut, target);
         try cancellation.check();
         return cut;
+    }
+    /// Retain the search index beside the primary snapshot when it is exactly
+    /// as current: fully built and replayed through the statement's target.
+    /// The statement fence holds primary and replay admission, so an index at
+    /// the target has the content of the pinned primary. Otherwise leave it
+    /// unset; value anchors are an optimization and the scan remains correct.
+    /// Above this population a property scan cannot finish inside the default
+    /// statement budgets, so waiting for the search index is the useful answer.
+    const cypher_scan_fallback_documents = 10_000;
+    fn pinCypherTextSnapshot(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, target: u64) !void {
+        var name_buffer: [256]u8 = undefined;
+        const name, const instance = identity: {
+            self.core.lockApplyShared();
+            defer self.core.unlockApplyShared();
+            const entry = self.core.textIndexEntry(null) orelse return;
+            if (entry.backfill_active.load(.acquire) != 0 or entry.config.name.len > name_buffer.len) return;
+            @memcpy(name_buffer[0..entry.config.name.len], entry.config.name);
+            break :identity .{ name_buffer[0..entry.config.name.len], entry.instance_id };
+        };
+        const applied = self.core.loadAppliedSequence(alloc, name) catch return;
+        if (applied < target) {
+            cut.text_lagging = true;
+            return;
+        }
+        self.core.lockApplyShared();
+        defer self.core.unlockApplyShared();
+        const entry = self.core.textIndexEntry(null) orelse return;
+        if (entry.instance_id != instance or entry.backfill_active.load(.acquire) != 0 or !std.mem.eql(u8, entry.config.name, name)) return;
+        cut.text = entry.persistent.acquireQuerySnapshot();
+        cut.text_instance = instance;
+    }
+    /// Keys of every document whose keyword representation of a top-level
+    /// property holds the value, read at the pinned search snapshot. The keys
+    /// are a candidate superset: callers load each document at the cut and
+    /// apply the original predicate. Null when no keyword representation
+    /// covers the property in every document schema, the candidates do not
+    /// fit the limit, or no search snapshot was retained. A snapshot missing
+    /// only because the index was replaying is a retryable condition on a
+    /// table too large to scan within a statement budget.
+    pub fn cypherPinnedTermKeys(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, property: []const u8, value: []const u8, limit: u32) !?[][]u8 {
+        if (comptime storage_engine.enabled) return storage_engine.call("cypherPinnedTermKeys", .{ self, alloc, cut, property, value, limit });
+        if (cut.text == null and !cut.text_lagging) return null;
+        if (property.len == 0 or value.len == 0 or limit < 2) return null;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const field = field: {
+            self.core.lockApplyShared();
+            defer self.core.unlockApplyShared();
+            var schema = self.core.acquireSchemaView() orelse return null;
+            defer schema.release();
+            if (schema.version() != cut.schema_version or schema.storageMode() != .document) return null;
+            const entry = self.core.textIndexEntry(null) orelse return null;
+            if (cut.text != null and entry.instance_id != cut.text_instance) return null;
+            entry.lockAnalysisShared();
+            defer entry.unlockAnalysisShared();
+            break :field (try db_query_search.valueRepresentation(arena.allocator(), entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, property, "keyword")) orelse return null;
+        };
+        const text_snapshot = cut.text orelse {
+            if ((cut.population_upper_bound orelse 0) > cypher_scan_fallback_documents) return error.CypherSnapshotNotReady;
+            return null;
+        };
+        var result = try search_mod.execute(alloc, text_snapshot, .{ .query = .{ .term = .{ .field = field, .term = value } }, .k = limit });
+        defer result.deinit();
+        // A full page, or an inexact total, cannot prove the set is complete.
+        if (result.hits.len >= limit or result.total_hits_relation != .exact or result.total_hits != result.hits.len) return null;
+        var keys: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (keys.items) |key| alloc.free(key);
+            keys.deinit(alloc);
+        }
+        try keys.ensureTotalCapacity(alloc, result.hits.len);
+        for (result.hits) |hit| {
+            const id = hit.id orelse {
+                for (keys.items) |key| alloc.free(key);
+                keys.deinit(alloc);
+                return null;
+            };
+            keys.appendAssumeCapacity(try alloc.dupe(u8, id));
+        }
+        return try keys.toOwnedSlice(alloc);
     }
     pub fn openCypherPinnedDocumentSession(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, from: []const u8, to: []const u8, opts: types.ScanOptions) !*DocumentReadSession {
         if (comptime storage_engine.enabled) return DocumentReadSession.fromHandle(alloc, try storage_engine.call("openCypherPinnedDocumentSession", .{ self, alloc, cut, from, to, opts }));

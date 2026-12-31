@@ -173,6 +173,9 @@ fn cypherFieldDerivedEdgeType(self: *const DB, index_name: []const u8, edge_type
 fn getCypherPinnedDocument(self: *DB, alloc: Allocator, cut: *DB.CypherPinnedSnapshot, key: []const u8, opts: types.LookupOptions) engine.Outcome(?types.LookupResult) {
     return .{ .value = self.getCypherPinnedDocument(alloc, cut, key, opts) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
+fn cypherPinnedTermKeys(self: *DB, alloc: Allocator, cut: *DB.CypherPinnedSnapshot, property: []const u8, value: []const u8, limit: u32) engine.Outcome(?[][]u8) {
+    return .{ .value = self.cypherPinnedTermKeys(alloc, cut, property, value, limit) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
 fn getCypherDocuments(self: *DB, alloc: Allocator, keys: []const []const u8, opts: types.ScanOptions, now: u64) engine.Outcome([]?types.LookupResult) {
     return .{ .value = self.getCypherDocuments(alloc, keys, opts, now) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

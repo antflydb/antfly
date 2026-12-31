@@ -110,7 +110,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             for (graphs, guards) |entry, *guard| guard.* = try cypher.catalog_guard.Guard.init(owned, entry, copied.table);
             self.* = .{ .catalog_guards = guards, .a = a, .arena = arena, .source = db, .db = readonly, .population_upper_bound = population, .input = copied, .graph = graph, .graphs = graphs, .policy = authority, .tables = undefined, .adapter = undefined };
             self.tables = .{.{ .name = self.input.table, .db = &self.db }};
-            self.adapter = .{ .tables = &self.tables, .ttl_now_ns = copied.ttl_now_ns, .partitioned = true, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_stored = projectStored, .project_relationship = projectRelationship, .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata, .read_authorization = readAuthorization, .population_upper_bound = populationUpperBound, .search = search, .term_anchor = if (durable) termAnchor else null, .storage_projection = true, .ordered_projection = true } };
+            self.adapter = .{ .tables = &self.tables, .ttl_now_ns = copied.ttl_now_ns, .partitioned = true, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_stored = projectStored, .project_relationship = projectRelationship, .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata, .read_authorization = readAuthorization, .population_upper_bound = populationUpperBound, .search = search, .term_anchor = termAnchor, .storage_projection = true, .ordered_projection = true } };
             const backend = self.adapter.backend();
             stage = "bind";
             // Every allowed immutable binding is checked once. Switching an
@@ -300,15 +300,33 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             const examined = @max(membership.examined, seeds.items.len);
             return .{ .seeds = try seeds.toOwnedSlice(a), .examined = examined, .approximate = request.dense != null or request.dense_queries.len != 0 or request.query == .dense_knn or result.total_hits_relation != .exact };
         }
-        /// Serve `property = value` on a document table from the exact-value
-        /// search path. That path uses a keyword index only when every document
-        /// schema proves it covers the stored value, and verifies candidates
-        /// against the stored document. It never falls back to a scan here.
+        /// Candidates for `property = value` on a document table, from the
+        /// table's keyword index at the statement's read point. A lightweight
+        /// snapshot reads the search snapshot pinned with it. A full statement
+        /// cut uses the exact-value search of its own generation. Both use a
+        /// keyword representation only when every document schema proves it
+        /// covers the stored value, and neither falls back to a scan here.
         fn termAnchor(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, property: []const u8, value: []const u8, maximum: usize) !?[]const *const cypher.value.Node {
             const self = cast(ptr);
             if (!std.mem.eql(u8, table, self.input.table)) return error.Forbidden;
             const limit = @min(maximum, 1024);
             if (limit < 2) return null;
+            try checkpoint(ptr);
+            if (comptime !durable) {
+                const keys = (try self.db.cypherPinnedTermKeys(a, property, value, @intCast(limit))) orelse return null;
+                defer {
+                    for (keys) |key| a.free(key);
+                    a.free(keys);
+                }
+                const backend = self.adapter.backend();
+                var nodes: std.ArrayList(*const cypher.value.Node) = .empty;
+                for (keys) |key| {
+                    try checkpoint(ptr);
+                    const node = (try backend.vtable.get(backend.ptr, a, .{ .table = table, .key = key })) orelse continue;
+                    if (node.labels.len != 0) try nodes.append(a, node);
+                }
+                return try nodes.toOwnedSlice(a);
+            }
             {
                 var schema = self.db.core.acquireSchemaView() orelse return null;
                 defer schema.release();

@@ -86,7 +86,7 @@ On the full graph these run in 50–700 ms. Anchoring on a document key (`WHERE 
 
 Three limits found while building this, on Antfly v0.3.9-rc.2:
 
-- On a document-mode table, Cypher does not use the full-text index for property predicates. `MATCH (n:Node {name: $name})` scans every document and fails with `CypherStateBudgetExceeded`, even at 26,000 nodes, although `name` is keyword-mapped and the JSON `filter_query` finds it in milliseconds. The relational layout here works around that. This branch also changes the engine so that a string equality on a keyword-mapped property starts from the exact-value search (see `zig/CYPHER.md`); with that build the same patterns return on a document-mode table of the full graph, for values with fewer than 1,024 matches.
+- On a document-mode table, Cypher does not use the full-text index for property predicates. `MATCH (n:Node {name: $name})` scans every document and fails with `CypherStateBudgetExceeded`, even at 26,000 nodes, although `name` is keyword-mapped and the JSON `filter_query` finds it in milliseconds. The relational layout here works around that. This branch also changes the engine so that a string equality on a keyword-mapped property starts from the exact-value search (see `zig/CYPHER.md`); with that build the same patterns return in 11–190 ms on a document-mode table of the full graph (debug build), for values with fewer than 1,024 matches.
 - A predicate on a column with no relational index (`kind`, `lang`) still scans, and fails on the full 412,000-node table.
 - Cypher waits for the graph index to be current, so it returns `EnrichmentWaitTimeout` while a bulk load is still backfilling.
 

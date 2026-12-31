@@ -40,6 +40,12 @@ pub const Snapshot = struct {
     graphs: []Graph,
     hierarchy_enrichments: []Enrichment = &.{},
     ttl_duration_ns: u64 = 0,
+    /// The default search index at the cut, retained only when it had applied
+    /// every write the primary snapshot holds. Null gives no value anchors.
+    text: ?*@import("../../index.zig").IndexSnapshot = null,
+    text_instance: u64 = 0,
+    /// The search index existed but had not replayed through the target.
+    text_lagging: bool = false,
     pub const Graph = struct { name: []const u8, identity: cypher.catalog.IndexIdentity, context: graph.GraphIndex.EdgeReadContext, owner: *@import("catalog/index_manager.zig").IndexManager.GraphReadOwner };
     pub fn deinit(self: *Snapshot) void {
         if (comptime engine.enabled) return @import("../engine.zig").call("cypherPinnedSnapshotDeinit", .{self}) catch @panic("incompatible storage owner");
@@ -52,6 +58,7 @@ pub const Snapshot = struct {
         for (self.hierarchy_enrichments) |*entry| entry.deinit(self.a);
         self.a.free(self.hierarchy_enrichments);
         if (self.indexes) |*indexes| indexes.deinit();
+        if (self.text) |snapshot| snapshot.release();
         self.primary.abort();
         self.byte_range.deinit(self.a);
         self.* = undefined;
@@ -448,6 +455,9 @@ pub fn Database(comptime DB: type) type {
         }
         pub fn getDocument(self: *@This(), a: A, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
             return self.source.getCypherPinnedDocument(a, &self.cut, key, opts);
+        }
+        pub fn cypherPinnedTermKeys(self: *@This(), a: A, property: []const u8, value: []const u8, limit: u32) !?[][]u8 {
+            return self.source.cypherPinnedTermKeys(a, &self.cut, property, value, limit);
         }
         pub fn cypherArtifactKey(key: []const u8) bool {
             return DB.cypherArtifactKey(key);
