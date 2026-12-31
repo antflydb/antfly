@@ -16676,10 +16676,16 @@ class DatabaseFilePolicy(unittest.TestCase):
             ".protected_scratch=binding.protected_scratch",
             function_flow(blocks, "openInternalWithState"),
         )
+        refresh = function_flow(blocks, "openWithBlocksReusing")
+        # A refresh reuses one mount. Role and protection cannot be mixed
+        # with storage and roots selected by a different caller.
         self.assertIn(
-            "previous.store.protection()",
-            function_flow(blocks, "openWithBlocksReusing"),
+            "openReaders(alloc,previous.store.storage,previous.store.root_dir,"
+            "previous.store.protection(),previous.store.read_only,previous)",
+            refresh,
         )
+        self.assertNotIn("storage:lsm_backend.Storage", refresh)
+        self.assertNotIn("root_dir:[]constu8", refresh)
         self.assertIn(
             ".protected_scratch=self.protected_scratch",
             function_flow(blocks, "protection"),
