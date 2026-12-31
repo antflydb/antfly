@@ -824,7 +824,7 @@ def test_release_admits_only_bound_nonoverlapping_drills(
 
     def focused(candidate, focus):
         result = run(candidate, focus)
-        if focus == gate.local.COMPACTED_CATALOG_FOCUS and change == "late-finish":
+        if focus == gate.local.QUEPAXA_DERIVED_FOCUS and change == "late-finish":
             result["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
         completed[focus] = datetime.fromisoformat(result["finished_at"])
         return result
@@ -1014,7 +1014,7 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
     elif change == "future-finish":
         report["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
     elif change == "late-drill":
-        last = datetime.fromisoformat(report["catalog_rotation"]["finished_at"])
+        last = datetime.fromisoformat(report["quepaxa_derived_grants"]["finished_at"])
         report["finished_at"] = (last - timedelta(microseconds=1)).isoformat()
     elif change == "overlap":
         prior = datetime.fromisoformat(report["controller_takeover"]["finished_at"])
@@ -1046,6 +1046,90 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
     elif change == "float-version":
         report["version"] = 1.0
     # Re-pin after mutation so the digest gate cannot hide semantic failures.
+    digest = _save_report(path, report)
+    with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, digest, 3600)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("missing", "inconsistent release inputs"),
+        ("swapped", "mismatched package evidence"),
+        ("partial", "mismatched package evidence"),
+        ("duplicate", "mismatched package evidence"),
+        ("binary", "mismatched package evidence"),
+        ("overlap", "out of order release drill"),
+        ("missing-storage", "mismatched package evidence"),
+        ("wrong-storage", "derived storage evidence"),
+        ("unverified-storage", "derived storage evidence"),
+        ("statement-grants", "derived grant evidence"),
+        ("missing-revocation", "incomplete packaged revocation evidence"),
+        ("missing-step", "incomplete packaged revocation checks"),
+        ("extra-step", "incomplete packaged revocation checks"),
+        ("denied-positive", "invalid packaged revocation outcome"),
+        ("allowed-revoked", "invalid packaged revocation outcome"),
+        ("denied-regrant", "invalid packaged revocation outcome"),
+        ("float-status", "invalid packaged revocation outcome"),
+    ],
+)
+def test_release_audit_requires_backend_bound_derived_grants(
+    release, backend, change, reason
+):
+    binary, log, path, report = release
+    key = f"{backend}_derived_grants"
+    other = "raft" if backend == "quepaxa" else "quepaxa"
+    drill = report[key]
+    case = (
+        "test_context_sources_auth.py::"
+        f"test_default_text_rechecks_generated_chunk_source_grants[encrypted-{backend}]"
+    )
+    storage = drill["derived_storage"]
+    steps = drill["query_revocation"][case]
+    if change == "missing":
+        del report[key]
+    elif change == "swapped":
+        report[key] = report[f"{other}_derived_grants"]
+    elif change == "partial":
+        drill["passed"].remove(case)
+        report["passed"].remove(case)
+        del storage[case], drill["query_revocation"][case]
+    elif change == "duplicate":
+        drill["passed"].append(case)
+    elif change == "binary":
+        drill["sha256"]["antfly"] = report["sha256"]["components"]
+    elif change == "overlap":
+        prior = "catalog_rotation" if backend == "raft" else "raft_derived_grants"
+        finish = datetime.fromisoformat(report[prior]["finished_at"])
+        drill["started_at"] = (finish - timedelta(microseconds=1)).isoformat()
+    elif change == "missing-storage":
+        del storage[case]
+    elif change == "wrong-storage":
+        storage[case] = {f"{other}_derived_storage": "authenticated-and-scanned"}
+    elif change == "unverified-storage":
+        storage[case] = {f"{backend}_derived_storage": "skipped"}
+    elif change == "statement-grants":
+        if backend == "quepaxa":
+            drill["quepaxa_statement_grants"].popitem()
+        else:
+            drill["quepaxa_statement_grants"] = report["quepaxa_derived_grants"][
+                "quepaxa_statement_grants"
+            ]
+    elif change == "missing-revocation":
+        del drill["query_revocation"][case]
+    elif change == "missing-step":
+        del steps["default-text-cold-revoked"]
+    elif change == "extra-step":
+        steps["unverified"] = [200]
+    elif change == "denied-positive":
+        steps["default-text-initial"][0] = 403
+    elif change == "allowed-revoked":
+        steps["default-text-cold-revoked"][-1] = 200
+    elif change == "denied-regrant":
+        steps["default-text-regranted"][-1] = 403
+    elif change == "float-status":
+        steps["default-text-revoked"][-1] = 403.0
     digest = _save_report(path, report)
     with pytest.raises(ValueError, match=reason):
         gate.audit(binary, log, path, digest, 3600)

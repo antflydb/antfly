@@ -334,6 +334,45 @@ def _catalog_rotation(report, pins):
     quepaxa_qualification.validate_catalog_rebuild(report)
 
 
+def _derived_drill(focus, consensus):
+    # The backend and full matrix come from the release contract, never the
+    # submitted case names. A focused subset can still run independently.
+    backend = consensus.lower()
+    cases = local.expected_cases(local.derived_matrix(f"encrypted-{backend}"))
+    fields = {
+        "version",
+        "scope",
+        "started_at",
+        "finished_at",
+        "sha256",
+        "passed",
+        "derived_storage",
+        "query_revocation",
+    }
+    statements = {}
+    if consensus == "QuePaxa":
+        fields.add("quepaxa_statement_grants")
+        statements = dict.fromkeys(
+            local.QUEPAXA_STATEMENT_CASES, local.QUEPAXA_STATEMENT_GRANT
+        )
+
+    def verify(report, pins):
+        require_matrix(
+            report, f"local-loopback/{focus}", pins, cases, "derived_storage"
+        )
+        expected = local.DERIVED_STORAGE_RECEIPTS[consensus]
+        if any(receipt != expected for receipt in report["derived_storage"].values()):
+            raise ValueError(f"invalid packaged {consensus} derived storage evidence")
+        _require_revocations(report, cases)
+        if (
+            report.keys() != fields
+            or report.get("quepaxa_statement_grants", {}) != statements
+        ):
+            raise ValueError(f"invalid packaged {consensus} derived grant evidence")
+
+    return f"{backend}_derived_grants", focus, verify
+
+
 # Run and replay share the same ordered checks. Validate each scope before
 # admitting the next drill. No receipt can replace a missing or partial scope.
 _DRILLS = (
@@ -343,6 +382,8 @@ _DRILLS = (
     ("remote_reads", local.REMOTE_DOCUMENT_FOCUS, _remote_reads),
     ("standby_promotion", local.STANDBY_FOCUS, _standby_promotion),
     ("catalog_rotation", local.COMPACTED_CATALOG_FOCUS, _catalog_rotation),
+    _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
+    _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
 )
 _SCOPE = "local-loopback/encryption-release"
 

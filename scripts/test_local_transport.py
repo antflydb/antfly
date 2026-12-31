@@ -1900,9 +1900,12 @@ def test_partial_inventory_requires_the_same_case_receipts(tmp_path, focus, mark
     mounted = focus in local.VOLUME_FOCUSES
     path = tmp_path / "results.xml"
     suite = results(path, [name], volume=mounted)
-    assert local.verify_results(path, matrix, require_volume=mounted) == (
-        local.verify_results(path, local.FOCUSED[focus], selection=[name])
-    )
+    selected = local.verify_results(path, local.FOCUSED[focus], selection=[name])
+    assert local.verify_results(path, matrix, require_volume=mounted) == selected
+    if marker.endswith("_derived_storage"):
+        assert selected[1]["derived_storage"] == {
+            name: {marker: "authenticated-and-scanned"}
+        }
     receipt = suite.find(f"./testcase/properties/property[@name='{marker}']")
     assert receipt is not None
     for props in suite[0].findall("properties"):
@@ -7035,6 +7038,10 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "catalog-both-remounted",
         "catalog-no-rebuild",
         "catalog-receipt",
+        "raft-derived-binary",
+        "selected-raft-derived",
+        "quepaxa-derived-binary",
+        "selected-quepaxa-derived",
     ],
 )
 def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fault):
@@ -7049,11 +7056,39 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
     takeover = report["controller_takeover"]
     remote = report["remote_reads"]
     standby = report["standby_promotion"]
-    assert report["passed"] == list(local.migration.NODES) + takeover["passed"] + list(
-        gate.rolling.CASES
-    ) + remote["passed"] + standby["passed"] + sorted(
-        [local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE]
-    )
+    expected = [
+        *local.migration.NODES,
+        *takeover["passed"],
+        *gate.rolling.CASES,
+        *remote["passed"],
+        *standby["passed"],
+        *sorted([local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE]),
+    ]
+    for backend, focus in (
+        ("raft", local.RAFT_DERIVED_FOCUS),
+        ("quepaxa", local.QUEPAXA_DERIVED_FOCUS),
+    ):
+        drill = report[f"{backend}_derived_grants"]
+        cases = sorted(local.expected_cases(local.FOCUSED[focus]))
+        expected.extend(cases)
+        assert drill["passed"] == cases
+        assert drill["derived_storage"] == {
+            case: {f"{backend}_derived_storage": "authenticated-and-scanned"}
+            for case in cases
+        }
+        steps = drill["query_revocation"][
+            "test_context_sources_auth.py::"
+            f"test_default_text_rechecks_generated_chunk_source_grants[encrypted-{backend}]"
+        ]
+        assert steps["default-text-initial"] == [200] * 8
+        assert steps["default-text-cold-revoked"] == [200] + [403] * 7
+        assert steps["default-text-regranted"] == [200] * 8
+    assert report["passed"] == expected
+    assert "quepaxa_statement_grants" not in report["raft_derived_grants"]
+    assert report["quepaxa_derived_grants"]["quepaxa_statement_grants"] == {
+        case: "remote-warm-current-cold-both-revoked"
+        for case in local.QUEPAXA_STATEMENT_CASES
+    }
     assert (
         report["catalog_rotation"][local.CATALOG_SNAPSHOTS]
         == catalog_snapshot_evidence()
@@ -7179,6 +7214,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             local.STANDBY_FOCUS: "standby",
             local.migration.TAKEOVER_FOCUS: "takeover",
             local.COMPACTED_CATALOG_FOCUS: "catalog",
+            local.RAFT_DERIVED_FOCUS: "raft-derived",
+            local.QUEPAXA_DERIVED_FOCUS: "quepaxa-derived",
         }[focus]
         matrix = local.FOCUSED[focus]
         path = tmp_path / (focus + ".xml")
@@ -7197,6 +7234,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         if fault == "selected-" + suite:
             package["selection"] = {"requested": passed}
 
+        if suite in ("raft-derived", "quepaxa-derived"):
+            return package
         if suite == "catalog":
             package["volume_recovery"] = {
                 **local.volume_environment(),

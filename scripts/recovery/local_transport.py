@@ -533,6 +533,7 @@ QUEPAXA_STATEMENT_CASES = frozenset(
     f"[encrypted-quepaxa-{shards}]"
     for shards in (1, 3)
 )
+QUEPAXA_STATEMENT_GRANT = "remote-warm-current-cold-both-revoked"
 
 
 def derived_matrix(backend):
@@ -2614,7 +2615,11 @@ VOLUME_MARKERS = {
     METADATA_MARKER,
     MIGRATION_MARKER,
 }
-DERIVED_MARKERS = {"raft_derived_storage", "quepaxa_derived_storage"}
+DERIVED_STORAGE_RECEIPTS = {
+    "Raft": {"raft_derived_storage": "authenticated-and-scanned"},
+    "QuePaxa": {"quepaxa_derived_storage": "authenticated-and-scanned"},
+}
+DERIVED_MARKERS = set().union(*DERIVED_STORAGE_RECEIPTS.values())
 CASE_MEASUREMENTS = {
     *VOLUME_MARKERS,
     *DERIVED_MARKERS,
@@ -2770,21 +2775,19 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             if prop.get("name") in DERIVED_MARKERS
         ]
         if consensus := DERIVED_STORAGE_CASES.get(name):
-            if checks != [
-                (f"{consensus.lower()}_derived_storage", "authenticated-and-scanned")
-            ]:
+            # Check multiplicity before normalizing the observed property.
+            if checks != list(DERIVED_STORAGE_RECEIPTS[consensus].items()):
                 raise ValueError(
                     f"missing or invalid {consensus} storage evidence: {name}"
                 )
+            timings.setdefault("derived_storage", {})[name] = dict(checks)
         elif checks:
             raise ValueError(f"misplaced derived storage evidence: {name}")
         if name in QUEPAXA_STATEMENT_CASES:
             properties = case.findall(
                 "./properties/property[@name='quepaxa_statement_grants']"
             )
-            if [p.get("value") for p in properties] != [
-                "remote-warm-current-cold-both-revoked"
-            ]:
+            if [p.get("value") for p in properties] != [QUEPAXA_STATEMENT_GRANT]:
                 raise ValueError(f"invalid QuePaxa statement grant evidence: {name}")
             pending["quepaxa_statement_grants"].difference_update(properties)
             timings.setdefault("quepaxa_statement_grants", {})[name] = properties[

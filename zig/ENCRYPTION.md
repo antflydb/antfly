@@ -128,16 +128,25 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_rel
 ```
 
 The auditor checks the original input digests, reparses the component
-log, and verifies all six drills in order. They cover migration,
-controller takeover, rolling QuePaxa enrollment, remote reads,
-standby promotion and rotation of a compacted QuePaxa catalog.
-The last drill runs two cases. Rolling rotation requires distinct
-journals and snapshot envelopes on three voters, with one matching
+log, and verifies eight drills in order. The first five cover migration,
+controller takeover, rolling QuePaxa enrollment, remote reads and
+standby promotion.
+
+The sixth drill covers two compacted catalog recovery cases in QuePaxa.
+Rolling rotation requires distinct journals and snapshot envelopes on three voters, with one matching
 cold receipt per voter. [Voter replacement](e2e/antfly/test_catalog_rebuild_recovery.py)
 replays an interrupted selector publication and changes the replacement
 voter’s keys. It must remount the encrypted volume and recover a committed
 prefix with each survivor in turn. The combined receipt must show two
 verified cases and one physical remount.
+
+The final two drills exercise derived data access on encrypted Raft and
+QuePaxa clusters. Each requires the complete backend-specific set of
+cases and evidence of authenticated storage from each case. The auditor
+also checks the expected successful and denied reads at revocation
+boundaries and the QuePaxa statement grants on warm and cold readers.
+During development, run individual cases with `recovery.local_transport`.
+A selected case cannot satisfy the release gate.
 
 The oldest start time determines freshness. A `consistent` result
 preserves the original observation window. It cannot extend that window

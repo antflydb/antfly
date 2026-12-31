@@ -131,7 +131,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-175 engine regressions. They include separate 4,096-range proof recovery
+193 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -145,6 +145,17 @@ requires both rolling catalog rotation and encrypted voter replacement.
 Check the three cold receipts, the replacement disk remount, and quorum
 reads with each survivor separately. A mounted-only result cannot stand
 in for the replacement disk remount.
+
+The last two release drills check all 45 encrypted Raft and 50 encrypted
+QuePaxa derived access cases. The checks include the storage receipt
+for every case, the expected sequence of allowed and denied requests
+and the two QuePaxa statement-grant receipts. The protected index,
+statement paging and key retirement fixtures use the same primary,
+journal and snapshot settings from the [voter adapter](../../zig/e2e/antfly/encryption_qualification.py).
+The [controller tests](../../scripts/test_operation_replica.py) also
+exercise lost restore submission replies, pause and resume during a
+paginated reconciliation, and rejection of a job seen before dispatch.
+
 The scale fixture bounds preparation validation to 256 KiB of
 scratch at 4,096 ranges. This limit applies to checking for duplicate
 groups and storage domains. The encoded commands, proof pages and retained
