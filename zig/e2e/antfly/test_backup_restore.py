@@ -9943,6 +9943,8 @@ def test_three_by_three_automatically_merges_undersized_shards(
     cluster = three_by_three_backup_cluster
     table = f"automatic_merge_{time.time_ns()}"
     with requests.Session() as session:
+        assert cluster.automatic_merge_age_ms is not None
+        earliest_merge = time.monotonic() + cluster.automatic_merge_age_ms / 1000
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
         initial = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=2),
@@ -9950,6 +9952,13 @@ def test_three_by_three_automatically_merges_undersized_shards(
         )
         assert initial, cluster.debug_logs()
         table_id, initial_groups = initial
+        for replica in cluster.last_metadata_snapshots:
+            created = {
+                int(status["group_id"]): status["created_at_millis"]
+                for status in replica["merged_group_statuses"]
+                if int(status["group_id"]) in initial_groups
+            }
+            assert created.keys() == initial_groups and all(created.values()), created
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
         receiver, donor = sorted(
             (
@@ -9976,6 +9985,7 @@ def test_three_by_three_automatically_merges_undersized_shards(
             timeout_s=120,
         )
         assert merged, cluster.debug_logs()
+        assert time.monotonic() >= earliest_merge, "merged before the minimum shard age"
         assert merged == (table_id, {int(receiver["group_id"])}), merged
         for replica in cluster.last_metadata_snapshots:
             assert statement_phase(replica) == "finalized"

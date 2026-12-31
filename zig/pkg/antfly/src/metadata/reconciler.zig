@@ -1470,8 +1470,7 @@ pub const Reconciler = struct {
         now_realtime_ms: u64,
     ) bool {
         if (self.config.min_shard_merge_age_millis == 0) return true;
-        if (status.created_at_millis == 0) return true;
-        if (now_realtime_ms < status.created_at_millis) return false;
+        if (status.created_at_millis == 0 or now_realtime_ms < status.created_at_millis) return false;
         return now_realtime_ms - status.created_at_millis >= self.config.min_shard_merge_age_millis;
     }
 
@@ -3776,6 +3775,7 @@ fn mergeHealthyGroupStatusFallback(
     group_id: u64,
 ) ?MergedGroupStatus {
     var latest: ?table_manager.GroupStatusReport = null;
+    var creation: table_manager.GroupCreationEvidence = .{};
     var leader_evidence: table_manager.GroupLeaderEvidence = .{};
     var voter_set_evidence: table_manager.VoterSetEvidence = .{};
     var healthy_voter_reports: u16 = 0;
@@ -3810,6 +3810,7 @@ fn mergeHealthyGroupStatusFallback(
                 healthy_voter_reports +|= 1;
                 counted_voter_for_store = true;
             }
+            creation.observe(status);
             leader_evidence.observe(store.store_id, status);
             voter_set_evidence.observe(status);
             transition_pending = transition_pending or status.transition_pending;
@@ -3832,7 +3833,7 @@ fn mergeHealthyGroupStatusFallback(
         .disk_bytes = base.disk_bytes,
         .disk_bytes_known = base.disk_bytes_known,
         .empty = base.empty,
-        .created_at_millis = base.created_at_millis,
+        .created_at_millis = creation.first_seen_millis,
         .updated_at_millis = base.updated_at_millis,
         .leader_known = false,
         .leader_store_id = 0,
@@ -8007,6 +8008,7 @@ test "metadata reconciler requires fresh matching QuePaxa voters and explicit te
                 .doc_count = 2,
                 .disk_bytes = 30,
                 .disk_bytes_known = true,
+                .created_at_millis = 1,
                 .updated_at_millis = now,
                 .local_voter = true,
                 .voter_count = nodes.len,
@@ -8127,6 +8129,7 @@ test "metadata reconciler reserves shard limits across concurrent tenant splits 
             .doc_count = 2,
             .disk_bytes = 30,
             .disk_bytes_known = true,
+            .created_at_millis = 1,
             .updated_at_millis = now,
             .local_leader = true,
             .local_voter = true,
@@ -8924,6 +8927,7 @@ test "metadata reconciler plans an automatic merge from adjacent small fresh gro
                     .disk_bytes = 20,
                     .disk_bytes_known = true,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -8937,6 +8941,7 @@ test "metadata reconciler plans an automatic merge from adjacent small fresh gro
                     .disk_bytes = 15,
                     .disk_bytes_known = true,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9068,6 +9073,7 @@ test "metadata reconciler does not automatically merge incompatible doc identity
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9076,6 +9082,7 @@ test "metadata reconciler does not automatically merge incompatible doc identity
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9170,6 +9177,7 @@ test "metadata reconciler does not automatically merge stale doc identity range 
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9178,6 +9186,7 @@ test "metadata reconciler does not automatically merge stale doc identity range 
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9614,6 +9623,7 @@ test "metadata reconciler does not merge when a replica is missing healthy group
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9622,6 +9632,7 @@ test "metadata reconciler does not merge when a replica is missing healthy group
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9690,6 +9701,7 @@ test "metadata reconciler does not merge when authoritative voter reports are in
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9700,6 +9712,7 @@ test "metadata reconciler does not merge when authoritative voter reports are in
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9763,6 +9776,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9780,6 +9794,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
             .group_statuses = @constCast((&[_]table_manager.GroupStatusReport{
                 .{
                     .group_id = 41331,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_voter = true,
                     .voter_count = 2,
@@ -9789,6 +9804,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9806,6 +9822,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
             .group_statuses = @constCast((&[_]table_manager.GroupStatusReport{
                 .{
                     .group_id = 41332,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_voter = true,
                     .voter_count = 2,
@@ -9837,6 +9854,18 @@ test "metadata reconciler does not merge under-replicated groups when placement 
     defer plan.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 0), plan.merge_upserts.len);
+}
+
+test "metadata reconciler requires evidence of the minimum automatic merge age" {
+    var planner = Reconciler.initWithConfig(std.testing.allocator, .{ .min_shard_merge_age_millis = 20 });
+    defer planner.deinit();
+    const unknown = MergedGroupStatus{ .group_id = 4 };
+    try std.testing.expect(!planner.groupOldEnoughForMerge(unknown, 100));
+    try std.testing.expect(!planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 110 }, 100));
+    try std.testing.expect(!planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 81 }, 100));
+    try std.testing.expect(planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 80 }, 100));
+    planner.config.min_shard_merge_age_millis = 0;
+    try std.testing.expect(planner.groupOldEnoughForMerge(unknown, 100));
 }
 
 test "metadata reconciler does not merge shards that are younger than the merge age threshold" {
@@ -10124,6 +10153,7 @@ test "metadata reconciler does not merge below min shards per table" {
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -10132,6 +10162,7 @@ test "metadata reconciler does not merge below min shards per table" {
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
