@@ -1422,7 +1422,8 @@ const Builder = struct {
         for (statement.windows, windows) |definition, *out| {
             const wrapped = try self.scalarNode(.{ .call = .{ .name = "row_number", .args = &.{}, .window = definition.window } });
             const rewritten = try self.expression(source.columns, wrapped, &.{});
-            out.* = .{ .name = definition.name, .window = rewritten.call.window.? };
+            out.* = definition;
+            out.window = rewritten.call.window.?;
         }
         result.windows = windows;
         if (result.predicate) |predicate_| {
@@ -2785,7 +2786,7 @@ const Inputs = struct {
                 }
                 for (part.args) |arg| try self.expression(arg);
                 if (part.filter) |filter| try self.expression(filter);
-                if (part.window) |spec| try self.window(spec);
+                if (part.window) |spec| try self.window(spec, null);
             },
             .case_when => |part| {
                 for (part.branches) |branch| {
@@ -2818,12 +2819,17 @@ const Inputs = struct {
         if (key.expression) |expr| try self.expression(expr) else if (key.position == null) try self.field(key.field);
     }
 
-    fn window(self: *Inputs, spec: ast.Window) !void {
+    fn window(self: *Inputs, spec: ast.Window, staged: ?[]const bool) !void {
+        if (staged) |mask| if (mask.len != spec.partition.len + spec.order.len) return error.InvalidSqlBackendResponse;
         if (spec.reference) |name| {
             if (self.named_windows) |named| self.private_sources |= named.get(name) orelse 0;
         }
-        for (spec.partition) |part| try self.expression(part);
-        for (spec.order) |key| try self.order(key);
+        for (spec.partition, 0..) |part, i| {
+            if (staged == null or staged.?[i]) try self.expression(part);
+        }
+        for (spec.order, spec.partition.len..) |key, i| {
+            if (staged == null or staged.?[i]) try self.order(key);
+        }
     }
 
     fn selection(self: *Inputs, statement: ast.Select, table: ?*const catalog.Table) !void {
@@ -2857,9 +2863,10 @@ fn markSelect(alloc: Allocator, needed: *std.StringHashMapUnmanaged(void), state
     var inputs: Inputs = .{ .names = .{ .alloc = alloc, .needed = needed } };
     for (statement.columns) |item| try inputs.projection(item);
     try inputs.selection(statement, null);
-    // Lowering preserves named-window input demand even for an unused
-    // definition. Its staged scalar subqueries retain cardinality errors.
-    for (statement.windows) |definition| try inputs.window(definition.window);
+    // Active uses already contain the expanded window. Binding checked
+    // every declaration's grants. Only staged scalar subqueries still
+    // require evaluation of an otherwise unused definition.
+    for (statement.windows) |definition| if (definition.staged_inputs) |mask| try inputs.window(definition.window, mask);
     for (statement.order_by) |key| try inputs.order(key);
 }
 
@@ -2926,7 +2933,7 @@ pub const ProjectionProtection = struct {
             // Named windows can inherit earlier definitions. An unrelated
             // declaration must not taint the public ranking in this one.
             var named: Inputs = .{ .names = names, .sources = provenance, .named_windows = &windows };
-            try named.window(definition.window);
+            try named.window(definition.window, null);
             if (named.private_sources != 0) try windows.put(a, definition.name, named.private_sources);
         }
         var selection: Inputs = .{ .names = names, .sources = provenance, .private_sources = rows, .named_windows = &windows };

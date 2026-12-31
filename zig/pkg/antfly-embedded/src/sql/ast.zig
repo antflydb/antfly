@@ -198,7 +198,13 @@ pub const Select = struct {
         return if (self.scalar_cardinality_limit) @min(requested, 2) else requested;
     }
 };
-pub const NamedWindow = struct { name: []const u8, window: Window };
+pub const NamedWindow = struct {
+    name: []const u8,
+    window: Window,
+    /// Partition inputs followed by order inputs with scheduled scalar
+    /// producers, demanded even when no output uses the window.
+    staged_inputs: ?[]const bool = null,
+};
 
 pub const PhaseScope = struct {
     /// Forwarded source identities; null denotes a hidden computed result.

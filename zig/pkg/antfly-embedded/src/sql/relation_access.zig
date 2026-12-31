@@ -1044,6 +1044,7 @@ test "SQL relation access authorizes each alias before projecting live managed f
         sql: []const u8,
         grants: []const u64,
         pruned: bool = false,
+        last_scan_fields: ?[]const []const u8 = null,
         set_reads_notes: ?bool = null,
         public_star: bool = false,
         storage_order: ?[]const []const u8 = null,
@@ -1071,6 +1072,14 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "SELECT q.n FROM (SELECT octet_length(notes) AS bucket,count(*) AS n FROM reports GROUP BY 1) q", .grants = &.{1} },
         .{ .sql = "WITH q AS MATERIALIZED (SELECT balance AS bucket,count(*) AS n FROM reports GROUP BY bucket) SELECT n FROM q", .grants = &.{2} },
         .{ .sql = "SELECT row_number() OVER (ORDER BY balance) AS n FROM reports", .grants = &.{2} },
+        // Keep the grant on every declaration after the window validation
+        // bind. Only an active use or a staged subquery needs physical cells.
+        .{ .sql = "SELECT notes FROM reports WINDOW w AS (ORDER BY balance)", .grants = &.{3}, .last_scan_fields = &.{"notes"} },
+        .{ .sql = "SELECT * FROM reports WINDOW w AS (ORDER BY balance)", .grants = &.{2}, .public_star = true, .last_scan_fields = &.{"visits"} },
+        .{ .sql = "SELECT r.visits FROM reports r WINDOW w AS (ORDER BY octet_length(r.notes))", .grants = &.{1}, .pruned = true },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT visits FROM reports WINDOW w AS (ORDER BY octet_length(notes))) SELECT visits FROM q", .grants = &.{1}, .pruned = true },
+        .{ .sql = "SELECT row_number() OVER w FROM reports WINDOW w AS (ORDER BY balance), unused AS (ORDER BY octet_length(notes))", .grants = &.{3}, .last_scan_fields = &.{"amount"} },
+        .{ .sql = "SELECT r.visits FROM reports r WINDOW w AS (PARTITION BY octet_length(r.notes) ORDER BY (SELECT max(balance) FROM reports))", .grants = &.{ 1, 2 }, .pruned = true, .last_scan_fields = &.{"amount"} },
         .{ .sql = "SELECT a.visits FROM reports a JOIN reports b USING (balance)", .grants = &.{ 2, 2 } },
         .{ .sql = "SELECT count(*) FROM reports a NATURAL JOIN reports b", .grants = &.{ 3, 3 } },
         .{ .sql = "SELECT count(*) FROM records a NATURAL JOIN archive.records b", .grants = &.{ 3, 3 } },
@@ -1152,6 +1161,10 @@ test "SQL relation access authorizes each alias before projecting live managed f
             const scan = bound.relation.?.scans[0];
             try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
             try std.testing.expectEqualDeep(@as([]const []const u8, &.{"visits"}), scan.request.fields);
+        }
+        if (case.last_scan_fields) |expected| {
+            const scans = bound.relation.?.scans;
+            try std.testing.expectEqualDeep(expected, scans[scans.len - 1].request.fields);
         }
         if (case.set_reads_notes) |expected| {
             try std.testing.expectEqual(2, bound.relation.?.scans.len);

@@ -19,15 +19,27 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const Allocator = std.mem.Allocator;
 
+fn windowHasSubquery(window: ast.Window) bool {
+    for (window.partition) |value| if (has(value)) return true;
+    for (window.order) |order| if (order.expression) |value| if (has(value)) return true;
+    return false;
+}
+
+fn stagedWindowInputs(alloc: Allocator, definition: ast.NamedWindow) !?[]const bool {
+    const window = definition.window;
+    if (!windowHasSubquery(window)) return definition.staged_inputs;
+    const staged = try alloc.alloc(bool, window.partition.len + window.order.len);
+    for (window.partition, 0..) |input, i| staged[i] = has(input);
+    for (window.order, window.partition.len..) |order, i| staged[i] = if (order.expression) |input| has(input) else false;
+    return staged;
+}
+
 pub fn has(node: *const ast.Scalar) bool {
     return switch (node.*) {
         .call => |part| blk: {
             if (part.subquery != null) break :blk true;
             for (part.args) |arg| if (has(arg)) break :blk true;
-            if (part.window) |window| {
-                for (window.partition) |value| if (has(value)) break :blk true;
-                for (window.order) |order| if (order.expression) |value| if (has(value)) break :blk true;
-            }
+            if (part.window) |window| if (windowHasSubquery(window)) break :blk true;
             break :blk if (part.filter) |filter| has(filter) else false;
         },
         .unary => |part| has(part.operand),
@@ -94,10 +106,7 @@ pub fn accepts(statement: ast.Select) bool {
     for (statement.group_by) |value| if (has(value)) return true;
     if (statement.having) |value| if (has(value)) return true;
     for (statement.order_by) |order| if (order.expression) |value| if (has(value)) return true;
-    for (statement.windows) |definition| {
-        for (definition.window.partition) |value| if (has(value)) return true;
-        for (definition.window.order) |order| if (order.expression) |value| if (has(value)) return true;
-    }
+    for (statement.windows) |definition| if (windowHasSubquery(definition.window)) return true;
     return false;
 }
 const Names = std.StringHashMapUnmanaged(void);
@@ -1365,6 +1374,7 @@ pub fn lowerWithPreparedScope(alloc: Allocator, statement: ast.Select, prepared_
     for (statement.windows, definitions) |definition, *out| out.* = .{
         .name = definition.name,
         .window = try builder.rewriteWindow(definition.window, builder.window_demand),
+        .staged_inputs = try stagedWindowInputs(alloc, definition),
     };
     result.windows = definitions;
     const groups = try alloc.alloc(*const ast.Scalar, statement.group_by.len);
