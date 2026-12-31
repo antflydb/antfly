@@ -26516,6 +26516,7 @@ def _export_with_diagnostics(cluster, cli, *arguments):
     if not result.returncode:
         return
     classes = set()
+    cohort = set()
     for path, offset in offsets.items():
         try:
             with path.open("rb") as log:
@@ -26526,17 +26527,25 @@ def _export_with_diagnostics(cluster, cli, *arguments):
         for match in re.finditer(
             rb"(?:table backup (?:preflight )?failed phase=(?:manifest_lookup|execution) |"
             rb"encrypted table backup failed |"
-            rb"backup cohort action failed action=[a-z_]+ phase=[a-z_]+ "
+            rb"backup cohort action failed action=(?P<action>begin|drain_status|pin|release|cancel) "
+            rb"phase=(?P<phase>freezing|draining|capturing|releasing|reclaiming|cancelling|cancel_reclaiming) "
             rb"owner_ordinal=\d+ group_id=\d+ revision=\d+ )"
-            rb"class=([A-Z][a-zA-Z0-9]{0,95})(?=\s|$)",
+            rb"class=(?P<reason>[A-Z][a-zA-Z0-9]{0,95})(?=\s|$)",
             tail,
         ):
-            classes.add(match[1].decode("ascii"))
+            reason = match["reason"].decode("ascii")
+            classes.add(reason)
+            if match["action"]:
+                # Distinguish an ambiguous freeze from a failed cleanup.
+                # Only bounded protocol labels are safe to report here.
+                phase = match["phase"].decode("ascii")
+                action = match["action"].decode("ascii")
+                cohort.add(f"{phase}/{action}={reason}")
     status = re.search(rb"API error ([1-5]\d\d):", result.stderr)
     code = int(status[1]) if status else None
     pytest.fail(
         f"antfly backup exited {result.returncode}, HTTP {code}, "
-        f"server error classes={sorted(classes)}"
+        f"server error classes={sorted(classes)}, cohort={sorted(cohort)}"
     )
 
 
@@ -26555,8 +26564,12 @@ def test_export_diagnostics_keep_only_current_server_error_classes(tmp_path):
         with path.open("ab") as log:
             log.write(
                 b"table backup failed phase=execution class=ReadUnavailable row=private\n"
-                b"backup cohort action failed action=pin phase=pinning "
+                b"backup cohort action failed action=begin phase=freezing "
+                b"owner_ordinal=1 group_id=7 revision=1 class=RaftBatchWriteOutcomeUnknown\n"
+                b"backup cohort action failed action=pin phase=cancel_reclaiming "
                 b"owner_ordinal=2 group_id=4 revision=3 class=Timeout\n"
+                b"backup cohort action failed action=private phase=freezing "
+                b"owner_ordinal=1 group_id=4 revision=1 class=Unrelated\n"
                 b"encrypted table backup failed class=Timeout_private\n"
                 b"other class=Unrelated\n"
             )
@@ -26567,7 +26580,8 @@ def test_export_diagnostics_keep_only_current_server_error_classes(tmp_path):
     assert calls == [("backup", False)]
     assert str(failure.value) == (
         "antfly backup exited 1, HTTP 500, "
-        "server error classes=['ReadUnavailable', 'Timeout']"
+        "server error classes=['RaftBatchWriteOutcomeUnknown', 'ReadUnavailable', 'Timeout'], "
+        "cohort=['cancel_reclaiming/pin=Timeout', 'freezing/begin=RaftBatchWriteOutcomeUnknown']"
     )
 
 
