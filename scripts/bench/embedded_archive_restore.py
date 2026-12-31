@@ -36,8 +36,12 @@ within each process. The harness checks them after the workers finish.
 After timing and verifying the restored file, require two failed read-only
 opens, one without credentials and one with only the archive keyring.
 
-Compare computes rates for each trial before taking medians. Raw values
-count the random input before hex or base64 encoding.
+Each restore reports raw input and encrypted archive bytes per second through
+close. Raw values count random input before hex or base64 encoding. Compare
+computes the rates for each trial before taking medians. peak_rss_bytes is
+the cumulative process high-water mark through close. restore_new_peak_bytes
+is its growth over the pre-restore mark and can be zero even when the restore
+allocated memory. Neither metric isolates live allocations.
 max_peak_rss_bytes records the worst import, close, verification and optional
 independent reader peaks for each build. Do not sum these high-water marks.
 """
@@ -415,6 +419,54 @@ def dense_recall(db, info):
     }
 
 
+def fixture_table_keys(info):
+    rows = info["rows"]
+    if info.get("index_searches"):
+        return {"default": range(rows)}
+    return {"default": range(0, rows, 2), "named": range(1, rows, 2)}
+
+
+def verify_table_rows(table, expected):
+    # A strictly increasing scan of N canonical IDs in the expected range
+    # proves membership without retaining a second copy of the key set.
+    # Operational status can use index counts, so page the primary instead.
+    start = b""
+    count = 0
+    digits = len(str(expected.stop))
+    while True:
+        limit = min(512, len(expected) - count + 1)
+        page = table.scan(
+            {
+                "from_key_b64": base64.b64encode(start).decode(),
+                "inclusive_from": False,
+                "include_documents": False,
+                "limit": limit,
+            }
+        )["hashes"]
+        if (
+            not isinstance(page, list)
+            or len(page) > limit
+            or count + len(page) > len(expected)
+        ):
+            raise ValueError("unexpected restored key inventory")
+        for item in page:
+            key = base64.b64decode(item["id_b64"], validate=True)
+            if (
+                key <= start
+                or len(key) > digits
+                or not key.isdigit()
+                or (len(key) > 1 and key.startswith(b"0"))
+                or int(key) not in expected
+            ):
+                raise ValueError("invalid or unordered restored key inventory")
+            start = key
+        count += len(page)
+        if len(page) < limit:
+            if count != len(expected):
+                raise ValueError("incomplete restored key inventory")
+            return count
+
+
 def verify_restored(path, recovery, info):
     import antfly_embedded as af
 
@@ -437,6 +489,8 @@ def verify_restored(path, recovery, info):
                 )
         verification["peak_through_search_bytes"] = peak_rss_bytes()
     with af.open_readonly(path, file_keyring=recovery) as db:
+        expected = fixture_table_keys(info)
+        counts = {}
         if searches:
             if info.get("term_only"):
                 verify_term_projection(db)
@@ -477,9 +531,14 @@ def verify_restored(path, recovery, info):
                     table = named if i % 2 else db
                     if table.lookup(str(i)) != document(i, info["value_bytes"]):
                         raise ValueError(f"restore mismatch at row {i}")
+                counts["named"] = verify_table_rows(named, expected["named"])
         # Keep the integrity walk out of the timed import and search passes.
+        if sorted(db.list_tables()) != sorted(expected):
+            raise ValueError("unexpected restored table inventory")
+        counts["default"] = verify_table_rows(db, expected["default"])
         if db.check()["valid"] is not True:
             raise ValueError("restored Lite file failed integrity checks")
+        verification["verified_table_rows"] = counts
         verification["integrity_verified"] = True
     verification["peak_through_verification_bytes"] = peak_rss_bytes()
     return verification
@@ -525,15 +584,44 @@ def restore_directory(root, destination):
         yield destination
 
 
+def read_workload(path):
+    info = json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    if not isinstance(info, dict) or any(
+        type(info.get(key)) is not int or info[key] <= 0
+        for key in ("rows", "value_bytes")
+    ):
+        raise ValueError("invalid restore fixture dimensions")
+    return info
+
+
+def input_rates(info, seconds):
+    return {
+        "restore_rows_per_second": info["rows"] / seconds,
+        "raw_value_restore_bytes_per_second": info["rows"]
+        * info["value_bytes"]
+        / seconds,
+    }
+
+
+def restore_peak_growth(before, imported, closed):
+    if not all(type(value) is int for value in (before, imported, closed)) or not (
+        0 < before <= imported <= closed
+    ):
+        raise ValueError("invalid restore process high-water marks")
+    return closed - before
+
+
 def restore(root, destination=None, file_keyring=None, *, source_sha256=None):
     import antfly_embedded as af
 
-    info = json.loads((root / "fixture.json").read_text())
+    info = read_workload(root / "fixture.json")
     archive = root / "backup.afe"
+    source_generation = file_generation(archive.stat())
     recovery = file_keyring or root / "restore-key.json"
     pin = {} if source_sha256 is None else {"source_sha256": source_sha256}
     with restore_directory(root, destination) as tmp:
         path = tmp / "target.aflite"
+        before = peak_rss_bytes()
         usage_start = resource.getrusage(resource.RUSAGE_SELF)
         cpu_start = time.process_time()
         start = time.monotonic()
@@ -556,24 +644,28 @@ def restore(root, destination=None, file_keyring=None, *, source_sha256=None):
         denials = verify_destination_keys(path, root / "archive-key.json")
         if file_generation(path.lstat()) != generation:
             raise ValueError("restored database changed during verification")
+        if file_generation(archive.stat()) != source_generation:
+            raise ValueError("restore archive changed during measurement")
         return {
             **info,
             **verification,
+            **input_rates(info, closed - start),
             "destination_denials": denials,
             "verified_source_sha256": source_sha256,
-            "archive_bytes": archive.stat().st_size,
+            "archive_bytes": source_generation[2],
             "restore_seconds": closed - start,
             "restore_cpu_seconds": cpu_seconds,
             "restore_user_seconds": usage_end.ru_utime - usage_start.ru_utime,
             "restore_system_seconds": usage_end.ru_stime - usage_start.ru_stime,
             "restore_minor_faults": usage_end.ru_minflt - usage_start.ru_minflt,
             "restore_major_faults": usage_end.ru_majflt - usage_start.ru_majflt,
-            "archive_restore_bytes_per_second": archive.stat().st_size
-            / (closed - start),
+            "archive_restore_bytes_per_second": source_generation[2] / (closed - start),
             "create_seconds": ready - start,
             "import_seconds": imported - ready,
             "close_seconds": closed - imported,
+            "peak_before_restore_bytes": before,
             "peak_through_import_bytes": import_peak,
+            "restore_new_peak_bytes": restore_peak_growth(before, import_peak, peak),
             "restored_file_bytes": generation[2],
             "restored_generation": generation,
             "peak_rss_bytes": peak,
@@ -964,13 +1056,7 @@ class RestoreInputs:
         self.archive_bytes = self.generations[self.files[0]][2]
 
     def workload(self):
-        info = json.loads(self.fixture.read_text())
-        if not isinstance(info, dict) or any(
-            type(info.get(key)) is not int or info[key] <= 0
-            for key in ("rows", "value_bytes")
-        ):
-            raise ValueError("invalid restore fixture dimensions")
-        return info
+        return read_workload(self.fixture)
 
     def fingerprints(self):
         cache = {}
@@ -999,6 +1085,22 @@ class RestoreInputs:
             raise ValueError("missing restore or reader integrity verification")
         if report.get("destination_denials") != DESTINATION_DENIALS:
             raise ValueError("missing or invalid destination key denials")
+        expected = {
+            name: len(keys)
+            for name, keys in fixture_table_keys(self.workload()).items()
+        }
+        readers = (report, report["cold_reopen"]) if cold_reopen else (report,)
+        for reader in readers:
+            counts = reader.get("verified_table_rows")
+            if counts != expected or any(type(n) is not int for n in counts.values()):
+                raise ValueError("missing or inconsistent restored table inventory")
+        growth = report.get("restore_new_peak_bytes")
+        if type(growth) is not int or growth != restore_peak_growth(
+            report.get("peak_before_restore_bytes"),
+            report.get("peak_through_import_bytes"),
+            report.get("peak_rss_bytes"),
+        ):
+            raise ValueError("missing or inconsistent restore peak growth")
 
 
 def measure_profile(root, destination, file_keyring, **options):
@@ -1054,11 +1156,13 @@ def restore_trial_metrics(info, report, *, cold_reopen, require_mixed_indexes=Fa
         or rate != report["archive_bytes"] / seconds
     ):
         raise ValueError("invalid restore timing or inconsistent archive throughput")
-    raw_bytes = info["rows"] * info["value_bytes"]
-    metrics = {
-        "restore_rows_per_second": info["rows"] / seconds,
-        "raw_value_restore_bytes_per_second": raw_bytes / seconds,
-    }
+    metrics = input_rates(info, seconds)
+    if any(
+        key in report
+        and (type(report[key]) not in (int, float) or report[key] != value)
+        for key, value in metrics.items()
+    ):
+        raise ValueError("inconsistent restore input throughput")
     indexed = bool(info.get("index_searches"))
     verified_peak(report, indexed=indexed)
     if cold_reopen:
@@ -1224,6 +1328,8 @@ def compare(
                     "restore_system_seconds",
                     "restore_minor_faults",
                     "restore_major_faults",
+                    "peak_before_restore_bytes",
+                    "restore_new_peak_bytes",
                     "peak_through_import_bytes",
                     "stage_primary_ns",
                     *RESTORE_TIMINGS,
@@ -1572,7 +1678,7 @@ def main():
             graph=args.graph,
         )
     elif args.command == "reopen":
-        info = json.loads(args.fixture.read_text())
+        info = read_workload(args.fixture)
         result = verify_restored(args.database, args.file_keyring, info)
         print(json.dumps({**result, "peak_rss_bytes": peak_rss_bytes()}))
     else:
