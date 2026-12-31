@@ -31,6 +31,89 @@ from recovery import operation_control
 from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
+    tmp_path, monkeypatch, backend
+):
+    import zlib
+    from pathlib import Path
+
+    import voter_qualification as voter
+
+    # Use the production stopped-root collector and fixture files. Only the
+    # native authentication and offline fleet subprocess are substituted.
+    root = tmp_path / "data-7-replicas"
+    root.mkdir()
+    identity = b"AFROOTI1" + struct.pack("<I", 1) + bytes(range(16))
+    (root / "root_identity.checkpoint").write_bytes(
+        identity + struct.pack("<I", zlib.crc32(identity))
+    )
+    binary = tmp_path / "fixture"
+    binary.touch()
+    ring = tmp_path / "successor"
+    ring.touch()
+    target = SimpleNamespace(backend=backend, cli_binary=binary)
+    group = root / "group-42"
+    table = group / "table-db"
+    session = root / "api-transaction-sessions"
+    journal = table / "change_journal"
+    enrolled = {}
+    for index, path in enumerate((session, table, journal), 1):
+        (path / "wal").mkdir(parents=True)
+        (path / "wal.protection").write_bytes(bytes(64))
+        (path / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+        envelope = path / "directory.key"
+        envelope.write_bytes(bytes([index]))
+        enrolled[str(path.relative_to(root))] = dict(
+            store_id=f"{index:032x}", sha256=voter.file_sha256(envelope).hex()
+        )
+    (group / "table-directory-key.enrolled").touch()
+    (journal / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
+    # This key belongs to a separate consensus audit.
+    consensus = group / "node-7/wal"
+    consensus.mkdir(parents=True)
+    (consensus / "directory.key").write_bytes(b"separate")
+    current = voter._PrimaryCut(root, (42,), enrolled)
+    mismatch = False
+
+    def audit(cluster, copies, roots, successor, key_id, *, predecessor):
+        assert cluster is target and set(roots) == {session, table}
+        assert successor == ring and key_id == "migration" and predecessor
+        items = []
+        for item in copies:
+            path = Path(item["path"])
+            assert not path.is_relative_to(consensus)
+            assert item["sha256"] == voter.file_sha256(path).hex()
+            receipt = dict(ref=item["ref"])
+            if item["format"] == "directory_key":
+                name = str(path.parent.relative_to(root))
+                receipt.update(
+                    wrapping_key_id="successor",
+                    expected_sha256=item["sha256"],
+                    object_id="e" * 32 if mismatch else enrolled[name]["store_id"],
+                )
+            items.append(receipt)
+        return "manifest", dict(
+            copies=items, inventory_sha256=canonical_json_sha256(copies)
+        )
+
+    monkeypatch.setattr(voter.backup, "_audit_rotated_copies", audit)
+    monkeypatch.setattr(voter, "qualify_directory_inventory", lambda *a, **kw: None)
+    before = current.audit(target, ring)
+    assert before["stores"] == 3 and before["verified_copies"] >= 6
+    (table / "wal/index").write_bytes(struct.pack("<16xQQ36x", 2, 1))
+    after = current.audit(target, ring)
+    assert before["envelopes_sha256"] == after["envelopes_sha256"]
+    assert before["inventory_sha256"] != after["inventory_sha256"]
+    mismatch = True
+    with pytest.raises(AssertionError):
+        current.audit(target, ring)
+    mismatch = False
+    (group / "table-db.restore-stage-a-1").mkdir()
+    with pytest.raises(voter.stopped.InvalidRotation, match="separate staged"):
+        current.audit(target, ring)
+
+
 @pytest.mark.parametrize("mode", ["observe", "submit", "abort"])
 def test_restore_voters_pause_only_at_native_dispatch(tmp_path, mode):
     import os
@@ -1812,6 +1895,8 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         "early_clear",
         "stale",
         "other_store",
+        "other_standby",
+        "other_inventory",
         "missing_seed",
         "stale_key",
         "lost_ref",
@@ -1827,6 +1912,8 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
     store.mkdir()
     envelope = store / "directory.key"
     envelope.write_bytes(b"working")
+    manifest = tmp_path / "manifest"
+    manifest.write_bytes(b"retained archive and live stores")
     key = standby._LIVE_PRIMARY
     original = dict(
         store_id="same-primary",
@@ -1847,14 +1934,21 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                     continue
                 stale = not blocked and fault == "stale_key" and ref == "wal"
                 wrapping = key if stale else name
+                member = envelope
+                object_id = original["store_id"]
+                if ref == "standby":
+                    member = roots[1] / "directory.key"
+                    object_id = "different" if fault == "other_standby" else "standby"
+                if not blocked and fault == "other_store":
+                    object_id = "replacement"
                 rows.append(
                     dict(
                         ref=ref,
-                        format="directory_key" if ref == "primary" else "control",
-                        object_id="replacement"
-                        if not blocked and fault == "other_store"
-                        else original["store_id"],
-                        expected_sha256=standby.file_sha256(envelope).hex(),
+                        format="directory_key"
+                        if ref in ("primary", "standby")
+                        else "control",
+                        object_id=object_id,
+                        expected_sha256=standby.file_sha256(member).hex(),
                         wrapping_key_id=wrapping,
                         key_dependency=dict(key_reference=wrapping),
                         status="requires_key" if dependency else "verified_other_key",
@@ -1865,6 +1959,9 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
             stdout=json.dumps(
                 dict(
                     status="retirement_dependency" if dependency else "verified_clear",
+                    inventory_sha256="c" * 64
+                    if fault == "other_inventory"
+                    else standby.file_sha256(manifest).hex(),
                     copies=rows,
                 )
             ),
@@ -1901,6 +1998,8 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                 activation
                 / "live-generations/gen1/metadata/local-state/metadata-apply-store"
             )
+            roots[1].mkdir(parents=True)
+            (roots[1] / "directory.key").write_bytes(b"standby envelope")
             retained_roots = standby.standby_seed_roots(
                 tmp_path / "archive", roots[1], "gen1"
             )
@@ -1927,12 +2026,13 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                 "binary",
                 roots,
                 "ring",
-                "manifest",
+                manifest,
                 original,
                 expected,
                 envelope_pin=pin,
                 profiles=None if blocked else "profiles",
                 retained_roots=retained_roots,
+                standby_scope=None if blocked else "standby",
             )
 
         if fault == "early_clear" or (fault and not blocked):

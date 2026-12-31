@@ -226,6 +226,12 @@ def test_migration_receipt_requires_a_learner_data_group(mode):
     report = migration_evidence(node)
     cut = report["observations"]["learner_resume"]
     cut["group"] = (1 << 63) - 1
+    with pytest.raises(ValueError, match=r"learner_resume\.group"):
+        migration.validate(node, report)
+    facts = report["observations"]
+    facts["enrollment"]["groups"][-1] = cut["group"]
+    for pair in facts["post_recovery"]["placement"][-3:]:
+        pair[0] = cut["group"]
     assert migration.validate(node, report) == report
     cut["group"] = 1 << 63
     with pytest.raises(ValueError, match=r"learner_resume\.group"):
@@ -279,6 +285,7 @@ def test_migration_receipt_rejects_learner_reuse_across_workloads(copied):
         (STANDBY, "independent_keys", "standby_scope_id", "standby envelope"),
         (STANDBY, "reader_replay", "page_sha256", "reader token"),
         (STANDBY, "reader_replay", "expected_sha256", "reader image"),
+        (STANDBY, "post_recovery", "inventory_sha256", "standby recovery inventory"),
     ],
 )
 def test_migration_matrix_rejects_copied_artifact_and_reader_pins(
@@ -303,6 +310,20 @@ def test_migration_matrix_rejects_copied_artifact_and_reader_pins(
         migration.validate_migrations(subset, selection=subset)
 
 
+@pytest.mark.parametrize("field", ["inventory_sha256", "store_ids_sha256"])
+def test_migration_matrix_rejects_reused_post_rejoin_root(field):
+    source, target = VOTERS[0], VOTERS[-1]
+    records = {node: migration_evidence(node) for node in (source, target)}
+    first, second = (
+        report["observations"]["post_recovery"]["inventories"]
+        for report in records.values()
+    )
+    second["5"][field] = first["6"][field]
+    migration.validate(target, records[target])
+    with pytest.raises(ValueError, match="reused post-recovery"):
+        migration.validate_migrations(records, selection=records)
+
+
 @pytest.mark.parametrize("node", migration.NODES)
 def test_migration_reader_image_cannot_stand_in_for_a_checkpoint(node):
     report = migration_evidence(node)
@@ -310,6 +331,7 @@ def test_migration_reader_image_cannot_stand_in_for_a_checkpoint(node):
     if node in STANDBY:
         image = facts["reader_replay"]["resumed_sha256"]
         facts["archives"]["sha256"] = image
+        facts["post_recovery"]["archive_sha256"] = image
     else:
         image = facts["reader_rejoin"]["released_sha256"]
     facts["checkpoints"]["sha256"] = image
@@ -425,6 +447,98 @@ def test_resume_preserves_native_restore_job_and_backend_attempt(node):
 
 
 @pytest.mark.parametrize("node", VOTERS)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_survivor",
+        "missing_departed",
+        "missing_receiver",
+        "missing_detached",
+        "wrong_roster",
+        "other_group",
+        "copied_votes",
+        "substituted_survivor",
+        "substituted_receiver",
+        "other_detached_store",
+        "old_detached_envelope",
+        "missing_control",
+        "wrong_scope",
+        "wrong_predecessor",
+        "other_reader",
+        "other_checkpoint",
+        "other_history",
+        "retirement_authorized",
+    ],
+)
+def test_post_rejoin_requires_every_approved_physical_copy(node, fault):
+    report = migration_evidence(node)
+    post = report["observations"]["post_recovery"]
+    audits = post["inventories"]
+    changed = "e" * 64
+    if fault.startswith("missing_") and fault != "missing_control":
+        del audits[
+            {
+                "missing_survivor": "5",
+                "missing_departed": "6",
+                "missing_receiver": "7",
+                "missing_detached": "retained-4",
+            }[fault]
+        ]
+    elif fault == "wrong_roster":
+        post["placement"][-1][1] = 6
+    elif fault == "other_group":
+        post["placement"][0][0] = 999
+    elif fault == "copied_votes":
+        audits["5"]["inventory_sha256"] = audits["6"]["inventory_sha256"]
+    elif fault == "substituted_survivor":
+        audits["5"]["envelopes_sha256"] = changed
+    elif fault == "substituted_receiver":
+        audits["7"]["envelopes_sha256"] = changed
+    elif fault == "other_detached_store":
+        audits["retained-4"]["store_ids_sha256"] = audits["5"]["store_ids_sha256"]
+    elif fault == "old_detached_envelope":
+        audits["retained-4"]["envelopes_sha256"] = audits["4"]["envelopes_sha256"]
+    elif fault == "missing_control":
+        audits["6"]["verified_copies"] = 2 * audits["6"]["stores"] - 1
+    else:
+        field, value = {
+            "wrong_scope": ("scope", "consensus"),
+            "wrong_predecessor": ("key_reference", "archive"),
+            "other_reader": ("released_sha256", changed),
+            "other_checkpoint": ("cold_reopen_sha256", changed),
+            "other_history": ("retained_sha256", changed),
+            "retirement_authorized": ("key_retirement_authorized", True),
+        }[fault]
+        post[field] = value
+    with pytest.raises(ValueError, match="post.recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("scope", "session_table_journal"),
+        ("status", "retirement_dependency"),
+        ("key_reference", "metadata"),
+        ("primary_scope_id", "f" * 32),
+        ("standby_scope_id", "f" * 32),
+        ("archive_sha256", "f" * 64),
+        ("inventory_sha256", "0" * 64),
+        ("fence_sha256", "f" * 64),
+        ("durable_lsn", 5),
+        ("verified_copies", 7),
+        ("key_retirement_authorized", True),
+    ],
+)
+def test_post_promotion_reconciles_the_live_key_only(node, field, value):
+    report = migration_evidence(node)
+    report["observations"]["post_recovery"][field] = value
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", VOTERS)
 def test_cold_recovery_requires_all_voters_and_retained_controls(node):
     report = migration_evidence(node)
     facts = report["observations"]
@@ -464,6 +578,7 @@ def test_cold_standby_requires_both_fences_and_both_live_root_inventories(node):
     facts["journals"]["files"] = 5
     for count in range(8, 13):
         facts["retained"]["dependencies"] = count
+        facts["post_recovery"]["verified_copies"] = count
         migration.validate(node, report)
     for count in (7, 13):
         facts["retained"]["dependencies"] = count
@@ -497,6 +612,7 @@ def test_standby_receipts_follow_one_promotion_with_a_representable_lsn(node):
         for step in ("reader_fencing", "promotion"):
             facts[step]["switch_lsn"] = lsn + 1
         facts["restart"]["durable_lsn"] = lsn + 1
+        facts["post_recovery"]["durable_lsn"] = lsn + 1
         if lsn == 2**64 - 2:
             migration.validate(node, report)
         else:

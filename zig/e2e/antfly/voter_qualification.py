@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -52,6 +53,7 @@ from test_encrypted_volume_recovery import keyring
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(SCRIPTS))
+    import rewrap_stopped_voter as stopped
     from recovery.quepaxa_journals import confirmed_learner_progress
     from recovery.operation_voter import (
         capture_voters,
@@ -355,6 +357,104 @@ def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=
         backup.assert_voter_no_cleartext(target._data_volume(node), node, markers)
     pending = indexes.audit(target, groups, nodes)
     assert not pending, ("uncommitted vector WALs after drain", len(pending))
+
+
+@dataclass(frozen=True)
+class _PrimaryCut:
+    """The enrolled stores, independent of mutable WAL and index generations."""
+
+    root: Path
+    groups: tuple
+    stores: dict
+
+    @property
+    def store_ids(self):
+        return {name: row["store_id"] for name, row in self.stores.items()}
+
+    @property
+    def digest(self):
+        return backup.canonical_json_sha256(
+            {
+                name: [row["store_id"], row["sha256"]]
+                for name, row in self.stores.items()
+            }
+        )
+
+    def audit(self, target, successor):
+        # Re-enumerate the stopped root. Cold recovery may legitimately
+        # advance the WAL and replace index runs. A prior inventory cannot
+        # authorize those new bytes or a different directory envelope.
+        root = self.root
+        authority = root / "root_identity.checkpoint"
+        identity = authority.read_bytes()
+        assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+        root_id = identity[12:28].hex()
+        snapshots, roster = {}, {}
+        selected = stopped.targets(
+            root,
+            target.backend,
+            root_id,
+            self.groups,
+            snapshots=snapshots,
+            roster=roster,
+        )
+        names = {str(store.relative_to(root)) for store in selected}
+        assert names == self.stores.keys()
+        controls = {
+            store: stopped.storage_controls(
+                store, {}, require_logged=store.name == "api-transaction-sessions"
+            )
+            for store in selected
+        }
+        args = SimpleNamespace(
+            antfly=Path(target.cli_binary),
+            inventory_profile="rotated",
+            root_id=root_id,
+            successor=successor,
+            retained_vector_wal=(),
+            retained_index_checkpoint=(),
+        )
+        manifest = stopped.primary_inventory(
+            args, root, selected, self.stores, snapshots, controls, {}
+        )
+        copies, report = _audit_successor(target, successor, manifest["copies"])
+        assert stopped.roster_current(roster) and authority.read_bytes() == identity
+        receipts = {row["ref"]: row for row in report["copies"]}
+        assert len(receipts) == len(copies)
+        observed = {}
+        for item in copies:
+            if item["format"] != "directory_key":
+                continue
+            name = str(Path(item["path"]).parent.relative_to(root))
+            receipt = receipts[item["ref"]]
+            assert receipt["wrapping_key_id"] == "successor"
+            assert receipt["expected_sha256"] == self.stores[name]["sha256"]
+            observed[name] = receipt["object_id"]
+        assert observed == self.store_ids
+        return dict(
+            stores=len(observed),
+            verified_copies=len(copies),
+            store_ids_sha256=backup.canonical_json_sha256(observed),
+            envelopes_sha256=self.digest,
+            inventory_sha256=report["inventory_sha256"],
+        )
+
+
+def _audit_successor(target, successor, copies):
+    roots = [
+        Path(row["path"]).parent
+        for row in copies
+        if row["format"] == "directory_key"
+        and Path(row["path"]).parent.name != "change_journal"
+    ]
+    assert roots
+    inventory, report = backup._audit_rotated_copies(
+        target, copies, roots, successor, "migration", predecessor=True
+    )
+    qualify_directory_inventory(
+        SCRIPTS, inventory, roots, report, "migration", blocked=False
+    )
+    return copies, report
 
 
 def _job(session, target, job_id, *, cancel=False):
@@ -1058,6 +1158,7 @@ class Migration:
             scope="session_table_journal",
             stores=len(primary_ids),
             voters=len(target.data_node_ids),
+            groups=sorted(topology[1]),
             store_ids_sha256=backup.canonical_json_sha256(sorted(primary_ids)),
         )
         # The initial relational schema can be version zero.
@@ -1093,7 +1194,7 @@ class Migration:
             # rolling rewrap restarts every voter before the small learner
             # workload needs a fresh encrypted checkpoint on each range.
             target.process_env["ANTFLY_RAFT_CHECKPOINT_ENTRIES"] = "1"
-        original = self._roll(
+        predecessor, cuts = self._roll(
             target, session, topology, rows, markers, indexes, primary_ids
         )
         if target.backend == "raft":
@@ -1121,7 +1222,7 @@ class Migration:
         departing = max(
             set(target.data_node_ids) - donors, default=max(target.data_node_ids)
         )
-        self._replace(
+        receiver, placement = self._replace(
             target,
             session,
             topology,
@@ -1129,8 +1230,43 @@ class Migration:
             markers,
             departing,
             indexes,
-            original,
+            predecessor,
             schema_version,
+        )
+        # The receiver and departing voter are stopped. Close the two
+        # remaining writers before examining any of the five disk images.
+        peers = {
+            node: process
+            for node, process in zip(
+                target.data_node_ids, target.data_procs, strict=True
+            )
+            if node != departing
+        }
+        _drain_index_writers(tuple(peers), tuple(peers.values()))
+        assert all(proc.poll() is not None for proc in target.data_procs)
+        incoming = self.evidence.observations["rejoin"]["node"]
+        assert placement == sorted(
+            [group, node] for group in topology[1] for node in (*peers, incoming)
+        )
+        cuts[str(incoming)] = receiver
+        successor = Path(
+            target.process_env[f"ANTFLY_{target.backend.upper()}_PRIMARY_KEYRING"]
+        )
+        assert len({cut.root for cut in cuts.values()}) == len(cuts) == 5
+        inventories = {name: cut.audit(target, successor) for name, cut in cuts.items()}
+        observations = self.evidence.observations
+        self.evidence.record(
+            "post_recovery",
+            scope="session_table_journal",
+            key_reference="migration",
+            successor="successor",
+            status="verified_clear",
+            key_retirement_authorized=False,
+            placement=placement,
+            retained_sha256=observations["retained"]["sha256"],
+            cold_reopen_sha256=observations["rejoin"]["sha256"],
+            released_sha256=observations["reader_rejoin"]["released_sha256"],
+            inventories=inventories,
         )
 
     def _stop_for_rewrap(
@@ -1206,6 +1342,7 @@ class Migration:
         voter_ids = tuple(target.data_node_ids)
         identities = set()
         private = set()
+        cuts = {}
         live = {
             str(group): dict(
                 voters=list(map(str, voter_ids)), quorum=len(voter_ids) // 2 + 1
@@ -1240,12 +1377,19 @@ class Migration:
                 operate=partial(controller.operate, replica, predecessor, successor),
             )
             assert len(stores) == 1 + 2 * len(groups)
+            cuts[str(node)] = _PrimaryCut(
+                replica.resolve(strict=True), tuple(groups), stores
+            )
             for name, receipt in stores.items():
                 group = name.split("/", 1)[0]
                 active = group not in {f"group-{value}" for value in cancelled}
                 (identities if active else private).add(receipt["store_id"])
             try:
-                copies, _ = self._audit(target, successor, invoke)
+                copies, _ = _audit_successor(
+                    target,
+                    successor,
+                    json.loads(invoke("--inventory-profile", "rotated"))["copies"],
+                )
             except AssertionError as error:
                 raise AssertionError(
                     ("voter inventory", node, sorted(topology[1]), sorted(cancelled))
@@ -1302,6 +1446,9 @@ class Migration:
             scope="session_table_journal",
             stores=len(identities),
             store_ids_sha256=backup.canonical_json_sha256(sorted(identities)),
+            voter_envelopes_sha256=backup.canonical_json_sha256(
+                {name: cut.digest for name, cut in cuts.items()}
+            ),
             cancelled_stores=len(private),
             predecessor="migration",
             successor="successor",
@@ -1309,7 +1456,7 @@ class Migration:
         saved_groups = sorted(
             set(topology[1]).union(self.cancelled_groups.get(voter_ids[0], ()))
         )
-        self._retire(
+        cuts["retained-4"] = self._retire(
             target,
             saved_groups,
             history.resolve(strict=True),
@@ -1319,25 +1466,8 @@ class Migration:
             donor,
             history_manifest,
         )
-        return identities | private
-
-    @staticmethod
-    def _audit(target, successor, invoke):
-        copies = json.loads(invoke("--inventory-profile", "rotated"))["copies"]
-        roots = [
-            Path(row["path"]).parent
-            for row in copies
-            if row["format"] == "directory_key"
-            and Path(row["path"]).parent.name != "change_journal"
-        ]
-        assert roots
-        inventory, report = backup._audit_rotated_copies(
-            target, copies, roots, successor, "migration", predecessor=True
-        )
-        qualify_directory_inventory(
-            SCRIPTS, inventory, roots, report, "migration", blocked=False
-        )
-        return copies, report
+        assert cuts["retained-4"].store_ids == cuts["4"].store_ids
+        return identities | private, cuts
 
     def _retire(
         self,
@@ -1429,13 +1559,20 @@ class Migration:
         assert all(
             retained[row["store_id"]] != row["sha256"] for row in recovered.values()
         )
-        _, report = self._audit(target, successor, invoke)
+        _, report = _audit_successor(
+            target,
+            successor,
+            json.loads(invoke("--inventory-profile", "rotated"))["copies"],
+        )
         assert {row["ref"] for row in report["copies"]} == dependent
+        cut = _PrimaryCut(history, tuple(groups), recovered)
         self.evidence.record(
             "retirement",
             blocked_before_rewrap=len(dependent),
             verified_copies=len(report["copies"]),
+            rewrapped_sha256=cut.digest,
         )
+        return cut
 
     def _replace(
         self,
@@ -1593,11 +1730,21 @@ class Migration:
                     Path(ring) == primary for _, _, ring, _ in inventory
                 ) == 1 + 2 * len(topology[1])
                 assert json.loads(primary.read_bytes())["active"] == "successor"
-                return stores
+                root = target._data_volume(incoming) / f"data-{incoming}-replicas"
+                cut = _PrimaryCut(
+                    root.resolve(strict=True),
+                    tuple(sorted(topology[1])),
+                    {
+                        str(path.relative_to(root)): receipt
+                        for path, _, ring, receipt in inventory
+                        if Path(ring) == primary
+                    },
+                )
+                return stores, cut
 
             initial, initial_local_groups = verify(url)
             stop_and_check(proc, markers)
-            admitted = audit(markers)
+            admitted, accepted = audit(markers)
             if indexes:
                 # Keep the hard loss before the missed writes. The closed
                 # audit above authenticated the published generation. Inspect
@@ -1609,7 +1756,8 @@ class Migration:
                 assert verify(active) == (initial, initial_local_groups)
                 writer.kill()
                 writer.wait(timeout=10)
-                assert audit(markers) == admitted
+                crash, crashed_cut = audit(markers)
+                assert crash == admitted and crashed_cut.digest == accepted.digest
             self.evidence.record(
                 "replacement",
                 departing=departing,
@@ -1620,6 +1768,7 @@ class Migration:
                 indexed_rows=len(initial),
                 local_index_groups=initial_local_groups,
                 sha256=backup.canonical_json_sha256(admitted),
+                primary_sha256=accepted.digest,
             )
             # Each range must advance while the new voter is down. A local
             # read of only the pre-restart rows cannot demonstrate rejoin.
@@ -1650,8 +1799,8 @@ class Migration:
                 for marker in backup._retained_row_markers(row)
             ]
             stop_and_check(rejoined, [*markers, *probes])
-            recovered = audit([*markers, *probes])
-            assert recovered == admitted
+            recovered, cold_cut = audit([*markers, *probes])
+            assert recovered == admitted and cold_cut.digest == accepted.digest
             self.evidence.record(
                 "rejoin",
                 node=incoming,
@@ -1663,4 +1812,7 @@ class Migration:
                 missed_indexed=len(missed.keys() & set(indexed)),
                 retired_body_absent=True,
                 sha256=backup.canonical_json_sha256(recovered),
+                primary_sha256=cold_cut.digest,
             )
+            (placement,) = drain.placements
+            return cold_cut, placement

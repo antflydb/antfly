@@ -278,6 +278,7 @@ def _audit_live_key(
     envelope_pin,
     profiles=None,
     retained_roots=None,
+    standby_scope=None,
 ):
     """Replay a real dependency first and require clearance on the recovered pair."""
     blocked = profiles is None
@@ -336,6 +337,20 @@ def _audit_live_key(
     digest = file_sha256(stores[0] / "directory.key").hex()
     assert envelope["expected_sha256"] == digest
     assert (digest == live["sha256"]) is blocked
+    if not blocked:
+        # Keep the promoted metadata store tied to its independent
+        # enrollment. A healthy unrelated standby cannot clear this key.
+        (promoted,) = (
+            rows[ref]
+            for ref in expected["metadata-standby"]
+            if rows[ref]["format"] == "directory_key"
+        )
+        assert promoted["object_id"] == standby_scope != live["store_id"]
+        assert (
+            promoted["expected_sha256"]
+            == file_sha256(stores[1] / "directory.key").hex()
+        )
+        assert report["inventory_sha256"] == file_sha256(manifest).hex()
     proof = qualify_directory_inventory(
         _SCRIPTS,
         manifest,
@@ -749,16 +764,19 @@ def _retained(cluster, seed, stores, ring, successors, live, evidence):
     assert len(refs["metadata"]) == 2
     # The same complete inventory that refused to retire the seed key must
     # clear the former live-only primary key, with no access to that key.
+    manifest = cluster.root / "standby-retirement.json"
+    standby_scope = evidence.observations["independent_keys"]["standby_scope_id"]
     audited, cleared = _audit_live_key(
         cluster.primary.binary,
         stores,
         ring,
-        cluster.root / "standby-retirement.json",
+        manifest,
         live,
         refs,
         envelope_pin=envelope_pin,
         profiles=ring.parent / "metadata-profiles.json",
         retained_roots=standby_seed_roots(retained, stores[1], generation),
+        standby_scope=standby_scope,
     )
     evidence.record(
         "archives", generation=generation, sha256=digest, copies=len(refs["metadata"])
@@ -773,6 +791,20 @@ def _retained(cluster, seed, stores, ring, successors, live, evidence):
         live_stores_rewrapped=len(stores),
         retained_seeds=len(refs["metadata"]),
         omitted_seeds_rejected=True,
+    )
+    evidence.record(
+        "post_recovery",
+        scope="standby_metadata",
+        key_reference=live["wrapping_key_id"],
+        status=cleared,
+        key_retirement_authorized=False,
+        primary_scope_id=live["store_id"],
+        standby_scope_id=standby_scope,
+        verified_copies=audited,
+        inventory_sha256=file_sha256(manifest).hex(),
+        archive_sha256=verified["metadata_sha256"],
+        fence_sha256=verified["fence_sha256"],
+        durable_lsn=evidence.observations["restart"]["durable_lsn"],
     )
 
 

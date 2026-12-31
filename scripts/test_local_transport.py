@@ -464,8 +464,32 @@ def migration_evidence(name):
                 retained_seeds=2,
                 omitted_seeds_rejected=True,
             ),
+            post_recovery=dict(
+                scope="standby_metadata",
+                key_reference="metadata-primary-live",
+                status="verified_clear",
+                key_retirement_authorized=False,
+                primary_scope_id=pin("primary")[:32],
+                standby_scope_id=pin("standby")[:32],
+                verified_copies=8,
+                inventory_sha256=pin("standby-inventory"),
+                archive_sha256=pin("seed"),
+                fence_sha256="b" * 64,
+                durable_lsn=6,
+            ),
         )
     else:
+        groups = [42, 43, 44]
+        inventories = {
+            role: dict(
+                stores=13 if backend == "quepaxa" and role != "7" else 7,
+                verified_copies=28,
+                store_ids_sha256=pin("stores-" + role.removeprefix("retained-")),
+                envelopes_sha256=pin("envelopes-" + role),
+                inventory_sha256=pin("post-" + role),
+            )
+            for role in ("4", "5", "6", "7", "retained-4")
+        }
         steps.update(
             plaintext=dict(rows=3, raw_marker=True, stores=9),
             restore=dict(
@@ -488,11 +512,15 @@ def migration_evidence(name):
                 scope="session_table_journal",
                 store_ids_sha256=pin("enrolled"),
                 voters=3,
+                groups=groups,
                 stores=21,
             ),
             rewrap=dict(
                 scope="session_table_journal",
                 store_ids_sha256=pin("enrolled"),
+                voter_envelopes_sha256=canonical_json_sha256(
+                    {n: inventories[n]["envelopes_sha256"] for n in ("4", "5", "6")}
+                ),
                 stores=21,
                 cancelled_stores=18 if backend == "quepaxa" else 0,
                 predecessor="migration",
@@ -502,13 +530,30 @@ def migration_evidence(name):
             retained=dict(
                 dependencies=7, key_reference="migration", sha256=pin("retained")
             ),
-            retirement=dict(blocked_before_rewrap=28, verified_copies=28),
+            retirement=dict(
+                blocked_before_rewrap=28,
+                verified_copies=28,
+                rewrapped_sha256=pin("envelopes-retained-4"),
+            ),
+            post_recovery=dict(
+                scope="session_table_journal",
+                key_reference="migration",
+                successor="successor",
+                status="verified_clear",
+                key_retirement_authorized=False,
+                placement=[[group, node] for group in groups for node in (4, 5, 7)],
+                retained_sha256=pin("retained"),
+                cold_reopen_sha256=pin("replacement"),
+                released_sha256=pin("rejoined"),
+                inventories=inventories,
+            ),
             replacement=dict(
                 departing=6,
                 incoming=7,
                 groups=3,
                 stores=14,
                 sha256=pin("replacement"),
+                primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=5,
                 local_index_groups=3 if mode == "document" else 0,
@@ -518,6 +563,7 @@ def migration_evidence(name):
                 rows=13 if backend == "raft" else 10,
                 missed=3,
                 sha256=pin("replacement"),
+                primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=8,
                 local_index_groups=3 if mode == "document" else 0,
@@ -604,7 +650,7 @@ def migration_evidence(name):
             released_sha256=pin("rejoined"),
             baseline_sha256=pin("rewrapped"),
         )
-    return dict(version=4, backend=backend, mode=mode, observations=steps)
+    return dict(version=5, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):

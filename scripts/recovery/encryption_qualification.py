@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass, field
 from functools import partial
 
+from .evidence import canonical_json_sha256
 from .key_dependency import valid_nonempty_pin
 from .quepaxa_journals import confirmed_learner_progress
 
@@ -47,6 +48,7 @@ COMMON = frozenset(
         "rewrap",
         "reader_rewrap",
         "retirement",
+        "post_recovery",
         "indexes",
         "artifacts",
         "journals",
@@ -257,7 +259,7 @@ class Evidence:
             raise ValueError(f"missing encryption observations {missing}")
         _validate(self.backend, self.mode, self.observations)
         return {
-            "version": 4,
+            "version": 5,
             "backend": self.backend,
             "mode": self.mode,
             "observations": self.observations,
@@ -293,6 +295,7 @@ def _migration_pins(row):
         yield "standby envelope", row["independent_keys"]["standby_scope_id"]
         yield "reader token", row["reader_replay"]["page_sha256"]
         yield "reader image", row["reader_replay"]["expected_sha256"]
+        yield "standby recovery inventory", row["post_recovery"]["inventory_sha256"]
         return
 
     yield "enrollment", row["enrollment"]["store_ids_sha256"]
@@ -301,6 +304,11 @@ def _migration_pins(row):
     for step in ("reader_rewrap", "reader_rejoin"):
         yield "reader image", row[step]["before_sha256"]
         yield "reader image", row[step]["fresh_sha256"]
+    for name, audit in row["post_recovery"]["inventories"].items():
+        yield "post-recovery inventory", audit["inventory_sha256"]
+        yield "post-recovery envelopes", audit["envelopes_sha256"]
+        if name != "retained-4":  # The detached copy shares the donor's IDs.
+            yield "post-recovery stores", audit["store_ids_sha256"]
     if cancelled := row.get("cancelled_owners"):
         # The staging plan commits to this restore's source artifacts, even
         # though cancellation prevented the target from being published.
@@ -489,6 +497,8 @@ def _validate(backend, mode, row):
     else:
         _validate_voters(expect, row, mode, backend)
     _validate_readers(expect, row, backend, mode)
+    if not standby:
+        _validate_recovered_voters(expect, row)
 
 
 def _validate_readers(expect, row, backend, mode):
@@ -596,6 +606,12 @@ def _validate_voters(expect, row, mode, backend):
         scope="session_table_journal",
         stores=3 * stores,
         voters=3,
+        groups=lambda g: (
+            type(g) is list
+            and len(g) == 3
+            and all(_positive(n) and n < 1 << 63 for n in g)
+            and g == sorted(set(g))
+        ),
         store_ids_sha256=valid_nonempty_pin,
     )
     retained_stores = 0
@@ -613,6 +629,7 @@ def _validate_voters(expect, row, mode, backend):
         scope=row["enrollment"]["scope"],
         stores=row["enrollment"]["stores"],
         store_ids_sha256=row["enrollment"]["store_ids_sha256"],
+        voter_envelopes_sha256=valid_nonempty_pin,
         cancelled_stores=3 * retained_stores,
         predecessor="migration",
         successor="successor",
@@ -627,7 +644,12 @@ def _validate_voters(expect, row, mode, backend):
     primed = row["checkpoints"]["priming_rows"]
     if primed % 3 or (backend == "raft" and primed < 6):
         raise ValueError("missing checkpoint priming range")
-    expect("retirement", blocked_before_rewrap=_positive, verified_copies=_positive)
+    expect(
+        "retirement",
+        blocked_before_rewrap=_positive,
+        verified_copies=_positive,
+        rewrapped_sha256=valid_nonempty_pin,
+    )
     # Even an unlogged directory has both its envelope and mode marker.
     if (
         row["retirement"]["verified_copies"]
@@ -645,6 +667,7 @@ def _validate_voters(expect, row, mode, backend):
         indexed_rows=row["restart"]["rows"] + 1,
         local_index_groups=row["journals"]["groups"] if mode == "document" else 0,
         sha256=valid_nonempty_pin,
+        primary_sha256=valid_nonempty_pin,
     )
     expect(
         "rejoin",
@@ -657,13 +680,14 @@ def _validate_voters(expect, row, mode, backend):
         missed_indexed=3,
         retired_body_absent=True,
         sha256=row["replacement"]["sha256"],
+        primary_sha256=row["replacement"]["primary_sha256"],
     )
     if "learner_resume" in CAPABILITIES[backend]:
         expect(
             "learner_resume",
             receiver=row["replacement"]["incoming"],
             # The high bit is reserved for system groups in common/group_ids.zig.
-            group=lambda n: _positive(n) and n < 1 << 63,
+            group=lambda n: _positive(n) and n in row["enrollment"]["groups"],
             backup_sha256=row["backup"]["sha256"],
             plan_blake3=valid_nonempty_pin,
             interrupted_index=_positive,
@@ -718,6 +742,65 @@ def _validate_voters(expect, row, mode, backend):
     extras = row["rejoin"]["rows"] - row["restart"]["rows"] - row["rejoin"]["missed"]
     if extras != primed:
         raise ValueError("rejoin did not verify the complete restored workload")
+
+
+def _validate_recovered_voters(expect, row):
+    # A departed voter remains a separate retirement obligation. The
+    # detached copy of voter 4 has its own envelopes but the same store IDs.
+    incoming = row["rejoin"]["node"]
+    original = {4, 5, 6}
+    serving = original - {row["replacement"]["departing"]} | {incoming}
+    placement = sorted(
+        [group, node] for group in row["enrollment"]["groups"] for node in serving
+    )
+    names = {str(node) for node in original | {incoming}} | {"retained-4"}
+    expect(
+        "post_recovery",
+        scope=row["rewrap"]["scope"],
+        key_reference=row["rewrap"]["predecessor"],
+        successor=row["rewrap"]["successor"],
+        status="verified_clear",
+        key_retirement_authorized=False,
+        retained_sha256=row["retained"]["sha256"],
+        cold_reopen_sha256=row["rejoin"]["sha256"],
+        released_sha256=row["reader_rejoin"]["released_sha256"],
+        placement=lambda p: (
+            p == placement and all(_positive(n) for pair in p for n in pair)
+        ),
+        inventories=lambda audits: isinstance(audits, dict) and audits.keys() == names,
+    )
+    audits = row["post_recovery"]["inventories"]
+    for name, audit in audits.items():
+        stores = (
+            row["enrollment"]["stores"] // len(original)
+            if name == str(incoming)
+            else row["retained"]["dependencies"]
+        )
+        if not isinstance(audit, dict):
+            raise ValueError("invalid post-recovery inventory")
+        step = f"post_recovery.{name}"
+        _expect(
+            {step: audit},
+            step,
+            stores=stores,
+            verified_copies=lambda n: _positive(n) and n >= 2 * stores,
+            store_ids_sha256=valid_nonempty_pin,
+            envelopes_sha256=valid_nonempty_pin,
+            inventory_sha256=valid_nonempty_pin,
+        )
+    detached = audits["retained-4"]
+    old = {str(n): audits[str(n)]["envelopes_sha256"] for n in original}
+    if (
+        canonical_json_sha256(old) != row["rewrap"]["voter_envelopes_sha256"]
+        or detached["store_ids_sha256"] != audits["4"]["store_ids_sha256"]
+        or detached["envelopes_sha256"] != row["retirement"]["rewrapped_sha256"]
+        or detached["verified_copies"] != row["retirement"]["verified_copies"]
+        or audits[str(incoming)]["envelopes_sha256"] != row["rejoin"]["primary_sha256"]
+        or len({a["store_ids_sha256"] for a in audits.values()}) != 4
+        or len({a["envelopes_sha256"] for a in audits.values()}) != 5
+        or len({a["inventory_sha256"] for a in audits.values()}) != 5
+    ):
+        raise ValueError("mismatched post-recovery primary inventories")
 
 
 def _validate_standby(expect, row, mode):
@@ -815,4 +898,18 @@ def _validate_standby(expect, row, mode):
         live_stores_rewrapped=live_stores,
         retained_seeds=row["archives"]["copies"],
         omitted_seeds_rejected=True,
+    )
+    expect(
+        "post_recovery",
+        scope=row["rewrap"]["scope"],
+        key_reference=row["retirement"]["live_key_reference"],
+        status=row["retirement"]["live_key_status"],
+        key_retirement_authorized=False,
+        primary_scope_id=keys["primary_scope_id"],
+        standby_scope_id=keys["standby_scope_id"],
+        verified_copies=row["retained"]["dependencies"],
+        inventory_sha256=valid_nonempty_pin,
+        archive_sha256=row["archives"]["sha256"],
+        fence_sha256=row["fencing"]["fence_sha256"],
+        durable_lsn=row["restart"]["durable_lsn"],
     )
