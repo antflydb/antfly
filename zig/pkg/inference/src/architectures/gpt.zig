@@ -4272,17 +4272,32 @@ pub fn plainKvPrefill(
         .tokens => |ids| ids,
         .embeddings => |prepared| prepared.ple_ids,
     };
+    // On CUDA the chunk's ids go up as a tensor (an upload, outside any
+    // frame) and the gathers read them on the device: a gather from host
+    // ids uploads inside the chunk's frame, which a capture refuses. The
+    // device-index gathers round as the host-id ones.
+    const id_tensor: ?CT = if (cb.kind() == .cuda) ids: {
+        const values = try allocator.alloc(i32, input_ids.len);
+        defer allocator.free(values);
+        for (input_ids, values) |id, *value| value.* = std.math.cast(i32, id) orelse break :ids null;
+        break :ids try cb.fromInt32Shape(values, &.{@intCast(values.len)});
+    } else null;
+    defer if (id_tensor) |tensor| cb.free(tensor);
     const hidden = switch (input) {
         .tokens => |ids| blk: {
             const embed_w = try getEmbeddingWeight(cb, config);
             defer cb.free(embed_w);
+            if (id_tensor) |tensor| if (try lookupScaledTokenEmbeddingsTensor(cb, allocator, config, embed_w, tensor, ids.len, config.hidden_size)) |gathered| break :blk gathered;
             break :blk try lookupScaledTokenEmbeddings(cb, allocator, config, embed_w, ids, ids.len, config.hidden_size);
         },
         .embeddings => |prepared| prepared.hidden,
     };
     var owns_hidden = true;
     errdefer if (owns_hidden) cb.free(hidden);
-    const ple = try computePleVectors(cb, allocator, config, input_ids, hidden, input_ids.len);
+    const ple = if (id_tensor) |tensor|
+        (try computePleVectorsFromTokenTensor(cb, allocator, config, tensor, hidden, input_ids.len)) orelse try computePleVectors(cb, allocator, config, input_ids, hidden, input_ids.len)
+    else
+        try computePleVectors(cb, allocator, config, input_ids, hidden, input_ids.len);
     defer if (ple) |tensor| cb.free(tensor);
     const pruned = !disableSharedKvDebug() and sharedKvPrefillBoundaryForBackend(cb, config, dc.*) != null;
     const output: SharedKvPrefillOutput = if (!pruned) .all else if (intent == .kv_only) .kv_only else .last;
@@ -13431,6 +13446,14 @@ fn feedForwardWithCleanup(
                     .intermediate_size = inter_size,
                     .activation = decoderRuntimeActivationKind(config.activation),
                 })) |fused| return fused;
+            }
+            // CUDA's single row: the gate and up projections and their
+            // product as the one pair kernel the eager decode takes.
+            if (total == 1 and cb.kind() == .cuda) {
+                if (try cb.linearNoBiasPairActivation(input, gate_w, up_w, total, hidden_size, inter_size, decoderRuntimeActivationKind(config.activation))) |gated| {
+                    defer freeTensorWithCleanup(cb, gated, cleanup);
+                    return try cb.linearNoBias(gated, down_w, total, inter_size, hidden_size);
+                }
             }
             debug_timing_stats.ffn_project_pair_calls += 1;
             const gate_up = try cb.linearNoBiasPair(input, gate_w, up_w, total, hidden_size, inter_size);

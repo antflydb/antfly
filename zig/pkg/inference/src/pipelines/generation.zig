@@ -2298,8 +2298,13 @@ fn traceTopLogits(step: usize, logits: []const f32) void {
 }
 
 pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
+    const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
+    // Gemma 4 E2B and E4B on CUDA decode at least as fast planned as through
+    // the gated decoder (GB10, 4k and 18k: E2B 7.94 vs 8.07 and 9.10 vs 9.25
+    // ms a token, E4B 14.51 vs 14.55 and 16.55 vs 16.57, same tokens).
+    if (backend == .cuda and config.family == .gemma and !config.usesMoe() and !std.mem.eql(u8, choice, "0")) return true;
     return config.family != .gemma or
-        std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1") or
+        std.mem.eql(u8, choice, "1") or
         (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
             gemma4_runtime.hasQualifiedA4bDecoder(config.*)));
 }
@@ -2315,6 +2320,9 @@ pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Con
     if (!draft_config.gemma4_mtp_assistant or (backend != .metal and backend != .cuda)) return false;
     if (!isPureGreedyConfig(config) or config.grammar != null or config.kv_cache_mode == .select_v1 or config.prompt_cache_enabled) return false;
     if (draft_config.sliding_window > target.sliding_window) return false;
+    // A CUDA target with a draft keeps its drafted decode unless planned
+    // steps are asked for: planned rounds there are unmeasured.
+    if (backend == .cuda and !std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1")) return false;
     return gpt_arch.plainKvServes(&target) and plannedStepsRequested(backend, &target);
 }
 
@@ -2773,8 +2781,8 @@ const PlainKvDecode = struct {
     /// off, and `1` turns them on for a backend whose trait is off.
     fn enabled(cb: *const ComputeBackend, serves: bool, alone: bool) bool {
         if (!serves) return false;
-        const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse
-            return alone and cb.traits().planned_decode;
+        const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
+        if (value.len == 0) return alone and cb.traits().planned_decode;
         return std.mem.eql(u8, value, "1");
     }
 
@@ -7020,7 +7028,7 @@ pub const NativeGenerationPipeline = struct {
     /// sequence's paged KV (the text route's `plannedPrefillServes`), and
     /// then planned decode steps.
     fn plannedMediaPrefillServes(self: *const NativeGenerationPipeline, prepared: *const gemma3_mm.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, capture_last_hidden: bool, config: GenerationConfig) bool {
-        if (self.cb.kind() != .metal or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
+        if (!self.cb.traits().planned_prefill or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
         if (self.draft_cb != null and !plannedRoundsRequested(config)) return false;
         if (capture_last_hidden or prepared.attn_or_mask != null or prepared.input_embeddings == null) return false;
         if (prepared.token_ids.len < seq_len or (prepared.ple_token_ids != null and prepared.ple_token_ids.?.len < seq_len)) return false;
@@ -7040,7 +7048,7 @@ pub const NativeGenerationPipeline = struct {
     /// when its rounds are planned (`planned_rounds`): they seed themselves
     /// and read the target's KV through the same views.
     fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest, planned_rounds: bool) bool {
-        if (self.cb.kind() != .metal) return false;
+        if (!self.cb.traits().planned_prefill) return false;
         if (!self.plainKvEnabled() or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
         // A recurrent model's slots would advance over a chunk's rerun.
         if (self.gpt_config.family == .qwen3_5 or decode_state.recurrent_state_cache != null) return false;
@@ -9240,9 +9248,13 @@ pub const NativeGenerationPipeline = struct {
     /// Whether a greedy planned step takes the backend's fused head and
     /// argmax (`gpt.forwardGreedyTokenTensor`): where the model's eager
     /// decode takes the same kernel, so the step's tokens are the eager
-    /// decode's. Gemma 4 A4B on CUDA (its fused Q6_K head).
+    /// decode's. Gemma 4 on CUDA: A4B, and the dense E2B and E4B, whose Q6_K
+    /// head and argmax over the same q8_1 activation are one fused stage, so
+    /// the step's token stays on the device and planned steps pipeline.
     fn plannedStepFusedHead(self: *const NativeGenerationPipeline) bool {
-        return self.cb.kind() == .cuda and gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config);
+        if (self.cb.kind() != .cuda) return false;
+        return gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config) or
+            (self.gpt_config.family == .gemma and !self.gpt_config.usesMoe() and gpt_arch.plainKvServes(&self.gpt_config));
     }
 
     /// A CUDA Qwen 3.5 step (LightOnOCR-3) chooses its greedy token on the
@@ -12546,6 +12558,8 @@ test "qualified A4B Metal target disables speculative verification upfront" {
     if (platform.env.getenv("ANTFLY_GPT_PLAIN_KV") == null) {
         try std.testing.expect(plannedStepsRequested(.metal, &a4b_config));
         try std.testing.expect(!plannedStepsRequested(.cuda, &a4b_config));
+        // A dense Gemma 4 decodes through planned steps on CUDA.
+        try std.testing.expect(plannedStepsRequested(.cuda, &.{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35 }));
     }
     try std.testing.expect(supportsSpeculativeTargetVerification(.metal, .{
         .family = .gemma,

@@ -253,6 +253,12 @@ pub const BackendTraits = struct {
     /// `cacheAppendAttentionSpans` applies visible spans over paged KV views.
     cache_attention_visible_spans: bool = false,
     planned_decode: bool = false,
+    /// Prompt chunks and media prompts run as planned forwards over the
+    /// sequence's paged KV views (`plannedPrefillChunk`): the backend's
+    /// `kvCacheWrite`, `cacheAppendAttention` (and its visible spans where
+    /// `cache_attention_visible_spans`) and `cacheAttention` take paged views
+    /// of several rows.
+    planned_prefill: bool = false,
     /// A planned decode reserves paged KV ahead of the live length, to the
     /// next multiple of this many tokens: device KV then grows once per
     /// multiple instead of once per page, and a step's recording
@@ -276,7 +282,7 @@ pub const BackendTraits = struct {
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true },
-            .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
+            .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
             .cuda => .{ .attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
@@ -4312,6 +4318,12 @@ pub const ComputeBackend = struct {
         /// Backends may fuse Gemma4 QAT PLE gate projection with its activation/slice multiply.
         linearNoBiasActivationSliceLastDim: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
 
+        /// Y = activation(input @ gate_weight^T) * (input @ up_weight^T): a
+        /// gated FFN's gate and up projections and their product as one
+        /// stage (CUDA's one-row Q4_0 pair kernel the eager decode takes).
+        /// Null declines.
+        linearNoBiasPairActivation: ?*const fn (ctx: *anyopaque, input: CT, gate_weight: CT, up_weight: CT, rows: usize, in_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+
         /// Y = (activation(input @ gate_weight^T) * rhs) @ proj_weight^T:
         /// a gated branch projected back (the plan's `gated-rhs-projection`
         /// rewrite of linearNoBias -> activationMultiply -> linearNoBias).
@@ -7845,6 +7857,11 @@ pub const ComputeBackend = struct {
     pub fn linearNoBiasActivationSliceLastDim(self: *const ComputeBackend, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) !?CT {
         const op = self.vtable.linearNoBiasActivationSliceLastDim orelse return null;
         return op(self.ptr, input, weight, source, rows, in_dim, out_dim, start, activation);
+    }
+
+    pub fn linearNoBiasPairActivation(self: *const ComputeBackend, input: CT, gate_weight: CT, up_weight: CT, rows: usize, in_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) !?CT {
+        const op = self.vtable.linearNoBiasPairActivation orelse return null;
+        return op(self.ptr, input, gate_weight, up_weight, rows, in_dim, out_dim, activation);
     }
 
     pub fn linearNoBiasActivationRhsProjection(self: *const ComputeBackend, input: CT, gate_weight: CT, rhs: CT, proj_weight: CT, rows: usize, in_dim: usize, mid_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) !?CT {
