@@ -284,6 +284,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "enrolled HBC posting WAL authenticates sealed extents",
             "posting vector WAL",
             "encrypted vector WAL idle publication",
+            "encrypted vector WAL rollover",
+            "backup rotates only oversized vector WALs",
             "vector block rebuild fence survives encrypted",
             "vector block startup recognizes only its own unpublished files",
             "vector generation startup alone discards a crashed builder spool",

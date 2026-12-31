@@ -105,6 +105,8 @@ STORAGE_TESTS = (
     "restore owner canceled empty voter fences encrypted posting WAL before release and retries the same receipt",
     "db encrypted posting vector WAL close seals both native and imported sidecars without changing mutation authority",
     "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers",
+    "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry",
+    "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls",
 )
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.

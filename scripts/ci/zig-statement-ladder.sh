@@ -135,6 +135,8 @@ if [[ "$stage" == release ]]; then
         "restore owner canceled empty voter fences encrypted posting WAL before release and retries the same receipt"
         "db encrypted posting vector WAL close seals both native and imported sidecars without changing mutation authority"
         "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers"
+        "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry"
+        "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls"
         "retained read client search cohort retains protected storage only with a captured ranked snapshot"
         "selected owner readiness compiled catalog reads hand off before polling cancellation"
         "health server metrics waits are interruptible and restart with a fresh deadline"

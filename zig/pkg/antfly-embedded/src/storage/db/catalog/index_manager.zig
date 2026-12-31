@@ -63393,33 +63393,83 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
     var manager = try IndexManager.init(alloc, "/backup-vector-wal");
     defer manager.deinit();
     manager.setVectorBlockStorage(memory.storage());
+    try checkBackupVectorWalRollover(&manager);
+}
+
+test "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    var native = try lsm_backend_mod.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(42), @splat(17));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .vector_block_storage = native.storage(),
+        .protection = .{ .directory = &parent },
+    });
+    defer manager.deinit();
+    try std.testing.expect(manager.protection.vectors().directory != null);
+    try checkBackupVectorWalRollover(&manager);
+
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    var wrong = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(43), @splat(17));
+    defer wrong.deinit();
+    wrong.index_format = .graph;
+    try std.testing.expectError(error.AuthenticationFailed, vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, .{ .directory = &wrong }, true, null));
+}
+
+fn checkBackupVectorWalRollover(manager: *IndexManager) !void {
+    const alloc = manager.alloc;
+    const storage = manager.vector_block_storage.?;
+    const binding = manager.protection.vectors();
+    const marker = "retained-private-embedding-key";
     const root = try manager.vectorBlockRootAlloc();
     defer alloc.free(root);
     {
-        var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
+        var writer = try vector_block_store_mod.Store.openWriter(alloc, storage, root, binding);
         defer writer.deinit();
         try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float32 });
-        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} }}, 1, .{});
+        try writer.appendBatch(1, &.{
+            .{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} },
+            .{ .kind = .upsert, .key = marker, .source_sequence = 1, .revision = 1, .vector = &.{3} },
+        }, 1, .{});
     }
-    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    const opened = try vector_block_store_mod.Store.openReaders(alloc, storage, root, binding, false, null);
     manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
     const old = manager.acquireVectorBlockGeneration().?;
     defer old.release();
     const size = old.opened.store.wal_committed_bytes;
     try std.testing.expect(size > 0);
+    const wal = try vector_block_store_mod.checkpointWalPathAlloc(alloc, root, old.opened.store.wal_generation);
+    defer alloc.free(wal);
+    const wire = try storage.fileSize(wal);
+    if (binding.directory != null) {
+        try std.testing.expect(wire > size);
+        const ciphertext = try storage.readFileAlloc(alloc, wal, 1024 * 1024);
+        defer alloc.free(ciphertext);
+        try std.testing.expect(std.mem.indexOf(u8, ciphertext, marker) == null);
+    } else try std.testing.expectEqual(size, wire);
+    // Only the authentication overhead puts the encrypted WAL over budget.
+    const too_small = if (binding.directory != null) size else size - 1;
     {
         try std.testing.expect(manager.native_backup_pin_mu.tryLock());
         defer manager.native_backup_pin_mu.unlock();
-        const fits = (try manager.backupVectorGenerationLocked(1, size)).?;
+        const fits = (try manager.backupVectorGenerationLocked(1, wire)).?;
         defer fits.generation.release();
-        try std.testing.expectEqual(size, fits.wire_bytes);
+        try std.testing.expectEqual(wire, fits.wire_bytes);
         try std.testing.expect(fits.generation == old);
         {
             try std.testing.expect(manager.vector_block_build_mu.tryLock());
             defer manager.vector_block_build_mu.unlock();
-            try std.testing.expect(try manager.backupVectorGenerationLocked(1, size - 1) == null);
+            try std.testing.expect(try manager.backupVectorGenerationLocked(1, too_small) == null);
         }
-        const rotated = (try manager.backupVectorGenerationLocked(1, size - 1)).?;
+        const rotated = (try manager.backupVectorGenerationLocked(1, too_small)).?;
         defer rotated.generation.release();
         try std.testing.expectEqual(0, rotated.wire_bytes);
         try std.testing.expectEqual(old.opened.store.wal_generation + 1, rotated.generation.opened.store.wal_generation);
@@ -63429,23 +63479,32 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
         try std.testing.expectEqual(0, again.wire_bytes);
         try std.testing.expect(again.generation == rotated.generation);
     }
-    // Cancellation during a merge releases the reservation and any
-    // partial files. A later maintenance turn must reuse this generation.
+    // Cancel after the first staged file exists, irrespective of how many
+    // cancellation polls precede readback. Retry must reuse the reservation.
+    const block = try vector_block_store_mod.checkpointBlockPathAlloc(alloc, root, 2, 0);
+    defer alloc.free(block);
     const Interrupted = struct {
-        checks: usize = 0,
+        files: lsm_backend_mod.Storage,
+        path: []const u8,
         fn cancelled(raw: *const anyopaque) bool {
-            const probe: *@This() = @ptrCast(@alignCast(@constCast(raw)));
-            probe.checks += 1;
-            return probe.checks >= 4;
+            const probe: *const @This() = @ptrCast(@alignCast(raw));
+            return (probe.files.fileSize(probe.path) catch return false) != 0;
         }
     };
-    var interruption: Interrupted = .{};
+    const interruption: Interrupted = .{ .files = storage, .path = block };
     try std.testing.expectError(error.Canceled, manager.publishNativeVectorPrefix(.{ .delta = .{
         .force = true,
         .cancellation = .{ .ptr = &interruption, .is_cancelled_fn = Interrupted.cancelled },
     } }));
     try std.testing.expect(!manager.vector_block_base_staging.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), manager.vector_block_generation.?.opened.store.manifest.?.latest_generation);
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(block));
+    {
+        var recovered = try vector_block_store_mod.Store.openReaders(alloc, storage, root, binding, true, null);
+        defer recovered.deinit();
+        try std.testing.expectEqual(@as(u64, 1), recovered.store.covered_source_sequence);
+        try std.testing.expectEqualSlices(f32, &.{1}, (try recovered.get("a", 1, 1)).vector.vectorView().?);
+    }
     const Probe = struct {
         fn beforeBuild(raw: *anyopaque) !void {
             const m: *IndexManager = @ptrCast(@alignCast(raw));
@@ -63454,19 +63513,19 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
             try std.testing.expect(m.native_backup_pin_mu.tryLock());
             m.native_backup_pin_mu.unlock();
             // A concurrent append must survive publication of the older prefix.
-            var writer = try vector_block_store_mod.Store.open(m.alloc, m.vector_block_storage.?, m.vector_block_generation.?.opened.store.root_dir);
+            var writer = try vector_block_store_mod.Store.openWriter(m.alloc, m.vector_block_storage.?, m.vector_block_generation.?.opened.store.root_dir, m.protection.vectors());
             defer writer.deinit();
             try writer.appendBatch(2, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 2, .revision = 2, .vector = &.{2} }}, 2, .{});
-            const next = try vector_block_store_mod.Store.openWithBlocks(m.alloc, m.vector_block_storage.?, writer.root_dir);
+            const next = try vector_block_store_mod.Store.openReaders(m.alloc, m.vector_block_storage.?, writer.root_dir, m.protection.vectors(), false, null);
             m.installVectorBlockGeneration(try m.createVectorBlockGeneration(next));
         }
     };
     const previous = test_before_vector_block_primary_snapshot_build;
-    test_before_vector_block_primary_snapshot_build = .{ .ctx = &manager, .call = Probe.beforeBuild };
+    test_before_vector_block_primary_snapshot_build = .{ .ctx = manager, .call = Probe.beforeBuild };
     defer test_before_vector_block_primary_snapshot_build = previous;
     // The caller still has a pre-backup query lease. Publishing and tip
     // validation must follow CURRENT even when this thread reads the old cut.
-    var context: IndexManager.DenseVectorLoadContext = .{ .manager = &manager, .index_name = &.{} };
+    var context: IndexManager.DenseVectorLoadContext = .{ .manager = manager, .index_name = &.{} };
     var session: IndexManager.DenseVectorLoadSession = .{ .context = &context, .snapshot_generation = old };
     const prior_session = IndexManager.active_dense_vector_load_session;
     defer IndexManager.active_dense_vector_load_session = prior_session;
@@ -63480,10 +63539,21 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
     defer live.release();
     try std.testing.expectEqual(@as(u64, 2), live.opened.store.covered_source_sequence);
     try std.testing.expectEqualSlices(f32, &.{1}, (try old.opened.get("a", 1, 1)).vector.vectorView().?);
-    var reopened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    var reopened = try vector_block_store_mod.Store.openReaders(alloc, storage, root, binding, true, null);
     defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.store.manifest.?.latest_generation);
     try std.testing.expectEqual(@as(u64, 2), reopened.store.covered_source_sequence);
     try std.testing.expectEqualSlices(f32, &.{2}, (try reopened.get("a", 2, 2)).vector.vectorView().?);
+    // Read the checkpointed row separately from the new active WAL suffix.
+    var buffer: vector_block_store_mod.ExactReadBuffer = .{};
+    defer buffer.deinit(alloc);
+    const lookup = try buffer.get(&reopened, alloc, marker, vector_block_mod.keyHash(marker), 2, 1);
+    try std.testing.expectEqualSlices(f32, &.{3}, lookup.vector.vectorView().?);
+    if (binding.directory != null) {
+        const ciphertext = try storage.readFileAlloc(alloc, block, 1024 * 1024);
+        defer alloc.free(ciphertext);
+        try std.testing.expect(std.mem.indexOf(u8, ciphertext, marker) == null);
+    }
 }
 
 test "exact sparse vector generation remains eligible for mutation capture before serving compaction" {
