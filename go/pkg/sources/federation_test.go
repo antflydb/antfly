@@ -811,13 +811,38 @@ func TestRankedPublishedCooldown(t *testing.T) {
 	require.NotContains(t, mixed.Body.String(), "private-error")
 }
 
+func TestRankedRetryAfterRequiresEligibleOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		code        string
+		delay, want int
+	}{
+		{"throttled", 86400, 86400},
+		{"unavailable", 86401, 0},
+		{"throttled", -1, 0},
+		{"needs_consent", 30, 0},
+		{"unsupported", 30, 0},
+	} {
+		err := fmt.Errorf("provider: %w", &SearchFailure{Code: tc.code, RetryAfter: tc.delay})
+		target := fixtureTarget("live", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			return RankedPage{}, err
+		}))
+		_, outcome := runRanked(t.Context(), target, RankedQuery{})
+		require.Equal(t, tc.code, outcome.Status)
+		require.Equal(t, tc.want, outcome.RetryAfter)
+		proof := viewerProof{check: func(context.Context, []ViewerItem) ([]bool, error) { return nil, err }}
+		failure := (RankedPage{proofs: []viewerProof{proof}}).verifyViewers(t.Context())
+		require.NotNil(t, failure)
+		require.Equal(t, tc.want, failure.RetryAfter)
+	}
+}
+
 func TestRankedPublishedRetryAfterSyntax(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	for _, values := range [][]string{nil, {"1", "9"}, {"-1"}, {"+7"}, {"1_2"}, {"1e3"}, {"0.5"}, {"0"}, {"86401"}, {now.Add(25 * time.Hour).Format(http.TimeFormat)}} {
-		require.True(t, publishedRetryAt(values, now).IsZero(), "%q", values)
+		require.True(t, httpRetryAt(values, now).IsZero(), "%q", values)
 	}
 	for _, hint := range []string{" 7 ", now.Add(7 * time.Second).Format(http.TimeFormat)} {
-		require.Equal(t, now.Add(7*time.Second), publishedRetryAt([]string{hint}, now))
+		require.Equal(t, now.Add(7*time.Second), httpRetryAt([]string{hint}, now))
 	}
 }
 

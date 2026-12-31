@@ -333,23 +333,41 @@ type viewerProof struct {
 	items []ViewerItem
 }
 
+// An authority lookup can fail before the first item or during a later
+// recheck. Apply the same rules to both and never release a partial page.
+func checkViewers(ctx context.Context, phase string, check ViewerAuthorizer, items []ViewerItem) ([]bool, *SearchFailure) {
+	if ctx.Err() != nil {
+		return nil, &SearchFailure{Code: "timeout"}
+	}
+	allowed, err := check(ctx, items)
+	if err == nil && ctx.Err() == nil && len(allowed) == len(items) {
+		return allowed, nil
+	}
+	failure := &SearchFailure{Code: "unavailable"}
+	var reported *SearchFailure
+	switch {
+	case ctx.Err() != nil, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		failure.Code = "timeout"
+	case errors.As(err, &reported):
+		if reported.Code == "throttled" || reported.Code == "unavailable" {
+			failure.Code = reported.Code
+			failure.RetryAfter = rankedRetryAfter(reported)
+		}
+	default:
+		if indexedStatus(err) == http.StatusTooManyRequests {
+			failure.Code = "throttled"
+		}
+		failure.RetryAfter = indexedCooldown(err, time.Now())
+	}
+	indexedWarning(ctx, phase, err, failure.RetryAfter)
+	return nil, failure
+}
+
 func (p RankedPage) verifyViewers(ctx context.Context) *SearchFailure {
 	for _, proof := range p.proofs {
-		if ctx.Err() != nil {
-			return &SearchFailure{Code: "timeout"}
-		}
-		allowed, err := proof.check(ctx, proof.items)
-		if ctx.Err() != nil {
-			return &SearchFailure{Code: "timeout"}
-		}
-		if err != nil || len(allowed) != len(proof.items) {
-			indexedWarning(ctx, "viewer_recheck", err, 0)
-		}
-		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
-			return &SearchFailure{Code: "throttled", RetryAfter: max(0, min(86400, failure.RetryAfter))}
-		}
-		if err != nil || len(allowed) != len(proof.items) {
-			return &SearchFailure{Code: "unavailable"}
+		allowed, failure := checkViewers(ctx, "viewer_recheck", proof.check, proof.items)
+		if failure != nil {
+			return failure
 		}
 		if slices.Contains(allowed, false) {
 			return &SearchFailure{Code: "access_changed"}
@@ -413,16 +431,10 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 			}
 			items[i] = ViewerItem{Provider: get("provider"), FileID: get("file_id"), DriveID: drive, Revision: projectedString(h.Source, fields.Revision), ContentRevision: get("content_revision"), ETag: get("viewer_etag")}
 		}
-		var err error
-		allowed, err = viewer(ctx, items)
-		if err != nil || len(allowed) != len(items) {
-			indexedWarning(ctx, "viewer_check", err, 0)
-		}
-		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
+		var failure *SearchFailure
+		allowed, failure = checkViewers(ctx, "viewer_check", viewer, items)
+		if failure != nil {
 			return RankedPage{}, failure
-		}
-		if err != nil || len(allowed) != len(items) || ctx.Err() != nil {
-			return RankedPage{}, &SearchFailure{Code: "unavailable"}
 		}
 		var admitted []ViewerItem
 		for i, ok := range allowed {

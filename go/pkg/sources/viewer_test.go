@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -57,41 +58,100 @@ func TestViewerRankedCandidates(t *testing.T) {
 	require.Nil(t, IndexedTarget(CatalogRecord{Permissions: Permissions{Mode: "provider"}}, nil, "f").Provider)
 }
 
-func TestViewerGoogleDriveRateLimitAtEveryCheck(t *testing.T) {
+func TestViewerGoogleDriveCooldownAtEveryCheck(t *testing.T) {
 	raw := []byte(`{"hits":{"hits":[{"_id":"a","_source":{"source":{"path":"private/file","revision":"v1"},"metadata":{"provider":"google_workspace","resource":"drive","shared_drive_id":"team","file_id":"file"}}}]}}`)
-	for _, denyAt := range []int32{1, 2} {
-		var calls atomic.Int32
-		client := fixtureClient(t, func(r *http.Request) (int, any) {
-			if calls.Add(1) == denyAt {
-				return http.StatusTooManyRequests, map[string]any{"error": "sensitive"}
-			}
-			return 200, map[string]any{"id": "file", "version": "v1", "capabilities": map[string]any{"canDownload": true}}
-		})
-		fixture := client.Transport
-		client.Transport = collaborationTransport(func(r *http.Request) (*http.Response, error) {
-			resp, err := fixture.RoundTrip(r)
-			if err == nil && resp.StatusCode == 429 {
-				resp.Header.Set("Retry-After", "60")
-			}
-			return resp, err
-		})
-		c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, DriveBase: "https://fixture.test", HTTPClient: withDriveScopes(client, "https://www.googleapis.com/auth/drive.readonly"), Services: []string{"drive"}}
-		check := c.DriveViewer(CollaborationConfig{Resource: "drive", SharedDriveID: "team"})
-		page, err := viewerPage(t.Context(), raw, SearchRequest{Limit: 1}, nil, "text", check)
-		var failure *SearchFailure
-		if denyAt == 1 {
-			require.ErrorAs(t, err, &failure)
-			require.Empty(t, page.Hits)
-		} else {
-			require.NoError(t, err)
-			require.Len(t, page.Hits, 1)
-			failure = page.verifyViewers(t.Context())
-			require.NotNil(t, failure)
+	for _, tc := range []struct {
+		status  int
+		headers []string
+		code    string
+		delay   int
+	}{
+		{429, []string{"60"}, "throttled", 60},
+		{503, []string{"60"}, "unavailable", 60},
+		{429, []string{"60", "90"}, "throttled", 0},
+		{429, []string{"1e2"}, "throttled", 0},
+		{503, []string{"86401"}, "unavailable", 0},
+	} {
+		for _, denyAt := range []int32{1, 2} {
+			t.Run(fmt.Sprint(tc.status, tc.headers, denyAt), func(t *testing.T) {
+				var calls atomic.Int32
+				client := fixtureClient(t, func(r *http.Request) (int, any) {
+					if calls.Add(1) == denyAt {
+						return tc.status, map[string]any{"error": "sensitive"}
+					}
+					return 200, map[string]any{"id": "file", "version": "v1", "capabilities": map[string]any{"canDownload": true}}
+				})
+				fixture := client.Transport
+				client.Transport = collaborationTransport(func(r *http.Request) (*http.Response, error) {
+					resp, err := fixture.RoundTrip(r)
+					if err == nil && resp.StatusCode == tc.status {
+						resp.Header["Retry-After"] = tc.headers
+					}
+					return resp, err
+				})
+				c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, DriveBase: "https://fixture.test", HTTPClient: withDriveScopes(client, "https://www.googleapis.com/auth/drive.readonly"), Services: []string{"drive"}}
+				check := c.DriveViewer(CollaborationConfig{Resource: "drive", SharedDriveID: "team"})
+				page, err := viewerPage(t.Context(), raw, SearchRequest{Limit: 1}, nil, "text", check)
+				var failure *SearchFailure
+				if denyAt == 1 {
+					require.ErrorAs(t, err, &failure)
+					require.Empty(t, page.Hits)
+				} else {
+					require.NoError(t, err)
+					require.Len(t, page.Hits, 1)
+					failure = page.verifyViewers(t.Context())
+					require.NotNil(t, failure)
+				}
+				require.Equal(t, tc.code, failure.Code)
+				require.Equal(t, tc.delay, failure.RetryAfter)
+				require.Equal(t, denyAt, calls.Load())
+			})
 		}
-		require.Equal(t, "throttled", failure.Code)
-		require.InDelta(t, 60, failure.RetryAfter, 1)
-		require.Equal(t, denyAt, calls.Load())
 	}
+}
+
+func TestViewerMicrosoftSnapshotThrottled(t *testing.T) {
+	c := newMicrosoftConnectorFixture(t).connector
+	c.AccessTokenSnapshot = func(context.Context) (TokenSnapshot, error) {
+		return TokenSnapshot{}, &ProviderHTTPError{Status: 429, RetryAt: time.Now().Add(time.Minute)}
+	}
+	check := c.DriveViewer(CollaborationConfig{Resource: "drive", DriveID: "drive"})
+	page := RankedPage{proofs: []viewerProof{{check: check, items: []ViewerItem{{FileID: "file"}}}}}
+	require.Equal(t, &SearchFailure{Code: "throttled", RetryAfter: 60}, page.verifyViewers(t.Context()))
+}
+
+func TestViewerStopsOutstandingChecksOnThrottle(t *testing.T) {
+	// Synchronize one full wave. The first failure should cancel all
+	// outstanding requests and prevent the remaining waves.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	ready := make(chan struct{})
+	var calls atomic.Int32
+	client := fixtureClient(t, func(r *http.Request) (int, any) {
+		if calls.Add(1) == 4 {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-r.Context().Done():
+		}
+		if r.URL.Path == "/files/first" {
+			return 429, nil
+		}
+		<-r.Context().Done()
+		return 503, nil
+	})
+	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, DriveBase: "https://fixture.test", HTTPClient: withDriveScopes(client, "https://www.googleapis.com/auth/drive.readonly"), Services: []string{"drive"}}
+	items := make([]ViewerItem, maxWindow)
+	for i := range items {
+		items[i] = ViewerItem{Provider: c.ProviderName, FileID: "file", Revision: "v1"}
+	}
+	items[0].FileID = "first"
+	ok, err := c.DriveViewer(CollaborationConfig{Resource: "drive"})(ctx, items)
+	require.Nil(t, ok)
+	require.NoError(t, ctx.Err())
+	require.Equal(t, &SearchFailure{Code: "throttled"}, err)
+	require.Equal(t, int32(4), calls.Load())
 }
 
 func TestViewerGoogleDrive(t *testing.T) {

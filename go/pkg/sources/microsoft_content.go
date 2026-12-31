@@ -106,7 +106,7 @@ func (c *CollaborationConnector) microsoftGraphResponse(ctx context.Context, sna
 }
 
 func microsoftResponseError(response *http.Response) error {
-	return &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+	return &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: response.StatusCode, RetryAt: httpRetryAt(response.Header.Values("Retry-After"), time.Now())}
 }
 
 func (c *CollaborationConnector) microsoftItem(ctx context.Context, snapshot TokenSnapshot, driveID, itemID string) (microsoftDriveItem, error) {

@@ -89,6 +89,14 @@ type SearchFailure struct {
 
 func (e *SearchFailure) Error() string { return e.Code }
 
+// A delay outside the protocol bound cannot safely be shortened.
+func rankedRetryAfter(e *SearchFailure) int {
+	if (e.Code == "throttled" || e.Code == "unavailable") && e.RetryAfter > 0 && e.RetryAfter <= 86400 {
+		return e.RetryAfter
+	}
+	return 0
+}
+
 const (
 	maxTargets = 16
 	maxWindow  = 20
@@ -380,7 +388,7 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 			switch failure.Code {
 			case "throttled", "needs_consent", "unsupported", "unavailable":
 				o.Status = failure.Code
-				o.RetryAfter = max(0, min(86400, failure.RetryAfter))
+				o.RetryAfter = rankedRetryAfter(failure)
 			}
 		}
 		return RankedPage{}, o

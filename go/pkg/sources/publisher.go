@@ -112,7 +112,7 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	if response.StatusCode < 200 || response.StatusCode >= 300 || (query && response.StatusCode != http.StatusOK) {
 		failure := &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
 		if query && publishedRead(ctx) && (failure.Status == http.StatusTooManyRequests || failure.Status == http.StatusServiceUnavailable) {
-			failure.RetryAt = publishedRetryAt(response.Header.Values("Retry-After"), time.Now())
+			failure.RetryAt = httpRetryAt(response.Header.Values("Retry-After"), time.Now())
 			// A negative retry decision takes precedence over a generic
 			// proxy cooldown. Do not retain the error body or its message.
 			var fields struct {
@@ -168,11 +168,11 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 }
 
 // A delay is advice for an independent request. Do not shorten a provider embargo.
-func publishedRetryAt(values []string, now time.Time) time.Time {
+func httpRetryAt(values []string, now time.Time) time.Time {
 	if len(values) != 1 {
 		return time.Time{}
 	}
-	value := strings.TrimSpace(values[0])
+	value := strings.Trim(values[0], " \t")
 	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil && seconds > 0 && seconds <= 86400 {
 		return now.Add(time.Duration(seconds) * time.Second)
 	}
