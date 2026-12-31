@@ -370,6 +370,22 @@ pub fn sparseComponent(req: types.SearchRequest) ?SparseComponent {
     return .{ .name = single.index_name, .query = single.sparse orelse return null };
 }
 
+/// A retained hybrid reader can own one explicitly selected sparse list
+/// alongside named dense lists or a text source. Preserve the standalone
+/// spellings for pure sparse retrieval. Never infer a second list from the
+/// default match-all or let an ambiguous direct vector pick a shard index.
+pub fn statementSparseComponent(req: types.SearchRequest) ?SparseComponent {
+    if (sparseComponent(req)) |single| return single;
+    const explicit_text = req.full_text != null or req.full_text_queries.len != 0;
+    if (req.sparse_queries.len != 1 or req.sparse != null or req.dense != null or
+        req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
+        (!isDefaultMatchAll(req.query) and (explicit_text or simpleTextQuery(req.query) == null)) or
+        (req.dense_queries.len == 0 and !hasStatementText(req))) return null;
+    const sparse = req.sparse_queries[0];
+    if (sparse.name.len == 0 or sparse.index_name.len == 0) return null;
+    return .{ .name = sparse.index_name, .query = sparse.query };
+}
+
 /// Routing cannot choose an implicit sparse index independently on each
 /// shard. Stored row filters run against the pinned primary, without a
 /// text owner. Preserve explicit text and graph bindings.
