@@ -10599,6 +10599,180 @@ CUDA-only skipped.
   something depends on a document's place in the batch. The shipped
   int8-tile errors are mixed in sign (-0.025 to +0.015).
 
+### Qwen3 reranker gap to vLLM, attributed, 2026-12-31
+
+Branch `plan-2106-rerank4`, on plan-2106 4a3892a861.
+
+**How it was measured.** Ours: a diagnostic build only (never committed)
+wraps the driver's `cuLaunchKernel` and `cublasLtMatmul` so each launch
+synchronizes before and after and adds its time to the kernel's name;
+recorded frames are off in that build, so the planned forward runs its
+calls on the host (the per-kernel sums are within 5 ms of the wall time, so
+both forwards are GPU-bound and host/launch time is not the gap). vLLM 0.35:
+offline `LLM.score`/`LLM.classify` in-process, the torch profiler (its CUDA
+kernel activity works on the GB10) and per-module forward hooks that
+synchronize around every leaf module (`enforce_eager`). GB10, warm requests,
+milliseconds of GPU time per request.
+
+Qwen3-Reranker-0.6B, 8 x 128 (ours 1,728 padded rows; vLLM 1,549 packed tokens):
+
+| Kernel family | ours | vLLM |
+|---|---|---|
+| projections | 39.3 (int8 tiles: m48n64 21.0, m64n48 14.1, m80n32 4.2) | 17.5 (cuBLAS BF16, fused q/k/v and gate/up) |
+| activation quantize | 10.3 (196 passes, one per projection) | - |
+| RMS norms and residual adds | 7.7 + 3.6 (F32, separate) | 1.6 + 1.6 (BF16, add fused into the norm) |
+| SiLU x up | 7.2 (F32) | 2.2 (BF16) |
+| RoPE and the F16 K/V copies | 5.5 + 2.2 | 0.9 |
+| attention | 7.6 (8 launches a layer, one per sequence) | 1.9 |
+| KV cache write | - | 1.1 |
+| total | 85 (wall 90) | 26.8 (wall 31-32) |
+
+Qwen3-VL-Reranker-2B, one image (633 tokens, 2,204 patches):
+
+| Part | ours | vLLM |
+|---|---|---|
+| vision tower | ~75: cuBLAS 23.7, separate bias pass 12.6, F32->BF16 staging 7.8, attention 8.3, Q/K/V split 5.4, rotary 3.7, layer norm 2.8, residual/GELU ~9 | ~41 (hooks): GEMM with bias ~20.7, flash attention 5.8, GELU 2.9, rotary 1.1, layer norm 1.1 |
+| decoder | ~64: int8 projections 42.7, quantize 5.7, SiLU x up 5.3, norms 2.7, M-RoPE 1.6, attention 1.8 | ~29-37: projections 21.7, attention 2.1, SiLU 1.8, norms 1.8 |
+| request wall | 148 | 92.1 |
+
+The earlier vLLM image rows (40.3 ms for one image, 226 for eight) were not
+comparable: vLLM's encoder cache serves a repeated image across requests, so
+its warm requests skipped the vision tower entirely (the torch profile of
+those requests has no vision kernels). With a different image every request
+(one pixel changed, processor cache off) vLLM takes 92.1 ms for one image and
+503 ms for eight; with the cache off but the same image, 83 ms.
+
+So the extra time is, in order: the int8 Q8_0 projection tiles (2.2x
+cuBLAS BF16 at these shapes: 1,728 x 1,024 -> 3,072 takes 250 us against
+152, 633 x 2,048 -> 6,144 369 against 173) plus their quantize passes;
+F32 elementwise passes vLLM runs in BF16 or fuses; one attention launch per
+sequence; and in the tower, a separate bias pass and BF16 staging after
+every vendor GEMM. Host and launch time is not part of the gap.
+
+**What changed.**
+- **Q8_0 projections as BF16 for prefill-only sessions** (`q8_bf16_projections`,
+  set with `q8_packed_projections` for the Qwen3 generative rerankers): the
+  layer projections are dequantized once at load and held as BF16 (still
+  one copy) and take the vendor BF16 GEMM, the route every BF16 model's
+  projections take; Q/K/V and gate/up share one activation staging there
+  (`tryCublasLtBf16Qkv`, the BF16 pair). The int8 tiles stay for Q4_0 and
+  for packed-only sessions that do not set it.
+- **Batched dense causal attention** (`lib/tile` `prefill_attention.PagedCausal`,
+  `paged_causal_tiles.Request.batch`): a right-padded batch runs as one
+  launch with the sequence as grid z (identity page table only), instead of
+  one launch per sequence. Bit-identical to per-sequence launches (new test).
+- **Bias in the vendor epilogue** for the Qwen3-VL vision tower's biased BF16
+  projections (`bf16BiasEpilogue`; LightOnOCR-3 keeps its qualified shapes):
+  the separate F32 bias pass is gone.
+- **Tower plan replays its schedule** (task 4): `plannedTower` names adopted
+  inputs by order (`foreign_by_order`), so a later page of the same geometry
+  is guided instead of diverging at `trace[0]: op=layerNorm`. On Metal the
+  warm tower forwards now report `1 guided, 0 diverged` (base: `0 guided,
+  1 diverged` every request). The CUDA tower still runs unframed by design.
+- Tried and dropped: RMS norms emitting a BF16 mirror for the projections
+  (`rms_norm_f32_bf16`, as Memorilla's research path does). It saved two
+  conversions a layer but its mirror is allocated outside the plan arena, so
+  no CUDA forward kept a replay program ("a segment that did not relaunch").
+  Making those mirrors arena-placed belongs to the plan-memory owner.
+
+**Timing** (glowworm GB10, ReleaseFast pruned dev CLI `gpt rerank`, one
+process per model and tree, exclusive priority lane, quiet GPU and idle
+gate, warm median of six after one, ms). Base = plan-2106 4a3892a861
+(default arm: planned with replay); head = this branch, planned (the plan
+with replay) and direct (`--eager`, the same forward without a plan,
+non-plan). vLLM 0.35 offline, the same session, BF16 checkpoints,
+`TRITON_ATTN`, prefix caching off, warm median of six; for images a
+different image every request (one pixel changed) and the processor cache
+off, so neither of its caches serves a repeat.
+
+Qwen3-Reranker-0.6B (Q8_0):
+
+| Set | base | head planned | head direct | vLLM |
+|---|---|---|---|---|
+| 1 x 128 | 16.2 | **11.5** | 10.1 | 8.9 |
+| 8 x 128 | 91.0 | **68.7** | 66.0 | 30.2 |
+| 32 x 256 | 643 | **468** | 459 | 205 |
+| 8 x 1k | 493 | **395** | 459 | 173 |
+| 8 x 4k | 1,933 | **1,501** | 6,803 | 884 |
+| 8 x 8k | 3,969 | **3,155** | 12,613 | 2,518 |
+| 1 x 8k | 470 | **392.5** | 384.6 | 313.5 |
+
+Qwen3-VL-Reranker-2B (Q8_0 GGUF):
+
+| Set | base | head planned | head direct | vLLM |
+|---|---|---|---|---|
+| 1 image (633) | 150.3 | **118.7** | 174.0 (min 129.9) | 93.7 |
+| 8 images (4,142) | 1,204 | **951** | 1,007 | 510 |
+| 1 x 128 text | 30.9 | **24.1** | 23.1 | 19.8 |
+| 8 x 128 text | 184 | **127.2** | 126.8 | 73.6 |
+| 8 x 1k text | 1,041 | **675** | 1,254 | 404 |
+| 8 x 4k text | 3,880 | **2,532** | 8,439 | 1,721 |
+
+Head is 1.2-1.6x faster than base at every set. It is still behind vLLM:
+1.25-2.3x on the 0.6B model, 1.2-1.9x on the VL model (images 1.27x and
+1.86x). Against the comparison the earlier sections used (vLLM serving a
+repeated image from its encoder cache), the image gap looked 3.7-5.4x.
+
+Memory (peak RSS / peak GPU `used_memory`, whole process): 0.6B base 0.58 GB
+/ 4.8 GB, head 0.61 / 8.0 GB, vLLM 3.1 / 9.0 GB; VL base 0.97 / 7.4 GB, head
+1.0 / 9.8 GB, vLLM 6.2 / 8.1 GB. The BF16 projections add 0.4 GB (0.6B) and
+1.3 GB (VL) of weights; the rest of head's GPU growth is BF16 activation
+staging at the 8 x 8k / 8 x 4k sets. The VL process is 21% above vLLM's GPU
+peak, outside the 10-15% bar.
+
+**Image accuracy (task 3): not a batch-position effect.** Each image document
+scored alone (`--batch 1`) and in the batch of eight gives the same score to
+1e-6, with the int8 tiles and with `--q8-tc` alike. The int8 activation tiles
+carry one scale per row per 32-value block (`{scale of row r, scale of row
+r + 8}` in each record), not one per 16-row block, so no tile spans two
+documents' rows. What the batch experiment showed instead: the error is per
+image and depends on activation precision and the Q8_0 decoder weights.
+
+Max |Δ| against the BF16 transformers oracle (CPU), same prompts:
+
+| Arm | 1 image | 8 images | 8 x 1k text |
+|---|---|---|---|
+| base (int8 tiles) | 0.025 | 0.025 | 0.061 |
+| head (BF16 activations, BF16 copy of the Q8_0 weights) | 0.0022 | 0.0325 | 0.028 |
+| CUDA `--q8-tc` (F16 activations), base | 0.0009 | 0.0335 | - |
+| Metal (F16 activations), base and head | 0.0005 | 0.033 | - |
+| vLLM (BF16 checkpoint) | 0.0085 | 0.011 | 0.011 |
+
+With F16 or BF16 activations, on CUDA and Metal alike, image 0 lands on the
+oracle and images 1-7 all sit 0.022-0.033 above it (head: +0.002, +0.023,
++0.022, +0.025, +0.024, +0.027, +0.022, +0.033). vLLM, with the same image
+tokens (633, 622, 322, 178, 633, 622, 632, 500) and BF16 weights, is within
+0.011 either way. The previous section ruled out the tower's weight
+precision, so the shift points at the Q8_0 decoder weights; confirming it
+needs a BF16 decoder with an image path (the safetensors bundle has none).
+Text improved from 0.061 to 0.028 with BF16 activations. Rankings agree with
+the oracle except near-ties within 0.006.
+
+**Verification.** See the handback for the filtered CUDA and Metal test runs.
+`zig build check -Dstrip=true` with and without `-Dcuda=true` and
+`scripts/check_pruned_builds.sh --jobs 2` (68 built, 0 failed) pass on
+stinkbug. Metal (wolfspider, ReleaseFast, base against head, interleaved, two
+rounds, warm median of four, ms): 1 image 467.4 / 465.8 against 466.1 /
+465.9, 8 images 3,175 / 3,180 against 3,172 / 3,190; scores identical, peak
+footprint 3.07 GB on both.
+
+**Not done.**
+- Still behind vLLM by 1.2-2.3x. What remains at 8 x 128 on the 0.6B model
+  (sync profile, 62 ms of kernels): the vendor GEMMs 24.5 (vLLM 17.5; we pad
+  1,728 rows against its 1,549 packed tokens), F32 SiLU x up 7.4, norms 9,
+  RoPE plus F16 K/V copies 7.6, BF16 staging 3.9, residual adds 3.9,
+  attention 5.1. vLLM runs those elementwise passes in BF16 or fused
+  (SiLU-and-mul, add+RMS norm, in-place rotary). Next: fused residual+norm
+  and SiLU-mul kernels that emit the BF16 GEMM input, norm-emitted BF16
+  mirrors placed in the plan arena (needs the plan-memory owner), and packed
+  (unpadded) batches.
+- In the tower (shared vision block): BF16 staging before every GEMM (7.8 ms
+  a 2,204-patch page), the Q/K/V split (5.4 ms) and F32 rotary/GELU passes.
+  These belong to the shared vision block's owner.
+- VL GPU memory is 21% above vLLM's (9.8 against 8.1 GB).
+- Image accuracy: the Q8_0 decoder weights (above).
+- Metal pair packing (task 5) was not started.
+
 ## Not done
 
 - Inkling 2 decode: CUDA is level with llama.cpp at 136 and 3,859 tokens
