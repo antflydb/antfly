@@ -1818,7 +1818,14 @@ def test_pg_recvlogical_resume_after_restart(
             content = "retained-stream-smoke"
             if quepaxa:
                 content += "-protected-quepaxa-publication"
-            insert = f"INSERT INTO smoke (id, content) VALUES (7, '{content}')"
+            # The size-based split can pick any physical document boundary,
+            # including the first two rows. Keep all pre-split keys between
+            # the later left and right probes instead of using random IDs.
+            insert = (
+                f"INSERT INTO smoke (_id, id, content) VALUES ('m-initial', 7, '{content}')"
+                if split_by_size
+                else f"INSERT INTO smoke (id, content) VALUES (7, '{content}')"
+            )
             # pgoutput text tuple field for the stored generated value of id 7.
             markers = [content.encode(), b"t\x00\x00\x00\x09314159272"]
             mixed_ingress = not (
@@ -2154,7 +2161,11 @@ def test_pg_recvlogical_resume_after_restart(
             if cross_node:
                 sql(
                     "BEGIN",
-                    "INSERT INTO smoke (id, content) VALUES (101, 'after-node-failover')",
+                    (
+                        "INSERT INTO smoke (_id, id, content) VALUES ('m-resumed', 101, 'after-node-failover')"
+                        if split_by_size
+                        else "INSERT INTO smoke (id, content) VALUES (101, 'after-node-failover')"
+                    ),
                     "COMMIT",
                     retry_uncommitted=True,
                 )
