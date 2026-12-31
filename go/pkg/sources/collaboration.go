@@ -443,6 +443,10 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	var removed map[string]bool
 	var providerState map[string]string
 	incremental := false
+	gmailCheckKey := ""
+	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "gmail" && !r.Preview && len(r.RetrySourceKeys) == 0 {
+		gmailCheckKey = "gmail-pending-parent/v1/" + workspaceSelectionKey(r)
+	}
 	switch c.ProviderName {
 	case ProviderSlack:
 		// Consume live history bodies while the page is in memory. A cached
@@ -457,6 +461,11 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	case ProviderDiscord:
 		refs, err = c.discordRefs(ctx, config)
 	case ProviderGoogleWorkspace:
+		if gmailCheckKey != "" && c.Cache != nil {
+			if err := c.pendingGmailParent(ctx, config, gmailCheckKey, nil); err != nil {
+				return Inventory{}, err
+			}
+		}
 		refs, removed, providerState, incremental, err = c.workspaceSelection(ctx, r, config)
 	}
 	if err != nil {
@@ -486,12 +495,9 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 		if err != nil {
 			// A parent can disappear before there is a manifest to audit.
 			// A 404 by itself cannot distinguish removal from lost access.
-			if changed, ok := err.(*ParentChangeError); ok && !r.Preview && len(r.RetrySourceKeys) == 0 &&
-				c.ProviderName == ProviderGoogleWorkspace && config.Resource == "gmail" &&
+			if changed, ok := err.(*ParentChangeError); ok && gmailCheckKey != "" &&
 				changed.account == ref.Container && changed.parent == ref.ID && changed.SelectionKey() != "" {
-				if checkErr := c.checkGmailParents(ctx, config, ref.Container, map[string]struct{}{ref.ID: {}}); checkErr != nil {
-					return Inventory{}, checkErr
-				}
+				return Inventory{}, c.pendingGmailParent(ctx, config, gmailCheckKey, changed)
 			}
 			return Inventory{}, err
 		}
