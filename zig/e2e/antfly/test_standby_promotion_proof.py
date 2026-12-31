@@ -200,3 +200,71 @@ def test_promotion_rejects_mismatched_proof(monkeypatch, section, field, value):
     with pytest.raises(AssertionError):
         replication._promote_applied_standby(cluster, "docs", acknowledged_lsn=16)
     ha._wait_for_promoted_primary_missing_lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "warm_fence_changed",
+        "warm_tail_advanced",
+        "cold_fence_lost",
+        "cold_token_changed",
+        "cold_old_identity",
+        "cold_wrong_role",
+        "cold_rollback",
+        "cold_next_lsn",
+    ],
+)
+def test_authenticated_promotion_recovers_the_exact_frozen_writer(monkeypatch, fault):
+    cluster, proof = _scenario(monkeypatch)
+    ha._primary_lsn.side_effect = [16, 17, 17]
+    writer = Mock(side_effect=["warm", "cold"])
+    monkeypatch.setattr(ha, "_authenticated_promoted_writer", writer)
+    identity = {"store_id": 1}
+    client, receipt = ha._promote_context_standby(cluster, 16, identity)
+    assert client == "warm" and receipt == proof["receipt"]
+    ha._wait_for_promoted_primary_missing_lookup.assert_not_called()
+    # A delayed write advanced the acknowledged prefix from 16 to 17.
+    # The promoted writer starts at 18 even after both processes stop.
+    held = {"held": True, "receipt": receipt}
+    warm = deepcopy(held)
+    cold = deepcopy(held)
+    if fault == "warm_fence_changed":
+        warm["receipt"]["required_lsn"] = 16
+    if fault == "cold_fence_lost":
+        cold["held"] = False
+    if fault == "cold_token_changed":
+        cold["receipt"]["token"] = "other"
+    cluster.primary.admin_get.return_value = held
+    cluster.standby.admin_get.side_effect = [
+        warm,
+        {"snapshot": {"current_lsn": 19 if fault == "warm_tail_advanced" else 18}},
+        cold,
+    ]
+    decision = {
+        "action": "open_promoted_primary",
+        "role": "primary" if fault == "cold_wrong_role" else "promoted_standby",
+        "identity": ha._identity(cluster)
+        if fault == "cold_old_identity"
+        else receipt["identity"],
+        "durable_lsn": 17 if fault == "cold_rollback" else 18,
+        "next_lsn": 20 if fault == "cold_next_lsn" else 19,
+    }
+    recovered = Mock(return_value={"decision": decision})
+    monkeypatch.setattr(ha, "_wait_for_promoted_write_check", recovered)
+    cluster.standby.restart.reset_mock()
+    order = Mock()
+    order.attach_mock(cluster.primary.stop, "stop")
+    order.attach_mock(cluster.standby.restart, "restart")
+    if fault:
+        with pytest.raises(AssertionError):
+            ha._restart_promoted_statement_writer(cluster, receipt, identity)
+        writer.assert_called_once_with(cluster, identity)
+        return
+    assert ha._restart_promoted_statement_writer(cluster, receipt, identity) == "cold"
+    assert order.mock_calls == [call.stop(), call.restart()]
+    recovered.assert_called_once_with(
+        cluster, {"role": "standby", "expected_identity": receipt["identity"]}
+    )
+    assert writer.call_args_list == [call(cluster, identity)] * 2

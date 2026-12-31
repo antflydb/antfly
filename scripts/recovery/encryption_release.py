@@ -287,7 +287,7 @@ def _standby_promotion(report, pins):
     _require_volumes(report, cases)
 
     # SQL is admitted before seeding. The active HA listener fences SQL
-    # POST. Require the authenticated projections after replay and promotion.
+    # POST. Check retained pages and projections through cold promotion.
     statement = "test_standby.py::test_standby_promotion_preserves_statement_grants"
     required = {
         name
@@ -295,12 +295,19 @@ def _standby_promotion(report, pins):
         for name in (
             f"seed-sql-{mode}",
             f"streamed-{mode}-projection",
-            f"primary-{mode}-projection",
-            f"promoted-{mode}-projection",
-            f"primary-sql-guard-{mode}",
-            f"promoted-sql-guard-{mode}",
+            f"streamed-retained-{mode}",
         )
     }
+    for role in ("primary", "promoted", "cold-promoted"):
+        required.update((f"{role}-statement", f"{role}-digest-index"))
+        for mode in contract.MODES:
+            required.update(
+                (
+                    f"{role}-{mode}-projection",
+                    f"{role}-retained-{mode}",
+                    f"{role}-sql-guard-{mode}",
+                )
+            )
     if not required <= checked.get(statement, {}).keys():
         raise ValueError("incomplete standby projection or SQL fence evidence")
 

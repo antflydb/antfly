@@ -648,17 +648,21 @@ class StandbyPage:
         operation_control.check()
         return response
 
-    @classmethod
-    def capture(cls, backend, case):
-        # Workload is frozen but its source dictionaries are mutable. A
-        # caller's in-place rewrite must never change the expected page.
-        case = deepcopy(case)
-        first = {
+    @staticmethod
+    def _first_request():
+        return {
             "query": {"match_all": {}},
             "order_by": [{"field": "_id"}],
             "fields": ["body"],
             "limit": 1,
         }
+
+    @classmethod
+    def capture(cls, backend, case, *, responses=None):
+        # Workload is frozen but its source dictionaries are mutable. A
+        # caller's in-place rewrite must never change the expected page.
+        case = deepcopy(case)
+        first = cls._first_request()
         response = cls._post(backend.session, backend.api_url, case, first)
         assert response.status_code == 200, (case.mode, response.status_code)
         (page,) = response.json()["responses"]
@@ -674,6 +678,8 @@ class StandbyPage:
         ):
             raise AssertionError("standby reader did not capture a native continuation")
         assert hit["_sort"]
+        if responses is not None:
+            responses.append(response)
         return cls(
             backend.api_url,
             case,
@@ -685,7 +691,7 @@ class StandbyPage:
             ),
         )
 
-    def resume(self, backend):
+    def resume(self, backend, *, responses=None):
         assert backend.api_url == self.origin
         response = self._post(
             backend.session, self.origin, self.case, self.continuation
@@ -699,6 +705,8 @@ class StandbyPage:
         expected = [[key, self.case.rows[key]] for key in sorted(self.case.rows)[1:]]
         if resumed != expected:
             raise AssertionError("standby reader returned a different image")
+        if responses is not None:
+            responses.append(response)
         return dict(
             page_sha256=canonical_json_sha256(page["remote_snapshot"]),
             resumed_rows=len(resumed),
@@ -706,18 +714,20 @@ class StandbyPage:
             resumed_sha256=canonical_json_sha256(resumed),
         )
 
-    def assert_current(self, reader, current):
+    def assert_current(self, reader, current, *, responses=None):
         """Prove the same retained-query surface serves the post-replay image."""
         assert (current.mode, current.table) == (self.case.mode, self.case.table)
         fresh = StandbyPage.capture(
-            reader, replace(current, rows=current.rows | {"later": current.later})
+            reader,
+            replace(current, rows=current.rows | {"later": current.later}),
+            responses=responses,
         )
         if (
             fresh.continuation["remote_snapshot"]
             == self.continuation["remote_snapshot"]
         ):
             raise AssertionError("new reader reused the pre-write cut")
-        fresh.resume(reader)
+        fresh.resume(reader, responses=responses)
         return fresh
 
     def _assert_withheld(self, response, status, current):
@@ -756,20 +766,24 @@ class StandbyPage:
         # This credential was valid when the primary issued and resumed the
         # page. Its withdrawal must win even on a listener missing that cut.
         assert credential["key_id"] != control["key_id"]
+        responses = []
         with bearer_reader(client, credential) as withdrawn:
 
-            def deny(page):
+            def deny(request, current):
                 response = self._post(
-                    withdrawn.session, withdrawn.api_url, self.case, page.continuation
+                    withdrawn.session, withdrawn.api_url, self.case, request
                 )
-                self._assert_withheld(response, 401, page.case)
+                self._assert_withheld(response, 401, current)
+                responses.append(response)
 
-            deny(self)
+            deny(self.continuation, self.case)
             with bearer_reader(client, control) as reader:
-                fresh = self.assert_current(reader, self.case)
+                fresh = self.assert_current(reader, self.case, responses=responses)
             # The sibling key just resumed this valid cut on this listener.
             # Its warmed account must not restore authority to the retired key.
-            deny(fresh)
+            deny(fresh.continuation, fresh.case)
+            deny(self._first_request(), fresh.case)
+        return responses
 
     def assert_fenced(self, backend, current):
         assert backend.api_url != self.origin

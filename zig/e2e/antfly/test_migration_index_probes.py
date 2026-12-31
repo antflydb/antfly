@@ -1916,6 +1916,8 @@ def test_standby_control_does_not_accept_a_late_or_withdrawn_page(monkeypatch, s
         "current_header",
         "current_version",
         "current_profile",
+        "fresh_allowed",
+        "fresh_disclosed",
     ],
 )
 def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
@@ -1929,6 +1931,7 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
     page = readers.StandbyPage("primary", case, cut)
     calls = []
     authorized = []
+    first_requests = []
 
     def session():
         def post(url, *, json, allow_redirects, **options):
@@ -1963,10 +1966,18 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
                 if fault == "current_version":
                     denied.headers["x-antfly-version"] = "v1"
                 return denied
+            if len(calls) == 5:
+                assert [json] == first_requests
+                if fault == "fresh_allowed":
+                    return _reader_reply(200, responses=[])
+                if fault == "fresh_disclosed":
+                    return _reader_reply(401, debug=case.later["body"])
+                return _reader_reply(401, error="unauthorized")
             token = "native2:old" if fault == "reused_cut" else "native2:fresh"
             rows = case.rows | {"later": case.later}
             if len(calls) == 2:
                 assert "remote_snapshot" not in json
+                first_requests.append(json)
                 keys = [first]
             else:
                 assert json["remote_snapshot"] == token
@@ -1982,11 +1993,12 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
 
     monkeypatch.setattr(readers, "requests", SimpleNamespace(Session=session))
     with pytest.raises(AssertionError) if fault else nullcontext():
-        page.assert_withdrawn(
+        responses = page.assert_withdrawn(
             SimpleNamespace(url=endpoint),
             dict(key_id=1, encoded="old"),
             dict(key_id=2, encoded="sibling"),
         )
+        assert [r.status_code for r in responses] == [401, 200, 200, 401, 401]
     expected = ["Bearer old"]
     if fault not in ("missing_cut", "token", "source"):
         expected.append("Bearer sibling")
@@ -1994,6 +2006,8 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
             expected.append("Bearer sibling")
             if fault != "stale":
                 expected.append("Bearer old")
+                if fault in (None, "fresh_allowed", "fresh_disclosed"):
+                    expected.append("Bearer old")
     assert calls == expected
 
 

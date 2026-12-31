@@ -6348,10 +6348,16 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             for step, statuses in (
                 (f"seed-sql-{mode}", [200, 403, 200]),
                 (f"streamed-{mode}-projection", [200]),
+                (f"streamed-retained-{mode}", [200, 200]),
+                (f"primary-retained-{mode}", [401, 200, 200, 401, 401]),
+                (f"promoted-retained-{mode}", [401, 200, 200, 401, 401]),
+                (f"cold-promoted-retained-{mode}", [401, 200, 200, 401, 401]),
                 (f"primary-{mode}-projection", [200, 401]),
                 (f"promoted-{mode}-projection", [200, 401]),
+                (f"cold-promoted-{mode}-projection", [200, 401]),
                 (f"primary-sql-guard-{mode}", [503, 503]),
                 (f"promoted-sql-guard-{mode}", [503, 503]),
+                (f"cold-promoted-sql-guard-{mode}", [503, 503]),
             )
         ),
         (
@@ -6365,6 +6371,18 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "standby_promotion_preserves_statement_grants",
             "promoted-statement",
             [200, 200, 403, 403, 401],
+        ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_statement_grants",
+            "cold-promoted-statement",
+            [200, 200, 403, 403, 401],
+        ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_statement_grants",
+            "cold-promoted-digest-index",
+            [200, 200, 403, 403],
         ),
         *(
             (
@@ -7026,6 +7044,13 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "stale-held-read",
         "restored-withdrawn-key",
         "missing-promoted-rows",
+        "missing-streamed-resume",
+        "promoted-foreign-cut",
+        "cold-denied-control",
+        "cold-reused-credential",
+        "cold-missing-projection",
+        "cold-sql-enabled",
+        "cold-digest-restored",
         "missing-seed-sql",
         "standby-sql-enabled",
         "missing-cypher-grant",
@@ -7293,6 +7318,23 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             )
             if fault == "missing-promoted-rows":
                 del revocations[statement]["promoted-relational-projection"]
+            elif fault == "missing-streamed-resume":
+                revocations[statement]["streamed-retained-document"] = [200]
+            elif fault == "promoted-foreign-cut":
+                revocations[statement]["promoted-retained-relational"][0] = 409
+            elif fault == "cold-denied-control":
+                revocations[statement]["cold-promoted-retained-document"][2] = 401
+            elif fault == "cold-reused-credential":
+                revocations[statement]["cold-promoted-retained-relational"][-1] = 200
+            elif fault == "cold-missing-projection":
+                del revocations[statement]["cold-promoted-document-projection"]
+            elif fault == "cold-sql-enabled":
+                revocations[statement]["cold-promoted-sql-guard-relational"] = [
+                    200,
+                    401,
+                ]
+            elif fault == "cold-digest-restored":
+                revocations[statement]["cold-promoted-digest-index"][-1] = 200
             elif fault == "missing-seed-sql":
                 del revocations[statement]["seed-sql-document"]
             elif fault == "standby-sql-enabled":

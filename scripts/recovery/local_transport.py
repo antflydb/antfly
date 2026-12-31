@@ -1863,27 +1863,23 @@ def query_revocation_steps(test):
         }
     if name == "test_standby_promotion_preserves_statement_grants":
         # The seed exercises SQL grants. In active HA, SQL POST is fenced
-        # before auth. Only the document and row projections can establish
-        # that the live withdrawal survived replay and promotion.
-        return {
-            "selector-regrant": ("200:403:200",),
-            "seed-sql-document": ("200:403:200",),
-            "seed-sql-relational": ("200:403:200",),
-            "streamed-document-projection": ("200",),
-            "streamed-relational-projection": ("200",),
-            "primary-document-projection": ("200:401",),
-            "primary-relational-projection": ("200:401",),
-            "promoted-document-projection": ("200:401",),
-            "promoted-relational-projection": ("200:401",),
-            "primary-sql-guard-document": ("503:503",),
-            "primary-sql-guard-relational": ("503:503",),
-            "promoted-sql-guard-document": ("503:503",),
-            "promoted-sql-guard-relational": ("503:503",),
-            "primary-statement": ("200:200:403:403:401",),
-            "promoted-statement": ("200:200:403:403:401",),
-            "primary-digest-index": ("200:200:403:403",),
-            "promoted-digest-index": ("200:200:403:403",),
-        }
+        # before auth. Retained queries and projections must still check
+        # credentials on the live primary, promotion and cold recovery.
+        steps = {"selector-regrant": ("200:403:200",)}
+        for mode in migration.MODES:
+            steps[f"seed-sql-{mode}"] = ("200:403:200",)
+            steps[f"streamed-{mode}-projection"] = ("200",)
+            steps[f"streamed-retained-{mode}"] = ("200:200",)
+        for role in ("primary", "promoted", "cold-promoted"):
+            steps[f"{role}-statement"] = ("200:200:403:403:401",)
+            steps[f"{role}-digest-index"] = ("200:200:403:403",)
+            for mode in migration.MODES:
+                steps[f"{role}-{mode}-projection"] = ("200:401",)
+                steps[f"{role}-sql-guard-{mode}"] = ("503:503",)
+                # Old continuation denied, sibling captures and resumes,
+                # retired key denied on both sibling cut and a new query.
+                steps[f"{role}-retained-{mode}"] = ("401:200:200:401:401",)
+        return steps
     if name in (
         "test_standby_promotion_preserves_context_vectors",
         "test_standby_promotion_preserves_ranked_graph_grants",
