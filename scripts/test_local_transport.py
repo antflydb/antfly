@@ -6083,12 +6083,18 @@ def _scale_line(backend):
 def _engine_results():
     from recovery import encryption_qualification as gate
 
-    scales = {test: _scale_line(backend) for backend, test in gate.PROOF_TESTS.items()}
+    scales = {}
+    for index, (backend, test) in enumerate(gate.PROOF_TESTS.items(), 1):
+        name = "metadata.storage.apply_store.test." + test
+        scales[test] = (
+            f"{index}/2 {name}...{_scale_line(backend)}\n"
+            f"\nTIMING\t100\t200\t300\t400\t{name}\nOK\n"
+        )
+        if index == 2:
+            scales[test] += "2 passed; 0 skipped; 0 failed; 0 leaked.\n"
     return {
-        name: (
-            f"1/1 fixture.test.{name}..."
-            + scales.get(name, "")
-            + "\nwarning: owner shutting down\nOK\n"
+        name: scales.get(
+            name, f"1/1 fixture.test.{name}...\nwarning: owner shutting down\nOK\n"
         )
         for name in (
             *gate.READER_TESTS.values(),

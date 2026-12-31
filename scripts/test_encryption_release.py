@@ -19,6 +19,7 @@ import hashlib
 import json
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -50,6 +51,95 @@ def test_proof_job_checks_both_backends_without_issuing_release_evidence():
             )
     with pytest.raises(ValueError, match="unsuccessful encryption component"):
         gate.activation_checks(complete.replace("5/5", "4/5").splitlines())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "separate-builds",
+        "separate-runners",
+        "different-module",
+        "interrupted-runner",
+        "runner-truncated",
+        "wrong-count",
+        "skipped",
+        "duplicate",
+        "conflicting-rerun",
+    ],
+)
+def test_activation_measurements_require_one_complete_runner(change):
+    checks = _engine_results()
+    raft, quepaxa = (checks.pop(test) for test in migration.PROOF_TESTS.values())
+    summary = "Build Summary: 7/7 steps succeeded\n"
+    counts = "2 passed; 0 skipped; 0 failed; 0 leaked.\n"
+    pair = raft + quepaxa
+    broken = {
+        "separate-builds": raft + summary + quepaxa,
+        "separate-runners": raft.replace("1/2 ", "1/1 ")
+        + quepaxa.replace("2/2 ", "1/1 "),
+        "different-module": raft + quepaxa.replace("metadata.storage.", "other."),
+        "interrupted-runner": raft + "1/1 other.test.ordinary...OK\n" + quepaxa,
+        "runner-truncated": pair.removesuffix(counts),
+        "wrong-count": pair.replace(
+            counts, "1 passed; 0 skipped; 0 failed; 0 leaked.\n"
+        ),
+        "skipped": pair.replace(counts, "2 passed; 1 skipped; 0 failed; 0 leaked.\n"),
+        "duplicate": pair + pair,
+        "conflicting-rerun": pair
+        + summary
+        + pair.replace(
+            "partial_snapshot_bytes=32014455", "partial_snapshot_bytes=32014531"
+        ),
+    }[change]
+    with pytest.raises(ValueError):
+        gate.activation_checks((broken + summary).splitlines())
+    with pytest.raises(ValueError):
+        gate.engine_checks(("".join(checks.values()) + broken + summary).splitlines())
+
+
+def test_activation_checks_distinguish_the_proof_job_from_component_overlap():
+    checks = _engine_results()
+    pair = "".join(checks[test] for test in migration.PROOF_TESTS.values())
+    summary = "Build Summary: 75/75 steps succeeded\n"
+    with pytest.raises(ValueError):
+        gate.activation_checks(((pair + summary) * 2).splitlines())
+    # Shared declarations are executed by several targets in the release
+    # ladder. Each occurrence still needs its own completed passing outcome.
+    ordinary = checks[migration.AUTHORIZATION_TESTS[0]]
+    complete = "".join(checks.values()) + ordinary + summary
+    assert gate.engine_checks(complete.splitlines())["engine_checks"] == sorted(checks)
+    with pytest.raises(ValueError):
+        gate.engine_checks(
+            (complete + ordinary.replace("OK", "SKIP") + summary).splitlines()
+        )
+
+
+def test_private_projection_order_requires_the_planner_target_in_ci_and_release():
+    # The API managed-relation target uses a different test root. Its
+    # successes cannot substitute for a skipped embedded planner invocation.
+    required = "SQL managed hash join preserves selected row order across private scalar projections"
+    assert required in migration.AUTHORIZATION_TESTS
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/zig-tests.yml").read_text()
+    ci = workflow.split("zig build antfly-sql-managed-relation-test ", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "sql-protected-plan-test" in ci.split()
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
+    assert f'"{required}"' in ladder
+    assert any(
+        line.strip().startswith('"${build[@]}" sql-protected-plan-test "${flags[@]}"')
+        and 'tee -a "$reports/component.log"' in line
+        for line in ladder.splitlines()
+    )
+    checks = _engine_results()
+    planner = checks.pop(required)
+    summary = "Build Summary: 5/5 steps succeeded\n"
+    components = "".join(checks.values()) + summary
+    with pytest.raises(ValueError, match=required):
+        gate.engine_checks(components.splitlines())
+    combined = components + planner + summary
+    assert required in gate.engine_checks(combined.splitlines())["engine_checks"]
 
 
 VOTERS = [

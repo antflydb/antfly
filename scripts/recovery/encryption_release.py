@@ -136,9 +136,14 @@ def _measured_checks(lines, additional):
         elif line == "OK":
             if pending is None:
                 raise ValueError("missing activation scale evidence")
+            # The isolated job invokes the target once. Combined component
+            # logs can include a repeated successful build, but no later
+            # measurement may silently replace its earlier checkpoint.
+            if backend in scale and (not additional or scale[backend] != pending):
+                raise ValueError("duplicate or conflicting activation scale evidence")
             scale[backend], pending = pending, None
 
-    checks = require_passes(lines, required, observe=observe)
+    checks = require_passes(lines, required, observe=observe, exact_suite=profiles)
     return {"engine_checks": checks, "activation_scale": scale}
 
 
