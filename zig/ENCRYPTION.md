@@ -1391,8 +1391,9 @@ and passed QuePaxa portable crash recovery
 and cold restart for protected document and relational replicas.
 The [released native restore drill](../docs/plans/encryption-follow-up.md#released-native-staging-source-grants-and-transport)
 interrupted and resumed imports from v0.3.12 plaintext document and
-relational checkpoints on both Raft and QuePaxa. The candidate created
-the protected staging files.
+relational Raft checkpoints. The candidate created the protected staging
+files. Count only the Raft destinations toward upgrade coverage. Use a
+plaintext QuePaxa source to qualify recovery on QuePaxa.
 
 For an interrupted plaintext download, the protected restore owner
 restarts from the pinned archive. It discards the untrusted prefix and
@@ -1402,8 +1403,10 @@ decoder in the download, named stage or final cache stops recovery
 before adoption. Preserve it for investigation and start a new restore
 from the authenticated source on a fresh protected destination. The
 [owner-level checks](../docs/plans/encryption-follow-up.md#plaintext-downloads-and-protected-staging)
-reproduce the v0.3.12 layout. Resuming an in-progress job started by
-a released cluster still needs a live drill.
+reproduce the v0.3.12 layout. The [released job drills](../docs/plans/encryption-follow-up.md#interrupted-restore-jobs-across-released-upgrades)
+also resumed native and portable jobs admitted by v0.3.10 and v0.3.12
+Raft clusters. Those results belong to the earlier candidate recorded
+there. Rerun `released-restore-jobs` on the package being qualified.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Schema scratch tests](pkg/antfly-embedded/src/storage/schema_spool.zig)
 
 ## Hosted deployment responsibilities

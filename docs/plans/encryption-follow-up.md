@@ -99,6 +99,22 @@ The overall build failed on test keyring cleanup, stale completion
 fixtures and the managed join fixture. Its log cannot supply a release
 receipt.
 
+The same diagnostic CLI passed the [local peer TLS suite](../../zig/e2e/antfly/test_post_quantum_ingress.py)
+in 370 seconds. Seven cases covered Raft metadata checkpoints and agents,
+the Raft data group with a separate issuer, and cold and rolling changes
+for both voter protocols. Five of these scenarios also ran under
+`encrypted-peer-recovery` with separate peer and remount evidence in 542
+seconds. Both session expiry cases passed in 344 seconds. These results
+cover loopback peers only.
+
+The [archive measurement checks](../../zig/ENCRYPTION.md#check-saved-export-and-cold-restore-measurements)
+passed 368 tests with the same embedded library. Separately, two encrypted
+APFS fixtures passed cold restore and offline report verification after
+detachment. One held 48 rows in each of two tables. The other held 193
+rows with text, dense, sparse and graph data. Both reported zero restore
+and cold-reader retries. These Debug runs checked measurements and
+inventory. Use a stripped ReleaseFast package for timings.
+
 The [saved report audit](../../zig/ENCRYPTION.md#recheck-an-existing-local-release-report)
 checks the independent report digest against the candidate, component
 log and enrollment driver. Replay preserves the original evidence window.
@@ -1003,7 +1019,7 @@ local inference disabled. Times are elapsed fixture times.
 
 | CLI SHA-256 prefix | Coverage | Result |
 |---|---|---|
-| `989defcac39a` before #2298 | Native document and relational transfers from plaintext v0.3.12 to encrypted Raft and QuePaxa | 4 passed in 219 s |
+| `989defcac39a` before #2298 | Native document and relational transfers from plaintext v0.3.12. The two Raft destinations count toward upgrade coverage. The two QuePaxa destinations were historical experiments. | 4 passed in 219 s |
 | `989defcac39a` | Interrupted portable and native restore jobs from the same released writer | 2 passed in 229 s |
 | `989defcac39a` | [Mixed index rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on Raft and QuePaxa with LEANN envelope checks | 2 passed in 144 s |
 | `b2e909d8af62` after #2305 | [Source grants](../../zig/e2e/antfly/test_context_sources_auth.py) for independent hierarchy inputs and ranked descendants using live data, generated hits, generated documents and graph rows | 9 passed in 497 s |
@@ -3227,6 +3243,8 @@ results apply to the [listed SQL functions](../reference/sql-cryptography.md).
   recovery still needs to finish before rolling restart clearance.
 - At `c5e90faa01` the released document and relational native restores
   passed on encrypted APFS with three destination voters on each backend.
+  Only the Raft recipients are in scope for released upgrades. The
+  QuePaxa recipients were part of the earlier interoperability experiment.
   The tests interrupted the data quorum after observing a physical spool
   file, checked the unpublished table, stopped all data voters, checked
   envelope ownership, scanned for plaintext markers and resumed the
@@ -5108,6 +5126,11 @@ planned and applied committed records in one process. These measurements
 exclude network traffic and consensus latency.
 
 ## December 26 packaged migration and rotation checks
+
+The v0.3.10 writer used Raft. The QuePaxa destinations below were
+archive interoperability experiments. They are excluded from upgrade
+qualification. Qualify QuePaxa plaintext migration with a QuePaxa
+source and verify its own applied prefix on recovery.
 
 Stripped Debug on macOS arm64 with the pinned v0.3.10 plaintext writer
 (SHA-256 prefix `158465942293`) exercised three-range document and
