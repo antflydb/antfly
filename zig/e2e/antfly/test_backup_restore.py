@@ -18946,6 +18946,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
     primary_keyring = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
     snapshot_keyring = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"
     snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+    # The auth store otherwise inherits the catalog keyring. This test
+    # rewraps only the catalog projection, leaving each voter's accounts
+    # on their original key throughout the rolling restart.
+    auth_keyring = "ANTFLY_AUTH_DIRECTORY_KEYRING"
+    monkeypatch.setenv(auth_keyring, str(write_keyring("auth.json", "auth")))
     monkeypatch.setenv(journal_keyring, str(ring))
     monkeypatch.setenv(metadata_keyring, str(metadata_ring))
     monkeypatch.setenv(data_keyring, str(data_ring))
@@ -19149,6 +19154,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     metadata_keyring: str(metadata_ring)
                 }
             cluster.process_env[metadata_keyring] = str(next_metadata_ring)
+            assert_recovery_rejected(
+                {**cluster.process_env, auth_keyring: str(wrong_ring)}
+            )
             cluster.restart_crashed_node(metadata=True, index=0)
 
             for process in cluster.data_procs:
