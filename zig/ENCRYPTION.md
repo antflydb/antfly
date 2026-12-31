@@ -3548,6 +3548,21 @@ expiration before publication, the CLI discards its staging file.
 Retry against the same immutable input with `--source-sha256`. The CLI
 starts a fresh stream. After an uncertain publication outcome, inspect
 the destination before retrying.
+
+A positive `--deadline-ms MS` also bounds the following local operations.
+
+| Command | What the deadline covers |
+| --- | --- |
+| `backup --out`, including `--export-existing` | Export from the committed repository backup through local archive publication. A timed-out export leaves the repository backup available for retry with its original backup ID. |
+| `restore --input` and `lite promote` | Client-side input staging through manifest publication. Inspect an existing staged receipt or submitted job before retrying. Use the job wait options for remote completion. |
+| `lite backup`, `lite export` and `lite snapshot` | Local copy or streaming, verification and publication. |
+| `lite encrypt`, `lite rewrap`, `lite rekey`, `lite restore` and `lite import` | Creation and recovery of the private replacement through publication. |
+
+These checks are cooperative. A provider call already in progress can
+finish after the cutoff. Once the archive or manifest is committed, its
+receipt remains valid. A timeout is never permission to delete the source
+or retire its key.
+
 Archive verification with a KMS key requires KMS connectivity. For
 disconnected recovery, retain a separately verified copy wrapped to a local
 hex-key entry. Upgrade readers and recovery tools before

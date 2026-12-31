@@ -22,7 +22,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-70 engine regressions. They include separate 4,096-range proof recovery
+89 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -68,6 +68,51 @@ must all appear in the cold inventory. Both voter profiles must account
 for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
+
+### December 31 UTC admission, paging and query coverage
+
+The branch contains main through `ab85cadee4`. The stripped Debug package
+from `6a1bdec04d` used CLI `ebdee542127b` and embedded library
+`9882cbb4d701`, with local inference disabled. The native log contained
+4,541 passing tests and three failures. Two transaction assertions and
+one protected projection failed. This package cannot issue a release
+receipt.
+
+Both metadata profiles authenticated 4,096 ranges from three issuers,
+resumed at checkpoint 66 and reopened at 75. Each used 64 proof pages.
+These are wire sizes in bytes.
+
+| Backend | Preparation | Largest page | Final activation |
+| --- | ---: | ---: | ---: |
+| Raft | 1,041,867 | 462,083 | 1,278,074 |
+| QuePaxa | 1,792,801 | 462,083 | 1,278,074 |
+
+In the live 65-range fixture, Raft served the read in 188 seconds.
+QuePaxa reached durable preparation but exceeded the observation deadline
+during installation. Verify the indexed placement check and bounded
+busy retries in `a39dbc37e5`, and the revalidated catalog projection in
+`a4e484a8c6`. A confirmed busy voter may retry within the original
+deadline. A term change discards the batch of in-memory receipts.
+
+A separate QuePaxa document migration reached replacement and rollback.
+The first fresh read on the same connection reported an unknown outcome
+during session cleanup. Recheck the full path with `8987c76eb6`. Require
+the completed command and fresh result before treating a replacement as
+qualified. Opening a new connection cannot satisfy that assertion.
+
+The library matched the 288 projection comparisons and 574 mixed-storage
+comparisons. It denied all 288 revoked grants and all 288 missing decrypt
+roles. Separate OFFSET and percentile probes reproduced missing projected
+values and incorrect correlated results. Recheck those with `1c9adac5da`
+and `55249b0102`. The 3,431 offline architecture and recovery checks passed
+before the additional release gates. They do not certify the native package.
+
+On the prior package `796d07a7f1ba`, both hot standby migrations, both
+Raft migrations and QuePaxa relational migration passed individually.
+The four encrypted statement recovery cases, 22 key retirement cases,
+116 embedded tests and 16 PostgreSQL 18 compatibility tests also passed.
+The released v0.3.10 and v0.3.12 Raft fixtures each passed four rolling
+cases. Re-run the complete same-build matrix before promoting any package.
 
 ### December 31 UTC statement ownership and upgrades
 
