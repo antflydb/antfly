@@ -137,7 +137,7 @@ class StagedOperation:
         self,
         *,
         backend,
-        root,
+        controller,
         binary,
         source,
         recovery,
@@ -151,12 +151,16 @@ class StagedOperation:
     ):
         operation_id = secrets.token_hex(16)
         repository = repository.resolve(strict=True) / operation_id
-        home = root / ("restore-controller-" + operation_id)
+        home = controller / ("restore-controller-" + operation_id)
         home.mkdir(mode=0o700)
         state, observer = home / "state", home / "observer"
         for path in (state, observer, repository):
             path.mkdir(mode=0o700)
-        assert repository.stat().st_dev == source.stat().st_dev == root.stat().st_dev
+        # Keep the journal, signing keys and live observer together, off
+        # the data mount. The archive and all staging stay on that mount.
+        assert controller.is_mount()
+        assert repository.stat().st_dev == source.stat().st_dev != state.stat().st_dev
+        assert state.stat().st_dev == controller.stat().st_dev
         controller_secret, observer_secret = (
             home / "controller.key",
             home / "observer.key",
@@ -364,6 +368,7 @@ class ReplicaOperation(StagedOperation):
         table,
         *,
         quepaxa_samples,
+        controller,
     ):
         self.target, self.session = target, session
         self.quepaxa_samples = quepaxa_samples
@@ -379,7 +384,7 @@ class ReplicaOperation(StagedOperation):
         assert location.scheme == "file" and not location.netloc
         super().__init__(
             backend=target.backend,
-            root=target.root,
+            controller=controller,
             binary=target.cli_binary,
             source=source,
             recovery=recovery,

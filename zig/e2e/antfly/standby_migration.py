@@ -327,7 +327,9 @@ def _job(node, admitted, phase):
 class _PreseedRestore(StagedOperation):
     """One job on a new, unseeded volume. No slot or promotion rights."""
 
-    def __init__(self, cluster, mount, root, workload, archive, key, digest):
+    def __init__(
+        self, cluster, mount, root, workload, archive, key, digest, *, controller
+    ):
         self.cluster, self.mount, self.workload = cluster, mount, workload
         self.rings = Path(os.environ[_METADATA]), Path(os.environ[_WORKFLOW])
         index = "by_body" if workload.mode == "relational" else RECOVERY_INDEX
@@ -337,7 +339,7 @@ class _PreseedRestore(StagedOperation):
         )
         super().__init__(
             backend="hot_standby",
-            root=cluster.root,
+            controller=controller,
             binary=cluster.primary.binary,
             source=archive,
             recovery=key,
@@ -375,7 +377,18 @@ class _PreseedRestore(StagedOperation):
 
 
 def _restore(
-    cluster, mount, root, cli, workload, evidence, archive, key, digest, probes
+    cluster,
+    mount,
+    root,
+    cli,
+    workload,
+    evidence,
+    archive,
+    key,
+    digest,
+    probes,
+    *,
+    controller,
 ):
     node = cluster.primary
 
@@ -431,7 +444,9 @@ def _restore(
 
     # The negative preflight stays native. After managed publication intent,
     # only the original job is allowed to complete this migration.
-    operation = _PreseedRestore(cluster, mount, root, workload, archive, key, digest)
+    operation = _PreseedRestore(
+        cluster, mount, root, workload, archive, key, digest, controller=controller
+    )
     operation.prepare()
     admitted = operation.submit()
     interrupted = _job(
@@ -494,7 +509,9 @@ def _restore(
 
 
 @contextmanager
-def migrated_primary(work, monkeypatch, workload: Workload, evidence: Evidence):
+def migrated_primary(
+    work, monkeypatch, workload: Workload, evidence: Evidence, *, controller
+):
     """Hand off a live, scoped primary only after a cold encrypted recovery."""
     assert work.is_mount()
     binary = harness.resolve_binary_path(
@@ -529,6 +546,7 @@ def migrated_primary(work, monkeypatch, workload: Workload, evidence: Evidence):
                 key,
                 digest,
                 probes,
+                controller=controller,
             )
 
         assert not root.exists()

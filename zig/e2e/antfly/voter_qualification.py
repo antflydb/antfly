@@ -776,6 +776,7 @@ def _probe_voter_indexes(
 class Migration:
     workload: Workload
     evidence: Evidence
+    controller: Path
 
     def prepare_cancellation(self, source, session, work, source_topology):
         self.source_topology = source_topology
@@ -989,6 +990,7 @@ class Migration:
             self.evidence.observations["backup"]["sha256"],
             self.workload.table,
             quepaxa_samples=backup._quepaxa_catalog_samples,
+            controller=self.controller,
         )
         self.operation.prepare()
         with _hold_data_voters(target):

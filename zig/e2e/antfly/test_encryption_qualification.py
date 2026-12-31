@@ -48,8 +48,15 @@ def _marks(backend):
     ],
 )
 def test_replication_encryption_lifecycle(request, monkeypatch, backend, mode):
-    with encrypted_disk("replication-migration", size_gib=8) as (work, offline):
-        assert work.is_mount()
+    # The operation slot belongs to the controller. Its device and inode
+    # must stay fixed even if the data disk reattaches under a new number.
+    with (
+        encrypted_disk("migration-control", size_gib=1) as (controller, _),
+        encrypted_disk("replication-migration", size_gib=8) as (work, offline),
+    ):
+        assert controller.is_mount() and work.is_mount()
+        identity = controller.stat()
+        assert identity.st_dev != work.stat().st_dev
         remounted = False
 
         @contextmanager
@@ -58,11 +65,17 @@ def test_replication_encryption_lifecycle(request, monkeypatch, backend, mode):
             assert not remounted and work.is_mount()
             with offline():
                 assert not work.is_mount()
+                assert controller.is_mount() and os.path.samestat(
+                    identity, controller.stat()
+                )
                 yield
             assert work.is_mount()
             remounted = True
 
-        result = qualify(work, cold_reopen, monkeypatch, backend, mode)
+        result = qualify(
+            work, cold_reopen, monkeypatch, backend, mode, controller=controller
+        )
+        assert controller.is_mount() and os.path.samestat(identity, controller.stat())
         assert remounted, "migration did not recover across a volume remount"
     record_volume_evidence(request, migration_remount=True)
     request.node.user_properties.append(
