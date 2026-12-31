@@ -30098,6 +30098,52 @@ fn embeddingWorkspaceNorm(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingMode
     return result;
 }
 
+/// An EmbeddingGemma 2 layer's FFN, `down(gelu(gate x) * up x)`, with BF16
+/// rows between its projections as the checkpoint's own arithmetic keeps
+/// them: the packed gate/up projection writes BF16, the packed GELU product
+/// reads and writes BF16, and the down projection reads it and writes the
+/// F32 rows the residual norm takes. The F32 route writes the packed rows
+/// and the product at four bytes and converts the product again.
+fn embeddingStreamedFFN(ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2.policy.packed_projections) return null;
+    if (rows < 2 or hidden == 0 or intermediate == 0) return null;
+    const blas = if (self.cublaslt) |*value| value else return null;
+    const input_tensor = tensorFromCt(input);
+    try ensureF32(input_tensor);
+    try ensureCount(input_tensor, try checkedMul(rows, hidden));
+    var name_buffers: [3][128]u8 = undefined;
+    const names = [_][]const u8{
+        try std.fmt.bufPrint(&name_buffers[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
+        try std.fmt.bufPrint(&name_buffers[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
+    };
+    const width = try checkedMul(intermediate, 2);
+    const packed_weights = (try preparePackedNamedWeights(self, &names, &.{ intermediate, intermediate }, hidden, width)) orelse return null;
+    const down_weight = try self.embeddingGemma2Bf16Weight(try std.fmt.bufPrint(&name_buffers[2], "language_model.layers.{d}.mlp.down_proj.weight", .{layer}));
+    if (down_weight.len < try checkedMul(try checkedMul(hidden, intermediate), 2)) return error.InvalidTensorShape;
+    const module = try self.encoderMultimodalModule();
+    const activation = (try acquireBf16ActivationForCublasLt(self, input_tensor, rows, hidden, rows)) orelse return null;
+    var joined = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, width), 2));
+    defer releaseDeviceBuffer(self, &joined);
+    var product = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, intermediate), 2));
+    defer releaseDeviceBuffer(self, &product);
+    var output = try OwnedF32Output.alloc2(self, rows, hidden, try checkedMul(rows, hidden));
+    defer output.deinit();
+    const workspace = cublasLtWorkspace(self);
+    var down = (try prepareBf16Projection(self, output.buffer, product, down_weight, workspace, rows, intermediate, hidden, false)) orelse return null;
+    defer down.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    var profile_scope = beginPrefillProfile(self, .bf16_pair, rows);
+    defer if (profile_scope) |*scope| scope.end();
+    try convertBf16ActivationForCublasLt(self, input_tensor, activation, rows);
+    _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, activation.buffer, packed_weights, workspace, rows, hidden, width, .{});
+    try module.launchPackedGelu(&self.ctx, product, joined, @intCast(rows), @intCast(intermediate));
+    try down.submit(self);
+    self.stats.bf16_cublaslt_linear_calls += 2;
+    module.notePackedProjection();
+    return output.intoTensor();
+}
+
 /// `gelu(x[:, :width]) * x[:, width:]` over packed gate/up rows in one pass,
 /// the same arithmetic as two `sliceLastDim` copies and `activationMultiply`
 /// (`.gelu`) without materializing the halves.
@@ -35863,6 +35909,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .activationMultiplySliceLastDim = &activationMultiplySliceLastDim,
     .packedGeluMultiply = &packedGeluMultiply,
     .embeddingWorkspaceNorm = &embeddingWorkspaceNorm,
+    .embeddingStreamedFFN = &embeddingStreamedFFN,
     .linearNoBiasActivationSliceLastDim = &linearNoBiasActivationSliceLastDim,
     .addMultiplyScalarTensor = &addMultiplyScalarTensor,
     .addWeightedScalars = &addWeightedScalars,
