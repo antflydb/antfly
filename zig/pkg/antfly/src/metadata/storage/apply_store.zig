@@ -114989,23 +114989,29 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&older, group, ack_bytes, false));
     }
     {
-        // At a historical cut the same signed v1 receipt can replay but
-        // cannot be submitted anew, even before the SQL binding upgrade.
+        // Native SQL child bindings first ship with both signatures. An
+        // earlier activation cannot authorize a classical image on replay.
         var legacy = ack;
         const legacy_binding = try template.sign(root);
         legacy.child_receipt = try child_receipt.signNative(legacy_binding, root);
         const legacy_bytes = try std.json.Stringify.valueAlloc(a, legacy, .{});
-        var historical = try store.store.beginWriteTxn();
-        defer historical.abort();
-        var old_activation = activation;
-        old_activation.version = ProofPolicy.sql_binding.version() - 1;
-        var key: [320]u8 = undefined;
-        try historical.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
-        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&historical, group, legacy_bytes, false));
-        try store.applyFkInitialCreateTxn(&historical, group, legacy_bytes, true);
-        const recorded = try historical.get(try fk_generation_publication.initialKey(&key, group, child.table_id));
-        const replay = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, recorded, .{});
-        try std.testing.expectEqual(try legacy_binding.digest(), try replay.native_child_binding.?.digest());
+        for ([_]bool{ false, true }) |active| {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            var key: [320]u8 = undefined;
+            if (!active) {
+                var old_activation = activation;
+                old_activation.version = ProofPolicy.sql_binding.version() - 1;
+                try txn.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
+            }
+            const reservation = try fk_generation_publication.initialKey(&key, group, child.table_id);
+            const original = try a.dupe(u8, try txn.get(reservation));
+            const rejection = if (active) error.InvalidGenerationPublication else error.TableTopologyProtocolUpgradeRequired;
+            for ([_]bool{ false, true }) |committed| {
+                try std.testing.expectError(rejection, store.applyFkInitialCreateTxn(&txn, group, legacy_bytes, committed));
+                try std.testing.expectEqualSlices(u8, original, try txn.get(reservation));
+            }
+        }
     }
     try store.preflightFkInitialCreateCommand(group, ack_bytes);
     try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
