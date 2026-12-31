@@ -17569,7 +17569,8 @@ digest and `ANTFLY_BIN` to the current executable. Run on a host that
 supports the disposable encrypted volume fixture.
 
 ```sh
-ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 ANTFLY_E2E_QUEPAXA=1 \
+env -u ANTFLY_E2E_QUEPAXA -u ANTFLY_QUALIFY_MIXED_FORWARDING \
+  ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
   e2e/antfly/.venv/bin/python -m pytest -v e2e/antfly/test_backup_restore.py \
   -k released_plaintext_raft
 ```

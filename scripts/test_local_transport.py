@@ -4365,25 +4365,30 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
+    monkeypatch.setenv("ANTFLY_E2E_QUEPAXA", "1")
 
-    def run(directory, matrix, env):
+    def run(command, *, cwd, env, **kwargs):
         assert change in ("none", "replaced")
-        assert directory == local.E2E
+        assert cwd == local.E2E
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
         assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
         assert "ANTFLY_QUALIFY_MIXED_FORWARDING" not in env
-        if focus in (local.INDEX_UPGRADE_FOCUS, local.TRANSFER_UPGRADE_FOCUS):
-            assert env["ANTFLY_E2E_QUEPAXA"] == "1"
-        if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
-            assert "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES" not in env
-        else:
-            assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
+        assert "ANTFLY_E2E_QUEPAXA" not in env
+        volume = focus not in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS)
+        assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if volume else None)
+        matrix = local.FOCUSED[focus]
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        assert command[command.index(junit) + 1 :] == [
+            f"{module}.py::{name}" for module, tests in matrix.items() for name in tests
+        ]
+        results(
+            Path(junit.split("=", 1)[1]), local.expected_cases(matrix), volume=volume
+        )
         if change == "replaced":
             old.write_bytes(b"different")
-        return sorted(local.expected_cases(matrix)), {}
 
-    monkeypatch.setattr(local, "run_suite", run)
+    monkeypatch.setattr(local.subprocess, "run", run)
     if change == "candidate":
         old.write_bytes(binary.read_bytes())
         pin = hashlib.sha256(binary.read_bytes()).hexdigest()
