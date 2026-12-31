@@ -6512,6 +6512,14 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         self.assertIn("-B -m recovery.encryption_release", ladder)
         self.assertIn('--component-log "$reports/component.log"', ladder)
         self.assertIn(
+            "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail",
+            ladder,
+        )
+        self.assertRegex(
+            ladder,
+            r'cat [^\n]*"\$reports/recovery\.log" >> "\$reports/component\.log"',
+        )
+        self.assertIn(
             '-Dstatement-test-faults="$test_faults" -Dstrip=true -j1 --summary all',
             ladder,
         )

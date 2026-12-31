@@ -2472,6 +2472,9 @@ pub const MultiRaft = struct {
         if (!grp.snapshotTransferAdmitted()) return error.NotLeader;
         const current = grp.status();
         if (current.conf_state.learners.len != 1 or current.applied_index == 0) return;
+        // applyConfChange can expose the new roster before asynchronous
+        // apply advances the cut that actually includes that entry.
+        if (grp.raw_node.raft.pending_conf_index > current.applied_index) return;
         const incarnation = self.group_incarnations.get(group_id) orelse return error.UnknownGroup;
         try self.queueSnapshotCandidate(group_id, current.applied_index, incarnation, current.conf_state, false);
         const queued = self.snapshot_candidates.getPtr(group_id).?;
@@ -2602,6 +2605,7 @@ pub const MultiRaft = struct {
                 if (candidate.value_ptr.retry_after_ns > now_ns) continue;
                 if (self.scheduler.isQuiesced(candidate.key_ptr.*)) continue;
                 if (self.applyBusy(candidate.key_ptr.*)) continue;
+                if (candidate.value_ptr.learner_refresh and self.pending_persistence.contains(candidate.key_ptr.*)) continue;
                 if (selected_group_id == null or candidate.value_ptr.enqueue_sequence < selected.enqueue_sequence) {
                     selected_group_id = candidate.key_ptr.*;
                     selected = candidate.value_ptr.*;
@@ -2636,21 +2640,6 @@ pub const MultiRaft = struct {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             };
-            const source = (state_machine.prepareSnapshot(group_id, last_applied) catch |err| {
-                self.metrics.snapshot_compaction_failures += 1;
-                try self.queueSnapshotCandidate(group_id, last_applied, incarnation, selected.conf_state, true);
-                std.log.warn("raft snapshot compaction preparation deferred group_id={d} applied_index={d} error={s}", .{
-                    group_id,
-                    last_applied,
-                    @errorName(err),
-                });
-                return;
-            }) orelse {
-                self.removeSnapshotCandidate(group_id);
-                continue;
-            };
-            var source_owned = true;
-            defer if (source_owned) source.deinit();
             const snapshot_term = grp.termAt(last_applied) catch |err| {
                 if (err == error.IndexNotFound) {
                     self.removeSnapshotCandidate(group_id);
@@ -2666,6 +2655,46 @@ pub const MultiRaft = struct {
                 });
                 return;
             };
+            if (selected.learner_refresh) {
+                if (grp.raw_node.raft.pending_conf_index > last_applied) {
+                    self.removeSnapshotCandidate(group_id);
+                    continue;
+                }
+                // A second request can arrive while the first image is
+                // being built or published. A retained suffix means that
+                // firstIndex() - 1 is not the published snapshot index.
+                // Rematerializing the same cut would give its encrypted
+                // payload a different identity. Only a later applied cut
+                // may replace an incompatible roster.
+                var published = grp.cfg.storage.snapshotMetadata(self.alloc) catch |err| {
+                    try self.queueSnapshotCandidate(group_id, last_applied, incarnation, selected.conf_state, true);
+                    if (err == error.ReplicaPersistenceBusy or err == error.SnapshotTemporarilyUnavailable) continue;
+                    return err;
+                };
+                defer published.deinit(self.alloc);
+                if (published.index >= last_applied) {
+                    if (published.index != last_applied or published.term != snapshot_term or
+                        !published.conf_state.eql(selected.conf_state))
+                        self.metrics.snapshot_compaction_stale_drops += 1;
+                    self.removeSnapshotCandidate(group_id);
+                    continue;
+                }
+            }
+            const source = (state_machine.prepareSnapshot(group_id, last_applied) catch |err| {
+                self.metrics.snapshot_compaction_failures += 1;
+                try self.queueSnapshotCandidate(group_id, last_applied, incarnation, selected.conf_state, true);
+                std.log.warn("raft snapshot compaction preparation deferred group_id={d} applied_index={d} error={s}", .{
+                    group_id,
+                    last_applied,
+                    @errorName(err),
+                });
+                return;
+            }) orelse {
+                self.removeSnapshotCandidate(group_id);
+                continue;
+            };
+            var source_owned = true;
+            defer if (source_owned) source.deinit();
             var metadata = core.types.SnapshotMetadata{
                 .index = last_applied,
                 .term = snapshot_term,

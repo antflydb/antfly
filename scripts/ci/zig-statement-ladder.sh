@@ -445,6 +445,7 @@ if [[ "$stage" == release ]]; then
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     require_tests_passed "$reports/recovery.log" \
         "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion" \
+        "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail" \
         "multi raft pending snapshot keeps its payload through a leader change" \
         "leader defers a busy snapshot read without consuming a transfer attempt" \
         "wal replica state async incoming snapshot owns payload and gates installation proof" \
@@ -530,7 +531,7 @@ if [[ "$stage" == release ]]; then
     # Run the same separately filtered planner and pgwire suites as CI.
     # The engine receipt below requires individual outcomes from this run.
     "${build[@]}" sql-protected-plan-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
-    cat "$reports/maintenance.log" >> "$reports/component.log"
+    cat "$reports/maintenance.log" "$reports/recovery.log" >> "$reports/component.log"
 fi
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.

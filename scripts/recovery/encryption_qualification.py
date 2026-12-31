@@ -84,6 +84,9 @@ PROOF_TESTS = {
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion",
+    "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail",
+    "multi raft pending snapshot keeps its payload through a leader change",
     "QuePaxa learner resumes interrupted copy only for the same plan and cut",
     "relational integrity restore staging enrolls only a complete released cohort under the current catalog",
     "relational integrity restore staging replays the sealed reservation on a lagging released Raft voter",
