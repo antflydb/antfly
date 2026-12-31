@@ -63,20 +63,20 @@ test "storage owner legacy terminal resolution crosses native ABI and survives r
         var native = try client.Owner.open(open);
         defer native.deinit();
         try checkInventory(&native, a, command.owner, 2, false);
-        const rejected = try native.orderedLegacyTerminalResolution(a, "docs", pending, 1, 3);
+        const rejected = try resolve(&native, a, pending, 3);
         try std.testing.expect(rejected == .rejected and rejected.rejected == .unresolved);
         var wrong = command;
         wrong.owner.group_id += 1;
         wrong.proof.root.group_id += 1;
-        try std.testing.expectError(error.HistoryResynchronizationRequired, native.orderedLegacyTerminalResolution(a, "docs", wrong, 1, 3));
-        const committed = try native.orderedLegacyTerminalResolution(a, "docs", command, 1, 4);
+        try std.testing.expectError(error.HistoryResynchronizationRequired, resolve(&native, a, wrong, 3));
+        const committed = try resolve(&native, a, command, 4);
         try std.testing.expect(committed == .applied and committed.applied.kind == .committed and committed.applied.timestamp == 200);
-        try std.testing.expectEqualDeep(committed, try native.orderedLegacyTerminalResolution(a, "docs", command, 1, 4));
+        try std.testing.expectEqualDeep(committed, try resolve(&native, a, command, 4));
     }
     {
         var native = try client.Owner.open(open);
         defer native.deinit();
-        const reopened = try native.orderedLegacyTerminalResolution(a, "docs", command, 1, 4);
+        const reopened = try resolve(&native, a, command, 4);
         try std.testing.expect(reopened == .applied and reopened.applied.kind == .committed and reopened.applied.timestamp == 200);
         const query: ordered.Query = .{ .version = 1, .owner = command.owner, .command = command, .entry = .{ .term = 1, .index = 4 }, .minimum_applied_index = 4 };
         try checkInventory(&native, a, command.owner, 4, true);
@@ -99,10 +99,10 @@ test "storage owner legacy terminal resolution crosses native ABI and survives r
         read_request.request_json.len = ordered.max_query_bytes + 1;
         try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_owner_legacy_terminal_outcome(null, &read_request, &read_response));
 
-        try std.testing.expect(try native.orderedLegacyTerminalResolution(a, "docs", pending, 1, 3) == .superseded);
+        try std.testing.expect(try resolve(&native, a, pending, 3) == .superseded);
         var forged = command;
         forged.proof.record_digest[0] ^= 1;
-        try std.testing.expectError(error.ConflictingOrderedApplyReceipt, native.orderedLegacyTerminalResolution(a, "docs", forged, 1, 4));
+        try std.testing.expectError(error.ConflictingOrderedApplyReceipt, resolve(&native, a, forged, 4));
         var response: abi.OwnedBytes = .{ .len = 99 };
         var request: abi.ReplicatedBatchAtRaftEntryRequest = .{ .version = abi.abi_version - 1 };
         try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_ordered_legacy_terminal_resolution(null, &request, &response));
@@ -125,18 +125,7 @@ test "storage owner legacy terminal resolution crosses native ABI and survives r
         const commit_time = 1_700_000_000_000_000_000;
         try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_timestamped_batch_at_raft_entry(null, &.{ .entry = .{ .version = abi.abi_version - 1 } }));
         try std.testing.expectError(error.InvalidArgument, native.timestampedBatchAtRaftEntry("docs", batch, 1, 5, 0));
-        // A reopened owner can briefly deny writer admission. Retry the same
-        // entry as Raft would, then submit it again to verify idempotence.
-        for (0..2) |_| {
-            for (0..1000) |_| {
-                native.timestampedBatchAtRaftEntry("docs", batch, 1, 5, commit_time) catch |err| {
-                    if (err != error.RaftApplyWriterUnavailable) return err;
-                    try std.testing.io.sleep(.fromMilliseconds(2), .awake);
-                    continue;
-                };
-                break;
-            } else return error.RaftApplyWriterUnavailable;
-        }
+        for (0..2) |_| try applyWhenAdmitted(void, client.Owner.timestampedBatchAtRaftEntry, .{ &native, "docs", batch, 1, 5, commit_time });
     }
     {
         var db = try db_mod.DB.open(a, path, options);
@@ -150,6 +139,24 @@ test "storage owner legacy terminal resolution crosses native ABI and survives r
         try std.testing.expectEqual(@as(u64, 5), (try db.orderedApplyReceipt()).?.index);
         try std.testing.expectEqual(local.storage_transactions.TxnStatus.pending, try db.getTransactionStatus(pending_id));
     }
+}
+
+// Reopening the owner can briefly contend with background writer admission.
+// Match Raft's retry boundary. Keep the identical term, index and payload,
+// and surface every error except the explicit no-effect writer refusal.
+fn applyWhenAdmitted(comptime Result: type, comptime operation: anytype, args: anytype) !Result {
+    for (0..1000) |_| {
+        return @call(.auto, operation, args) catch |err| {
+            if (err != error.RaftApplyWriterUnavailable) return err;
+            try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+            continue;
+        };
+    }
+    return error.RaftApplyWriterUnavailable;
+}
+
+fn resolve(native: *client.Owner, a: std.mem.Allocator, command: policy.LegacyTerminalCommand, index: u64) !ordered.Outcome {
+    return applyWhenAdmitted(ordered.Outcome, client.Owner.orderedLegacyTerminalResolution, .{ native, a, "docs", command, 1, index });
 }
 
 fn checkInventory(native: *client.Owner, a: std.mem.Allocator, owner: completion.RoutedOwner, index: u64, resolved: bool) !void {
