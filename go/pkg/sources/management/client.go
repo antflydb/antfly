@@ -85,6 +85,14 @@ func (c *Client) call(ctx context.Context, method, path, key string, input, outp
 		return transportFailure(ctx, err)
 	}
 	defer response.Body.Close()
+	// A 2xx envelope other than 200 is not a complete catalog or search.
+	// Report a gateway failure before decoding or returning any hits.
+	if response.StatusCode > http.StatusOK && response.StatusCode < 300 {
+		switch output.(type) {
+		case *RankedCatalog, *RankedResponse:
+			return Failure(http.StatusBadGateway, "incomplete_response")
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, MaxResponseBytes+1))
 	if err != nil {
 		return transportFailure(ctx, err)

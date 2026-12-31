@@ -456,6 +456,17 @@ The `--vector` file accepts a JSON object up to 1 MiB containing `vector`,
 control source selection, verification scans and their budgets.
 The federated service takes text input. It does not generate external vectors.
 
+Published reads execute once. A 429 means the source was throttled. A
+temporary 503 can include a delay. For a single source, the search endpoint
+forwards a valid positive `Retry-After` of at most one day. For mixed results,
+only affected sources carry a `retry_after` in seconds. grepaf keeps healthy
+hits, reports partial success with exit code 2 and leaves retry timing to the
+caller. A delay never substitutes for consent or a current permission check.
+
+To diagnose an indexed failure, correlate the response `X-Request-ID` with
+the indexed search warning. The record names the failed phase and reason.
+It excludes query text, source identities, access evidence and provider bodies.
+
 The [management API](../../../specs/openapi/sources/management.yaml) advertises
 `federated_search`. On the authenticated source service mount, page through
 `GET /search/catalog?limit=100` using `next_cursor`. Pass selected IDs and the
@@ -570,7 +581,8 @@ cleanup merges. Partial selections, failed reads and failed writes never
 reconcile missing rows. No-op results include verified rows in `Skipped`, with
 no mutation cursor or range acknowledgement.
 
-Read-only data-plane GETs and POST queries retry transient transport failures
+Published queries get one attempt within the read deadline. Other read-only
+data-plane GETs and POST queries retry transient transport failures
 and HTTP 408/425/429/500/502/503/504 up to three total attempts, within a shared
 30-second budget or the caller's earlier deadline. Backoff is cancellable and
 honors a supported `Retry-After`; a cooldown longer than the remaining budget

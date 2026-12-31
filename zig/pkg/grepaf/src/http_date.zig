@@ -18,8 +18,7 @@ const std = @import("std");
 /// Parse all three HTTP-date wire formats, without allocation or locale state.
 pub fn parse(raw: []const u8, now: i64) ?i64 {
     const value = std.mem.trim(u8, raw, " \t");
-    var parts = std.mem.tokenizeAny(u8, value, " ,:-\t");
-    const weekday = parts.next() orelse return null;
+    const weekday = value[0 .. std.mem.indexOfAny(u8, value, " ,") orelse return null];
     const weekdays = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
     var valid_day = false;
     for (weekdays) |name| if (std.mem.eql(u8, weekday, name)) {
@@ -27,24 +26,37 @@ pub fn parse(raw: []const u8, now: i64) ?i64 {
         break;
     };
     if (!valid_day) return null;
-    const first = parts.next() orelse return null;
-    const asctime = first.len == 3 and std.ascii.isAlphabetic(first[0]);
-    const month_name = if (asctime) first else parts.next() orelse return null;
-    const day = number(if (asctime) parts.next() orelse return null else first) orelse return null;
-    const year_text = if (asctime) null else parts.next() orelse return null;
-    const hour = number(parts.next() orelse return null) orelse return null;
-    const minute = number(parts.next() orelse return null) orelse return null;
-    const second = number(parts.next() orelse return null) orelse return null;
-    const years = year_text orelse parts.next() orelse return null;
+    // Match the wire layout before reading any fields. Tokenizing on all
+    // punctuation also accepts negative fields and malformed time separators.
+    const rest = value[weekday.len..];
+    const asctime = rest[0] == ' ';
+    const obsolete = weekday.len != 3;
+    if (asctime) {
+        // " Nov  6 08:49:37 1994"
+        if (obsolete or rest.len != 21 or rest[4] != ' ' or rest[7] != ' ' or rest[16] != ' ') return null;
+    } else {
+        // ", 06 Nov 1994 08:49:37 GMT" or ", 06-Nov-94 08:49:37 GMT"
+        const sep: u8 = if (obsolete) '-' else ' ';
+        const len: usize = if (obsolete) 24 else 26;
+        if (rest.len != len or rest[1] != ' ' or rest[4] != sep or rest[8] != sep or
+            rest[len - 13] != ' ' or !std.mem.endsWith(u8, rest, " GMT")) return null;
+    }
+    const month_name = if (asctime) rest[1..4] else rest[5..8];
+    const day = number(if (asctime) std.mem.trimStart(u8, rest[5..7], " ") else rest[2..4]) orelse return null;
+    const clock = if (asctime) rest[8..16] else rest[rest.len - 12 ..][0..8];
+    if (clock[2] != ':' or clock[5] != ':') return null;
+    const hour = number(clock[0..2]) orelse return null;
+    const minute = number(clock[3..5]) orelse return null;
+    const second = number(clock[6..8]) orelse return null;
+    const years = if (asctime) rest[17..21] else rest[9 .. rest.len - 13];
     var year: i64 = number(years) orelse return null;
-    if (years.len == 2 and !asctime) {
+    if (obsolete) {
         // RFC 850 dates more than 50 years in the future denote the past century.
         const current_year: i64 = @intCast((std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, now)) }).getEpochDay().calculateYearDay().year);
         year += @divFloor(current_year, 100) * 100;
         if (year > current_year + 50) year -= 100;
-    } else if (years.len != 4) return null;
-    if (!asctime and !std.mem.eql(u8, parts.next() orelse return null, "GMT")) return null;
-    if (parts.next() != null or year < 1601 or year > 9999 or hour > 23 or minute > 59 or second > 59) return null;
+    }
+    if (year < 1601 or year > 9999 or hour > 23 or minute > 59 or second > 59) return null;
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     var month: i64 = 0;
     for (months, 1..) |name, index| if (std.mem.eql(u8, name, month_name)) {
@@ -52,7 +64,7 @@ pub fn parse(raw: []const u8, now: i64) ?i64 {
         break;
     };
     if (month == 0) return null;
-    if (years.len == 2 and !asctime) {
+    if (obsolete) {
         const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, now)) };
         const current = epoch.getEpochDay().calculateYearDay();
         const md = current.calculateMonthDay();
@@ -78,12 +90,21 @@ fn number(value: []const u8) ?i64 {
     return std.fmt.parseInt(i64, value, 10) catch null;
 }
 
-pub fn retryMilliseconds(value: []const u8, now: i64, cap: u64) ?u64 {
+pub fn retrySeconds(value: []const u8, now: i64) ?u64 {
     const text = std.mem.trim(u8, value, " \t");
-    if (std.fmt.parseInt(u64, text, 10)) |seconds| return @min(cap, seconds *| 1000) else |_| {}
+    // Delay-seconds allows only decimal digits, unlike Zig integer syntax.
+    if (text.len != 0 and std.ascii.isDigit(text[0])) {
+        for (text) |c| if (!std.ascii.isDigit(c)) return null;
+        return std.fmt.parseInt(u64, text, 10) catch null;
+    }
     const date = parse(text, now) orelse return null;
     if (date <= now) return 0;
-    return @min(cap, @as(u64, @intCast(date - now)) *| 1000);
+    return @intCast(date - now);
+}
+
+pub fn retryMilliseconds(value: []const u8, now: i64, cap: u64) ?u64 {
+    const seconds = retrySeconds(value, now) orelse return null;
+    return @min(cap, seconds *| 1000);
 }
 
 test "HTTP-date formats, obsolete year rollover and bounded Retry-After" {
@@ -92,10 +113,13 @@ test "HTTP-date formats, obsolete year rollover and bounded Retry-After" {
     for ([_][]const u8{ "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994" }) |value| try t.expectEqual(@as(?i64, timestamp), parse(value, timestamp));
     try t.expectEqual(@as(?i64, null), parse("Sun, 31 Feb 1994 08:49:37 GMT", timestamp));
     try t.expectEqual(@as(?i64, null), parse("Sun, 06 Nov 1994 08:49:37 PST", timestamp));
+    for ([_][]const u8{ "Sun, 06 Nov 1994 08-49-37 GMT", "Sunday, 06 Nov 94 08:49:37 GMT", "Sun Nov -6 08:49:37 1994", "Sun, 06 Nov 1994 08:49:37 GMT," }) |invalid|
+        try t.expectEqual(@as(?i64, null), parse(invalid, timestamp));
     try t.expectEqual(@as(?u64, 2000), retryMilliseconds("Sun, 06 Nov 1994 08:49:37 GMT", timestamp - 2, 30_000));
     try t.expectEqual(@as(?u64, 0), retryMilliseconds("Sun, 06 Nov 1994 08:49:37 GMT", timestamp + 2, 30_000));
     try t.expectEqual(@as(?u64, 30_000), retryMilliseconds("18446744073709551615", timestamp, 30_000));
-    try t.expectEqual(@as(?u64, null), retryMilliseconds("-1", timestamp, 30_000));
+    for ([_][]const u8{ "-1", "+7", "1_2", "1e3", "0.75" }) |invalid|
+        try t.expectEqual(@as(?u64, null), retryMilliseconds(invalid, timestamp, 30_000));
 }
 
 test "RFC850 fifty-year boundary includes month day and time" {

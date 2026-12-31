@@ -89,6 +89,14 @@ type SearchFailure struct {
 
 func (e *SearchFailure) Error() string { return e.Code }
 
+// A delay outside the protocol bound cannot safely be shortened.
+func rankedRetryAfter(e *SearchFailure) int {
+	if (e.Code == "throttled" || e.Code == "unavailable") && e.RetryAfter > 0 && e.RetryAfter <= 86400 {
+		return e.RetryAfter
+	}
+	return 0
+}
+
 const (
 	maxTargets = 16
 	maxWindow  = 20
@@ -255,7 +263,7 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 	}
 	for i, failure := range failures {
 		if failure != nil && out.Outcomes[i].Status == "ok" {
-			out.Outcomes[i] = management.RankedOutcome{SourceId: selected[i].Source.Id, Status: failure.Code, RetryAfter: failure.RetryAfter, ObservedAt: int(time.Now().Unix())}
+			out.Outcomes[i] = failure.outcome(selected[i].Source.Id)
 		}
 	}
 	if ctx.Err() != nil {
@@ -276,19 +284,7 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		out.Truncated = out.Truncated || o.Truncated
 	}
 	if successful == 0 {
-		if len(out.Outcomes) == 1 {
-			switch out.Outcomes[0].Status {
-			case "needs_consent":
-				return out, management.Failure(403, "needs_consent")
-			case "unsupported":
-				return out, management.Failure(422, "unsupported")
-			case "throttled":
-				return out, management.Failure(429, "throttled")
-			case "access_changed":
-				return out, management.Failure(409, "access_changed")
-			}
-		}
-		return out, management.Failure(503, "all_sources_failed")
+		return failedRankedSearch(out.Outcomes)
 	}
 	hits := mergeRanks(pages)
 	out.Truncated = out.Truncated || len(hits) > r.Limit
@@ -297,6 +293,27 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		return f.infer(ctx, r, selected, pages, out)
 	}
 	return out, nil
+}
+
+func (e *SearchFailure) outcome(id string) management.RankedOutcome {
+	return management.RankedOutcome{SourceId: id, Status: e.Code, RetryAfter: rankedRetryAfter(e), ObservedAt: int(time.Now().Unix())}
+}
+
+func failedRankedSearch(outcomes []management.RankedOutcome) (management.RankedResponse, error) {
+	out := management.RankedResponse{Outcomes: outcomes, Partial: true}
+	if len(outcomes) == 1 {
+		switch outcomes[0].Status {
+		case "needs_consent":
+			return out, management.Failure(403, "needs_consent")
+		case "unsupported":
+			return out, management.Failure(422, "unsupported")
+		case "throttled":
+			return out, management.Failure(429, "throttled")
+		case "access_changed":
+			return out, management.Failure(409, "access_changed")
+		}
+	}
+	return out, management.Failure(503, "all_sources_failed")
 }
 
 // Keep the same source fanout bound during retrieval and reauthorization.
@@ -374,28 +391,22 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	o.ObservedAt = int(time.Now().Unix())
 	if err != nil || ctx.Err() != nil {
 		var failure *SearchFailure
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			o.Status = "timeout"
 		} else if errors.As(err, &failure) {
 			switch failure.Code {
-			case "throttled", "needs_consent", "unsupported", "unavailable":
+			case "throttled", "needs_consent", "unsupported", "unavailable", "timeout":
 				o.Status = failure.Code
-				o.RetryAfter = max(0, min(86400, failure.RetryAfter))
+				o.RetryAfter = rankedRetryAfter(failure)
 			}
 		}
 		return RankedPage{}, o
 	}
-	if len(p.Hits) > q.Limit || len(p.Method) > 64 || len(p.Consistency) > 64 || q.RequireSnapshot && p.Consistency != "retained_snapshot" {
-		return RankedPage{}, o
-	}
-	p.Hits = slices.Clone(p.Hits)
-	for i := range p.Hits {
-		h := &p.Hits[i]
-		if h.ItemId == "" || len(h.ItemId) > MaxRankedItemIDBytes || len(h.Uri) > MaxRankedURIBytes || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
-			return RankedPage{}, o
+	if !p.prepareForMerge(t.Source.Id, q) {
+		if t.Source.Mode == "indexed" {
+			indexedWarning(ctx, "ranked_response", nil, &SearchFailure{Code: "unavailable"})
 		}
-		h.SourceId = t.Source.Id
-		h.Probability = nil
+		return RankedPage{}, o
 	}
 	o.Method = p.Method
 	o.Consistency = p.Consistency
@@ -404,6 +415,24 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	o.Status = "ok"
 	o.Truncated = p.Truncated
 	return p, o
+}
+
+// Validate and bind the provider's hits in a single pass. Discard the
+// entire page on failure, including any hits already bound to this source.
+func (p *RankedPage) prepareForMerge(sourceID string, q RankedQuery) bool {
+	if len(p.Hits) > q.Limit || len(p.Method) > 64 || len(p.Consistency) > 64 || q.RequireSnapshot && p.Consistency != "retained_snapshot" {
+		return false
+	}
+	p.Hits = slices.Clone(p.Hits)
+	for i := range p.Hits {
+		h := &p.Hits[i]
+		if h.ItemId == "" || len(h.ItemId) > MaxRankedItemIDBytes || len(h.Uri) > MaxRankedURIBytes || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
+			return false
+		}
+		h.SourceId = sourceID
+		h.Probability = nil
+	}
+	return true
 }
 
 // Only IDs in the same source share an authority boundary. A duplicate within

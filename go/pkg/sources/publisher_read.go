@@ -17,6 +17,7 @@ package sources
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -24,15 +25,33 @@ import (
 	"time"
 )
 
-// Only explicitly read-only operations enter this policy. POST /query is safe
-// to repeat with the identical bounds; batch/merge/create must never enter it.
+// Reissuing a published query starts another statement at a different cut.
+// SearchIndexed already knows the mode. For callers passing BuildSearchQuery
+// output directly to Query, inspect only the mode and only before a retry.
+func publishedRead(ctx context.Context, query json.RawMessage) bool {
+	if len(query) == 0 {
+		return false
+	}
+	if scope, ok := ctx.Value(searchScopeKey{}).(*searchScope); ok {
+		return scope.published
+	}
+	var request struct {
+		Consistency struct {
+			Mode string `json:"mode"`
+		} `json:"consistency"`
+	}
+	return json.Unmarshal(query, &request) == nil && request.Consistency.Mode == "published"
+}
+
+// Only explicitly read-only operations enter this policy.
 func (p *Publisher) callRead(ctx context.Context, method, path string, body any) ([]byte, error) {
-	return retrySourceRead(ctx, func(wait context.Context) ([]byte, error) {
+	query, _ := body.(json.RawMessage)
+	return retrySourceRead(ctx, query, func(wait context.Context) ([]byte, error) {
 		return p.callContentType(wait, method, path, body, "application/json")
 	})
 }
 
-func retrySourceRead(ctx context.Context, read func(context.Context) ([]byte, error)) ([]byte, error) {
+func retrySourceRead(ctx context.Context, query json.RawMessage, read func(context.Context) ([]byte, error)) ([]byte, error) {
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
@@ -46,7 +65,7 @@ func retrySourceRead(ctx context.Context, read func(context.Context) ([]byte, er
 		if err == nil {
 			return data, nil
 		}
-		if attempt >= 2 || !retryableSourceRead(err) {
+		if attempt >= 2 || !retryableSourceRead(err) || (attempt == 0 && publishedRead(ctx, query)) {
 			return nil, err
 		}
 		delay := (100 * time.Millisecond) << attempt
@@ -68,14 +87,22 @@ func retrySourceRead(ctx context.Context, read func(context.Context) ([]byte, er
 	}
 }
 
+func transientReadStatus(status int) bool {
+	switch status {
+	case 408, 425, 429, 500, 502, 503, 504:
+		return true
+	}
+	return false
+}
+
 func retryableSourceRead(err error) bool {
+	var permanent *permanentQueryError
+	if errors.As(err, &permanent) {
+		return false
+	}
 	var status *PublishHTTPError
 	if errors.As(err, &status) {
-		switch status.Status {
-		case 408, 425, 429, 500, 502, 503, 504:
-			return true
-		}
-		return false
+		return transientReadStatus(status.Status)
 	}
 	if errors.Is(err, context.Canceled) {
 		return false
