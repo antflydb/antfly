@@ -19,6 +19,7 @@ import json
 import os
 import secrets
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -379,6 +380,18 @@ def test_single_job_lost_submission_poll_and_cold_rejoin(case):
         )
 
 
+def _interrupt_cancellation(case, change):
+    with pytest.MonkeyPatch.context() as patch:
+        after_receipt_sync(patch, "cancelled", change)
+        with pytest.raises(operations.OperationFailed) as failure:
+            case.turn("cancel")
+    pending = case.turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == "cancel" and pending["claimed"]
+    assert pending["error"] == "rejected" and not pending["finished"]
+    assert not pending["evidence"] and not case.jobs
+
+
 def check_staging_limits(case):
     spec = case.plan["spec"]
     limits = case.plan["limits"]
@@ -399,12 +412,75 @@ def check_staging_limits(case):
     reject()
     limits["max_bytes"] = spec["archive_size"]
     assert case.turn("plan")["phase"] == "plan"
-    assert case.turn("cancel")["phase"] == "cancelled"
+    # Even before validation, the cancellation receipt must account for
+    # concurrent staging without dispatching an observer or archive reader.
+    partial = case.stage.parent / "partial"
+    _interrupt_cancellation(case, partial.touch)
+    cancelled = case.turn("cancel")
+    assert cancelled["phase"] == "cancelled"
+    assert cancelled["evidence"]["cancel"]["private_staging_retained"]
+    assert partial.is_file()
     assert not case.requests and not case.jobs
 
 
 def test_replica_budget_checked_before_claim(case):
     check_staging_limits(case)
+
+
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+@pytest.mark.parametrize("arrival", [True, False])
+def test_cancel_rechecks_private_stage_through_receipt_sync(case, operation, arrival):
+    case.plan["operation"] = operation
+    advance_to(case.turn, "execute")
+    before = len(case.requests)
+    repository = case.stage.parent
+    partial = repository / "partial"
+    if arrival:
+        _interrupt_cancellation(case, partial.touch)
+    else:
+        partial.touch()
+        _interrupt_cancellation(case, partial.unlink)
+    assert partial.exists() is arrival
+    result = case.turn("cancel")
+    assert result["phase"] == "cancelled"
+    assert result["evidence"]["cancel"] == dict(
+        unpublished=True, private_staging_retained=arrival, source_retired=False
+    )
+    assert result == case.turn("status") == case.turn("cancel")
+    assert partial.exists() is arrival
+    assert len(case.requests) == before and not case.jobs
+
+
+def test_cancel_observes_only_repository_occupancy(case, monkeypatch):
+    advance_to(case.turn, "execute")
+    repository = case.stage.parent
+    paths = [repository / f"partial-{i}" for i in range(8)]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+    original = os.scandir
+
+    @contextmanager
+    def bounded(path):
+        with original(path) as entries:
+            if Path(path) != repository:
+                yield entries
+                return
+
+            def first():
+                yield next(entries)
+                pytest.fail("cancellation enumerated private staging")
+
+            yield first()
+
+    late = repository / "new-partial"
+    with monkeypatch.context() as patch:
+        patch.setattr(replica.os, "scandir", bounded)
+        after_receipt_sync(patch, "cancelled", late.touch)
+        result = case.turn("cancel")
+    assert result["evidence"]["cancel"]["private_staging_retained"]
+    assert late.is_file()
+    assert all(path.read_bytes() == path.name.encode() for path in paths)
+    assert not case.jobs
 
 
 def _lose_stage(case, monkeypatch):

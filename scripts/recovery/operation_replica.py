@@ -503,13 +503,28 @@ def serve_replica_observer(
     )
 
 
+def _has_staging(repository):
+    with os.scandir(repository) as entries:
+        return next(entries, None) is not None
+
+
 class _Fence:
     def __init__(self, pins):
         self.pins = pins
         self.submission = None
+        self.cancel_stage = None
 
     def check(self):
         require(current_generations(self.pins), "replica inputs changed")
+        if self.cancel_stage is not None:
+            # Adding the first file or removing the last during receipt sync
+            # changes the evidence even if the repository inode stays the same.
+            # Recheck only occupancy, without walking or cleaning the tree.
+            repository, retained = self.cancel_stage
+            require(
+                _has_staging(repository) == retained,
+                "replica staging changed during cancellation",
+            )
         if self.submission is not None:
             verified_ms, cutoff_ns = self.submission
             if time.monotonic_ns() >= cutoff_ns:
@@ -733,11 +748,10 @@ class StagedTableRestoreAdapter(ABC):
 
     def validate(self, ctx, data):
         spec = self.spec
-        with os.scandir(self.repository) as files:
-            require(
-                not data and next(files, None) is None,
-                "expected an empty restore repository",
-            )
+        require(
+            not data and not _has_staging(self.repository),
+            "expected an empty restore repository",
+        )
         report = self._cli(
             ctx,
             "backup",
@@ -923,8 +937,7 @@ class StagedTableRestoreAdapter(ABC):
             if os.path.lexists(manifest):
                 self.guard.pins.extend(pin_file(manifest))
         else:
-            with os.scandir(self.repository) as files:
-                require(next(files, None) is None, "staging occupied")
+            require(not _has_staging(self.repository), "staging occupied")
         receipt = self._cli(
             ctx,
             "restore",
@@ -1135,8 +1148,8 @@ class StagedTableRestoreAdapter(ABC):
             "changed repository on cancellation",
         )
         self.guard.pins.append((root, identity))
-        with os.scandir(self.repository) as files:
-            retained = next(files, None) is not None
+        retained = _has_staging(root)
+        self.guard.cancel_stage = root, retained
         return Step(
             data,
             evidence=dict(
