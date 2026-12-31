@@ -8596,12 +8596,13 @@ fn runDeciderReadout(
     return result;
 }
 
-/// Whether Whisper's encoder runs through a plan on this backend: native,
-/// where the planned forward is no slower than the eager one with identical
-/// outputs (docs/design/inference/plan-execution.md, "Whisper encoder on
-/// native plans"). Metal and CUDA keep the eager encoder until measured.
+/// Whether Whisper's encoder runs through a plan on this backend. Native is
+/// equal planned; Metal's planned encoder (regions hidden, so the backend's
+/// rewrites fuse it) takes 53.5 against 92 ms on small and 250 against 362
+/// ms on large-v3-turbo with the same transcripts (docs/design/inference/
+/// plan-execution.md, "Whisper encoder on native plans").
 fn whisperEncoderPlanned(self: *const ArchSession) bool {
-    return self.backend_type == .native and plan_mod.requested();
+    return (self.backend_type == .native or self.backend_type == .metal) and plan_mod.requested();
 }
 
 /// Whisper's encoder through a plan kept between requests (one per input
@@ -8624,7 +8625,7 @@ fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator:
     };
     const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
     const forward = Forward{ .allocator = allocator, .config = config, .mel = mel, .shape = shape };
-    return plan_mod.runDetached(allocator, cb.*, cache, key, .fallback, Forward, forward);
+    return plan_mod.runDetached(allocator, cb.*, cache, key, .hidden, Forward, forward);
 }
 
 /// A Decider decoder forward through a plan kept between requests

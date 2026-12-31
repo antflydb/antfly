@@ -535,6 +535,32 @@ test "plan compute matches eager execution and drops unread work" {
     try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
 }
 
+test "plan compute leaves a consumed operand's tensor to the entry's result" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Twice: the second forward follows the first one's recorded sequence.
+    for (0..2) |_| {
+        plan.begin(key("consume", &.{3}));
+        const left = try cb.fromFloat32Shape(&.{ 1, 2, 3 }, &.{3});
+        const right = try cb.fromFloat32Shape(&.{ 1, 1, 1 }, &.{3});
+        // Native subtracts in place and returns its left operand.
+        const difference = (try cb.subtractConsumeLeft(left, right)) orelse return error.SkipZigTest;
+        // The caller frees its operand handles, as `qwen3RerankerDifferenceRows`
+        // does when the result is not one of them.
+        if (difference != left) cb.free(left);
+        cb.free(right);
+        const values = try cb.toFloat32(difference, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, &.{ 0, 1, 2 }, values);
+        cb.free(difference);
+        try plan.end();
+    }
+}
+
 test "plan compute rebinds live tensor instructions and changes roots under one key" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);

@@ -21769,5 +21769,58 @@ interleaved rounds of three warm passes): eager 2,083 to 2,112 ms, planned
   whisper.cpp's memory (F32 encoder weights against ggml's F16). The
   encoder's time is its 12 or 32 attention layers over 1,500 frames
   (`scaledDotProductAttention`, 252 of about 400 ms on small).
-- Metal and CUDA: the same planned encoder, measured against their eager
-  resident encoders.
+- CUDA keeps the eager encoder (below), so the eager encoder path stays.
+
+### Metal and CUDA
+
+The same helper, with regions hidden (on native the two policies time the
+same: 408 to 429 against 413 to 424 ms on small). On Metal the backend's
+rewrites then fuse the encoder (63 rewritten nodes, one submission); with
+regions visible it declined at `regions.decoder.ensureLinearSlot` and ran
+eagerly. Metal is now planned by default.
+
+Metal, wolfspider M4 Max, ReleaseFast pruned dev CLI, two interleaved rounds
+of five passes (last four shown as ranges), same transcripts:
+
+| Model / audio | Eager encoder (ms) | Planned encoder (ms) | Eager total (ms) | Planned total (ms) |
+|---|---|---|---|---|
+| small / 10 s | 86.0 to 93.5 | 53.3 to 53.7 | 287.8 to 294.0 | 246.6 to 251.9 |
+| small / 60 s | 90.9 to 92.9 | 53.2 to 53.8 | 433.7 to 437.8 | 392.1 to 397.5 |
+| large-v3-turbo / 10 s | 360.4 to 367.7 | 249.9 to 252.5 | 469.4 to 478.5 | 345.6 to 351.3 |
+| large-v3-turbo / 60 s | 357.8 to 367.8 | 250.2 to 251.6 | 546.3 to 554.9 | 427.5 to 432.2 |
+
+CUDA, glowworm GB10, native CUDA ReleaseFast pruned dev CLI, exclusive
+priority lane (`--mem 12`; peak RSS 0.6 GB), two rounds, median of the last
+five of six passes, ms total: small 10 s 99.4 and 98.4 eager against 101.7
+and 101.8 planned; small 60 s 238.4 and 236.9 against 240.2 and 240.2;
+turbo 10 s 147.5 and 147.2 against 153.6 and 154.4; turbo 60 s 269.7 and
+269.6 against 275.5 and 278.4. Same transcripts. The planned forward is 294
+nodes in one segment with 130 rewritten but is not one submission; CUDA
+stays eager until it relaunches.
+
+## Qwen3-Reranker on native plans, 2026-12-30
+
+Native rerankers score eagerly (`qwen3RerankerPlanned` admits Metal and
+CUDA). With native admitted, the planned forward failed with MissingWeight:
+native's `subtractConsumeLeft` subtracts in place and returns its left
+operand, the plan wrapped that as a new handle, and the caller's free of the
+left operand (`qwen3RerankerDifferenceRows` frees an operand the result is
+not) released the tensor the result still held. Fixed in the plan: an entry
+that returns one of its tensor operands consumed it, so that operand's handle
+no longer frees the tensor (test "plan compute leaves a consumed operand's
+tensor to the entry's result").
+
+With the fix the planned forward scores identically (same score hash), but
+it is not yet the native default. wolfspider M4 Max CPU, `gpt rerank
+--compare`, Qwen3-Reranker-0.6B (BF16 safetensors), three locked rounds,
+warm medians in ms, planned against eager:
+
+| Input | Round 1 | Round 2 | Round 3 |
+|---|---|---|---|
+| 16 documents, 166 tokens longest | 2,273 / 2,362 | 2,373 / 2,371 | 2,313 / 2,344 |
+| 8 documents, 479 tokens longest | 7,006 / 6,802 | (lost) | 7,010 / 6,911 |
+
+Where the time goes (planned, 16 documents): `gqaCausalAttention` 799 ms
+of 1,668 (28 calls; the scalar host flash attention, single-threaded),
+`linearNoBias` 427 and `linearNoBiasPair` 300 ms. The attention kernel is
+the native kernel work that follows.
