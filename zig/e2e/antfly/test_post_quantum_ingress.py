@@ -1190,12 +1190,58 @@ def _assert_sql_forwarding(cluster, session, log):
     assert closed.status_code == 200, closed.text
 
 
+def _assert_statement_peer_tls(cluster, topology):
+    """Require a successful metadata-to-data statement RPC for each group."""
+    table_id, groups = topology
+    (table,) = [
+        row["name"]
+        for row in cluster.last_metadata_snapshots[0]["tables"]
+        if row["table_id"] == table_id
+    ]
+    assert groups
+    trace = cluster.routed_api_log.read_text()
+    for group in groups:
+        route = f'"POST /internal/v1/groups/{group}/tables/{table}/statement-install '
+        assert any(_strict_peer_requests(trace, route)), (
+            f"missing authenticated statement installation for group {group}"
+        )
+
+
+def test_statement_tls_evidence_covers_each_physical_group(tmp_path):
+    from types import SimpleNamespace
+
+    trace = tmp_path / "routed.log"
+    cluster = SimpleNamespace(
+        routed_api_log=trace,
+        last_metadata_snapshots=[{"tables": [{"table_id": 7, "name": "physical"}]}],
+    )
+    topology = 7, {11, 12}
+    first = (
+        "127.0.0.1:41007 peer2~ 200 TLSv1.3 SecP384r1MLKEM1024 "
+        'TLS_AES_256_GCM_SHA384 "POST /internal/v1/groups/11/tables/physical/'
+        'statement-install HTTP/1.1"\n'
+    )
+    second = first.replace("/11/", "/12/")
+    for other in (
+        first,
+        second.replace("physical", "other"),
+        second.replace("statement-install", "txn-status"),
+        second.replace("200", "503"),
+        second.replace("SecP384r1MLKEM1024", "X25519MLKEM768"),
+    ):
+        trace.write_text(first + other)
+        with pytest.raises(AssertionError):
+            _assert_statement_peer_tls(cluster, topology)
+    trace.write_text(first + second)
+    _assert_statement_peer_tls(cluster, topology)
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "strict_metadata", [False, True], ids=["data-only", "full-cluster"]
+    "isolated_data_issuer", [True, False], ids=["isolated-data-issuer", "full-cluster"]
 )
 def test_data_raft_requires_post_quantum_tls(
-    tmp_path, monkeypatch, strict_metadata, peer_disk, request
+    tmp_path, isolated_data_issuer, peer_disk, request
 ):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
@@ -1209,40 +1255,45 @@ def test_data_raft_requires_post_quantum_tls(
     )
     if not Path(binary).is_file():
         pytest.skip("Set ANTFLY_BIN to a built Antfly server")
-    monkeypatch.delenv("ANTFLY_RAFT_TLS_KEY_EXCHANGE", raising=False)
-    monkeypatch.delenv("ANTFLY_RAFT_TLS_CA_FILE", raising=False)
-    strict_env = [
-        "/usr/bin/env",
-        "ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87",
-        f"ANTFLY_RAFT_TLS_CA_FILE={ca}",
-    ]
+    # The metadata leader uses its Raft executor for statement ownership
+    # and installation on the advertised data APIs. Both tiers therefore
+    # need strict TLS. Only data voters need the separate data Raft issuer.
+    data_ca, data_pem = ca, pem
+    if isolated_data_issuer:
+        issuer_dir = tmp_path / "data-issuer"
+        issuer_dir.mkdir()
+        raft_ca, _, data_pem = _tls_certificate(
+            issuer_dir, openssl, "ML-DSA-87", issuer="Antfly data Raft CA"
+        )
+        data_ca = issuer_dir / "data-trust.pem"
+        data_ca.write_bytes(ca.read_bytes() + raft_ca.read_bytes())
 
     with ExitStack() as resources, ExitStack() as data_proxy, requests.Session() as api:
 
         class TlsCluster(ThreeByThreeBackupCluster):
             def _write_config(self):
                 super()._write_config()
+                self.process_env.update(
+                    ANTFLY_RAFT_TLS_KEY_EXCHANGE="require_mlkem1024_mldsa87",
+                    ANTFLY_RAFT_TLS_CA_FILE=str(ca),
+                )
                 control_ports = self.port_reservations.reserve_many(3)
                 self.meta_control_urls = [
                     f"https://localhost:{port}" for port in control_ports
                 ]
                 self.peer_ports = self.port_reservations.reserve_many(3)
                 config = json.loads(self.config_path.read_text())
-                proxy_ports = list(control_ports)
-                backend_ports = list(self.metadata_admin_ports)
-                if strict_metadata:
-                    metadata_peer_ports = self.port_reservations.reserve_many(3)
-                    config["metadata"]["raft_urls"] = {
-                        peer: f"https://localhost:{port}"
-                        for peer, port in enumerate(metadata_peer_ports, start=1)
-                    }
-                    proxy_ports.extend(metadata_peer_ports)
-                    backend_ports.extend(self.metadata_raft_ports)
+                metadata_peer_ports = self.port_reservations.reserve_many(3)
+                proxy_ports = [*control_ports, *metadata_peer_ports]
+                backend_ports = [*self.metadata_admin_ports, *self.metadata_raft_ports]
+                config["metadata"]["raft_urls"] = {
+                    peer: f"https://localhost:{port}"
+                    for peer, port in enumerate(metadata_peer_ports, start=1)
+                }
                 config["metadata"]["orchestration_urls"] = dict(
                     enumerate(self.meta_control_urls, start=1)
                 )
-                self.data_config_path = self.root / "data-tls.json"
-                self.data_config_path.write_text(json.dumps(config), encoding="utf-8")
+                self.config_path.write_text(json.dumps(config), encoding="utf-8")
                 self.metadata_tls_log = resources.enter_context(
                     _raft_tls_proxy(
                         haproxy,
@@ -1270,22 +1321,15 @@ def test_data_raft_requires_post_quantum_tls(
                     self.data_proxy("data-first", group, reserved=True)
                 )
 
-            def _metadata_command(self, node_id, *, recover=False):
-                command = super()._metadata_command(node_id, recover=recover)
-                if not strict_metadata:
-                    return command
-                command[command.index("--config") + 1] = str(self.data_config_path)
-                return [*strict_env, *command]
-
             def _data_command(self, index):
                 command = super()._data_command(index)
-                command[command.index("--config") + 1] = str(self.data_config_path)
                 for i, flag in enumerate(command):
                     if flag == "--metadata-api":
                         position = self.metadata_admin_urls.index(command[i + 1])
                         command[i + 1] = self.meta_control_urls[position]
                 return [
-                    *strict_env,
+                    "/usr/bin/env",
+                    f"ANTFLY_RAFT_TLS_CA_FILE={data_ca}",
                     *command,
                     "--raft-advertise-url",
                     f"https://localhost:{self.peer_ports[index]}",
@@ -1302,7 +1346,7 @@ def test_data_raft_requires_post_quantum_tls(
                 return _raft_tls_proxy(
                     haproxy,
                     tmp_path / name,
-                    pem,
+                    data_pem,
                     tls_group,
                     list(zip(self.peer_ports, self.data_raft_ports, strict=True)),
                     start_process,
@@ -1340,6 +1384,7 @@ def test_data_raft_requires_post_quantum_tls(
                 lambda: cluster.fully_replicated_topology(table), timeout_s=90
             )
             assert topology, cluster.debug_logs()
+            _assert_statement_peer_tls(cluster, topology)
             rows = {
                 (part["start_key"] or "0"): {"phase": "retained"}
                 for part in cluster.last_metadata_snapshots[0]["ranges"]
@@ -1354,11 +1399,10 @@ def test_data_raft_requires_post_quantum_tls(
                 lambda: reuses_raft_connection(cluster.first_data_log),
                 timeout_s=10,
             ), cluster.first_data_log.read_text()
-            if strict_metadata:
-                assert wait_until(
-                    lambda: reuses_raft_connection(cluster.metadata_tls_log),
-                    timeout_s=10,
-                ), cluster.metadata_tls_log.read_text()
+            assert wait_until(
+                lambda: reuses_raft_connection(cluster.metadata_tls_log),
+                timeout_s=10,
+            ), cluster.metadata_tls_log.read_text()
 
             metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
             assert metadata_leader is not None
@@ -1544,6 +1588,63 @@ def test_routed_marker_waits_only_for_transient_read_failures(monkeypatch):
             check()
         api.get.assert_called_once()
         api.post.assert_not_called()
+
+
+def _assert_rejected_peer_response(result, *, mutation):
+    if mutation and result.status_code == 409:
+        # A leader may have appended the marker before the failed vote.
+        # Never replay it or claim a definite abort after reconnecting.
+        if result.text.strip() != "write outcome unknown":
+            outcome = result.json()
+            assert outcome.get("code") == "transaction_outcome_unknown"
+            assert outcome.get("retryable") is False
+        return
+    if result.status_code not in (502, 503, 504):
+        # Report only known engine failures, never arbitrary upstream bodies.
+        reason = None
+        if result.status_code == 500 and mutation:
+            try:
+                payload = result.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and payload.get("error") in (
+                "QuorumUnavailable",
+                "ReadUnavailable",
+                "ReadSlotUnavailable",
+                "ReadApplyBudgetExhausted",
+                "ProposalBudgetExhausted",
+                "InvalidTimelineOwner",
+                "TlsAlert",
+                "TlsCertificateNotVerified",
+            ):
+                reason = payload["error"]
+        raise AssertionError(
+            f"unexpected rejected peer response HTTP {result.status_code}, "
+            f"engine failure={reason}"
+        )
+
+
+def test_rejected_peer_probe_preserves_uncertainty_and_rejects_internal_errors():
+    def check(status, value, *, mutation=True):
+        response = requests.Response()
+        response.status_code = status
+        response._content = value.encode()
+        _assert_rejected_peer_response(response, mutation=mutation)
+
+    for status in (502, 503, 504):
+        check(status, "")
+    check(409, "write outcome unknown")
+    check(409, '{"code":"transaction_outcome_unknown","retryable":false}')
+    with pytest.raises(AssertionError):
+        check(409, '{"code":"transaction_outcome_unknown","retryable":true}')
+    with pytest.raises(AssertionError):
+        check(409, "write outcome unknown", mutation=False)
+    for status in (200, 201, 202, 401, 403, 500):
+        with pytest.raises(AssertionError, match=f"HTTP {status}") as rejected:
+            check(status, '{"error":"unexpected payload"}')
+        assert "unexpected payload" not in str(rejected.value)
+    with pytest.raises(AssertionError, match="QuorumUnavailable"):
+        check(500, '{"error":"QuorumUnavailable","message":"batch failed"}')
 
 
 def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, request):
@@ -1748,16 +1849,7 @@ def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, re
                 response = workers.submit(request)
                 require_rejected_listeners(log, reason)
                 try:
-                    result = response.result()
-                    if mutation and result.status_code == 409:
-                        # A leader may have appended the marker before the
-                        # failed vote. Never replay or claim a definite abort.
-                        if result.text.strip() != "write outcome unknown":
-                            outcome = result.json()
-                            assert outcome.get("code") == "transaction_outcome_unknown"
-                            assert outcome.get("retryable") is False
-                    else:
-                        assert result.status_code in (502, 503, 504), result.status_code
+                    _assert_rejected_peer_response(response.result(), mutation=mutation)
                 except requests.Timeout:
                     pass
             assert peer_rpc not in log.read_text(), log.read_text()
@@ -1779,10 +1871,12 @@ def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, re
             api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
             table = "pq_rotation"
             _create_cluster_table_when_admitted(cluster, api, table, {"num_shards": 1})
-            assert wait_until(
+            initial_topology = wait_until(
                 lambda: cluster.fully_replicated_topology(table, shard_count=1),
                 timeout_s=90,
-            ), cluster.debug_logs()
+            )
+            assert initial_topology, cluster.debug_logs()
+            _assert_statement_peer_tls(cluster, initial_topology)
             _seed_cluster_docs_when_writable(
                 cluster, api, table, {"before": {"phase": "before"}}
             )
@@ -1888,6 +1982,15 @@ def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, re
                         ),
                         reason,
                         mutation=True,
+                    )
+                    # The quorum is still disconnected. Check every voter
+                    # locally, including a known row to distinguish an absent
+                    # marker from an unavailable table. A pending Raft entry
+                    # could still be chosen once the listeners are restored.
+                    _assert_group_local_rows(
+                        cluster,
+                        initial_topology,
+                        {"before": witnessed["before"], name: None},
                     )
                 recovered = data_proxy.enter_context(
                     cluster.data_peers("data-" + phase, group, identity=new_pem)
