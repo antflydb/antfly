@@ -27,6 +27,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
@@ -51,6 +52,86 @@ snapshot_spec.loader.exec_module(snapshot)
 
 
 class LitePackagingTests(unittest.TestCase):
+    def test_wheel_requires_the_shipped_binding_and_library(self):
+        import check_embedded_wheel as check
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            wheel = root / "example.whl"
+            site = root / "installed"
+            sources = {
+                "antfly_embedded/__init__.py": b"binding",
+                "antfly_embedded/_ffi.py": b"ffi",
+                check.LIBRARY: b"native",
+            }
+            with zipfile.ZipFile(
+                wheel, "w", compression=zipfile.ZIP_DEFLATED
+            ) as archive:
+                for name, content in sources.items():
+                    archive.writestr(name, content)
+                    installed = site / name
+                    installed.parent.mkdir(parents=True, exist_ok=True)
+                    installed.write_bytes(content)
+            pin = check.sha256(wheel)
+            cache = site / "antfly_embedded/__pycache__"
+            cache.mkdir()
+            (cache / "_ffi.pyc").write_bytes(b"cache")
+            self.assertEqual(
+                check.verify_installed(wheel, site, pin),
+                dict(
+                    wheel=wheel.name,
+                    wheel_sha256=pin,
+                    library_sha256=check.sha256(site / check.LIBRARY),
+                ),
+            )
+            for name, content in sources.items():
+                with self.subTest(member=name):
+                    (site / name).write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "differs from the wheel"):
+                        check.verify_installed(wheel, site, pin)
+                    (site / name).write_bytes(content)
+            wheel.write_bytes(b"new wheel")
+            with self.assertRaisesRegex(ValueError, "wheel changed"):
+                check.verify_installed(wheel, site, pin)
+
+    def test_wheel_requires_all_released_upgrades_and_no_skips(self):
+        import check_embedded_wheel as check
+
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "results.xml"
+            suite = ElementTree.Element("testsuite")
+            self.assertEqual(len(check.RELEASE_CASES), 16)
+            for case in sorted(check.RELEASE_CASES):
+                module, name = case.split("::")
+                ElementTree.SubElement(suite, "testcase", classname=module, name=name)
+            other = ElementTree.SubElement(
+                suite, "testcase", classname="other", name="ordinary"
+            )
+            report = ElementTree.ElementTree(suite)
+            report.write(path)
+            self.assertEqual(check.verified_cases(path), 17)
+            for case in list(suite)[:-1]:
+                with self.subTest(name=case.get("name")):
+                    suite.remove(case)
+                    report.write(path)
+                    with self.assertRaisesRegex(ValueError, "missing or repeated"):
+                        check.verified_cases(path)
+                    suite.append(case)
+            suite.append(suite[-1])
+            report.write(path)
+            with self.assertRaisesRegex(ValueError, "missing or repeated"):
+                check.verified_cases(path)
+            del suite[-1]
+            for failure in ("skipped", "failure", "error"):
+                with self.subTest(failure=failure):
+                    marker = ElementTree.SubElement(other, failure)
+                    report.write(path)
+                    with self.assertRaisesRegex(
+                        ValueError, "passing tests without skips"
+                    ):
+                        check.verified_cases(path)
+                    other.remove(marker)
+
     def test_embedded_schema_inventory_tracks_the_source_contract(self):
         from validate_source_contract import SUPPORTED_SCHEMAS
 

@@ -29,6 +29,7 @@ the embedded tests and scripts/recovery/local_transport.py together.
 import base64
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -37,10 +38,49 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+# Executable Python sources from py/packages/embedded/src/antfly_embedded
+# at d1030ad86dcd8e123a0b47d0f272fe0e9487c4db. An exported source tree is
+# sufficient. Do not import cached bytecode or local extensions alongside it.
+BINDING_SHA256 = {
+    "__init__.py": "e5dab193d9205409d4b6d95d3954db2cf6231e8319aedf2cf2e9fdbb6d34c8bb",
+    "_database.py": "7a997649ddbe82159b0ee14fa61e5f3c73e6d06c7a5d1a01f6da6a1b92845f19",
+    "_ffi.py": "039e8498e1109d4cfaf61c17cf8e839b2730b6703dadb26adf25a6b0009c03ea",
+    "_inference.py": "24255acd3bce64ab8a4dc7e6ae7063a2103a412db28a48ee7a6eeee4c8ebbd34",
+    "_json.py": "29a6db4709617bcd27b1405de1fc496f5eb5b99e0405496fb596c050c1a08c98",
+    "_library.py": "bd1a3833d5ffa8d899c6ce6cfdcbebf662002020acc267b3086e527ddfa78d7d",
+    "_sql.py": "ebd91e1930f7a7aa876883469b0fa5ae529beca4486c748d4405aacc1dc4cb27",
+    "dbapi.py": "6e6025f586a8ac158d82ac71c6c431410b68a1afc72b836f14ecedc701c0413d",
+    "errors.py": "35665d29c300060a1cedc45802123ecf21e633e1faffd067bb6a0206e80c8944",
+}
+
 
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def load_released_binding(source: Path, library: Path, scratch: Path):
+    if any(name == "antfly_embedded" or name.startswith("antfly_embedded.") for name in sys.modules):
+        raise ValueError("expected a fresh process without a preloaded embedded binding")
+    package = scratch / "binding" / "antfly_embedded"
+    package.mkdir(parents=True)
+    for name, pin in BINDING_SHA256.items():
+        data = (source / "antfly_embedded" / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin:
+            raise ValueError(f"expected v0.3.12 Python source for {name}")
+        (package / name).write_bytes(data)
+
+    os.environ["ANTFLY_LIBRARY"] = str(library.resolve(strict=True))
+    sys.path.insert(0, str(package.parent))
+    spec = importlib.util.find_spec("antfly_embedded")
+    if spec is None or spec.origin != str(package / "__init__.py") or spec.submodule_search_locations != [str(package)]:
+        raise ValueError("expected the pinned v0.3.12 Python binding")
+    import antfly_embedded as af
+
+    af.validate_abi()
+    if not os.path.samefile(af._ffi.get_lib()._name, library):
+        raise ValueError("loaded a different embedded library")
+    return af
 
 
 def lite_export(cli: Path, work: Path, kind: str, schema: dict | None, rows: dict) -> Path:
@@ -69,17 +109,12 @@ def main(release: Path, cli: Path, directory_out: Path) -> None:
         raise ValueError("expected the published v0.3.12 embedded library")
     if sha256(cli) != "d9c0ce1e605d2bfba322c27814d4d42c56e60ce7894f3a070f77a74caa22dfb6":
         raise ValueError("expected the published v0.3.12 CLI")
-    directory_out.mkdir()
-    output = directory_out / "plaintext-v0.3.12.zip"
     source = release / "py/packages/embedded/src"
-    os.environ["ANTFLY_LIBRARY"] = str(library.resolve(strict=True))
-    sys.path.insert(0, str(source))
-    import antfly_embedded as af
-
-    assert Path(af.__file__).resolve().is_relative_to(source)
-    af.validate_abi()
     with tempfile.TemporaryDirectory(dir=release) as scratch:
         root = Path(scratch)
+        af = load_released_binding(source, library, root)
+        directory_out.mkdir()
+        output = directory_out / "plaintext-v0.3.12.zip"
         lite, directory, backup = root / "source.aflite", root / "directory", root / "source.afb"
         for path in (lite, directory):
             with af.create(path) if path == lite else af.open(path, storage=af.Storage.DIRECTORY) as db:
