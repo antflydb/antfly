@@ -7933,11 +7933,18 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
     return storage.raw_bytes.len + prepared_bytes + group_cache_bytes;
 }
 
+/// ARM Q4_K builds no prepared copy: its projections read the GGUF blocks
+/// (`linearQ4KRawQ8KActivationDispatch`). Packed experts keep theirs.
+fn q4KReadsGgufBlocks(storage: *const QuantizedStorage) bool {
+    return builtin.cpu.arch == .aarch64 and storage.packed_expert == null and storage.tensor_type.eql(.{ .known = .Q4_K });
+}
+
 fn preparedKBlockAdditionalBytes(storage: *const QuantizedStorage) usize {
     const known = switch (storage.tensor_type) {
         .known => |value| value,
         else => return 0,
     };
+    if (q4KReadsGgufBlocks(storage)) return 0;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return 0;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return 0;
@@ -15029,7 +15036,9 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
         return;
     }
     // Q4_0 builds no prepared copy: its tiles read the GGUF blocks
-    // (`Q4_0RawLegacyBlocks`, `linearNoBiasQ4_0RawActivationRow`).
+    // (`Q4_0RawLegacyBlocks`, `linearNoBiasQ4_0RawActivationRow`); nor does
+    // ARM Q4_K (`q4KReadsGgufBlocks`).
+    if (q4KReadsGgufBlocks(storage)) return;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return;
@@ -15097,6 +15106,7 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
 }
 
 fn nativePreparedStorageComplete(storage: *const QuantizedStorage, known: gguf_tensor_types.KnownTensorType) bool {
+    if (q4KReadsGgufBlocks(storage)) return true;
     if (known == .Q8_K) {
         if (storage.preparedBytes(.panel4) == null) return preparedKBlockAdditionalBytes(storage) == 0;
         if (q8KPanel8DirectEnabled() and storage.shape.len == 2 and storage.shape[0] > 0 and storage.shape[1] > 0 and @rem(storage.shape[1], 256) == 0) {
@@ -16103,6 +16113,7 @@ fn canPrepareQ4Q5QKVPanel16Cache(
     out_dim: usize,
     rows: usize,
 ) bool {
+    if (q4KReadsGgufBlocks(storage_a)) return false;
     if (!useQ4Q5Panel16DirectForShape(rows, out_dim, in_dim / 256, true)) return false;
     if (key_b.len == 0 or key_c.len == 0) return false;
     if (!storage_a.tensor_type.eql(storage_b.tensor_type) or !storage_a.tensor_type.eql(storage_c.tensor_type)) return false;
@@ -27335,13 +27346,13 @@ fn q4KRawQ8KPanelRows(q_input: []const u8, raw: []const u8, output: []f32, rows:
     const row_bytes = row_blocks * q4_k_raw_block_bytes;
     const x_bytes = row_blocks * q4_k_raw_q8_block_bytes;
     const pairs = q4_k_raw_panel_cols / 2;
-    var ops: [q4_k_raw_group_blocks][pairs]Q4KRawPairBlock = undefined;
+    var operands: [q4_k_raw_group_blocks][pairs]Q4KRawPairBlock = undefined;
     var g: usize = 0;
     while (g < row_blocks) : (g += q4_k_raw_group_blocks) {
         const group = @min(q4_k_raw_group_blocks, row_blocks - g);
         for (0..group) |gb| inline for (0..pairs) |p| {
             const b = g + gb;
-            q4KRawBuildPair(&ops[gb][p], raw[(o + 2 * p) * row_bytes + b * q4_k_raw_block_bytes ..][0..q4_k_raw_block_bytes], raw[(o + 2 * p + 1) * row_bytes + b * q4_k_raw_block_bytes ..][0..q4_k_raw_block_bytes]);
+            q4KRawBuildPair(&operands[gb][p], raw[(o + 2 * p) * row_bytes + b * q4_k_raw_block_bytes ..][0..q4_k_raw_block_bytes], raw[(o + 2 * p + 1) * row_bytes + b * q4_k_raw_block_bytes ..][0..q4_k_raw_block_bytes]);
         };
         var r: usize = 0;
         while (r + 1 < rows) : (r += 2) {
@@ -27367,7 +27378,7 @@ fn q4KRawQ8KPanelRows(q_input: []const u8, raw: []const u8, output: []f32, rows:
                     }
                     const bs: I32x4 = .{ q4KRawBsum(xb0, s), q4KRawBsum(xb0, s), q4KRawBsum(xb1, s), q4KRawBsum(xb1, s) };
                     inline for (0..pairs) |p| {
-                        const w = &ops[gb][p];
+                        const w = &operands[gb][p];
                         var dot: I32x4 = @splat(0);
                         inline for (0..4) |k| dot = aarch64Smmla(dot, a[k], w.w[s][k]);
                         sumi[p] += w.sc[s] * dot;
@@ -27378,7 +27389,7 @@ fn q4KRawQ8KPanelRows(q_input: []const u8, raw: []const u8, output: []f32, rows:
                 const dx1 = readF32Le(xb1[0..4]);
                 const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
                 inline for (0..pairs) |p| {
-                    const w = &ops[gb][p];
+                    const w = &operands[gb][p];
                     const folded = @mulAdd(F32x4, -(dx * w.dmin), @floatFromInt(summ[p]), acc[p]);
                     acc[p] = @mulAdd(F32x4, dx * w.d, @floatFromInt(sumi[p]), folded);
                 }
