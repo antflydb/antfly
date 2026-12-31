@@ -107,6 +107,22 @@ between mount and remount evidence passed 685 focused checks. Separate
 encrypted QuePaxa runs uncovered HTTP 422 on allowed artifact vector
 and generated graph requests. Those paths need another live check.
 
+The same CLI passed all 32 secondary index recovery cases on encrypted
+APFS in 1,301.88 seconds. Raft covered 14 protected transfers, two
+directory cases and two volume cases. QuePaxa covered 14 protected
+replica cases. Each backend ran four cases with five data voters.
+Both [index proof restarts](../../zig/e2e/antfly/test_index_source_proof.py)
+passed in 85.29 seconds using the shared voter configuration. The
+[statement paging tests](../../zig/e2e/antfly/test_encrypted_statement_pages.py)
+each recorded 65 distinct groups in a combined 146.23 seconds.
+
+The mounted key retirement check at `c1e794eecb` retains the identities
+of destroyed backups, including individual native manifests. A path
+that reappears, becomes an alias or conflicts with a restored volume
+blocks retirement. All 3,525 retirement and retained backup tests passed
+in 123.31 seconds with the `590fc3c017` CLI and library. Offline receipt
+validation alone cannot establish that a mounted copy stayed absent.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
