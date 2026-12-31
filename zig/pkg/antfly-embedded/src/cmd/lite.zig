@@ -778,22 +778,19 @@ fn publishRestoreFromSourceFileLocked(
     out_path: []const u8,
 ) !void {
     if (protection.cipher != null and protection.file_key == null) return error.LiteFileKeyRequired;
+    try io.checkCancel();
     var target_key = try antfly.lite.native.replacementGenerationKey(allocator, io, out_path, protection.file_key);
     defer if (target_key) |*key| key.deinit(allocator);
     if (protection.archive_keyring == null and std.mem.endsWith(u8, source_path, ".aflite")) {
         if (protection.cipher != null or protection.source_sha256 != null) return error.InvalidArguments;
         const json = try restoreResultJsonAlloc(allocator, "snapshot", "aflite", out_path);
         defer allocator.free(json);
-        const tmp_path = try restoreTempPathAlloc(allocator, out_path);
-        defer allocator.free(tmp_path);
-        try deleteFileIfExists(io, tmp_path);
-        errdefer deleteFilePath(io, tmp_path) catch {};
-
-        _ = try copyStableAfliteToPath(protection.file_key, allocator, io, source_path, tmp_path, true);
-        renameFilePath(io, tmp_path, out_path) catch |err| {
-            deleteFilePath(io, tmp_path) catch {};
-            return err;
-        };
+        const staged = try lite_restore_staging.PrivateRestoreFile.create(allocator, io, out_path);
+        defer staged.deinit(allocator, io);
+        const report = try copyStableAfliteToPath(protection.file_key, allocator, io, source_path, staged.path, false);
+        try verifyClosedRestore(allocator, io, staged.path, protection.file_key, report.checkpoint_sequence, null);
+        try io.checkCancel();
+        try renameFilePath(io, staged.path, out_path);
         try confirmRestorePublicationDurability(io, out_path);
 
         writeJsonLine(io, json);
@@ -828,10 +825,13 @@ fn publishRestoreFromSourceFileLocked(
 
     var page_size = if (target_key) |key| key.page_size else antfly.lite.native.default_page_size;
     while (true) {
+        try io.checkCancel();
         const staged = try lite_restore_staging.PrivateRestoreFile.create(allocator, io, out_path);
         defer staged.deinit(allocator, io);
 
-        {
+        var dependency: ?antfly.lite.native.FileKeyDependency.Registration = null;
+        defer if (dependency) |*held| held.deinit();
+        const sequence = populate: {
             var lite = try LiteDb.createGeneration(allocator, staged.path, true, .{
                 .file_key_provider = protection.file_key,
                 .file_cipher = protection.cipher,
@@ -859,14 +859,50 @@ fn publishRestoreFromSourceFileLocked(
                 continue;
             }
             if (failure) |err| return err;
-        }
+            const store = lite.backend.native_docstore.?;
+            var generation = try store.captureGenerationKey(allocator);
+            if (generation) |*key| {
+                // Only the owned receipt survives shutdown of the writer.
+                defer key.deinit(allocator);
+                dependency = key.registration orelse return error.InvalidNativeKeyEnvelope;
+                key.registration = null;
+            }
+            break :populate store.durableSequence();
+        };
 
+        try verifyClosedRestore(allocator, io, staged.path, protection.file_key, sequence, if (dependency) |held| held.value else null);
         try checkRestoreSourceUnchanged(io, source_path, source_file, source_stat, binding);
+        try io.checkCancel();
         try renameFilePath(io, staged.path, out_path);
         try confirmRestorePublicationDurability(io, out_path);
         writeJsonLine(io, json);
         return;
     }
+}
+
+// A mounted writer can still sync after its wrapping key has been removed.
+// Recover the private file with the destination provider before replacing
+// anything. The writer may fold more redo at close, but recovery must cover
+// everything durable at the end of the import.
+fn verifyClosedRestore(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    provider: ?FileKeyProvider,
+    sequence: u64,
+    expected: ?antfly.lite.native.FileKeyDependency,
+) !void {
+    try io.checkCancel();
+    const keys = provider orelse {
+        if (expected != null) return error.LiteFileKeyRequired;
+        return;
+    };
+    var recovered = try antfly.lite.native.NativeFile.openClosedCopyWithIo(allocator, io, path, keys);
+    defer recovered.close();
+    const actual = (try recovered.keyDependency()) orelse return error.InvalidNativeKeyEnvelope;
+    if (expected) |key| if (!actual.eql(key)) return error.SourceFileChanged;
+    if (recovered.durableSequence() < sequence) return error.LiteCheckFailed;
+    try backup_files.verifySourcePath(io, path, try recovered.file.stat(io));
 }
 
 fn checkRestoreSourceUnchanged(io: std.Io, source_path: []const u8, file: std.Io.File, original: std.Io.File.Stat, binding: ?@import("../common/backup_generation.zig").Binding) !void {
@@ -1525,13 +1561,6 @@ fn realPathExistingAlloc(allocator: Allocator, io: std.Io, path: []const u8) ![:
     return try std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator);
 }
 
-fn deleteFileIfExists(io: std.Io, path: []const u8) !void {
-    deleteFilePath(io, path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
-}
-
 fn renameFilePath(io: std.Io, old_path: []const u8, new_path: []const u8) !void {
     if (std.fs.path.isAbsolute(old_path) and std.fs.path.isAbsolute(new_path)) {
         try std.Io.Dir.renameAbsolute(old_path, new_path, io);
@@ -2182,6 +2211,40 @@ test "lite check returns an error for invalid aflite files after writing report"
     try std.testing.expectError(error.LiteCheckFailed, check(null, allocator, io, &args));
 }
 
+test "lite restore verifies a closed encrypted generation before publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "restore.aflite" });
+    defer a.free(path);
+    const keys = try std.fs.path.join(a, &.{ root, "keys" });
+    defer a.free(keys);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var ring = Keyring{ .alloc = a, .io = io, .path = keys };
+    var sequence: u64 = undefined;
+    var dependency = capture: {
+        var file = try antfly.lite.native.NativeFile.createWithIo(a, io, path, .{ .file_key_provider = ring.provider() });
+        defer file.close();
+        try file.putCatalogRecord("restored", "value");
+        sequence = file.durableSequence();
+        break :capture try (try file.keyDependency()).?.register(a);
+    };
+    defer dependency.deinit();
+    try verifyClosedRestore(a, io, path, ring.provider(), sequence, dependency.value);
+    try std.testing.expectError(error.LiteCheckFailed, verifyClosedRestore(a, io, path, ring.provider(), sequence + 1, dependency.value));
+    var changed = dependency.value;
+    changed.key_id = "different";
+    try std.testing.expectError(error.SourceFileChanged, verifyClosedRestore(a, io, path, ring.provider(), sequence, changed));
+    try std.testing.expectError(error.LiteFileKeyRequired, verifyClosedRestore(a, io, path, null, sequence, dependency.value));
+    try tmp.dir.deleteFile(io, "keys");
+    try std.testing.expectError(error.Unavailable, verifyClosedRestore(a, io, path, ring.provider(), sequence, dependency.value));
+}
+
 test "lite restore publishes staged aflite from aflite source" {
     const allocator = std.testing.allocator;
 
@@ -2192,12 +2255,12 @@ test "lite restore publishes staged aflite from aflite source" {
     defer io_impl.deinit();
     const io = io_impl.io();
 
-    const src_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/restore-publish-source.aflite", .{tmp.sub_path});
-    defer allocator.free(src_path);
     const dst_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/restore-publish-dst.aflite", .{tmp.sub_path});
     defer allocator.free(dst_path);
-    const tmp_path = try restoreTempPathAlloc(allocator, dst_path);
-    defer allocator.free(tmp_path);
+    // A caller can own the former fixed-name staging path, even as the
+    // source of this restore. Only our private generation may be removed.
+    const src_path = try restoreTempPathAlloc(allocator, dst_path);
+    defer allocator.free(src_path);
 
     {
         var source = try LiteDb.create(allocator, src_path, true);
@@ -2207,9 +2270,26 @@ test "lite restore publishes staged aflite from aflite source" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"inserted\":1") != null);
     }
 
+    const before = try std.Io.Dir.cwd().statFile(io, src_path, .{});
+    const CancelBeforeRename = struct {
+        threadlocal var checkpoints: usize = 0;
+        fn stop(_: ?*anyopaque) std.Io.Cancelable!void {
+            checkpoints += 1;
+            if (checkpoints == 3) return error.Canceled;
+        }
+    };
+    CancelBeforeRename.checkpoints = 0;
+    var vtable = io.vtable.*;
+    vtable.checkCancel = CancelBeforeRename.stop;
+    var cancelled = io;
+    cancelled.vtable = &vtable;
+    try std.testing.expectError(error.Canceled, restoreFromSourceFile(.{}, allocator, cancelled, src_path, dst_path, false));
+    try std.testing.expect(!pathExists(io, dst_path));
+    try backup_files.verifySourcePath(io, src_path, before);
+
     try restoreFromSourceFile(.{}, allocator, io, src_path, dst_path, false);
     try std.testing.expect(pathExists(io, dst_path));
-    try std.testing.expect(!pathExists(io, tmp_path));
+    try backup_files.verifySourcePath(io, src_path, before);
 
     {
         var restored = try LiteDb.open(allocator, dst_path, .query_readonly);
