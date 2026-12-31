@@ -75,8 +75,40 @@ if [[ "$stage" == release ]]; then
     targets+=(functions-test antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
     targets+=(antfly-metadata-scope-retirement-test antfly-row-filter-test antfly-managed-raft-proof-test antfly-storage-db-enrichment-test)
     targets+=(antfly-index-proof-recovery-test antfly-metadata-proof-policy-test antfly-schema-validation-publication-test antfly-catalog-contract-test)
+    targets+=(quepaxa-wal-test)
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
+        "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies"
+        "artifact graph expansion rechecks historical target producers and rejects filtered sources"
+        "api http point lookup retries bounded local readiness races"
+        "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry"
+        "artifact graph expansion pins membership and stored hits to the ranked shard generations"
+        "artifact graph expansion stops canceled ranked and selected reads and preserves owner denials"
+        "data runtime managed source worker issues its configured grant and retires after replica removal"
+        "data runtime native reset generation two births a real owner under the current recovering Boot"
+        "distributed txn external session purpose and delivery receipts survive cold recovery without ordinary commit"
+        "graph projection routes reject a generation from a displaced page owner"
+        "initial child root receipt requires enrollment across released Raft provision and release replay"
+        "initial child root receipt requires enrollment current reporter and exact live placement"
+        "provisioned routed searches keep the original role and both cancellation sources through group delivery"
+        "relational integrity restore staging preserves digest-only retries without accepting missing native proofs"
+        "remote metadata native report cache neutrality requires a verified report subtype"
+        "retained read client search cohort rechecks cancellation and standby tenure before native row and graph callbacks"
+        "retained read client search cohort spends a distributed release once at synchronous delivery"
+        "retained read client search cohort stops wire delivery after a blocked start or first write"
+        "SQL native image attempts durably supersede an uninitialized reservation and reject prior UUID reuse"
+        "SQL native initial foreign-key boot admission binds the unpublished reservation"
+        "SQL native restore terminal delivery rejoins published job and exact irreversible image loss across cold reopen"
+        "SQL relation boot proof binds actual process action reporter root and clean proof"
+        "SQL relation lifetime native restore acceptance binds actual image position attempt and current initialized Boot"
+        "typed internal query workers preserve identity generation validation and discard canceled unfenced replies"
+        "artifact graph expansion retains earlier traversal grants through chained ranked inputs"
+        "artifact graph expansion preserves a fusion denial across source cutover"
+        "graph retrievers use the coordinator across groups and for a single published text owner"
+        "QuePaxa voter WAL publication pins protected enrollment and the verified snapshot until selection"
+        "file checkpoint preserves metadata snapshot encoding and authenticates the mapped payload"
+        "QuePaxa data voter resumes selected snapshot after interrupted native install"
+        "QuePaxa data voter resumes selected snapshot after interrupted protected staging"
         "managed relational range stream budgets predicate bytes and the complete encoded open"
         "owner descriptor admission blocks same-root publication until encrypted cursors close"
         "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen"
@@ -561,6 +593,9 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
+    -Dtest-filter="data runtime native reset generation two births" \
+    -Dtest-filter="data runtime managed source worker issues its configured grant" \
+    -Dtest-filter="remote metadata native report cache neutrality requires a verified report subtype" \
     -Dtest-filter="data server registered data raft uses wal state backend by default" \
     -Dtest-filter="system catalog remote reads survive elections without skipping peers or extending budgets" \
     -Dtest-filter="remote routing point reads" \
