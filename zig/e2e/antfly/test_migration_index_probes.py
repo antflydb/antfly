@@ -1834,10 +1834,59 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     assert calls == [*expected, "rollback", "close"]
 
 
+@pytest.mark.parametrize("stop", ["capture", "resume", "deadline"])
+def test_standby_control_does_not_accept_a_late_or_withdrawn_page(monkeypatch, stop):
+    from retained_statement_qualification import StandbyPage
+
+    case = migration.Workload("document")
+    held = StandbyPage("primary", case, {"remote_snapshot": "native2:old"})
+    rows = case.rows | {"later": case.later}
+    requests = []
+    monkeypatch.setattr(migration.time, "monotonic", lambda: 100 + len(requests))
+
+    def post(url, *, json, timeout, **options):
+        requests.append(timeout)
+        keys = sorted(rows)[1:] if "remote_snapshot" in json else [min(rows)]
+        hits = [{"_id": k, "_source": rows[k], "_sort": [k]} for k in keys]
+        return _reader_reply(
+            responses=[{"remote_snapshot": "native2:fresh", "hits": {"hits": hits}}]
+        )
+
+    reader = SimpleNamespace(session=SimpleNamespace(post=post), api_url="promoted")
+    limits = dict(max_rows=2, max_bytes=2048, memory_bytes=4 << 20, concurrency=1)
+    boundary = {"capture": 1, "resume": 2, "deadline": None}[stop]
+    with (
+        pytest.raises(
+            RecoveryDeadlineExceeded if boundary is None else InterruptedError
+        ),
+        operation_control.admitted(
+            102 if boundary is None else 103,
+            limits,
+            cancelled=lambda: len(requests) == boundary,
+        ),
+    ):
+        held.assert_current(reader, case)
+        pytest.fail("accepted a late or withdrawn control page")
+    assert requests == {"capture": [3], "resume": [3, 2], "deadline": [2, 1]}[stop]
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize("endpoint", ["primary", "promoted"])
 @pytest.mark.parametrize(
-    "fault", [None, "missing_cut", "token", "source", "reused_cut", "stale"]
+    "fault",
+    [
+        None,
+        "missing_cut",
+        "token",
+        "source",
+        "reused_cut",
+        "stale",
+        "warmed_account",
+        "current_wrong_denial",
+        "current_header",
+        "current_version",
+        "current_profile",
+    ],
 )
 def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
     monkeypatch, mode, endpoint, fault
@@ -1849,6 +1898,7 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
     cut = {"remote_snapshot": "native2:old", "search_after": [first]}
     page = readers.StandbyPage("primary", case, cut)
     calls = []
+    authorized = []
 
     def session():
         def post(url, *, json, allow_redirects, **options):
@@ -1867,6 +1917,22 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
                 if fault == "source":
                     return _reader_reply(401, debug=case.later["body"])
                 return _reader_reply(401, error="unauthorized")
+            if len(calls) == 4:
+                assert [json] == authorized
+                if fault == "warmed_account":
+                    return _reader_reply(200, responses=[])
+                if fault == "current_wrong_denial":
+                    return _reader_reply(
+                        409, error="retained_query_snapshot_unavailable"
+                    )
+                if fault == "current_profile":
+                    return _reader_reply(401, profile={"count": len(case.rows)})
+                denied = _reader_reply(401, error="unauthorized")
+                if fault == "current_header":
+                    denied.headers["X-Detail"] = json["remote_snapshot"]
+                if fault == "current_version":
+                    denied.headers["x-antfly-version"] = "v1"
+                return denied
             token = "native2:old" if fault == "reused_cut" else "native2:fresh"
             rows = case.rows | {"later": case.later}
             if len(calls) == 2:
@@ -1874,6 +1940,7 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
                 keys = [first]
             else:
                 assert json["remote_snapshot"] == token
+                authorized.append(json)
                 keys = sorted(case.rows if fault == "stale" else rows)[1:]
             hits = [{"_id": k, "_sort": [k], "_source": rows[k]} for k in keys]
             return _reader_reply(
@@ -1890,8 +1957,14 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
             dict(key_id=1, encoded="old"),
             dict(key_id=2, encoded="sibling"),
         )
-    controls = 2 if fault in (None, "stale") else int(fault == "reused_cut")
-    assert calls == ["Bearer old", *(["Bearer sibling"] * controls)]
+    expected = ["Bearer old"]
+    if fault not in ("missing_cut", "token", "source"):
+        expected.append("Bearer sibling")
+        if fault != "reused_cut":
+            expected.append("Bearer sibling")
+            if fault != "stale":
+                expected.append("Bearer old")
+    assert calls == expected
 
 
 @pytest.mark.parametrize("mode", migration.MODES)
@@ -1910,14 +1983,23 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
         "mutated_expected",
         "lost_resume",
         "empty_token",
+        "replay_fresh_stale",
+        "rewrap_fresh_stale",
         "fenced_owner_served",
         "fenced_token_disclosed",
         "fenced_source_disclosed",
+        "fenced_rewrite_disclosed",
+        "fenced_header_disclosed",
+        "fenced_partial",
         "promoted_reused_token",
+        "promoted_unavailable",
+        "promoted_fresh_stale",
         "cold_reused_token",
         "cold_wrong_conflict",
         "cold_wrong_status",
         "cold_token_disclosed",
+        "cold_unavailable",
+        "cold_fresh_stale",
     ],
 )
 def test_standby_rewrite_requires_replay_and_cold_index_removal(
@@ -1938,6 +2020,7 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
     response = SimpleNamespace(status_code=201, json=lambda: receipt)
     stages = []
     pages = []
+    controls = []
     cut = "native2:before"
     first = min(workload.rows)
 
@@ -1949,6 +2032,35 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         assert json["order_by"] == [{"field": "_id"}]
         assert json["fields"] == ["body"]
         rows = workload.rows
+        if pages and json.get("remote_snapshot") != cut:
+            if stages:
+                assert endpoint == "standby"
+                phase = "cold" if "restart" in stages else "promoted"
+            else:
+                assert endpoint == "primary"
+                phase = "replay" if len(controls) < 2 else "rewrap"
+            token = "native2:" + phase
+            current = {k: row for k, (row, _) in records.items()}
+            if "remote_snapshot" not in json:
+                controls.append((phase, "capture"))
+                assert json["limit"] == 1
+                keys = [first]
+            else:
+                controls.append((phase, "resume"))
+                assert json["remote_snapshot"] == token
+                assert json["search_after"] == [first]
+                assert json["limit"] > len(current)
+                if fault == f"{phase}_unavailable":
+                    return _reader_reply(
+                        409, error="retained_query_snapshot_unavailable"
+                    )
+                if fault == f"{phase}_fresh_stale":
+                    current[key] = {"body": old}
+                keys = sorted(current)[1:]
+            hits = [{"_id": k, "_source": current[k], "_sort": [k]} for k in keys]
+            return _reader_reply(
+                responses=[{"remote_snapshot": token, "hits": {"hits": hits}}]
+            )
         if "remote_snapshot" not in json:
             assert not stages and not pages
             assert endpoint == "primary" and json["limit"] == 1
@@ -1971,6 +2083,10 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
                         message["opaque"] = cut
                     if fault == "fenced_source_disclosed":
                         message["debug"] = key
+                    if fault == "fenced_rewrite_disclosed":
+                        message["debug"] = records[key][0]["body"]
+                    if fault == "fenced_partial":
+                        message["aggregations"] = {"count": len(records)}
                 elif endpoint == "standby" and fault != "promoted_reused_token":
                     status = 409
                     message = {"error": "retained_query_snapshot_unavailable"}
@@ -1985,9 +2101,10 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
                             message["opaque"] = cut
                 else:
                     status, message = 200, {"hits": [{"body": old}]}
-                return SimpleNamespace(
-                    status_code=status, json=lambda: message, text=str(message)
-                )
+                reply = _reader_reply(status, **message)
+                if endpoint == "primary" and fault == "fenced_header_disclosed":
+                    reply.headers["X-Detail"] = cut
+                return reply
             assert endpoint == "primary" and records[key][0]["body"] != old
             pages.append("resume")
             if fault == "lost_resume" and pages.count("resume") == 1:
@@ -2128,16 +2245,18 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         ):
             assert "reader_replay" not in evidence.observations
             assert pages.count("resume") == (0 if fault == "empty_token" else 1)
-        if fault in ("refresh_after_rewrap", "reissued_token"):
+        if fault == "replay_fresh_stale":
+            assert "reader_replay" not in evidence.observations
+            assert controls[-1] == ("replay", "resume")
+        if fault in ("refresh_after_rewrap", "reissued_token", "rewrap_fresh_stale"):
             assert "reader_replay" in evidence.observations
             assert "reader_rewrap" not in evidence.observations
-        if fault in (
-            "fenced_owner_served",
-            "fenced_token_disclosed",
-            "fenced_source_disclosed",
-            "promoted_reused_token",
-        ):
+            assert controls[-1] == ("rewrap", "resume")
+        if fault.startswith(("fenced_", "promoted_")):
             assert "reader_fencing" not in evidence.observations
+        if fault in ("promoted_unavailable", "promoted_fresh_stale"):
+            assert controls[-1] == ("promoted", "resume")
+            assert stages == ["promotion"]
         if fault.startswith("cold_"):
             assert stages == ["promotion", "restart"]
             assert pages[-3:] == ["primary", "standby", "cold-standby"]
@@ -2161,6 +2280,11 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             "primary",
             "standby",
             "cold-standby",
+        ]
+        assert controls == [
+            (phase, step)
+            for phase in ("replay", "rewrap", "promoted", "cold")
+            for step in ("capture", "resume")
         ]
         for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
             report = evidence.observations[step]

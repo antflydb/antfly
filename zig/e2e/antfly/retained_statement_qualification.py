@@ -28,6 +28,7 @@ from time import monotonic, sleep
 import requests
 
 from encryption_qualification import MODES, Workload
+from recovery import operation_control
 from recovery.evidence import canonical_json_sha256
 from test_context_sources_auth import _assert_query_withheld
 
@@ -637,13 +638,15 @@ class StandbyPage:
 
     @staticmethod
     def _post(session, endpoint, case, request):
-        return session.post(
+        response = session.post(
             f"{endpoint}/tables/{case.table}/query",
             headers={"Prefer": "retained-snapshot"},
             json=deepcopy(request),
-            timeout=30,
+            timeout=operation_control.request_timeout(30),
             allow_redirects=False,
         )
+        operation_control.check()
+        return response
 
     @classmethod
     def capture(cls, backend, case):
@@ -691,7 +694,7 @@ class StandbyPage:
         (page,) = response.json()["responses"]
         if page["remote_snapshot"] != self.continuation["remote_snapshot"]:
             raise AssertionError("standby reader changed its retained token")
-        # Include the now-rewritten middle key and exclude the later insert.
+        # Compare the complete tail of this cut, including any rewritten row.
         resumed = [[hit["_id"], hit["_source"]] for hit in page["hits"]["hits"]]
         expected = [[key, self.case.rows[key]] for key in sorted(self.case.rows)[1:]]
         if resumed != expected:
@@ -703,64 +706,80 @@ class StandbyPage:
             resumed_sha256=canonical_json_sha256(resumed),
         )
 
-    def _assert_withheld(self, response):
-        withheld = (
-            '"hits"',
-            '"_source"',
-            *self.case.rows,
-            *(row["body"] for row in self.case.rows.values()),
-            self.case.later["body"],
-            self.continuation["remote_snapshot"],
+    def assert_current(self, reader, current):
+        """Prove the same retained-query surface serves the post-replay image."""
+        assert (current.mode, current.table) == (self.case.mode, self.case.table)
+        fresh = StandbyPage.capture(
+            reader, replace(current, rows=current.rows | {"later": current.later})
         )
-        if any(value in response.text for value in withheld):
-            raise AssertionError("fenced standby reader disclosed retained data")
+        if (
+            fresh.continuation["remote_snapshot"]
+            == self.continuation["remote_snapshot"]
+        ):
+            raise AssertionError("new reader reused the pre-write cut")
+        fresh.resume(reader)
+        return fresh
 
-    def assert_promoted_unavailable(self, backend):
+    def _assert_withheld(self, response, status, current):
+        _assert_query_withheld(
+            response,
+            ('"remote_snapshot"', '"_id"', '"row"', '"body"', '"later"'),
+            (status,),
+        )
+        withheld = (
+            "native2:",
+            *(key for key in self.case.rows if key != "later"),
+            *(row["body"] for row in self.case.rows.values()),
+            *(row["body"] for row in current.rows.values()),
+            self.case.later["body"],
+        )
+        if any(name.lower() == "x-antfly-version" for name in response.headers) or any(
+            value in content
+            for content in (response.text, *response.headers.values())
+            for value in withheld
+        ):
+            raise AssertionError("denied standby reader disclosed retained data")
+
+    def assert_promoted_unavailable(self, backend, current):
         # The promoted host has the same data, but never owned this cut.
         assert backend.api_url != self.origin
         promoted = self._post(
             backend.session, backend.api_url, self.case, self.continuation
         )
-        self._assert_withheld(promoted)
-        assert promoted.status_code == 409, (self.case.mode, promoted.status_code)
+        self._assert_withheld(promoted, 409, current)
         assert promoted.json() == {"error": "retained_query_snapshot_unavailable"}
+        # A listener rejecting every continuation cannot prove fencing.
+        self.assert_current(backend, current)
         return promoted.status_code
 
     def assert_withdrawn(self, client, credential, control):
         # This credential was valid when the primary issued and resumed the
         # page. Its withdrawal must win even on a listener missing that cut.
         assert credential["key_id"] != control["key_id"]
-        with bearer_reader(client, credential) as reader:
-            denied = self._post(
-                reader.session, reader.api_url, self.case, self.continuation
-            )
-        self._assert_withheld(denied)
-        _assert_query_withheld(
-            denied, ('"remote_snapshot"', "native2:", '"later"'), (401,)
-        )
-        assert "X-Antfly-Version" not in denied.headers
-        # Use the same query surface with a second key from the same account.
-        # Its new cut must include the write performed after the old capture.
-        current = replace(self.case, rows=self.case.rows | {"later": self.case.later})
-        with bearer_reader(client, control) as reader:
-            fresh = StandbyPage.capture(reader, current)
-            if (
-                fresh.continuation["remote_snapshot"]
-                == self.continuation["remote_snapshot"]
-            ):
-                raise AssertionError("new reader reused the withdrawn cut")
-            fresh.resume(reader)
+        with bearer_reader(client, credential) as withdrawn:
 
-    def assert_fenced(self, backend):
+            def deny(page):
+                response = self._post(
+                    withdrawn.session, withdrawn.api_url, self.case, page.continuation
+                )
+                self._assert_withheld(response, 401, page.case)
+
+            deny(self)
+            with bearer_reader(client, control) as reader:
+                fresh = self.assert_current(reader, self.case)
+            # The sibling key just resumed this valid cut on this listener.
+            # Its warmed account must not restore authority to the retired key.
+            deny(fresh)
+
+    def assert_fenced(self, backend, current):
         assert backend.api_url != self.origin
         former = self._post(backend.session, self.origin, self.case, self.continuation)
-        self._assert_withheld(former)
-        assert former.status_code == 503, (self.case.mode, former.status_code)
+        self._assert_withheld(former, 503, current)
         assert former.json()["code"] == "read_requires_primary"
         return dict(
             page_sha256=canonical_json_sha256(self.continuation["remote_snapshot"]),
             former_status=former.status_code,
-            promoted_status=self.assert_promoted_unavailable(backend),
+            promoted_status=self.assert_promoted_unavailable(backend, current),
         )
 
 
