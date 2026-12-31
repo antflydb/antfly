@@ -8452,7 +8452,7 @@ test "initial child root receipt requires enrollment across released Raft provis
         .namespace_id = system_catalog.default_namespace_id,
         .logical_name = "nodes",
         .min_ranges_explicit = true,
-        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1, .desired_replica_count = 1 },
+        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1, .desired_replica_count = 3 },
     });
     const prepared = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialCreatePrepare, a, prepared_bytes, .{});
     try std.testing.expectEqual(@as(usize, 1), prepared.child_ranges.len);
@@ -8477,7 +8477,11 @@ test "initial child root receipt requires enrollment across released Raft provis
     };
     const digest = try plan.digest(a);
     const begin: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 0, .action = .begin, .plan = plan };
-    const reserve = try encodeTransitionCommand(a, .{ .apply_fk_initial_create = try std.json.Stringify.valueAlloc(a, begin, .{}) });
+    // Committed stale plans can advance the checkpoint without reserving a
+    // child. Check the fixture against the default placement policy first.
+    const begin_bytes = try std.json.Stringify.valueAlloc(a, begin, .{});
+    try store.preflightFkInitialCreateCommand(group, begin_bytes);
+    const reserve = try encodeTransitionCommand(a, .{ .apply_fk_initial_create = begin_bytes });
     const place = try encodeTransitionCommand(a, .{ .upsert_fk_initial_replica_intent = .{
         .proof = .{ .plan_id = plan.id, .plan_digest = digest, .child_table_id = child.table_id, .range_id = range.range_id },
         .expected_metadata_version = null,
@@ -62537,7 +62541,7 @@ pub const ApplyStore = struct {
         const cp = (try checkpointTxn(txn, group)) orelse return false;
         if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return false;
         const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.bound_session_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return null,
+            error.TableTopologyProtocolUpgradeRequired => return false,
             else => return err,
         };
         if (activation.version != topology_protocol.bound_session_version or activation.statement_decoder_v1) return false;
