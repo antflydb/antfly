@@ -28,6 +28,7 @@ from pathlib import Path
 from . import encryption_qualification as contract
 from . import local_transport as local
 from . import quepaxa_enrollment as rolling
+from . import quepaxa_qualification
 from .authority import PinnedInventory, open_pinned
 from .evidence import canonical_json_sha256, fresh_observation
 from .generations import current_generations
@@ -184,10 +185,12 @@ def _matches_receipt(row, expected):
     )
 
 
-def _require_volumes(report, cases, *, remounted=False):
-    expected = {**local.volume_environment(), "verified_cases": len(cases)}
-    if remounted:
-        expected["verified_remounts"] = len(cases)
+def _require_volumes(report, cases, *, remounts=None):
+    expected = {
+        **local.volume_environment(),
+        "verified_cases": len(cases),
+        "verified_remounts": len(cases) if remounts is None else remounts,
+    }
     if not _matches_receipt(report.get("volume_recovery"), expected):
         raise ValueError(f"incomplete or mismatched volumes for {report['scope']}")
 
@@ -230,7 +233,7 @@ def _controller_takeover(report, pins):
         contract.TAKEOVER_NODES,
         "replica_takeovers",
     )
-    _require_volumes(report, contract.TAKEOVER_NODES, remounted=True)
+    _require_volumes(report, contract.TAKEOVER_NODES)
     contract.validate_takeovers(report["replica_takeovers"])
 
 
@@ -281,7 +284,7 @@ def _standby_promotion(report, pins):
     cases = local.expected_cases(local.FOCUSED[focus])
     require_matrix(report, f"local-loopback/{focus}", pins, cases)
     checked = _require_revocations(report, cases)
-    _require_volumes(report, cases, remounted=True)
+    _require_volumes(report, cases)
 
     # SQL is admitted before seeding. The active HA listener fences SQL
     # POST. Require the authenticated projections after replay and promotion.
@@ -310,7 +313,7 @@ def _migration(report, pins):
         contract.NODES,
         "encryption_migrations",
     )
-    _require_volumes(report, contract.NODES, remounted=True)
+    _require_volumes(report, contract.NODES)
     contract.validate_migrations(report["encryption_migrations"])
 
 
@@ -322,12 +325,13 @@ def _enrollment(report, pins):
 
 
 def _catalog_rotation(report, pins):
-    cases = {local.COMPACTED_CATALOG_CASE}
+    cases = {local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE}
     require_matrix(
         report, f"local-loopback/{local.COMPACTED_CATALOG_FOCUS}", pins, cases
     )
-    _require_volumes(report, cases)
+    _require_volumes(report, cases, remounts=1)
     local.validate_catalog_snapshots(report)
+    quepaxa_qualification.validate_catalog_rebuild(report)
 
 
 # Run and replay share the same ordered checks. Validate each scope before

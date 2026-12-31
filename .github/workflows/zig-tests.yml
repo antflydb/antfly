@@ -1044,6 +1044,8 @@ jobs:
           test -x "$ANTFLY_BIN"
           uv run --locked --project zig/e2e/antfly python -m pytest -q \
             zig/e2e/antfly/test_catalog_mutations.py \
+            zig/e2e/antfly/test_backup_restore.py::test_stopped_catalog_omission_checks_the_retained_wal \
+            zig/e2e/antfly/test_backup_restore.py::test_quepaxa_fixture_selected_wal_and_recovery_cut \
             zig/e2e/antfly/test_released_root_proofs.py \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_compaction_observes_only_the_exact_update \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_setup_requires_explicit_nonapplication \

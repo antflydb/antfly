@@ -693,6 +693,175 @@ def takeover_evidence(name):
     )
 
 
+def catalog_rebuild_evidence():
+    from blake3 import blake3
+    from recovery.quepaxa import CATALOG_GROUP, catalog_snapshot_owner
+
+    roster = [1, 2, 3]
+    incarnation = "bc" * 16
+    generation = "ab" * 16
+    catalog = catalog_snapshot_owner(incarnation.encode().hex())
+
+    def prefix(index):
+        return canonical_json_sha256(["catalog", index])
+
+    def checkpoint(node, index, *, installed=False, rebuilt=False):
+        def digest(label):
+            return canonical_json_sha256([node, index, label])
+
+        selector = digest("selector")[:32]
+        header = (b"QWG2" if installed else b"QWG1") + bytes.fromhex(selector)
+        header += (index.to_bytes(8, "little") + bytes.fromhex(prefix(index))) * 2
+        pin = dict(
+            catalog_owner=catalog,
+            catalog_voters=roster,
+            catalog_node=node,
+            catalog_install=installed,
+            voter_generation=generation if rebuilt else None,
+            group=CATALOG_GROUP,
+            id=selector,
+            selector_sha256=hashlib.sha256(
+                header + blake3(header).digest()
+            ).hexdigest(),
+            cut_index=index,
+            cut_hash=prefix(index),
+            snapshot_index=index,
+            snapshot_hash=prefix(index),
+        )
+        return dict(
+            pin=pin,
+            package=digest("package"),
+            stores=dict(wal=digest("wal"), metadata=digest("metadata")),
+        )
+
+    def observations(index, offline):
+        def sample(node):
+            return dict(
+                version=1,
+                incarnation=incarnation,
+                group=CATALOG_GROUP,
+                epoch=1,
+                generation=generation,
+                node=node,
+                members=roster,
+                index=index,
+                prefix=prefix(index),
+            )
+
+        return dict(
+            quorum=[sample(n) for n in roster if n != offline],
+            rejoined=[sample(n) for n in roster],
+        )
+
+    remounted = canonical_json_sha256("replacement")
+    return dict(
+        prior=[checkpoint(1, 28), checkpoint(2, 8), checkpoint(3, 25)],
+        rebuilt=[checkpoint(n, 32, installed=n == 3, rebuilt=True) for n in roster],
+        rewrapped=remounted,
+        remounted=remounted,
+        quorums=[observations(25, 1), observations(39, 2)],
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "wrong-case",
+        "mount-only",
+        "lagging-donor",
+        "changed-target",
+        "prior-keys",
+        "changed-mount",
+        "selector",
+        "incarnation",
+        "stale-generation",
+        "quorum-without-replacement",
+        "split-prefix",
+        "stale-read",
+        "wrong-install",
+        "changed-identity",
+        "late-snapshot",
+        "duplicate-keys",
+        "stale-rewrap",
+    ],
+)
+def test_catalog_rebuild_requires_two_cold_quorums_and_matching_rewrap(tmp_path, fault):
+    matrix = local.FOCUSED[local.COMPACTED_CATALOG_FOCUS]
+    key = quepaxa_qualification.CATALOG_REBUILD
+    path = tmp_path / "rebuild.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    _, report = local.verify_results(path, matrix)
+    assert report[key] == catalog_rebuild_evidence()
+    prop = suite.find(f".//property[@name='{key}']")
+    row = json.loads(prop.get("value"))
+    prior, rebuilt = row["prior"], row["rebuilt"]
+    first, second = row["quorums"]
+    if fault == "missing":
+        prop.set("name", "unused")
+    elif fault == "duplicate":
+        case = suite.find(
+            f"./testcase[@name='{quepaxa_qualification.REBUILD_TEST}']/properties"
+        )
+        ET.SubElement(case, "property", **prop.attrib)
+    elif fault == "wrong-case":
+        case = suite.find(
+            f"./testcase[@name='{local.COMPACTED_CATALOG_TEST}']/properties"
+        )
+        ET.SubElement(case, "property", **prop.attrib)
+    elif fault == "mount-only":
+        suite.find(f".//property[@name='{local.REMOUNT_MARKER}']").set(
+            "name", local.CHECKPOINT_MARKER
+        )
+    elif fault == "lagging-donor":
+        for group in first.values():
+            for sample in group:
+                sample["index"] = prior[1]["pin"]["cut_index"]
+                sample["prefix"] = prior[1]["pin"]["cut_hash"]
+    elif fault == "changed-target":
+        rebuilt[2]["package"] = prior[2]["package"]
+    elif fault == "prior-keys":
+        rebuilt[2]["stores"] = prior[2]["stores"]
+    elif fault == "changed-mount":
+        row["remounted"] = rebuilt[2]["package"]
+    elif fault == "selector":
+        rebuilt[0]["pin"]["id"] = prior[0]["pin"]["id"]
+    elif fault == "incarnation":
+        second["quorum"][0]["incarnation"] = "ba" * 16
+    elif fault == "stale-generation":
+        second["quorum"][0]["generation"] = ""
+    elif fault == "quorum-without-replacement":
+        first["quorum"] = first["rejoined"][:2]
+    elif fault == "split-prefix":
+        for sample in first["quorum"]:
+            sample["prefix"] = "bc" * 32
+    elif fault == "stale-read":
+        for group in second.values():
+            for sample in group:
+                sample["index"] = first["quorum"][0]["index"]
+                sample["prefix"] = first["quorum"][0]["prefix"]
+    elif fault == "wrong-install":
+        rebuilt[2]["pin"]["catalog_install"] = False
+    elif fault == "changed-identity":
+        rebuilt[0]["pin"]["catalog_owner"] = rebuilt[0]["pin"]["catalog_owner"].replace(
+            "6263", "6161"
+        )
+    elif fault == "late-snapshot":
+        for group in first.values():
+            for sample in group:
+                sample["index"] = rebuilt[0]["pin"]["cut_index"]
+                sample["prefix"] = rebuilt[0]["pin"]["cut_hash"]
+    elif fault == "duplicate-keys":
+        rebuilt[1]["stores"] = rebuilt[0]["stores"]
+    elif fault == "stale-rewrap":
+        row["remounted"] = row["rewrapped"] = rebuilt[2]["package"]
+    prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError):
+        local.verify_results(path, matrix)
+
+
 def catalog_snapshot_evidence():
     def digest(voter, role):
         return hashlib.sha256(f"catalog-{voter}-{role}".encode()).hexdigest()
@@ -854,6 +1023,13 @@ def results(path, names, *, volume=False):
                 name=local.CATALOG_CASES[name],
                 value="[[3,15],[1,26],[2,48]]",
             )
+        if name == quepaxa_qualification.REBUILD_CASE:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name=quepaxa_qualification.CATALOG_REBUILD,
+                value=json.dumps(catalog_rebuild_evidence()),
+            )
         if name == local.COMPACTED_CATALOG_CASE:
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -872,6 +1048,8 @@ def results(path, names, *, volume=False):
             marker = "encrypted_checkpoint_volume"
             if name in local.migration.NODES or name in local.migration.TAKEOVER_NODES:
                 marker = "encrypted_migration_remount"
+            elif name in local.CHECKPOINT_REMOUNT_CASES:
+                marker = "encrypted_checkpoint_remount"
             elif name in local.ARCHIVE_REMOUNT_CASES:
                 marker = "encrypted_archive_destination_remount"
             elif name == f"test_standby.py::{local.STANDBY_METADATA_CASE}":
@@ -3017,7 +3195,7 @@ def test_sdk_recovery_requires_stable_library(
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 83, {"antfly"}),
-        (local.COMPACTED_CATALOG_FOCUS, 1, {"antfly"}),
+        (local.COMPACTED_CATALOG_FOCUS, 2, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
         ("encrypted-statement-pages", 2, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
@@ -3476,6 +3654,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert "quepaxa_compaction_recovery" not in report
         assert "maintenance_job_recovery" not in report
         assert "mixed_index_recovery" not in report
+    if focus == local.COMPACTED_CATALOG_FOCUS:
+        assert (
+            report[quepaxa_qualification.CATALOG_REBUILD] == catalog_rebuild_evidence()
+        )
     if focus in (local.REPLICA_FOCUS, local.COMPACTED_CATALOG_FOCUS):
         assert report[local.CATALOG_SNAPSHOTS] == catalog_snapshot_evidence()
     else:
@@ -3497,6 +3679,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     verified_archive_remounts=2 * count,
                 )
                 if focus == local.TENANT_VOLUME_FOCUS
+                else {"verified_remounts": 1}
+                if focus == local.COMPACTED_CATALOG_FOCUS
                 else {"verified_remounts": 8}
                 if focus == local.REPLICA_FOCUS
                 else {"verified_remounts": count}
@@ -3849,13 +4033,7 @@ def volume_evidence(case):
     # marker. Mutate only the property under test, regardless of case order.
     for properties in case.findall("properties"):
         for marker in properties.findall("property"):
-            if marker.get("name") in {
-                "encrypted_checkpoint_volume",
-                "encrypted_archive_destination_remount",
-                "encrypted_standby_verifier_remount",
-                "encrypted_standby_metadata_key_remount",
-                "encrypted_migration_remount",
-            }:
+            if marker.get("name") in local.VOLUME_MARKERS:
                 return properties, marker
     raise AssertionError("missing volume fixture")
 
@@ -5225,6 +5403,17 @@ def test_controller_takeover_rejects_reused_identities(tmp_path, field):
         local.verify_results(path, matrix)
 
 
+def test_catalog_rebuild_inventory_matches_pytest_collection():
+    matrix = local.FOCUSED[local.COMPACTED_CATALOG_FOCUS]
+    assert local.expected_cases(matrix) == {
+        local.COMPACTED_CATALOG_CASE,
+        quepaxa_qualification.REBUILD_CASE,
+    }
+    assert collected_cases(f"{quepaxa_qualification.REBUILD_MODULE}.py") == [
+        quepaxa_qualification.REBUILD_CASE
+    ]
+
+
 def test_encryption_contract_matches_current_writers_and_released_backends():
     matrix = local.FOCUSED[local.migration.FOCUS]
     cases = local.expected_cases(matrix)
@@ -5713,7 +5902,10 @@ def test_replica_report_requires_distinct_rolling_voters_and_advancing_cuts(
 def test_catalog_snapshot_recovery_requires_distinct_verified_cuts(tmp_path, fault):
     path = tmp_path / "catalog.xml"
     matrix = local.FOCUSED[local.COMPACTED_CATALOG_FOCUS]
-    assert local.expected_cases(matrix) == {local.COMPACTED_CATALOG_CASE}
+    assert local.expected_cases(matrix) == {
+        local.COMPACTED_CATALOG_CASE,
+        quepaxa_qualification.REBUILD_CASE,
+    }
     suite = results(path, local.expected_cases(matrix), volume=True)
     _, report = local.verify_results(path, matrix)
     assert report[local.CATALOG_SNAPSHOTS] == catalog_snapshot_evidence()
@@ -6566,7 +6758,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 172
+    assert len(_engine_results()) == 175
 
 
 @pytest.mark.parametrize(
@@ -6839,6 +7031,9 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "catalog-binary",
         "selected-catalog",
         "catalog-volume",
+        "catalog-no-remount",
+        "catalog-both-remounted",
+        "catalog-no-rebuild",
         "catalog-receipt",
     ],
 )
@@ -6856,7 +7051,9 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
     standby = report["standby_promotion"]
     assert report["passed"] == list(local.migration.NODES) + takeover["passed"] + list(
         gate.rolling.CASES
-    ) + remote["passed"] + standby["passed"] + [local.COMPACTED_CATALOG_CASE]
+    ) + remote["passed"] + standby["passed"] + sorted(
+        [local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE]
+    )
     assert (
         report["catalog_rotation"][local.CATALOG_SNAPSHOTS]
         == catalog_snapshot_evidence()
@@ -7004,7 +7201,12 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             package["volume_recovery"] = {
                 **local.volume_environment(),
                 "verified_cases": len(passed) - int(fault == "catalog-volume"),
+                "verified_remounts": 2 if fault == "catalog-both-remounted" else 1,
             }
+            if fault == "catalog-no-remount":
+                del package["volume_recovery"]["verified_remounts"]
+            if fault == "catalog-no-rebuild":
+                del package[quepaxa_qualification.CATALOG_REBUILD]
             if fault == "catalog-receipt":
                 package[local.CATALOG_SNAPSHOTS].pop()
             return package

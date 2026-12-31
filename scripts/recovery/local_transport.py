@@ -964,6 +964,9 @@ FOCUSED = {
     },
     COMPACTED_CATALOG_FOCUS: {
         "test_backup_restore": {COMPACTED_CATALOG_TEST: (None,)},
+        quepaxa_qualification.REBUILD_MODULE: {
+            quepaxa_qualification.REBUILD_TEST: (None,)
+        },
     },
     REPLICA_FOCUS: {
         "test_index_source_proof": {
@@ -1292,6 +1295,7 @@ ARCHIVE_REMOUNT_CASES = (
     | expected_cases(FOCUSED[INDEX_UPGRADE_FOCUS])
     | expected_cases({"test_backup_restore": REPLICA_ARCHIVE_TESTS})
 )
+CHECKPOINT_REMOUNT_CASES = frozenset({quepaxa_qualification.REBUILD_CASE})
 STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
     FOCUSED[STANDBY_UPGRADE_FOCUS]
 )
@@ -2598,12 +2602,14 @@ CASE_EVIDENCE = {
 # or contradictory copy elsewhere cannot be treated as diagnostic metadata.
 ARCHIVE_MARKER = "encrypted_archive_destination_remount"
 CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
+REMOUNT_MARKER = "encrypted_checkpoint_remount"
 STANDBY_MARKER = "encrypted_standby_verifier_remount"
 METADATA_MARKER = "encrypted_standby_metadata_key_remount"
 MIGRATION_MARKER = "encrypted_migration_remount"
 VOLUME_MARKERS = {
     ARCHIVE_MARKER,
     CHECKPOINT_MARKER,
+    REMOUNT_MARKER,
     STANDBY_MARKER,
     METADATA_MARKER,
     MIGRATION_MARKER,
@@ -2614,6 +2620,7 @@ CASE_MEASUREMENTS = {
     *DERIVED_MARKERS,
     *CATALOG_CASES.values(),
     CATALOG_SNAPSHOTS,
+    quepaxa_qualification.CATALOG_REBUILD,
     *CUTOVER_METRICS,
     "commit_disconnect",
     "local_managed_rotation",
@@ -2790,6 +2797,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         )
         if name in migration.NODES or name in migration.TAKEOVER_NODES:
             expected_marker = MIGRATION_MARKER
+        elif name in CHECKPOINT_REMOUNT_CASES:
+            expected_marker = REMOUNT_MARKER
         elif name in ARCHIVE_REMOUNT_CASES:
             expected_marker = ARCHIVE_MARKER
         elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
@@ -3010,6 +3019,17 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 snapshots[0].get("value", ""), object_pairs_hook=unique_fields
             )
             validate_catalog_snapshots(timings)
+        rebuild_key = quepaxa_qualification.CATALOG_REBUILD
+        rebuild = case.findall(f"./properties/property[@name='{rebuild_key}']")
+        if name == quepaxa_qualification.REBUILD_CASE or rebuild:
+            if name != quepaxa_qualification.REBUILD_CASE or len(rebuild) != 1:
+                raise ValueError(
+                    "missing or misplaced QuePaxa catalog rebuild evidence"
+                )
+            timings[rebuild_key] = json.loads(
+                rebuild[0].get("value", ""), object_pairs_hook=unique_fields
+            )
+            quepaxa_qualification.validate_catalog_rebuild(timings)
         if name in DISCONNECT_CASES or receipts:
             backend = DISCONNECT_CASES.get(name)
             valid = {
@@ -3448,7 +3468,9 @@ def qualify_focused(
             DATA_ACCOUNT_FOCUS,
         ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
-        elif remounts := len(ARCHIVE_REMOUNT_CASES.intersection(cases)):
+        elif remounts := len(
+            (ARCHIVE_REMOUNT_CASES | CHECKPOINT_REMOUNT_CASES).intersection(cases)
+        ):
             # Replica recovery also includes mounted-only cases. Count only
             # the selected cases that supplied a destination remount receipt.
             report["volume_recovery"]["verified_remounts"] = remounts
