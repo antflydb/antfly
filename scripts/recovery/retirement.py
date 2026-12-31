@@ -179,6 +179,7 @@ from recovery.rolling import (
 )
 from recovery import managed_generations
 from recovery.native_return import receipt_binding, source_binding
+from recovery.standby_inventory import interrupted_member
 from recovery.standby_seed import SEEDS
 from recovery.snapshots import (
     EBS,
@@ -1116,8 +1117,15 @@ def inventory_walk_conflicts(bindings, conflicts):
     }
     families = {key[0] for key in bindings if isinstance(key, tuple)}
     archives = "archive_walk" in families
-    transfers = "raft_transfer_tree" in families
+    transfers = "raft_transfer_tree" in families or "raft_voter_snapshots" in families
     journals = "directory_walk" in families or "quepaxa_walk" in families
+    standby = {
+        key[1]: role
+        for key, role in bindings.items()
+        if isinstance(key, tuple)
+        and key[0] == "retained_root_role"
+        and role in ("activation", "capture")
+    }
     for key, digest in bindings.items():
         if not isinstance(key, tuple):
             continue
@@ -1139,7 +1147,10 @@ def inventory_walk_conflicts(bindings, conflicts):
                 if walk in bindings and path not in bindings[walk]:
                     yield walk
                     yield key
-        elif key[0] in ("retained_path", "retained_envelope"):
+        elif key[0] in ("retained_path", "retained_envelope", "archive_walk"):
+            # An inspected archive proves even an empty directory exists.
+            # A destruction record and an empty voter snapshot roster do not.
+            directory = key[0] == "archive_walk"
             # An absent root cannot contain a live generation. A separate
             # absence binding keeps this check independent of report order.
             path = key[1]
@@ -1148,20 +1159,42 @@ def inventory_walk_conflicts(bindings, conflicts):
             if journals:
                 for member in quepaxa_siblings.controls(path):
                     walk = ("quepaxa_walk", quepaxa_siblings.control_group(member))
-                    if walk in bindings and path not in bindings[walk]:
+                    if walk in bindings and (directory or path not in bindings[walk]):
                         yield walk
                         yield key
                     for parent in member.parents:
                         walk = ("directory_walk", parent)
-                        if walk in bindings and path not in bindings[walk]:
+                        if walk in bindings and (
+                            directory or path not in bindings[walk]
+                        ):
                             yield walk
                             yield key
-            if not (absent or archives or transfers):
+            if not (absent or archives or transfers or standby):
                 continue
             for parent in (path, *path.parents):
+                if parent in standby and interrupted_member(
+                    parent, path, activation=standby[parent] == "activation"
+                ):
+                    yield ("retained_root_role", parent)
+                    yield key
                 if parent in absent:
                     yield ("retained_absence", parent)
                     yield key
+                if directory:
+                    # The Raft snapshot store permits only the root and its
+                    # direct retained/ subdirectory, even without a live cut.
+                    if (
+                        not transfers
+                        or path == parent
+                        or (path.parent == parent and path.name == "retained")
+                    ):
+                        continue
+                    for family in ("raft_transfer_tree", "raft_voter_snapshots"):
+                        walk = (family, parent)
+                        if walk in bindings:
+                            yield walk
+                            yield key
+                    continue
                 walk = ("archive_walk", parent)
                 if archives and walk in bindings and path not in bindings[walk]:
                     yield walk
@@ -2170,6 +2203,13 @@ def match_local_inventory(
             # through RaftSnapshotIndex.validate, including retained disks.
             if raft_packages is None:
                 bindings.extend(raft_transfer.voter_bindings(voters, payloads))
+            else:
+                # The per-WAL index covers individual copies only. Retain
+                # the namespace to reconcile separately inspected directories.
+                bindings.extend(
+                    (("raft_voter_snapshots", path), owner)
+                    for path, owner in voters.items()
+                )
             if snapshot_paths is not None:
                 snapshot_paths.register_raft_snapshots(voters, payloads)
             # Older directory-only audits cannot attest even an empty

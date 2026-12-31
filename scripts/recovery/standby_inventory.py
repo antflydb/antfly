@@ -41,6 +41,25 @@ MAX_ARTIFACT_BYTES = 64 * 1024**3
 PLAINTEXT_METADATA = "standalone-metadata.bin"
 SEED_NAMES = {seed.path.name: fmt for fmt, seed in SEEDS.items()}
 SEED_NAMES["auth-seed.json"] = None
+# The capture, activation and generation GC writers reserve these prefixes
+# in specific directories. Detached copies can reuse the names elsewhere.
+CAPTURING = ".capturing-"
+INSTALLING = ".installing-"
+GC_TOMBSTONE = ".gc-"
+
+
+def interrupted_member(root, path, *, activation):
+    """Would this live path contradict a settled standby walk at root?"""
+    parts = path.relative_to(root).parts
+    if parts and parts[0].startswith(CAPTURING):
+        return True
+    if len(parts) < 2 or not (
+        parts[0] == "generations" or (activation and parts[0] == "live-generations")
+    ):
+        return False
+    return parts[1].startswith(GC_TOMBSTONE) or (
+        activation and parts[1].startswith(INSTALLING)
+    )
 
 
 def credential_member(path):
@@ -104,7 +123,7 @@ def _identifier(name):
     if (
         not isinstance(name, str)
         or name in (".", "..")
-        or name.startswith(".gc-")
+        or name.startswith(GC_TOMBSTONE)
         or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", name)
     ):
         raise ValueError("invalid standby capture generation")
@@ -153,7 +172,7 @@ def _generation(path, pins, plaintext, *, activation=False):
     content = path if activation else path / "content"
     _pin(path, pins, True)
     if activation:
-        if path.name.startswith(".installing-") or not path_absent(path / "content"):
+        if path.name.startswith(INSTALLING) or not path_absent(path / "content"):
             raise ValueError("pending or ambiguous standby activation")
     else:
         if not path_absent(path / TOPOLOGY):
@@ -298,7 +317,7 @@ def _activation_stores(root, pins, copies, *, observed=None):
         for child in children:
             _identifier(child.name)
             if (
-                child.name.startswith(".installing-")
+                child.name.startswith(INSTALLING)
                 or (root / "generations" / child.name) not in roster
             ):
                 raise ValueError("pending or orphaned standby activation")
@@ -329,7 +348,7 @@ def _declared_generations(root, pins, plaintext, *, activation, observed=None):
         raise ValueError("expected a physical standby capture root")
     _pin(root, pins, True)
     with os.scandir(root) as entries:
-        if any(entry.name.startswith(".capturing-") for entry in entries):
+        if any(entry.name.startswith(CAPTURING) for entry in entries):
             raise ValueError("pending standby capture")
     generations = root / "generations"
     _pin(generations, pins, True)
@@ -409,7 +428,7 @@ def validate_captures(copies, pins, standby_roots):
             if root is not None:
                 generation = path.relative_to(root).parts[1]
                 _identifier(generation)
-                if generation.startswith(".installing-"):
+                if generation.startswith(INSTALLING):
                     raise ValueError("pending standby activation")
                 if path.parent.name == "auth":
                     if auth_root_id(item["owner"]) is None:
@@ -444,7 +463,7 @@ def validate_captures(copies, pins, standby_roots):
             not path.is_absolute()
             or str(path) != item["path"]
             or ".." in parts
-            or (activation and generation.name.startswith(".installing-"))
+            or (activation and generation.name.startswith(INSTALLING))
             or type(item.get("size_bytes")) is not int
             or not 0 < item["size_bytes"] <= MAX_ARTIFACT_BYTES
             or not isinstance(item.get("topology_sha256"), str)
