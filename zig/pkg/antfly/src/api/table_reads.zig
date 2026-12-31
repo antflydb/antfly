@@ -4298,7 +4298,7 @@ pub const ProvisionedTableReadSource = struct {
                     // No fresh owner remains for this statement. Surface
                     // readiness instead of cycling through the same voters.
                     try checkQueryDeadline(req);
-                    return if (last_retry == error.IndexRebuilding) error.IndexRebuilding else error.StorageReadTemporarilyUnavailable;
+                    return if (last_retry != null and last_retry.? == error.IndexRebuilding) error.IndexRebuilding else error.StorageReadTemporarilyUnavailable;
                 }
                 if (err == error.CatalogRoutingSnapshotTimeout or err == error.Timeout) {
                     try checkQueryDeadline(req);
