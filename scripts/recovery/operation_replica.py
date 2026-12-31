@@ -56,8 +56,8 @@ from .evidence import canonical_json_sha256 as digest, remaining_seconds, unique
 from .generations import current_generations, root_generation, scratch_identity
 from .key_dependency import EnvelopeDependency, archive_ciphers, valid_nonempty_pin
 from .native import check_backup_id, native_report
-from .operation_observer import Observer, plan_digest
-from .operations import Step, require
+from .operation_observer import SAMPLE_NS, Observer, plan_digest
+from .operations import ObservationUnavailable, Step, require
 from .replica_directories import table_directories
 
 _OBSERVER = Observer(
@@ -506,15 +506,16 @@ def serve_replica_observer(
 class _Fence:
     def __init__(self, pins):
         self.pins = pins
-        self.submission_verified_ms = None
+        self.submission = None
 
     def check(self):
         require(current_generations(self.pins), "replica inputs changed")
-        if self.submission_verified_ms is not None:
+        if self.submission is not None:
+            verified_ms, cutoff_ns = self.submission
+            if time.monotonic_ns() >= cutoff_ns:
+                raise ObservationUnavailable("expired restore admission")
             require(
-                0
-                <= time.time_ns() // 1_000_000 - self.submission_verified_ms
-                < _RETRY_WINDOW_MS,
+                0 <= time.time_ns() // 1_000_000 - verified_ms < _RETRY_WINDOW_MS,
                 "unsafe native admission retry",
             )
 
@@ -609,12 +610,13 @@ class StagedTableRestoreAdapter(ABC):
         )
         self.authority_fingerprints = (spec["observer_sha256"],)
 
-    def _sample(self, ctx, data):
+    def _sample(self, ctx, data, *, deadline=None):
         row = self.observer.sample(
             self,
             ctx,
             observe=self.observe,
             approved=self.approved,
+            deadline=deadline,
             restore_position=(data.get("job_id"), data.get("cursor")),
         )
         require(
@@ -696,7 +698,7 @@ class StagedTableRestoreAdapter(ABC):
             self.seen = None
             self.guard = None
 
-    def _cli(self, ctx, *args, read_only):
+    def _cli(self, ctx, *args, read_only, before_spawn=None):
         ctx.check()
         try:
             value = native_report(
@@ -712,6 +714,7 @@ class StagedTableRestoreAdapter(ABC):
                 memory_bytes=ctx.memory_bytes,
                 deadline=ctx.deadline,
                 read_check=ctx.check if read_only else None,
+                before_spawn=before_spawn,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("replica command expired") from None
@@ -1016,7 +1019,8 @@ class StagedTableRestoreAdapter(ABC):
             # cursor. Restart at the head after a possible lost submission.
             # A failed read alone still retries its exact bounded page.
             data.pop("cursor", None)
-        row = self._sample(ctx, data)
+        cutoff = min(int(ctx.deadline * 1e9), time.monotonic_ns() + SAMPLE_NS)
+        row = self._sample(ctx, data, deadline=cutoff)
         job = row["job"]
         data.update(catalog=row["catalog"], polls=data.get("polls", 0) + 1)
         if job is None:
@@ -1034,13 +1038,17 @@ class StagedTableRestoreAdapter(ABC):
                 voter._id(owner) and self._can_submit(row),
                 "unsafe native admission retry",
             )
-            # Charge the dispatch sync to the native idempotency window.
-            # Once a job is found, read-only reconciliation needs no POST.
-            self.guard.submission_verified_ms = data["verified_ms"]
-            try:
-                ctx.before_dispatch()
-            finally:
-                self.guard.submission_verified_ms = None
+
+            def before_submit():
+                # Keep the exact observation and the native idempotency
+                # window live through scratch setup and the dispatch sync.
+                # Neither shortens the worker's deadline once it starts.
+                self.guard.submission = data["verified_ms"], cutoff
+                try:
+                    ctx.before_dispatch()
+                finally:
+                    self.guard.submission = None
+
             # The server compares the explicit digest at admission and during
             # recovery. Replaying this exact key can only resume that request.
             reply = self._cli(
@@ -1061,6 +1069,7 @@ class StagedTableRestoreAdapter(ABC):
                 "--url",
                 self.dest["owners"][owner - 1],
                 read_only=False,
+                before_spawn=before_submit,
             )
             job = _public_job(reply)
             row["ready"] = None

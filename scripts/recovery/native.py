@@ -65,6 +65,7 @@ def _bounded_report(
     input=None,
     check=False,
     read_check=None,
+    before_spawn=None,
     report_limit=None,
     **options,
 ):
@@ -124,6 +125,12 @@ def _bounded_report(
     def dispatch():
         operation_control.check_interrupted()
         poll_timeout()  # A revoked or expired request cannot dispatch.
+        if before_spawn is not None:
+            # The scratch probe or a durable dispatch record can consume a
+            # short admission lease. Check it only before the writer starts.
+            before_spawn()
+            operation_control.check_interrupted()
+            remaining()
         return subprocess.Popen(command, bufsize=0, **options)
 
     with (
@@ -186,6 +193,7 @@ def run_command(
     timeout=None,
     memory_bytes=None,
     read_check=None,
+    before_spawn=None,
     report_limit=None,
     **options,
 ):
@@ -219,12 +227,18 @@ def run_command(
         timeout = left if timeout is None else min(timeout, left)
     try:
         if memory_bytes is None:
-            if read_check is not None or report_limit is not None:
+            if (
+                read_check is not None
+                or before_spawn is not None
+                or report_limit is not None
+            ):
                 raise ValueError("controlled native reports require a memory budget")
             result = subprocess.run(command, timeout=timeout, **options)
         else:
             if read_check is not None:
                 options["read_check"] = read_check
+            if before_spawn is not None:
+                options["before_spawn"] = before_spawn
             if report_limit is not None:
                 options["report_limit"] = report_limit
             result = _bounded_report(
@@ -259,6 +273,7 @@ def native_report(
     deadline=None,
     memory_bytes=None,
     read_check=None,
+    before_spawn=None,
 ):
     env = None
     if scratch is not None and (timeout is None or timeout > 0):
@@ -278,6 +293,7 @@ def native_report(
         deadline=deadline,
         memory_bytes=memory_bytes,
         read_check=read_check,
+        before_spawn=before_spawn,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
         env=env,

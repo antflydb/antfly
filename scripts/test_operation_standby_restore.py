@@ -250,6 +250,13 @@ def test_preseed_restores_lost_submission_after_pagination(case, operation):
     replicated.check_lost_reply_after_pagination(case)
 
 
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+def test_preseed_rechecks_setup_authority_after_dispatch_sync(
+    case, monkeypatch, operation
+):
+    replicated.check_expired_admission(case, monkeypatch, operation)
+
+
 def test_primary_budget_checked_before_claim(case):
     replicated.check_staging_limits(case)
 
