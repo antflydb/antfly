@@ -1542,7 +1542,7 @@ pub const Owned = struct {
     seal_body: ?[]u8 = null,
     // A validated control can lose its admission epoch while queued in Raft.
     // Only deterministic fence decisions may advance the no-effect checkpoint.
-    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection) = null,
+    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection || error{UniqueConstraintViolation}) = null,
     topology_body: ?[]u8 = null,
     owner_control_body: ?[]u8 = null,
     permits_history_drain: bool = false,
@@ -1567,6 +1567,17 @@ pub const Owned = struct {
     rows: ?*batch.OwnedBatchRequest,
 
     const trace_enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+
+    /// Only the storage owner's recorded refusal can complete this slot.
+    /// A raw storage error still needs application or recovery.
+    pub fn acceptPrepareRejection(self: *Owned, err: anyerror) bool {
+        if (self.participant_effect != .frozen_prepare or self.registry) return false;
+        self.control_rejection = switch (err) {
+            error.TimelineUniqueConstraintViolation => error.UniqueConstraintViolation,
+            else => visibility.Rejection.recordedPolicyFailure(err) orelse return false,
+        };
+        return true;
+    }
 
     pub fn applyDescriptor(self: *const Owned, route: Descriptor) Descriptor {
         return self.catalog.project(route);
@@ -3491,6 +3502,10 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
             try operation.prepared_v1.?.restore(&intent);
             try std.testing.expectEqualDeep(insert.predicates, intent.predicates);
             try checkPrepareRejection(a, target, probe, &decoded.stamp, decoded.participant_body.?);
+            try std.testing.expect(!decoded.acceptPrepareRejection(error.UniqueConstraintViolation));
+            try std.testing.expect(decoded.control_rejection == null);
+            try std.testing.expect(decoded.acceptPrepareRejection(error.TimelineUniqueConstraintViolation));
+            try std.testing.expectEqual(error.UniqueConstraintViolation, decoded.control_rejection.?);
             try std.testing.expectEqualStrings(insert.row_policy_principal_proof, intent.row_policy_principal_proof);
         }
         for ([_]local.storage_db_types.TransactionVersionPredicate{
