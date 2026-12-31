@@ -6232,9 +6232,10 @@ pub const CudaCompute = struct {
     };
 
     /// Caller holds the session execution lock for the entire scope.
+    /// The repeat kernels are portable CUDA C (warp shuffles only) in the
+    /// bundled image; their presence, not the device generation, admits them.
     pub fn beginAttentionMatchRepeat(self: *CudaCompute, split: bool, max_queries: usize) !AttentionMatchRepeatScope {
-        if (self.ctx.info.compute_major != 8 or self.ctx.info.compute_minor != 9 or
-            self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active or
+        if (self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active or
             self.kernels.attention_match_repeat or self.kernels.gqa_repeat_hd256 == null or
             self.kernels.gqa_repeat_hd512 == null) return error.UnsupportedCompactionQueryRoute;
         var scratch = buffer_mod.DeviceBuffer{};
