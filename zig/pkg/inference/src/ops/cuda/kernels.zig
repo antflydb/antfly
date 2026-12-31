@@ -2308,6 +2308,9 @@ pub const KernelModule = struct {
     gqa_attention_decode_turboquant_wide_f32: driver_mod.CUfunction = null,
     /// The decode attention every backend shares (lib/tile/src/decode_attention.zig).
     decode_attention_f16_partial: driver_mod.CUfunction = null,
+    /// The partial pass with several query heads a block (`group_heads`
+    /// above 1); its combine is the one-head kernel's.
+    decode_attention_f16_grouped_partial: driver_mod.CUfunction = null,
     /// Tests only: the shared decode attention's heads per block in place
     /// of `sharedDecodeGroupHeads`.
     shared_decode_group_heads: ?usize = null,
@@ -10123,8 +10126,8 @@ pub const KernelModule = struct {
     pub const shared_decode_chunk_keys: usize = 128;
     pub const shared_decode_max_chunks: usize = 1024;
     pub const shared_decode_threads: c_uint = 256;
-    /// The CUDA lowering's `max_group_heads` and `max_group_floats`
-    /// (`tile/families/native.zig`, attention.decode_shared_cuda).
+    /// The grouped lowering's `max_group_heads` and `max_group_floats`
+    /// (`tile/families/native.zig`, attention.decode_shared_grouped_cuda).
     pub const shared_decode_max_group_heads: usize = 4;
     pub const shared_decode_max_group_floats: usize = 1024;
 
@@ -10177,7 +10180,6 @@ pub const KernelModule = struct {
     }
 
     fn launchSharedDecode(self: *KernelModule, ctx: *context_mod.CudaContext, r: *const GqaAttentionRequest) driver_mod.Error!bool {
-        const partial = self.decode_attention_f16_partial orelse return false;
         const combine = self.decode_attention_f16_combine orelse return false;
         if (r.shared_scratch.ptr == 0 and r.q_seq_len == 1) noteSharedDecodeDecline("no shared scratch", r);
         if (r.shared_scratch.ptr == 0 or r.batch != 1 or r.q_seq_len != 1 or r.format != 2 or r.value_format != 2 or
@@ -10221,6 +10223,7 @@ pub const KernelModule = struct {
             .group_heads = try toU32(self.shared_decode_group_heads orelse sharedDecodeGroupHeads(r.num_heads, r.num_kv_heads, r.head_dim)),
         };
         if (params.group_heads == 0 or (r.num_heads / r.num_kv_heads) % params.group_heads != 0 or params.group_heads * r.head_dim > shared_decode_max_group_floats) return false;
+        const partial = (if (params.group_heads > 1) self.decode_attention_f16_grouped_partial else self.decode_attention_f16_partial) orelse return false;
         var q = r.q.ptr;
         var k = r.k.ptr;
         var v = r.v.ptr;
@@ -21944,6 +21947,7 @@ test "CUDA shared decode attention gives one result for every head grouping and 
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     if (module.decode_attention_f16_partial == null or module.decode_attention_f16_combine == null) return error.SkipZigTest;
+    try std.testing.expect(module.decode_attention_f16_grouped_partial != null);
     try std.testing.expectEqual(@as(usize, 4), KernelModule.sharedDecodeGroupHeads(16, 4, 256));
     try std.testing.expectEqual(@as(usize, 4), KernelModule.sharedDecodeGroupHeads(16, 2, 256));
     try std.testing.expectEqual(@as(usize, 2), KernelModule.sharedDecodeGroupHeads(8, 1, 512));
