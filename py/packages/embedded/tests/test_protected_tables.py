@@ -1518,6 +1518,31 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
             (projection + "ORDER BY a._id DESC", ordered[::-1]),
             (projection + "ORDER BY 1 DESC LIMIT 2 OFFSET 1", ordered[::-1][1:3]),
             (projection + "ORDER BY n, a._id", ordered[2:] + ordered[:2]),
+            # The compiler adds a projection for OFFSET, even for OFFSET 0.
+            # Preserve explicit private expressions, aliases and ordinals.
+            (projection + "WHERE a._id='b' OFFSET 0", [["b", "2"]]),
+            (projection + "ORDER BY a._id OFFSET 2", ordered[2:]),
+            (
+                "SELECT (SELECT count(*) FROM reports b WHERE b.notes=a.notes) AS n,"
+                "a._id,octet_length(a.notes) FROM reports a ORDER BY a._id DESC LIMIT 2 OFFSET 1",
+                [["1", "c", "3"], ["2", "b", "2"]],
+            ),
+            (
+                "SELECT a._id,(SELECT count(*) FROM reports b WHERE a.notes=b.notes),"
+                "(SELECT count(*) FROM reports c WHERE c.notes=a.notes) "
+                "FROM reports a ORDER BY a._id DESC LIMIT 2 OFFSET 1",
+                [["c", "1", "1"], ["b", "2", "2"]],
+            ),
+            (
+                "(SELECT _id,octet_length(notes) AS n FROM reports) ORDER BY _id LIMIT 1 OFFSET 1",
+                [["b", "2"]],
+            ),
+            ("(" + projection + ") ORDER BY _id LIMIT 2 OFFSET 1", ordered[1:3]),
+            (
+                # The outer user-written wildcard still omits private columns.
+                "SELECT * FROM (" + projection + "ORDER BY a._id LIMIT 2 OFFSET 1) AS d ORDER BY _id",
+                [["b"], ["c"]],
+            ),
             ("WITH d AS (SELECT DISTINCT notes FROM reports) SELECT count(*) FROM d", [["3"]]),
             (
                 "SELECT a._id FROM reports a WHERE EXISTS "

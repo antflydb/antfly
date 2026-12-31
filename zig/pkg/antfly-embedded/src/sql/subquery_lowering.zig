@@ -1338,9 +1338,11 @@ pub fn lowerWithPreparedScope(alloc: Allocator, statement: ast.Select, prepared_
         source.* = .{ .derived = .{ .query = projected, .alias = "$offset_output" } };
         return .{
             .source = source,
+            .forward_bound_outputs = true,
             .limit = statement.limit,
             .offset = statement.offset,
             .scalar_cardinality_limit = statement.scalar_cardinality_limit,
+            .required_output_columns = statement.required_output_columns,
         };
     }
     var builder: Builder = .{ .alloc = alloc, .source = undefined, .prepared_scope = prepared_scope };
@@ -1438,6 +1440,7 @@ pub fn lowerWithPreparedScope(alloc: Allocator, statement: ast.Select, prepared_
         projected.* = result;
         return .{
             .source = try builder.relation(.{ .derived = .{ .query = projected, .alias = "$sorted_offset_output" } }),
+            .forward_bound_outputs = true,
             .limit = statement.limit,
             .offset = statement.offset,
             .scalar_cardinality_limit = statement.scalar_cardinality_limit,

@@ -5756,7 +5756,7 @@ const Parser = struct {
             query.* = nested.select;
             const source = try self.alloc.create(ast.Relation);
             source.* = .{ .derived = .{ .query = query, .alias = "$parenthesized" } };
-            return .{ .select = try self.selectFinish(.{ .source = source }) };
+            return .{ .select = try self.selectFinish(.{ .source = source, .forward_bound_outputs = true }) };
         }
         if (self.keyword(.match)) return .{ .select = try self.graphMatch() };
         if (self.keyword(.select)) {

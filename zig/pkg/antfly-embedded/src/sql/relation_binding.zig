@@ -1353,23 +1353,25 @@ const Builder = struct {
     }
     fn lower(self: *Builder, source: *const Node, statement: ast.Select) !ast.Select {
         const requested = if (statement.columns.len == 0 and !statement.count_all) &[_]ast.Projection{.{ .wildcard = true }} else statement.columns;
-        // Set and VALUES envelopes forward the explicit arm results. This
-        // implicit projection is not an author-written star on a new scope.
-        const expanded = if (statement.columns.len == 0 and (statement.set_operation != null or statement.values_arms.len != 0)) forward: {
-            // A lateral child can also see enclosing inputs. They are
-            // available to expressions in either arm, never implicit outputs
-            // of the set. Preserve the actual input ordinals, including
-            // protected values explicitly selected by an arm.
+        // Set, VALUES and pagination envelopes forward already bound results.
+        // Applying wildcard policy again would silently drop explicitly
+        // selected private values. Keep ordinal references (including duplicate
+        // labels) on the normal referenceColumn authorization path below.
+        const expanded = if (statement.columns.len == 0 and (statement.forward_bound_outputs or statement.set_operation != null or statement.values_arms.len != 0)) forward: {
             const all = try self.alloc.alloc(ast.Projection, source.columns.len);
             var count: usize = 0;
             for (source.columns, 0..) |column, index| {
-                if (column.outer_level != 0) continue;
+                // Lateral captures and hidden ORDER BY producers are inputs,
+                // never outputs of the wrapped query.
+                if (column.outer_level != 0 or (statement.forward_bound_outputs and !column.visible)) continue;
                 all[count] = .{ .bound_column = index, .alias = column.name };
                 count += 1;
             }
+            if (statement.forward_bound_outputs and count == 0) return error.UndefinedColumn;
             break :forward all[0..count];
         } else try expandWildcards(self.alloc, source.columns, requested, null);
         var result = statement;
+        result.forward_bound_outputs = false;
         result.source = null;
         result.ctes = &.{};
         result.set_operation = null;

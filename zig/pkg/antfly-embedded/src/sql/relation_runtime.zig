@@ -5363,6 +5363,7 @@ test "SQL managed hash join preserves selected row order across private scalar p
         var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = page });
         defer result.deinit();
         const expected = [_][2][]const u8{ .{ "2", "0" }, .{ "1", "2" }, .{ "0", "2" } };
+        try std.testing.expectEqual(3, result.output.columns.len);
         try std.testing.expectEqual(expected.len, result.output.rows.len);
         for (result.output.rows, expected) |row, pair| {
             try std.testing.expectEqual(3, row.len);
@@ -5370,6 +5371,29 @@ test "SQL managed hash join preserves selected row order across private scalar p
             try std.testing.expectEqualStrings(pair[1], row[1].string);
             try std.testing.expectEqualStrings(pair[1], row[2].string);
         }
+    }
+}
+
+test "SQL managed hash join pagination forwards bound outputs without widening user wildcards" {
+    const a = std.testing.allocator;
+    const Case = struct { sql: []const u8, width: usize };
+    for ([_]Case{
+        .{ .sql = "SELECT x.v, (SELECT COUNT(*) FROM reports a WHERE a.k=x.k) AS n FROM reports x LIMIT 1 OFFSET 1", .width = 2 },
+        .{ .sql = "(SELECT x.v,x.k FROM reports x) ORDER BY 1 DESC LIMIT 1 OFFSET 2", .width = 2 },
+        // The child owns wildcard expansion. Neither a wrapper nor a name
+        // matching a generated alias grants access to private wildcard fields.
+        .{ .sql = "(SELECT d.* FROM (SELECT x.v,x.k FROM reports x) d) ORDER BY 1 DESC LIMIT 1 OFFSET 2", .width = 1 },
+        .{ .sql = "SELECT * FROM (SELECT x.v,x.k FROM reports x) \"$offset_output\" ORDER BY 1 DESC LIMIT 1 OFFSET 2", .width = 1 },
+    }) |case| {
+        errdefer std.debug.print("managed pagination case {s}\n", .{case.sql});
+        var fixture: MixedJoinFixture = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 1 });
+        defer result.deinit();
+        try std.testing.expectEqual(case.width, result.output.columns.len);
+        try std.testing.expectEqual(1, result.output.rows.len);
+        try std.testing.expectEqual(case.width, result.output.rows[0].len);
     }
 }
 
