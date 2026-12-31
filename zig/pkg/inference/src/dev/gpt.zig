@@ -18,6 +18,7 @@
 //! lease and load options), with the model's chat template unless `--raw`.
 //! `--repeat N` runs the command N times. `--image`, `--audio` and `--video`
 //! PATH attach media to the prompt.
+//! `--prefill-chunk-size N` caps prompt chunks at N rows.
 //! Speculative decoding takes `--draft-model <dir>` (`--speculative-k N`,
 //! `--speculation-policy auto|force|off`, and the measurement flags
 //! `--speculation-plain-first` and `--speculation-unpipelined`).
@@ -37,6 +38,8 @@ const Options = struct {
     speculation_plain_first: bool = false,
     speculation_unpipelined: bool = false,
     ignore_eos: bool = false,
+    /// `--prefill-chunk-size N`: prompt chunks of at most N rows.
+    prefill_chunk_size: ?[]const u8 = null,
     print_token_ids: bool = false,
     print_prompt_token_ids: bool = false,
     /// `--image`, `--audio` and `--video` flags with their paths, in order.
@@ -68,6 +71,11 @@ const Options = struct {
                 result.media[result.media_count] = arg;
                 result.media[result.media_count + 1] = args[i];
                 result.media_count += 2;
+            } else if (std.mem.eql(u8, arg, "--prefill-chunk-size")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgument;
+                _ = try std.fmt.parseInt(usize, args[i], 10);
+                result.prefill_chunk_size = args[i];
             } else if (std.mem.eql(u8, arg, "--prompt-file") or std.mem.eql(u8, arg, "--draft-model") or
                 std.mem.eql(u8, arg, "--speculative-k") or std.mem.eql(u8, arg, "--speculation-policy"))
             {
@@ -136,6 +144,7 @@ fn servedArguments(
     try argv.appendSlice(allocator, &.{ "--print-timing", "--print-finish-reason", "--print-token-count" });
     if (common.raw) try argv.append(allocator, "--no-chat-template");
     if (opts.ignore_eos) try argv.append(allocator, "--ignore-eos");
+    if (opts.prefill_chunk_size) |rows| try argv.appendSlice(allocator, &.{ "--prefill-chunk-size", rows });
     if (opts.print_token_ids) try argv.append(allocator, "--print-token-ids");
     if (opts.print_prompt_token_ids) try argv.append(allocator, "--print-prompt-token-ids");
     if (opts.draft_model) |draft| {

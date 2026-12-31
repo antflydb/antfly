@@ -259,6 +259,11 @@ pub const BackendTraits = struct {
     /// `cache_attention_visible_spans`) and `cacheAttention` take paged views
     /// of several rows.
     planned_prefill: bool = false,
+    /// Qwen 3.5 prompt chunks also run planned (`plannedPrefillChunk` with
+    /// the recurrent slot pair). Needs `planned_prefill`. Off until a
+    /// backend's planned chunks are measured no slower than its eager ones;
+    /// `ANTFLY_GPT_PLAIN_KV=1` turns them on for a measurement arm.
+    planned_recurrent_prefill: bool = false,
     /// A planned decode reserves paged KV ahead of the live length, to the
     /// next multiple of this many tokens: device KV then grows once per
     /// multiple instead of once per page, and a step's recording

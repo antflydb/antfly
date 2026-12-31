@@ -16551,11 +16551,10 @@ fn dispatchAndCheckQuantWorkers(
 // No proxy/context/record storage on the disabled path. The original pool and
 // context-error tail remain shared, preserving cancellation/error precedence.
 fn dispatchAndCheckQuantWorkersBody(io: ?std.Io, jobs: []const linalg.pool.Job, contexts: anytype) !void {
-    if (io) |runtime_io| {
-        try linalg.pool.dispatchJobsIo(runtime_io, jobs);
-    } else {
-        linalg.pool.dispatchJobs(jobs);
-    }
+    // Quantized projection workers are short leaf jobs: the spinning pool
+    // hands them over in microseconds, where an Io group's parked workers
+    // wake after the one-row projection would have finished on one core.
+    try linalg.pool.dispatchKernelJobs(io, jobs);
     for (contexts) |ctx| {
         if (ctx.err) |err| return err;
     }
@@ -16584,7 +16583,7 @@ noinline fn observeQuantWorkerBatch(io: ?std.Io, jobs: []const linalg.pool.Job, 
         slots[index] = .{ .original = job };
         forwarded[index] = .{ .fn_ptr = QuantWorkerObservationSlot.run, .ctx = @ptrCast(&slots[index]) };
     }
-    // Body returns only after dispatchJobsIo's existing cancellation drain.
+    // Body returns only after the dispatch drained every job.
     // Read private worker/context values then publish on the submitting thread;
     // no observer TLS/callback/clock/allocator runs in the original workers.
     defer for (slots[0..jobs.len], contexts) |slot, ctx| {
@@ -16717,8 +16716,12 @@ fn chooseQuantLinearParallelPlan(
 
 // A single decoder row can still contain millions of independent weights.
 // The ordinary work threshold and worker budget decide whether to split it.
+/// One-row Q4_K/Q6_K projections split their columns over workers on
+/// panel boundaries, so each column sums as the serial path does. Every
+/// ARM host: on macOS the Gemma 4 E2B Q6_K head ran on one core (16% of a
+/// decode step's main-thread time at 1k tokens, M4 Max).
 fn singleRowPackedKColumns(known: ?gguf_tensor_types.KnownTensorType, in_dim: usize, out_dim: usize) bool {
-    return builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 and
+    return builtin.cpu.arch == .aarch64 and
         (known == .Q4_K or known == .Q6_K) and in_dim >= 1024 and out_dim >= 1024;
 }
 
@@ -17752,6 +17755,11 @@ fn processKPreparedRowPair(
     }
 }
 
+/// F32-activation Q4_K/Q5_K panel projection. Several rows split into
+/// contiguous row ranges on the kernel pool; each range starts on an even
+/// row, so the rows pair (two-row tiles) as in one serial pass and every
+/// value is the serial one. (Qwen3 0.6B Q4_K_M prefill ran these on one
+/// core: 40% of its main-thread time at 1k tokens, M4 Max.)
 fn linearNoBiasQ4Q5KPreparedPanel(
     input: []const f32,
     prepared_blocks: []const u8,
@@ -17767,6 +17775,54 @@ fn linearNoBiasQ4Q5KPreparedPanel(
     const prepared_row_stride = row_blocks * prepared_q4_k_block_bytes;
     if (prepared_blocks.len != out_dim * prepared_row_stride) return error.InvalidQuantizedDataSize;
     if (panel_blocks.len != preparedKPanelByteSize(out_dim, row_blocks)) return error.InvalidQuantizedDataSize;
+    if (input.len < rows * in_dim or output.len < rows * out_dim) return error.InvalidQuantizedLinearShape;
+    const pairs = rows / 2;
+    const work = std.math.mul(usize, std.math.mul(usize, rows, out_dim) catch 0, row_blocks) catch 0;
+    const workers = if (quantParallelEnabled() and pairs >= 2 and work >= 2 * quantParallelMinWorkUnitsPerWorker())
+        @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), pairs)
+    else
+        1;
+    if (workers <= 1) return linearQ4Q5KPreparedPanelRows(input, prepared_blocks, panel_blocks, output, rows, in_dim, out_dim);
+    const Range = struct {
+        input: []const f32,
+        prepared_blocks: []const u8,
+        panel_blocks: []const u8,
+        output: []f32,
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+        err: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            linearQ4Q5KPreparedPanelRows(self.input, self.prepared_blocks, self.panel_blocks, self.output, self.rows, self.in_dim, self.out_dim) catch |err| {
+                self.err = err;
+            };
+        }
+    };
+    var ranges: [max_q4_k_parallel_workers]Range = undefined;
+    var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+    for (ranges[0..workers], jobs[0..workers], 0..) |*range, *job, i| {
+        // Even starts; the last range takes the odd row, if any.
+        const first = 2 * (i * pairs / workers);
+        const end = if (i + 1 == workers) rows else 2 * ((i + 1) * pairs / workers);
+        range.* = .{ .input = input[first * in_dim .. end * in_dim], .prepared_blocks = prepared_blocks, .panel_blocks = panel_blocks, .output = output[first * out_dim .. end * out_dim], .rows = end - first, .in_dim = in_dim, .out_dim = out_dim };
+        job.* = .{ .fn_ptr = Range.job, .ctx = range };
+    }
+    try dispatchAndCheckQuantWorkers(null, jobs[0..workers], ranges[0..workers]);
+}
+
+fn linearQ4Q5KPreparedPanelRows(
+    input: []const f32,
+    prepared_blocks: []const u8,
+    panel_blocks: []const u8,
+    output: []f32,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+) !void {
+    const values_per_block: usize = 256;
+    const row_blocks = in_dim / values_per_block;
+    const prepared_row_stride = row_blocks * prepared_q4_k_block_bytes;
 
     var r: usize = 0;
     while (r + 1 < rows) : (r += 2) {
@@ -18314,6 +18370,19 @@ fn TypedQuantWorker(comptime kind: gguf_tensor_types.KnownTensorType) type {
     };
 }
 
+/// The typed path dots each column on its own (no panels or tails), so any
+/// column split gives the serial values. Small one-row projections the
+/// shared plan leaves serial (under 512 columns or 16k work units: Gemma 4
+/// E2B's per-layer input gates and projections, 13% of a decode step's
+/// main-thread time at 1k tokens on an M4 Max) still split, at 32 columns
+/// and 8k work units per worker or more.
+fn typedColumnParallelPlan(shared: QuantLinearParallelPlan, rows: usize, out_dim: usize, row_blocks: usize) QuantLinearParallelPlan {
+    if (shared.worker_count > 1 or !quantParallelEnabled() or rows == 0 or rows > quant_col_parallel_max_rows) return shared;
+    const work = std.math.mul(usize, std.math.mul(usize, rows, out_dim) catch return shared, row_blocks) catch return shared;
+    const workers = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), @min(out_dim / 32, work / 8192));
+    return if (workers > 1) .{ .worker_count = workers } else shared;
+}
+
 fn linearNoBiasQuantizedTyped(
     comptime kind: gguf_tensor_types.KnownTensorType,
     io: ?std.Io,
@@ -18332,14 +18401,14 @@ fn linearNoBiasQuantizedTyped(
     const row_stride = row_blocks * block_size;
     if (weight_raw.len != out_dim * row_stride) return error.InvalidQuantizedDataSize;
 
-    const col_plan = chooseQuantLinearColumnParallelPlan(
+    const col_plan = typedColumnParallelPlan(chooseQuantLinearColumnParallelPlan(
         quantParallelEnabled(),
         quantParallelDispatchAvailable(io),
         rows,
         out_dim,
         row_blocks,
         quantParallelMaxWorkers(),
-    );
+    ), rows, out_dim, row_blocks);
     if (col_plan.worker_count > 1) {
         if (quantParallelDebugRequested()) {
             std.debug.print(
@@ -37917,23 +37986,23 @@ pub fn flashCausalAttentionHost(
     num_kv_heads: usize,
     head_dim: usize,
 ) ![]f32 {
-    return linalg.flashCausalAttentionHost(
-        allocator,
-        Q,
-        K,
-        V,
-        bias,
-        attn_or_mask,
-        sliding_window,
-        batch,
-        q_seq_len,
-        kv_seq_len,
-        query_position_offset,
-        kv_position_offset,
-        num_heads,
-        num_kv_heads,
-        head_dim,
-    );
+    // Query blocks spread over the spinning kernel pool, each on its own
+    // workspace with the serial schedule's arithmetic, so the output is the
+    // serial program's bit for bit (the Qwen3 reranker's attention was 799
+    // of 1,668 ms on one core, M4 Max).
+    const attention = linalg.attention;
+    const lanes = attention.flashCausalLanes(batch, q_seq_len, kv_seq_len, num_heads, head_dim);
+    const plan = try attention.FlashCausalWorkspace.init(q_seq_len, kv_seq_len, head_dim);
+    const output = try allocator.alloc(f32, try std.math.mul(usize, try std.math.mul(usize, batch, q_seq_len), try std.math.mul(usize, num_heads, head_dim)));
+    errdefer allocator.free(output);
+    // Each lane's slice starts on a 64-byte boundary.
+    const stride = std.mem.alignForward(usize, plan.floats, 16);
+    const scratch = try allocator.alignedAlloc(f32, .@"64", try std.math.mul(usize, stride, lanes));
+    defer allocator.free(scratch);
+    var workspaces: [attention.flash_causal_max_lanes][]align(64) f32 = undefined;
+    for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[lane * stride ..][0..plan.floats]);
+    try attention.flashCausalAttentionHostIntoParallel(null, Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces[0..lanes]);
+    return output;
 }
 
 fn allowsFutureAttention(attn_or_mask: ?[]const u8, total_sequence_len: usize, query_pos: usize, key_pos: usize) bool {
@@ -38169,7 +38238,11 @@ fn gqaPagedAttentionDirect(
     const sink_scores = try attentionSinkScores(attention.attention_sink, num_heads);
     const output = try self.allocator.alloc(f32, q_seq_len * H_q);
     errdefer self.allocator.free(output);
-    const prefer_tiled = self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
+    // Prompt chunks of 64 rows or more take the tiled flash schedule over
+    // the gathered pages: the per-key online softmax below reads every key
+    // once per query row (Qwen3 0.6B Q4_K_M prefill spent 35% of its
+    // main-thread time there at 1k tokens, M4 Max).
+    const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 64 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
     if (!tiled and attention.query_sequence_len == 1 and attention.kv_sequence_len >= 256 and self.io != null and
@@ -38211,7 +38284,10 @@ fn tryGqaTiledPagedPrefill(
     const width = try std.math.mul(usize, kv_heads, head_dim);
     const key_values = try std.math.mul(usize, keys, width);
     const packed_elements = try std.math.mul(usize, 2, key_values);
-    const max_scratch = 16 * 1024 * 1024;
+    // Gathered pages plus lane workspaces, reserved against the run budget:
+    // 64 MiB keeps a 16k-token Gemma 4 E2B or 8k-token Qwen3 0.6B chunk on
+    // the tiled schedule (16 MiB sent both to the per-key loop).
+    const max_scratch = 64 * 1024 * 1024;
     if (packed_elements > max_scratch / @sizeOf(f32)) return false;
     const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
     // The BF16 schedule admits only the full causal prefix. Offsets,
@@ -38223,9 +38299,18 @@ fn tryGqaTiledPagedPrefill(
         (try linalg.attention_bf16.scratchBytes(256, keys, self.io != null)) / @sizeOf(f32)
     else
         0;
-    const f32_elements = (try linalg.FlashCausalWorkspace.init(queries, keys, head_dim)).floats;
+    // The F32 schedule's query blocks run on lanes of the kernel pool, each
+    // with its own workspace (`flashCausalAttentionHostIntoParallelWithGemm`).
+    const lane_plan = try linalg.FlashCausalWorkspace.init(queries, keys, head_dim);
+    const lane_stride = std.mem.alignForward(usize, lane_plan.floats, 16);
+    const wanted_lanes = linalg.attention.flashCausalLanes(1, queries, keys, heads, head_dim);
+    // A budget too small for every lane's workspace takes one lane: the
+    // values are the same, only slower.
+    const f32_elements = if (wanted_lanes == 1) lane_plan.floats else try std.math.mul(usize, lane_stride, wanted_lanes);
+    const one_lane_elements = if (wanted_lanes > 1) lane_plan.floats else 0;
     var use_bf16 = false;
-    const scratch = for ([_]usize{ bf16_elements, f32_elements }, 0..) |workspace, index| {
+    var lanes: usize = wanted_lanes;
+    const scratch = for ([_]usize{ bf16_elements, f32_elements, one_lane_elements }, 0..) |workspace, index| {
         if (workspace == 0 or workspace > max_scratch / @sizeOf(f32) - workspace_offset) continue;
         const elements = workspace_offset + workspace;
         const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
@@ -38235,6 +38320,7 @@ fn tryGqaTiledPagedPrefill(
             continue;
         };
         use_bf16 = index == 0;
+        if (index == 2) lanes = 1;
         break memory;
     } else return false;
     defer if (self.run_budget) |budget| budget.releaseEstimate(NativeCompute.scratchEstimate(scratch.len * @sizeOf(f32)));
@@ -38259,7 +38345,9 @@ fn tryGqaTiledPagedPrefill(
         try linalg.attention_bf16.causalGrouped256(storage.allocator(), self.io, query, k, v, keys, heads, kv_heads, output);
         return true;
     }
-    try linalg.flashCausalAttentionHostIntoWithGemm(native.SegmentAttentionGemm, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, @alignCast(scratch[workspace_offset..]));
+    var workspaces: [linalg.attention.flash_causal_max_lanes][]align(64) f32 = undefined;
+    for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[workspace_offset + lane * lane_stride ..][0..lane_plan.floats]);
+    try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
     return true;
 }
 
@@ -38281,8 +38369,6 @@ fn gqaPagedAttentionDirectInto(
 ) !void {
     const q_seq_len = attention.query_sequence_len;
     const kv_seq_len = attention.kv_sequence_len;
-    const query_position_offset = attention.total_sequence_len - q_seq_len;
-    const kv_position_offset = attention.kv_position_offset;
     const H_q = num_heads * head_dim;
     const heads_per_group = num_heads / num_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
@@ -38294,40 +38380,99 @@ fn gqaPagedAttentionDirectInto(
         return gqaPagedDecodeReuseRows(pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, scale, output);
     }
 
-    for (0..num_heads) |h| {
-        const kv_h = h / heads_per_group;
-        for (0..q_seq_len) |qi| {
-            const q_ptr = Q[qi * H_q + h * head_dim ..].ptr;
-            const out_ptr = output[qi * H_q + h * head_dim ..].ptr;
-            var accumulator: PagedAttentionAccumulator = .{
-                .maximum = if (sink_scores) |scores| scores[h] else -std.math.inf(f32),
-                .sum = if (sink_scores != null) 1 else 0,
+    var heads = PagedAttentionHeads{ .pool = pool, .block_ids = block_ids, .layer_index = layer_index, .Q = Q, .bias = bias, .attention = attention, .num_heads = num_heads, .head_dim = head_dim, .heads_per_group = heads_per_group, .scale = scale, .sink_scores = sink_scores, .output = output };
+    // Heads are independent online softmaxes over the same keys, each
+    // writing only its own output columns, so splitting them over the
+    // kernel pool keeps every value. F32 pages are read in place; F16 and
+    // FP8 rows widen into the pool's one shared scratch row, so those stay
+    // on one thread. (Gemma 4 E2B decode at 1k tokens spent 36% of its
+    // main-thread time here, on one core, M4 Max.)
+    const work = std.math.mul(usize, std.math.mul(usize, num_heads, q_seq_len) catch 0, std.math.mul(usize, kv_seq_len, head_dim) catch 0) catch 0;
+    const workers = if (pool.config.dtype == .f32 and work >= 64 * 1024) @min(num_heads, @min(linalg.pool.cachedCpuCount(), linalg.pool.max_workers)) else 1;
+    if (workers <= 1) return heads.run(0, num_heads);
+    var ranges: [linalg.pool.max_workers]PagedAttentionHeads.Range = undefined;
+    var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+    for (ranges[0..workers], jobs[0..workers], 0..) |*range, *job, i| {
+        range.* = .{ .heads = &heads, .first = i * num_heads / workers, .end = (i + 1) * num_heads / workers };
+        job.* = .{ .fn_ptr = PagedAttentionHeads.Range.job, .ctx = range };
+    }
+    try linalg.pool.dispatchKernelJobs(null, jobs[0..workers]);
+    for (ranges[0..workers]) |range| if (range.failure) |err| return err;
+}
+
+/// The per-head online softmax of `gqaPagedAttentionDirectInto`'s general
+/// route, over a range of query heads.
+const PagedAttentionHeads = struct {
+    pool: *runtime.kv.storage.KvStorage,
+    block_ids: []const runtime.kv.block.KvBlockId,
+    layer_index: usize,
+    Q: []const f32,
+    bias: ?[]const f32,
+    attention: AttentionContext,
+    num_heads: usize,
+    head_dim: usize,
+    heads_per_group: usize,
+    scale: f32,
+    sink_scores: ?[]const f32,
+    output: []f32,
+
+    const Range = struct {
+        heads: *const PagedAttentionHeads,
+        first: usize,
+        end: usize,
+        failure: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *Range = @ptrCast(@alignCast(raw));
+            self.heads.run(self.first, self.end) catch |err| {
+                self.failure = err;
             };
-            const query_pos = query_position_offset + qi;
+        }
+    };
 
-            const span = CausalWindow.keySpan(query_pos, query_pos, kv_position_offset, kv_seq_len, attention.sliding_window, attention.attn_or_mask != null);
-            for (span.begin..span.end) |token_idx| {
-                const key_pos = kv_position_offset + token_idx;
-                if (key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) continue;
-                const block_idx = token_idx / pool.config.page_size_tokens;
-                const token_offset = token_idx % pool.config.page_size_tokens;
-                if (block_idx >= block_ids.len) return error.InvalidPagedKvState;
-                const block_id = block_ids[block_idx];
-                const row = try pool.readToken(block_id, layer_index, token_offset);
-                const k_ptr = row.k[kv_h * head_dim ..].ptr;
-                const v_ptr = row.v[kv_h * head_dim ..].ptr;
+    fn run(self: *const PagedAttentionHeads, first_head: usize, end_head: usize) !void {
+        const pool = self.pool;
+        const attention = self.attention;
+        const head_dim = self.head_dim;
+        const q_seq_len = attention.query_sequence_len;
+        const kv_seq_len = attention.kv_sequence_len;
+        const query_position_offset = attention.total_sequence_len - q_seq_len;
+        const kv_position_offset = attention.kv_position_offset;
+        const H_q = self.num_heads * head_dim;
+        for (first_head..end_head) |h| {
+            const kv_h = h / self.heads_per_group;
+            for (0..q_seq_len) |qi| {
+                const q_ptr = self.Q[qi * H_q + h * head_dim ..].ptr;
+                const out_ptr = self.output[qi * H_q + h * head_dim ..].ptr;
+                var accumulator: PagedAttentionAccumulator = .{
+                    .maximum = if (self.sink_scores) |scores| scores[h] else -std.math.inf(f32),
+                    .sum = if (self.sink_scores != null) 1 else 0,
+                };
+                const query_pos = query_position_offset + qi;
 
-                var score = linalg.dot(q_ptr[0..head_dim], k_ptr[0..head_dim]) * scale;
-                if (bias) |bias_data| {
-                    score += bias_data[h * q_seq_len * kv_seq_len + qi * kv_seq_len + key_pos];
+                const span = CausalWindow.keySpan(query_pos, query_pos, kv_position_offset, kv_seq_len, attention.sliding_window, attention.attn_or_mask != null);
+                for (span.begin..span.end) |token_idx| {
+                    const key_pos = kv_position_offset + token_idx;
+                    if (key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) continue;
+                    const block_idx = token_idx / pool.config.page_size_tokens;
+                    const token_offset = token_idx % pool.config.page_size_tokens;
+                    if (block_idx >= self.block_ids.len) return error.InvalidPagedKvState;
+                    const block_id = self.block_ids[block_idx];
+                    const row = try pool.readToken(block_id, self.layer_index, token_offset);
+                    const k_ptr = row.k[kv_h * head_dim ..].ptr;
+                    const v_ptr = row.v[kv_h * head_dim ..].ptr;
+
+                    var score = linalg.dot(q_ptr[0..head_dim], k_ptr[0..head_dim]) * self.scale;
+                    if (self.bias) |bias_data| {
+                        score += bias_data[h * q_seq_len * kv_seq_len + qi * kv_seq_len + key_pos];
+                    }
+
+                    accumulator.add(score, v_ptr[0..head_dim], out_ptr[0..head_dim]);
                 }
-
-                accumulator.add(score, v_ptr[0..head_dim], out_ptr[0..head_dim]);
+                accumulator.normalize(out_ptr[0..head_dim]);
             }
-            accumulator.normalize(out_ptr[0..head_dim]);
         }
     }
-}
+};
 
 const PagedAttentionAccumulator = struct {
     maximum: f32 = -std.math.inf(f32),

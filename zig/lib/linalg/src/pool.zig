@@ -22,6 +22,12 @@ const builtin = @import("builtin");
 
 pub const max_workers: usize = 8;
 pub const supports_sync_parallelism = !builtin.single_threaded and builtin.os.tag == .linux;
+/// The spinning kernel pool (`dispatchKernelJobs`) runs on Linux and on
+/// macOS: it needs only threads, atomics and futexes. Without it a macOS
+/// kernel batch went through the caller's Io group, whose parked workers
+/// woke too late for one-row projections (Gemma 4 E2B decode on an M4 Max
+/// kept about 1.2 cores busy), or ran serially without an Io.
+pub const supports_spin_pool = !builtin.single_threaded and (builtin.os.tag == .linux or builtin.os.tag.isDarwin());
 pub const Job = struct {
     fn_ptr: *const fn (*anyopaque) void,
     ctx: *anyopaque,
@@ -232,7 +238,7 @@ fn spinWindowNs() u64 {
 /// The process-lifetime spinning pool, started on first use. Null when
 /// disabled, unsupported, or a single CPU leaves no helper to run.
 fn spinPool() ?*SpinPool {
-    if (comptime !supports_sync_parallelism) return null;
+    if (comptime !supports_spin_pool) return null;
     switch (spin_state.load(.acquire)) {
         1 => return &spin_storage,
         2 => return null,
@@ -264,7 +270,7 @@ fn spinPool() ?*SpinPool {
 /// the spinning pool when it is free, otherwise the caller's Io or the Sync
 /// pool. An Io caller still observes cancellation once the jobs complete.
 pub fn dispatchKernelJobs(io: ?std.Io, jobs: []const Job) std.Io.Cancelable!void {
-    if (comptime supports_sync_parallelism) {
+    if (comptime supports_spin_pool) {
         if (jobs.len > 1) if (spinPool()) |spin| if (spin.dispatch(jobs)) {
             if (io) |active| try active.checkCancel();
             return;
@@ -435,7 +441,7 @@ test "Sync pool completes inline while its only worker is occupied" {
 }
 
 test "spinning pool runs every job once across bursts, parks, and busy fallbacks" {
-    if (comptime !supports_sync_parallelism) return error.SkipZigTest;
+    if (comptime !supports_spin_pool) return error.SkipZigTest;
     var counter: std.atomic.Value(u32) = .init(0);
     var contexts: [4]TestCtx = .{
         .{ .counter = &counter, .contribution = 1 },

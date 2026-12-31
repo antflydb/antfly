@@ -43151,6 +43151,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub const gatedDeltaSideWeight = gated_delta_core.gatedDeltaSideWeight;
     pub const gatedDeltaLinearCore = gated_delta_core.gatedDeltaLinearCore;
     pub const recurrentStateViews = gated_delta_core.stateViews;
+    pub const ensureRecurrentState = gated_delta_core.ensureState;
     pub const QwenWorkspaceMetadata = qwen3_family.QwenWorkspaceMetadata;
     const executeQwen3DensePrefillFrame = qwen3_family.executeQwen3DensePrefillFrame;
 } else struct {

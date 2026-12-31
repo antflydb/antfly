@@ -883,12 +883,14 @@ pub fn qwen35PlainStepServes(config: *const Config) bool {
 }
 
 /// Each recurrent layer's state (a Gated DeltaNet layer's conv history and
-/// recurrent matrix) in two slots, for a sequence's planned steps: the step at position `p` reads
-/// slot `p % 2` and writes the other. A step run again (a declined or
-/// retried frame, a dropped step ahead) reads the same input, so it gives
-/// the same state; a plan records one step per parity, each with fixed
-/// operands. The slots start as copies of the sequence's eager state, and
-/// `writeBack` returns the committed state to it.
+/// recurrent matrix) in two slots, for a sequence's planned steps and prompt
+/// chunks: the forward over rows `[start, end)` reads slot `slot(start)` and
+/// writes the other, and its state counts only once `commit` runs after the
+/// plan's frame ended. A forward run again (a declined or retried frame, a
+/// dropped step ahead) reads the same input, so it gives the same state; a
+/// plan records one forward per slot, each with fixed operands. The slots
+/// start as copies of the sequence's eager state (zeros for a sequence with
+/// no state yet), and `writeBack` returns the committed state to it.
 pub const PlainRecurrentState = struct {
     const CopyFrame = @import("../execution/submission.zig").Scope;
 
@@ -896,12 +898,36 @@ pub const PlainRecurrentState = struct {
     cache: *RecurrentStateCache,
     conv: [][2]?CT,
     recurrent: [][2]?CT,
-    /// Positions whose state the slots hold: `committed % 2` is the state
-    /// after the last accepted step.
+    /// Rows whose state the slots hold: `slot(committed)` holds the state
+    /// after the last accepted forward.
     committed: usize,
+    /// Which slot row `p`'s forward reads, beyond `p % 2`: a chunk of an
+    /// even number of rows ends with its state in the slot its first row
+    /// read, so every later forward reads the other parity.
+    shift: u1 = 0,
     conv_elements: usize,
     recurrent_elements: usize,
+    /// The layers' geometry, for a backend that makes a sequence's eager
+    /// state on its first write-back.
+    geometry: StateGeometry,
 
+    pub const StateGeometry = struct { key_heads: usize, value_heads: usize, head_dim: usize, kernel: usize };
+
+    /// The slot a forward whose first row is `position` reads.
+    pub fn slot(self: *const PlainRecurrentState, position: usize) usize {
+        return (position + self.shift) % 2;
+    }
+
+    /// Accept the forward over rows `[start, end)`: its state is in slot
+    /// `1 - slot(start)`.
+    pub fn commit(self: *PlainRecurrentState, start: usize, end: usize) void {
+        const written = 1 - self.slot(start);
+        self.shift = @intCast((written + 2 - end % 2) % 2);
+        self.committed = end;
+    }
+
+    /// The backend's own views of a layer's eager state (Metal and CUDA
+    /// device state), or null.
     fn views(cb: *const ComputeBackend, state: *RecurrentLayerState) !?[2]CT {
         if (comptime build_options.enable_cuda) {
             if (cb.kind() == .cuda) return @import("../ops/cuda/cuda_compute.zig").CudaCompute.recurrentStateViews(cb, &state.cuda_device);
@@ -910,12 +936,62 @@ pub const PlainRecurrentState = struct {
         return null;
     }
 
+    /// Whether a layer's eager state holds a prefix the slots must start
+    /// from; a sequence with none starts from zeros.
+    fn initialized(cb: *const ComputeBackend, state: *const RecurrentLayerState) bool {
+        if (cb.kind() == .native) return state.initialized;
+        if (comptime build_options.enable_cuda) {
+            if (cb.kind() == .cuda) return state.cuda_device.initialized;
+        }
+        if (comptime build_options.enable_metal) {
+            if (cb.kind() == .metal) return state.device.initialized;
+        }
+        return state.initialized;
+    }
+
+    /// Whether this backend can start and return planned recurrent state:
+    /// native through the host state, Metal and CUDA through their views.
+    pub fn backendSupported(cb: *const ComputeBackend) bool {
+        return switch (cb.kind()) {
+            .native => true,
+            .metal => build_options.enable_metal,
+            .cuda => build_options.enable_cuda,
+            else => false,
+        };
+    }
+
     fn copy(cb: *const ComputeBackend, dst: CT, src: CT, elements: usize) !void {
         if (!try cb.copyRows2D(std.heap.page_allocator, dst, 0, src, 0, 1, elements)) return error.UnsupportedOperation;
     }
 
-    /// Null when the backend keeps no device state to copy. `position` is
-    /// the first row the planned steps will write.
+    /// Zero a slot: on the host where the backend keeps its tensors there,
+    /// else by copying a backend zero tensor. False when neither serves.
+    fn zeroSlot(cb: *const ComputeBackend, target: CT, elements: usize) !bool {
+        if (try cb.hostFloat32Write(target)) |values| {
+            @memset(values, 0);
+            return true;
+        }
+        const zeros = (try cb.zeroTensor(1, elements)) orelse return false;
+        defer cb.free(zeros);
+        try copy(cb, target, zeros, elements);
+        return true;
+    }
+
+    /// Native keeps a layer's eager state in host slices.
+    fn hostCopyIn(cb: *const ComputeBackend, dst: CT, src: []const f32) !void {
+        const target = (try cb.hostFloat32Write(dst)) orelse return error.UnsupportedOperation;
+        if (target.len != src.len) return error.InvalidTensorShape;
+        @memcpy(target, src);
+    }
+
+    fn hostCopyOut(cb: *const ComputeBackend, dst: []f32, src: CT) !void {
+        const values = (try cb.hostFloat32Read(src)) orelse return error.UnsupportedOperation;
+        if (values.len != dst.len) return error.InvalidTensorShape;
+        @memcpy(dst, values);
+    }
+
+    /// Null when the backend keeps no state to copy. `position` is the
+    /// first row the planned forwards will write.
     pub fn borrow(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, cache: *RecurrentStateCache, position: usize) !?PlainRecurrentState {
         const layers = cache.layers.len;
         const conv = try allocator.alloc([2]?CT, layers);
@@ -936,9 +1012,10 @@ pub const PlainRecurrentState = struct {
             .committed = position,
             .conv_elements = (key_heads * key_dim * 2 + value_heads * value_dim) * config.qwen35_linear_conv_kernel_dim,
             .recurrent_elements = value_heads * key_dim * value_dim,
+            .geometry = .{ .key_heads = key_heads, .value_heads = value_heads, .head_dim = key_dim, .kernel = config.qwen35_linear_conv_kernel_dim },
         };
         errdefer made.release(cb);
-        const slot = position % 2;
+        const slot_index = made.slot(position);
         for (cache.layers, 0..) |_, layer| {
             if (!config.layerHasRecurrentState(layer)) continue;
             for ([_]*[2]?CT{ &conv[layer], &recurrent[layer] }, [_]usize{ made.conv_elements, made.recurrent_elements }) |slots, elements| {
@@ -954,14 +1031,30 @@ pub const PlainRecurrentState = struct {
         defer frame.deinit();
         for (cache.layers, 0..) |*state, layer| {
             if (!config.layerHasRecurrentState(layer)) continue;
+            const targets = [2]CT{ conv[layer][slot_index].?, recurrent[layer][slot_index].? };
+            if (!initialized(cb, state)) {
+                // A sequence with no state yet: its first forward reads zeros.
+                for (targets, [_]usize{ made.conv_elements, made.recurrent_elements }) |target, elements| if (!try zeroSlot(cb, target, elements)) {
+                    frame.deinit();
+                    made.deinit(cb);
+                    return null;
+                };
+                continue;
+            }
+            if (cb.kind() == .native) {
+                if (state.conv.len != made.conv_elements or state.recurrent.len != made.recurrent_elements) return error.InvalidTensorShape;
+                try hostCopyIn(cb, targets[0], state.conv);
+                try hostCopyIn(cb, targets[1], state.recurrent);
+                continue;
+            }
             const pair = (try views(cb, state)) orelse {
                 frame.deinit();
                 made.deinit(cb);
                 return null;
             };
             defer for (pair) |view| cb.free(view);
-            try copy(cb, conv[layer][slot].?, pair[0], made.conv_elements);
-            try copy(cb, recurrent[layer][slot].?, pair[1], made.recurrent_elements);
+            try copy(cb, targets[0], pair[0], made.conv_elements);
+            try copy(cb, targets[1], pair[1], made.recurrent_elements);
         }
         try frame.finish();
         return made;
@@ -977,17 +1070,29 @@ pub const PlainRecurrentState = struct {
     }
 
     /// Copy the committed state into the sequence's eager state, which
-    /// eager decode and later requests read.
+    /// eager decode and later requests read. A sequence whose eager state
+    /// did not exist yet (planned prompt chunks from row zero) gets it here.
     pub fn writeBack(self: *const PlainRecurrentState, cb: *const ComputeBackend) !void {
-        const slot = self.committed % 2;
+        const slot_index = self.slot(self.committed);
         var frame = try copyFrame(cb);
         defer frame.deinit();
         for (self.cache.layers, self.conv, self.recurrent) |*state, conv, recurrent| {
             if (conv[0] == null) continue;
+            if (cb.kind() == .native) {
+                if (state.conv.len != self.conv_elements or state.recurrent.len != self.recurrent_elements) return error.InvalidTensorShape;
+                try hostCopyOut(cb, state.conv, conv[slot_index].?);
+                try hostCopyOut(cb, state.recurrent, recurrent[slot_index].?);
+                state.initialized = true;
+                continue;
+            }
+            if (comptime build_options.enable_metal) {
+                if (cb.kind() == .metal and !state.device.initialized)
+                    try metal_compute_mod.MetalCompute.ensureRecurrentState(cb, &state.device, self.geometry.key_heads, self.geometry.value_heads, self.geometry.head_dim, self.geometry.kernel);
+            }
             const pair = (try views(cb, state)) orelse return error.UnsupportedOperation;
             defer for (pair) |view| cb.free(view);
-            try copy(cb, pair[0], conv[slot].?, self.conv_elements);
-            try copy(cb, pair[1], recurrent[slot].?, self.recurrent_elements);
+            try copy(cb, pair[0], conv[slot_index].?, self.conv_elements);
+            try copy(cb, pair[1], recurrent[slot_index].?, self.recurrent_elements);
         }
         try frame.finish();
     }
@@ -1005,6 +1110,30 @@ pub const PlainRecurrentState = struct {
         self.allocator.free(self.recurrent);
     }
 };
+
+test "planned recurrent slots follow prompt chunks of either parity and the steps after them" {
+    try built_architectures.skipUnless(.gpt);
+    var state = PlainRecurrentState{ .allocator = std.testing.allocator, .cache = undefined, .conv = &.{}, .recurrent = &.{}, .committed = 0, .conv_elements = 0, .recurrent_elements = 0, .geometry = .{ .key_heads = 1, .value_heads = 1, .head_dim = 1, .kernel = 4 } };
+    // Rows [0, 5) read slot 0 and leave their state in slot 1.
+    try std.testing.expectEqual(@as(usize, 0), state.slot(0));
+    state.commit(0, 5);
+    try std.testing.expectEqual(@as(usize, 1), state.slot(state.committed));
+    // An even chunk [5, 9) reads slot 1 and writes slot 0, which row 9 reads.
+    try std.testing.expectEqual(@as(usize, 1), state.slot(5));
+    state.commit(5, 9);
+    try std.testing.expectEqual(@as(usize, 0), state.slot(9));
+    // Steps alternate from there, each reading what the last one wrote.
+    var position: usize = 9;
+    while (position < 14) : (position += 1) {
+        const read = state.slot(position);
+        state.commit(position, position + 1);
+        try std.testing.expectEqual(1 - read, state.slot(position + 1));
+    }
+    // A forward that never committed (a declined frame) leaves the slot
+    // its rerun reads unchanged.
+    const before = state.slot(14);
+    try std.testing.expectEqual(before, state.slot(state.committed));
+}
 
 pub const DecodeContext = struct {
     pub const SelectionQueryCapture = struct {
@@ -10544,9 +10673,10 @@ fn qwen35LinearAttentionWithResidual(
     if (decode_context) |dc| if (dc.plain_kv != null or dc.plain_kv_batch != null) {
         // A planned step's state lives in `plain_recurrent`, never the eager cache.
         const plain = dc.plain_recurrent orelse return error.UnsupportedPlainKvAttention;
-        if (packed_lengths != null or batch != 1 or total != 1 or layer >= plain.conv.len) return error.UnsupportedPlainKvAttention;
-        // The step at row `p` reads slot `p % 2` (`PlainRecurrentState`).
-        const parity = (dc.total_sequence_len - 1) % 2;
+        if (packed_lengths != null or batch != 1 or total != dc.query_sequence_len or total > dc.total_sequence_len or layer >= plain.conv.len) return error.UnsupportedPlainKvAttention;
+        // A step or prompt chunk whose first row is `p` reads slot
+        // `plain.slot(p)` and writes the other (`PlainRecurrentState`).
+        const parity = plain.slot(dc.total_sequence_len - total);
         const core = (try cb.gatedDeltaStep(&.{
             .mixed = mixed,
             .z = z,
@@ -11361,20 +11491,19 @@ fn gatedDeltaRuleHost(
         .tiled_heads = tiled_heads,
     };
     const pool = @import("inference_linalg").pool;
-    if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .aarch64 and
-        seq_len >= 64 and key_head_dim == 128 and value_head_dim == 128)
-    {
-        if (io) |handle| {
-            const workers = @min(value_heads, pool.cachedCpuCount(), pool.max_workers);
-            if (workers > 1) {
-                var ranges: [pool.max_workers]DeltaHeadStream.Range = undefined;
-                var jobs: [pool.max_workers]pool.Job = undefined;
-                for (0..workers) |i| {
-                    ranges[i] = .{ .stream = &work, .begin = i * value_heads / workers, .end = (i + 1) * value_heads / workers };
-                    jobs[i] = .{ .fn_ptr = DeltaHeadStream.Range.run, .ctx = &ranges[i] };
-                }
-                return pool.dispatchJobsIo(handle, jobs[0..workers]);
+    // Value heads are independent streams, so splitting them over the
+    // kernel pool keeps every value. A long native prefix on any host
+    // (LightOnOCR-3 pages on macOS ran their recurrence on one core).
+    if (seq_len >= 64 and key_head_dim == 128 and value_head_dim == 128) {
+        const workers = @min(value_heads, pool.cachedCpuCount(), pool.max_workers);
+        if (workers > 1) {
+            var ranges: [pool.max_workers]DeltaHeadStream.Range = undefined;
+            var jobs: [pool.max_workers]pool.Job = undefined;
+            for (0..workers) |i| {
+                ranges[i] = .{ .stream = &work, .begin = i * value_heads / workers, .end = (i + 1) * value_heads / workers };
+                jobs[i] = .{ .fn_ptr = DeltaHeadStream.Range.run, .ctx = &ranges[i] };
             }
+            return pool.dispatchKernelJobs(io, jobs[0..workers]);
         }
     }
     work.run(0, value_heads);

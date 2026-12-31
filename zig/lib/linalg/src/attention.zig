@@ -476,163 +476,318 @@ pub fn flashCausalAttentionHostIntoWithGemm(
     output: []f32,
     workspace: []align(64) f32,
 ) !void {
-    const shape = try hostAttentionShape(Q.len, K.len, V.len, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim);
-    const H_q = shape.h_q;
-    const H_kv = shape.h_kv;
-    const heads_per_group = shape.heads_per_group;
-    const q_expected = shape.q_expected;
-    const mask_seq_len = shape.mask_seq_len;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    const problem = try FlashCausalProblem.init(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, &.{workspace});
+    // One workspace serves every query block, in the original order.
+    for (0..problem.items()) |item| problem.runItem(Gemm, item, workspace);
+}
 
-    const plan = try FlashCausalWorkspace.init(q_seq_len, kv_seq_len, head_dim);
-    if (output.len != q_expected or workspace.len < plan.floats) return error.InvalidAttentionShape;
-    const used = workspace[0..plan.floats];
-    const Alias = struct {
-        fn overlaps(a: []const f32, b: []const f32) bool {
-            return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len * 4 and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len * 4;
+/// Workers of one causal attention: at most this many query-block lanes.
+pub const flash_causal_max_lanes = pool.max_workers;
+
+/// The causal flash attention of `flashCausalAttentionHostInto`, with its
+/// query blocks (one head's `BLOCK_Q` rows each) spread over up to
+/// `flash_causal_max_lanes` workers on the spinning kernel pool. Each block
+/// runs the same packed tiles, GEMMs and online softmax as the serial
+/// schedule, on its lane's own workspace, and writes only its own output
+/// rows, so every output value is bit-identical to the serial schedule's.
+/// Lanes take blocks round-robin: a causal block's keys grow with its
+/// position, and interleaving evens the lanes. `workspaces` holds one
+/// `FlashCausalWorkspace`-sized slice per lane; its length is the lane count.
+pub fn flashCausalAttentionHostIntoParallel(
+    io: ?std.Io,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    bias: ?[]const f32,
+    attn_or_mask: ?[]const u8,
+    sliding_window: usize,
+    batch: usize,
+    q_seq_len: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+    workspaces: []const []align(64) f32,
+) !void {
+    return flashCausalAttentionHostIntoParallelWithGemm(SequentialGemm, io, Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+}
+
+/// `flashCausalAttentionHostIntoParallel` with each lane's tiles on a host
+/// GEMM provider: every block's values are those of
+/// `flashCausalAttentionHostIntoWithGemm` with the same provider.
+pub fn flashCausalAttentionHostIntoParallelWithGemm(
+    comptime Gemm: type,
+    io: ?std.Io,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    bias: ?[]const f32,
+    attn_or_mask: ?[]const u8,
+    sliding_window: usize,
+    batch: usize,
+    q_seq_len: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+    workspaces: []const []align(64) f32,
+) !void {
+    if (workspaces.len == 0 or workspaces.len > flash_causal_max_lanes) return error.InvalidAttentionWorkspace;
+    const problem = try FlashCausalProblem.init(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+    const items = problem.items();
+    const lanes = @min(workspaces.len, items);
+    if (lanes <= 1) {
+        for (0..items) |item| problem.runItem(Gemm, item, workspaces[0]);
+        return;
+    }
+    const Lane = struct {
+        problem: *const FlashCausalProblem,
+        first: usize,
+        stride: usize,
+        workspace: []align(64) f32,
+        fn run(raw: *anyopaque) void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            var item = self.first;
+            while (item < self.problem.items()) : (item += self.stride) self.problem.runItem(Gemm, item, self.workspace);
         }
     };
-    for ([_][]const f32{ Q, K, V, bias orelse &.{} }) |input| {
-        if (Alias.overlaps(input, output) or Alias.overlaps(input, used)) return error.InvalidAttentionAlias;
+    var contexts: [flash_causal_max_lanes]Lane = undefined;
+    var jobs: [flash_causal_max_lanes]pool.Job = undefined;
+    for (contexts[0..lanes], jobs[0..lanes], 0..) |*ctx, *job, lane| {
+        ctx.* = .{ .problem = &problem, .first = lane, .stride = lanes, .workspace = workspaces[lane] };
+        job.* = .{ .fn_ptr = Lane.run, .ctx = ctx };
     }
-    if (Alias.overlaps(output, used)) return error.InvalidAttentionAlias;
-    if (attn_or_mask) |mask| {
-        const output_bytes = std.mem.sliceAsBytes(output);
-        const scratch_bytes = std.mem.sliceAsBytes(used);
-        if ((@intFromPtr(mask.ptr) < @intFromPtr(output_bytes.ptr) + output_bytes.len and @intFromPtr(output_bytes.ptr) < @intFromPtr(mask.ptr) + mask.len) or (@intFromPtr(mask.ptr) < @intFromPtr(scratch_bytes.ptr) + scratch_bytes.len and @intFromPtr(scratch_bytes.ptr) < @intFromPtr(mask.ptr) + mask.len)) return error.InvalidAttentionAlias;
+    try pool.dispatchKernelJobs(io, jobs[0..lanes]);
+}
+
+/// Lanes `flashCausalAttentionHostIntoParallel` uses for a shape: one per
+/// query block up to the CPU count and `flash_causal_max_lanes`, and one for
+/// a problem too small to repay a hand-off.
+pub fn flashCausalLanes(batch: usize, q_seq_len: usize, kv_seq_len: usize, num_heads: usize, head_dim: usize) usize {
+    const blocks = std.math.mul(usize, std.math.mul(usize, batch, num_heads) catch return 1, std.math.divCeil(usize, q_seq_len, BLOCK_Q) catch return 1) catch return 1;
+    // About 32k multiply-adds per lane repay the spinning pool's hand-off.
+    const work = std.math.mul(usize, std.math.mul(usize, blocks, @min(q_seq_len, BLOCK_Q)) catch return 1, std.math.mul(usize, kv_seq_len, head_dim) catch return 1) catch std.math.maxInt(usize);
+    if (work < 2 * 32 * 1024) return 1;
+    return @max(1, @min(@min(blocks, flash_causal_max_lanes), pool.cachedCpuCount()));
+}
+
+/// One causal flash attention's validated operands; `runItem` computes one
+/// head's query block.
+const FlashCausalProblem = struct {
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    bias: ?[]const f32,
+    attn_or_mask: ?[]const u8,
+    sliding_window: usize,
+    batch: usize,
+    q_seq_len: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    head_dim: usize,
+    shape: HostAttentionShape,
+    plan: FlashCausalWorkspace,
+    scale: f32,
+    output: []f32,
+
+    /// Validates every operand and alias, then zeroes `output`.
+    fn init(Q: []const f32, K: []const f32, V: []const f32, bias: ?[]const f32, attn_or_mask: ?[]const u8, sliding_window: usize, batch: usize, q_seq_len: usize, kv_seq_len: usize, query_position_offset: usize, kv_position_offset: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, output: []f32, workspaces: []const []align(64) f32) !FlashCausalProblem {
+        const shape = try hostAttentionShape(Q.len, K.len, V.len, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim);
+        const plan = try FlashCausalWorkspace.init(q_seq_len, kv_seq_len, head_dim);
+        if (output.len != shape.q_expected) return error.InvalidAttentionShape;
+        const Alias = struct {
+            fn overlaps(a: []const f32, b: []const f32) bool {
+                return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len * 4 and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len * 4;
+            }
+            fn bytesOverlap(a: []const u8, b: []const u8) bool {
+                return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len;
+            }
+        };
+        for (workspaces, 0..) |workspace, index| {
+            if (workspace.len < plan.floats) return error.InvalidAttentionShape;
+            const used = workspace[0..plan.floats];
+            for ([_][]const f32{ Q, K, V, bias orelse &.{} }) |input| {
+                if (Alias.overlaps(input, used)) return error.InvalidAttentionAlias;
+            }
+            if (Alias.overlaps(output, used)) return error.InvalidAttentionAlias;
+            for (workspaces[0..index]) |other| if (Alias.overlaps(other[0..plan.floats], used)) return error.InvalidAttentionAlias;
+            if (attn_or_mask) |mask| if (Alias.bytesOverlap(mask, std.mem.sliceAsBytes(used))) return error.InvalidAttentionAlias;
+        }
+        for ([_][]const f32{ Q, K, V, bias orelse &.{} }) |input| {
+            if (Alias.overlaps(input, output)) return error.InvalidAttentionAlias;
+        }
+        if (attn_or_mask) |mask| if (Alias.bytesOverlap(mask, std.mem.sliceAsBytes(output))) return error.InvalidAttentionAlias;
+        @memset(output, 0.0);
+        return .{ .Q = Q, .K = K, .V = V, .bias = bias, .attn_or_mask = attn_or_mask, .sliding_window = sliding_window, .batch = batch, .q_seq_len = q_seq_len, .kv_seq_len = kv_seq_len, .query_position_offset = query_position_offset, .kv_position_offset = kv_position_offset, .num_heads = num_heads, .head_dim = head_dim, .shape = shape, .plan = plan, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))), .output = output };
     }
-    @memset(output, 0.0);
-    const bq = plan.bq;
-    const bkv = plan.bkv;
-    const score_tile = used[0..plan.score_count];
-    const row_max = used[plan.row_max_offset..][0..bq];
-    const row_sum = used[plan.row_sum_offset..][0..bq];
-    const q_pack = used[plan.q_offset..][0 .. bq * head_dim];
-    const k_pack = used[plan.k_offset..][0 .. bkv * head_dim];
-    const v_pack = used[plan.v_offset..][0 .. bkv * head_dim];
-    const out_pack = used[plan.out_offset..][0 .. bq * head_dim];
-    for (0..batch) |b| {
-        for (0..num_heads) |h| {
-            const kv_h = h / heads_per_group;
-            var q_start: usize = 0;
-            while (q_start < q_seq_len) {
-                const q_end = @min(q_start + BLOCK_Q, q_seq_len);
-                const cur_bq = q_end - q_start;
 
-                for (0..cur_bq) |r| {
-                    row_max[r] = -std.math.inf(f32);
-                    row_sum[r] = 0.0;
-                }
+    fn blocksPerHead(self: *const FlashCausalProblem) usize {
+        return std.math.divCeil(usize, self.q_seq_len, BLOCK_Q) catch unreachable;
+    }
 
-                // Pack Q for this head's Q-block into a contiguous tile.
-                // Q is token-major so each Q row is at stride H_q in memory.
+    /// Query blocks over every batch and head, in the serial schedule's
+    /// order (batch, head, block).
+    fn items(self: *const FlashCausalProblem) usize {
+        return self.batch * self.num_heads * self.blocksPerHead();
+    }
+
+    /// One head's `BLOCK_Q` query rows against every key block they see.
+    fn runItem(self: *const FlashCausalProblem, comptime Gemm: type, item: usize, workspace: []align(64) f32) void {
+        const blocks = self.blocksPerHead();
+        const b = item / (self.num_heads * blocks);
+        const h = (item / blocks) % self.num_heads;
+        const q_start = (item % blocks) * BLOCK_Q;
+        const Q = self.Q;
+        const K = self.K;
+        const V = self.V;
+        const bias = self.bias;
+        const attn_or_mask = self.attn_or_mask;
+        const sliding_window = self.sliding_window;
+        const batch = self.batch;
+        const q_seq_len = self.q_seq_len;
+        const kv_seq_len = self.kv_seq_len;
+        const query_position_offset = self.query_position_offset;
+        const kv_position_offset = self.kv_position_offset;
+        const num_heads = self.num_heads;
+        const head_dim = self.head_dim;
+        const H_q = self.shape.h_q;
+        const H_kv = self.shape.h_kv;
+        const mask_seq_len = self.shape.mask_seq_len;
+        const scale = self.scale;
+        const output = self.output;
+        const plan = self.plan;
+        const used = workspace[0..plan.floats];
+        const bq = plan.bq;
+        const bkv = plan.bkv;
+        const score_tile = used[0..plan.score_count];
+        const row_max = used[plan.row_max_offset..][0..bq];
+        const row_sum = used[plan.row_sum_offset..][0..bq];
+        const q_pack = used[plan.q_offset..][0 .. bq * head_dim];
+        const k_pack = used[plan.k_offset..][0 .. bkv * head_dim];
+        const v_pack = used[plan.v_offset..][0 .. bkv * head_dim];
+        const out_pack = used[plan.out_offset..][0 .. bq * head_dim];
+        const kv_h = h / self.shape.heads_per_group;
+        const q_end = @min(q_start + BLOCK_Q, q_seq_len);
+        const cur_bq = q_end - q_start;
+
+        for (0..cur_bq) |r| {
+            row_max[r] = -std.math.inf(f32);
+            row_sum[r] = 0.0;
+        }
+
+        // Pack Q for this head's Q-block into a contiguous tile.
+        // Q is token-major so each Q row is at stride H_q in memory.
+        for (0..cur_bq) |qi_local| {
+            const qi = q_start + qi_local;
+            const src = Q[(b * q_seq_len + qi) * H_q + h * head_dim ..][0..head_dim];
+            @memcpy(q_pack[qi_local * head_dim ..][0..head_dim], src);
+        }
+        // Packed output accumulator for this Q-block; scattered back
+        // to `output` at the end.
+        @memset(out_pack[0 .. cur_bq * head_dim], 0.0);
+
+        const first_query = query_position_offset + q_start;
+        const last_query = query_position_offset + q_end - 1;
+        var kv_start: usize = 0;
+        while (kv_start < kv_seq_len) {
+            if (attn_or_mask == null and kv_position_offset + kv_start > last_query) break;
+            const kv_end = kv_start + @min(BLOCK_KV, kv_seq_len - kv_start);
+            if (!allowsPastAttention(sliding_window, first_query, kv_position_offset + kv_end - 1)) {
+                kv_start = kv_end;
+                continue;
+            }
+            const cur_bkv = kv_end - kv_start;
+
+            // Pack K and V for this K-block (one head's slab) into
+            // contiguous tiles so the GEMM kernel's register tiling
+            // can reuse each K/V row across all Q rows in the block.
+            for (0..cur_bkv) |ki_local| {
+                const ki = kv_start + ki_local;
+                const k_src = K[(b * kv_seq_len + ki) * H_kv + kv_h * head_dim ..][0..head_dim];
+                const v_src = V[(b * kv_seq_len + ki) * H_kv + kv_h * head_dim ..][0..head_dim];
+                @memcpy(k_pack[ki_local * head_dim ..][0..head_dim], k_src);
+                @memcpy(v_pack[ki_local * head_dim ..][0..head_dim], v_src);
+            }
+
+            // QK^T as a single register-tiled GEMM with prescaled Q
+            // (alpha=scale folds the per-cell `* scale` into the
+            // matmul, dropping cur_bq*cur_bkv scalar muls).
+            Gemm.sgemmTransBSync(cur_bq, cur_bkv, head_dim, scale, q_pack[0 .. cur_bq * head_dim], k_pack[0 .. cur_bkv * head_dim], 0.0, score_tile[0 .. cur_bq * cur_bkv]);
+
+            if (bias) |bias_data| {
                 for (0..cur_bq) |qi_local| {
                     const qi = q_start + qi_local;
-                    const src = Q[(b * q_seq_len + qi) * H_q + h * head_dim ..][0..head_dim];
-                    @memcpy(q_pack[qi_local * head_dim ..][0..head_dim], src);
-                }
-                // Packed output accumulator for this Q-block; scattered back
-                // to `output` at the end.
-                @memset(out_pack[0 .. cur_bq * head_dim], 0.0);
-
-                const first_query = query_position_offset + q_start;
-                const last_query = query_position_offset + q_end - 1;
-                var kv_start: usize = 0;
-                while (kv_start < kv_seq_len) {
-                    if (attn_or_mask == null and kv_position_offset + kv_start > last_query) break;
-                    const kv_end = kv_start + @min(BLOCK_KV, kv_seq_len - kv_start);
-                    if (!allowsPastAttention(sliding_window, first_query, kv_position_offset + kv_end - 1)) {
-                        kv_start = kv_end;
-                        continue;
-                    }
-                    const cur_bkv = kv_end - kv_start;
-
-                    // Pack K and V for this K-block (one head's slab) into
-                    // contiguous tiles so the GEMM kernel's register tiling
-                    // can reuse each K/V row across all Q rows in the block.
+                    const query_pos = query_position_offset + qi;
                     for (0..cur_bkv) |ki_local| {
                         const ki = kv_start + ki_local;
-                        const k_src = K[(b * kv_seq_len + ki) * H_kv + kv_h * head_dim ..][0..head_dim];
-                        const v_src = V[(b * kv_seq_len + ki) * H_kv + kv_h * head_dim ..][0..head_dim];
-                        @memcpy(k_pack[ki_local * head_dim ..][0..head_dim], k_src);
-                        @memcpy(v_pack[ki_local * head_dim ..][0..head_dim], v_src);
-                    }
-
-                    // QK^T as a single register-tiled GEMM with prescaled Q
-                    // (alpha=scale folds the per-cell `* scale` into the
-                    // matmul, dropping cur_bq*cur_bkv scalar muls).
-                    Gemm.sgemmTransBSync(cur_bq, cur_bkv, head_dim, scale, q_pack[0 .. cur_bq * head_dim], k_pack[0 .. cur_bkv * head_dim], 0.0, score_tile[0 .. cur_bq * cur_bkv]);
-
-                    if (bias) |bias_data| {
-                        for (0..cur_bq) |qi_local| {
-                            const qi = q_start + qi_local;
-                            const query_pos = query_position_offset + qi;
-                            for (0..cur_bkv) |ki_local| {
-                                const ki = kv_start + ki_local;
-                                const key_pos = kv_position_offset + ki;
-                                if (causalBiasValue(bias_data, b, h, qi, query_pos, ki, key_pos, batch, q_seq_len, kv_seq_len, mask_seq_len, num_heads)) |bias_value| {
-                                    score_tile[qi_local * cur_bkv + ki_local] += bias_value;
-                                }
-                            }
+                        const key_pos = kv_position_offset + ki;
+                        if (causalBiasValue(bias_data, b, h, qi, query_pos, ki, key_pos, batch, q_seq_len, kv_seq_len, mask_seq_len, num_heads)) |bias_value| {
+                            score_tile[qi_local * cur_bkv + ki_local] += bias_value;
                         }
-                    }
-
-                    for (0..cur_bq) |qi_local| {
-                        const query_pos = query_position_offset + q_start + qi_local;
-                        for (0..cur_bkv) |ki_local| {
-                            const key_pos = kv_position_offset + kv_start + ki_local;
-                            if ((key_pos > query_pos and !allowsFutureAttention(attn_or_mask, mask_seq_len, query_pos, key_pos)) or
-                                !allowsPastAttention(sliding_window, query_pos, key_pos))
-                            {
-                                score_tile[qi_local * cur_bkv + ki_local] = -std.math.inf(f32);
-                            }
-                        }
-                    }
-
-                    // Streaming softmax: per Q-row, find block max, rescale
-                    // out_pack, then turn score_row into exp(score - new_max).
-                    // V projection is deferred to a single batched GEMM after
-                    // the loop (see below).
-                    for (0..cur_bq) |qi_local| {
-                        const out_row = out_pack[qi_local * head_dim ..][0..head_dim];
-
-                        updateOnlineRow(.flash, score_tile[qi_local * cur_bkv ..][0..cur_bkv], out_row, &row_max[qi_local], &row_sum[qi_local]);
-                    }
-
-                    // Batched V projection: out_pack[bq, hd] += score_tile[bq, bkv] @ V_pack[bkv, hd].
-                    Gemm.sgemmSync(cur_bq, head_dim, cur_bkv, 1.0, score_tile[0 .. cur_bq * cur_bkv], v_pack[0 .. cur_bkv * head_dim], 1.0, out_pack[0 .. cur_bq * head_dim]);
-
-                    kv_start = kv_end;
-                }
-
-                // Scatter packed output back to the strided `output`,
-                // applying the final 1/row_sum normalization in the same
-                // pass to avoid an extra memory sweep.
-                for (0..cur_bq) |qi_local| {
-                    const qi = q_start + qi_local;
-                    const dst = output[(b * q_seq_len + qi) * H_q + h * head_dim ..][0..head_dim];
-                    const src = out_pack[qi_local * head_dim ..][0..head_dim];
-                    if (row_sum[qi_local] != 0.0) {
-                        const inv_sum = 1.0 / row_sum[qi_local];
-                        const inv_splat: F32xN = @splat(inv_sum);
-                        var d: usize = 0;
-                        while (d + vec_len <= head_dim) : (d += vec_len) {
-                            const sv: F32xN = src[d..][0..vec_len].*;
-                            dst[d..][0..vec_len].* = sv * inv_splat;
-                        }
-                        while (d < head_dim) : (d += 1) {
-                            dst[d] = src[d] * inv_sum;
-                        }
-                    } else {
-                        @memcpy(dst, src);
                     }
                 }
+            }
 
-                q_start = q_end;
+            for (0..cur_bq) |qi_local| {
+                const query_pos = query_position_offset + q_start + qi_local;
+                for (0..cur_bkv) |ki_local| {
+                    const key_pos = kv_position_offset + kv_start + ki_local;
+                    if ((key_pos > query_pos and !allowsFutureAttention(attn_or_mask, mask_seq_len, query_pos, key_pos)) or
+                        !allowsPastAttention(sliding_window, query_pos, key_pos))
+                    {
+                        score_tile[qi_local * cur_bkv + ki_local] = -std.math.inf(f32);
+                    }
+                }
+            }
+
+            // Streaming softmax: per Q-row, find block max, rescale
+            // out_pack, then turn score_row into exp(score - new_max).
+            // V projection is deferred to a single batched GEMM after
+            // the loop (see below).
+            for (0..cur_bq) |qi_local| {
+                const out_row = out_pack[qi_local * head_dim ..][0..head_dim];
+
+                updateOnlineRow(.flash, score_tile[qi_local * cur_bkv ..][0..cur_bkv], out_row, &row_max[qi_local], &row_sum[qi_local]);
+            }
+
+            // Batched V projection: out_pack[bq, hd] += score_tile[bq, bkv] @ V_pack[bkv, hd].
+            Gemm.sgemmSync(cur_bq, head_dim, cur_bkv, 1.0, score_tile[0 .. cur_bq * cur_bkv], v_pack[0 .. cur_bkv * head_dim], 1.0, out_pack[0 .. cur_bq * head_dim]);
+
+            kv_start = kv_end;
+        }
+
+        // Scatter packed output back to the strided `output`,
+        // applying the final 1/row_sum normalization in the same
+        // pass to avoid an extra memory sweep.
+        for (0..cur_bq) |qi_local| {
+            const qi = q_start + qi_local;
+            const dst = output[(b * q_seq_len + qi) * H_q + h * head_dim ..][0..head_dim];
+            const src = out_pack[qi_local * head_dim ..][0..head_dim];
+            if (row_sum[qi_local] != 0.0) {
+                const inv_sum = 1.0 / row_sum[qi_local];
+                const inv_splat: F32xN = @splat(inv_sum);
+                var d: usize = 0;
+                while (d + vec_len <= head_dim) : (d += vec_len) {
+                    const sv: F32xN = src[d..][0..vec_len].*;
+                    dst[d..][0..vec_len].* = sv * inv_splat;
+                }
+                while (d < head_dim) : (d += 1) {
+                    dst[d] = src[d] * inv_sum;
+                }
+            } else {
+                @memcpy(dst, src);
             }
         }
     }
-}
+};
 
 fn mul3(a: usize, b: usize, c: usize) ?usize {
     const ab = std.math.mul(usize, a, b) catch return null;
@@ -770,7 +925,10 @@ inline fn flashAttentionHostBody(comptime observing: bool, allocator: std.mem.Al
 
     if (output.len == 0) return output;
     const head_count = try std.math.mul(usize, batch, num_heads);
-    const lanes = if (io != null and seq_len >= 256) @min(head_count, @min(pool.max_workers, @max(1, pool.cachedCpuCount()))) else 1;
+    // Head lanes are independent; they run on the spinning kernel pool, with
+    // or without an Io (a native Whisper encoder's plan replays without one
+    // and ran its 1,500-frame attention on one core).
+    const lanes = if (seq_len >= 256) @min(head_count, @min(pool.max_workers, @max(1, pool.cachedCpuCount()))) else 1;
     const bq: usize = @min(BLOCK_Q, seq_len);
     const bkv: usize = @min(BLOCK_KV, seq_len);
     const scratch = try FlashScratch.init(allocator, std.math.mul(usize, try std.math.mul(usize, bq, bkv), lanes) catch return error.InvalidAttentionShape, try std.math.mul(usize, bq, lanes));
@@ -789,10 +947,14 @@ inline fn flashAttentionHostBody(comptime observing: bool, allocator: std.mem.Al
         ctx.* = .{ .io = io, .Q = Q, .K = K, .V = V, .bias = bias, .mask = mask, .seq_len = seq_len, .num_heads = num_heads, .head_dim = head_dim, .scale = scale, .seq_sq = seq_sq, .bias_shared_len = bias_shared_len, .bias_batched_len = bias_batched_len, .head_start = first, .head_end = end, .output = output, .score_tile = score_tile[lane * bq * bkv ..][0 .. bq * bkv], .row_max = row_max[lane * bq ..][0..bq], .row_sum = row_sum[lane * bq ..][0..bq] };
         job.* = .{ .fn_ptr = FlashHeadWork.run, .ctx = ctx };
     }
-    if (io) |handle| {
-        if (comptime observing) try dispatchAttentionValues(true, handle, jobs[0..lanes], contexts[0..lanes], .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), FlashHeadWork.runValue, observation) else try pool.dispatchJobsIo(handle, jobs[0..lanes]);
+    if (comptime !observing) {
+        try pool.dispatchKernelJobs(io, jobs[0..lanes]);
+    } else if (io) |handle| {
+        try dispatchAttentionValues(true, handle, jobs[0..lanes], contexts[0..lanes], .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), FlashHeadWork.runValue, observation);
         try handle.checkCancel();
-    } else if (comptime observing) singleAttentionValue(FlashHeadWork, &contexts[0], FlashHeadWork.run, FlashHeadWork.runValue, .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), observation) else FlashHeadWork.run(&contexts[0]);
+    } else {
+        for (contexts[0..lanes]) |*ctx| singleAttentionValue(FlashHeadWork, ctx, FlashHeadWork.run, FlashHeadWork.runValue, .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), observation);
+    }
     for (contexts[0..lanes]) |ctx| if (ctx.cancelled) return error.Canceled;
 
     return output;
@@ -2755,6 +2917,78 @@ test "flashCausalAttentionHost matches reference for CLIP-text shape" {
         }
     }
     for (out, ref) |x, y| try std.testing.expect(@abs(x - y) < 5e-4);
+}
+
+test "flashCausalAttentionHost parallel query blocks match the serial bits and an F64 reference" {
+    const a = std.testing.allocator;
+    const Case = struct { batch: usize, q: usize, kv: usize, q_offset: usize, heads: usize, kv_heads: usize, dim: usize, window: usize };
+    const cases = [_]Case{
+        .{ .batch = 1, .q = 300, .kv = 300, .q_offset = 0, .heads = 4, .kv_heads = 2, .dim = 64, .window = 0 },
+        .{ .batch = 2, .q = 129, .kv = 400, .q_offset = 271, .heads = 3, .kv_heads = 1, .dim = 32, .window = 0 },
+        .{ .batch = 1, .q = 200, .kv = 600, .q_offset = 400, .heads = 2, .kv_heads = 2, .dim = 128, .window = 150 },
+    };
+    for (cases) |case| {
+        const q = try a.alloc(f32, case.batch * case.q * case.heads * case.dim);
+        defer a.free(q);
+        const k = try a.alloc(f32, case.batch * case.kv * case.kv_heads * case.dim);
+        defer a.free(k);
+        const v = try a.alloc(f32, k.len);
+        defer a.free(v);
+        for (q, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.137) * 0.9;
+        for (k, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)) * 0.071) * 0.8;
+        for (v, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.029 + 0.3);
+        const serial = try flashCausalAttentionHost(a, q, k, v, null, null, case.window, case.batch, case.q, case.kv, case.q_offset, 0, case.heads, case.kv_heads, case.dim);
+        defer a.free(serial);
+        const plan = try FlashCausalWorkspace.init(case.q, case.kv, case.dim);
+        const stride = std.mem.alignForward(usize, plan.floats, 16);
+        for ([_]usize{ 2, 3, flash_causal_max_lanes }) |lanes| {
+            const scratch = try a.alignedAlloc(f32, .@"64", stride * lanes);
+            defer a.free(scratch);
+            var workspaces: [flash_causal_max_lanes][]align(64) f32 = undefined;
+            for (workspaces[0..lanes], 0..) |*w, lane| w.* = @alignCast(scratch[lane * stride ..][0..plan.floats]);
+            const out = try a.alloc(f32, serial.len);
+            defer a.free(out);
+            try flashCausalAttentionHostIntoParallel(null, q, k, v, null, null, case.window, case.batch, case.q, case.kv, case.q_offset, 0, case.heads, case.kv_heads, case.dim, out, workspaces[0..lanes]);
+            try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(serial)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(out)));
+            // Through the spinning pool on a test Io as well.
+            @memset(out, 7);
+            try flashCausalAttentionHostIntoParallel(std.testing.io, q, k, v, null, null, case.window, case.batch, case.q, case.kv, case.q_offset, 0, case.heads, case.kv_heads, case.dim, out, workspaces[0..lanes]);
+            try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(serial)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(out)));
+        }
+        // F64 reference: causal by position, optional sliding window.
+        const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(case.dim)));
+        const group = case.heads / case.kv_heads;
+        const weights = try a.alloc(f64, case.kv);
+        defer a.free(weights);
+        var worst: f64 = 0;
+        for (0..case.batch) |b| for (0..case.heads) |h| for (0..case.q) |i| {
+            const qpos = case.q_offset + i;
+            var best: f64 = -std.math.inf(f64);
+            for (0..case.kv) |j| {
+                const visible = j <= qpos and (case.window == 0 or qpos - j < case.window);
+                if (!visible) {
+                    weights[j] = -std.math.inf(f64);
+                    continue;
+                }
+                var dot: f64 = 0;
+                for (0..case.dim) |d| dot += @as(f64, q[((b * case.q + i) * case.heads + h) * case.dim + d]) * @as(f64, k[((b * case.kv + j) * case.kv_heads + h / group) * case.dim + d]);
+                weights[j] = dot * scale;
+                best = @max(best, weights[j]);
+            }
+            var sum: f64 = 0;
+            for (weights) |*w| {
+                w.* = if (w.* == -std.math.inf(f64)) 0 else @exp(w.* - best);
+                sum += w.*;
+            }
+            for (0..case.dim) |d| {
+                var acc: f64 = 0;
+                for (0..case.kv) |j| acc += weights[j] * @as(f64, v[((b * case.kv + j) * case.kv_heads + h / group) * case.dim + d]);
+                const want = if (sum == 0) 0 else acc / sum;
+                worst = @max(worst, @abs(want - @as(f64, serial[((b * case.q + i) * case.heads + h) * case.dim + d])));
+            }
+        };
+        try std.testing.expect(worst < 1e-5);
+    }
 }
 
 test "flashAttentionHost returns zero rows when every key is masked" {
