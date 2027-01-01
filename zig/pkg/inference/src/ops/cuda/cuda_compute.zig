@@ -12424,7 +12424,7 @@ fn packedNamedProjection(self: *CudaCompute, input: CT, names: []const []const u
     return result;
 }
 
-fn preparePackedNamedWeights(self: *CudaCompute, names: []const []const u8, widths: []const usize, in_dim: usize, width: usize) !?buffer_mod.DeviceBuffer {
+pub fn preparePackedNamedWeights(self: *CudaCompute, names: []const []const u8, widths: []const usize, in_dim: usize, width: usize) !?buffer_mod.DeviceBuffer {
     const cache_request: ?@import("prepared_cache.zig").Request = @import("prepared_cache.zig").Request.joinedPackedSpan(names, widths, in_dim) catch |err| switch (err) {
         error.InvalidPreparedCacheName, error.NoSpaceLeft => null,
         else => return err,
@@ -12756,14 +12756,14 @@ pub fn packedBf16GateUpWeight(self: *CudaCompute, gate: *const CudaTensor, up: *
 /// One synchronous numerical choice whose vendor metadata precedes staging.
 /// Returned values own only exact library descriptor leases; buffers stay with
 /// their original compute/output owners and never acquire a second custodian.
-const Bf16Projection = struct {
+pub const Bf16Projection = struct {
     vendor: cublaslt_mod.CublasLt.DenseDispatch,
     widen_to: ?buffer_mod.DeviceBuffer = null,
     count: usize = 0,
-    fn deinit(self: *@This()) void {
+    pub fn deinit(self: *@This()) void {
         self.vendor.deinit();
     }
-    fn submit(self: *@This(), compute: *CudaCompute) !void {
+    pub fn submit(self: *@This(), compute: *CudaCompute) !void {
         errdefer compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         const selection = try self.vendor.submitSelection(&compute.ctx);
         if (self.widen_to) |destination| {
@@ -12812,7 +12812,7 @@ fn prepareRoundedBf16Projection(self: *CudaCompute, dst: buffer_mod.DeviceBuffer
     };
     return .{ .vendor = vendor, .widen_to = dst, .count = count };
 }
-fn prepareBf16Projection(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize, input_gradient: bool) !?Bf16Projection {
+pub fn prepareBf16Projection(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize, input_gradient: bool) !?Bf16Projection {
     if (!input_gradient) if (try prepareRoundedBf16Projection(self, dst, input, weight, workspace, rows, in_dim, out_dim)) |projection| return projection;
     const blas = &(self.cublaslt orelse return null);
     const tuning = self.cublaslt_bf16_tuning_profile.tuningForRows(rows);
@@ -13751,7 +13751,7 @@ const CudaPrefillProfileScope = struct {
     category: CudaPrefillProfileCategory,
     slot: u32,
 
-    fn end(self: *CudaPrefillProfileScope) void {
+    pub fn end(self: *CudaPrefillProfileScope) void {
         finishProfileSlot(self.compute, self.slot, .{ .prefill = self.category });
     }
 };
@@ -13771,7 +13771,7 @@ fn beginDecodeProfile(self: *CudaCompute, category: CudaDecodeProfileCategory, r
     return .{ .compute = self, .category = category, .slot = slot };
 }
 
-fn beginPrefillProfile(self: *CudaCompute, category: ?CudaPrefillProfileCategory, rows: usize) ?CudaPrefillProfileScope {
+pub fn beginPrefillProfile(self: *CudaCompute, category: ?CudaPrefillProfileCategory, rows: usize) ?CudaPrefillProfileScope {
     const resolved_category = category orelse return null;
     if (rows <= 1) return null;
     if (!self.runtime_policy.prefill_profile) return null;
@@ -19587,7 +19587,7 @@ fn createI32ScalarTensorFromLease(self: *CudaCompute, lease: *DeviceBufferLease)
     return tensor;
 }
 
-fn createTensorWithDTypeAndBf16Mirror(
+pub fn createTensorWithDTypeAndBf16Mirror(
     self: *CudaCompute,
     device: buffer_mod.DeviceBuffer,
     bf16_mirror: buffer_mod.DeviceBuffer,
@@ -36030,6 +36030,9 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .packedGeluMultiply = &packedGeluMultiply,
     .embeddingWorkspaceNorm = &embeddingWorkspaceNorm,
     .embeddingStreamedFFN = &embeddingStreamedFFN,
+    .embeddingCompactAttention = &@import("families/embedding_gemma2/compute.zig").embeddingCompactAttention,
+    .embeddingFeedForwardBlock = &@import("families/embedding_gemma2/compute.zig").embeddingFeedForwardBlock,
+    .embeddingPerLayerInput = &@import("families/embedding_gemma2/compute.zig").embeddingPerLayerInput,
     .linearNoBiasActivationSliceLastDim = &linearNoBiasActivationSliceLastDim,
     .addMultiplyScalarTensor = &addMultiplyScalarTensor,
     .addWeightedScalars = &addWeightedScalars,

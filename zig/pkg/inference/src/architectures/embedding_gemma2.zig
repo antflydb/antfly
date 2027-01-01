@@ -541,6 +541,31 @@ test "embeddinggemma2 sliding ranges preserve positions holes and batch isolatio
     for (actual, expected) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-6);
 }
 
+/// The layer's attention half as one backend entry over compact rows (every
+/// row a key, one ordered key interval per row), from the layer's input rows
+/// before its input norm. Null where the backend or the rows do not take it.
+fn compactAttention(cb: *const ComputeBackend, cfg: Config, input: CT, vis: Visibility, batch: usize, seq: usize, layer: usize) !?CT {
+    const run = cb.vtable.embeddingCompactAttention orelse return null;
+    const rows = batch * seq;
+    if (cb.vtable.segmentAttentionGrouped == null or vis.gather.len != rows) return null;
+    if (vis.device_positions == null) for (vis.gather, 0..) |row, i| if (row != i) return null;
+    const windowed_layer = cfg.window(layer) != std.math.maxInt(u32);
+    const host_ranges: []const u32 = (if (windowed_layer) vis.windowed else vis.ranges) orelse return null;
+    const metadata = (if (windowed_layer) vis.window_metadata else vis.global_metadata) orelse return null;
+    if (!singleOrderedRanges(host_ranges, rows)) return null;
+    return run(cb.ptr, layer, input, vis.device_positions, metadata, .{
+        .rows = @intCast(rows),
+        .hidden = @intCast(cfg.hidden_size),
+        .heads = @intCast(cfg.num_attention_heads),
+        .kv_heads = @intCast(cfg.kvHeads(layer)),
+        .dim = @intCast(cfg.headDim(layer)),
+        .sequence = @intCast(seq),
+        .eps = cfg.rms_norm_eps,
+        .theta = cfg.theta(layer),
+        .score_scale = 1,
+    });
+}
+
 fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, input: CT, vis: Visibility, batch: usize, seq: usize, layer: usize) !CT {
     const rows = batch * seq;
     const d = cfg.headDim(layer);
@@ -735,6 +760,28 @@ fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Confi
     return linear(cb, layer, "self_attn.o_proj.weight", result, rows, heads * d, cfg.hidden_size);
 }
 
+/// Each row sees one non-empty key interval (the later pairs of its six
+/// values empty), starts and ends non-decreasing over rows, inside `rows`.
+fn singleOrderedRanges(ranges: []const u32, rows: usize) bool {
+    if (ranges.len < rows * 6) return false;
+    var first: u32 = 0;
+    var end: u32 = 0;
+    for (0..rows) |row| {
+        const r = ranges[row * 6 ..][0..6];
+        if (r[0] >= r[1] or r[1] > rows or r[0] < first or r[1] < end or r[2] != r[3] or r[4] != r[5]) return false;
+        first = r[0];
+        end = r[1];
+    }
+    return true;
+}
+
+test "singleOrderedRanges takes ordered single intervals only" {
+    try std.testing.expect(singleOrderedRanges(&.{ 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 }, 2));
+    try std.testing.expect(!singleOrderedRanges(&.{ 0, 2, 0, 0, 0, 0, 0, 2, 1, 2, 0, 0 }, 2));
+    try std.testing.expect(!singleOrderedRanges(&.{ 1, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 }, 2));
+    try std.testing.expect(!singleOrderedRanges(&.{ 0, 3, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0 }, 2));
+}
+
 const LayerFrameBatch = struct {
     slices: [24]CT = undefined,
     count: usize = 0,
@@ -774,74 +821,95 @@ fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Co
     if (profile and frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
     var attention_region = if (profile) try cb.decoderRuntimePushComputeRegion(.attention_project) else ops.DecoderRuntimeComputeRegionScope{};
     defer attention_region.deinit();
-    const n = try norm(cb, layer, "input_layernorm.weight", input, h, cfg.rms_norm_eps);
-    defer cb.free(n);
-    var attn: ?CT = try attention(cb, allocator, cfg, n, vis, batch, seq, layer);
+    var attn: ?CT = try compactAttention(cb, cfg, input, vis, batch, seq, layer) orelse blk: {
+        const n = try norm(cb, layer, "input_layernorm.weight", input, h, cfg.rms_norm_eps);
+        defer cb.free(n);
+        break :blk try attention(cb, allocator, cfg, n, vis, batch, seq, layer);
+    };
     defer if (attn) |value| cb.free(value);
-    const residual = try normResidual(cb, layer, "post_attention_layernorm.weight", &attn, input, h, cfg.rms_norm_eps, 1);
-    defer cb.free(residual);
     attention_region.deinit();
     var ffn_region = if (profile) try cb.decoderRuntimePushComputeRegion(.ffn) else ops.DecoderRuntimeComputeRegionScope{};
     defer ffn_region.deinit();
-    const fnorm = try norm(cb, layer, "pre_feedforward_layernorm.weight", residual, h, cfg.rms_norm_eps);
-    defer cb.free(fnorm);
-    var down: ?CT = blk: {
-        if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, true)) |output| break :blk output;
-        const product = product: {
-            if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, false)) |fused| break :product fused;
-            var names: [2][128]u8 = undefined;
-            const prepared = if (cb.vtable.embeddingModelLinear) |run| try run(cb.ptr, layer, .packed_ffn, fnorm, rows, h, 2 * cfg.intermediate_size) else null;
-            if (prepared orelse if (cb.vtable.wraps) null else try cb.linearPackedNamed(fnorm, &.{
-                try std.fmt.bufPrint(&names[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
-                try std.fmt.bufPrint(&names[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
-            }, &.{ cfg.intermediate_size, cfg.intermediate_size }, rows, h)) |packed_rows| {
-                defer cb.free(packed_rows);
-                if (cb.vtable.packedGeluMultiply) |op| if (try op(cb.ptr, packed_rows, rows, cfg.intermediate_size)) |product| break :product product;
-                const gate = try cb.sliceLastDim(packed_rows, 0, cfg.intermediate_size);
-                defer cb.free(gate);
-                const up = try cb.sliceLastDim(packed_rows, cfg.intermediate_size, cfg.intermediate_size * 2);
+    const ffn = ffn_block: {
+        if (cb.vtable.embeddingFeedForwardBlock) |run| if (try run(cb.ptr, layer, input, attn.?, .{
+            .rows = @intCast(rows),
+            .hidden = @intCast(h),
+            .intermediate = @intCast(cfg.intermediate_size),
+            .eps = cfg.rms_norm_eps,
+        })) |output| break :ffn_block output;
+        const residual = try normResidual(cb, layer, "post_attention_layernorm.weight", &attn, input, h, cfg.rms_norm_eps, 1);
+        defer cb.free(residual);
+        const fnorm = try norm(cb, layer, "pre_feedforward_layernorm.weight", residual, h, cfg.rms_norm_eps);
+        defer cb.free(fnorm);
+        var down: ?CT = blk: {
+            if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, true)) |output| break :blk output;
+            const product = product: {
+                if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, false)) |fused| break :product fused;
+                var names: [2][128]u8 = undefined;
+                const prepared = if (cb.vtable.embeddingModelLinear) |run| try run(cb.ptr, layer, .packed_ffn, fnorm, rows, h, 2 * cfg.intermediate_size) else null;
+                if (prepared orelse if (cb.vtable.wraps) null else try cb.linearPackedNamed(fnorm, &.{
+                    try std.fmt.bufPrint(&names[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
+                    try std.fmt.bufPrint(&names[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
+                }, &.{ cfg.intermediate_size, cfg.intermediate_size }, rows, h)) |packed_rows| {
+                    defer cb.free(packed_rows);
+                    if (cb.vtable.packedGeluMultiply) |op| if (try op(cb.ptr, packed_rows, rows, cfg.intermediate_size)) |product| break :product product;
+                    const gate = try cb.sliceLastDim(packed_rows, 0, cfg.intermediate_size);
+                    defer cb.free(gate);
+                    const up = try cb.sliceLastDim(packed_rows, cfg.intermediate_size, cfg.intermediate_size * 2);
+                    defer cb.free(up);
+                    break :product (try cb.activationMultiply(gate, up, .gelu)) orelse return error.EmbeddingGemma2OperationUnavailable;
+                }
+                var gate: ?CT = try linear(cb, layer, "mlp.gate_proj.weight", fnorm, rows, h, cfg.intermediate_size);
+                defer if (gate) |value| cb.free(value);
+                const up = try linear(cb, layer, "mlp.up_proj.weight", fnorm, rows, h, cfg.intermediate_size);
                 defer cb.free(up);
-                break :product (try cb.activationMultiply(gate, up, .gelu)) orelse return error.EmbeddingGemma2OperationUnavailable;
-            }
-            var gate: ?CT = try linear(cb, layer, "mlp.gate_proj.weight", fnorm, rows, h, cfg.intermediate_size);
-            defer if (gate) |value| cb.free(value);
-            const up = try linear(cb, layer, "mlp.up_proj.weight", fnorm, rows, h, cfg.intermediate_size);
-            defer cb.free(up);
-            if (try cb.activationMultiply(gate.?, up, .gelu)) |fused| break :product fused;
-            const activated = try geluLastUse(cb, &gate);
-            defer cb.free(activated);
-            break :product try cb.multiply(activated, up);
+                if (try cb.activationMultiply(gate.?, up, .gelu)) |fused| break :product fused;
+                const activated = try geluLastUse(cb, &gate);
+                defer cb.free(activated);
+                break :product try cb.multiply(activated, up);
+            };
+            defer cb.free(product);
+            break :blk try linear(cb, layer, "mlp.down_proj.weight", product, rows, cfg.intermediate_size, h);
         };
-        defer cb.free(product);
-        break :blk try linear(cb, layer, "mlp.down_proj.weight", product, rows, cfg.intermediate_size, h);
+        defer if (down) |value| cb.free(value);
+        break :ffn_block try normResidual(cb, layer, "post_feedforward_layernorm.weight", &down, residual, h, cfg.rms_norm_eps, 1);
     };
-    defer if (down) |value| cb.free(value);
-    const ffn = try normResidual(cb, layer, "post_feedforward_layernorm.weight", &down, residual, h, cfg.rms_norm_eps, 1);
     defer cb.free(ffn);
     ffn_region.deinit();
     var ple_region = if (profile) try cb.decoderRuntimePushComputeRegion(.ple) else ops.DecoderRuntimeComputeRegionScope{};
     defer ple_region.deinit();
-    const ple = if (packed_ple) |packed_input|
-        try cb.sliceLastDim(packed_input, (layer - packed_first) * cfg.per_layer_input_dim, (layer - packed_first + 1) * cfg.per_layer_input_dim)
-    else blk: {
-        const projected = try cb.linearNoBias(embeddings, slice.?, rows, h, cfg.per_layer_input_dim);
-        defer cb.free(projected);
-        const ps = try scaled(cb, projected, 1 / @sqrt(@as(f32, @floatFromInt(h))));
-        defer cb.free(ps);
-        const pnw = try globalWeight(cb, .ple_norm);
-        defer cb.free(pnw);
-        break :blk try cb.rmsNorm(ps, pnw, cfg.per_layer_input_dim, cfg.rms_norm_eps);
+    var po: ?CT = ple_block: {
+        if (packed_ple == null) if (cb.vtable.embeddingPerLayerInput) |run| {
+            if (try run(cb.ptr, layer, ffn, embeddings, .{
+                .rows = @intCast(rows),
+                .hidden = @intCast(h),
+                .width = @intCast(cfg.per_layer_input_dim),
+                .eps = cfg.rms_norm_eps,
+                .scale = 1 / @sqrt(@as(f32, @floatFromInt(h))),
+            })) |output| break :ple_block output;
+        };
+        const ple = if (packed_ple) |packed_input|
+            try cb.sliceLastDim(packed_input, (layer - packed_first) * cfg.per_layer_input_dim, (layer - packed_first + 1) * cfg.per_layer_input_dim)
+        else blk: {
+            const projected = try cb.linearNoBias(embeddings, slice.?, rows, h, cfg.per_layer_input_dim);
+            defer cb.free(projected);
+            const ps = try scaled(cb, projected, 1 / @sqrt(@as(f32, @floatFromInt(h))));
+            defer cb.free(ps);
+            const pnw = try globalWeight(cb, .ple_norm);
+            defer cb.free(pnw);
+            break :blk try cb.rmsNorm(ps, pnw, cfg.per_layer_input_dim, cfg.rms_norm_eps);
+        };
+        defer cb.free(ple);
+        var pg: ?CT = try linear(cb, layer, "ple_block.per_layer_input_gate.weight", ffn, rows, h, cfg.per_layer_input_dim);
+        defer if (pg) |value| cb.free(value);
+        const pp = (try cb.activationMultiply(pg.?, ple, .gelu)) orelse blk: {
+            const pga = try geluLastUse(cb, &pg);
+            defer cb.free(pga);
+            break :blk try cb.multiply(pga, ple);
+        };
+        defer cb.free(pp);
+        break :ple_block try linear(cb, layer, "ple_block.per_layer_projection.weight", pp, rows, cfg.per_layer_input_dim, h);
     };
-    defer cb.free(ple);
-    var pg: ?CT = try linear(cb, layer, "ple_block.per_layer_input_gate.weight", ffn, rows, h, cfg.per_layer_input_dim);
-    defer if (pg) |value| cb.free(value);
-    const pp = (try cb.activationMultiply(pg.?, ple, .gelu)) orelse blk: {
-        const pga = try geluLastUse(cb, &pg);
-        defer cb.free(pga);
-        break :blk try cb.multiply(pga, ple);
-    };
-    defer cb.free(pp);
-    var po: ?CT = try linear(cb, layer, "ple_block.per_layer_projection.weight", pp, rows, cfg.per_layer_input_dim, h);
     defer if (po) |value| cb.free(value);
     const graph_scale = if (cb.kind() == .graph) try weight(cb, layer, "layer_scalar") else null;
     defer if (graph_scale) |scalar| cb.free(scalar);
