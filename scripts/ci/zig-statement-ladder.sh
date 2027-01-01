@@ -84,6 +84,8 @@ if [[ "$stage" == release ]]; then
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
         "retained read client search cohort certifies catalog timeout only before a mounted BEGIN"
+        "retained read client search cohort preserves a cold fence refusal only on internal admission expiry"
+        "distributed txn preparation retries a recovering owner only inside the original read budget"
         "distributed txn topology admits online copy but fences freeze cancellation and stale epochs"
         "bound source admission only certifies stale catalog rejection before BEGIN"
         "QuePaxa HTTP read admission repairs a local vote that arrived before frozen capture"

@@ -384,6 +384,7 @@ def test_release_requires_replica_retry_evidence_from_each_owner():
         "antfly-api-ranked-cohort-test",
         "antfly-catalog-contract-test",
         "antfly-data-runtime-test",
+        "antfly-api-table-read-test",
         "antfly-api-transactions-test",
         "source-admission-test",
         "common-http-retained-io-test",
@@ -401,15 +402,22 @@ def test_release_requires_replica_retry_evidence_from_each_owner():
     ):
         assert f'"{selector}"' in runtime
         assert f'-Dtest-filter="{selector}"' in ladder
-    assert len(set(migration.REPLICA_RETRY_TESTS)) == 22
-    assert set(migration.REPLICA_RETRY_TESTS).isdisjoint(migration.AUTHORIZATION_TESTS)
+    required = set(migration.REPLICA_RETRY_TESTS)
+    # A cold fence can retain a refusal through the last RPC. Transaction
+    # preparation can retry only the read under the original routing view.
+    assert {
+        "retained read client search cohort preserves a cold fence refusal only on internal admission expiry",
+        "distributed txn preparation retries a recovering owner only inside the original read budget",
+    } <= required
+    assert len(required) == 24
+    assert required.isdisjoint(migration.AUTHORIZATION_TESTS)
+    complete = "".join(checks.values()) + "Build Summary: 1/1 steps succeeded\n"
     for name in migration.REPLICA_RETRY_TESTS:
         assert name in migration.STORAGE_TESTS
-        incomplete = "".join(row for key, row in checks.items() if key != name)
-        with pytest.raises(ValueError, match=name):
-            gate.engine_checks(
-                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
-            )
+        for replacement in ("", checks[name].replace("OK", "SKIP")):
+            invalid = complete.replace(checks[name], replacement)
+            with pytest.raises(ValueError, match=name):
+                gate.engine_checks(invalid.splitlines())
 
 
 @pytest.mark.parametrize("name", migration.BACKUP_ADMISSION_TESTS)

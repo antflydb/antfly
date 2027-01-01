@@ -115,6 +115,8 @@ CATALOG_RECOVERY_TESTS = (
 # proof of no effect. Recovery of an uncertain write observes durable state.
 REPLICA_RETRY_TESTS = (
     "retained read client search cohort certifies catalog timeout only before a mounted BEGIN",
+    "retained read client search cohort preserves a cold fence refusal only on internal admission expiry",
+    "distributed txn preparation retries a recovering owner only inside the original read budget",
     "distributed txn topology admits online copy but fences freeze cancellation and stale epochs",
     "bound source admission only certifies stale catalog rejection before BEGIN",
     "std http executor retains socket write failures and uncertain delivery",
