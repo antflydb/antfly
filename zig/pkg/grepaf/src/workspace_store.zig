@@ -244,7 +244,7 @@ pub const Generation = struct {
         }
         std.mem.sort(Entry, self.entries.items, {}, struct {
             fn less(_: void, x: Entry, y: Entry) bool {
-                return std.mem.order(u8, x.path, y.path) == .lt;
+                return inventory.orderPath(x.path, y.path) == .lt;
             }
         }.less);
         for (self.entries.items, 0..) |entry, i| {
@@ -276,7 +276,7 @@ pub const Generation = struct {
             var left = left_it.next();
             var right = right_it.next();
             while (left != null or right != null) {
-                const order: std.math.Order = if (left == null) .gt else if (right == null) .lt else std.mem.order(u8, left.?.path, right.?.path);
+                const order: std.math.Order = if (left == null) .gt else if (right == null) .lt else inventory.orderPath(left.?.path, right.?.path);
                 const path = if (order == .lt) left.?.path else right.?.path;
                 if (order != .eq or !std.mem.eql(u8, &left.?.digest, &right.?.digest) or left.?.explicit_file != right.?.explicit_file)
                     try self.addChange(path);
