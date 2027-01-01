@@ -27712,6 +27712,185 @@ natively in the tests above.
   decision); on CUDA the F16 device copies are now the default, with every
   transcript of the sweep unchanged and the file on disk F32.
 
+## Tier 1 encoders on plans only, round three, 2027-01-01
+
+Branch `plan-2106-encoders3` from plan-2106 4fc891c7c2 (round two and the
+wasm fix merged). Follows "Tier 1 encoders on plans only, round two".
+
+### Post-merge checks
+
+- `zig build wasm -Dwasm=true` and its wasm64 build pass (glowworm,
+  4fc891c7c2). Under Node 24 (stinkbug): `web/test-wasm-abi.mjs wasm32` and
+  `wasm64` pass, `web/test-whisper-wasm.mjs` passes, the browser diarizer
+  module (`web/test-diarization-wasm.mjs` with the Nemotron 3 checkpoint)
+  passes with the q8_0 GGUF agreeing on 100% of frames, and the browser
+  Parakeet module (`web/test-parakeet-wasm.mjs`, wasm64, F32 safetensors)
+  transcribes `whisper_quality.wav` exactly ("The quick brown fox jumps
+  over the lazy dog.").
+- `scripts/check_pruned_builds.sh --jobs 2` on 4fc891c7c2: 68 of 68. The 17
+  non-CUDA failures of round two are gone (177014e3b8, `Shadow.initEmpty`).
+
+### Whisper after the cross-attention K/V change (CUDA)
+
+`sweep.py --groups whisper-small`, the round-two ReleaseFast binary, one
+priority hold, medians in ms:
+
+| whisper-small | Ours | whisper.cpp | PyTorch f16 | Ours / fastest |
+|---|---|---|---|---|
+| 5 s | 73.4 | 98.3 | 96.9 | 0.76 |
+| 30 s | 239 | 267 | 335 | 0.89 |
+| 180 s | 1,631 | 1,937 | 2,540 | 0.84 |
+
+| large-v3-turbo | Ours | whisper.cpp | Ours / whisper.cpp |
+|---|---|---|---|
+| 5 s | 125 | 239 | 0.52 |
+| 30 s | 262 | 398 | 0.66 |
+| 180 s | 1,773 | 2,447 | 0.72 |
+
+Words agree with whisper.cpp on 100, 100 and 95.1% (small) and 100, 100 and
+99.8% (turbo; the PyTorch f16 arm failed to run for turbo). Peaks: small 1,031 MiB
+device and 652 MiB RSS against whisper.cpp's 1,008 / 724; turbo 1,959 / 673
+against 2,102 / 730. Still ahead of whisper.cpp.
+No build before the change was timed in the same session, so "no slower than
+before" rests on these ratios only.
+
+### Profiles on the GB10
+
+nsys recorded no CUDA kernel data for either queued profile (Parakeet x8,
+diarizer 600 s): CUPTI is restricted for our user on glowworm. The diarizer's
+stage trace (`ANTFLY_DIARIZATION_STAGE_TRACE=1`) did work. A warm 600 s
+request spans about 500 ms:
+- 23 planned steps take 307 ms (14 ms each at 684 rows);
+- 59 embeds take 10 ms;
+- about 185 ms is host time between stages: embed to embed 2.3 ms (x37),
+  step to embed 3.8 ms (x21).
+
+### Tried and dropped: two changes that did not help
+
+Both were measured in one priority hold on the GB10: ReleaseFast install,
+`sweep.py --groups parakeet,diarizer`, two interleaved rounds, with temporary
+switches (since removed) for the old arm. Medians in ms, round 1 / round 2.
+
+- **The conformer core over equal-length sequences in one call.** The
+  attention core ran as batched products over `heads x sequences` entries,
+  and the depthwise conv put sequences side by side along channels. Batched
+  rows equal the per-piece rows, and transcripts were unchanged (tests on
+  CUDA and Metal). Concurrency did not move:
+  - 30 s x4: 264 / 261 against 260 / 260;
+  - 30 s x8: 485 / 479 against 483 / 480;
+  - PyTorch bf16: 240 / 243 and 342 / 337.
+- **The streamed diarizer's log-mel rows from the device front end.** A
+  range form of `log_mel_graph.Frontend` matched the host's
+  `LogMelPlan.rangeAlloc` within 2e-3. It changed little:
+  - CUDA 600 s: 567 / 540 against 565 / 565;
+  - CUDA 180 s: 161 / 152 against 161 / 154;
+  - PyTorch bf16 600 s: 377 / 369;
+  - Metal CLI (stinkbug), medians of two rounds: 600 s 578.3 against
+    574.5, 60 s 55.9 against 55.0, with segments identical.
+
+  The host gaps are therefore not mostly the transform. Reading, resampling
+  and stream bookkeeping are the next suspects.
+
+Both were removed.
+
+### Gemma 4 / EmbeddingGemma 2 audio (USM) segments
+
+Gemma 4 E2B's GGUF audio encoder on Metal (stinkbug, 4fc891c7c2,
+`gpt gemma4-vision --audio`, `ANTFLY_INFERENCE_PLAN_STATS=1`) already runs
+each guided forward as one segment: 628 nodes, no eager calls, the same rows
+hash each pass. Only the first, unguided forward breaks, into 187 segments
+(`clampScalar` x164, `clippedLinear` x98). The per-layer `modelConstant` and
+clamp lookups belong to the other route: the safetensors (EmbeddingGemma 2)
+store. That route is not planned at all, because `planned_audio` requires a
+GGUF store; it runs retained schedules. Moving it onto the same planned
+encoder, with those lookups as plan constants, and deleting the old route is
+not done.
+
+### NomicBERT on Metal
+
+- `preplanMetalEncoder` now declines when the backend's regions are hidden
+  (inside a plan).
+- The encoder therefore takes plain ops, and `nomic_bert.forwardEmbeddingPlanned`
+  runs it through `plan.runDetached` (regions hidden). The backend's masked
+  mean and L2 norm then run on the detached rows.
+- `nomic_bert` on Metal joins `plan_safe_architectures`.
+
+Not measured yet: the checkpoint has to be pulled again on stinkbug.
+
+### Parakeet and the diarizer: precision chosen at load (user decision)
+
+The decision:
+- The download stays the F32 `model.safetensors`; the pull and manifest
+  default are unchanged.
+- Each backend picks its precision at load.
+- The TDT decoder (`decoder.`, `joint.`, `encoder_projector.`) stays F32.
+
+On CUDA the encoder matrices are one F16 device copy each (round two).
+
+On Metal both models load the checkpoint's F32 matrices, mapped. A Metal
+load-time F16 copy was built and measured, and did not meet the bar, so it
+is not in this branch. The mechanism was a `convert_f16` flag on the
+hosted store's lazy entries: round a dense F32 source to one owned F16 host
+copy at load, and drop a pointwise convolution's unit axis as the F16 export
+does.
+- Parakeet marked the tensors `tensorType(.f16, ...)` selects.
+- The diarizer marked its rank-two matrices under `model.audio_tower.`.
+
+stinkbug (M4 Max), ReleaseFast install, warm server per arm, two
+interleaved rounds, medians in ms (round 1 / round 2). The old arm used a
+temporary switch, since removed.
+
+| Parakeet, served | F16 at load | F32 (current) |
+|---|---|---|
+| 10 s | 48.8 / 48.4 | 48.3 / 55.3 |
+| 180 s | 451.9 / 448.1 | 462.8 / 464.8 |
+| 30 s, four at once | 304.4 / 299.7 | 307.9 / 309.3 |
+| 30 s, eight at once | 590.2 / 582.3 | 597.1 / 601.3 |
+
+Transcripts were identical between the arms:
+- served: every case and repeat;
+- CLI: 10 s (29 words), 180 s (493) and 600 s (1,637).
+
+The 60-minute check did not run. The CLI refuses a 115 MB WAV
+(`FileTooLarge`), no 60-minute speaker mix is left on any host, and no FLAC
+encoder was at hand.
+
+The bar was missed on three counts:
+- **10 s:** the first round is 0.5 ms slower.
+- **Peak memory:** CLI `peak memory footprint` is not lower. 10 s
+  2,961 MB against 2,977; 180 s 4,146 against 4,135; 600 s 4,280 against
+  4,276. The F16 GGUF saved 1.21 GB on 2026-12-24, but rounding at load
+  reads every F32 page, and the F16 host copy sits beside the F32 mapping's
+  resident pages, so nothing is saved.
+- **Load time:** warm-up rose to 8.4 s (scalar rounding of 2.4 GB).
+
+The diarizer with F16 at load (CLI, one process each) was slower and no
+smaller, with segments identical:
+- 600 s: 626 / 625 against 589 / 600 ms;
+- 60 s: 60 to 64 against 56 ms;
+- peak 659 against 654 MB.
+
+Saving the memory would take dropping the F32 mapping's pages after rounding
+(or a converted file), plus a vectorized conversion.
+
+### Not done
+
+- Metal load-time F16 for Parakeet: release the F32 pages after
+  rounding, vectorize the rounding, and rerun the bar with a 60-minute
+  FLAC.
+- The safetensors (EmbeddingGemma 2) audio route onto plans, and deleting
+  its retained-schedule route (above).
+- Concurrent Parakeet and the diarizer from 180 s on CUDA are still behind
+  PyTorch bf16 (x8 480 against 340; diarizer 600 s 540 to 565 against
+  370 to 377). Without CUPTI, a sync-after-launch profile is the next tool.
+- Whisper's log-mel front end on the device (the host mel is 9 ms at 30 s on
+  the GB10): it needs the encoder session to take PCM or a device tensor.
+- NomicBERT timing, planned against direct.
+- The diarizer's clock-down after 2 s idle on Metal: not re-measured. The
+  2026-12-22 measurements (a warm-hold chain made the next frame slower;
+  PyTorch MPS is 2 to 3 times slower with idle gaps too) leave no
+  warm-up that would not burn power.
+
 ## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
 
 Branch `plan-2106-a4bcuda-r8` (hand-back head `a4bcuda-r8-head`), on
