@@ -91854,7 +91854,9 @@ fn consumerTests() type {
                 // 560 ms unless canceled inside the first capped pause.
                 const passes: usize = if (cancel) 6 else 7;
                 try std.testing.expectEqual([_]usize{ passes, passes }, fixture.calls);
-                try std.testing.expectEqual([_]u32{ 500, 500 }, fixture.first_timeouts);
+                // The HTTP client also charges encoding and authority setup
+                // against the probe. Only the outer pass clock is synthetic.
+                for (fixture.first_timeouts) |ms| try std.testing.expect(ms > 0 and ms <= 500);
                 try std.testing.expectEqual(@as(u64, if (cancel) 320 else 600) * std.time.ns_per_ms, fixture.ns);
             }
         }
