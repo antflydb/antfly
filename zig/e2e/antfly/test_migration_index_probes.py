@@ -1177,6 +1177,80 @@ def test_voter_sql_diagnostic_only_discloses_recognized_categories(message, cate
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 55000{detail}"
 
 
+def test_voter_sql_boundary_reports_only_new_complete_error_markers(tmp_path):
+    from retained_statement_qualification import _StatementFailure
+
+    callback = b"runtime callback returned untransportable error method="
+    boundary = b"runtime boundary unclassified error="
+    sql = b"SQL execution internal failure err="
+    log = tmp_path / "owner"
+    log.write_bytes(b"error: " + callback + b"stale err=Previous\n")
+    start = tuple(log_positions([log]))
+    with log.open("ab") as stream:
+        stream.write(b"warning: " + sql + b"RuntimeBoundaryFailure\n")
+        stream.write(b"error: " + callback + b"open_read err=OwnerBusy\r\n")
+        stream.write(
+            b'{"ts":"2027-01-01T12:34:56Z","level":"err","scope":"default","msg":"'
+            + callback
+            + b'admit err=RetryLater"}\n'
+        )
+        stream.write(
+            b"2027-01-01T12:34:56Z debug [default] " + boundary + b"CutExpired\n"
+        )
+        stream.write(
+            b"2027-01-01T12:34:56Z err   [default] "
+            + callback
+            + b"open_read err=OwnerBusy\n"
+        )
+        stream.write(b"error: " + callback + b"scan err=Closed\n")
+    failure = _StatementFailure(
+        "relational",
+        "capture",
+        SimpleNamespace(
+            status_code=500, json=lambda: {"code": "XX000", "message": "private"}
+        ),
+        start,
+    )
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "relational capture HTTP 500 SQLSTATE XX000 (RuntimeBoundaryFailure,"
+        "observed=boundary/CutExpired,observed=callback/admit/RetryLater,"
+        "observed=callback/open_read/OwnerBusy)"
+    )
+
+
+def test_voter_sql_boundary_rejects_embedded_or_malformed_diagnostics(tmp_path):
+    from retained_statement_qualification import _StatementFailure
+
+    log = tmp_path / "owner"
+    log.touch()
+    start = tuple(log_positions([log]))
+    callback = b"runtime callback returned untransportable error method="
+    with log.open("ab") as stream:
+        stream.write(b"query=SQL execution internal failure err=Private\n")
+        stream.write(b"warning: SQL execution internal failure err=Private sql=data\n")
+        stream.write(b"query=" + callback + b"user err=Secret\n")
+        stream.write(b"error: " + callback + b"priv/ate err=Secret\n")
+        stream.write(b"error: " + callback + b"a" * 81 + b" err=Secret\n")
+        stream.write(b"error: " + callback + b"user err=Private key=data\n")
+        stream.write(b"error: " + callback + b"user err=private\n")
+        stream.write(b"debug: runtime boundary unclassified error=" + b"X" * 81 + b"\n")
+        stream.write(
+            b'{"ts":"2027-01-01T12:34:56Z","level":"err","scope":"default","msg":"'
+            + callback
+            + b'user err=Secret","sql":"more"}\n'
+        )
+        stream.write(b"error: " + callback + b"user err=Incomplete")
+    failure = _StatementFailure(
+        "document",
+        "capture",
+        SimpleNamespace(status_code=500, json=lambda: {"code": "XX000"}),
+        start,
+    )
+    assert not failure.retry_capture
+    assert str(failure) == "document capture HTTP 500 SQLSTATE XX000"
+
+
 def test_voter_cancellation_reports_only_new_complete_stage_markers(tmp_path):
     from retained_statement_qualification import _StatementFailure
 

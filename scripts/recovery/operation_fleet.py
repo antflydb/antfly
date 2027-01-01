@@ -320,7 +320,7 @@ class FleetAdapter:
         turn = _Turn(self, ctx, data)
         for key in self.order:
             turn.call(key, "validate", advance=True)
-        return Step(data)
+        return turn.step()
 
     def prepare(self, ctx, data):
         turn = _Turn(self, ctx, data)
@@ -328,10 +328,10 @@ class FleetAdapter:
             prepared = data.get("prepared", 0)
             turn.call(self.order[prepared], "prepare", advance=True)
             data["prepared"] = prepared + 1
-            return Step(data, done=data["prepared"] == len(self.order))
+            return turn.step(done=data["prepared"] == len(self.order))
         for key in self.order:
             turn.call(key, "prepare")
-        return Step(data)
+        return turn.step()
 
     def execute(self, ctx, data):
         turn = _Turn(self, ctx, data)
@@ -340,7 +340,7 @@ class FleetAdapter:
         for field in ("bytes", "files") if self.restoring else ("rows",):
             data[field] = sum(state.get(field, 0) for state in data["states"].values())
         data["batches"] += 1
-        return Step(data, done=data["members"] == len(self.order))
+        return turn.step(done=data["members"] == len(self.order))
 
     def verify(self, ctx, data):
         turn = _Turn(self, ctx, data)
@@ -351,7 +351,7 @@ class FleetAdapter:
         if self.restoring:
             return turn.restore_barrier()
         proofs = turn.verify_all()
-        return Step(data, evidence=self._receipt("verify", proofs))
+        return turn.step(evidence=self._receipt("verify", proofs))
 
     def publish(self, ctx, data):
         turn = _Turn(self, ctx, data)
@@ -382,7 +382,7 @@ class FleetAdapter:
                 k: turn.confirm_published(k, turn.receipt(k, "publish"))
                 for k in self.order
             }
-            return Step(data, evidence=self._receipt("retire", retained))
+            return turn.step(evidence=self._receipt("retire", retained))
 
         retired = data.setdefault("retired", {})
         key = turn.next(retired)
@@ -398,7 +398,7 @@ class FleetAdapter:
                 turn.confirm_published(peer, turn.receipt(peer, "publish"))
         if not armed:
             data["retirement_gate"] = gate
-            return Step(data, done=False)
+            return turn.step(done=False)
         result = turn.call(key, "retire", advance=True)
         retired[key] = result.evidence
         turn.confirm_removed(key, retired[key])
@@ -571,6 +571,8 @@ class _Turn:
         self.guard = RLock()
         self.failure = None
         self.held = {}
+        self.trees = []
+        self.restore_checks = []
         self.observed = set()
         require(
             data["states"].keys() == fleet.adapters.keys(), "fleet progress changed"
@@ -583,6 +585,25 @@ class _Turn:
         self.check()
         self.budget = _BarrierBudget(fleet, ctx, data)
         self.check()
+
+    def step(self, *, done=True, evidence=None, restore_check=None):
+        # The receipt file sync can outlast the cold checks and generation
+        # leases. Recheck the same files and confirmed absences just before
+        # replacing the claim. Restore cleanup also owns a staging inventory.
+        def check_receipt():
+            for check in self.restore_checks:
+                check()
+            if restore_check is not None:
+                restore_check()
+            require(
+                current_generations(self.trees, check=self.ctx.check),
+                "restore sibling changed",
+            )
+            self.check()
+
+        return Step(
+            self.data, done=done, evidence=evidence, check_receipt=check_receipt
+        )
 
     def next(self, receipts):
         count = len(receipts)
@@ -730,6 +751,12 @@ class _Turn:
             )
         if self.fleet.restoring:
             self.budget.restore(key, phase, result.data)
+            # Before verification there is no fleet proof or published tree
+            # to hold. Preserve each worker's private staging and authority
+            # check through the same receipt boundary as a direct restore.
+            if phase in ("validate", "prepare", "execute"):
+                require(callable(result.check_receipt), "missing restore guard")
+                self.restore_checks.append(result.check_receipt)
         if phase == "execute" and self.fleet.operation in ("migrate", "rotate"):
             before, after = state.get("rows", 0), result.data.get("rows")
             if "adopted" in state:
@@ -830,12 +857,11 @@ class _Turn:
         published = self.ctx.evidence.get("publish", {}).get(
             "receipts", self.data.get("published", {})
         )
-        self.trees = []
         with ExitStack() as held:
             if field is None:
                 require(not published, "publication before verification")
                 verified = self.verify_all(held)
-                return Step(self.data, evidence=self.fleet._receipt("verify", verified))
+                return self.step(evidence=self.fleet._receipt("verify", verified))
             for key in self.fleet.order:
                 if key == current:
                     continue
@@ -913,18 +939,10 @@ class _Turn:
             # Authenticate the whole tree once under its leases. Metadata
             # pins detect drift through the cut without reading every byte
             # again on each sibling check.
-            generation = restore.root_generation(
-                base / name,
-                tree["bytes"],
-                tree["files"],
-                independent=True,
-                single_filesystem=True,
-                check_member=lambda *_: lifecycle.check_deadline(ctx.deadline),
+            observed, generation = restore._pinned_snapshot(
+                ctx, base / name, expected=tree
             )
-            require(
-                restore._snapshot(ctx, base / name) == (tree, leases),
-                "restore sibling changed",
-            )
+            require(observed == (tree, leases), "restore sibling changed")
             self.trees.append((base / name, generation))
             yield
             check()
@@ -1062,8 +1080,8 @@ class _Turn:
                     for key, receipt in claimed.items()
                 }
         if not complete:
-            return Step(self.data, done=False, check_receipt=check_receipt)
+            return self.step(done=False, restore_check=check_receipt)
         self.data.pop(field)
         proof = self.fleet._receipt(self.ctx.phase, receipts)
         self.check()
-        return Step(self.data, evidence=proof, check_receipt=check_receipt)
+        return self.step(evidence=proof, restore_check=check_receipt)

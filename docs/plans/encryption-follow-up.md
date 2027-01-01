@@ -274,6 +274,8 @@ The APFS runs below used stripped Debug CLI `e96cfb2468e1` from
 | --- | --- | --- |
 | Rolling Raft upgrade | All 32 cases passed in 1,814.45 seconds. | `48ade7ae32b9` |
 | Encrypted native archives | All four cases passed. Each included a remount. | `5cf4c921246d` |
+| Restore-job upgrade | Both v0.3.12 cases passed in 131.62 seconds. | `71b55f333fea` |
+| SQL owner recovery | All 33 cases passed in 1,181.94 seconds. | `4e814379e11a` |
 | Secondary-index recovery | 31 of 32 passed. QuePaxa split graph backfill failed during setup. | `dc30e46e07ad` |
 
 The failed transaction logged `CatalogRoutingSnapshotTimeout` at
@@ -284,7 +286,27 @@ now waits for both groups to publish at each serving endpoint before
 the first explicit split write. It retains the live redirects, requires
 an HTTP 201 full-index acknowledgement with the exact inserted count
 and never replays an ambiguous write. All 38 focused fixture checks
-passed (log `0d43117e12a7`).
+passed (log `0d43117e12a7`). The targeted APFS rerun of both split
+backfill cases passed in 107.16 seconds (`fa3bb72392b8`). This used
+the updated fixture with the earlier CLI. Repeat all 32 cases on the
+next engine build.
+
+The offline CI selection now includes five graph and batch selectors.
+All 450 cases from its 133 selectors passed with socket access and
+subprocesses blocked (log `9c82a1d4f410`). The embedded v0.3.12 SDK
+run passed all 28 cases (report `7e92ff9517b7`). It used the pinned
+plaintext archive and verified both the source tree and test driver.
+That run used a local workspace without the APFS remount requirement.
+
+The [managed SQL rotation check](https://github.com/antflydb/antfly/commit/89ded4862b)
+reuses a parameterized query before and after field rekeying, on a
+restored predecessor and on a restored successor with only the new keys.
+A matching public filter decrypted one private cell, even with two
+references to the column. A miss decrypted none. Both SELECT and
+EXPLAIN ANALYZE returned `Forbidden` on a hit and a miss after grant
+revocation. Renewing the grant restored the original results and work
+counts. All eight selected APFS copy, cancellation and rekey cases
+passed on the Debug package (report `b3046c137a74`).
 
 The [admission change](https://github.com/antflydb/antfly/commit/50220425f5)
 classifies a catalog timeout only at a check known to precede dispatch
@@ -315,6 +337,77 @@ compares each transport selector against collected pytest IDs. All
 3,543 migration probe, transport, release and lifecycle tests passed
 (log `887eb7a848c6`). This checks the controller and fixture code. Live
 runs of the new probes and a rebuilt candidate are tracked separately.
+
+### Receipt checks and voter recovery after #2358
+
+All 93 upgrade cases used v0.3.12 as the released writer and
+`e96cfb2468e1` as the current CLI. Each case kept its replication mode.
+The test reports cover separate scopes.
+
+| Upgrade scope | Passed | Report SHA-256 prefix |
+| --- | ---: | --- |
+| Indexed Raft | 2 | `8a19cb09dcc5` |
+| Raft verifiers | 4 | `223ca7d1f315` |
+| Rolling Raft | 32 | `48ade7ae32b9` |
+| Restore jobs | 2 | `71b55f333fea` |
+| Encrypted transfers | 16 | `02e85cd47214` |
+| Authentication | 1 | `0e82d5679cff` |
+| Directory | 4 | `210f708e937d` |
+| Hot standby | 2 | `cea38324a546` |
+| Lite export | 2 | `42cdf69e8a86` |
+| Embedded | 28 | `7e92ff9517b7` |
+
+The same CLI passed all 16 PostgreSQL wire comparisons (log
+`37792a780a0b`), three downstream statement permission tests
+(`d71ca8c84c3f`), two encrypted session expiry cases (`e04e9edc11ae`)
+and two session continuity cases (`4e06620cb472`).
+
+During a relational Raft capture the HTTP service returned
+`RuntimeBoundaryFailure` (log `8d18cc0a27c6`). The Raft-only rerun
+passed (`2548f4c75146`). The two-backend rerun (`82f5fa0f7005`)
+verified all three local index groups on both replacement and rejoin,
+including cold remounts. These runs did not identify the original error.
+The [diagnostics](https://github.com/antflydb/antfly/commit/b7fb05c07b)
+retain bounded error names from the request interval. The
+[HTTP change](https://github.com/antflydb/antfly/commit/5de87839b0)
+maps peer disconnects before a foreign callback serializes them. Standby
+clients require evidence of non-delivery to repeat a mutation.
+
+The [single-store](https://github.com/antflydb/antfly/commit/3ff21f6588),
+[restore](https://github.com/antflydb/antfly/commit/d48267e92e) and
+[fleet](https://github.com/antflydb/antfly/commit/1e5dac7120) controllers
+recheck the files, absences and authority used by a turn after syncing
+the new receipt and before replacing the old one. Restore retains a
+metadata digest from the authenticated scan. Checking the receipt
+does not reread payload bodies or relaunch a worker. All 1,929 selected
+operation, migration and proof tests passed (log `43fec767b905`).
+
+The live replica run observed a committed Raft index record without a
+signature. The [proof fixture](https://github.com/antflydb/antfly/commit/9d7d05aa96)
+allows at most three requests in the same six-second window. A new
+request requires the same completed head, grant, source, binding and
+position plus an explicit unsigned response. Transport failures and
+partial signatures stop the check. Both Raft and QuePaxa passed the
+separate APFS rerun (`a1b4ccfef21f`).
+
+Two QuePaxa mixed split cases failed before cold restart. All three
+left-parent posting reads timed out on one voter. A separate run with
+rejoin enabled stalled before publication of the second range. Both
+cases passed together on an unchanged binary (`0a43d4ff9950`).
+The QuePaxa sparse merge had an unresolved setup write. All 188
+readback passes returned 404. The test stopped without replaying the
+mutation. A fresh one-case run passed (`8612fe8444ff`). These isolated
+reruns leave the original failures open. The [new close check](https://github.com/antflydb/antfly/commit/a6a300c679)
+can defer a scheduled cold open when the installed target changed or
+the old owner is sealed. The raw projection cannot authorize a close.
+The actual close still requires a fresh quorum observation.
+
+The updated release gate requires 338 named results. The 826 release
+and storage policy tests passed (log `1c083a2aab77`). All 450 offline
+fixture checks passed with process launch and network access disabled
+(log `e622ee4fad9e`). The fixture bundle from `a6a300c679` matched all 660 source pins, eight public
+release files and 349 collected cases on the second host
+(`a45e1aad759f`). Running the rebuilt package is a separate check.
 
 ### Component checks for CLI `39347131ab42`
 

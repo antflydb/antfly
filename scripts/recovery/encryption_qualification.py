@@ -114,7 +114,14 @@ CATALOG_RECOVERY_TESTS = (
 # A coordinator can retry a read under its original pins or a write with
 # proof of no effect. Recovery of an uncertain write observes durable state.
 REPLICA_RETRY_TESTS = (
+    "retained read client search cohort certifies catalog timeout only before a mounted BEGIN",
+    "distributed txn topology admits online copy but fences freeze cancellation and stale epochs",
+    "bound source admission only certifies stale catalog rejection before BEGIN",
+    "std http executor retains socket write failures and uncertain delivery",
+    "storage.hot_standby http client and replication reconnect only before mutation delivery",
+    "retained read client search cohort uses delivery evidence only for unpublished admission",
     "retained read client search cohort refreshes a stalled local prefix once without losing other pins",
+    "QuePaxa statement queue scheduled closes defer warming sealed or superseded mounts",
     "QuePaxa statement queue allows retry only before a fresh row can have effects",
     "QuePaxa statement queue resolves an interrupted apply only from its checkpointed row result",
     "QuePaxa statement queue splits only on a witnessed no-effect intent rejection",

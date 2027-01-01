@@ -40,6 +40,7 @@ from test_managed_lifecycle import (
     rotation_job,
 )
 from test_managed_lifecycle import rewrap_table as rewrap_fixture
+from test_operations import after_receipt_sync
 
 rewrap_table = rewrap_fixture
 
@@ -992,6 +993,35 @@ def test_file_rewrap_cancel_reconciles_interrupted_copy(file_rewrap, installed):
     assert h.source.read_bytes() == b"source"
 
 
+def test_cancelled_file_rewrap_checks_retained_generation_at_receipt_sync(
+    file_rewrap, monkeypatch
+):
+    h = file_rewrap
+    advance_to(h.turn, "verify")
+    assert h.turn("cancel")["phase"] == "cancel"
+    assert h.calls == ["stage"]
+
+    def exchange():
+        replacement = h.candidate.with_name("retained-copy")
+        replacement.write_bytes(h.candidate.read_bytes())
+        replacement.replace(h.candidate)
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "cancelled", exchange)
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn("cancel")
+    assert "managed predecessor changed" in str(failed.value.__cause__)
+    pending = h.turn("status")
+    assert pending["claimed"] and pending["phase"] == "cancel"
+    assert "cancel" not in pending["evidence"]
+    assert h.calls == ["stage", "cancel"]
+
+    done = h.turn("cancel")
+    assert done["phase"] == "cancelled"
+    assert done["evidence"]["cancel"]["cleanup_required"] is True
+    assert h.calls == ["stage", "cancel"]
+
+
 def test_one_shot_cannot_take_over_a_controller_rewrap(file_rewrap):
     h = file_rewrap
     advance_to(h.turn, "verify")
@@ -1105,6 +1135,52 @@ def test_migration_rechecks_candidate_size_before_next_writer(
         h.turn()
     assert "staged migration exceeds byte limit" in str(failed.value.__cause__)
     assert h.calls == before
+
+
+@pytest.mark.parametrize(
+    "phase,next_phase", [("execute", "verify"), ("verify", "publish")]
+)
+@pytest.mark.parametrize("changed", ["stage", "provider"])
+def test_single_migration_keeps_pins_through_receipt_sync(
+    staged_copy, monkeypatch, phase, next_phase, changed
+):
+    h = staged_copy
+    advance_to(h.turn, phase)
+    spec = h.plan["spec"]
+    events = []
+
+    def replace_generation():
+        # Identical content can pass fresh verification but cannot be
+        # credited to a handle that checked a different physical file.
+        if changed == "stage":
+            tables = Path(spec["directory"]) / "embedded/tables"
+            path = (
+                tables / (".antfly-protected-" + h.jobs[0]["stage_id"]) / "table.aflite"
+            )
+        else:
+            path = Path(spec["directory_keyring"])
+        replacement = path.with_name(path.name + ".replacement")
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+        events.append(changed)
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, next_phase, replace_generation)
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn()
+    reason = (
+        "migration stage changed"
+        if changed == "stage"
+        else "managed operation inputs changed"
+    )
+    assert reason in str(failed.value.__cause__)
+    assert events == [changed]
+    pending = h.turn("status")
+    assert pending["claimed"] and pending["phase"] == phase
+    assert "verify" not in pending["evidence"]
+    # A sealed reservation is reconciled on a new turn without copying again.
+    assert h.turn()["phase"] == next_phase
+    assert h.calls.count(1) == 1
 
 
 def test_migration_reconciles_a_lost_final_window_once(staged_copy, monkeypatch):

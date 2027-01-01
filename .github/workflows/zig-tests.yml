@@ -1237,6 +1237,9 @@ jobs:
             zig/e2e/antfly/test_index_source_proof.py::test_index_claim_fault_only_holds_delivery \
             zig/e2e/antfly/test_index_source_proof.py::test_held_validation_uses_the_exact_publication_and_budget \
             zig/e2e/antfly/test_index_source_proof.py::test_index_source_requires_fresh_signatures_after_pending \
+            zig/e2e/antfly/test_index_source_proof.py::test_index_source_completion_checks_prefix_before_single_request \
+            zig/e2e/antfly/test_index_source_proof.py::test_consumption_reproof_keeps_the_committed_cut \
+            zig/e2e/antfly/test_index_source_proof.py::test_consumption_reproof_rejects_uncertain_evidence \
             zig/e2e/antfly/test_index_source_proof.py::test_owner_validation_does_not_repeat_an_uncertain_page \
             zig/e2e/antfly/test_index_source_proof.py::test_owner_validation_resume_pins_frozen_target_and_seal \
             zig/e2e/antfly/test_index_source_proof.py::test_index_source_requires_enrolled_countersignature \

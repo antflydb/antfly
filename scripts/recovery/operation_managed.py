@@ -51,6 +51,32 @@ def _migration_input(ctx, plan):
     return pins, digest([[str(name), list(generation)] for name, generation in pins])
 
 
+class _ReceiptPins:
+    """Keep the closed single-store observation live until receipt replacement."""
+
+    def __init__(self):
+        self.store = None
+        self.inputs = ()
+
+    def retain(self, store, inputs, *, reserve_only=False):
+        # _reserve already checked this store against the request budget.
+        # Only a fleet needs to divide that allowance among siblings.
+        if reserve_only:
+            return
+        require(self.store is None, "managed turn observed more than one store")
+        self.store = store
+        self.inputs = inputs
+
+    def check(self):
+        # An open writer may still be advancing its own generation. Only
+        # retain the final pins after the native close has been checked.
+        if self.store is not None:
+            require(
+                current_generations(self.inputs), "managed operation inputs changed"
+            )
+            self.store.check()
+
+
 class ManagedAdapter:
     """Shared admission, cold opening, input identity and ownership checks."""
 
@@ -138,6 +164,19 @@ class ManagedAdapter:
                 ),
             ],
         )
+
+    @contextmanager
+    def admit(self, ctx, data):
+        # Fleet turns already collect the same pins across their members.
+        # For a single store the controller holds this guard through the
+        # final synced receipt, including partial progress and cancellation.
+        require(not hasattr(self, "retain_pins"), "overlapping managed turns")
+        guard = _ReceiptPins()
+        self.retain_pins = guard.retain
+        try:
+            yield guard
+        finally:
+            del self.retain_pins
 
     @contextmanager
     def opened(self, ctx, data):

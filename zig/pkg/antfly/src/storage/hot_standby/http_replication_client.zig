@@ -22,6 +22,7 @@
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const replication_api = @import("../../replication/hot_standby/replication_api.zig");
+const write_outcome = @import("../../replication/write_outcome.zig");
 const Allocator = std.mem.Allocator;
 const http_common = @import("antfly_local_sources").common_http_http_common;
 const internal_api = @import("../../internal/mod.zig");
@@ -510,7 +511,7 @@ pub const Client = struct {
             request.authorization = authorization.?;
         }
 
-        var response = try self.executeWithReconnect(request);
+        var response = try executeWithReconnect(self.alloc, self.executor, request);
         if (self.path_style == .legacy or response.status != 404 or isSlotNotFoundBody(response.body)) {
             if (self.path_style == .unknown and response.status >= 200 and response.status < 300) self.path_style = .canonical;
             return .{ .request_uri = request.uri, .response = response };
@@ -523,7 +524,7 @@ pub const Client = struct {
             return .{ .request_uri = request.uri, .response = response };
         var legacy_request = request;
         legacy_request.uri = legacy_uri;
-        var legacy_response = self.executeWithReconnect(legacy_request) catch |err| {
+        var legacy_response = executeWithReconnect(self.alloc, self.executor, legacy_request) catch |err| {
             self.alloc.free(legacy_uri);
             response.deinit(self.alloc);
             return err;
@@ -538,26 +539,27 @@ pub const Client = struct {
         self.alloc.free(request.uri);
         return .{ .request_uri = legacy_uri, .response = legacy_response };
     }
-
-    fn executeWithReconnect(self: *Client, request: http_common.HttpRequest) !http_common.HttpResponse {
-        var attempt: usize = 0;
-        while (true) {
-            return self.executor.execute(self.alloc, request) catch |err| switch (err) {
-                error.HttpConnectionClosing,
-                error.ConnectionResetByPeer,
-                error.ConnectionRefused,
-                error.BrokenPipe,
-                error.EndOfStream,
-                => {
-                    if (attempt >= 1) return err;
-                    attempt += 1;
-                    continue;
-                },
-                else => return err,
-            };
-        }
-    }
 };
+
+/// Admin and replication clients may reconnect once. A dropped reply can
+/// conceal an applied command, slot change or acknowledgement. Only GET is
+/// replayable without proof that the first request never reached the peer.
+pub fn executeWithReconnect(alloc: Allocator, executor: http_common.RequestExecutor, raw_request: http_common.HttpRequest) !http_common.HttpResponse {
+    var request = raw_request;
+    var local_delivery: http_common.RequestDeliveryTracker = .{};
+    const delivery = request.delivery_tracker orelse &local_delivery;
+    if (request.method != .GET) request.delivery_tracker = delivery;
+    return executor.execute(alloc, request) catch |err| {
+        switch (err) {
+            error.HttpConnectionClosing, error.ConnectionResetByPeer, error.ConnectionRefused, error.EndOfStream => {},
+            else => return err,
+        }
+        // A refused connection is the only proof available to older executors.
+        // Explicit evidence of possible delivery always takes precedence.
+        if (request.method != .GET and !write_outcome.transportFailure(delivery.load(), err).mayResubmit()) return err;
+        return executor.execute(alloc, request);
+    };
+}
 
 fn isSlotNotFoundBody(body: []const u8) bool {
     return std.mem.eql(u8, std.mem.trim(u8, body, " \t\r\n"), "SlotNotFound");

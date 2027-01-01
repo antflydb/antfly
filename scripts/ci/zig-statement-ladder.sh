@@ -514,6 +514,8 @@ if [[ "$stage" == release ]]; then
         "httpx changefeed enrollment checks the original password admission against live authority"
         "history root control driver recovers physical metadata without duplicate submission"
         "std http executor prefers an idle pool member without reserving it or bypassing shutdown"
+        "std http executor retains socket write failures and uncertain delivery"
+        "storage.hot_standby http client and replication reconnect only before mutation delivery"
         "public execution routing budgets shrink before privacy binding retries"
         "statement visibility and delivery failures survive independently compiled callback domains"
         "statement owner inspection preserves the missing store root enrollment prerequisite"
@@ -1010,6 +1012,7 @@ require_tests_passed "$reports/component.log" \
     "retained read client search cohort attributes only unambiguous worker conflicts" \
     "retained read client search cohort reuses local admission only before pinning" \
     "retained read client search cohort refreshes a stalled local prefix once without losing other pins" \
+    "QuePaxa statement queue scheduled closes defer warming sealed or superseded mounts" \
     "QuePaxa statement queue allows retry only before a fresh row can have effects" \
     "QuePaxa statement queue resolves an interrupted apply only from its checkpointed row result" \
     "QuePaxa statement queue splits only on a witnessed no-effect intent rejection" \

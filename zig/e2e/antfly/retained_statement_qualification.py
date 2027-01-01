@@ -72,18 +72,37 @@ def _initial_read_refusal(payload):
     )
 
 
+def _execution_marker(level, message):
+    # Accept complete std.log and structlog records only. A quoted marker
+    # inside a request body must never turn user data into a diagnostic.
+    stamp = rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+    prefix = {b"warn": b"warning", b"err": b"error", b"debug": b"debug"}[level]
+    return re.compile(
+        rb"(?m)^(?:%s: |%s %-5s \[default\] |"
+        rb'(?P<json>{"ts":"%s","level":"%s","scope":"default","msg":"))?'
+        rb'%s(?P<code>[A-Z][A-Za-z0-9_]{0,79})(?(json)"}|(?:\x1b\[0m)?)\r?\n'
+        % (prefix, stamp, level, stamp, level, message)
+    )
+
+
 def _execution_errors(positions):
-    # The local handler logs only @errorName at this marker.
-    codes = set()
+    # The SQL handler may see only RuntimeBoundaryFailure. Preserve the
+    # callback's compile-time field name and original @errorName together.
+    sql = _execution_marker(b"warn", rb"SQL execution internal failure err=")
+    callback = _execution_marker(
+        b"err",
+        rb"runtime callback returned untransportable error "
+        rb"method=(?P<method>[A-Za-z_][A-Za-z0-9_]{0,79}) err=",
+    )
+    boundary = _execution_marker(b"debug", rb"runtime boundary unclassified error=")
+    codes, observations = set(), set()
     for _, block in recent_log_blocks(positions):
-        codes.update(
-            re.findall(
-                rb"SQL execution internal failure err=([A-Z][A-Za-z0-9_]{0,79})"
-                rb'(?=\r?\n|"|\x1b\[0m)',
-                block,
-            )
-        )
-    return ",".join(code.decode("ascii") for code in sorted(codes)[:3])
+        codes.update(m["code"] for m in sql.finditer(block))
+        for m in callback.finditer(block):
+            observations.add(b"observed=callback/" + m["method"] + b"/" + m["code"])
+        for m in boundary.finditer(block):
+            observations.add(b"observed=boundary/" + m["code"])
+    return b",".join(sorted(codes)[:3] + sorted(observations)[:3]).decode("ascii")
 
 
 def _unconfirmed_errors(positions):

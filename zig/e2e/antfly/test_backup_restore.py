@@ -10128,6 +10128,23 @@ def _replay_observation(path, offset=0, *, groups=()):
             else:
                 continue
             labels = [event]
+            if event == "repair_pass_deferred" and (
+                flags := re.search(
+                    rb" repair_health=[a-z_]{1,32} attempted=false repaired=false "
+                    rb"degraded=false pending=(true|false) busy=(true|false) "
+                    rb"disk_wait=(true|false)\s*$",
+                    line,
+                )
+            ):
+                # A scheduler turn can be waiting for the disk and still
+                # hold pending work. Count both, without copying log values.
+                for name, state in zip(
+                    ("pending", "busy", "disk_wait"), flags.groups(), strict=True
+                ):
+                    if state == b"true":
+                        labels.append(f"{event}_{name}")
+                if len(labels) == 1:
+                    labels.append(f"{event}_other")
             if event in _REPLAY_CAUSES:
                 _, _, cause = line.rstrip().rpartition(b"=")
                 if cause in _REPLAY_CAUSES[event]:
@@ -10366,6 +10383,34 @@ def test_replay_observation_separates_projection_repair_from_discovery(tmp_path)
             },
             31: {"repair_pass_deferred": 1},
         },
+    }
+
+    prefix = (
+        b"provisioned index repair pass group=31 table=private duration_ms=3 "
+        b"activity=deferred repair_health=unknown attempted=false repaired=false "
+        b"degraded=false "
+    )
+    path.write_bytes(
+        b"".join(
+            prefix + flags + b"\n"
+            for flags in (
+                b"pending=true busy=true disk_wait=false",
+                b"pending=true busy=false disk_wait=true",
+                b"pending=false busy=false disk_wait=false",
+                b"pending=false busy=true disk_wait=private",
+            )
+        )
+    )
+    totals = {
+        "repair_pass_deferred": 4,
+        "repair_pass_deferred_pending": 2,
+        "repair_pass_deferred_busy": 1,
+        "repair_pass_deferred_disk_wait": 1,
+        "repair_pass_deferred_other": 1,
+    }
+    assert _replay_observation(path, groups=(31, 50)) == {
+        **totals,
+        "by_group": {31: totals, 50: {}},
     }
 
 
