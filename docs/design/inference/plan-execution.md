@@ -17752,9 +17752,60 @@ set. 136 passed, 12 skipped, 0 failed. It covers:
 The Sortformer step test needs `ANTFLY_SORTFORMER_MODEL_DIR`, and only the
 GB10 has that checkpoint.
 
+CUDA, glowworm (GB10):
+
+- Build: the pruned ReleaseFast dev CLI (`-Ddev-architectures=whisper,parakeet`,
+  `-Dcuda=true`).
+- Bases: the shared 35ac76e8d1 baseline for Parakeet; 35ac76e8d1 with
+  `parakeet diarize` for the diarizers.
+- Timing: warm medians of two rounds, each run after a quiet-GPU wait.
+
+Parakeet, transcription ms, base / new. Transcripts and tokens are
+identical on every clip, and maximum RSS is 2,949 MiB in both arms.
+
+| Clip | Base | New |
+|---|---|---|
+| 5 s | 43.5 | 42.6 |
+| 30 s | 116.2 | 116.3 |
+| 180 s | 447.5 | 447.6 |
+| 600 s | 1,658 (second round) | 1,640 (second round) |
+| 3,600 s | deadlock | 10,628 |
+
+At 600 s the pooled medians were 1,815 base and 1,637 new. That 10% gap
+is noise. The base process of the first round ran every repeat slower
+(1,970 to 2,075 ms), even though the GPU was quiet when it started. The
+second round's base process took 1,639 to 1,718 ms, level with the new
+arm's 1,613 to 1,691 ms.
+
+Diarization, ms, base / new. Segments are identical on every clip.
+
+| Recording | Nemotron 3 | Sortformer |
+|---|---|---|
+| 2 speakers, 180 s | 129.8 / 129.1 | 820 / 797 |
+| 4 speakers, 180 s | 129.6 / 131.5 | 832 / 797 |
+| 600 s | 438 / 426 | 2,928 / 2,802 |
+| 3,600 s | 2,619 / 2,584 | 17,952 / 17,246 |
+
+Sortformer, where the step caches apply, is 3 to 4% faster on every clip.
+Peak RSS is 688 MiB for Nemotron 3 and 761 MiB for Sortformer, the same in
+both arms.
+
+The first CUDA plan-test run exposed a divergence in the Sortformer step
+test. The outputs were equal, but the plan diverged twice. A 96-row step
+after a 48-row one grew the planned position cache, so the plan recorded
+for 48 rows no longer matched. Served streams grow the same way as the
+speaker cache fills. The planned step now warms its caches for the longest
+step of any profile (`Config.maxStepRows`).
+
+Builds that link no system BLAS, such as the GB10's, computed Whisper's
+log-mel with a per-frame Bluestein FFT on one thread. That took 5.6 ms of a
+38 ms whisper-tiny request at 9.6 s, and 14 ms of 86 ms at 29 s; on Metal,
+with Accelerate, it takes 1 to 2 ms. It now takes the same dense DFT and
+filterbank products on `inference_linalg`'s GEMM.
+
 Not done:
 
-- CUDA timing and tests on the GB10.
+- A timing of the log-mel change in the served path.
 - With `--max-chunk-seconds 60`, the 60 min clip fails with
   `UnsupportedOperation` in both arms. Whether the stacked-positions change
   covers it is not verified.
