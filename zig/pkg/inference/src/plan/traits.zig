@@ -66,6 +66,10 @@ pub fn entry(comptime op: Op) Entry {
         // A host-side hint by name: it reads no tensor, so it runs at once
         // without ending the pending segment.
         .prefetchWeightHint => .{ .behavior = .query, .trace = "prefetchWeightHint" },
+        // A model's scalar clamp bounds by name, looked up or published as
+        // host values: it reads no tensor, so it runs at once without ending
+        // the pending segment (the USM audio layers ask for them per layer).
+        .modelScalarBounds => .{ .behavior = .query },
         .drainPrefetchBudget => .{ .trace = "drainPrefetchBudget" },
         .embeddingLookupTensor => .{ .tensor = .fused_embedding_lookup },
         .scaledDotProductAttentionFull => .{ .tensor = .fused_sdpa },
