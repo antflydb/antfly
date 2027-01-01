@@ -1668,13 +1668,13 @@ pub fn Group(comptime Peer: type) type {
 
         /// The HTTP session minted the ID for this attempt. No other
         /// proposer can have submitted it while we help an earlier writer.
-        pub fn proposeFreshAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: *bool) !CommittedReceipt {
+        pub fn proposeFreshAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: *bool, deadline_awake_ns: ?u64) !CommittedReceipt {
             try self.admitAfter(owner, cut, command);
             if (request_id == activation_request) return error.ReservedCatalogActivation;
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const index = try self.peer.submitFreshAfter(cut.index, .{ .identified = request_id }, encoded, entropy.interface(), self.max_rounds, submitted);
+            const index = try self.peer.submitFreshAfter(cut.index, .{ .identified = request_id }, encoded, entropy.interface(), self.max_rounds, submitted, deadline_awake_ns);
             return self.captureReceipt(index, request_id, Log.digest(request_id, encoded));
         }
 
@@ -2546,6 +2546,10 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn proposeJournaledAfterObserved(self: *Self, cut: ReadCut, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
+            return self.proposeJournaledAfterUntil(cut, command, submitted, null);
+        }
+
+        pub fn proposeJournaledAfterUntil(self: *Self, cut: ReadCut, command: storage.TransitionCommand, submitted: ?*bool, deadline_awake_ns: ?u64) !CommittedReceipt {
             try self.requireReadCut(cut, .current);
             if (command == .apply_transaction_sessions) return error.NotLeader;
             // Journaled proposals have a request identity but no worker
@@ -2556,7 +2560,7 @@ pub fn Group(comptime Peer: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const nonce = random.int(u64);
-            const index = try self.peer.submitFreshAfter(cut.index, .{ .slot_bound = nonce }, encoded, random, self.max_rounds, submitted);
+            const index = try self.peer.submitFreshAfter(cut.index, .{ .slot_bound = nonce }, encoded, random, self.max_rounds, submitted, deadline_awake_ns);
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), encoded);
             return self.captureReceipt(index, null, value);
         }

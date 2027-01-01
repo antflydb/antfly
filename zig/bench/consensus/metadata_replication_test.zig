@@ -703,11 +703,29 @@ test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred
     const earlier: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "earlier", .schema_json = relational_row_schema } };
     const next: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 8, .name = "next", .schema_json = relational_row_schema } };
 
+    // Even a request which acquired a read cut in time can expire
+    // during encoding or while waiting for the mutation lock. Neither
+    // form may retain a payload or clear an earlier submission witness.
+    const before = first.peer.log.payloads.count();
+    for ([_]bool{ false, true }) |prior| {
+        var expired = prior;
+        try std.testing.expectError(error.ProposalNotStarted, first.proposeFreshAfterObserved(null, cut, 92, next, &expired, 0));
+        try std.testing.expectEqual(prior, expired);
+        try std.testing.expectError(error.ProposalNotStarted, first.proposeJournaledAfterUntil(cut, next, &expired, 0));
+        try std.testing.expectEqual(prior, expired);
+        try std.testing.expectEqual(before, first.peer.log.payloads.count());
+        try std.testing.expectEqual(cut.index, first.peer.log.committed);
+    }
+
     // Stop after binding, before any recorder receives a vote. A later
     // caller may help this slot, but can never replace the first choice.
     const bytes = try antfly.metadata.encodeTransitionCommand(tmp, earlier);
     const pending = try first.peer.start(91, bytes);
     try std.testing.expectEqual(cut.index + 1, pending.proposal.slot.index);
+    const value = fixture.Log.digest(91, bytes);
+    const different = fixture.Log.digest(92, bytes);
+    // A binding, or even a vote, is not a durable decision.
+    try std.testing.expectError(error.Canceled, first.peer.resolveInterruptedFreshDecision(cut.index + 1, different, error.Canceled));
     const count = first.peer.log.payloads.count();
     const rounds = first.max_rounds;
     first.max_rounds = 0;
@@ -731,6 +749,19 @@ test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred
     try std.testing.expectEqual(count, first.peer.log.payloads.count());
     const current = try first.readCut();
     try std.testing.expectEqual(cut.index + 1, current.index);
+    // Once a decision is durable, distinguish a lost response from a
+    // competing command in that exact slot. Never wait for a busy driver.
+    {
+        try first.peer.mutex.lock(first.peer.io);
+        defer first.peer.mutex.unlock(first.peer.io);
+        try std.testing.expectError(error.QuorumUnavailable, first.peer.resolveInterruptedFreshDecision(current.index, different, error.QuorumUnavailable));
+    }
+    for ([_]anyerror{ error.Canceled, error.QuorumUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted }) |failure| {
+        try std.testing.expectEqual(current.index, try first.peer.resolveInterruptedFreshDecision(current.index, value, failure));
+        try std.testing.expectError(error.PrefixChanged, first.peer.resolveInterruptedFreshDecision(current.index, different, failure));
+        try std.testing.expectError(failure, first.peer.resolveInterruptedFreshDecision(current.index + 1, value, failure));
+    }
+    try std.testing.expectError(error.RecoveryRequired, first.peer.resolveInterruptedFreshDecision(current.index, value, error.RecoveryRequired));
     try std.testing.expect((try store.getTable(tmp, group, 7)) != null);
     try std.testing.expect((try store.getTable(tmp, group, 8)) == null);
 

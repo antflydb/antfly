@@ -995,10 +995,13 @@ pub fn Peer(comptime Log: type) type {
             };
             errdefer self.unlockAfterMutation(protection);
             if (admission) |cut| try self.validateAppliedPrefixLocked(cut);
-            if (deadline_awake_ns) |deadline| {
-                if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
-            }
+            try self.requireProposalTime(deadline_awake_ns);
             return protection;
+        }
+
+        fn requireProposalTime(self: *Self, deadline_awake_ns: ?u64) !void {
+            const deadline = deadline_awake_ns orelse return;
+            if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
         }
 
         fn unlockAfterMutation(self: *Self, previous: std.Io.CancelProtection) void {
@@ -1305,7 +1308,7 @@ pub fn Peer(comptime Log: type) type {
         /// Keep the binding check and the start of a new proposal under one
         /// lock. If an earlier writer has bound this slot, only help that
         /// writer. No bytes for the new request reach the WAL or the wire.
-        pub fn submitFreshAfter(self: *Self, prefix: u64, request: FreshRequest, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: ?*bool) !u64 {
+        pub fn submitFreshAfter(self: *Self, prefix: u64, request: FreshRequest, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: ?*bool, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const index = try std.math.add(u64, prefix, 1);
             const value = switch (request) {
@@ -1315,7 +1318,7 @@ pub fn Peer(comptime Log: type) type {
             const prior = if (submitted) |sent| sent.* else false;
             var helping = false;
             const started: Start = blk: {
-                const protection = try self.lockForMutation();
+                const protection = try self.lockForProposal(null, deadline_awake_ns);
                 defer self.unlockAfterMutation(protection);
                 if (self.log.committed != prefix) return error.PrefixChanged;
                 if (self.log.sealed != null) return error.ConfigurationSealed;
@@ -1325,6 +1328,9 @@ pub fn Peer(comptime Log: type) type {
                         break :blk .{ .proposal = bound };
                     }
                 }
+                // Looking up a preferred value can touch cold storage with
+                // cancellation masked. Check again before binding this ID.
+                try self.requireProposalTime(deadline_awake_ns);
                 if (submitted) |sent| sent.* = true;
                 break :blk switch (request) {
                     .identified => |id| self.startLocked(prefix, id, bytes, false, value) catch |err| {
@@ -1339,7 +1345,9 @@ pub fn Peer(comptime Log: type) type {
                     },
                 };
             };
-            const chosen = self.finishAfter(started, value, random, max_rounds) catch |err| {
+            const result: anyerror!u64 = self.finishAfter(started, value, random, max_rounds) catch |err|
+                self.resolveInterruptedFreshDecision(index, value, err);
+            const chosen = result catch |err| {
                 if (err == error.PrefixChanged) if (submitted) |sent| {
                     sent.* = prior;
                 };
@@ -1351,6 +1359,23 @@ pub fn Peer(comptime Log: type) type {
             };
             if (submitted) |sent| sent.* = true;
             return chosen;
+        }
+
+        /// Only a private, single-slot attempt can use a different decision
+        /// as proof of non-application. A failed vote can race an announcement
+        /// or catch-up. Inspect only an already durable local decision, never
+        /// wait for the driver or submit a replacement command here.
+        pub fn resolveInterruptedFreshDecision(self: *Self, index: u64, value: u256, err: anyerror) anyerror!u64 {
+            switch (err) {
+                error.Canceled, error.QuorumUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted => {},
+                else => return err,
+            }
+            if (!self.mutex.tryLock()) return err;
+            defer self.mutex.unlock(self.io);
+            const position = self.log.committedPosition(index) catch return err;
+            if (position.epoch != self.log.config.epoch) return err;
+            if (position.value != value) return error.PrefixChanged;
+            return index;
         }
 
         /// Submit within the authenticated key's original shard and
