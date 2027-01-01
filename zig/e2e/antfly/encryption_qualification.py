@@ -99,13 +99,23 @@ def document_index_ids(payload, index):
 
 
 def assert_index_rows(
-    post, url, rows, *, schema_version, text_index, absent=(), deadline=None
+    post,
+    url,
+    rows,
+    *,
+    schema_version,
+    text_index,
+    absent=(),
+    deadline=None,
+    group_local=False,
 ):
     """Probe exact body values through one serving endpoint within one deadline."""
     if deadline is None:
         deadline = time.monotonic() + 60
     relational = schema_version is not None
-    route = "rows/query" if relational else "query"
+    route = "query"
+    if relational:
+        route = "documents" if group_local else "rows/query"
     probes = [(key, row["body"]) for key, row in rows.items()]
     probes.extend((None, body) for body in absent)
     assert rows and len({body for _, body in probes}) == len(probes)
@@ -123,6 +133,15 @@ def assert_index_rows(
                     "upper": {"values": [body]},
                     "limit": 2,
                 }
+                if group_local:
+                    # Match encodeScanRequest in table_reads.zig. Group scans
+                    # carry the original row query inside the document route.
+                    payload = {
+                        "fields": payload["fields"],
+                        "limit": payload["limit"],
+                        "exclusive_to": True,
+                        "_relational_query": payload,
+                    }
             else:
                 payload = {
                     "full_text_index": text_index,
@@ -157,6 +176,17 @@ def assert_index_rows(
                 return None
             if relational:
                 items = [json.loads(line) for line in response.text.splitlines()]
+                # A primary scan cannot establish that the local secondary
+                # opened at this epoch. Named index hits carry row cursors.
+                if group_local and any(
+                    type(item.get("schema_version")) is not int
+                    or item["schema_version"] != schema_version
+                    or not isinstance(item.get("cursor"), str)
+                    or not item["cursor"]
+                    for item in items
+                ):
+                    last["error"] = "missing or mismatched index receipt"
+                    return None
                 if any(item["row"] != {"body": body} for item in items):
                     return None
                 found = [item["_id"] for item in items]

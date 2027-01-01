@@ -977,7 +977,7 @@ class _RollingRewrap:
 def _probe_voter_indexes(
     session, endpoint, snapshot, topology, table, rows, *, schema_version, absent=()
 ):
-    """Compare the public result with the incoming voter's own document index."""
+    """Compare the routed result with every group on the incoming voter."""
     deadline = time.monotonic() + 60
     served = assert_index_rows(
         session.post,
@@ -988,11 +988,6 @@ def _probe_voter_indexes(
         absent=absent,
         deadline=deadline,
     )
-    if schema_version is not None:
-        # The relational rows/query endpoint can route to another voter.
-        # Its receipt must never claim a local secondary-index read.
-        return served, 0
-
     table_id, groups = topology
     (physical,) = [t["name"] for t in snapshot["tables"] if t["table_id"] == table_id]
     ranges = [r for r in snapshot["ranges"] if r["table_id"] == table_id]
@@ -1008,13 +1003,12 @@ def _probe_voter_indexes(
     assert all(by_group.values()), "missing incoming index probe for a restored range"
 
     def local_post(url, **options):
+        headers = {"Authorization": None, **backup.internal_service_headers()}
+        if schema_version is None:
+            headers["X-Antfly-Resolved-Indexes"] = "1"
         response = session.post(
             url,
-            headers={
-                "Authorization": None,
-                **backup.internal_service_headers(),
-                "X-Antfly-Resolved-Indexes": "1",
-            },
+            headers=headers,
             allow_redirects=False,
             **options,
         )
@@ -1032,10 +1026,11 @@ def _probe_voter_indexes(
                 local_post,
                 f"{base}/internal/v1/groups/{group}/tables/{quote(physical, safe='')}",
                 expected,
-                schema_version=None,
+                schema_version=schema_version,
                 text_index=VOTER_TEXT_INDEX,
                 absent=absent,
                 deadline=deadline,
+                group_local=True,
             )
         )
     assert sorted(local) == served

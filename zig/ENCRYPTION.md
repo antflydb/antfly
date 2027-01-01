@@ -80,6 +80,15 @@ with the old primary offline and checks the original acknowledgement,
 promotion fence, rows and index. The subsequent archive inventory still
 includes both roles.
 
+For both Raft and QuePaxa, check the [incoming voter](e2e/antfly/voter_qualification.py)
+at replacement and again after it rejoins. Compare the routed query with
+the union of index hits from all three groups on that voter. Document
+queries identify the full-text index. Relational queries select the
+`by_body` index and require a row cursor and the current schema version
+for every local hit. On rejoin the index must include all three missed
+writes and exclude the retired value. Each receipt must report three
+local groups, even if another voter could serve a correct public result.
+
 The migration report must include six verified cases and six verified
 remounts. The controller takeover report independently requires four
 verified remounts, one for each voter backend and storage model.

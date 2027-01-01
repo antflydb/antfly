@@ -563,7 +563,7 @@ def migration_evidence(name):
                 primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=5,
-                local_index_groups=3 if mode == "document" else 0,
+                local_index_groups=3,
             ),
             rejoin=dict(
                 node=7,
@@ -573,7 +573,7 @@ def migration_evidence(name):
                 primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=8,
-                local_index_groups=3 if mode == "document" else 0,
+                local_index_groups=3,
                 missed_indexed=3,
                 retired_body_absent=True,
             ),
@@ -6531,7 +6531,7 @@ def test_encryption_contract_rejects_inconsistent_receipts(step, field, value):
 
 @pytest.mark.parametrize("node", local.migration.NODES)
 def test_encryption_contract_requires_exact_index_scope(node):
-    backend, mode = local.migration.NODES[node]
+    backend, _ = local.migration.NODES[node]
     if backend == "hot_standby":
         fields = [
             ("acknowledgement", "inserted"),
@@ -6543,7 +6543,7 @@ def test_encryption_contract_requires_exact_index_scope(node):
         fields = [(step, "local_index_groups") for step in ("replacement", "rejoin")]
         report = migration_evidence(node)
         for step, field in fields:
-            report["observations"][step][field] = 0 if mode == "document" else 3
+            report["observations"][step][field] = 0
         with pytest.raises(ValueError):
             local.migration.validate(node, report)
     for step, field in fields:
