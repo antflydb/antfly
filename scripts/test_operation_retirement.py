@@ -198,9 +198,26 @@ def standby(inventories, standby_files, standby_cli, tmp_path):
     reports["standby"] = report
     path = write()
     publish(plan, path)
-    h = case(
-        "hot_standby", path, plan, now, antfly=str(executable), standby_refs=["seed-a"]
+    pair = dict(
+        generation="ha-1",
+        topology_sha256="8f" * 32,
+        checkpoint_sha256=sha(checkpoint),
+        archive_sha256=sha(archive),
+        seeds=[
+            dict(
+                scope_id="standby", ref="seed", format="metadata_seed", sha256="71" * 32
+            )
+        ],
     )
+    h = case(
+        "hot_standby",
+        path,
+        plan,
+        now,
+        antfly=str(executable),
+        standby_bindings={"seed-a": pair},
+    )
+    h.pair = pair
     h.executable, h.cli = executable, cli
     h.archive, h.checkpoint = archive, checkpoint
     h.report = tmp_path / scope["report"]
@@ -281,6 +298,9 @@ def test_standby_clear(standby):
     assert result["status"] == audit.CLEAR, result
     final = advance_to(h.turn, "retire")
     assert final["evidence"]["verify"]["recovery_members"] == 1
+    assert final["evidence"]["verify"]["standby_bindings_sha256"] == digest(
+        h.plan["spec"]["standby_bindings"]
+    )
     approved = h.turn(approval=final["required_approval"])
     assert approved["phase"] == "complete"
 
@@ -822,9 +842,154 @@ def test_standby_deadline_bounds_each_native_dispatch(standby, monkeypatch):
     assert len(called) == 1 and 0 < called[0] <= 2
 
 
+@pytest.mark.parametrize(
+    "change", ["generation", "topology_sha256", "seed", "format", "ref", "missing"]
+)
+def test_standby_requires_the_approved_generation_and_each_ciphertext(standby, change):
+    h = standby
+    seed = h.pair["seeds"][0]
+    if change == "generation":
+        h.pair[change] = "ha-2"
+    elif change == "topology_sha256":
+        h.pair[change] = "b4" * 32
+    elif change == "seed":
+        seed["sha256"] = "81" * 32
+    elif change == "format":
+        seed["format"] = "auth_seed"
+    elif change == "ref":
+        seed["ref"] = "other"
+    else:
+        h.pair["seeds"].append(dict(seed, ref="missing"))
+    with pytest.raises(operations.OperationFailed) as failed:
+        advance_to(h.turn, "retire")
+    assert failed.value.report["phase"] == "verify"
+
+
+@pytest.mark.parametrize("field", ["checkpoint_sha256", "archive_sha256"])
+def test_standby_ref_cannot_substitute_a_different_verified_pair(standby, field):
+    h = standby
+    # The independent checkpoint verifier still accepts the actual pair.
+    # This operation was approved against different recovery files.
+    h.pair[field] = "c5" * 32
+    with pytest.raises(operations.OperationFailed) as failed:
+        h.turn()
+    assert failed.value.report["phase"] == "validate"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["duplicate", "unapproved-scope", "empty", "no-topology", "no-pair", "conflicting"],
+)
+def test_standby_approval_requires_unambiguous_capture_bindings(standby, fault):
+    h = standby
+    spec = h.plan["spec"]
+    seed = h.pair["seeds"][0]
+    if fault == "duplicate":
+        h.pair["seeds"].append(dict(seed))
+    elif fault == "unapproved-scope":
+        seed["scope_id"] = "not-enrolled"
+    elif fault == "empty":
+        h.pair["seeds"] = []
+    elif fault == "no-topology":
+        del h.pair["topology_sha256"]
+    elif fault == "no-pair":
+        spec["standby_refs"] = sorted(spec.pop("standby_bindings"))
+    else:
+        spec["standby_bindings"]["mirror"] = dict(h.pair, archive_sha256="af" * 32)
+    with pytest.raises(ValueError):
+        h.turn()
+    assert not h.slot.exists()
+
+
+@pytest.mark.parametrize("cover_activation", [True, False])
+def test_standby_capture_and_activation_share_a_verifier_but_require_both_copies(
+    standby, tmp_path, cover_activation
+):
+    h = standby
+    inventory = json.loads(h.inventory.read_bytes())
+    report = json.loads(h.report.read_bytes())
+    entry = h.scope["scopes"][0]
+    # Capture and installation have different directory layouts. Both retain
+    # the same authenticated topology and seed bytes until reclamation.
+    entry["retained_roots"].clear()
+    inventory["standby_roots"].clear()
+    for kind in ("capture", "activation"):
+        root = tmp_path.resolve() / kind
+        ref = "seed" if kind == "capture" else "installed"
+        content = root / "generations" / "ha-1"
+        if kind == "capture":
+            content = content / "content"
+        else:
+            inventory["copies"].append(dict(inventory["copies"][0], ref=ref))
+            report["copies"].append(dict(report["copies"][0], ref=ref))
+            if cover_activation:
+                h.pair["seeds"].append(dict(h.pair["seeds"][0], ref=ref))
+        inventory["copies"][-1]["path"] = str(content / "standalone-metadata.afe")
+        inventory["standby_roots"][str(root)] = dict(kind=kind, seed_count=1)
+        entry["retained_roots"][str(root)] = dict(kind=kind, refs=[ref])
+    h.inventory.write_text(json.dumps(inventory))
+    report["inventory_sha256"] = entry["inventory_sha256"] = sha(h.inventory)
+    h.report.write_text(json.dumps(report))
+    h.repin()
+    # The two inventories must be valid independent of the operator's mapping.
+    result = audit.reconcile(
+        h.file, lambda: h.now, antfly=h.executable, dependency_manifest=True
+    )
+    assert result["status"] == audit.CLEAR, result
+    advance_to(h.turn, "verify")
+    if not cover_activation:
+        with pytest.raises(operations.OperationFailed):
+            h.turn()
+        return
+    proof = advance_to(h.turn, "retire")["evidence"]["verify"]
+    assert (proof["resources"], proof["recovery_members"]) == (2, 1)
+
+
+@pytest.mark.parametrize("action", ["approval", "status"])
+def test_standby_binding_rechecked_even_after_verified_publication(
+    standby, monkeypatch, action
+):
+    h = standby
+    proposal = advance_to(h.turn, "retire")
+    if action == "status":
+        h.turn(approval=proposal["required_approval"])
+    reconcile = audit.reconcile
+
+    def changed(*args, **kwargs):
+        result = reconcile(*args, **kwargs)
+        row = result["dependency_manifest"]["scopes"][0]["resources"][0]
+        row["standby_seed"]["generation"] = "ha-2"
+        return result
+
+    monkeypatch.setattr(audit, "reconcile", changed)
+    if action == "status":
+        with pytest.raises(ValueError, match="uncovered retained standby seed"):
+            h.turn("status")
+    else:
+        with pytest.raises(operations.OperationFailed):
+            h.turn(approval=proposal["required_approval"])
+
+
+def test_standby_seed_must_reproduce_the_verifier_checkpoint(standby):
+    h = standby
+    # Each verifier passes on its own, but the authenticated metadata rows
+    # did not reproduce the checkpoint covered by the archived public keys.
+    report = json.loads(h.report.read_bytes())
+    report["copies"][0]["checkpoint_sha256"] = "d2" * 32
+    h.report.write_text(json.dumps(report))
+    h.repin()
+    result = audit.reconcile(
+        h.file, lambda: h.now, antfly=h.executable, dependency_manifest=True
+    )
+    assert result["status"] == audit.CLEAR
+    advance_to(h.turn, "verify")
+    with pytest.raises(operations.OperationFailed):
+        h.turn()
+
+
 def test_standby_requires_expected_refs(standby):
     h = standby
-    h.plan["spec"]["standby_refs"] = ["other"]
+    h.plan["spec"]["standby_bindings"] = {"other": h.pair}
     with pytest.raises(operations.OperationFailed):
         h.turn()
 
@@ -836,7 +1001,7 @@ def test_large_standby_body_streams_under_control_document_budget(standby, capsy
     pin = h.scope["standby_recovery"]
     controls = h.file.parent / pin["path"]
     document = json.loads(controls.read_bytes())
-    document["copies"][0]["archive_sha256"] = sha(h.archive)
+    document["copies"][0]["archive_sha256"] = h.pair["archive_sha256"] = sha(h.archive)
     controls.write_text(json.dumps(document))
     pin["sha256"] = sha(controls)
     h.repin()

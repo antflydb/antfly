@@ -459,8 +459,57 @@ scope, cluster and retiring key or cipher once in sorted order.
 ```
 
 Require complete rolling recovery evidence for each Raft or QuePaxa cluster.
-Hot standby uses `standby_refs` and an absolute `antfly` path in place of
-`clusters`.
+Hot standby uses an absolute `antfly` path and `standby_bindings` in place
+of `clusters`. Build this map from the independently approved recovery
+records for each retained generation. Each map key identifies one verifier
+entry in the pinned `standby_recovery` inventory. For example, a capture
+and an installation of the same metadata seed can share a verifier pair.
+The example uses illustrative digests.
+
+```json
+{
+  "antfly": "/srv/recovery/antfly",
+  "standby_bindings": {
+    "east-verifiers": {
+      "generation": "east-42",
+      "topology_sha256": "13ac48768baf26fa32e31e7131ac48768baf26fa32e31e7131ac48768baf26fa",
+      "checkpoint_sha256": "a05cbe00986ef9caa05cbe00986ef9caa05cbe00986ef9caa05cbe00986ef9ca",
+      "archive_sha256": "9dce07b3f633e66c9dce07b3f633e66c9dce07b3f633e66c9dce07b3f633e66c",
+      "seeds": [
+        {
+          "scope_id": "standbys",
+          "ref": "capture-42",
+          "format": "metadata_seed",
+          "sha256": "62bf49a5d86e541d62bf49a5d86e541d62bf49a5d86e541d62bf49a5d86e541d"
+        },
+        {
+          "scope_id": "standbys",
+          "ref": "installed-42",
+          "format": "metadata_seed",
+          "sha256": "62bf49a5d86e541d62bf49a5d86e541d62bf49a5d86e541d62bf49a5d86e541d"
+        }
+      ]
+    }
+  }
+}
+```
+
+For each copy, match `scope_id` and `ref` against the local inventory.
+Use the SHA-256 of the encrypted file for `seeds[].sha256` and the original
+`TOPOLOGY.json` digest for `topology_sha256`. Both capture and activation
+roots must appear when both copies exist. Include credential copies as
+`auth_seed` entries. The credential verifier checks the generation and
+encrypted file without publishing a digest of the plaintext credentials.
+
+For `metadata_seed`, the native verifier also computes `checkpoint_sha256`
+over the policy header and ordered logical rows. This must match the
+checkpoint bound by the public verifier archive. Keep the archive digest
+in `archive_sha256`. A verifier pair for a different logical checkpoint
+cannot clear this generation, even if both files pass independent checks.
+The controller rejects missing or extra copies, checks the same mapping
+again at approval and on completed status, and records
+`standby_bindings_sha256` in the verification evidence. Regenerate plans
+that only listed `standby_refs` before running a new audit.
 
 For every `retire` operation, compare `evidence.verify` and `evidence.publish`
 to the approved scope and recovery results at `phase=retire`. After operator
