@@ -739,6 +739,32 @@ passed all 294 fixture cases with process creation and network activity
 blocked. The CI step selects these tests independently of the live
 drills.
 
+### January 1 UTC backup admission and restart boundaries
+
+CLI `89e7e108f48d` passed all six local signed backup admission and
+signer tests in 680.55 s (report `a70bd5169c07`). The separate native
+archive run passed three of four cases (log `36283c1ab813`). The two
+cold rotations and the empty-middle archive passed. The populated
+QuePaxa case returned HTTP 500 during cohort admission. The client
+could not confirm the outcome. That run did not capture the wire reply.
+
+The metadata client had allowed 79 bytes for an 80-byte refusal.
+`48bd972ac8` reserves space for the full reply and keeps the original
+success limit. `6c848a3fe8` reports an unresolved backup write as
+non-retryable. The diagnostic fixture now records only the error
+categories written during the current request. These changes need
+a rebuilt CLI run to assess the original failure.
+
+The release, lifecycle and transport checks passed 2,854 cases (log
+`67951c8a8b84`), including resume at each of nine drill boundaries.
+The [resume guide](../../zig/ENCRYPTION.md#resume-a-local-release-run)
+covers the digest and age requirements. A checkpoint cannot qualify a
+release. The subsequent managed checkpoint update requires replay of
+the approved conversion index and audits retained document transfers
+while voters are down. The 165 focused checks (log `faccc3ba29eb`)
+and all 303 offline CI cases (log `787219a6e964`) passed. Packaged
+cold recovery remains a separate check.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
