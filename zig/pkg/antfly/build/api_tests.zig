@@ -2810,7 +2810,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     pk_failure_identity_mod.addImport("runtime_failure_abi", pk_failure_abi_mod);
     const pk_failure_identity_tests = b.addTest(.{
         .root_module = pk_failure_identity_mod,
-        .filters = &.{ "registered storage-kernel errors are unique and round trip without losing identity", "privacy committed Raft contention survives the active storage owner ABI" },
+        .filters = &.{ "registered storage-kernel errors are unique and round trip without losing identity", "privacy committed Raft contention survives the active storage owner ABI", "standby seed refusals" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const pk_failure_identity_run = addFilteredTestRunArtifact(b, pk_failure_identity_tests);
