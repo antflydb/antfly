@@ -215,6 +215,32 @@ fn whisperDftBasis() ![]const f32 {
     return basis;
 }
 
+/// `out [rows, n] = a [rows, k] x b` (`b` is `[k, n]`, or `[n, k]` when
+/// `transposed`) on `inference_linalg`'s GEMM, in blocks of
+/// `product_block_rows` rows, the last one zero-padded. Every block has the
+/// same shape, so a row's values do not depend on how many rows the call
+/// has: skipping silent frames changes no value.
+const product_block_rows = 256;
+
+fn blockedProduct(allocator: std.mem.Allocator, comptime transposed: bool, rows: usize, n: usize, k: usize, a: []const f32, b: []const f32, out: []f32) !void {
+    const block = product_block_rows;
+    const scratch_in = try allocator.alloc(f32, block * k);
+    defer allocator.free(scratch_in);
+    const scratch_out = try allocator.alloc(f32, block * n);
+    defer allocator.free(scratch_out);
+    var start: usize = 0;
+    while (start < rows) : (start += block) {
+        const count = @min(block, rows - start);
+        const input = if (count == block) a[start * k ..][0 .. block * k] else padded: {
+            @memset(scratch_in, 0);
+            @memcpy(scratch_in[0 .. count * k], a[start * k ..][0 .. count * k]);
+            break :padded scratch_in;
+        };
+        if (transposed) linalg.sgemmTransBSync(block, n, k, 1.0, input, b, 0.0, scratch_out) else linalg.sgemmSync(block, n, k, 1.0, input, b, 0.0, scratch_out);
+        @memcpy(out[start * n ..][0 .. count * n], scratch_out[0 .. count * n]);
+    }
+}
+
 /// `ANTFLY_WHISPER_DISABLE_MEL_LIVE_FRAMES=1` transforms the silent frames
 /// past the audio as well.
 pub fn whisperLogMelBlas(allocator: std.mem.Allocator, samples: []const f32, seconds: u32, mel_bins: u32) ![]f32 {
@@ -275,7 +301,7 @@ fn whisperLogMelBlasFrames(allocator: std.mem.Allocator, samples: []const f32, s
         0.0,
         spectrum.ptr,
         @intCast(basis_cols),
-    ) else linalg.sgemmSync(live, basis_cols, n_fft, 1.0, frame_matrix, basis, 0.0, spectrum);
+    ) else try blockedProduct(allocator, false, live, basis_cols, n_fft, frame_matrix, basis, spectrum);
 
     // Power spectrum [frames, n_freq].
     const power = try allocator.alloc(f32, live * n_freq);
@@ -311,7 +337,7 @@ fn whisperLogMelBlasFrames(allocator: std.mem.Allocator, samples: []const f32, s
         0.0,
         mel.ptr,
         @intCast(n_mels),
-    ) else linalg.sgemmTransBSync(live, n_mels, n_freq, 1.0, power, filters, 0.0, mel[0 .. live * n_mels]);
+    ) else try blockedProduct(allocator, true, live, n_mels, n_freq, power, filters, mel[0 .. live * n_mels]);
 
     // [n_mels, max_frames] with Whisper's log10, clamp, and scale.
     const output = try allocator.alloc(f32, n_mels * max_frames);
