@@ -3279,7 +3279,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const bytes = try commands.encode(alloc, target, .{ .close = through }, null);
                 defer alloc.free(bytes);
                 if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
-                return try self.chooseStatement(alloc, read, null, target, quorum, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random);
+                var closing = quorum;
+                closing.write_kind = if (submission == .scheduled) .scheduled_close else .requested_close;
+                return try self.chooseStatement(alloc, read, null, target, closing, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random);
             }
             const write = &action.mutation;
             const identity = write.client;
@@ -3404,6 +3406,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try self.peer.validateProposalSize(bytes.len);
             const group = read.fence.route.group_id;
             var proposal_wait = quorum;
+            if (mutation != null) proposal_wait.write_kind = .statement_mutation;
             proposal_wait.write_position = .{ .group = group, .slot = prefix.cut.index +| 1 };
             const index = chosen: {
                 const client = proposal.clientIntent();
@@ -4516,6 +4519,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // A competing worker can move the cursor between preparation
             // and submission. Re-prepare from the current owner on retry.
             const nonce = random.int(u64);
+            quorum.write_kind = .restore;
             quorum.write_position = .{ .group = binding.target.shard_id, .slot = predecessor +| 1 };
             const index = quorum.run(.row, Peer.submitSlotBoundAfter, .{ self.peer, predecessor, nonce, encoded, random, self.max_rounds }) catch |err| switch (err) {
                 error.PrefixChanged => return error.RestoreStagingProgressChanged,
@@ -4525,6 +4529,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // The page is committed. A busy writer can retry the same slot
             // locally while the caller's deadline still permits it.
             var applying = self.restoreConsensusWait(context);
+            applying.write_kind = .restore;
             applying.write_position = .{ .group = binding.target.shard_id, .slot = index };
             return applying.run(.row, finishRestoreMutation, .{ self.peer, self.sink, index, nonce, encoded, self.max_entries }) catch |err| switch (err) {
                 error.RaftBatchWriteOutcomeUnknown => return reconcileRestoreResult(self.peer, self.sink, index, nonce, encoded, context),
@@ -5793,6 +5798,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         a.free(encoded);
                         return err;
                     };
+                    proposal_wait.write_kind = .batch;
                     proposal_wait.write_position = .{ .group = group, .slot = prefix +| 1 };
                     var dispatched = false;
                     const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
@@ -7991,6 +7997,8 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
                 .io = std.testing.io,
                 .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
                 .cancellation = .{ .ptr = self, .check_fn = stop },
+                .write_position = .{ .group = 42, .slot = 262 },
+                .write_kind = .scheduled_close,
             };
             return wait.runTracked(phase, propose, .{self}, dispatched);
         }
@@ -8070,6 +8078,9 @@ const ConsensusWait = struct {
     clock: catalog.RoutingBudget,
     cancellation: types.CancellationToken,
     write_position: ?struct { group: u64, slot: u64 } = null,
+    // Diagnostic only. The monitored command never determines whether
+    // another submission is safe. Only the peer's result can do that.
+    write_kind: enum { statement_control, statement_mutation, scheduled_close, requested_close, restore, batch } = .statement_control,
 
     /// Peer RPC timeouts are independent of the caller's routing budget.
     /// Wait on that budget and join the peer task before releasing its
@@ -8138,6 +8149,7 @@ const ConsensusWait = struct {
         const wait_error: ?anyerror = if (self.wait(&done)) null else |err| err;
         // Always join before releasing borrowed bytes. Cancellation may race
         // a positive decision or interrupt a peer still waiting for its lock.
+        const cancel_started = if (phase != .admission and wait_error != null and self.write_position != null) self.clock.nowNs() else 0;
         const joined = if (wait_error != null) task.cancel(io) else task.await(io);
         // A successful mutation task proves the exact command's decision
         // even when the waiter timed out. The caller still checks its apply
@@ -8157,9 +8169,12 @@ const ConsensusWait = struct {
             if (self.write_position) |position| {
                 // The caller can still resolve an interrupted apply against
                 // its exact durable receipt before reporting an outcome.
-                if (admitUnknownWriteLog(.wait)) std.log.warn("QuePaxa write wait interrupted group_id={} slot={} err={s}", .{
-                    position.group, position.slot, @errorName(err),
-                });
+                if (admitUnknownWriteLog(.wait)) {
+                    const peer_error = if (joined) |_| unreachable else |peer_err| @errorName(peer_err);
+                    std.log.warn("QuePaxa write wait interrupted group_id={} slot={} err={s} kind={s} peer_err={s} join_ns={}", .{
+                        position.group, position.slot, @errorName(err), @tagName(self.write_kind), peer_error, self.clock.nowNs() -| cancel_started,
+                    });
+                }
             }
             return error.RaftBatchWriteOutcomeUnknown;
         }
