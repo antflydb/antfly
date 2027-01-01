@@ -6980,7 +6980,38 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 228
+    assert len(_engine_results()) == 235
+
+
+def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
+    import shlex
+
+    from recovery import encryption_release as gate
+
+    # Check the reverse direction too. These families run in both the
+    # ordinary component suite and the additional release-only suite.
+    ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
+    release = ladder.split("release_checks+=(", 1)[1].split("\n    )", 1)[0]
+    command = 'require_tests_passed "$reports/component.log" '
+    component = ladder.replace("\\\n", " ").split(command, 1)[1].splitlines()[0]
+    checks = _engine_results()
+    summary = "Build Summary: 367/367 steps succeeded\n"
+    for stage in (release, component):
+        required = {
+            name
+            for name in shlex.split(stage)
+            if "storage.hot_standby " in name
+            or name.startswith("opaque protected ")
+            or (
+                name.startswith("retained read client search cohort ")
+                and "standby" in name
+            )
+        }
+        assert required and required <= checks.keys()
+        for name in sorted(required):
+            incomplete = "".join(row for key, row in checks.items() if key != name)
+            with pytest.raises(ValueError, match=re.escape(name)):
+                gate.engine_checks((incomplete + summary).splitlines())
 
 
 @pytest.mark.parametrize(
