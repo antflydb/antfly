@@ -31,9 +31,9 @@ def fields(line):
     return dict(re.findall(r"\b([a-z_]+)=(\w+)", line))
 
 
-def full_checkpoint(lines):
-    """Join only a published worker and its unique installation."""
-    starts, built, published, installed = {}, {}, {}, {}
+def checkpoint_events(lines, *, include_staging=False):
+    """Group asynchronous checkpoint events by exact worker attempt."""
+    starts, built, published, installed, stages = {}, {}, {}, {}, {}
     for line in lines:
         if "dense posting checkpoint build started " in line:
             dest = starts
@@ -43,6 +43,11 @@ def full_checkpoint(lines):
             dest = published
         elif "dense checkpoint install " in line:
             dest = installed
+        elif include_staging and "dense posting checkpoint staging " in line:
+            # Synchronous builds have no worker tag and cannot be joined.
+            if "attempt=" not in line:
+                continue
+            dest = stages
         else:
             continue
         event = fields(line)
@@ -58,13 +63,89 @@ def full_checkpoint(lines):
         if key in dest:
             raise ValueError("ambiguous checkpoint identity")
         dest[key] = event
+    return starts, built, published, installed, stages
+
+
+def verify_full(worker, publication):
+    if (
+        worker["success"] != "true"
+        or worker["staged_bytes"] != publication["bytes"]
+        or int(publication["bytes"]) <= 0
+    ):
+        raise ValueError("unverified full checkpoint")
+
+
+def limit_rewrites(lines):
+    """Explain every published full WAL rewrite at the eight-delta limit.
+
+    Use worker timings directly. Sequence-aligned write windows can be
+    unavailable during catch-up when there is no subsequent write.
+    """
+    starts, built, published, _, stages = checkpoint_events(lines, include_staging=True)
+    phases = ("overlay", "topology", "scans", "directory", "sync")
+    rewrites = []
+    full_count = full_ns = 0
+    for key, publication in published.items():
+        if key[2] != "full":
+            continue
+        start, worker = starts[key], built[key]
+        verify_full(worker, publication)
+        wall = int(worker["build_wall_ns"])
+        full_count += 1
+        full_ns += wall
+        if (
+            int(start["chain_deltas"]) != 8
+            or start["trigger"] != "wal"
+            or start["broad_rewrite"] != "false"
+        ):
+            continue
+        stage = stages[key]
+        elapsed = {p: int(stage[p + "_ns"]) for p in phases}
+        pauses = {p: int(stage[p + "_pause_ns"]) for p in phases}
+        wal = int(start["wal_prefix_bytes"])
+        if (
+            wal <= 0
+            or wal != int(publication["wal_prefix_bytes"])
+            or int(publication["chain_deltas"]) != 0
+            or stage["bytes"] != publication["bytes"]
+            or not sum(elapsed.values()) <= int(stage["total_ns"]) <= wall
+            or not sum(pauses.values()) <= int(worker["build_pause_ns"]) <= wall
+            or any(pauses[p] > elapsed[p] for p in phases)
+        ):
+            raise ValueError("inconsistent depth-eight rewrite")
+        rewrites.append(
+            dict(
+                wal_bytes=wal,
+                output_bytes=int(publication["bytes"]),
+                build_ns=wall,
+                phase_ns=elapsed,
+                pause_ns=pauses,
+                deferred_patches=int(stage["deferred_patches"]),
+                page_plan_calls=int(publication["page_plan_calls"]),
+                # The writer omits this counter when no scan advice ran.
+                scan_plan_calls=int(publication.get("scan_plan_calls", 0)),
+                directory_plan_calls=int(publication["directory_plan_calls"]),
+            )
+        )
+    if not full_count:
+        raise ValueError("missing full checkpoint")
+    return dict(
+        published_full=full_count,
+        full_build_ns=full_ns,
+        limit_build_ns=sum(r["build_ns"] for r in rewrites),
+        rewrites=rewrites,
+    )
+
+
+def full_checkpoint(lines):
+    """Join only a published worker and its unique installation."""
+    starts, built, published, installed, _ = checkpoint_events(lines)
     full = [key for key in published if key[2] == "full"]
     if not full:
         raise ValueError("missing full checkpoint")
     key = max(full, key=lambda k: int(published[k]["bytes"]))
     start, worker, publication = starts[key], built[key], published[key]
-    if worker["success"] != "true" or worker["staged_bytes"] != publication["bytes"]:
-        raise ValueError("unverified full checkpoint")
+    verify_full(worker, publication)
     latest = max(published, key=lambda k: int(k[-1].split("_")[0]))
     if int(published[latest]["wal_tail_bytes"]) != 0:
         raise ValueError("unsealed final checkpoint")
@@ -190,7 +271,18 @@ def summarize(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trial", type=Path)
+    parser.add_argument(
+        "--limit-rewrites",
+        action="store_true",
+        help="audit all published full builds at the eight-delta WAL limit from server.log",
+    )
+    args = parser.parse_args()
     try:
-        print(json.dumps(summarize(parser.parse_args().trial), allow_nan=False))
+        if args.limit_rewrites:
+            with (args.trial / "server.log").open(errors="replace") as log:
+                report = limit_rewrites(log)
+        else:
+            report = summarize(args.trial)
+        print(json.dumps(report, allow_nan=False))
     except (OSError, ArithmeticError, KeyError, ValueError, TypeError):
         parser.error("incomplete or inconsistent replacement receipts")
