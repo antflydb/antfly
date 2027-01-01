@@ -19,7 +19,7 @@ const db = local.storage_db_selected_root.db;
 const native = local.api_table_read_source;
 const raft = @import("../../../raft/mod.zig");
 const reads = @import("antfly_source_root").antfly_sources.table_reads;
-const Server = @import("../../http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const Handler = @import("../../httpx_handler.zig").AntflyApiHandler;
 const httpx = @import("httpx");
 const wire = @import("antfly_metadata_openapi").types;
@@ -142,7 +142,7 @@ pub fn run(ids: []const []const u8) !void {
     }
     var runtime = try db.background_runtime.BackendRuntimeHandle.init(a, .{ .backend = .io_threaded });
     defer runtime.deinit();
-    const status = @import("../../http_server.zig").StatusSource{ .ptr = &source, .vtable = &.{ .status = @TypeOf(source).status, .system_catalog = @TypeOf(source).systemCatalog, .supports_query_definitions = true } };
+    const status = @import("../../status_source.zig").StatusSource{ .ptr = &source, .vtable = &.{ .status = @TypeOf(source).status, .system_catalog = @TypeOf(source).systemCatalog, .supports_query_definitions = true } };
     var guard: ReadGuard = .{};
     var server = Server.init(a, .{ .backend_runtime = runtime.ptr() }, status, guard.source(), null);
     defer server.deinit();

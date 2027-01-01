@@ -2747,9 +2747,9 @@ pub fn ensureRestoreAdmissionReady(group: anytype) !void {
     try group.ensureRestorePlacementReady();
 }
 
-pub fn catalogStatusSource(group: anytype) @import("../api/http_server.zig").StatusSource {
+pub fn catalogStatusSource(group: anytype) @import("../api/status_source.zig").StatusSource {
     const Adapter = AdapterFor(@TypeOf(group.*));
-    return @import("../api/http_server.zig").StatusSource.fromCatalogSession(
+    return @import("../api/status_source.zig").StatusSource.fromCatalogSession(
         Adapter.CatalogMutation,
         group,
         catalogSource(group),

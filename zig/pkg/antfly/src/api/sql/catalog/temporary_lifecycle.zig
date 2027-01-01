@@ -22,7 +22,7 @@ const local = @import("antfly_local_sources");
 const producer = @import("../session/command_producer.zig");
 const namespaces = @import("../../../system_catalog/temporary_namespace_index.zig");
 const wire = @import("../../../metadata/retirement/scope/wire.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const A = std.mem.Allocator;
 const Context = local.api_operation.RequestContext;
 

@@ -22,7 +22,7 @@ const registry = @import("../../../system_catalog/prepared_transactions.zig");
 const distributed = @import("../../distributed_txn.zig");
 const constraints = @import("../../mutation_constraints.zig");
 const transactions = @import("../../transactions.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const A = std.mem.Allocator;
 
 const ScopedFailureStage = enum { payload, cohort, lock_cohort, admit, prepare, recover, session, session_receipt, session_scope, session_outbox_ack, session_native_recover, session_index_scope, session_reject_cancel, session_reject_release, session_reject_native, session_load, session_read, predecessor_resolve, predecessor_lock_release, command, seal };

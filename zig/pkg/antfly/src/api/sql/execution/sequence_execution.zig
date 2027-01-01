@@ -23,7 +23,7 @@ const session = local.sql_sequence_session;
 const domain = local.system_catalog_domain;
 const sequences = @import("../../../system_catalog/sequence_catalog.zig");
 const execution = @import("execution.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const A = std.mem.Allocator;
 const Live = struct { reference: effects.Reference, group: u64, definition: sequences.sequence.Definition, counter: sequences.sequence.State };
 

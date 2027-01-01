@@ -24,7 +24,7 @@ const recovery = @import("../recovery/type_recovery.zig");
 const admission = @import("../../relational_rewrite_admission.zig");
 const stages = @import("../../../metadata/restore_staging.zig");
 const jobs = @import("../../restore_jobs.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 
 pub fn execute(root: *execution.Adapter, allocators: local.sql_catalog.DdlAllocators, cut: types.Snapshot, request: types.Mutation) !local.sql_catalog.DdlOutcome {
     const server = root.server;

@@ -277,7 +277,7 @@ pub fn Server(comptime voters: usize) type {
             return self.work_coordinator.step(&self.host.voter.catalog, now_ns);
         }
 
-        pub fn runReplicationSources(self: *Self, io: std.Io, root: []const u8, config: @import("../api/http_server.zig").ApiHttpServerConfig, retained: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) void {
+        pub fn runReplicationSources(self: *Self, io: std.Io, root: []const u8, config: @import("antfly_source_root").antfly_sources.http_server.ApiHttpServerConfig, retained: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) void {
             const backfill = @import("replication_backfill.zig");
             const source_schedule = @import("replication_source_schedule.zig");
             const foreign = @import("../foreign/mod.zig");

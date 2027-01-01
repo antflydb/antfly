@@ -229,7 +229,7 @@ pub fn buildGuarded(alloc: std.mem.Allocator, id: stages.Id, selected: []const r
 /// publication. Unchanged dependency-cohort members retain their declarations.
 /// This is a producer primitive, never independent publication authority.
 pub const SourceObserver = struct {
-    server: *@import("http_server.zig").ApiHttpServer,
+    server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer,
     context: @import("antfly_local_sources").api_operation.RequestContext,
     facts: ?std.json.Parsed(wire.AdmissionFacts) = null,
     pub fn deinit(self: *@This()) void {
@@ -602,7 +602,7 @@ test "distributed txn rewrite admission binds bounded immutable historical schem
 
 /// Bind identity sequences and recompile exactly the programs that will run in
 /// staging. All rewrite producers use this before immutable intent admission.
-pub fn bindSequenceHandoffs(server: *@import("http_server.zig").ApiHttpServer, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, plan: *stages.Plan) !void {
+pub fn bindSequenceHandoffs(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, plan: *stages.Plan) !void {
     var sequence_context = context;
     sequence_context.setting_admin = true;
     const sequence_bytes = try server.source.systemCatalog(alloc, sequence_context, .{ .sql_column_sequence_handoffs = .{ .targets = plan.targets, .restart = false } });

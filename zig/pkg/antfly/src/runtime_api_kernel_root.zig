@@ -25,7 +25,7 @@ pub const antfly_shared_sql_metadata = @import("runtime_functions.zig").share_me
 pub const std_options: @import("std").Options = .{ .http_disable_tls = true };
 pub const antfly_shared_audio = @import("runtime_functions.zig").share_audio;
 pub const antfly_shared_functions = @import("runtime_functions.zig").enabled;
-pub const antfly_sources = @import("source_owner_common.zig");
+pub const antfly_sources = @import("source_owner_api.zig");
 
 /// Inline compatibility owner; native builds select the separate control root.
 pub const lake_execution_backend = @import("api/lake_execution_build_impl.zig");

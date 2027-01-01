@@ -15,7 +15,7 @@
 
 //! Transient failures of DDL status and receipt reads. These errors
 //! never establish that an earlier mutation was rejected.
-const server_mod = @import("../../http_server.zig");
+const server_mod = @import("antfly_source_root").antfly_sources.http_server;
 const operation = @import("antfly_local_sources").api_operation;
 
 pub fn retryable(err: anyerror) bool {

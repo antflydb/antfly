@@ -18,7 +18,7 @@
 //! destination's assignment, namespace or publication checks.
 const std = @import("std");
 const api_operation = @import("antfly_local_sources").api_operation;
-const ApiHttpServer = @import("http_server.zig").ApiHttpServer;
+const ApiHttpServer = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const metadata_api = @import("../metadata/api.zig");
 const http_common = @import("../raft/transport/http_common.zig");
 const table_router = @import("table_router.zig");

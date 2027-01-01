@@ -63,7 +63,7 @@ fn runCampaign(ids: []const []const u8, reference: []const u8, quantity_sum: ?[]
     };
     var runtime = try db.background_runtime.BackendRuntimeHandle.init(a, .{ .backend = .io_threaded });
     defer runtime.deinit();
-    var server = @import("../../http_server.zig").ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr() }, .{ .ptr = &source, .vtable = &.{ .status = @TypeOf(source).status, .system_catalog = @TypeOf(source).systemCatalog, .supports_query_definitions = true } }, source.source(), null);
+    var server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr() }, .{ .ptr = &source, .vtable = &.{ .status = @TypeOf(source).status, .system_catalog = @TypeOf(source).systemCatalog, .supports_query_definitions = true } }, source.source(), null);
     defer server.deinit();
     var handler: @import("../../httpx_handler.zig").AntflyApiHandler = .{ .api_server = &server };
     try @import("parity_reference.zig").runReferenceDescribedTransportStrict(a, &handler, ids, reference);
@@ -185,7 +185,7 @@ test "httpx SQL PostgreSQL original phonetic filtering and UUID generation execu
         };
         var runtime = try db.background_runtime.BackendRuntimeHandle.init(a, .{ .backend = .io_threaded });
         defer runtime.deinit();
-        var server = @import("../../http_server.zig").ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr() }, .{ .ptr = &source, .vtable = &.{ .status = @TypeOf(source).status, .system_catalog = @TypeOf(source).systemCatalog, .supports_query_definitions = true } }, source.source(), null);
+        var server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr() }, .{ .ptr = &source, .vtable = &.{ .status = @TypeOf(source).status, .system_catalog = @TypeOf(source).systemCatalog, .supports_query_definitions = true } }, source.source(), null);
         defer server.deinit();
         var handler: @import("../../httpx_handler.zig").AntflyApiHandler = .{ .api_server = &server };
         var request = try httpx.Request.init(a, .POST, "http://127.0.0.1/db/v1/sql");

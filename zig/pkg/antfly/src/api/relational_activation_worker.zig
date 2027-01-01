@@ -41,14 +41,14 @@ fn requiresExternalDecision(requests: []const contract.TableCommitRequest) bool 
     return false;
 }
 
-pub fn activationWriter(server: *@import("http_server.zig").ApiHttpServer) writes.TableWriteSource {
+pub fn activationWriter(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer) writes.TableWriteSource {
     const Adapter = struct {
         fn rejectBatch(_: *anyopaque, _: Allocator, _: []const u8, _: @import("antfly_local_sources").storage_db_types.BatchRequest) anyerror!?void {
             return error.InvalidConstraintActivation;
         }
 
         fn commit(ptr: *anyopaque, alloc: Allocator, requests: []const contract.TableCommitRequest, sync: @import("antfly_local_sources").storage_db_types.SyncLevel, cancellation: CancellationToken) anyerror!?contract.CommitOutcome {
-            const host: *@import("http_server.zig").ApiHttpServer = @ptrCast(@alignCast(ptr));
+            const host: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer = @ptrCast(@alignCast(ptr));
             const writer = host.table_writes orelse return error.ConstraintActivationUnavailable;
             if (!requiresExternalDecision(requests)) return writer.commitBatchWithCancellation(alloc, requests, sync, cancellation);
             if (sync != .write) return error.InvalidConstraintActivation;

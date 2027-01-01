@@ -21,6 +21,8 @@ const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const platform_time = @import("antfly_platform").time;
 
 pub const format_version: u32 = 2;
+/// Maximum portable archive input accepted by restore staging.
+pub const max_afb_file_bytes: usize = 64 * 1024 * 1024 * 1024;
 
 pub fn validateArtifactRelativePath(path: []const u8) !void {
     if (path.len == 0 or path.len > 4096 or std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, '\\') != null or std.mem.indexOfScalar(u8, path, 0) != null) {

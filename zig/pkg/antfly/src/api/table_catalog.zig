@@ -4526,7 +4526,7 @@ pub fn resolveGroupsForSpanEventuallyUntil(
 
 /// Decode into the caller-owned region, not a temporary Parsed arena. Source
 /// identity and established native floor are checked even through adapters.
-pub fn readGraphPreparation(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
+pub fn readGraphPreparation(source: @import("status_source.zig").StatusSource, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     try request.validate();
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns, .deadline_io = if (source.routing) |route| route.io else null }, .{ .sql_graph_preparation_read = request });
     defer alloc.free(bytes);
@@ -4538,18 +4538,18 @@ pub fn readGraphPreparation(source: @import("http_server.zig").StatusSource, all
 }
 fn metadataServiceGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
-    return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataService(svc), alloc, request, deadline_ns);
+    return readGraphPreparation(@import("status_source.zig").StatusSource.fromMetadataService(svc), alloc, request, deadline_ns);
 }
 fn metadataHttpServiceGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataHttpService(svc), alloc, request, deadline_ns);
+    return readGraphPreparation(@import("status_source.zig").StatusSource.fromMetadataHttpService(svc), alloc, request, deadline_ns);
 }
 fn metadataServerGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     const server: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
-    return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataHttpService(server.svc), alloc, request, deadline_ns);
+    return readGraphPreparation(@import("status_source.zig").StatusSource.fromMetadataHttpService(server.svc), alloc, request, deadline_ns);
 }
 
-pub fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
+pub fn readSqlRelationBoot(source: @import("status_source.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns }, .{ .sql_relation_boot_read = query });
     defer alloc.free(bytes);
     var parsed = try record_reader.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, alloc, bytes, .{});
@@ -4558,15 +4558,15 @@ pub fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, allo
 }
 fn metadataServiceSqlRelationBoot(ptr: *anyopaque, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
-    return readSqlRelationBoot(@import("http_server.zig").StatusSource.fromMetadataService(svc), alloc, query, deadline_ns);
+    return readSqlRelationBoot(@import("status_source.zig").StatusSource.fromMetadataService(svc), alloc, query, deadline_ns);
 }
 fn metadataHttpServiceSqlRelationBoot(ptr: *anyopaque, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    return readSqlRelationBoot(@import("http_server.zig").StatusSource.fromMetadataHttpService(svc), alloc, query, deadline_ns);
+    return readSqlRelationBoot(@import("status_source.zig").StatusSource.fromMetadataHttpService(svc), alloc, query, deadline_ns);
 }
 fn metadataServerSqlRelationBoot(ptr: *anyopaque, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const srv: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
-    return readSqlRelationBoot(@import("http_server.zig").StatusSource.fromMetadataHttpService(srv.svc), alloc, query, deadline_ns);
+    return readSqlRelationBoot(@import("status_source.zig").StatusSource.fromMetadataHttpService(srv.svc), alloc, query, deadline_ns);
 }
 
 fn metadataServiceAdminSnapshotWithBudget(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {

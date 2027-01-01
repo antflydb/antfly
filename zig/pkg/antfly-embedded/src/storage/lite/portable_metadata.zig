@@ -19,6 +19,92 @@ const Allocator = std.mem.Allocator;
 const db_types = @import("../db/types.zig");
 const internal_keys = @import("../internal_keys.zig");
 
+const record_reader = @import("antfly-json").records;
+const tables_api = @import("../../api/tables.zig");
+const embedded_catalog = @import("embedded_catalog.zig");
+
+// Adoption must publish the embedded definitions before reconciliation opens
+// the table. Defaults here would replace its schema and drop its producers.
+pub fn embeddedTableDefinition(
+    alloc: std.mem.Allocator,
+    store: *@import("../backend_erased.zig").Store,
+) !tables_api.CreateTableRequest {
+    var txn = try store.beginRead();
+    defer txn.abort();
+    const embedded_tables = txn.get(embedded_catalog.key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (embedded_tables) |raw| {
+        var catalog = try record_reader.parseFromSlice(embedded_catalog.Catalog, alloc, raw, .{ .ignore_unknown_fields = true });
+        defer catalog.deinit();
+        if (catalog.value.tables.len != 0) {
+            std.log.err("embedded Lite adoption supports only the default root table; transfer additional embedded tables through a supported explicit restore", .{});
+            return error.UnsupportedEmbeddedLiteTables;
+        }
+    }
+    const raw_resolvers = txn.get("\x00\x00__metadata__:resolvers") catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (raw_resolvers) |raw| {
+        const resolver_catalog = @import("../db/catalog/resolver_catalog.zig");
+        const resolvers = try resolver_catalog.deserializeCatalog(alloc, raw);
+        defer {
+            for (resolvers) |*resolver| resolver.deinit(alloc);
+            alloc.free(resolvers);
+        }
+        if (resolvers.len != 0) {
+            std.log.err("embedded Lite adoption cannot translate resolver catalogs; prepare a supported public catalog before transfer", .{});
+            return error.UnsupportedEmbeddedLiteResolvers;
+        }
+    }
+    var definition: tables_api.CreateTableRequest = .{};
+    errdefer definition.deinit(alloc);
+    const schema = txn.get("\x00\x00__metadata__:schema_json") catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    const runtime_schema = @import("../schema.zig");
+    const encoded = txn.get(runtime_schema.schema_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    // A missing public contract is not an absent schema. Native setSchema()
+    // deliberately stores only the lowered runtime representation; there is no
+    // lossless inverse for its validation and indexing semantics. Refuse the
+    // transfer while the embedded owner can still publish an explicit contract.
+    if (encoded != null and schema == null) {
+        std.log.err("embedded Lite adoption cannot transfer a binary-only schema; publish the intended public schema with setSchemaJson (or lite schema set) at a newer version before serving the file", .{});
+        return error.UnsupportedEmbeddedLiteSchema;
+    }
+    if (schema) |value| {
+        const bytes = encoded orelse return error.InvalidEmbeddedLiteSchema;
+        const stored = try runtime_schema.deserializeSchema(alloc, bytes);
+        defer runtime_schema.freeSchema(alloc, stored);
+        var public = try tables_api.parseValidatedTableSchema(alloc, value);
+        defer public.deinit(alloc);
+        const derived = try tables_api.deriveRuntimeTableSchema(alloc, public);
+        defer runtime_schema.freeSchema(alloc, derived);
+        if (!try runtime_schema.schemasEqualForPublicBinding(alloc, stored, derived)) return error.InvalidEmbeddedLiteSchema;
+        definition.schema_json = try alloc.dupe(u8, value);
+    }
+    const indexes = txn.get("\x00\x00__metadata__:indexes") catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    const enrichments = txn.get("\x00\x00__metadata__:enrichments") catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (indexes != null or enrichments != null) {
+        const stored = try tableIndexesJsonFromPortableMetadata(alloc, indexes, enrichments);
+        defer alloc.free(stored);
+        definition.indexes_json = try publicTableIndexesJsonAlloc(alloc, stored, .embedded_adoption);
+    }
+    return definition;
+}
+
 pub fn tableIndexesJsonFromPortableMetadata(
     allocator: Allocator,
     raw_indexes_json: ?[]const u8,

@@ -5684,7 +5684,7 @@ const LocalStandaloneMetadata = struct {
 
         // Validate the catalog before acquiring standalone ownership. A refused
         // translation must leave the file editable by its embedded owner.
-        var definition = try @import("antfly_local_sources").storage_lite_restore_staging.embeddedTableDefinition(self.alloc, backend.native_runtime_store.?);
+        var definition = try @import("antfly_local_sources").storage_lite_portable_metadata.embeddedTableDefinition(self.alloc, backend.native_runtime_store.?);
         defer definition.deinit(self.alloc);
         const adopted_table = try deriveStandaloneTableRecord(.lite, "default", definition);
 
@@ -5745,7 +5745,7 @@ const LocalStandaloneMetadata = struct {
 
         var store = try context.systemStore(self.alloc, namespace);
         defer store.deinit();
-        var definition = try @import("antfly_local_sources").storage_lite_restore_staging.embeddedTableDefinition(self.alloc, &store);
+        var definition = try @import("antfly_local_sources").storage_lite_portable_metadata.embeddedTableDefinition(self.alloc, &store);
         defer definition.deinit(self.alloc);
         const adopted_table = try deriveStandaloneTableRecord(.lite, "default", definition);
 

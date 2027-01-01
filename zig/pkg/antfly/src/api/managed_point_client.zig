@@ -393,7 +393,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     };
 
     var fixture: Fixture = .{ .mode = .not_sent };
-    const ApiHttpServer = @import("http_server.zig").ApiHttpServer;
+    const ApiHttpServer = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
     var api = ApiHttpServer.init(a, .{
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute }, .realtime_ns_fn = Fixture.now },
         .internal_service_secret = "0123456789abcdef0123456789abcdef",

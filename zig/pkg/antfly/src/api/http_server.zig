@@ -27935,7 +27935,7 @@ pub const ApiHttpServer = struct {
             // Index readiness is a bounded owner job, not a single-call
             // transition. Keep the imported generation hidden while it builds.
             if (phase == .validating and result.phase == .imported) continue;
-            const expected_phase: @import("antfly_local_sources").storage_db_restore_staging.Phase = switch (phase) {
+            const expected_phase: @import("antfly_local_sources").storage_db_restore_staging_contract.Phase = switch (phase) {
                 .importing => .imported,
                 .validating => .validated,
                 .published => .published,

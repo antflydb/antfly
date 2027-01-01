@@ -16,7 +16,7 @@
 //! Request-owned native sequence effects for public typed-row preparation.
 //! SQL supplies its existing connection owner; bulk requests borrow only the
 //! admitted identity and release unused leases when preparation completes.
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const operation = @import("antfly_local_sources").api_operation;
 const execution = @import("../execution/execution.zig");
 

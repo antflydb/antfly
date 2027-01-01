@@ -20,7 +20,7 @@ const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const boots = @import("../../../metadata/sql/relation_lifecycle/boots.zig");
 const wire = @import("../../../metadata/retirement/scope/wire.zig");
-const Server = @import("../../http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 
 pub fn step(server: *Server, input: local.api_operation.RequestContext) !void {
     var context = input;

@@ -17,7 +17,7 @@
 //! views attach this only after catalog/owner admission. No wire decoder or
 //! prepared-plan cache may construct or retain a Context.
 const std = @import("std");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const catalog = @import("antfly_local_sources").sql_catalog;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const manager = @import("../../../usermgr/mod.zig").UserManager;

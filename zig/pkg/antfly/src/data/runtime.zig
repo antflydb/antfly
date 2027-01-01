@@ -82646,7 +82646,7 @@ fn consumerTests() type {
                 }
                 const PublicFeedHarness = struct {
                     const api = @import("../api/changefeed_public.zig");
-                    const Http = @import("../api/http_server.zig");
+                    const Http = @import("antfly_source_root").antfly_sources.http_server;
                     const Table = antfly.metadata.table_manager.TableRecord;
                     const domain = @import("antfly_local_sources").system_catalog_domain;
                     const FeedCatalog = struct {

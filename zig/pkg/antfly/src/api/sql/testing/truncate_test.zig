@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const truncate = @import("../catalog/truncate.zig");
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const metadata = @import("../../../metadata/api.zig");

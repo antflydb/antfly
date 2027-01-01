@@ -568,7 +568,7 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             try server.authorizeIntegrityMutations(request, &.{.{ .table_name = intent.table, .deletes = &.{"resolver_namespace_authorization"} }});
             const plan = try curation.planNamespaceMetadata(a, table.indexes_json, resolver_name, intent);
             const grants = local.api_stored_destination_authorization;
-            const http = @import("http_server.zig");
+            const http = @import("antfly_source_root").antfly_sources.http_server;
             var principal = request.destination_authorization_principal;
             if (request.row_policy_credential) |credential| {
                 const caller: *const ?http.AuthenticatedIdentity = @ptrCast(@alignCast(credential));

@@ -17,7 +17,7 @@
 //! Once the plan is sealed, failures become explicit pending/unknown outcomes.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const http = @import("http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const sessions = @import("transactions.zig");
 const contract = local.api_local_transaction_contract;
 pub const Status = enum { committed, committed_pending, committed_repair_required, aborted, unknown };

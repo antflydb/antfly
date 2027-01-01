@@ -20,7 +20,7 @@
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const docs = @import("tenant_documents.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const Adapter = @import("execution.zig").Adapter;
 const S = []const u8;
 const Access = docs.Access;

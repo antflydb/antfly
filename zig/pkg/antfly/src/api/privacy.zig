@@ -755,7 +755,7 @@ const Cursor = struct { policy_version: [64]u8, document: []const u8 = "", offse
 // identifiers. Bound both issuance and decoding with the public document budget.
 const cursor_prefix = "p1.";
 const cursor_header_bytes = @import("antfly_public_limits").privacy_cursor_header_bytes;
-const cursor_max_key_bytes = @import("http_server.zig").public_api_max_request_body_bytes;
+const cursor_max_key_bytes = @import("antfly_public_limits").max_request_body_bytes;
 const cursor_max_payload_bytes = @import("antfly_public_limits").max_privacy_cursor_payload_bytes;
 fn cursorEncode(a: A, cursor: Cursor) ![]u8 {
     if (cursor.document.len > cursor_max_key_bytes) return error.InvalidPrivacyCursor;
@@ -1428,7 +1428,7 @@ test "privacy status returns persisted coverage without opening data shards" {
     const a = std.testing.allocator;
     const resource = try catalog.next(a, null, .{ .mode = .monitor, .fields = &.{"body"} }, null);
     const Server = struct {
-        antfly_provider: @TypeOf(@as(@import("http_server.zig").ApiHttpServer, undefined).antfly_provider) = null,
+        antfly_provider: @TypeOf(@as(@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, undefined).antfly_provider) = null,
         pub fn configuredInferenceAPIURL(_: @This()) ?[]const u8 {
             return "https://remote.example/ai/v1";
         }
@@ -1721,7 +1721,7 @@ test "privacy preview streaming bounds partial rows and stops at the row limit" 
 test "privacy forwarded status discloses issuer routing and preserves opaque numeric metadata" {
     const a = std.testing.allocator;
     const Server = struct {
-        antfly_provider: @TypeOf(@as(@import("http_server.zig").ApiHttpServer, undefined).antfly_provider) = null,
+        antfly_provider: @TypeOf(@as(@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, undefined).antfly_provider) = null,
         pub fn configuredInferenceAPIURL(_: @This()) ?[]const u8 {
             return "https://data-inference.example/ai/v1";
         }

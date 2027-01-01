@@ -17,7 +17,7 @@
 //! staged restoration. An archived realm/name is never execution authority.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const routines = @import("../../../system_catalog/routines.zig");
 
 pub fn authorize(a: std.mem.Allocator, auth_enabled: bool, identity: ?http.AuthenticatedIdentity, record: routines.records.Record, target: local.system_catalog_domain.Target) !void {

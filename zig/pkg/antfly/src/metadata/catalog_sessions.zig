@@ -111,7 +111,7 @@ pub const Owned = struct {
         alloc.destroy(self);
     }
 
-    pub fn attach(self: *@This(), cfg: *@import("../api/http_server.zig").ApiHttpServerConfig) void {
+    pub fn attach(self: *@This(), cfg: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServerConfig) void {
         cfg.session_store = &self.durable;
         cfg.session_store_scope = .cluster_shared;
         if (cfg.session_owner_lease_ttl_ns == null) cfg.session_owner_lease_ttl_ns = 15 * std.time.ns_per_s;

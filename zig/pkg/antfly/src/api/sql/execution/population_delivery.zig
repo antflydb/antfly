@@ -431,7 +431,7 @@ fn send(delivery: Delivery, destination: Destination, cursor: *contract.Cursor, 
 
 const CohortFixture = struct {
     const count = 16;
-    states: [count]struct { cursor: ?contract.Cursor = null, phase: local.storage_db_restore_staging.Phase = .reserved, lose_reply: bool = true } = @splat(.{}),
+    states: [count]struct { cursor: ?contract.Cursor = null, phase: local.storage_db_restore_staging_contract.Phase = .reserved, lose_reply: bool = true } = @splat(.{}),
     destinations: [count]Destination = undefined,
     completion_required: bool = false,
     source_completed: bool = false,

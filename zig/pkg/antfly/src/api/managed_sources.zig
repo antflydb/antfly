@@ -18,7 +18,7 @@
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
-const api = @import("http_server.zig");
+const api = @import("antfly_source_root").antfly_sources.http_server;
 const authorization = local.api_stored_destination_authorization;
 const A = std.mem.Allocator;
 const Input = struct {

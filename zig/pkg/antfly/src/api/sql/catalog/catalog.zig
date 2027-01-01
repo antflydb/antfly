@@ -16,7 +16,7 @@
 //! Authorized SQL catalog mutations use the same durable authority as REST.
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
-const server_mod = @import("../../http_server.zig");
+const server_mod = @import("antfly_source_root").antfly_sources.http_server;
 const catalog = @import("antfly_local_sources").sql_catalog;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const operation = @import("antfly_local_sources").api_operation;

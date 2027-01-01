@@ -78,7 +78,7 @@ fn releaseClaim(a: A, client: *@import("objectstore").Client, bucket: []const u8
     result.deinit(client.allocator);
 }
 
-pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local.common_topology_records.TableRecord, binding: local.serverless_external_source_catalog_binding.Binding, options: configured.BindingObjectStoreOpenOptions, parent: catalog.types.Context) !?u64 {
+pub fn run(a: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table: local.common_topology_records.TableRecord, binding: local.serverless_external_source_catalog_binding.Binding, options: configured.BindingObjectStoreOpenOptions, parent: catalog.types.Context) !?u64 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();

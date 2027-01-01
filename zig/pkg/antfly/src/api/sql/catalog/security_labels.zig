@@ -19,7 +19,7 @@ const local = @import("antfly_local_sources");
 const ast = local.sql_ast;
 const catalog = local.sql_catalog;
 const native = @import("../../../system_catalog/security_labels.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const Context = local.api_operation.RequestContext;
 const SearchPath = @import("../../../pgwire/search_path.zig").Path;
 

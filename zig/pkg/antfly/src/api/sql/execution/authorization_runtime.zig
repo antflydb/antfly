@@ -19,7 +19,7 @@ const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const sql = local.system_catalog_privileges;
 const catalog = local.sql_catalog;
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const Adapter = @import("execution.zig").Adapter;
 const A = std.mem.Allocator;
 

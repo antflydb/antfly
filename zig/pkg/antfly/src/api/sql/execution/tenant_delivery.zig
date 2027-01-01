@@ -17,7 +17,7 @@
 //! The enclosing dispatcher verifies the live grant on every request.
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const docs = @import("tenant_documents.zig");
 const Adapter = @import("execution.zig").Adapter;
 const Policies = Adapter.TenantPolicies;

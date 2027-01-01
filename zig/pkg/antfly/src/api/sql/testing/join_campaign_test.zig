@@ -18,7 +18,7 @@ const local = @import("antfly_local_sources");
 const db = local.storage_db_selected_root.db;
 const raft = @import("../../../raft/mod.zig");
 const reads = @import("antfly_source_root").antfly_sources.table_reads;
-const Server = @import("../../http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const Handler = @import("../../httpx_handler.zig").AntflyApiHandler;
 
 test "httpx SQL PostgreSQL original joins preserve match scopes nulls and bags" {

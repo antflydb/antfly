@@ -1799,7 +1799,7 @@ test "SQL command producer native upkeep resumes after a changed session cut" {
 /// Both standalone and routed metadata use the existing authenticated catalog
 /// transport. It binds the frozen request body; this adapter never evaluates SQL.
 /// Finish only an already persisted command. This grants no execution permit.
-pub fn settleCompletion(server: *@import("../../http_server.zig").ApiHttpServer, a: A, context: @import("antfly_local_sources").api_operation.RequestContext, connection: [32]u8, principal: []const u8) !?std.json.Parsed(Record) {
+pub fn settleCompletion(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, a: A, context: @import("antfly_local_sources").api_operation.RequestContext, connection: [32]u8, principal: []const u8) !?std.json.Parsed(Record) {
     const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
     var native: NativePort = .{ .server = server, .context = context };
     const instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io);
@@ -1824,7 +1824,7 @@ pub fn settleCompletion(server: *@import("../../http_server.zig").ApiHttpServer,
 }
 
 pub const NativePort = struct {
-    server: *@import("../../http_server.zig").ApiHttpServer,
+    server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer,
     context: @import("antfly_local_sources").api_operation.RequestContext,
     pub fn port(self: *NativePort) Port {
         return .{ .ptr = self, .call = call, .journal_context = &self.context, .retire_temporary = retireTemporary };
@@ -1849,7 +1849,7 @@ pub const NativePort = struct {
 
 /// One source owner per quantum. The caller retains an exclusive keyset cursor
 /// and a time budget, so pending external decisions cannot starve other owners.
-pub fn advanceWork(server: *@import("../../http_server.zig").ApiHttpServer, after: *?[32]u8) !bool {
+pub fn advanceWork(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, after: *?[32]u8) !bool {
     const store = server.txn_sessions.durable orelse return false;
     var arena = std.heap.ArenaAllocator.init(server.alloc);
     defer arena.deinit();
@@ -1865,14 +1865,14 @@ pub fn advanceWork(server: *@import("../../http_server.zig").ApiHttpServer, afte
 /// Close only this live issuer's durable sources through the ordinary recovery
 /// state machine; retained prepared decisions and unknown outcomes keep their
 /// custody. No request body or connection owner is reconstructed here.
-pub fn drainCurrentProcess(server: *@import("../../http_server.zig").ApiHttpServer, deadline: @import("../../../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
+pub fn drainCurrentProcess(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, deadline: @import("../../../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
     drainIssuer(server, deadline) catch |err| {
         if ((err == error.Canceled or err == error.DeadlineExceeded) and deadline.expired()) return error.SqlRelationRecoveryIncomplete;
         return err;
     };
 }
 
-fn drainIssuer(server: *@import("../../http_server.zig").ApiHttpServer, deadline: @import("../../../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
+fn drainIssuer(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, deadline: @import("../../../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
     const store = server.txn_sessions.durable orelse return;
     const io = server.embedding_provider_runtime.io;
     const instance = try server.sql_connection_admission.executionInstance(io);
@@ -2011,7 +2011,7 @@ fn handOffRenewal(store: *transactions.DurableSessionStore, a: A, prior: Record,
     if (try port.deliver(a, pending) == null) try acknowledgeRenewal(store, a, prior.principal, prior.registration.connection, pending, port.journalContext());
 }
 
-fn canRetainHttpSession(server: *@import("../../http_server.zig").ApiHttpServer, store: *transactions.DurableSessionStore, a: A, prior: Record, now_ms: u64, context: RequestContext) !bool {
+fn canRetainHttpSession(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, store: *transactions.DurableSessionStore, a: A, prior: Record, now_ms: u64, context: RequestContext) !bool {
     if (!canResumeHttpControl(prior, now_ms)) return false;
     var connection = @import("connections.zig").loadControlled(store, a, prior.registration.connection, prior.principal, prior.registration.lease.node, now_ms, null, context) catch |err| switch (err) {
         error.SqlConnectionNotFound => return false,
@@ -2044,14 +2044,14 @@ fn backgroundControlOwner(store: *transactions.DurableSessionStore, a: A, prior:
 
 /// The shared upkeep lane claims keys independently, then executes each owner
 /// outside its cursor mutex. No request/credential storage is borrowed here.
-pub fn advanceConnection(server: *@import("../../http_server.zig").ApiHttpServer, a: A, connection_id: [32]u8, cancellation: @import("antfly_local_sources").api_operation.CancellationToken) !void {
+pub fn advanceConnection(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, a: A, connection_id: [32]u8, cancellation: @import("antfly_local_sources").api_operation.CancellationToken) !void {
     return advanceConnectionWithContext(server, a, connection_id, .{
         .deadline_ns = @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s,
         .cancellation = cancellation,
     });
 }
 
-pub fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHttpServer, a: A, connection_id: [32]u8, context: RequestContext) !void {
+pub fn advanceConnectionWithContext(server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, a: A, connection_id: [32]u8, context: RequestContext) !void {
     const store = server.txn_sessions.durable orelse return;
     // The index scan and record read can straddle legitimate retirement. Read
     // the record and its index membership together before calling it corrupt.

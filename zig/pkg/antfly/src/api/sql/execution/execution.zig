@@ -16,7 +16,7 @@
 //! SQL adapter to the existing authenticated catalog and relational row APIs.
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
-const http_server = @import("../../http_server.zig");
+const http_server = @import("antfly_source_root").antfly_sources.http_server;
 const catalog = @import("antfly_local_sources").sql_catalog;
 const ast = @import("antfly_local_sources").sql_ast;
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;

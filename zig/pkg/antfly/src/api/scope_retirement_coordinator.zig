@@ -22,7 +22,7 @@ const scopes = @import("../metadata/retirement/scope/ledger.zig");
 const wire = @import("../metadata/retirement/scope/wire.zig");
 const roots = @import("../metadata/retirement/table/ledger.zig");
 const locks = @import("../system_catalog/lock_authority.zig");
-const Server = @import("http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const Call = @import("../system_catalog/server_call.zig").Call;
 
 pub fn step(server: *Server, after: u64, context: local.api_operation.RequestContext) !u64 {

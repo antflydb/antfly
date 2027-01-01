@@ -190,10 +190,10 @@ fn optionalAdmission(context: Context, required: bool, err: anyerror) !void {
 }
 /// One entry point for native search and SQL. Fallback source contexts never
 /// borrow the temporary native lease; adopted navigation owns an independent pin.
-pub fn open(a: A, server: *@import("http_server.zig").ApiHttpServer, table_id: u64, catalog_json: []const u8, schema: local.storage_schema.TableSchema, options: anytype, context: Context, request: local.api_operation.RequestContext, reader: ?*Lease) !Source {
+pub fn open(a: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table_id: u64, catalog_json: []const u8, schema: local.storage_schema.TableSchema, options: anytype, context: Context, request: local.api_operation.RequestContext, reader: ?*Lease) !Source {
     return openPipelined(a, server, table_id, catalog_json, schema, options, context, request, reader, null, null);
 }
-pub fn openPipelined(a: A, server: *@import("http_server.zig").ApiHttpServer, table_id: u64, catalog_json: []const u8, schema: local.storage_schema.TableSchema, options: anytype, context: Context, request: local.api_operation.RequestContext, reader: ?*Lease, pending: ?*@import("lake_publication_opening.zig").Pending, transport: ?local.serverless_object_store_support.Transport) !Source {
+pub fn openPipelined(a: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table_id: u64, catalog_json: []const u8, schema: local.storage_schema.TableSchema, options: anytype, context: Context, request: local.api_operation.RequestContext, reader: ?*Lease, pending: ?*@import("lake_publication_opening.zig").Pending, transport: ?local.serverless_object_store_support.Transport) !Source {
     const binding = (schema.external_base_source orelse return error.InvalidExternalTableBinding).binding;
     if (catalog_json.len == 0)
         return Source.openLazyCached(a, schema, options, context, &server.lake_read_cache);

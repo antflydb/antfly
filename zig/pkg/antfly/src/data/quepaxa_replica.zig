@@ -471,7 +471,7 @@ pub fn Replica(comptime voters: usize) type {
             max_local_batch: usize = 32,
             sql_lock_authorizer: ?table.SqlLockAuthorizer = null,
             replicated_transaction_authorizer: ?table.ReplicatedTransactionAuthorizer = null,
-            split_authority: ?@import("../api/http_server.zig").StatusSource = null,
+            split_authority: ?@import("../api/status_source.zig").StatusSource = null,
         };
 
         pub const Successor = struct {

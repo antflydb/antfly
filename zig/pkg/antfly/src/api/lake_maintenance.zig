@@ -23,7 +23,7 @@ const catalog = local.serverless_external_source_mod.lake_catalog;
 const configured = @import("../serverless/configured_object_store_support.zig");
 const ingestion = @import("../serverless/lake_ingestion.zig");
 const overlay = @import("lake_search_overlay.zig");
-const server_api = @import("http_server.zig");
+const server_api = @import("antfly_source_root").antfly_sources.http_server;
 const A = std.mem.Allocator;
 const Request = struct { action: enum { compact, vacuum, wal_gc, status, enrichment_status }, operation_id: []const u8 = "", dry_run: bool = true, exclusive_ownership: bool = false, max_rows: u64 = 16384, max_bytes: u64 = 32 * 1024 * 1024, retain_ms: u64 = 7 * 24 * 60 * 60 * 1000, keep_latest: usize = 2, max_deleted: usize = 4096 };
 pub const Result = struct { body: []u8, mutated: bool, retry_delay_ms: u64 = 0 };

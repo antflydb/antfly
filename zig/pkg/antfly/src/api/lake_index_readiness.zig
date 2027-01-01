@@ -22,7 +22,7 @@ const artifacts = @import("lake_index_aggregate_artifact.zig");
 const recipes = @import("lake_index_native_aggregates.zig");
 const A = std.mem.Allocator;
 
-pub fn names(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local.common_topology_records.TableRecord, request: local.api_operation.RequestContext) ![]const []const u8 {
+pub fn names(a: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table: local.common_topology_records.TableRecord, request: local.api_operation.RequestContext) ![]const []const u8 {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const sa = scratch.allocator();
@@ -123,7 +123,7 @@ fn nativeReadinessCompatible(definitions: std.json.Value) bool {
     }
     return true;
 }
-fn validatedNames(a: A, sa: A, server: *@import("http_server.zig").ApiHttpServer, table: local.common_topology_records.TableRecord, request: local.api_operation.RequestContext, sql_table: local.sql_catalog.Table, store: *@import("lake_index_store.zig").Store, selected: @import("lake_index_selection.zig").Selected, context: local.serverless_query_lake_read_context.Context) ![]const []const u8 {
+fn validatedNames(a: A, sa: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table: local.common_topology_records.TableRecord, request: local.api_operation.RequestContext, sql_table: local.sql_catalog.Table, store: *@import("lake_index_store.zig").Store, selected: @import("lake_index_selection.zig").Selected, context: local.serverless_query_lake_read_context.Context) ![]const []const u8 {
     const normalized = try request.platformDeadline();
     const definitions = try std.json.parseFromSliceLeaky(std.json.Value, sa, table.indexes_json, .{});
     if (definitions != .object) return error.InvalidTableIndexMetadata;

@@ -27,7 +27,7 @@ const backend = @import("antfly_local_sources").storage_background_runtime;
 const hosted_catalog = @import("hosted_catalog.zig");
 const Executor = @import("../common/http/std_http_executor.zig").StdHttpExecutor;
 const router_mod = @import("../api/table_router.zig");
-const http_api = @import("../api/http_server.zig");
+const http_api = @import("antfly_source_root").antfly_sources.http_server;
 
 pub fn Runtime(comptime Group: type) type {
     return struct {

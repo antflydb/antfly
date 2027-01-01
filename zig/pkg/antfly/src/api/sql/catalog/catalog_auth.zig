@@ -16,7 +16,7 @@
 //! Definition-only namespace usage shared by SQL catalog producers. This
 //! grants neither source SELECT nor row-policy bypass.
 const std = @import("std");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 
 pub fn authorizeTarget(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, a: std.mem.Allocator, target: domain.Target) !void {

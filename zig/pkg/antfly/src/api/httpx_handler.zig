@@ -44,7 +44,7 @@ var restore_owner_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGa
 var online_merge_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var txn_prepare_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var checkpoint_operator_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
-const http_server_mod = @import("http_server.zig");
+const http_server_mod = @import("antfly_source_root").antfly_sources.http_server;
 const operation_contract = @import("antfly_local_sources").api_operation;
 const probe_operations = @import("probe_operations.zig");
 const storage_maintenance_operations = @import("storage_maintenance_operations.zig");
@@ -24594,7 +24594,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
     for ([_][]const u8{ "SELECT id FROM usage_records WHERE _id = 'a'", "SELECT SUM(amount) FROM usage_records", "SELECT u.id FROM usage_records u JOIN usage_records v ON u.id = v.id", "SELECT 1" }) |statement| {
         var compiled_receipt = try @import("antfly_local_sources").sql_compiler.compile(alloc, statement, .{});
         defer compiled_receipt.deinit();
-        var receipt_identity: ?@import("http_server.zig").AuthenticatedIdentity = null;
+        var receipt_identity: ?@import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity = null;
         var receipt_adapter: @import("sql/execution/execution.zig").Adapter = .{ .server = &server, .identity = &receipt_identity, .context = .{}, .read_requirements = .{ .visibility = .accepted, .after_write = .{ .table_id = 999, .object_generation = 9, .wal_lsn = 999999 }, .wait_ms = 0 } };
         try std.testing.expectError(error.ReadReceiptGenerationMismatch, receipt_adapter.execute(alloc, &compiled_receipt, &.{}, .{}, null));
         try std.testing.expectError(error.ReadReceiptGenerationMismatch, @import("antfly_local_sources").sql_read_stream.Stream.open(alloc, receipt_adapter.backend(), &compiled_receipt, &.{}, .{}));

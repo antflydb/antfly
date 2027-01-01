@@ -17,7 +17,7 @@ const std = @import("std");
 const antfly = @import("cli_root.zig");
 
 const serverless = antfly.serverless;
-const serverless_default_max_request_bytes: usize = antfly.public_api.http_server.public_api_max_request_body_bytes;
+const serverless_default_max_request_bytes: usize = @import("antfly_public_limits").max_request_body_bytes;
 const serverless_default_max_connection_threads: u32 = 64;
 const serverless_default_query_cache_max_bytes: u64 = 4 * 1024 * 1024 * 1024;
 const serverless_default_query_cache_payload_max_bytes: u64 = 64 * 1024 * 1024;

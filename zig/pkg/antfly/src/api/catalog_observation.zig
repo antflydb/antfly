@@ -21,7 +21,7 @@ const platform_time = @import("antfly_platform").time;
 const convergence = @import("../metadata/catalog_convergence.zig");
 const manager = @import("../metadata/table_manager.zig");
 const Routes = @import("../metadata/http_routes.zig").Routes;
-const http = @import("http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const Server = http.ApiHttpServer;
 const tables = @import("tables.zig");
 

@@ -23,7 +23,7 @@ const policies = local.system_catalog_policies;
 const settings = local.sql_setting_catalog;
 const catalog = local.sql_catalog;
 const authority = @import("../../../usermgr/mod.zig").row_policy_authority;
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const operation = local.api_operation;
 
 pub const Evaluation = struct {
