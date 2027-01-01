@@ -10996,7 +10996,6 @@ const HotStandbyStandbyReplicationErrorCode = enum(u8) {
     HttpConnectionClosing,
     ConnectionResetByPeer,
     ConnectionRefused,
-    BrokenPipe,
     EndOfStream,
     InvalidResponse,
     InvalidSocketOption,
@@ -11056,7 +11055,6 @@ fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplica
         error.HttpConnectionClosing => .HttpConnectionClosing,
         error.ConnectionResetByPeer => .ConnectionResetByPeer,
         error.ConnectionRefused => .ConnectionRefused,
-        error.BrokenPipe => .BrokenPipe,
         error.EndOfStream => .EndOfStream,
         error.InvalidResponse, error.UpstreamResponseTruncated => .InvalidResponse,
         error.InvalidSocketOption => .InvalidSocketOption,
@@ -11119,7 +11117,6 @@ fn hotStandbyStandbyReplicationErrorName(code: HotStandbyStandbyReplicationError
         .HttpConnectionClosing => "HttpConnectionClosing",
         .ConnectionResetByPeer => "ConnectionResetByPeer",
         .ConnectionRefused => "ConnectionRefused",
-        .BrokenPipe => "BrokenPipe",
         .EndOfStream => "EndOfStream",
         .InvalidResponse => "InvalidResponse",
         .InvalidSocketOption => "InvalidSocketOption",
@@ -11183,7 +11180,6 @@ fn isRetryableControlPlaneTransportError(err: anyerror) bool {
         .HttpConnectionClosing,
         .ConnectionResetByPeer,
         .ConnectionRefused,
-        .BrokenPipe,
         .EndOfStream,
         // httpx reports a peer closing mid-response this way. No incomplete
         // replication frame is applied or acknowledged; retry from durable progress.
@@ -72772,11 +72768,26 @@ fn consumerTests() type {
             try std.testing.expect(isHotStandbyStandbyUpstreamTransportError(error.UnexpectedEof));
             try std.testing.expect(isNonFatalHotStandbyStandbyReplicationError(error.UnexpectedEof));
             try std.testing.expectEqual(HotStandbyStandbyReplicationErrorCode.InvalidResponse, hotStandbyStandbyReplicationErrorCode(error.UnexpectedEof));
+            // The HTTP boundary also canonicalizes disconnects that arise
+            // locally before the error crosses a runtime ABI.
+            inline for (.{
+                error.SocketUnconnected,
+                error.ConnectionReset,
+                error.ConnectionResetByPeer,
+                error.ConnectionAborted,
+                error.BrokenPipe,
+                error.ConnectionClosed,
+                error.NotConnected,
+            }) |err| {
+                try std.testing.expect(isHotStandbyStandbyUpstreamTransportError(err));
+                try std.testing.expect(isNonFatalHotStandbyStandbyReplicationError(err));
+                const code = hotStandbyStandbyReplicationErrorCode(err);
+                try std.testing.expectEqual(HotStandbyStandbyReplicationErrorCode.ConnectionResetByPeer, code);
+                try std.testing.expectEqualStrings("ConnectionResetByPeer", hotStandbyStandbyReplicationErrorName(code).?);
+            }
             inline for (.{
                 error.HttpConnectionClosing,
-                error.ConnectionResetByPeer,
                 error.ConnectionRefused,
-                error.BrokenPipe,
                 error.EndOfStream,
                 error.InvalidResponse,
                 error.InvalidSocketOption,
