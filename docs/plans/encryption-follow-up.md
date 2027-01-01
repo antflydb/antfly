@@ -114,6 +114,37 @@ process memory samples with the combined server peak.
 These single-trial Debug runs verify recovery. Use the stripped
 ReleaseFast package for the larger workloads and repeated measurements.
 
+### Local evidence for CLI `39347131ab42`
+
+The [standby TLS drill](../../zig/e2e/antfly/test_standby.py) passed
+both profiles twice with HAProxy 3.5.0 and OpenSSL 3.5.10 (reports
+`360b921756bb` and `d9668d92a33c`). The strict run acknowledged WAL
+positions 6, 8, 10 and 12 across CA rollover. The original primary
+rejected the fenced write with HTTP 409. Promotion and a cold reopen
+both reported position 13. Five separate process tests covered a
+withheld acknowledgment, an unacknowledged tail, catalog outage and
+crash recovery, and index alias promotion (log `ff7917109187`).
+
+The package passed 37 checks against v0.3.12 stores and fixtures.
+
+| Scope | Cases | Report SHA-256 prefix |
+| --- | ---: | --- |
+| Embedded Python SDK and plaintext fixture | 28 | `d4183243f67d` |
+| Auth | 1 | `5d3374028f4a` |
+| Directory | 4 | `434dc978d24e` |
+| Hot standby | 2 | `a4e4820f049b` |
+| Lite, including two APFS remounts | 2 | `75027d1f4cdd` |
+
+The embedded report also matched the fixture, SDK source and test driver
+digests. All 16 [pgcrypto tests](../../zig/e2e/antfly/test_pgcrypto.py)
+passed with PostgreSQL 18.7 on encrypted APFS (log `dbb3c98a8584`).
+These exercise symmetric values and public recipients over pgwire.
+
+The combined offline run started at `289b412dcf` and passed 14,713 tests
+across 86 selections (log `e0f83130ae33`). The separate transport suite
+with standby TLS and initial child proof checks passed 2,120 tests
+(log `c668de9995f6`). The suites overlap.
+
 ### Results before #2358
 
 The stripped Debug package includes CLI `a2a7bdd03438` and
