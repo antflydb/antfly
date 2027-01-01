@@ -139,6 +139,37 @@ and the corrected standalone install. After the initial refusal the
 receiver had no `docs` table. Once initialized, it recovered the latest
 alias target and earlier retry receipt and rejected a stale update.
 
+The following checks also used `70c5608a04`. The package tests used
+the same CLI and library where applicable. The offline checks ran with
+isolated cloud settings and local fixtures.
+
+| Check | Result | Log or report SHA-256 prefix |
+| --- | --- | --- |
+| C API shutdown and serving admission | All nine tests passed, including the four remaining required embedded cases. | `4414d056af46` |
+| Packaged signed restore | One cold-worker case passed in 310.56 seconds. The local Go module, npm CommonJS and ESM packages, Python wheel, Rust crate and CLI replayed the signed restore and checked admission. | `5683b8515436` |
+| Architecture, lifecycle and offline recovery | All 15,898 tests passed in 1,019.93 seconds. The selection included 92 test files and five additional named cases. | `ceccec21ee4d` |
+| Encrypted derived grants | All 29 selected APFS cases passed. They cover grant changes between tool calls, retry and fallback, ranked snapshots and graph traversal. | `b744ac5e944e` |
+| Indexed Raft upgrade | Both v0.3.12 cases passed with separate encrypted remounts. The released CLI digest starts with `d9c0ce1e605d`. | `8a19cb09dcc5` |
+| Raft verifier upgrade | Four APFS cases passed using the same v0.3.12 writer, covering document and relational stores. | `223ca7d1f315` |
+
+The [combined KMS runner](https://github.com/antflydb/antfly/commit/132ff1a672)
+now requires a failed unwrap during verification of the staged file.
+Pytest collected that case, but the previous inventory omitted it.
+All 19 embedded cases passed on the package above in 37.21 seconds
+(report `00ea21407da7`), including both v0.3.12 export migrations and
+all five managed rewrap fault points. This was a loopback KMS run.
+The [combined inventory](../../zig/e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
+matched collection for all 92 server cases and 19 embedded cases. These
+are 111 cases to run together. The transport and release checks passed
+2,536 tests (log `9bfdc19fb658`). The second host collected exactly
+280 selected cases from the updated bundle (`9d48752453d2`).
+
+[Paired Lite restore](https://github.com/antflydb/antfly/commit/c894eaab52)
+now requires distinct CLI digests. All 633 tests across eight benchmark
+suites passed (log `c1aa5b686fb0`). Passing the same packaged binary
+twice returned exit code 2 without writing a result or creating a
+database (log `28f39c272019`).
+
 The branch now includes [#2358](https://github.com/antflydb/antfly/pull/2358)
 from main at `611d20a987`. The reader uses one analyzer lease for lexical
 planning and capture. A canceled wait must return the original authority
