@@ -258,8 +258,9 @@ def test_authenticated_promotion_recovers_the_exact_frozen_writer(
         after["current_lsn"] += 1
     if fault == "cold_wrong_snapshot":
         after["identity"] = ha._identity(cluster)
-    cluster.standby.admin_get.side_effect = [warm, {"snapshot": before}, cold]
+    cluster.standby.admin_get.side_effect = [warm, cold]
     cluster.standby.admin_get_response.side_effect = [
+        ha._test_response(200, json.dumps({"snapshot": before}).encode()),
         ha._test_response(409, b"PrimaryUnavailable"),
         ha._test_response(200, json.dumps({"snapshot": after}).encode()),
     ]
@@ -282,16 +283,26 @@ def test_authenticated_promotion_recovers_the_exact_frozen_writer(
     order = Mock()
     order.attach_mock(cluster.primary.stop, "stop")
     order.attach_mock(cluster.standby.restart, "restart")
+    order.attach_mock(cluster.standby.admin_get, "fence")
+    order.attach_mock(cluster.standby.admin_get_response, "status")
     if fault:
         with pytest.raises(AssertionError):
             ha._restart_promoted_statement_writer(cluster, receipt, identity)
         if fault in ("cold_tail_rollback", "cold_tail_advanced", "cold_wrong_snapshot"):
-            assert cluster.standby.admin_get_response.call_count == 2
+            assert cluster.standby.admin_get_response.call_count == 3
         writer.assert_called_once_with(cluster, identity)
         return
     assert ha._restart_promoted_statement_writer(cluster, receipt, identity) == "cold"
-    assert cluster.standby.admin_get_response.call_count == 2
-    assert order.mock_calls == [call.stop(), call.restart()]
+    status = call.status("/primary/status", request_timeout_s=10.0)
+    assert order.mock_calls == [
+        call.fence("/fence/current"),
+        status,
+        call.stop(),
+        call.restart(),
+        call.fence("/fence/current"),
+        status,
+        status,
+    ]
     recovered.assert_called_once_with(
         cluster, {"role": "standby", "expected_identity": receipt["identity"]}
     )
