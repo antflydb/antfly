@@ -471,6 +471,34 @@ def _run_time(value):
     return observed
 
 
+def _drill_sources():
+    """Inventory local Python entry points, fixtures and shared helpers.
+
+    Only checkpointed runs can span interpreter restarts. Include the
+    module names as well as the files so adding a fixture also starts
+    a new run. Ignore outputs, virtual environments and bytecode.
+    """
+    modules = Path(__file__).resolve().parent
+    roots = {
+        "recovery": modules,
+        "scripts": modules.parent,
+        "consensus": rolling.BENCH,
+        "e2e": local.E2E,
+    }
+    sources = {}
+    for area, root in roots.items():
+        operation_control.check()
+        for path in root.iterdir():
+            if area == "scripts" and path.name.startswith("test_"):
+                continue
+            if path.suffix == ".py" or (
+                area == "e2e"
+                and path.name in {"pyproject.toml", "uv.lock", "pytest.ini"}
+            ):
+                sources[f"{area}/{path.name}"] = path
+    return sources
+
+
 def _input_generations(inputs, pins):
     return tuple((path, pins[name][0]) for name, path in inputs.items())
 
@@ -526,13 +554,19 @@ def qualify(
     names = tuple(name for name, _, _ in _DRILLS)
     with release_progress.journal(checkpoint_dir, names) as journal:
         checkpoint = journal.load(resume_sha256)
+        sources = _drill_sources()
+        fixtures = {}
+        for name, path in sources.items():
+            operation_control.check()
+            fixtures[name] = local.fingerprint(path)
+        generations += _input_generations(sources, fixtures)
         # Include physical generations as well as digests. Replacing the
         # candidate with an identical file starts a new qualification.
         identity = {
             "version": 1,
             "scope": _SCOPE + "/progress",
             "inputs_sha256": canonical_json_sha256(
-                (pins, engine, [(name, focus) for name, focus, _ in _DRILLS])
+                (pins, fixtures, engine, [(name, focus) for name, focus, _ in _DRILLS])
             ),
             "max_age_seconds": max_age_seconds,
         }
@@ -555,6 +589,8 @@ def qualify(
             previous = checkpoint["reports"]
 
         def current():
+            if sources != _drill_sources():
+                raise ValueError("release drill sources changed during verification")
             _check_inputs(generations)
             if not fresh_observation(started, datetime.now(UTC), max_age_seconds):
                 raise ValueError("release checkpoint outside the accepted time window")

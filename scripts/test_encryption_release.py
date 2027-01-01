@@ -1184,6 +1184,65 @@ def _stop_release(tmp_path, monkeypatch, stops_after):
     return binary, log, options, checkpoints[-1]
 
 
+@pytest.mark.parametrize(
+    "name", ["conftest.py", "test_replication.py", "pyproject.toml", "uv.lock"]
+)
+def test_checkpoint_rejects_a_replaced_fixture_before_resuming(
+    tmp_path, monkeypatch, name
+):
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    monkeypatch.setattr(gate.local, "E2E", fixtures)
+    original = fixtures / name
+    original.write_bytes(b"same bytes")
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    scratch = fixtures / "replacement"
+    scratch.write_bytes(original.read_bytes())
+    scratch.replace(original)
+
+    def unexpected(*args):
+        pytest.fail("resumed a different fixture generation")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", unexpected)
+    with pytest.raises(ValueError, match="inconsistent release checkpoint inputs"):
+        gate.qualify(binary, log, **options)
+    assert list(last.parent.iterdir()) == [last]
+
+
+@pytest.mark.parametrize("change", ["add", "remove", "rewrite"])
+def test_source_change_during_a_drill_preserves_the_last_verified_checkpoint(
+    tmp_path, monkeypatch, change
+):
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    monkeypatch.setattr(gate.local, "E2E", fixtures)
+    source = fixtures / "helper.py"
+    source.write_bytes(b"fixture")
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 1)
+    (fixtures / "__pycache__").mkdir()
+    (fixtures / "report.json").write_bytes(b"{}")
+    run = gate.local.qualify_focused
+    called = []
+
+    def observe(candidate, focus):
+        called.append(focus)
+        result = run(candidate, focus)
+        if change == "add":
+            (fixtures / "conftest.py").write_bytes(b"new")
+        elif change == "remove":
+            source.unlink()
+        else:
+            source.write_bytes(b"other fixture")
+        return result
+
+    monkeypatch.setattr(gate.local, "qualify_focused", observe)
+    with pytest.raises((ValueError, FileNotFoundError), match="changed|helper.py"):
+        gate.qualify(binary, log, **options)
+    assert called == [migration.TAKEOVER_FOCUS]
+    assert list(last.parent.iterdir()) == [last]
+    assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
+
+
 @pytest.mark.parametrize("count", range(1, len(gate._DRILLS)))
 def test_checkpoint_replays_verified_drills_before_dispatching_suffix(
     tmp_path, monkeypatch, count, capsys
