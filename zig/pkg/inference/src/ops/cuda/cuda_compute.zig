@@ -7059,6 +7059,13 @@ pub const CudaCompute = struct {
         return self.insertOwnedWeight(owned_key, tensor, insertBf16WeightFromF32TensorBorrowedKey);
     }
 
+    /// One F16 device copy of an F32 matrix (round to nearest even), for
+    /// linears that run on F16 tensor cores.
+    pub fn insertF16WeightFromF32Tensor(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
+        self.invalidateLightOnNormCatalog();
+        return self.insertOwnedWeight(owned_key, tensor, insertF16WeightFromF32TensorBorrowedKey);
+    }
+
     /// Every insert into `resident_weights` goes through here, so a replay
     /// program that pinned an entry's address sees the map change.
     fn putResidentWeight(self: *CudaCompute, key: []const u8, value: CudaTensor) !void {
@@ -8034,6 +8041,29 @@ pub const CudaCompute = struct {
             .owned_by_tensor = false,
         });
         self.stats.resident_weight_bytes += bf16_data.len * @sizeOf(u16);
+    }
+
+    fn insertF16WeightFromF32TensorBorrowedKey(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
+        if (tensor.dtype != .f32) return error.UnsupportedTensorType;
+        const data = tensor.asFloat32();
+        const f16_data = try self.allocator.alloc(f16, data.len);
+        defer self.allocator.free(f16_data);
+        for (data, f16_data) |value, *dst| dst.* = @floatCast(value);
+        const shape = try self.allocator.dupe(i64, tensor.shape);
+        errdefer self.allocator.free(shape);
+        var device = try allocRetainedDeviceBuffer(self, f16_data.len * @sizeOf(f16));
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
+        try copyFromHostTracked(self, device, std.mem.sliceAsBytes(f16_data));
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        try self.putResidentWeight(owned_key, .{
+            .buffer = device,
+            .dtype = .f16,
+            .shape = shape,
+            .elem_count = data.len,
+            .quant_type = null,
+            .owned_by_tensor = false,
+        });
+        self.stats.resident_weight_bytes += f16_data.len * @sizeOf(f16);
     }
 
     fn insertWeightFromTensorBorrowedKey(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {

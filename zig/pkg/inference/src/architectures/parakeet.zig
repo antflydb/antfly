@@ -221,16 +221,7 @@ fn validateHeadWeights(config: Config, context: anytype, comptime contains: fn (
     }
 }
 
-/// Run the encoder over time-major log-mel features `[frames, n_mels]` and
-/// return the hidden states `[enc_frames, hidden]` resident on the backend.
-pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
-    const encoder = encoderConfig(config);
-    var clock = Clock.init(cb, sections);
-    const sub = try conformer.subsample(cb, encoder, .{ .host = features }, frames, &clock);
-    return conformer.encode(cb, allocator, encoder, sub.hidden, sub.frames, &clock, sections == null, position_cache, convolution_cache, control);
-}
-
-/// Stage one of `encoderForward`: the convolutional subsampling of
+/// Stage one of the encoder: the convolutional subsampling of
 /// time-major log-mel features `[frames, n_mels]`.
 pub fn subsample(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize) !Subsampled {
     var clock = Clock.init(cb, null);
@@ -244,7 +235,7 @@ pub fn subsampleTensor(cb: *const ComputeBackend, config: Config, features: CT, 
     return conformer.subsample(cb, encoderConfig(config), .{ .tensor = features }, frames, &clock);
 }
 
-/// Stage two of `encoderForward`: the conformer layers over `input`
+/// Stage two of the encoder: the conformer layers over `input`
 /// `[frames, hidden]`, with relative positions over those frames. Takes
 /// ownership of `input`. The caches may be null.
 pub fn encodeLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache) !CT {
@@ -266,7 +257,6 @@ pub const Token = struct {
 pub const Timing = struct {
     features_ns: u64 = 0,
     encoder_ns: u64 = 0,
-    sections: Sections = .{},
     decode_ns: u64 = 0,
     /// Parts of `decode_ns`: the joint network and the prediction network.
     joint_ns: u64 = 0,
@@ -433,7 +423,7 @@ pub const DeviceDecoder = struct {
 
     pub const Options = struct {
         /// Forwards run through a plan; default `plan.requested()`. Off runs
-        /// the same programs eagerly (the dev CLI's `--decoder-eager`).
+        /// the same programs eagerly (the tests' reference).
         planned: ?bool = null,
         /// Keep each label's first-layer input products (`input_table`);
         /// default on. The browser build (`web/parakeet_api.zig`) keeps the
@@ -1074,7 +1064,6 @@ pub const Transcript = struct {
     }
 };
 
-/// Encoder plus head decode over precomputed features.
 /// The encoder alone, from features on the host or on the backend, to host
 /// hidden states `[config.encoderFrames(frames), hidden]`. This is the part
 /// of a transcription that makes no host decision, so it is what a plan
@@ -1160,34 +1149,6 @@ pub fn decodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, con
     timing.decode_ns += platform.time.monotonicNs() -| start;
     if (config.head == .ctc) timing.decode_steps += t;
     return tokens;
-}
-
-/// The encoder over host features on `cb`, then the head: CTC on `cb`, TDT
-/// on `decoder` (the encoder result moves to the host once).
-pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, decoder: ?*DeviceDecoder, options: TranscribeOptions) !Transcript {
-    const platform = @import("antfly_platform");
-    var timing = Timing{};
-    const start = platform.time.monotonicNs();
-    const encoded = try encoderForward(cb, allocator, config, features, frames, if (profile_sections) &timing.sections else null, position_cache, convolution_cache, options.control);
-    defer cb.free(encoded);
-    const t = config.encoderFrames(frames);
-    try cb.synchronize();
-    if (options.control) |active| try active.check();
-    const encoded_ns = platform.time.monotonicNs();
-    timing.encoder_ns = encoded_ns -| start;
-    timing.encoder_frames = t;
-    const tokens = switch (config.head) {
-        .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
-        .tdt => blk: {
-            const device = decoder orelse return error.UnsupportedOperation;
-            const host = try cb.toFloat32(encoded, allocator);
-            defer allocator.free(host);
-            break :blk try device.decode(allocator, host, t, &timing, options);
-        },
-    };
-    timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;
-    if (config.head == .ctc) timing.decode_steps = t;
-    return .{ .tokens = tokens, .timing = timing };
 }
 
 test "parakeet argmax matches the scalar scan with ties, NaN and ragged lengths" {

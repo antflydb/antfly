@@ -106,7 +106,8 @@ pub const Model = struct {
     silence: []f32,
     weight_bytes: usize,
     /// Plan execution for the embedding and step forwards
-    /// (`plan/compute.zig`), keyed by their row counts.
+    /// (`plan/compute.zig`), keyed by their row counts: their only route
+    /// (`Session.initRequired`).
     session: plan_mod.Session,
     /// What the backend allocates from: `arena`, or `allocator`.
     backend_allocator: std.mem.Allocator,
@@ -114,9 +115,8 @@ pub const Model = struct {
     /// The log-mel front end as backend operators, when forwards start
     /// from PCM on the device (`deviceFrontend`).
     frontend: ?log_mel_graph.Frontend = null,
-    /// The encoder's checkpoint-only state for steps on `compute`, and for
-    /// steps through the plan (`session.forward`).
-    caches: arch.EncoderCaches,
+    /// The encoder's checkpoint-only state for steps through the plan
+    /// (`session.forward`).
     planned_caches: arch.EncoderCaches,
 
     /// Load `model.safetensors`, or else the directory's GGUF export.
@@ -180,7 +180,7 @@ pub const Model = struct {
             try arch.validateWeights(config, names, Names.contains);
         }
         // Host tensors of a planned forward live in one planned arena.
-        const arena: ?*plan_mod.Arena = if (backend == .native and planEnabled()) try plan_mod.Arena.create(allocator) else null;
+        const arena: ?*plan_mod.Arena = if (backend == .native) try plan_mod.Arena.create(allocator) else null;
         errdefer if (arena) |active| active.destroy();
         const backend_allocator = if (arena) |active| active.allocator() else allocator;
         const opened = switch (backend) {
@@ -194,7 +194,7 @@ pub const Model = struct {
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const silence = try arch.silenceEmbedding(&opened.compute, allocator, config);
         errdefer allocator.free(silence);
-        var frontend: ?log_mel_graph.Frontend = if (planEnabled() and deviceFrontend(opened.compute.kind()))
+        var frontend: ?log_mel_graph.Frontend = if (deviceFrontend(opened.compute.kind()))
             try log_mel_graph.Frontend.init(&opened.compute, allocator, featureConfigOf(config))
         else
             null;
@@ -207,8 +207,7 @@ pub const Model = struct {
             .compute = opened.compute,
             .silence = silence,
             .weight_bytes = opened.weight_bytes,
-            .session = plan_mod.Session.init(allocator, opened.compute, planEnabled(), arena),
-            .caches = arch.EncoderCaches.init(allocator),
+            .session = try plan_mod.Session.initRequired(allocator, opened.compute, arena),
             .planned_caches = arch.EncoderCaches.init(allocator),
             .backend_allocator = backend_allocator,
             .arena = arena,
@@ -300,8 +299,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
-        if (self.session.active() != null) self.planned_caches.deinit(&self.session.forward, self.allocator);
-        self.caches.deinit(&self.compute, self.allocator);
+        self.planned_caches.deinit(&self.session.forward, self.allocator);
         self.session.deinit();
         if (self.frontend) |*frontend| frontend.deinit(&self.compute);
         self.allocator.free(self.silence);
@@ -356,8 +354,7 @@ pub const Model = struct {
                 pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
                     // The front end's constants live on the wrapped backend.
                     const session = &f.model.session;
-                    var local = f.model.frontend.?;
-                    if (session.planned(cb)) local = try local.viewed(session, plan_mod.Session.view);
+                    const local = try f.model.frontend.?.viewed(session, plan_mod.Session.view);
                     const features = try local.features(cb, f.allocator, f.samples);
                     defer cb.free(features);
                     return arch.embedTensor(cb, f.allocator, f.model.config, features, f.frames);
@@ -384,11 +381,6 @@ pub const Model = struct {
         return .{ .data = try self.embed(allocator, features.data, features.frames), .frames = features.frames };
     }
 
-    /// Forwards run through plans unless `ANTFLY_INFERENCE_PLAN=0`.
-    fn planEnabled() bool {
-        return plan_mod.requested();
-    }
-
     const Forward = struct {
         model: *Model,
         allocator: std.mem.Allocator,
@@ -404,7 +396,6 @@ pub const Model = struct {
     /// forward is recorded, so the recording and its replays make the same
     /// backend calls.
     fn warmStep(self: *Model, allocator: std.mem.Allocator, rows: usize) !void {
-        if (self.session.active() == null) return;
         // The caches belong to the plan: a forward running through it
         // leaves warming to the next caller.
         if (!self.session.lock.tryLock()) return;
@@ -420,7 +411,7 @@ pub const Model = struct {
         const Step = struct {
             pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
                 const model = f.model;
-                const caches = if (model.session.planned(cb)) &model.planned_caches else &model.caches;
+                const caches = &model.planned_caches;
                 return arch.stepLogits(cb, f.allocator, model.config, f.input, f.rows, caches);
             }
             pub const discard = Forward.discard;
@@ -848,7 +839,9 @@ test "nemotron3 diarization matches the transformers reference" {
     const step_embeds = try readF32File(a, env.reference_dir, "step_embeds.f32");
     defer a.free(step_embeds);
     const rows = step_embeds.len / model.config.hidden_size;
-    const logits = try arch.stepLogits(&model.compute, a, model.config, step_embeds, rows, &model.caches);
+    var eager_caches = arch.EncoderCaches.init(a);
+    defer eager_caches.deinit(&model.compute, a);
+    const logits = try arch.stepLogits(&model.compute, a, model.config, step_embeds, rows, &eager_caches);
     defer a.free(logits);
     const ref_logits = try readF32File(a, env.reference_dir, "step_logits.f32");
     defer a.free(ref_logits);
@@ -898,7 +891,9 @@ test "diarization plan execution matches eager calls" {
     const eager_embeds = try arch.embed(&model.compute, a, model.config, features, frames);
     defer a.free(eager_embeds);
     const rows = arch.embedFrames(model.config, frames);
-    const eager_logits = try arch.stepLogits(&model.compute, a, model.config, eager_embeds, rows, &model.caches);
+    var eager_caches = arch.EncoderCaches.init(a);
+    defer eager_caches.deinit(&model.compute, a);
+    const eager_logits = try arch.stepLogits(&model.compute, a, model.config, eager_embeds, rows, &eager_caches);
     defer a.free(eager_logits);
 
     for (0..3) |_| {
@@ -941,13 +936,15 @@ test "diarization plan steps over a cached FastConformer match uncached eager st
     const d: usize = model.config.hidden_size;
     // Steps of two lengths: the longer one grows the cached positions, the
     // shorter one reads the center of them.
+    var eager_caches = arch.EncoderCaches.init(a);
+    defer eager_caches.deinit(&model.compute, a);
     for ([_]usize{ 48, 96, 48 }) |rows| {
         const embeds = try a.alloc(f32, rows * d);
         defer a.free(embeds);
         for (embeds, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 1013)) * 0.29);
         const uncached = try arch.stepLogits(&model.compute, a, model.config, embeds, rows, null);
         defer a.free(uncached);
-        const cached = try arch.stepLogits(&model.compute, a, model.config, embeds, rows, &model.caches);
+        const cached = try arch.stepLogits(&model.compute, a, model.config, embeds, rows, &eager_caches);
         defer a.free(cached);
         try std.testing.expectEqualSlices(f32, uncached, cached);
         for (0..2) |_| {
@@ -1049,11 +1046,10 @@ test "nemotron3 diarization accelerated backends match native" {
     var expected = try reference.diarizePcm(a, pcm.items, .offline, null);
     defer expected.deinit(a);
     var checked: usize = 0;
-    // Each backend runs eagerly and through plans (with its device log-mel
-    // front end), both against native eager.
+    // Each backend runs through plans (with its device log-mel front end),
+    // against the native backend.
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        for ([_]bool{ false, true }) |planned| {
-            plan_mod.test_override = planned;
+        for ([_]bool{true}) |planned| {
             if (Model.load(a, null, model_dir, backend)) |loaded| {
                 var model = loaded;
                 defer model.deinit();
@@ -1105,8 +1101,7 @@ test "diarization plan speed on accelerated backends" {
     const gap_ms: u64 = if (platform.env.getenv("ANTFLY_PLAN_BENCH_GAP_MS")) |value| try std.fmt.parseInt(u64, value, 10) else 0;
     var checked: usize = 0;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        for ([_]bool{ false, true }) |planned| {
-            plan_mod.test_override = planned;
+        for ([_]bool{true}) |planned| {
             if (Model.load(a, null, model_dir, backend)) |loaded| {
                 var model = loaded;
                 defer model.deinit();
@@ -1278,7 +1273,9 @@ test "sortformer matches the NeMo reference" {
 
     // One step over every embedding, no cache.
     const rows = ref_embeds.len / model.config.hidden_size;
-    const logits = try arch.stepLogits(&model.compute, a, model.config, ref_embeds, rows, &model.caches);
+    var eager_caches = arch.EncoderCaches.init(a);
+    defer eager_caches.deinit(&model.compute, a);
+    const logits = try arch.stepLogits(&model.compute, a, model.config, ref_embeds, rows, &eager_caches);
     defer a.free(logits);
     const ref_step = try readF32File(a, reference_dir, "short_step_probs.f32");
     defer a.free(ref_step);

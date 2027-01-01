@@ -92,6 +92,10 @@ pub const Session = struct {
     views: std.AutoHashMapUnmanaged(ops.CT, ops.CT) = .empty,
     /// A forward needed an entry plans cannot represent.
     disabled: bool = false,
+    /// Forwards run through the plan only (`initRequired`): a forward plans
+    /// cannot represent fails with `PlanUnsupportedOp` instead of running on
+    /// the wrapped backend.
+    required: bool = false,
     /// Held by the forward running through the plan. A plan runs one
     /// forward at a time; a concurrent forward on the same model waits for
     /// it (the models that share a session already serialize their device
@@ -109,6 +113,15 @@ pub const Session = struct {
             } else |_| {}
         }
         return .{ .eager = backend, .forward = backend };
+    }
+
+    /// A session whose forwards always run through its plan, for models
+    /// with no route off plans. Fails when the plan cannot be made.
+    pub fn initRequired(allocator: std.mem.Allocator, backend: ops.ComputeBackend, host_arena: ?*Arena) !Session {
+        var options = optionsFor(&backend);
+        options.arena = host_arena;
+        const plan = try PlanCompute.create(allocator, backend, options);
+        return .{ .plan = plan, .eager = backend, .forward = plan.backend(), .required = true };
     }
 
     /// `tensor` of the wrapped backend as the forward backend sees it. The
@@ -178,7 +191,9 @@ pub const Session = struct {
                 error.PlanDiverged => if (attempt != 0) return failure,
                 // Tensors a model cached through the plan stay valid until
                 // `deinit`; only new forwards leave it.
-                error.PlanUnsupportedOp => self.disabled = true,
+                error.PlanUnsupportedOp => if (self.required) return failure else {
+                    self.disabled = true;
+                },
                 else => return failure,
             }
         }
@@ -1798,6 +1813,45 @@ test "plan compute queues a forward that finds the plan busy" {
     defer if (second) |result| a.free(result);
     try std.testing.expectEqualSlices(f32, expected, second.?);
     try std.testing.expectEqual(@as(usize, 1), planned.load(.monotonic));
+}
+
+test "plan compute in a required session fails a forward plans cannot represent instead of running it eagerly" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const Forward = struct {
+        session: *Session,
+        input: []const f32,
+        unsupported: bool,
+        eager: *usize,
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            if (!f.session.planned(cb)) f.eager.* += 1;
+            if (f.unsupported and f.session.planned(cb)) return error.PlanUnsupportedOp;
+            return tinyForward(cb, std.testing.allocator, f.input, true);
+        }
+        pub fn discard(_: @This(), result: []f32) void {
+            std.testing.allocator.free(result);
+        }
+    };
+    var eager: usize = 0;
+    {
+        var session = try Session.initRequired(a, native.cb, null);
+        defer session.deinit();
+        try std.testing.expectError(error.PlanUnsupportedOp, session.run(1, Forward, Forward{ .session = &session, .input = &input, .unsupported = true, .eager = &eager }));
+        // The plan stays on: the next forward runs through it.
+        try std.testing.expect(session.active() != null);
+        const out = try session.run(2, Forward, Forward{ .session = &session, .input = &input, .unsupported = false, .eager = &eager });
+        a.free(out);
+        try std.testing.expectEqual(@as(usize, 0), eager);
+    }
+    // An ordinary session turns the plan off and runs the forward eagerly.
+    var session = Session.init(a, native.cb, true, null);
+    defer session.deinit();
+    const out = try session.run(1, Forward, Forward{ .session = &session, .input = &input, .unsupported = true, .eager = &eager });
+    a.free(out);
+    try std.testing.expectEqual(@as(usize, 1), eager);
+    try std.testing.expect(session.active() == null);
 }
 
 /// Rewrites over the native test backend, built from its own entries.

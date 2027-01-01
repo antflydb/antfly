@@ -77,11 +77,34 @@ pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *con
     const self = try a.create(Owner);
     errdefer a.destroy(self);
     self.* = .{
-        .model = try native.Model.loadCheckpoint(a, io, config, vocab, path, format, backend, false, control),
+        .model = try native.Model.loadCheckpoint(a, io, config, vocab, path, format, backend, control),
         .backend_type = backend_type,
     };
     for (self.model.vocab.pieces) |piece| self.max_piece_bytes = @max(self.max_piece_bytes, piece.len);
     return .{ .ptr = self, .vtable = &vtable };
+}
+
+/// A session over a model loaded outside the registry (the dev CLI), which
+/// it takes. Windows of it run as the server's do.
+pub fn fromModel(a: Allocator, model: native.Model, backend_type: backends.BackendType) !Session {
+    const self = try a.create(Owner);
+    self.* = .{ .model = model, .backend_type = backend_type };
+    for (self.model.vocab.pieces) |piece| self.max_piece_bytes = @max(self.max_piece_bytes, piece.len);
+    return .{ .ptr = self, .vtable = &vtable };
+}
+
+/// Bias every window of `session` towards `sequences`
+/// (`parakeet_dictionary.compile`), which must outlive its runs. Null when
+/// `session` is not a Parakeet session.
+pub fn setDictionary(session: Session, sequences: []const i32) ?void {
+    if (session.vtable != &vtable) return null;
+    owner(session.ptr).dictionary = sequences;
+}
+
+/// The model a Parakeet session runs.
+pub fn modelOf(session: Session) ?*native.Model {
+    if (session.vtable != &vtable) return null;
+    return &owner(session.ptr).model;
 }
 
 var ahead_owners: std.atomic.Value(u64) = .init(0);
@@ -100,6 +123,7 @@ const Owner = struct {
     model: native.Model,
     backend_type: backends.BackendType,
     max_piece_bytes: usize = 0,
+    dictionary: []const i32 = &.{},
 };
 
 fn owner(ptr: *anyopaque) *Owner {
@@ -281,7 +305,7 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
         ahead_owner = @bitCast(id.asInt64()[0]);
     }
     try control.check();
-    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .next_windows = next_windows[0..next_count], .ahead_owner = ahead_owner });
+    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .next_windows = next_windows[0..next_count], .ahead_owner = ahead_owner, .dictionary_sequences = self.dictionary });
     errdefer result.deinit(a);
     try control.check();
 

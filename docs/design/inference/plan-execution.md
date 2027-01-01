@@ -27401,6 +27401,317 @@ check and Metal tests did not run: the Mac hosts were out of disk.
   were not measured: whisper.cpp's `parakeet-cli` is not built on stinkbug,
   and Metal timing stopped when the hosts ran out of disk.
 
+## Tier 1 encoders on plans only, round two, 2027-01-01
+
+Branch `plan-2106-encoders2` from plan-2106 6d27fba7d4 (the first encoder
+round, the audio branch and the Whisper sizes merged). Follows "Tier 1
+encoders on plans only, 2026-12-31" above, whose "Not done" this round
+takes up.
+
+### The last round on Metal and CUDA
+
+The first round's Metal tests never ran (both Mac hosts were out of disk)
+and two CUDA filters stopped at the job limit. Filtered Debug
+`-Dstrip=true` test binaries of 6d27fba7d4, full (not pruned):
+
+- Metal (stinkbug): `transducer`, `lstm step`, `diariz`, `plan compute`,
+  `bert`: 231 selected, 215 passed, 16 skipped. `arakeet`: 28 of 28.
+  `gliner`: 861 selected, 703 passed, 158 skipped. None failed.
+- CUDA (glowworm, shared lane): `arakeet`: 28 selected, 27 passed, 1
+  skipped. `gliner`: 316 passed and 29 skipped, none failed, when I
+  stopped it at the native full-context tests
+  (`boundary full context learned native base token capacity`), the
+  CPU-bound Debug tests that held the shared GPU lane for over 30 minutes
+  last round too.
+
+### Plans only
+
+- **Sessions that have no eager route.** `plan.Session.initRequired` makes a
+  session whose plan must exist and whose forwards never fall back: a
+  forward plans cannot represent fails with `PlanUnsupportedOp` and the plan
+  stays on, where `Session.run` used to turn the plan off and run that
+  forward (and every later one) on the wrapped backend. Parakeet, the
+  Nemotron 3 diarizer and both browser modules open their sessions this way,
+  so `ANTFLY_INFERENCE_PLAN=0` no longer reaches them.
+- **Parakeet's eager chunk loop is deleted.** `transcribeFeaturesWithOptions`
+  (the eager encoder and head over host features), `encoderForward`, the
+  section profiler behind `--profile-sections`, `Timing.sections`, the eager
+  `PositionCache` and `ConvolutionCache` of the server model and the browser
+  module, and the browser's eager branch go. The native backend's CLI used
+  to force the eager loop (`profile_sections` was set for `--backend native`);
+  it takes the plan now. A model without a device decoder (a CTC head) runs
+  each window as a planned encoder forward and its decode. The CLI's
+  `--decoder-eager` (the TDT decode's forwards off plans) is removed.
+- **The diarizer's eager fallbacks are deleted.** The eager
+  `EncoderCaches` of the server model, the `planEnabled` gates on the arena,
+  the device front end and the session, and the browser module's eager
+  `embed` and `step` go. The backend tests compare plan-on-Metal and
+  plan-on-CUDA against the native backend's plan; their eager arms go.
+
+### The Parakeet CLI on the served windowing
+
+`parakeet transcribe` cut a recording into equal windows no longer than
+`--max-chunk-seconds` (default 60) and ran them through
+`Model.transcribePcmWithOptions` directly; at 600 s it lost words at the cuts
+(14% word error against 1.7% served). It now wraps the loaded model in a
+Parakeet session (`parakeet_session.fromModel`) and runs
+`long_transcription.transcribeLong` over `parakeet_transcription.Pipeline`,
+the server's route: windows of at most 30 s cut at the quietest point near
+each boundary, the next windows named ahead so their encoder forwards batch
+and their decodes share a batch. `--max-chunk-seconds` and
+`--profile-sections` are gone; the JSON line gains `windows`.
+`--dictionary` sets the session's dictionary (`parakeet_session.setDictionary`),
+which every window's decode reads.
+
+CUDA (GB10), the CLI before (the first round's dev CLI at
+`--max-chunk-seconds 30`) and after (this branch), LibriSpeech test-clean
+joins with the corpus text as truth, plan path in both:
+
+| Recording | before: word error, windows | after: word error, windows | before / after ms |
+|---|---|---|---|
+| 29.4 s | 2.33%, 1 | 2.33%, 1 | 137 / 134 |
+| 164 s | 3.16%, 6 | 3.16%, 7 | 489 / 548 |
+| 595 s | 14.02%, 20 (1,337 of 1,512 words) | 1.72%, 23 (1,505 words) | 1,917 / 2,076 |
+
+The after column is the served route's error at 600 s (1.7%). It is 8% slower
+at 600 s because pause cuts make more, shorter windows (both binaries ran
+F32 encoder matrices and no CUDA lane here).
+
+### Parakeet on CUDA: F16 encoder matrices and a decoder lane
+
+Concurrent requests trailed PyTorch bfloat16 (448 and 796 ms at four and
+eight against 248 and 353). Two changes, both defaults now:
+
+- **One F16 copy of each encoder matrix.** `openCuda` stores the matrices
+  the F16 export would store as F16 (`tensorType(.f16, ...)`: the
+  subsampling projection, attention, feed-forward and pointwise-convolution
+  matrices; the TDT decoder, convolution kernels, norms and biases stay
+  F32) as F16 device copies (`CudaCompute.insertF16WeightFromF32Tensor`,
+  round to nearest even), and the linears run F16 tensor-core GEMMs with
+  F32 accumulation. The checkpoint on disk and the pulled format are
+  unchanged.
+- **A CUDA decoder lane.** As on Metal, the TDT decode runs on a second
+  backend (`openCudaDecoder`: the primary context, a stream of its own,
+  only the decoder's weights) so one caller's decode overlaps another's
+  encoder forward, and a long recording's windows decode beside its later
+  encoder forwards.
+
+A/B on the GB10 (glowworm), ReleaseFast `-Dstrip=true` of 05e88f970d with
+temporary switches selecting the arm (removed afterwards), warm server per
+arm, `sweep.py --groups parakeet`, one priority hold, two rounds
+interleaved, medians in ms (round 1 / round 2). Plan path in every column of
+ours.
+
+| Case | F32 (before) | TF32 | F16 | F16 + lane (new default) | PyTorch bf16 |
+|---|---|---|---|---|---|
+| 10 s | 65.7 / 66.4 | 49.9 / 50.0 | 44.5 / 44.1 | 44.4 / 44.8 | 79.7 / 77.7 |
+| 60 s | 204 / 206 | 164 / 163 | 158 / 157 | 156 / 157 | 307 / 308 |
+| 180 s | 542 / 554 | 399 / 402 | 389 / 395 | 395 / 394 | 999 / 1,005 |
+| 30 s, one | 127 / 127 | 103 / 104 | 98.7 / 99.8 | 97.8 / 99.0 | 165 / 167 |
+| 30 s, four at once | 431 / 433 | 337 / 348 | 334 / 329 | 256 / 259 | 235 / 239 |
+| 30 s, eight at once | 768 / 759 | 570 / 558 | 521 / 540 | 478 / 471 | 340 / 335 |
+
+Peak device memory: F32 3,870 MiB, F16 2,728, F16 with the lane 2,916
+(PyTorch bf16 3,085); RSS 2,818 to 2,929 MiB in all three. Every F16 and F16
++ lane transcript of both rounds equals the F32 one word for word; TF32
+changed one word at 180 s, so it was not taken. Against PyTorch bf16's text
+all arms agree on 100% of words at 10 s and 30 s, 98.8% at 60 s and 97.4% at
+180 s (PyTorch runs one pass), as before.
+
+Ours is now ahead of PyTorch bf16 by 1.7 to 2.5 times from 10 to 180 s and
+on a single 30 s request, 8% behind at four at once and 40% behind at eight.
+
+The defaults without switches (ReleaseFast of a0998ae4a4, `sweep.py --groups
+parakeet`, ours and both PyTorch arms in one priority hold):
+
+| Parakeet | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 44.4 | 89.8 | 78.8 | 0.56 |
+| 60 s | 157 | 338 | 306 | 0.51 |
+| 180 s | 395 | 1,225 | 994 | 0.40 |
+| 30 s, one | 98.8 | 175 | 165 | 0.60 |
+| 30 s, four at once | 263 | 375 | 239 | 1.10 |
+| 30 s, eight at once | 479 | 645 | 341 | 1.40 |
+
+Words agree with both references as before (100% at 10 and 30 s, 98.8% at
+60 s, 97.4% at 180 s). Peaks: ours 2,849 MiB device and 2,994 MiB RSS,
+PyTorch f32 5,829 / 3,302, bf16 3,085 / 4,680, so device plus host is 30%
+under bf16's.
+
+### The diarizer on CUDA
+
+F16 copies of the 31 layers' matrices (the same A/B, same session) moved
+nothing: 600 s 573 / 561 ms with F32 (TF32) matrices against 552 / 561 with
+F16, 60 s 53.8 / 52.5 against 52.1 / 51.2; PyTorch bf16 375 / 387 and
+52.2 / 51.6. The projections are not where the diarizer's time goes on the
+GB10 (its attention already takes the F16 tensor-core tiles), so the change
+was dropped. The plans-only diarizer at a0998ae4a4, same protocol as the
+Parakeet defaults:
+
+| Diarizer | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 16.5 | 24.7 | 24.0 | 0.69 |
+| 60 s | 52.2 | 81.3 | 56.2 | 0.93 |
+| 180 s | 162 | 199 | 121 | 1.34 |
+| 300 s | 277 | 337 | 196 | 1.41 |
+| 600 s | 562 | 648 | 382 | 1.47 |
+
+Diarization error 6.5 to 9.3% in all three arms, equal to 0.01 points;
+peaks ours 689 MiB device and 628 MiB RSS, bf16 555 / 2,362.
+
+GLiNER2.5 base, served extraction, same protocol (no GLiNER code changed
+here): 5.7, 13.7, 197 and 95.2 ms for the four cases of the first round
+(5.9, 13.5, 200 and 96.9 there), entities equal to PyTorch f32's (F1
+1.000), peaks 1,154 MiB device and 1,114 MiB RSS.
+
+### Whisper's cross-attention K/V on the decoder plan
+
+`DecodeCache.initPlanned` runs every layer's encoder-attention K and V
+projection as one keyed forward (`whisper-cross`, keyed by the encoder
+length) of the decoder's step plan, the encoder output and the weights
+entering as foreign tensors (`decoderPlanOptions`), and detaches the results
+back to the wrapped backend; the device residency and the half-cache
+conversion follow as before. The server's two decoder constructors check the
+step plan out of the model's plan cache before the cache is made
+(`PlannedWhisperCache`) and keep it for the steps when they run planned, and
+the browser's `whisper_request_create` does the same. `DecodeCache.init`
+(the direct projections) is left as the tests' reference.
+
+Tests: new "Whisper cross-attention projections through the decoder plan
+match the direct cache" (native backend: the planned cache's K and V equal
+the direct cache's bit for bit on the recording and the replayed request,
+two plan forwards); the CUDA planned-step test now builds its cache through
+`initPlanned` and still matches the eager steps bit for bit. Whisper timing
+after the change: queued at hand-back (below).
+
+### NomicBERT on Metal
+
+`forwardEmbeddingCT` was wrapped in a detached plan
+(`plan_mod.runDetached`, as `plannedResidentEncoder` runs the other BERT
+encoders) behind a temporary switch and measured on stinkbug with
+`nomic-ai/nomic-embed-text-v1.5` (downloaded into the store for this):
+served `/ai/v1/embed`, two rounds interleaved, medians in ms.
+
+| Request | direct | "planned" |
+|---|---|---|
+| 1 short text | 6.77 / 7.23 | 7.36 / 6.75 |
+| 32 short texts | 25.98 / 26.29 | 26.30 / 26.08 |
+| 8 x 512 tokens | 205.5 / 208.5 | 206.2 / 205.8 |
+
+The embeddings were byte-identical, but because the plan never ran:
+`ANTFLY_INFERENCE_PLAN_STATS=1` logs `plan: unsupported entry ?; running
+eagerly` on the first request, so the model's requests went to the direct
+route. `forwardCTImpl` opens Metal encoder frames and resident slots
+(`preplanMetalEncoder`, `Submission.beginIfNeeded`) through entries a plan
+cannot represent; the encoder needs an ops composition that leaves those to
+plan frames first. The wrap was dropped, nothing changed.
+
+### Plan traits
+
+`modelScalarBounds` (a model's clamp bounds looked up or published by name,
+host values only) is a plan query now: it runs at once on the wrapped
+backend without ending the pending segment.
+
+### Metal (stinkbug), served, this branch
+
+ReleaseFast `-Dstrip=true` install of a0998ae4a4 (Parakeet F32 on Metal,
+unchanged there), warm server per session, medians in ms:
+
+| Request | session 1 | session 2 |
+|---|---|---|
+| Parakeet 10 s | 48.8 | 48.6 |
+| Parakeet 60 s | 179.0 | 180.0 |
+| Parakeet 180 s | 462.5 | 464.2 |
+
+The 180 s drift between sessions from earlier rounds did not reproduce
+(0.4% between two server sessions). Parakeet's lead over whisper.cpp at
+10 s was not measured: stinkbug's whisper.cpp has the `parakeet-cli` source
+but no build, and no ggml conversion of the checkpoint is on the host. The
+diarizer's short-request clock state, with every request's bytes salted
+past the diarizer's on-disk result cache (a first pass without the salt
+measured cache hits and is discarded), two server sessions, medians in ms:
+
+| Diarizer request (Metal) | session 1 | session 2 |
+|---|---|---|
+| 10 s, back to back | 8.14 | 8.64 |
+| 10 s, 2 s idle before each | 27.0 (15.5 to 32.1) | 27.5 |
+| 10 s, back to back again | 9.03 (11.2 falling to 9.6) | 9.11 |
+| 60 s, back to back | 59.9 | 61.1 |
+
+Two seconds of idle GPU make a 10 s request 3.3 times slower, and the first
+back-to-back requests after them are still 25% slower: the GPU's idle
+clock-down, not the diarizer's own state (the same request is 8 ms when the
+device is busy). A warm hold was measured not to help on this hardware
+before; served short requests after a pause pay it.
+
+### Tests
+
+New: "plan compute in a required session fails a forward plans cannot
+represent instead of running it eagerly", "Whisper cross-attention
+projections through the decoder plan match the direct cache". Adapted:
+"parakeet plan encoder matches the eager encoder calls" (the eager reference
+is the encoder's calls on the backend with caches of its own; planned rows
+equal them bit for bit), the diarizer's backend tests (plan on Metal and CUDA
+against the native plan).
+
+Filtered Debug `-Dstrip=true` full test binaries:
+- Metal (stinkbug), 98fd7b4b65 (plans only, CLI, Whisper cross):
+  `transducer`, `lstm step`, `diariz`, `plan compute`, `bert`,
+  `Whisper cross`, `whisper`, `Whisper`: 317 selected, 292 passed, 25
+  skipped; `arakeet`: 28 of 28; `gliner`: 861 selected, 703 passed, 158
+  skipped.
+- Metal, a0998ae4a4 (adds the CUDA changes and the plan trait): `plan
+  compute`, `arakeet`, `diariz`, `Whisper cross`, `audio`: 439 selected,
+  406 passed, 33 skipped (the browser diarizer test, plans only, matches
+  native within 1.2e-6 with no thresholded disagreement).
+- CUDA (glowworm), 98fd7b4b65: the Metal first set: 318 selected, 284
+  passed, 34 skipped. a0998ae4a4: `arakeet` 28 of 28 (F16 matrices and the
+  lane), `transducer`, `lstm step`, `diariz`, `plan compute`,
+  `Whisper cross`: 113 selected, 107 passed, 6 skipped.
+None failed.
+
+`zig build check -Dstrip=true`: Linux CUDA at a0998ae4a4; macOS (Metal) and
+macOS `-Dcuda=true` at 98fd7b4b65; the macOS ReleaseFast install and the
+Linux CUDA ReleaseFast install of a0998ae4a4 build.
+`scripts/check_pruned_builds.sh --jobs 2` at 05e88f970d: 51 of 68; the 17
+failures are every `-Dtest-architectures=<family>` build without CUDA, all
+one error in code this branch does not touch
+(`execution/decoder_checkpoint.zig:1368`: the test's
+`error.InjectedCheckpointProvisionFailure` is not in
+`Shadow.initEmpty`'s error set when CUDA is off). `zig build wasm -Dwasm=true`
+on glowworm fails before this branch's browser files with 13 errors in
+untouched code (`execution/operation_gate.zig` 64-bit atomics on wasm32,
+`runtime/tier/prefetch.zig`, a libc dependency), so the browser modules'
+wasm build and `web/test-whisper-wasm.mjs` were not run; their code paths ran
+natively in the tests above.
+
+### Not done
+
+- Concurrent Parakeet requests on CUDA: 8% behind PyTorch bfloat16 at four
+  at once and 40% behind at eight. A 180 s request (six or seven windows in
+  batched forwards) takes about what eight concurrent 30 s requests take,
+  so the batched encoder's throughput is the limit, not request coalescing;
+  the rest is F32 activations, elementwise work and the relative attention
+  at batch. An nsys profile of eight at once was queued at hand-back.
+- The diarizer from 180 s on CUDA: 1.34 to 1.47 times PyTorch bfloat16, not
+  the projections (above). A stage trace and an nsys profile of 600 s were
+  queued at hand-back.
+- Gemma 4 / EmbeddingGemma 2 audio (USM): no USM variant of the conformer
+  block. The per-layer lookups that end segments are `modelScalarBounds`
+  (now a plan query, not measured on the 66 segments), `modelConstant`
+  (relative keys, the ones row, depthwise kernels) and shape queries, in
+  `gemma4_projector.zig`'s audio layer.
+- Whisper's log-mel front end on the device: not started. The NeMo front end
+  (`pipelines/log_mel_graph.zig`) has the block DFT and the filterbank;
+  Whisper needs log10, the clip-wide maximum (`reduceMaxOp`) and the
+  (x + 4) / 4 scale on top.
+- NomicBERT on Metal is not planned (above).
+- Parakeet's lead over whisper.cpp at 10 s on Metal (no `parakeet-cli`
+  build or ggml checkpoint on stinkbug).
+- Parakeet's Metal default stays F32 (the F16 default is the user's
+  decision); on CUDA the F16 device copies are now the default, with every
+  transcript of the sweep unchanged and the file on disk F32.
+
 ## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
 
 Branch `plan-2106-a4bcuda-r8` (hand-back head `a4bcuda-r8-head`), on

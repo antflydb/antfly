@@ -235,17 +235,15 @@ pub const Model = struct {
     /// lane, else under `device_gate`.
     device_decoder: ?parakeet_arch.DeviceDecoder = null,
     weight_bytes: usize,
-    /// Relative-position projections reused across transcriptions.
-    positions: parakeet_arch.PositionCache,
-    convolutions: parakeet_arch.ConvolutionCache = .{},
-    profile_sections: bool,
-    /// Plan execution for the encoder (`plan/compute.zig`). The decode runs
-    /// its own planned forwards (`device_decoder`).
+    /// Plan execution for the encoder (`plan/compute.zig`), its only route
+    /// (`Session.initRequired`). The decode runs its own planned forwards
+    /// (`device_decoder`).
     session: plan_mod.Session,
     /// What the backend allocates from: `arena`, or `allocator`.
     backend_allocator: std.mem.Allocator,
     arena: ?*plan_mod.Arena = null,
-    /// The caches of planned forwards hold tensors of the plan backend.
+    /// Relative-position projections and folded depthwise kernels reused
+    /// across transcriptions; they hold tensors of the plan backend.
     planned_positions: parakeet_arch.PositionCache,
     planned_convolutions: parakeet_arch.ConvolutionCache = .{},
     /// The log-mel front end as backend operators, when the encoder plan
@@ -287,17 +285,17 @@ pub const Model = struct {
 
     /// `io` lets the native kernels split work across threads; without it
     /// every operation runs on the calling thread.
-    pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, weights_path: []const u8, backend: Backend, profile_sections: bool) !Model {
+    pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, weights_path: []const u8, backend: Backend) !Model {
         const config = try loadConfig(allocator, model_dir);
         const tok_path = try std.fs.path.join(allocator, &.{ model_dir, "tokenizer.json" });
         defer allocator.free(tok_path);
         const tok_bytes = try c_file.readFile(allocator, tok_path);
         defer allocator.free(tok_bytes);
         const format: CheckpointFormat = if (std.mem.endsWith(u8, weights_path, ".gguf")) .gguf else .safetensors;
-        return loadCheckpoint(allocator, io, config, tok_bytes, weights_path, format, backend, profile_sections, null);
+        return loadCheckpoint(allocator, io, config, tok_bytes, weights_path, format, backend, null);
     }
 
-    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, config: parakeet.Config, tok_bytes: []const u8, weights_path: []const u8, format: CheckpointFormat, backend: Backend, profile_sections: bool, control: ?@import("execution_control.zig").InferenceExecutionControl) !Model {
+    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, config: parakeet.Config, tok_bytes: []const u8, weights_path: []const u8, format: CheckpointFormat, backend: Backend, control: ?@import("execution_control.zig").InferenceExecutionControl) !Model {
         if (control) |active| try active.check();
         var vocab = try parakeet.Vocab.parse(allocator, tok_bytes);
         errdefer vocab.deinit();
@@ -326,17 +324,18 @@ pub const Model = struct {
             }
         };
         try parakeet_arch.validateWeights(config, names, WeightNames.contains);
-        // On Metal the decode has a lane of its own (a second runtime and
-        // command queue), so one caller's decode runs beside another's
-        // encoder forward; a long transcription's windows encode in batched
-        // forwards and decode in one batch on the lane. Measured against
-        // decoding on the encoder's backend, it is level on single requests
-        // and 14 and 11% faster with four and eight at once
-        // (plan-execution.md, "Parakeet's TDT decode in F16").
-        const device_lane = backend == .metal and config.head == .tdt;
+        // On a GPU the decode has a lane of its own (a second runtime and
+        // command queue on Metal, a second backend with its own stream in
+        // the primary context on CUDA), so one caller's decode runs beside
+        // another's encoder forward; a long transcription's windows encode
+        // in batched forwards and decode in one batch on the lane. Measured
+        // against decoding on the encoder's backend, it is level on single
+        // requests and faster with four and eight at once: 14 and 11% on
+        // Metal (plan-execution.md, "Parakeet's TDT decode in F16"), 22 and
+        // 11% on CUDA ("Tier 1 encoders on plans only, round two").
+        const device_lane = config.head == .tdt and (backend == .metal or backend == .cuda);
         // Host tensors of a planned forward live in one planned arena.
-        const planned = planEnabled() and !profile_sections;
-        const arena: ?*plan_mod.Arena = if (backend == .native and planned) try plan_mod.Arena.create(allocator) else null;
+        const arena: ?*plan_mod.Arena = if (backend == .native) try plan_mod.Arena.create(allocator) else null;
         errdefer if (arena) |active| active.destroy();
         const backend_allocator = if (arena) |active| active.allocator() else allocator;
         var stages: [6]u64 = undefined;
@@ -346,12 +345,12 @@ pub const Model = struct {
             .metal => try openMetal(allocator, io, &source, names, device_lane),
             .cuda => blk: {
                 readAheadCheckpoint(allocator, weights_path);
-                break :blk try openCuda(allocator, tensor_store, names);
+                break :blk try openCuda(allocator, tensor_store, names, device_lane);
             },
         };
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         stages[1] = platform.time.monotonicNs();
-        const lane = if (device_lane) try openMetalDecoder(allocator, io, tensor_store, names) else null;
+        const lane = if (!device_lane) null else if (backend == .cuda) try openCudaDecoder(allocator, tensor_store, names) else try openMetalDecoder(allocator, io, tensor_store, names);
         stages[2] = platform.time.monotonicNs();
         errdefer if (lane) |opened_lane| closeLane(allocator, opened_lane);
         var model: Model = .{
@@ -362,32 +361,25 @@ pub const Model = struct {
             .compute = opened.compute,
             .decoder_lane = lane,
             .weight_bytes = opened.weight_bytes + if (lane) |opened_lane| opened_lane.weight_bytes else 0,
-            .positions = .{
-                .allocator = allocator,
-                .max_bytes = backend.positionCacheLimit(),
-                .warm_frames = if (backend == .native) 0 else 384,
-            },
-            .convolutions = .{ .owner_allocator = allocator },
-            .profile_sections = profile_sections,
-            .session = plan_mod.Session.init(allocator, opened.compute, planned, arena),
+            .session = try plan_mod.Session.initRequired(allocator, opened.compute, arena),
             .backend_allocator = backend_allocator,
             .arena = arena,
             .planned_positions = .{ .allocator = allocator, .max_bytes = backend.positionCacheLimit() },
             .planned_convolutions = .{ .owner_allocator = allocator },
         };
         errdefer model.session.deinit();
+        errdefer model.planned_convolutions.deinit(&model.session.forward, allocator);
+        errdefer model.planned_positions.deinit(&model.session.forward);
         if (config.head == .tdt) {
             const decoder_cb = if (model.decoder_lane) |*opened_lane| &opened_lane.compute else &model.compute;
             if (parakeet_arch.DeviceDecoder.supported(decoder_cb)) model.device_decoder = try parakeet_arch.DeviceDecoder.init(decoder_cb, allocator, config, .{});
         }
         stages[3] = platform.time.monotonicNs();
         errdefer if (model.device_decoder) |*device| device.deinit();
-        if (model.session.plan != null and deviceFrontend(opened.compute.kind())) {
+        if (deviceFrontend(opened.compute.kind())) {
             model.frontend = try log_mel_graph.Frontend.init(&model.compute, allocator, featureConfig(config));
         }
         errdefer if (model.frontend) |*frontend| frontend.deinit(&model.compute);
-        errdefer model.convolutions.deinit(&model.compute, allocator);
-        errdefer model.positions.deinit(&model.compute);
         stages[4] = platform.time.monotonicNs();
         const warmup = model.warmUp(control);
         stages[5] = platform.time.monotonicNs();
@@ -511,6 +503,31 @@ pub const Model = struct {
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
     }
 
+    /// A second CUDA backend (the primary context, a stream of its own) over
+    /// the TDT decoder's weights, for a decoder lane.
+    fn openCudaDecoder(allocator: std.mem.Allocator, tensor_store: tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
+        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+        const compute = try allocator.create(CudaCompute);
+        errdefer allocator.destroy(compute);
+        try compute.initInPlace(allocator);
+        errdefer compute.deinit();
+        compute.wide_f32_vendor = true;
+        compute.runtime_policy.workspace_bytes = 32 << 20;
+        try compute.enableGraphBlas(false);
+        compute.plan_frame.graphs = false;
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            if (!decoderWeight(name)) continue;
+            var ref = try tensor_store.describeTensor(allocator, name);
+            defer ref.deinit(allocator);
+            var loaded = try tensor_store.loadTensorRef(&ref);
+            defer loaded.deinit();
+            try compute.insertWeightFromLoaded(try allocator.dupe(u8, name), &loaded);
+            weight_bytes += ref.byte_len;
+        }
+        return .{ .owner = .{ .cuda = compute }, .compute = compute.computeBackend(), .weight_bytes = weight_bytes };
+    }
+
     /// Close a decoder lane before the store whose mapping it borrows.
     fn closeLane(allocator: std.mem.Allocator, lane: OpenedBackend) void {
         if (comptime build_options.enable_metal) switch (lane.owner) {
@@ -520,7 +537,16 @@ pub const Model = struct {
         lane.owner.deinit(allocator, lane.compute);
     }
 
-    fn openCuda(allocator: std.mem.Allocator, tensor_store: tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
+    /// The encoder's CUDA backend. Its matrices are one F16 copy each (the
+    /// F16 export's choice of tensors, `tensorType`), read by F16 tensor-core
+    /// GEMMs: the F32 encoder against PyTorch's bfloat16 tensor cores was
+    /// the gap at four and eight concurrent requests. On the GB10 the F16
+    /// copies took a 30 s window from 127 to 99 ms, four at once from 431 to
+    /// 334 and the peak device memory from 3,870 to 2,728 MiB, with every
+    /// transcript of the sweep unchanged (plan-execution.md, "Tier 1
+    /// encoders on plans only, round two"). With a decoder lane the TDT
+    /// decoder's weights live on the lane only.
+    fn openCuda(allocator: std.mem.Allocator, tensor_store: tensor_store_mod.TensorStore, names: [][]const u8, decoder_lane: bool) !OpenedBackend {
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         const compute = try allocator.create(CudaCompute);
         errdefer allocator.destroy(compute);
@@ -545,6 +571,7 @@ pub const Model = struct {
         const configured = platform.time.monotonicNs();
         var weight_bytes: usize = 0;
         for (names) |name| {
+            if (decoder_lane and decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             defer ref.deinit(allocator);
             var loaded = if (try loadQuantizedOnly(allocator, tensor_store, &ref)) |value| value else try tensor_store.loadTensorRef(&ref);
@@ -552,6 +579,8 @@ pub const Model = struct {
             const key = try allocator.dupe(u8, name);
             if (loaded.quantized_storage == null and loaded.tensor.dtype == .f16 and loaded.tensor.shape.len == 2) {
                 try compute.insertF16WeightFromTensor(key, &loaded.tensor);
+            } else if (loaded.quantized_storage == null and loaded.tensor.dtype == .f32 and tensorType(.f16, name, loaded.tensor.shape) == .F16) {
+                try compute.insertF16WeightFromF32Tensor(key, &loaded.tensor);
             } else try compute.insertWeightFromLoaded(key, &loaded);
             weight_bytes += ref.byte_len;
         }
@@ -570,15 +599,11 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
-        if (self.session.plan != null) {
-            self.planned_convolutions.deinit(&self.session.forward, self.allocator);
-            self.planned_positions.deinit(&self.session.forward);
-        }
+        self.planned_convolutions.deinit(&self.session.forward, self.allocator);
+        self.planned_positions.deinit(&self.session.forward);
         self.dropAheads();
         self.session.deinit();
         if (self.frontend) |*frontend| frontend.deinit(&self.compute);
-        self.convolutions.deinit(&self.compute, self.allocator);
-        self.positions.deinit(&self.compute);
         if (self.device_decoder) |*device| device.deinit();
         if (comptime build_options.enable_metal) if (self.lane_scratch) |scope| scope.deinit();
         if (self.decoder_lane) |lane| closeLane(self.allocator, lane);
@@ -627,11 +652,6 @@ pub const Model = struct {
         self.lane_scratch = null;
     }
 
-    /// The encoder runs through a plan unless `ANTFLY_INFERENCE_PLAN=0`.
-    fn planEnabled() bool {
-        return plan_mod.requested();
-    }
-
     /// Whether the encoder plan starts from PCM on the backend. Device
     /// backends do; a host backend keeps its FFT, which is cheaper than the
     /// front end's matrix DFT.
@@ -664,13 +684,11 @@ pub const Model = struct {
 
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
             const model = f.model;
-            const planned = model.session.planned(cb);
-            const positions = if (planned) &model.planned_positions else &model.positions;
-            const convolutions = if (planned) &model.planned_convolutions else &model.convolutions;
+            const positions = &model.planned_positions;
+            const convolutions = &model.planned_convolutions;
             if (!f.pcm) return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.input }, f.frames, positions, convolutions, f.control);
             // The front end's constants live on the wrapped backend.
-            var local = model.frontend.?;
-            if (planned) local = try local.viewed(&model.session, plan_mod.Session.view);
+            const local = try model.frontend.?.viewed(&model.session, plan_mod.Session.view);
             const features = try local.features(cb, f.allocator, f.input);
             defer cb.free(features);
             return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .tensor = features }, f.frames, positions, convolutions, f.control);
@@ -683,7 +701,6 @@ pub const Model = struct {
 
     /// Fill the planned encoder's caches before its forward is recorded.
     fn warm(self: *Model, allocator: std.mem.Allocator, frames: usize) !void {
-        if (self.session.active() == null) return;
         // The caches belong to the plan: a forward running through it
         // leaves warming to the next caller.
         if (!self.session.lock.tryLock()) return;
@@ -904,7 +921,7 @@ pub const Model = struct {
     /// its weights are read once for the batch: 8 on CUDA, 4 on Metal (as
     /// fast as 8 there, with about 220 MB less footprint).
     fn encoderBatchLimit(self: *const Model) usize {
-        if (self.frontend == null or self.session.active() == null) return 1;
+        if (self.frontend == null) return 1;
         return if (self.compute.kind() == .metal) @min(4, parakeet_arch.max_encoder_batch) else parakeet_arch.max_encoder_batch;
     }
 
@@ -1117,11 +1134,9 @@ pub const Model = struct {
 
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
             const model = f.model;
-            const planned = model.session.planned(cb);
-            const positions = if (planned) &model.planned_positions else &model.positions;
-            const convolutions = if (planned) &model.planned_convolutions else &model.convolutions;
-            var local = model.frontend.?;
-            if (planned) local = try local.viewed(&model.session, plan_mod.Session.view);
+            const positions = &model.planned_positions;
+            const convolutions = &model.planned_convolutions;
+            const local = try model.frontend.?.viewed(&model.session, plan_mod.Session.view);
             var features: [parakeet_arch.max_encoder_batch]ops.CT = undefined;
             var made: usize = 0;
             defer for (features[0..made]) |value| cb.free(value);
@@ -1143,7 +1158,7 @@ pub const Model = struct {
     /// when the decode has its own lane (`decoder_lane`), unless the caller
     /// asks for them in turn.
     fn encodeAhead(self: *const Model, requested: ?bool) bool {
-        return self.session.active() != null and self.decoder_lane != null and (requested orelse true);
+        return self.decoder_lane != null and (requested orelse true);
     }
 
     /// One window waiting for the device decoder (`decode_queue`). Tokens
@@ -1276,54 +1291,39 @@ pub const Model = struct {
         const cb = &self.compute;
         var transcript: Assembled = .{ .model = self, .allocator = allocator };
         errdefer transcript.deinit();
-        if (self.session.active() != null and self.device_decoder != null) {
+        if (self.device_decoder != null) {
             try self.transcribeBatched(allocator, samples, chunk_len, min_piece, max_piece, options, &transcript);
         } else {
+            // No device decoder (a CTC head): each window's planned encoder
+            // forward, then its decode.
             var start: usize = 0;
             while (start < samples.len) : (start += chunk_len) {
                 if (options.control) |active| try active.check();
                 const piece = samples[start..@min(samples.len, start + chunk_len)];
                 if (piece.len < min_piece) continue;
-                // The backend that holds the decoder weights: its lane, or
-                // the encoder's.
                 const lane_cb = if (self.decoder_lane) |*lane| &lane.compute else null;
                 const piece_options: parakeet_arch.TranscribeOptions = .{
                     .control = options.control,
                     .max_tokens = if (options.max_tokens) |limit| limit - transcript.token_count else null,
                     .dictionary_sequences = options.dictionary_sequences,
                 };
-                var piece_transcript: parakeet_arch.Transcript = if (self.session.active() != null) planned: {
-                    // A prepared decode does not serve this path (its options
-                    // differ): only a forward does.
-                    const taken = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
-                    const prepared: ?Encoded = if (taken) |ahead| (if (ahead.tokens == null) ahead.encoded else blk: {
-                        ahead.deinit(self.allocator);
-                        break :blk null;
-                    }) else null;
-                    const encoded = prepared orelse try self.encodePcmGated(allocator, piece, options.control);
-                    defer (if (prepared != null) self.allocator else allocator).free(encoded.hidden);
-                    transcript.timing.features_ns += encoded.features_ns;
-                    const gate = if (lane_cb != null) &self.decoder_gate else &self.device_gate;
-                    try lockGate(gate, options.control);
-                    defer gate.unlock();
-                    var timing = parakeet_arch.Timing{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames };
-                    const tokens = try parakeet_arch.decodeHidden(lane_cb orelse cb, allocator, self.config, encoded.hidden, encoded.frames, &timing, piece_options, if (self.device_decoder) |*device| device else null);
-                    break :planned .{ .tokens = tokens, .timing = timing };
-                } else eager: {
-                    const feature_start = platform.time.monotonicNs();
-                    var features = try features_mod.computeWithControl(allocator, self.config, piece, options.control);
-                    defer features.deinit(allocator);
-                    transcript.timing.features_ns += platform.time.monotonicNs() -| feature_start;
-                    try lockGate(&self.device_gate, options.control);
-                    defer self.device_gate.unlock();
-                    // The device decoder on its own lane decodes under that
-                    // lane's gate.
-                    if (lane_cb != null) try lockGate(&self.decoder_gate, options.control);
-                    defer if (lane_cb != null) self.decoder_gate.unlock();
-                    break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, if (self.device_decoder) |*device| device else null, piece_options);
-                };
-                defer piece_transcript.deinit(allocator);
-                try transcript.add(piece_transcript.tokens, start, piece_transcript.timing);
+                // A prepared decode does not serve this path (its options
+                // differ): only a forward does.
+                const taken = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
+                const prepared: ?Encoded = if (taken) |ahead| (if (ahead.tokens == null) ahead.encoded else blk: {
+                    ahead.deinit(self.allocator);
+                    break :blk null;
+                }) else null;
+                const encoded = prepared orelse try self.encodePcmGated(allocator, piece, options.control);
+                defer (if (prepared != null) self.allocator else allocator).free(encoded.hidden);
+                transcript.timing.features_ns += encoded.features_ns;
+                const gate = if (lane_cb != null) &self.decoder_gate else &self.device_gate;
+                try lockGate(gate, options.control);
+                defer gate.unlock();
+                var timing = parakeet_arch.Timing{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames };
+                const tokens = try parakeet_arch.decodeHidden(lane_cb orelse cb, allocator, self.config, encoded.hidden, encoded.frames, &timing, piece_options, null);
+                defer allocator.free(tokens);
+                try transcript.add(tokens, start, timing);
             }
         }
         return transcript.finish(samples.len);
@@ -1396,7 +1396,7 @@ pub const Model = struct {
         const biased = options.dictionary_sequences.len != 0;
         const next_windows: []const []const f32 = if (biased) &.{} else options.next_windows;
         const next_one: ?[]const f32 = if (biased) null else options.next;
-        const batch_ahead = self.session.active() != null and (options.encode_ahead orelse true);
+        const batch_ahead = options.encode_ahead orelse true;
         // While an earlier call's prepared run lasts, nothing is prepared:
         // the next batch starts when this caller holds none of its windows.
         const prepared_run = next_windows.len != 0 and self.holdsPrepared(options.ahead_owner, next_windows[0]);
@@ -1612,7 +1612,6 @@ pub const Model = struct {
             self.timing.decode_steps += timing.decode_steps;
             self.timing.joint_ns += timing.joint_ns;
             self.timing.predictor_ns += timing.predictor_ns;
-            self.timing.sections.add(timing.sections);
             self.token_count += tokens.len;
             const rate: f64 = @floatFromInt(model.config.sampling_rate);
             const frame_ms = parakeet_arch.frameSeconds(model.config) * 1000.0;
@@ -1710,21 +1709,19 @@ pub const CliOptions = struct {
     audio_paths: []const []const u8,
     precision: Precision = .f32,
     backend: Backend = .native,
-    profile_sections: bool = false,
     weights: ?[]const u8 = null,
-    /// Longer audio is split into equal chunks no longer than this. The
-    /// native subsampling convolution caps a chunk near 80 seconds.
-    max_chunk_seconds: u32 = 60,
     /// Comma-separated dictionary entries to bias the TDT decode towards.
     dictionary: ?[]const u8 = null,
-    /// Run the TDT decoder's forwards without a plan.
-    decoder_eager: bool = false,
     /// Transcriptions of each file; the first prints its text.
     repeat: usize = 1,
 };
 
 /// `transcribe <parakeet-dir> <audio>... [--precision f32|f16|q8_0|q4_0|q4_k] [--weights <file>]`.
-/// Prints one JSON line per input.
+/// Prints one JSON line per transcription. A recording is cut into windows
+/// of at most 30 s at the quietest point near each boundary and the windows
+/// run through the server's Parakeet session and pipeline
+/// (`long_transcription.transcribeLong`), so the CLI measures the served
+/// route.
 pub fn transcribeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) return error.InvalidArguments;
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -1745,52 +1742,62 @@ pub fn transcribeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.backend = std.meta.stringToEnum(Backend, args[i]) orelse return error.InvalidBackend;
-        } else if (std.mem.eql(u8, arg, "--profile-sections")) {
-            opts.profile_sections = true;
         } else if (std.mem.eql(u8, arg, "--dictionary")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.dictionary = args[i];
-        } else if (std.mem.eql(u8, arg, "--decoder-eager")) {
-            opts.decoder_eager = true;
         } else if (std.mem.eql(u8, arg, "--repeat")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.repeat = @max(try std.fmt.parseInt(usize, args[i], 10), 1);
-        } else if (std.mem.eql(u8, arg, "--max-chunk-seconds")) {
-            i += 1;
-            if (i >= args.len) return error.MissingArgument;
-            opts.max_chunk_seconds = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return error.InvalidArguments;
         } else try paths.append(allocator, arg);
     }
     if (paths.items.len == 0) return error.InvalidArguments;
 
+    const parakeet_session = @import("execution/parakeet_session.zig");
+    const parakeet_transcription = @import("pipelines/parakeet_transcription.zig");
+    const long_transcription = @import("pipelines/long_transcription.zig");
     const weights = if (opts.weights) |path| try allocator.dupe(u8, path) else try weightsPath(allocator, opts.model_dir, opts.precision);
     defer allocator.free(weights);
     const load_start = platform.time.monotonicNs();
-    const profile_sections = opts.profile_sections or opts.backend == .native;
-    var model = try Model.load(allocator, io, opts.model_dir, weights, opts.backend, profile_sections);
-    defer model.deinit();
+    const backend_type: @import("backends/backends.zig").BackendType = switch (opts.backend) {
+        .native => .native,
+        .metal => .metal,
+        .cuda => .cuda,
+    };
+    var loaded = try Model.load(allocator, io, opts.model_dir, weights, opts.backend);
+    var session = parakeet_session.fromModel(allocator, loaded, backend_type) catch |err| {
+        loaded.deinit();
+        return err;
+    };
+    defer session.close();
+    const model = parakeet_session.modelOf(session).?;
     const load_ms = @as(f64, @floatFromInt(platform.time.monotonicNs() -| load_start)) / 1e6;
-    if (opts.decoder_eager) if (model.device_decoder) |*decoder| try decoder.setPlanned(false);
     const sequences: []const i32 = if (opts.dictionary) |list| try compileCliDictionary(allocator, opts.model_dir, model.config, list) else &.{};
     defer allocator.free(sequences);
+    parakeet_session.setDictionary(session, sequences).?;
 
     for (paths.items) |path| {
         const bytes = try c_file.readFile(allocator, path);
         defer allocator.free(bytes);
         var decoded = try audio.decode(allocator, bytes, .{});
         defer decoded.deinit();
-        const pcm = try audio.copyOrResample(allocator, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
-        defer allocator.free(pcm);
         for (0..opts.repeat) |_| {
+            var pipeline: parakeet_transcription.Pipeline = .{
+                .allocator = allocator,
+                .session = session,
+                .control = .{ .io = io, .native_call_policy = .in_process },
+                .tokens_remaining = null,
+                .max_decode_working_bytes = audio.default_decode_working_bytes,
+            };
             const start = platform.time.monotonicNs();
-            var result = try model.transcribePcmWithOptions(allocator, pcm, opts.max_chunk_seconds, .{ .dictionary_sequences = sequences });
+            var result = try long_transcription.transcribeLong(allocator, &pipeline, decoded.samples, decoded.sample_rate, .{});
             const elapsed_ns = platform.time.monotonicNs() -| start;
-            defer result.deinit(allocator);
-            try writeJson(allocator, path, weights, opts.backend, &result, elapsed_ns, load_ms, model.weight_bytes, profile_sections);
+            defer result.deinit();
+            const audio_seconds = @as(f64, @floatFromInt(decoded.samples.len)) / @as(f64, @floatFromInt(decoded.sample_rate));
+            try writeJson(allocator, path, weights, opts.backend, &result, audio_seconds, elapsed_ns, load_ms, model.weight_bytes);
         }
     }
 }
@@ -1813,7 +1820,7 @@ fn compileCliDictionary(allocator: std.mem.Allocator, model_dir: []const u8, con
     return compiled.sequences;
 }
 
-fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8, backend: Backend, result: *const Model.Result, elapsed_ns: u64, load_ms: f64, weight_bytes: usize, profile_sections: bool) !void {
+fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8, backend: Backend, result: anytype, audio_seconds: f64, elapsed_ns: u64, load_ms: f64, weight_bytes: usize) !void {
     var buf: std.Io.Writer.Allocating = .init(allocator);
     defer buf.deinit();
     const ms = struct {
@@ -1822,37 +1829,24 @@ fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8
         }
     }.f;
     const t = result.timing;
-    const total_ms = ms(t.features_ns + t.encoder_ns + t.decode_ns);
     try std.json.Stringify.value(.{
         .audio = path,
         .weights = std.fs.path.basename(weights),
         .backend = @tagName(backend),
-        .profile_sections = profile_sections,
         .text = result.text,
-        .audio_seconds = result.audio_seconds,
-        .tokens = result.tokens,
+        .audio_seconds = audio_seconds,
+        .tokens = result.output_tokens,
+        .windows = result.windows,
         .weight_bytes = weight_bytes,
         .timing_ms = .{
             .load = load_ms,
-            .features = ms(t.features_ns),
+            .features = ms(t.mel_ns),
             .encoder = ms(t.encoder_ns),
             .decode = ms(t.decode_ns),
-            .joint = ms(t.joint_ns),
-            .predictor = ms(t.predictor_ns),
-            .total = total_ms,
             .transcription = ms(elapsed_ns),
-            .encoder_frames = t.encoder_frames,
             .decode_steps = t.decode_steps,
-            .subsampling = ms(t.sections.subsampling_ns),
-            .feed_forward = ms(t.sections.feed_forward_ns),
-            .attention = ms(t.sections.attention_ns),
-            .convolution = ms(t.sections.convolution_ns),
-            .linear = ms(t.sections.linear_ns),
-            .position_bias = ms(t.sections.position_bias_ns),
-            .attention_core = ms(t.sections.attention_core_ns),
-            .depthwise = ms(t.sections.depthwise_ns),
         },
-        .rtf = total_ms / 1000.0 / result.audio_seconds,
+        .rtf = ms(elapsed_ns) / 1000.0 / audio_seconds,
     }, .{}, &buf.writer);
     print("{s}\n", .{buf.written()});
 }
@@ -2081,7 +2075,7 @@ test "parakeet encoder forward made during the previous decode gives the same tr
     defer a.free(weights);
     var checked: usize = 0;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+        if (Model.load(a, null, model_dir, weights, backend)) |loaded| {
             var model = loaded;
             defer model.deinit();
             if (model.encodeAhead(true)) {
@@ -2186,7 +2180,7 @@ test "parakeet callers transcribing at once get the transcripts they get alone" 
     defer a.free(weights);
     var checked: usize = 0;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+        if (Model.load(a, null, model_dir, weights, backend)) |loaded| {
             var model = loaded;
             defer model.deinit();
             try checkConcurrentCallers(a, &model);
@@ -2338,7 +2332,7 @@ test "parakeet biased device TDT decoder gives the eager native decoder's tokens
     const a = std.testing.allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
     defer a.free(weights);
-    var reference = try Model.load(a, null, model_dir, weights, .native, false);
+    var reference = try Model.load(a, null, model_dir, weights, .native);
     defer reference.deinit();
     var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
     defer pcm_list.deinit(a);
@@ -2355,7 +2349,7 @@ test "parakeet biased device TDT decoder gives the eager native decoder's tokens
     }
     var checked: usize = 0;
     inline for (.{ Backend.native, Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+        if (Model.load(a, null, model_dir, weights, backend)) |loaded| {
             var model = loaded;
             defer model.deinit();
             if (model.device_decoder) |*device| {
@@ -2468,7 +2462,7 @@ test "parakeet device TDT decoder gives the eager native decoder's tokens" {
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
     defer a.free(weights);
     // The reference: the native device decoder without a plan.
-    var reference = try Model.load(a, null, model_dir, weights, .native, false);
+    var reference = try Model.load(a, null, model_dir, weights, .native);
     defer reference.deinit();
     var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
     defer pcm_list.deinit(a);
@@ -2487,7 +2481,7 @@ test "parakeet device TDT decoder gives the eager native decoder's tokens" {
     const rate: usize = reference.config.sampling_rate;
     var checked: usize = 0;
     inline for (.{ Backend.native, Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+        if (Model.load(a, null, model_dir, weights, backend)) |loaded| {
             var model = loaded;
             defer model.deinit();
             if (model.device_decoder) |*device| {
@@ -2562,7 +2556,7 @@ test "parakeet plan accelerated backends match native eager" {
     defer decoded.deinit();
 
     plan_mod.test_override = false;
-    var reference = try Model.load(a, null, model_dir, weights, .native, false);
+    var reference = try Model.load(a, null, model_dir, weights, .native);
     defer reference.deinit();
     const pcm = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, reference.config.sampling_rate);
     defer a.free(pcm);
@@ -2577,7 +2571,7 @@ test "parakeet plan accelerated backends match native eager" {
     var checked: usize = 0;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
         plan_mod.test_override = true;
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+        if (Model.load(a, null, model_dir, weights, backend)) |loaded| {
             var model = loaded;
             defer model.deinit();
             // Repeat until the forward is guided (its caches fill first)
@@ -2614,7 +2608,7 @@ test "parakeet plan accelerated backends match native eager" {
     if (checked == 0) return error.SkipZigTest;
 }
 
-test "parakeet plan encoder matches eager transcription" {
+test "parakeet plan encoder matches the eager encoder calls" {
     try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -2622,7 +2616,7 @@ test "parakeet plan encoder matches eager transcription" {
     defer a.free(weights);
     plan_mod.test_override = true;
     defer plan_mod.test_override = null;
-    var model = try Model.load(a, null, model_dir, weights, .native, false);
+    var model = try Model.load(a, null, model_dir, weights, .native);
     defer model.deinit();
     const plan = model.session.plan orelse return error.TestUnexpectedResult;
     // The native backend keeps its host front end unless asked.
@@ -2635,16 +2629,16 @@ test "parakeet plan encoder matches eager transcription" {
     const pcm = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
     defer a.free(pcm);
 
-    // Eager reference.
-    model.session.disabled = true;
-    var eager = try model.transcribePcmWithOptions(a, pcm, 30, .{});
-    defer eager.deinit(a);
+    // Eager reference: the encoder's calls straight on the backend, with
+    // caches of its own.
     var features = try features_mod.compute(a, model.config, pcm);
     defer features.deinit(a);
-    const eager_hidden = try parakeet_arch.encodeHidden(&model.compute, a, model.config, .{ .host = features.data }, features.frames, &model.positions, &model.convolutions, null);
+    var eager_positions: parakeet_arch.PositionCache = .{ .allocator = a, .max_bytes = Backend.native.positionCacheLimit() };
+    defer eager_positions.deinit(&model.compute);
+    var eager_convolutions: parakeet_arch.ConvolutionCache = .{ .owner_allocator = a };
+    defer eager_convolutions.deinit(&model.compute, a);
+    const eager_hidden = try parakeet_arch.encodeHidden(&model.compute, a, model.config, .{ .host = features.data }, features.frames, &eager_positions, &eager_convolutions, null);
     defer a.free(eager_hidden);
-    model.session.disabled = false;
-    try std.testing.expect(eager.text.len > 0);
 
     // Planned, from host features: the same operators in the same order.
     for (0..4) |_| {
@@ -2656,7 +2650,7 @@ test "parakeet plan encoder matches eager transcription" {
     try std.testing.expect(plan.stats.guided_forwards >= 2);
     var planned = try model.transcribePcmWithOptions(a, pcm, 30, .{});
     defer planned.deinit(a);
-    try std.testing.expectEqualStrings(eager.text, planned.text);
+    try std.testing.expect(planned.text.len > 0);
     const host_stats = plan.stats;
     const arena = model.arena.?.stats();
     std.debug.print("parakeet plan (host features): {d} forwards, {d} guided, {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees\n", .{ host_stats.forwards, host_stats.guided_forwards, host_stats.segments, host_stats.nodes, host_stats.eager_calls, host_stats.fused_nodes, host_stats.early_frees });
@@ -2679,7 +2673,7 @@ test "parakeet plan encoder matches eager transcription" {
     var from_pcm = try model.transcribePcmWithOptions(a, pcm, 30, .{});
     defer from_pcm.deinit(a);
     std.debug.print("parakeet plan (raw audio): hidden max |diff| {d}; text \"{s}\"\n", .{ worst, from_pcm.text });
-    try std.testing.expectEqualStrings(eager.text, from_pcm.text);
+    try std.testing.expectEqualStrings(planned.text, from_pcm.text);
     try std.testing.expect(model.session.active() != null);
 }
 
@@ -2724,10 +2718,10 @@ test "parakeet batched encoder forward gives each piece of any length its own fo
     defer a.free(weights);
     var checked: usize = 0;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+        if (Model.load(a, null, model_dir, weights, backend)) |loaded| {
             var model = loaded;
             defer model.deinit();
-            if (model.frontend != null and model.session.active() != null and model.device_decoder != null) {
+            if (model.frontend != null and model.device_decoder != null) {
                 const bytes = try c_file.readFile(a, "src/testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav");
                 defer a.free(bytes);
                 var decoded = try audio.decode(a, bytes, .{});
@@ -2776,10 +2770,10 @@ test "parakeet plan call with more windows than the decode queue holds finishes"
     defer decoded.deinit();
     var checked: usize = 0;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+        if (Model.load(a, null, model_dir, weights, backend)) |loaded| {
             var model = loaded;
             defer model.deinit();
-            if (model.device_decoder != null and model.session.active() != null) {
+            if (model.device_decoder != null) {
                 const rate: usize = model.config.sampling_rate;
                 const clip = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
                 defer a.free(clip);
