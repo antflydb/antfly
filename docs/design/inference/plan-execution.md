@@ -23350,11 +23350,169 @@ ceiling, which is the lane's contract.
 
 ### Not done
 
-- The distillation teacher still encodes with the eager host route on
-  native.
+- ~~The distillation teacher still encodes with the eager host route on
+  native.~~ Done: see "GLiNER2.5 in the browser on plans" below.
 - Resident derived relative tables (Metal's optimized policy) on native:
   each request still projects its relative buckets (24 small GEMMs at 16
   words).
+
+## GLiNER2.5 in the browser on plans, 2027-01-01
+
+Branch `plan-2106-glinerwasm` (plan-2106 1d870da8da). Follows "GLiNER2.5 on
+native plans" above: native, Metal and CUDA ran only the planned boundary
+forward, while the browser (wasm32 and wasm64) and the distillation teacher
+still ran the eager host route (`encodeNative`, `runNative`,
+`forwardNative`). Both now run the planned forward, and the host route is
+deleted.
+
+### What changed
+
+- `ops/gliner_boundary_host_kernels.zig`: the boundary element kernels on
+  host memory move out of the native family, unchanged, so another host
+  backend can run them. Without an `Io` (the single-threaded browser) they
+  run serially.
+- `ops/wasm_gliner_boundary.zig`: `WasmCompute`'s boundary entries, native's
+  entries over its tensors: upload, weight (a packed F16/BF16 checkpoint
+  tensor is expanded to F32 in place once), activation, download, linear,
+  the Q/K/V triple and the fused FFN (its own linear, exact GELU, residual
+  sum and layer norm), embedding, the shared kernels, and the relative
+  attention.
+- Relative attention: the compact relative attention, except while every
+  offset has its own row of the compact table (sequences up to 129 tokens).
+  There the compact table saves nothing and its four small GEMMs do half
+  again the arithmetic of per-pair position dots; the browser's single
+  thread ran the tiled attention with per-pair dots
+  (`linalg.debertaDisentangledAttentionHost`) faster: 53 against 71 ms a
+  request at 119 tokens, from a Node CPU profile of unstripped builds
+  (encoder linears were 91% of the request on both routes). It now reads
+  the compact rows through the offset map
+  (`debertaDisentangledAttentionHostMapped`, new), so the short path makes
+  no expanded copy: the copy (1.5 MB a layer at 119 tokens) had put the
+  head's wasm memory 0.6 MiB above the base's. Mapped and expanded agree
+  exactly, and the per-pair path agrees with the compact attention within
+  1e-5 (new tests).
+- The planned encoder (`boundary_engine_device.encodeDevice`) also takes a
+  ModernBERT trunk (the browser's Antenna boundary models, which only the
+  eager route ran): the generic ModernBERT forward and the neck linear on
+  the plan's backend, handed to the boundary entries as one activation.
+- The executors send browser requests and long-document windows to
+  `boundary_request_device`, as native's. The browser's WebGPU encoder scope
+  becomes `Options.encoder_scope`, entered around the encoder only. The
+  browser model owns the plan cache and keeps no idle plan: a cached plan
+  saved no time there (119 tokens: 971 ms through a cached plan against 969
+  ms calling the entries directly) and its idle bytes broke the model's
+  live-memory check in `test-backends-runtime.mjs`. `inference_set_plans(0)`
+  (`plan.host_override`) makes the browser call the same entries directly.
+- The distillation teacher encodes through `boundary_engine_device.encodeRouted`
+  (the planned encoder with its own plan cache, routed states read back to
+  host memory) on its native backend.
+- Fixed on the way: the wasm32 and wasm64 builds failed at 1d870da8da on
+  the native repack's `raw_file_fd`, which the freestanding tensor store's
+  mapping stub lacked.
+
+### Deleted
+
+`encodeNative`, `runNative`/`runNativePerSample`, `forwardNative`,
+`scoreExplicitSpansNative`, the host head's math, the host task scorers
+(`classifyNative`, `scoreRelationsNative`, `scoreRecordNative`), the native
+scorer context and `joint.buildNative`; what remains of `boundary_head.zig`
+and `boundary_tasks.zig` is admission (`planShape`, limits) and the route
+types the decoders share. `routeEncoded` stays: the PJRT program routes its
+encoder states with it. The parity tests, the trained and bundle checks,
+`gliner25_cpu`, `gliner25_core` and the Antenna encoder timing run the
+planned route. The code diff is +1,362 / −2,461 lines
+(net −1,099), of which 632 lines are the host kernels moving file.
+
+### Parity
+
+GLiNER2.5 base (fp32), one text a request, labels person / organization /
+location / date, 4,096 words in long-document windows of 384 words with 32
+overlapping. Spans are (label, start, end); native is the planned native
+route on glowworm (ReleaseFast pruned dev CLI, `gliner extract --request
+--backend native`).
+
+| Words (tokens) | Base wasm vs native | Head wasm vs native |
+|---|---|---|
+| 80 (119) | 22 / 22 spans identical, F1 1.000 | 22 / 22 identical, F1 1.000 |
+| 384 (511) | 26 / 26 identical | 26 / 26 identical |
+| 4,096 (5,957) | 317 / 317 identical | 317 / 317 identical |
+
+Largest confidence difference against native: 7.2e-7. At 160 words base
+and head give the same 30 spans.
+
+The browser oracle (`EXTRACTION_ORACLE=testdata/gliner25/pipeline_cases_base.json`
+in `test-extraction-runtime.mjs`, all ten cases: entities, attributes,
+structures and records in all three modes, enum fields, constrained
+classification and joint IE) matches on the head build.
+
+### Time and memory (stinkbug M4 Max, Node 24.16, CPU `antfly-extraction-cpu.wasm`)
+
+`gliner-wasm-bench` loads the model through `ExtractionSession`, runs one
+warmup and then N timed requests (`elapsedMs`), one fresh process per row
+and arm, two interleaved rounds with the arm order swapped, each row in one
+hold of the host's GPU lock and the timing slot. The numbers are the two
+rounds' medians. Memory is the wasm linear memory after the last request
+(it never shrinks, so it is the peak). Base is 1d870da8da with the
+`raw_file_fd` stub fix; every head number is the planned route.
+
+| Words (tokens) | Base ms | Head ms | Base / head MiB |
+|---|---|---|---|
+| 80 (119) | 937 / 937 | 936 / 936 | 1,771.4 / 1,770.1 |
+| 160 | 1,822 / 1,795 | 1,774 / 1,762 | 1,779.6 / 1,777.4 |
+| 240 | 2,813 / 2,808 | 2,606 / 2,618 | 1,779.6 / 1,779.1 |
+| 384 (511) | 4,715 / 4,770 | 4,147 / 4,170 | 1,797.8 / 1,789.3 |
+| 4,096 (5,957) | 54,394 / 52,716 | 47,725 / 46,980 | 1,810.7 / 1,804.2 |
+
+The 80-word row is the final build (per-pair attention through the offset
+map); the other rows are the build before it, which differs only in
+copying the expanded tables for sequences up to 129 tokens (their
+sequences are longer, except the last windows of the 4,096-word document).
+With the copy, 80 words took 952 / 950 ms against the base's 963 / 952 and
+sat 0.6 MiB above it. Memory includes the 774 MB checkpoint the session
+holds.
+
+Where the time goes (Node CPU profile, 80 words, 11 requests): the encoder's
+linears are 10.1 s (base) and 10.3 s (head, the head's projections
+included); the compact attention was 0.78 s against the eager attention's
+0.58 s (the short path now runs the eager kernel); the planned head's
+element kernels take 0.06 s, against 0.14 s for the whole host head. A cached plan and
+direct entry calls time the same in the browser (971 against 969 ms).
+
+### Checks
+
+- `zig build wasm -Dwasm=true` for wasm32 and wasm64, and from `zig/` the
+  CI job's `inference-wasm` (CPU, WebGPU, wasm64) and `wasm-test` (glowworm,
+  through the build slots).
+- The zig-base / wasm job's Node steps under Node 24 (laptop) against those
+  artifacts: embedded client and OPFS pass; extraction, Laya, Decide and
+  backends runtime 16 passed, 3 skipped (model fixtures), including the
+  ModernBERT boundary cases; WebGPU worker transfers 10 passed; the wasm32
+  and wasm64 ABI tests and `test-whisper-wasm.mjs` pass.
+- `test-extraction-runtime.mjs` with `EXTRACTION_MODEL` (GLiNER2.5 base) and
+  the pinned oracle, Node 24 on stinkbug: 4 passed, all ten oracle cases
+  match on base and head.
+- `test-wasm-compute` passes.
+- `zig build check -Dstrip=true`, plain and `-Dcuda=true` (glowworm).
+- `scripts/check_pruned_builds.sh --jobs 2`: 68 builds, 0 failed.
+- Filtered native tests (glowworm CPU Debug test binary, GLiNER model env
+  set): filters "gliner boundary", "boundary head", "native boundary",
+  "host banded", "GLiNER", "compact relative", "distillation", "gliner
+  microbatch", "trained execution", "extraction observability": 500
+  selected, 332 passed, 166 skipped (Metal, CUDA and absent fixtures), 2
+  failed. The two failures are the native long-document HTTP tests ("real
+  multi-window document with relations native", "corpus-maximum real
+  section"): 504 after their 180 s deadline, the same on the base test
+  binary. They now allow 900 s, as the extractDirect variants do, and pass.
+  The multilingual family filters (v1 and Decide checkpoints set): 14
+  pipeline family tests pass; one service test was refused live-memory
+  admission by the shared host's load. The new wasm entry tests pass in
+  the same binary.
+
+### Not done
+
+- The WebGPU encoder scope is carried into the planned encoder but was not
+  exercised (Node has no WebGPU); the browser extraction timings are CPU.
+- Native still has no resident derived relative tables (above).
 
 ## Gemma 4 E2B and E4B on native plans, 2026-12-30
 
