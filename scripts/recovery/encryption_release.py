@@ -34,7 +34,7 @@ from . import quepaxa_qualification
 from . import release_progress
 from .authority import PinnedInventory, open_pinned
 from .evidence import canonical_json_sha256, fresh_observation
-from .generations import current_generations, recovery_generation
+from .generations import current_generations
 from .zig_evidence import require_passes
 
 
@@ -469,6 +469,32 @@ def _input_generations(inputs, pins):
     return tuple((path, pins[name][0]) for name, path in inputs.items())
 
 
+def _pin_fixtures():
+    sources = _drill_sources()
+    fixtures = {}
+    for name, path in sources.items():
+        operation_control.check()
+        fixtures[name] = local.fingerprint(path)
+    # Only relative names and content hashes travel between build hosts.
+    # The checkpoint identity below also includes local file generations.
+    digest = canonical_json_sha256({name: pin[1] for name, pin in fixtures.items()})
+    return sources, fixtures, digest
+
+
+def fixture_digest():
+    """Identify a reviewed checkout before starting or auditing a run."""
+    sources, fixtures, digest = _pin_fixtures()
+    _check_inputs(_input_generations(sources, fixtures), sources)
+    return digest
+
+
+def _check_fixture_digest(actual, expected):
+    if not isinstance(actual, str) or not re.fullmatch("[0-9a-f]{64}", actual):
+        raise ValueError("invalid release fixture digest")
+    if expected is not None and actual != expected:
+        raise ValueError("release fixture digest differs from approved inputs")
+
+
 def _check_inputs(generations, sources=None):
     if sources is not None and sources != _drill_sources():
         raise ValueError("release drill sources changed during verification")
@@ -504,6 +530,7 @@ def qualify(
     binary,
     component_log,
     *,
+    fixtures_sha256=None,
     checkpoint_dir=None,
     resume_sha256=None,
     max_age_seconds=None,
@@ -515,27 +542,23 @@ def qualify(
     # Stop before starting clusters if the archived public proof files are
     # missing or different. An offline audit uses the pinned receipt instead.
     local.released_proof_inputs()
-    generations = _input_generations(inputs, pins)
     if checkpoint_dir is None:
         if resume_sha256 is not None or max_age_seconds is not None:
             raise ValueError("missing release checkpoint directory")
-        # The ordinary CI run launches a fresh interpreter for each drill.
-        # Keep the same fixture generations throughout. Only cross-process
-        # resume also needs durable digests for this inventory.
-        sources = _drill_sources()
-        generations += tuple(recovery_generation(path) for path in sources.values())
-        return _qualify(inputs, pins, engine, generations, sources=sources)
-    if type(max_age_seconds) is not int or max_age_seconds <= 0:
+    elif type(max_age_seconds) is not int or max_age_seconds <= 0:
         raise ValueError("checkpointing requires a positive maximum age")
+    sources, fixtures, digest = _pin_fixtures()
+    _check_fixture_digest(digest, fixtures_sha256)
+    generations = _input_generations(inputs, pins) + _input_generations(
+        sources, fixtures
+    )
+    if checkpoint_dir is None:
+        return _qualify(
+            inputs, pins, engine, generations, sources=sources, fixtures_sha256=digest
+        )
     names = tuple(name for name, _, _ in _DRILLS)
     with release_progress.journal(checkpoint_dir, names) as journal:
         checkpoint = journal.load(resume_sha256)
-        sources = _drill_sources()
-        fixtures = {}
-        for name, path in sources.items():
-            operation_control.check()
-            fixtures[name] = local.fingerprint(path)
-        generations += _input_generations(sources, fixtures)
         # Include physical generations as well as digests. Replacing the
         # candidate with an identical file starts a new qualification.
         identity = {
@@ -589,6 +612,7 @@ def qualify(
             engine,
             generations,
             sources=sources,
+            fixtures_sha256=digest,
             started=started,
             previous=previous,
             boundary=boundary,
@@ -605,6 +629,7 @@ def _qualify(
     generations,
     *,
     sources,
+    fixtures_sha256,
     started=None,
     previous=None,
     boundary=None,
@@ -623,7 +648,12 @@ def _qualify(
         pins, started, run, generations, sources=sources, boundary=boundary
     )
     result = local.report_run(
-        _SCOPE, inputs, pins, started, passed, {**engine, **reports}
+        _SCOPE,
+        inputs,
+        pins,
+        started,
+        passed,
+        {"fixtures_sha256": fixtures_sha256, **engine, **reports},
     )
     if finished > drill_report.run_time(result["finished_at"]):
         raise ValueError("release drill finished outside qualification interval")
@@ -632,7 +662,14 @@ def _qualify(
 
 
 def audit(
-    binary, component_log, path, sha256, max_age_seconds, *, enrollment_driver=None
+    binary,
+    component_log,
+    path,
+    sha256,
+    max_age_seconds,
+    *,
+    enrollment_driver=None,
+    fixtures_sha256=None,
 ):
     """Reconcile an independently pinned report without running any tools."""
     source = PinnedInventory.load(path)
@@ -655,6 +692,7 @@ def audit(
             "started_at",
             "finished_at",
             "sha256",
+            "fixtures_sha256",
             "passed",
             *engine,
             *(name for name, _, _ in _DRILLS),
@@ -667,6 +705,7 @@ def audit(
         != canonical_json_sha256(engine)
     ):
         raise ValueError("inconsistent release inputs or component results")
+    _check_fixture_digest(report["fixtures_sha256"], fixtures_sha256)
     start = drill_report.run_time(report["started_at"])
     finish = drill_report.run_time(report["finished_at"])
     generations = (*source.pins, *_input_generations(inputs, pins))
@@ -683,6 +722,7 @@ def audit(
         "started_at": report["started_at"],
         "finished_at": report["finished_at"],
         "sha256": expected,
+        "fixtures_sha256": report["fixtures_sha256"],
         "report_sha256": source.sha256,
         "passed": passed,
         **engine,
@@ -700,6 +740,10 @@ def main():
         help="original enrollment driver to hash during offline audit only",
     )
     parser.add_argument("--report-sha256")
+    parser.add_argument(
+        "--fixtures-sha256",
+        help="expected SHA-256 of the reviewed fixture names and content hashes",
+    )
     parser.add_argument("--max-age-seconds", type=int)
     parser.add_argument(
         "--checkpoint-dir",
@@ -723,13 +767,16 @@ def main():
             args.binary,
             args.component_log,
             checkpoint_dir=args.checkpoint_dir,
+            fixtures_sha256=args.fixtures_sha256,
             resume_sha256=args.resume_sha256,
             max_age_seconds=args.max_age_seconds,
         )
     elif args.resume_sha256 is not None:
         parser.error("resume requires --checkpoint-dir")
     elif all(item is None for item in verification):
-        result = qualify(args.binary, args.component_log)
+        result = qualify(
+            args.binary, args.component_log, fixtures_sha256=args.fixtures_sha256
+        )
     elif any(item is None for item in verification) or args.max_age_seconds <= 0:
         parser.error(
             "audit requires a report, an approved SHA-256 and a positive maximum age"
@@ -740,6 +787,7 @@ def main():
             args.component_log,
             *verification,
             enrollment_driver=args.enrollment_driver,
+            fixtures_sha256=args.fixtures_sha256,
         )
     print(json.dumps(result, sort_keys=True, indent=2))
 

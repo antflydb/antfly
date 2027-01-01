@@ -183,8 +183,11 @@ Keep the top-level Python modules in `scripts/recovery`, `zig/bench/consensus`
 and `zig/e2e/antfly` fixed, along with the non-test Python scripts in
 `scripts` and the E2E project configuration and lock file. The runner
 checks names and file generations before and after each drill, including
-ordinary CI runs without checkpoints. Resume also checks the content
-digests. A change requires a fresh run. The runner clears
+ordinary CI runs without checkpoints. The report's `fixtures_sha256` covers
+the relative names and content hashes of these files and the v0.3.12
+proof inputs. Moving an unchanged checkout preserves this digest.
+Resume also checks the original file generations. Replacing even one
+file during a run requires a fresh run. The runner clears
 `PYTHONOPTIMIZE` for local pytest processes so that imported volume
 and recovery helpers keep their assertions.
 The live runner checks before the first drill that the CLI resolves
@@ -193,9 +196,14 @@ name to select subcommands. An offline audit only reads the archived
 CLI and verifies its digest.
 
 ```sh
+# Compute this on the reviewed source tree and keep it in the build record.
+FIXTURES_SHA256=$(PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -c \
+  'from recovery.encryption_release import fixture_digest; print(fixture_digest())')
 mkdir -m 700 "$REPORTS/drills"
+cp zig/bench/consensus/hosted_catalog_recovery.py "$REPORTS/hosted_catalog_recovery.py"
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_release \
   --binary zig/zig-out/bin/antfly --component-log "$REPORTS/component.log" \
+  --fixtures-sha256 "$FIXTURES_SHA256" \
   --checkpoint-dir "$REPORTS/drills" --max-age-seconds 86400 \
   > "$REPORTS/encryption-release.json"
 ```
@@ -227,13 +235,14 @@ and complete `encryption-release.json` from the run. Store the driver as
 `$REPORTS/hosted_catalog_recovery.py`. Record the report's SHA-256
 in the trusted build record. To audit it on a matching host without
 starting any clusters, run this from the worktree root. Set
-`REPORT_SHA256` from that independent record and choose the maximum
+`REPORT_SHA256` and `FIXTURES_SHA256` from the build record. Choose the maximum
 acceptable age in seconds. This example uses one day.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_release \
   --binary zig/zig-out/bin/antfly --component-log "$REPORTS/component.log" \
   --enrollment-driver "$REPORTS/hosted_catalog_recovery.py" \
+  --fixtures-sha256 "$FIXTURES_SHA256" \
   --audit-report "$REPORTS/encryption-release.json" \
   --report-sha256 "$REPORT_SHA256" --max-age-seconds 86400
 ```
@@ -243,6 +252,13 @@ Its bytes must match the report and the rolling enrollment receipt. Omit
 `--enrollment-driver` to check the driver in the current checkout. The
 option is available only for audit. Live runs and retries always use the
 checked-out driver.
+
+Supplying `--fixtures-sha256` requires the approved digest before the
+first live drill or a resumed run. An offline audit compares it with the
+digest inside the pinned report without loading the original test tree.
+Omitting it leaves the report digest as the only independent check on
+the recorded fixture set. It does not identify the Python interpreter,
+installed packages, compiler or host.
 
 The auditor checks the original input digests, reparses the component
 log, and verifies ten drills in order. The first five cover migration,

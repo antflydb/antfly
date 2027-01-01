@@ -1473,6 +1473,7 @@ def test_checkpoint_replays_verified_drills_before_dispatching_suffix(
     assert seen == [name for name, _, _ in gate._DRILLS]
     assert issued == [focus for _, focus, _ in gate._DRILLS[count:]]
     assert report["started_at"] == checkpoint["started_at"]
+    assert report["fixtures_sha256"] == gate.fixture_digest()
     assert all(report[name] == saved for name, saved in checkpoint["reports"].items())
     assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
     assert len(list(last.parent.iterdir())) == len(gate._DRILLS) - 1
@@ -1878,6 +1879,82 @@ def _audit_args(binary, log, path, digest):
     ]
 
 
+def test_fixture_digest_tracks_names_and_contents_without_local_generations(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "fixtures"
+    root.mkdir()
+    monkeypatch.setattr(gate.local, "E2E", root)
+    helper = root / "reader.py"
+    helper.write_bytes(b"original")
+    expected = evidence.canonical_json_sha256(
+        {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in gate._drill_sources().items()
+        }
+    )
+    assert gate.fixture_digest() == expected
+    # The same bytes on a second host identify the same fixture set. During
+    # one run the physical generation checks still reject this replacement.
+    replacement = root / "replacement"
+    replacement.write_bytes(helper.read_bytes())
+    replacement.replace(helper)
+    assert gate.fixture_digest() == expected
+    other = helper.rename(root / "other.py")
+    assert gate.fixture_digest() != expected
+    other.rename(helper)
+    helper.write_bytes(b"new")
+    assert gate.fixture_digest() != expected
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_fixture_pin_checked_before_first_dispatch(tmp_path, monkeypatch, checkpointed):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    root = tmp_path / "helpers"
+    root.mkdir()
+    monkeypatch.setattr(gate.local, "E2E", root)
+    pin = gate.fixture_digest()
+    (root / "helper.py").write_bytes(b"different workload")
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("dispatched drills with unapproved inputs")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    options = {}
+    if checkpointed:
+        progress = tmp_path / "progress"
+        progress.mkdir(mode=0o700)
+        options.update(checkpoint_dir=progress, max_age_seconds=3600)
+    with pytest.raises(ValueError, match="fixture digest"):
+        gate.qualify(binary, log, fixtures_sha256=pin, **options)
+    if checkpointed:
+        assert not list(progress.iterdir())
+
+
+def test_archived_fixture_pin_is_independent_of_current_sources(
+    release, monkeypatch, capsys
+):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    pin = gate.fixture_digest()
+    assert report["fixtures_sha256"] == pin
+
+    def no_checkout():
+        pytest.fail("offline audit attempted to load current drill fixtures")
+
+    monkeypatch.setattr(gate, "_drill_sources", no_checkout)
+    args = _audit_args(binary, log, path, digest) + ["--fixtures-sha256", pin]
+    monkeypatch.setattr(sys, "argv", args)
+    gate.main()
+    assert json.loads(capsys.readouterr().out)["fixtures_sha256"] == pin
+    with pytest.raises(ValueError, match="fixture digest"):
+        gate.audit(binary, log, path, digest, 3600, fixtures_sha256="0" * 64)
+    for invalid in (pin.upper(), pin[:-1], None, False):
+        report["fixtures_sha256"] = invalid
+        with pytest.raises(ValueError, match="fixture digest"):
+            gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
 def test_audit_uses_the_archived_driver_only_as_data(release, monkeypatch, capsys):
     binary, log, path, report = release
     digest = _save_report(path, report)
@@ -1917,6 +1994,7 @@ def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
             ).hexdigest(),
         },
         "report_sha256": digest,
+        "fixtures_sha256": gate.fixture_digest(),
         "passed": report["passed"],
         "engine_checks": report["engine_checks"],
         "activation_scale": report["activation_scale"],
