@@ -11078,6 +11078,168 @@ weights (0.4 / 1.3 GB), as round 2 did.
 - No kernel-level profile: `nsys` records no CUDA kernel activity for this
   process on the GB10.
 
+**Round 4 (branch `plan-2106-encvllm2`, on plan-2106 4553fc47df).**
+
+*Reference environment.* vLLM 0.35's Qwen3-VL engine stopped starting on
+glowworm (`cudaErrorUnsupportedPtxVersion` in the vision encoder's
+`vllm_flash_attn` varlen call): that library carries only sm_80 SASS, so on
+the GB10 it JITs PTX built with CUDA 13.2, and the driver (580.178.04)
+supports CUDA 13.0. vLLM 0.35 publishes no cu130 wheel; 0.34.0's default
+wheel is cu130, so `~/ref/vllm034-cu130` holds vLLM 0.34.0 with torch
+2.14.0+cu130 (Triton needs `CPATH` pointing at `~/ref/python-dev` for its
+launcher: `export CPATH=$HOME/ref/python-dev/usr/include/python3.12:$HOME/ref/python-dev/usr/include`).
+Its Qwen3-VL engine runs text and images on this driver, and it stays on
+glowworm as the Qwen3-VL reference. The 0.6B and EmbeddingGemma 2
+reference rows keep vLLM 0.35 (`~/ref/torch`), which runs them.
+
+*What was slow.* A sync per-entry plan profile (`ANTFLY_INFERENCE_PLAN_STATS=1
+ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1`, base, warm) of one 2,204-patch image:
+tower 57 ms (the 155 biased `linear` calls 31 ms with their BF16 staging,
+exact GELU 7.9, attention 6.5, the rotary split 4.7, the adds 4.2, LayerNorm
+2.6), decoder 36 ms (FFN 24, attention sublayer 11.5). Qwen3-VL's decoder
+wrote its gate and up GEMM outputs in F32 (8 bytes a row x 6,144 values,
+written and read back): its 48 MB pair does not fit the GB10's 24 MiB L2, so
+round 3's row chunks never applied. Its 2,048-wide input norms wrote F32
+rows and converted them in a second pass. The 0.6B model and Qwen3-VL ran
+three Q/K/V GEMMs and two gate/up GEMMs a layer from the same BF16 rows.
+
+*What changed.*
+- **Wide input norms write only BF16** (`preNormRowsBf16`): rows wider than
+  1,024 take the block-tree BF16 norm (`antfly_rms_tree_bf16`, the same
+  256-thread tree and scale-then-weight as `antfly_rms_norm_f32`, rounded
+  once). Bit-identical (same `scores_hash` at every Qwen3-VL text set).
+  Rows 2,560 wide keep the F32 norm's register schedule.
+- **BF16 gate/up outputs where the pair exceeds L2** (`l2HoldsWeights`):
+  Qwen3-VL's gate and up GEMMs write BF16 (the checkpoint's activation
+  precision, as vLLM and the BF16 oracle keep them) and
+  `antfly_silu_product_bf16` reads them. This changes the Qwen3-VL scores,
+  toward the BF16 oracle (table below). The 0.6B pair fits L2 and keeps F32.
+- **Tower attention rows straight into the output projection**
+  (`visionAttentionOutputResidual`, plan rewrite
+  `attention-linear-bias-residual`): pages of 2,048 patches or more, whose
+  rotary pass leaves F16 keys and values, write the long attention tiles'
+  rows as BF16 (`tilesLongF16KvBf16Out`, a new `lib/tile` description) into
+  the biased output GEMM, then add the residual. Not bit-identical to the
+  separate nodes (the vendor GEMM gives other bits for the two routes), but
+  as close to the oracle or closer.
+- Tried and dropped: the LightOnOCR-3 fused vision block entries for the
+  Qwen3-VL tower (LayerNorm written as BF16 into the Q/K/V GEMM, output
+  projection with bias and residual). No time change (100.4 against 100.7
+  ms for one image, 812.2 against 812.6 for eight) and the image scores
+  moved away from the oracle (one image 0.0022 -> 0.0031, eight images
+  0.0325 -> 0.0378). Their MLP entry does not apply: the tower's GELU is
+  exact, the entry's tanh.
+- Tried and dropped: **projection groups**. BF16-projection sessions held a
+  layer's Q, K and V weights (and its gate and up) until the group was
+  complete and uploaded them side by side into one allocation (views, one
+  copy). The attention sublayer then ran one Q/K/V GEMM into packed rows,
+  read in place by a strided entry of the head pass, and the FFN one
+  gate/up GEMM. Every 0.6B and Qwen3-VL text set kept its `scores_hash`, but
+  the time did not move (0.6B 32 x 256 246.6 against 247.7 ms, 8 x 4k 771
+  against 760), and at the pre-norm sublayer test's shapes the joined GEMM
+  is not bit-identical to the three separate ones (cuBLASLt picks another
+  schedule for the wider output). The packed-prompt result then differed
+  from the right-padded one by 3.4e-4 against a 2.8e-4 tolerance
+  (`CUDA BF16-projection pre-norm causal attention sublayer matches an F64
+  reference`; bisected to the joined GEMM by swapping in the earlier
+  sublayer function). The code is removed.
+- Tried and dropped: BF16 packed Q/K/V rows for Qwen3-VL (the same
+  weights-exceed-L2 rule, a BF16-input mode of the head pass). 8 x 1k moved
+  toward the oracle (0.0278 -> 0.0211) and eight images too (0.0325 ->
+  0.0317), but one image moved away (0.0022 -> 0.0081), so it is not kept.
+- The sync profile showed the two 2,204-patch images of the 8-image request
+  taking 92-98 ms of tower wall time against 57 ms of plan execution; the
+  async host timing (`ANTFLY_QWEN3VL_HOST_TIMING=1` without the sync
+  profile) shows 56-58 ms for every 2,204-patch image, so that was a
+  profiling artifact.
+
+*Timing* (glowworm GB10, ReleaseFast pruned dev CLI `gpt rerank`, exclusive
+priority lane, quiet GPU and idle gate, 13 requests per input, warm median
+of twelve, ms). Base = plan-2106 4553fc47df planned. Head = this branch
+planned (the plan) and `--eager` (the same forward without a plan,
+non-plan). The 0.6B rows come from one session with vLLM 0.35
+(`~/ref/torch`, `LLM.classify` over token ids, BF16, `TRITON_ATTN`, prefix
+caching off). The Qwen3-VL rows use vLLM 0.34 (`~/ref/vllm034-cu130`,
+measured the same day; for images each request gets fresh pixels and the
+processor cache is off). The final tree changes nothing on the 0.6B
+model's path (its 1,024-wide norms and L2-resident gate/up pair are
+untouched), so its rows are base's. The "groups" column is the dropped
+projection-groups arm. The Qwen3-VL head binary still had the groups, with
+`scores_hash` equal to the final tree's at every set.
+
+Qwen3-Reranker-0.6B (Q8_0):
+
+| Set | base = head (planned) | groups planned | groups eager | vLLM 0.35 |
+|---|---|---|---|---|
+| 1 x 128 | **7.82** | 7.32 | 7.91 | 11.87 |
+| 8 x 128 | **35.80** | 36.74 | 36.91 | 36.13 |
+| 32 x 256 | **247.7** | 246.6 | 248.0 | 201.9 |
+| 8 x 1k | **168.5** | 164.1 | 164.3 | 169.2 |
+| 8 x 4k | **759.8** | 771.4 | 756.8 | 852.2 |
+| 8 x 8k | **1,979** | 1,920 | 2,439 | 2,474 |
+| 1 x 8k | **235.7** | 230.6 | 234.3 | 308.4 |
+
+Qwen3-VL-Reranker-2B (Q8_0 GGUF):
+
+| Set | base | head planned | head eager | vLLM 0.34 |
+|---|---|---|---|---|
+| 1 x 128 text | 20.20 | **18.60** | 18.14 | 23.14 |
+| 8 x 128 text | 83.36 | **70.17** | 71.33 | 79.51 |
+| 8 x 1k text | 453.0 | **381.1** | 377.6 | 375.9 |
+| 8 x 4k text | 1,751 | **1,514** | 2,667 | 1,650 |
+| 1 image | 101.9 | **97.5** | 96.4 | 98.2 |
+| 8 images | 812.7 | **685.6** | 681.6 | 499.3 |
+
+The 0.6B model is where round 3 left it. It is ahead of vLLM at 1 x 128, 8 x 1k, 8 x 4k, 8 x 8k and
+1 x 8k, level at 8 x 128 (0.99x) and behind at 32 x 256 (1.23x). Qwen3-VL
+is 1.07-1.19x faster than base. It is ahead of vLLM on text at 1 x 128,
+8 x 128 and 8 x 4k and at one image, 1.4% behind at 8 x 1k, and 1.37x
+behind at eight images.
+
+*Scores.* All seven 0.6B sets keep base's `scores_hash`. Qwen3-VL text
+and image scores change (BF16 gate/up outputs and the tower attention
+rows). Max |d| against the BF16 transformers oracle (`~/qr3/res/vlref`):
+
+| Set | base | head | vLLM 0.34 |
+|---|---|---|---|
+| 8 x 1k text | 0.0278 | 0.0276 | - |
+| 1 image | 0.0022 | 0.0016 | 0.0126 |
+| 8 images | 0.0325 | 0.0325 | 0.0209 |
+
+Image score hashes (task 5, the new dev CLI line): head 1 image
+`e38729c14a34d768`, 8 images `2b0114c48d637db6`; base (which printed no hash)
+scores 0.344683 for one image and 0.344683 0.389384 0.324042 0.442565
+0.410459 0.439450 0.452856 0.424389 for eight. Planned and eager agree bit
+for bit on both models.
+
+*Memory* (peak device memory of the process, sampled every 0.5 s): Qwen3-VL
+8 x 4k 7.31 -> 6.13 GB, 8 images 4.75 -> 4.62 GB. vLLM's processes hold 30.9 GB (0.6B) and 24.8 GB
+(VL text) / 34.9 GB (VL images) at their `gpu_memory_utilization`.
+
+*EmbeddingGemma 2* (no code change; same session as vLLM 0.35 `LLM.embed`,
+median of passes 1-8 against median of 10, ms): 1 x 32 2.83 against 5.44,
+1 x 512 6.91 / 8.22, 8 x 128 8.81 / 13.61, 32 x 128 29.1 / 35.4, 64 x 32
+14.2 / 25.5, 64 x 128 61.4 / 65.3, 32 x 256 61.4 / 63.4, 4 x 2,048 77.5 /
+83.6, 1 x 8,192 149.0 / 171.5. Ahead at every cohort (the closest margins
+are 0.93-0.97x at 4 x 2,048, 64 x 128 and 32 x 256). Vectors keep base's
+hashes, and vLLM's are within cosine 0.99994 of them. The width-512 flash,
+the fused layer-end norm and the per-layer input's F32 projection were not
+changed.
+
+*Not done (round 4).*
+- 0.6B 32 x 256 (246.6 against 201.9 ms) and Qwen3-VL 8 images (685.6
+  against 499.3). The joined Q/K/V and gate/up GEMMs (above) did not move
+  32 x 256, and the F32 gate/up and Q/K/V outputs there stay in L2 (row
+  chunks), so BF16 outputs would not save DRAM traffic either. For eight images the tower is about 373 ms of the request:
+  one tower forward per image, pages under 2,048 patches take the short
+  F32-key route (a 1,672-patch page costs as much as a 2,204-patch one), and
+  exact GELU runs as an F32 pass before the down projection's staging.
+  vLLM runs every image's patches in one varlen ViT forward.
+- Qwen3-VL 8 x 1k is 1.4% behind vLLM.
+- Planned is above eager at VL 1 x 128 (+2.5%), 8 x 1k (+0.9%), 1 image
+  (+1.1%) and 8 images (+0.6%) (the head binary with groups; same bits).
+  The cause has not been attributed.
+
 ## Not done
 
 - Inkling 2 decode: CUDA is level with llama.cpp at 136 and 3,859 tokens
