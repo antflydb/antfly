@@ -26521,7 +26521,7 @@ same prompts:
 | Prefill logits, 3,486-token prompt (896-row chunks) | differ | bit-identical |
 | Prefill logits, invoice image (291 tokens) | differ | bit-identical |
 | Resident prefill logits against the base | | bit-identical (all three) |
-| Greedy ids at 256 tokens, resident = streamed | 14/18 | 14/18 |
+| Greedy ids at 256 tokens, resident = streamed | 14/18 | 18/18 (see below) |
 | Resident ids against the base | | 18/18 |
 | E2B / E4B ids, 6 prompts at 64 tokens, against the base | | 6/6 and 6/6 |
 | Streamed prefill, short prompts, median ms | ~320 | ~295 |
@@ -26538,19 +26538,21 @@ expert banks without the resident lane's residency set.
 
 Still not done:
 
-- Greedy decode still parts on the same four prompts, at tokens 141,
-  160, 199 and 33. The decode kernel counters of the two lanes now match
-  (fused gate/up, down and reduce dispatches, route select, pair GEMV
-  variants), and so does the one-encoder token scope (`97c5c3264f`).
-  Prefill logits are bit-identical. What is left is decode-only and was
-  not found. The candidates are the frame scratch retention (resident
-  keeps 512 MB of released scratch; a kernel that reads reused scratch
-  would show up as exactly this) and the streamed route-miss and
-  checkpoint repair around device route select. Finding it needs a
-  per-step decode logits dump, which the CLI does not have.
-- The filtered Metal test of the rewritten route test ("A4B device
-  routes serve both residencies") was queued on stinkbug and had not run
-  at hand-back.
+- **Greedy decode is identical across the lanes.** The four prompts that
+  seemed to part (at tokens 141, 160, 199 and 33) were measured with the
+  base binary in both arms: the lane script hard-coded the base CLI and
+  ignored the binary it was given. Rerun with the new build (`97c5c3264f`,
+  which plan-2106 `67cc5cedc1` contains), all 18 prompts give the same 256
+  greedy ids in the resident and streamed lanes, and the resident ids equal
+  the base build's on all 18. p13 at 64 tokens and p0 at 160 tokens gave
+  the same ids in two runs of each lane. The per-step decode logits dump
+  was not needed and was not added.
+- The filtered Metal test of the rewritten route test ("A4B device routes
+  serve both residencies") passes on stinkbug (pruned `gpt` Debug test
+  binary, filter `A4B`: 64 passed, 4 skipped, 2 failed). The two failures
+  were source-text tests that still expected the deleted
+  `ANTFLY_A4B_SCHEDULE_OFF` names (`"specialized_id"`,
+  `"flash_prefill_hd256"`); they now check only the geometry gates.
 
 **The streamed server's 5 GB peak.** It did not reproduce. A4B was loaded
 streamed through a preload entry (`residency_mode: "streamed"`,
@@ -26569,12 +26571,67 @@ The served texts of the two lanes matched on all four phases. The 5 GB
 figure came from an earlier build. Nothing in the streamed peak is left to
 cut against the reference.
 
+### DiffusionGemma on CUDA: no device-name gate, no switches
+
+Branch `plan-2106-gemma-cuda3`.
+
+**The gate.** The resident BF16 text path (compact BF16 projections, BF16
+source arithmetic, device sampling, grouped expert kernels) was selected
+only on compute capability 12.1 with 30 layers and top-8 routing
+(`residentTextQualified` in `diffusion_gemma_arithmetic.zig`). It now follows
+the mechanism: the checkpoint has canonical BF16 weights (BF16 3-D expert
+banks and a BF16 embedding, any count or shape) and the device loads the
+BF16 kernel images (`grouped_bf16_matmul` and `dense_bf16_tiles` accept its
+capability, SM80 and up); callers with a context still require the BF16
+source arithmetic (`prepareBf16SourceOperations`). On the GB10 nothing
+changes: the serving session still selects the resident text path (test
+below).
+
+**Deleted switches, each keeping its default** (all defaults were the
+faster or equal route, and the vision ones are bit-identical to their
+off state by the earlier word-for-word checks):
+`ANTFLY_DIFFUSIONGEMMA_CUDA_{REFERENCE, CACHE_LINEAR_WORKSPACE,
+FULL_CONDITIONING, COMPACT_PROJECTIONS, FILE_PROJECTIONS}` (now follow the
+resident text scope), `..._CUDA_{COMPACT_VISION_SCORES,
+MASKED_VISION_SOFTMAX, PACKED_VISION_SOFTMAX, SHARE_VISION_QKV_INPUT,
+SHARE_VISION_GATE_UP_INPUT, CACHE_VISION_LINEAR_WORKSPACE,
+PROJECTOR_CACHE, BOUNDED_TEMP_FIT, MEDIA_TEMP_CACHE_MB,
+TOUCH_MAPPED_EXPERT_PAGES, PINNED_FILE_UPLOAD}` (on),
+`..._CUDA_{DEFER_VISION_PROBABILITY_ROUND, DIRECT_EMBEDDING_READ,
+MANAGED_EXPERT_READ, POPULATE_EXPERT_UPLOAD}` (off; the managed-read loader
+is deleted), `ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE` (on) and
+`ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS`. Kept:
+`ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER` (the planned vision tower, 1.6 to 1.7
+times slower than the source tower; it is the plan route that has to win
+before the source tower can go), `ANTFLY_DIFFUSIONGEMMA_MAX_IMAGE_TOKENS`
+(a request budget) and the test fixture paths. The Metal switches are the
+Metal agent's.
+
+**Tests** (GB10, pruned `diffusion_gemma` Debug test binary, filters
+`DiffusionGemma` and `CUDA temporary cache`, shared lane, peak RSS 1.9 GB):
+15 passed, 8 skipped (Metal or fixture-gated), 1 failed. The failure is
+"vision projector matches checkpoint image embeddings" with
+`MissingCheckpoint`: it needs `ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE` beside
+the reference, which the run did not set (a fixture, not the code). The
+rewritten source-tower test gives the per-request F32 weights' words
+exactly on both resident requests (invoice 0 of 760,320 words differ, clip
+0 of 720,896; relative L2 against the Transformers reference 0.0904 in
+every arm). "CUDA serving session selects the resident BF16 text path on a
+qualified device" and "soft-signal projection records in a CUDA plan"
+pass. Timing was not rerun: the served routes are the previous defaults.
+
+Still not done for DiffusionGemma on CUDA: whole 512-token requests 1.3 to
+3.4 times vLLM, memory +14 to 17% at long context, image and video 2.9 to
+5.3 times slower (source tower F32 reference arithmetic), and the opt-in
+8 GiB temporary cache still to be replaced by size-bucketed reuse or
+planned workspaces.
+
 ### Not done
 
 - A video oracle, which needs a working video decoder for transformers
   on the host.
-- The A4B Metal lane work (streamed against resident arithmetic, the
-  streamed server's 5 GB peak) continues on its own branch.
+- The A4B Metal lanes are done: one schedule, bit-identical prefill logits
+  and identical greedy ids in both residencies, and no 5 GB streamed peak.
 
 
 ## Gemma 4 26B-A4B Metal prefill against llama.cpp, re-measured, 2026-12-31

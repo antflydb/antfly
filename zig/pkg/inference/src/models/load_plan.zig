@@ -694,11 +694,12 @@ pub fn addMetalResidentHostSource(plan: *ModelLoadAdmissionPlan, bytes: usize) !
 /// Whether the default CUDA device qualifies for DiffusionGemma's resident
 /// BF16 text path. Opens the driver without creating a context.
 pub fn diffusionGemmaResidentQualified(store: @import("tensor_store.zig").TensorStore, cfg: @import("gpt.zig").Config) bool {
+    _ = cfg;
     if (comptime !@import("build_options").enable_cuda) return false;
     var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch return false;
     defer driver.deinit();
     const capability = driver.defaultComputeCapability() orelse return false;
-    return @import("../architectures/diffusion_gemma_arithmetic.zig").residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, capability.major, capability.minor);
+    return @import("../architectures/diffusion_gemma_arithmetic.zig").residentTextQualified(store, capability.major, capability.minor);
 }
 
 /// DiffusionGemma's CUDA serving session holds every BF16 expert bank on the
