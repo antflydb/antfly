@@ -85,6 +85,8 @@ if [[ "$stage" == release ]]; then
         "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies"
         "managed directory key enrollment reopens after crash and rotates only the envelope"
         "protected owner-local statement pins survive SQL forks and release on failed admission"
+        "SQL command producer native population read cancellation retains the parent command through cold and lost replies"
+        "SQL command producer native cleanup preserves one bounded live budget and an expired fallback"
         "artifact graph expansion rechecks historical target producers and rejects filtered sources"
         "api http point lookup retries bounded local readiness races"
         "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry"

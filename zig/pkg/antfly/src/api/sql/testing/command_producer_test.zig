@@ -4442,6 +4442,13 @@ test "SQL command producer native population read cancellation retains the paren
             var pending_release = terminal;
             pending_release.external_receipt_acknowledged = false;
             try std.testing.expectEqualDeep(Observation{ .outcome = .aborted }, Observation.fromSession(pending_release, seal));
+            if (mode == 0) {
+                const held = durable.mutationMutex();
+                try std.testing.expect(held.tryLock());
+                defer held.unlock();
+                const edit: connections.Action = .{ .terminal = .{ .id = connection, .txn_id = transaction_id } };
+                try std.testing.expectError(error.DeadlineExceeded, connections.mutateCommandControlled(&durable, edit, scope.principal, 0, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, &fence, .{ .deadline_ns = 0 }));
+            }
             // The sealed abort is already visible. Upkeep cannot take the
             // stripe, and detach must use the loan instead of reacquiring.
             try std.testing.expect(server.txn_sessions.tryAcquireCommitExecution(transaction_id) == null);
