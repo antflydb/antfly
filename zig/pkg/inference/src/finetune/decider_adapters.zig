@@ -283,7 +283,9 @@ pub const Step = struct {
     cb: *const ops.ComputeBackend,
     planned: ?*Planned = null,
     pub fn execution(self: Step) seeded.Execution {
-        return if (self.planned != null) .planned_cuda else .resident_cuda;
+        const metal = self.cb.kind() == .metal;
+        if (self.planned != null) return if (metal) .planned_metal else .planned_cuda;
+        return if (metal) .resident_metal else .resident_cuda;
     }
 };
 

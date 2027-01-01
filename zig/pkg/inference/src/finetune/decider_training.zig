@@ -400,4 +400,77 @@ test "Decider CUDA training split identity is the token digest" {
     try std.testing.expectEqual(expected, exampleDigest(&ids));
 }
 
+// Opt-in (`ANTFLY_PLAN_TRAIN_TIMING=1`): the readout update of the real
+// run's shape (hidden 2560, 4 options, batch 8) on the device backend
+// directly and through a plan, alternating arms; prints the median time
+// per update of each arm and, with `ANTFLY_INFERENCE_PLAN_STATS=1`, the
+// plan's host profile.
+test "Decider readout update timing planned vs direct" {
+    try built_architectures.skipUnless(.gpt);
+    if (!platform.env.getenvBoolDefault("ANTFLY_PLAN_TRAIN_TIMING", false)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const fixture = @import("../graph/resident_training_fixture.zig");
+    const build_options = @import("build_options");
+    const Backend = if (build_options.enable_cuda) fixture.CudaDevice else if (build_options.enable_metal) fixture.Device else return error.SkipZigTest;
+    var device = try Backend.init(a);
+    defer device.deinit();
+    if (comptime build_options.enable_cuda) {
+        try device.backend.enableResidentTrainingBlas();
+        try device.backend.enableResidentTrainingMath();
+    }
+    var raw = device.backend.computeBackend();
+    const hidden = 2560;
+    const options = 4;
+    const rows = 8;
+    const updates: usize = platform.env.getenvUsize("ANTFLY_PLAN_TRAIN_TIMING_UPDATES") orelse 200;
+    const readout = try a.alloc(f32, decider.max_options * hidden);
+    defer a.free(readout);
+    for (readout, 0..) |*w, i| w.* = @sin(@as(f32, @floatFromInt(i * 7 + 3))) * 0.02;
+    const head = decider.Head{ .allocator = a, .config = .{ .code_ids = undefined, .max_len = 0, .temperature = 1, .codes = &.{} }, .hidden_size = hidden, .readout = readout };
+    const xs = try a.alloc(f32, rows * hidden);
+    defer a.free(xs);
+    var labels: [rows]Label = undefined;
+    const repetitions = 3;
+    var times: [2][repetitions]u64 = undefined;
+    var final: [2][]f32 = .{ &.{}, &.{} };
+    defer for (final) |w| a.free(w);
+    for (0..repetitions) |rep| for (0..2) |arm| {
+        var planned: ?adapters.Planned = if (arm == 1) try adapters.Planned.init(a, &raw) else null;
+        defer if (planned) |*p| {
+            if (@import("../plan/root.zig").stats_requested()) @import("../plan/root.zig").logStats(p.plan);
+            p.deinit();
+        };
+        const step = if (planned) |*p| adapters.Step{ .cb = &p.cb, .planned = p } else adapters.Step{ .cb = &raw };
+        const dims = [_]i32{ options, hidden };
+        var trainer = try controller.Trainer.init(a, step.cb, &.{.{ .name = "weight", .values = readout[0 .. options * hidden], .dimensions = &dims, .group = 0 }}, .{
+            .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = 0.001 } }},
+            .max_grad_norm = 0,
+            .execution = step.execution(),
+        });
+        defer trainer.deinit();
+        try raw.synchronize();
+        const start = platform.time.monotonicNs();
+        for (0..updates) |index| {
+            for (xs, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i * 5 + index * 11 + 1))) * 0.5;
+            for (&labels, 0..) |*label, row| label.* = .{ .options = options, .target = (row + index) % options };
+            _ = try update(a, step, &trainer, xs, &labels, &head, null);
+        }
+        try raw.synchronize();
+        times[arm][rep] = platform.time.monotonicNs() - start;
+        if (rep == 0) {
+            try trainer.ensureHostState(null);
+            final[arm] = try a.dupe(f32, trainer.owner.regular_params.items[0].weights);
+        }
+    };
+    for (final[0], final[1]) |direct, plan| try std.testing.expectEqual(@as(u32, @bitCast(direct)), @as(u32, @bitCast(plan)));
+    for (&times) |*arm| std.mem.sort(u64, arm, {}, std.sort.asc(u64));
+    std.debug.print("decider_readout_update_timing backend={s} updates={d} direct_us={d:.2} planned_us={d:.2} (per update, median of {d}; direct {d:.2}..{d:.2}, planned {d:.2}..{d:.2})\n", .{
+        @tagName(raw.kind()),                                                           updates,
+        @as(f64, @floatFromInt(times[0][1])) / @as(f64, @floatFromInt(updates)) / 1000, @as(f64, @floatFromInt(times[1][1])) / @as(f64, @floatFromInt(updates)) / 1000,
+        repetitions,                                                                    @as(f64, @floatFromInt(times[0][0])) / @as(f64, @floatFromInt(updates)) / 1000,
+        @as(f64, @floatFromInt(times[0][2])) / @as(f64, @floatFromInt(updates)) / 1000, @as(f64, @floatFromInt(times[1][0])) / @as(f64, @floatFromInt(updates)) / 1000,
+        @as(f64, @floatFromInt(times[1][2])) / @as(f64, @floatFromInt(updates)) / 1000,
+    });
+}
+
 const built_architectures = @import("../architectures/built.zig");
