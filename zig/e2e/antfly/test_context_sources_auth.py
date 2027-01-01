@@ -8317,6 +8317,58 @@ def _exercise_retrieval_revocation(
                 assert api.get(roles) == []
 
 
+def _retrieval_task_rpc(ingress, reader, method, **params):
+    version = "2026-07-28"
+    headers = {"Mcp-Protocol-Version": version, "Mcp-Method": method}
+    if method == "tools/call":
+        headers["Mcp-Name"] = "retrieval"
+        params["name"] = "retrieval"
+    params["_meta"] = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+        },
+    }
+    response = requests.post(
+        ingress.url.removesuffix("/db/v1") + "/mcp/v1",
+        headers=headers,
+        auth=(reader, reader),
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        timeout=30,
+    )
+    assert response.status_code == 200
+    envelope = response.json()
+    assert envelope["id"] == 1 and envelope["jsonrpc"] == "2.0"
+    return envelope
+
+
+def _retrieval_task(ingress, reader, arguments, *, regranted=None):
+    created = _retrieval_task_rpc(ingress, reader, "tools/call", arguments=arguments)
+    task = created["result"]
+    assert task["resultType"] == "task"
+    task_id = task["taskId"]
+    assert task_id.startswith("retrieval:rsj_")
+
+    if regranted is not None:
+        # Do not poll while the test provider is between DELETE and POST.
+        # The assertion below concerns the *completed* result after regrant.
+        assert regranted.wait(timeout=30)
+
+    def completed():
+        poll = _retrieval_task_rpc(ingress, reader, "tasks/get", taskId=task_id)
+        status = poll["result"]
+        assert status["taskId"] == task_id and status["resultType"] == "complete"
+        if status["status"] == "working":
+            assert "result" not in status
+            return None
+        assert status["status"] == "completed"
+        return status["result"]
+
+    result = _wait_until(completed, timeout=30)
+    assert result
+    return task_id, result
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_passage_generation_rechecks_source_grant(
     request,
@@ -8343,6 +8395,20 @@ def test_passage_generation_rechecks_source_grant(
     calls = []
     answer = "Meet at the station"
 
+    regranted = threading.Event()
+
+    def remove_read():
+        removed = ingress.request_raw(
+            "DELETE", permissions + "?resource=answers&resourceType=table"
+        )
+        assert removed.status_code == 204
+
+    def grant_read():
+        ingress.post(
+            permissions,
+            {"resource": "answers", "resource_type": "table", "type": "read"},
+        )
+
     def reply(payload):
         # Do not retain payloads or credentials in the evidence.
         module = payload["memory_module"]
@@ -8351,14 +8417,9 @@ def test_passage_generation_rechecks_source_grant(
         assert title not in json.dumps(payload)
         calls.append(revoke.is_set())
         if revoke.is_set():
-            removed = ingress.request_raw(
-                "DELETE", permissions + "?resource=answers&resourceType=table"
-            )
-            assert removed.status_code == 204
-            ingress.post(
-                permissions,
-                {"resource": "answers", "resource_type": "table", "type": "read"},
-            )
+            remove_read()
+            grant_read()
+            regranted.set()
         return json.dumps(
             {
                 "choices": [{"message": {"role": "assistant", "content": answer}}],
@@ -8380,34 +8441,35 @@ def test_passage_generation_rechecks_source_grant(
 
     echo_generator.reply = reply
 
+    arguments = {
+        "query": "Where do we meet?",
+        "queries": [
+            {
+                "table": "answers",
+                "full_text_search": {"query": "body:nebula"},
+                "fields": ["body"],
+                "limit": 1,
+            }
+        ],
+        "steps": {
+            "generation": {
+                "generator": {"provider": "antfly", "model": "lab/g"},
+                "memory_module": {
+                    "model": "lab/m",
+                    "embedder": "lab/e",
+                    "field": "body",
+                    "read_mode": "auto",
+                    "max_tokens": 32,
+                },
+            }
+        },
+    }
+
     def run(*, stream=False):
         return requests.post(
             ingress.url + "/agents/retrieval",
             auth=(reader, reader),
-            json={
-                "query": "Where do we meet?",
-                "queries": [
-                    {
-                        "table": "answers",
-                        "full_text_search": {"query": "body:nebula"},
-                        "fields": ["body"],
-                        "limit": 1,
-                    }
-                ],
-                "stream": stream,
-                "generator": {"provider": "antfly", "model": "lab/g"},
-                "steps": {
-                    "generation": {
-                        "memory_module": {
-                            "model": "lab/m",
-                            "embedder": "lab/e",
-                            "field": "body",
-                            "read_mode": "auto",
-                            "max_tokens": 32,
-                        }
-                    }
-                },
-            },
+            json={**arguments, "stream": stream},
             timeout=30,
         )
 
@@ -8416,7 +8478,9 @@ def test_passage_generation_rechecks_source_grant(
             response.status_code,
             echo_generator.errors,
         )
-        result = response.json()
+        check_content(response.json())
+
+    def check_content(result):
         assert result["generation"] == answer
         (citation,) = result["memory_citations"]
         assert citation["field"] == "body" and citation["hit_index"] == 0
@@ -8434,9 +8498,55 @@ def test_passage_generation_rechecks_source_grant(
     revoke.clear()
     fresh = run()
     check_answer(fresh)
-    assert calls == [False, True, True, False]
-    assert not echo_generator.errors
     _record_revocation(request, "passage-regrant", denied, streamed, fresh)
+
+    # The MCP task runs under its stored delegation on a background worker.
+    # Revoke access to a published result, then cross a grant change during
+    # generation. The latter must leave a failed job with no usable payload.
+    task_id, permitted = _retrieval_task(ingress, reader, arguments)
+    assert permitted["isError"] is False
+    check_content(permitted["structuredContent"])
+    remove_read()
+    hidden = _retrieval_task_rpc(ingress, reader, "tasks/get", taskId=task_id)
+    assert hidden["error"]["code"] == -32602 and "result" not in hidden
+    assert "unknown task" in hidden["error"]["message"]
+    forbidden = [body, title, answer, "memory_citations", "doc:a"]
+    assert all(marker not in json.dumps(hidden) for marker in forbidden)
+    grant_read()
+
+    regranted.clear()
+    revoke.set()
+    changed_id, changed = _retrieval_task(
+        ingress, reader, arguments, regranted=regranted
+    )
+    assert changed["isError"] is True
+    failed = changed["structuredContent"]
+    assert failed["state"] == "failed" and "result" not in failed
+    assert failed["last_error"] in ("Forbidden", "authorization_revoked")
+    assert all(marker not in json.dumps(changed) for marker in forbidden)
+    revoke.clear()
+
+    new_id, current = _retrieval_task(ingress, reader, arguments)
+    assert len({task_id, changed_id, new_id}) == 3
+    assert current["isError"] is False
+    check_content(current["structuredContent"])
+    assert calls == [False, True, True, False, False, True, False]
+    assert not echo_generator.errors
+    # All three task outcomes arrive over HTTP 200. Keep the actual
+    # JSON-RPC denial and tool error bits, without any model or task data.
+    errors = ":".join(str(int(job["isError"])) for job in (permitted, changed, current))
+    request.node.user_properties.extend(
+        [
+            (
+                "query_revocation.passage-task-hidden",
+                f"{request.node.name}:{hidden['error']['code']}",
+            ),
+            (
+                "query_revocation.passage-task-generation",
+                f"{request.node.name}:{errors}",
+            ),
+        ]
+    )
 
 
 @pytest.mark.e2e_resource("antfly_process")

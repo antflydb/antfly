@@ -7594,7 +7594,18 @@ def test_standby_requires_exact_warm_page_recovery_sequence(tmp_path, change):
 
 @pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
 @pytest.mark.parametrize(
-    "change", ["missing", "wrong-origin", "stale-answer", "no-fresh-read"]
+    "change",
+    [
+        "missing",
+        "wrong-origin",
+        "stale-answer",
+        "no-fresh-read",
+        "missing-task",
+        "task-readable",
+        "task-stale",
+        "task-no-fresh",
+        "task-wrong-origin",
+    ],
 )
 def test_passage_citations_require_source_revocation_and_fresh_read(
     tmp_path, focus, backend, change
@@ -7608,11 +7619,29 @@ def test_passage_citations_require_source_revocation_and_fresh_read(
         path, local.expected_cases(matrix), volume=focus == local.DERIVED_FOCUS
     )
     _, evidence = local.verify_results(path, matrix)
-    assert evidence["query_revocation"][selected]["passage-regrant"] == [403, 200, 200]
+    assert evidence["query_revocation"][selected] == {
+        "passage-regrant": [403, 200, 200],
+        "passage-task-hidden": [-32602],
+        "passage-task-generation": [0, 1, 0],
+    }
     case = next(c for c in suite if c.get("name") == name)
     props = case.find("properties")
     receipt = props.find("property[@name='query_revocation.passage-regrant']")
-    if change == "missing":
+    hidden = props.find("property[@name='query_revocation.passage-task-hidden']")
+    generation = props.find(
+        "property[@name='query_revocation.passage-task-generation']"
+    )
+    if change == "missing-task":
+        props.remove(generation)
+    elif change == "task-readable":
+        hidden.set("value", f"{name}:200")
+    elif change == "task-wrong-origin":
+        hidden.set("value", "other:-32602")
+    elif change == "task-stale":
+        generation.set("value", f"{name}:0:0:0")
+    elif change == "task-no-fresh":
+        generation.set("value", f"{name}:0:1:1")
+    elif change == "missing":
         props.remove(receipt)
     elif change == "wrong-origin":
         receipt.set("value", "other:403:200:200")

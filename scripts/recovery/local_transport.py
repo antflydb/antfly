@@ -1944,7 +1944,14 @@ def query_revocation_steps(test):
     if name == "test_semantic_template_rechecks_grant_before_each_fetch":
         return {"template-fetch": ("403:200",)}
     if name == "test_passage_generation_rechecks_source_grant":
-        return {"passage-regrant": ("403:200:200",)}
+        # A completed task is hidden by an MCP error inside HTTP 200.
+        # The last row records the isError bits of the three generated
+        # results before, during and after a grant change.
+        return {
+            "passage-regrant": ("403:200:200",),
+            "passage-task-hidden": ("-32602",),
+            "passage-task-generation": ("0:1:0",),
+        }
     if name == "test_retrieval_rechecks_grant_before_retry_and_fallback":
         return {
             "retry-regrant": denied,

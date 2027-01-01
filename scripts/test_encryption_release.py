@@ -2460,3 +2460,26 @@ def test_release_audit_requires_backend_bound_derived_grants(
     digest = _save_report(path, report)
     with pytest.raises(ValueError, match=reason):
         gate.audit(binary, log, path, digest, 3600)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "step, codes",
+    [
+        ("passage-task-hidden", [200]),
+        ("passage-task-generation", [0, 0, 0]),
+        ("passage-task-generation", [0, 1, 1]),
+        ("passage-task-generation", [False, True, False]),
+    ],
+)
+def test_release_audit_rechecks_durable_passage_results(release, backend, step, codes):
+    binary, log, path, report = release
+    case = (
+        "test_context_sources_auth.py::"
+        f"test_passage_generation_rechecks_source_grant[encrypted-{backend}]"
+    )
+    drill = report[f"{backend}_derived_grants"]
+    drill["query_revocation"][case][step] = codes
+    digest = _save_report(path, report)
+    with pytest.raises(ValueError, match="invalid packaged revocation outcome"):
+        gate.audit(binary, log, path, digest, 3600)
