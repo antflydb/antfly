@@ -14268,14 +14268,15 @@ export interface components {
         };
         /**
          * @description Experimental. Outcome of the `reason` tool for this run. A proof records the
-         *     query the engine executed and the rows it bound; it does not verify that the
-         *     stored facts are themselves correct. The shape may change while experimental.
+         *     query the model ran in support of its answer and the rows the engine bound for
+         *     it. It does not verify that the stored facts are correct, nor that the answer
+         *     follows from the rows. The shape may change while experimental.
          */
         AgentProof: {
             /**
-             * @description - proven: a query bound at least one row; `query`, `columns` and `bindings` describe it.
-             *     - not_proven: no query bound a row. The answer, if any, came from ordinary retrieval.
-             *     - incomplete: a query stopped at an execution budget, so an empty result says nothing about absence.
+             * @description - proven: a query the model ran in support of its answer bound at least one row; `query`, `columns` and `bindings` describe it. Exploration queries never count.
+             *     - not_proven: no supporting query bound a row. The answer, if any, came from exploration rows or ordinary retrieval.
+             *     - incomplete: no supporting query bound a row and a query stopped at an execution budget, so an empty result says nothing about absence.
              * @enum {string}
              */
             status: "proven" | "not_proven" | "incomplete";
@@ -14289,7 +14290,7 @@ export interface components {
             bindings?: unknown[][];
             /** @description True when `bindings` omits rows to stay within the result limit. */
             truncated?: boolean;
-            /** @description Number of queries the model submitted, including rejected ones. */
+            /** @description Number of queries the model submitted, including exploration and rejected ones. */
             attempts?: number;
         };
         /** @description Result from the retrieval agent */
@@ -24098,8 +24099,9 @@ export interface components {
         };
         /**
          * @description Experimental. Configuration for the `reason` tool, which lets the model answer
-         *     a question by writing one read-only Cypher query against a named graph. A query
-         *     that binds rows is reported as `proven`; one that binds nothing is reported as
+         *     a question by writing read-only Cypher queries against a named graph. The model
+         *     marks each query as exploration or as support for its answer. A supporting query
+         *     that binds rows is reported as `proven`; when none does, the run is reported as
          *     `not_proven` and the agent continues with ordinary retrieval.
          *
          *     The tool is offered only when this configuration is present and `reason` is

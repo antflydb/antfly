@@ -15,21 +15,24 @@ T = TypeVar("T", bound="AgentProof")
 @_attrs_define
 class AgentProof:
     """Experimental. Outcome of the `reason` tool for this run. A proof records the
-    query the engine executed and the rows it bound; it does not verify that the
-    stored facts are themselves correct. The shape may change while experimental.
+    query the model ran in support of its answer and the rows the engine bound for
+    it. It does not verify that the stored facts are correct, nor that the answer
+    follows from the rows. The shape may change while experimental.
 
         Attributes:
-            status (AgentProofStatus): - proven: a query bound at least one row; `query`, `columns` and `bindings` describe
-                it.
-                - not_proven: no query bound a row. The answer, if any, came from ordinary retrieval.
-                - incomplete: a query stopped at an execution budget, so an empty result says nothing about absence.
+            status (AgentProofStatus): - proven: a query the model ran in support of its answer bound at least one row;
+                `query`, `columns` and `bindings` describe it. Exploration queries never count.
+                - not_proven: no supporting query bound a row. The answer, if any, came from exploration rows or ordinary
+                retrieval.
+                - incomplete: no supporting query bound a row and a query stopped at an execution budget, so an empty result
+                says nothing about absence.
             graph (str): Graph the queries ran against.
             query (str | Unset): The Cypher query whose result is reported. Absent when no query executed.
             columns (list[str] | Unset): Result column names of the reported query.
             bindings (list[list[Any]] | Unset): Rows bound by the reported query, one array per row in column order. May be
                 truncated.
             truncated (bool | Unset): True when `bindings` omits rows to stay within the result limit.
-            attempts (int | Unset): Number of queries the model submitted, including rejected ones.
+            attempts (int | Unset): Number of queries the model submitted, including exploration and rejected ones.
     """
 
     status: AgentProofStatus

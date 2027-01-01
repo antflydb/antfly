@@ -63,8 +63,9 @@ class ChatToolsConfig:
                 - Timeout controls
             reason_config (ReasonConfig | Unset): Experimental. Configuration for the `reason` tool, which lets the model
                 answer
-                a question by writing one read-only Cypher query against a named graph. A query
-                that binds rows is reported as `proven`; one that binds nothing is reported as
+                a question by writing read-only Cypher queries against a named graph. The model
+                marks each query as exploration or as support for its answer. A supporting query
+                that binds rows is reported as `proven`; when none does, the run is reported as
                 `not_proven` and the agent continues with ordinary retrieval.
 
                 The tool is offered only when this configuration is present and `reason` is

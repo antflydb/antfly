@@ -296,7 +296,9 @@ def test_reason_repairs_rejected_queries_and_reports_a_proof(reason_runtime, str
     if stream:
         events = _events(response.text)
         proofs = [data for name, data in events if name == "proof"]
-        assert len(proofs) == 1 and proofs[0]["status"] == "proven"
+        # One event per executed statement: exploration leaves the proof
+        # unestablished, the answer query establishes it.
+        assert [p["status"] for p in proofs] == ["not_proven", "proven"]
         assert sum(name == "done" for name, _ in events) == 1
         return
     result = response.json()

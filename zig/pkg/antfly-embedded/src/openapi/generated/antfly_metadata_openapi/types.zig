@@ -209,9 +209,9 @@ pub const AgentDecision = struct {
     }
 };
 
-/// Experimental. Outcome of the `reason` tool for this run. A proof records the query the engine executed and the rows it bound; it does not verify that the stored facts are themselves correct. The shape may change while experimental.
+/// Experimental. Outcome of the `reason` tool for this run. A proof records the query the model ran in support of its answer and the rows the engine bound for it. It does not verify that the stored facts are correct, nor that the answer follows from the rows. The shape may change while experimental.
 pub const AgentProof = struct {
-    /// - proven: a query bound at least one row; `query`, `columns` and `bindings` describe it. - not_proven: no query bound a row. The answer, if any, came from ordinary retrieval. - incomplete: a query stopped at an execution budget, so an empty result says nothing about absence.
+    /// - proven: a query the model ran in support of its answer bound at least one row; `query`, `columns` and `bindings` describe it. Exploration queries never count. - not_proven: no supporting query bound a row. The answer, if any, came from exploration rows or ordinary retrieval. - incomplete: no supporting query bound a row and a query stopped at an execution budget, so an empty result says nothing about absence.
     status: []const u8,
     /// Graph the queries ran against.
     graph: []const u8,
@@ -223,7 +223,7 @@ pub const AgentProof = struct {
     bindings: ?[]const []const std.json.Value = null,
     /// True when `bindings` omits rows to stay within the result limit.
     truncated: ?bool = null,
-    /// Number of queries the model submitted, including rejected ones.
+    /// Number of queries the model submitted, including exploration and rejected ones.
     attempts: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
