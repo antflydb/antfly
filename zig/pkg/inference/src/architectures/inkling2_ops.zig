@@ -200,8 +200,9 @@ pub const Model = struct {
     /// How the attention projections (`Layer.projections` and `Layer.out`)
     /// are stored on the device (`LoadOptions.attention_format`).
     attention_format: ops.DenseWeightFormat = .bf16,
-    /// How `unembed` is stored: BF16, or the GGUF's Q8_0 (no greedy head
-    /// and no DSpark drafter then).
+    /// How `unembed` is stored: BF16, packed for F32 outputs where the
+    /// backend packs it (`.bf16_packed`, `unpadded_vocab_size` rows; the
+    /// greedy head's exact copy), or the GGUF's Q8_0 (no greedy head then).
     unembed_format: ops.DenseWeightFormat = .bf16,
     final_norm: CT,
     output_query: CT,
@@ -295,8 +296,22 @@ pub const Model = struct {
             },
         }
         errdefer cb.free(self.unembed);
-        if (self.unembed_format == .bf16)
-            self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
+        if (self.unembed_format == .bf16) {
+            // Where the backend packs the head for F32 outputs, the packed
+            // rows are the greedy head's exact copy and serve every logits
+            // projection, and the BF16 rows go: one copy of the vocabulary
+            // matrix on the device instead of two (about 885 MiB).
+            if (try cb.denseBf16Pack(&.{ .weight = self.unembed, .rows = text.unpadded_vocab_size, .cols = text.hidden_size, .f32_output = true })) |head| {
+                if (try cb.prepareGreedyHead(&.{ .weight = head, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .rows = self.unembed })) {
+                    cb.free(self.unembed);
+                    self.unembed = head;
+                    self.unembed_format = .bf16_packed;
+                    self.greedy_head = true;
+                } else cb.free(head);
+            }
+            if (!self.greedy_head)
+                self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
+        }
         self.embed_norm = try uploadBf16(cb, try source.endpointBf16(arena, .embed_norm), 1, hidden);
         errdefer cb.free(self.embed_norm);
         self.final_norm = try uploadBf16(cb, try source.endpointBf16(arena, .final_norm), 1, hidden);
