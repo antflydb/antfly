@@ -150,10 +150,28 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.linux_debug, "antfly-storage-kernel", .debug, 13_000_000_000);
     try expectReservation(.linux_fast, "antfly-storage-engine", .fast, 8_000_000_000);
     try expectReservation(.linux_fast, "antfly-pdf-font-assets", .fast, 157_000_000);
-    try expectReservation(.linux_fast, "antfly-storage-ordinals", .fast, 137_000_000);
+    try expectReservation(.linux_fast, "antfly-storage-ordinals", .fast, 138_000_000);
     try expectReservation(.linux_fast, "antfly-build-info", .fast, 123_000_000);
     try expectReservation(.linux_fast, "antfly-runtime-enrichment_compute", .fast, 707_000_000);
-    try std.testing.expect(Remote.linux_fast.reservation("antfly-runtime-api_kernel", .fast) == null);
+    try expectReservation(.linux_fast, "antfly-runtime-api_kernel", .fast, 11_285_479_424);
+    try expectReservation(.linux_fast, "antfly-storage-kernel", .fast, 11_237_855_232);
+    try expectReservation(.linux_fast, "antfly-runtime-serverless", .fast, 4_531_306_496);
+    try expectReservation(.linux_fast, "antfly-unicode-slug-tables", .fast, 132_000_000);
+    try expectReservation(.linux_fast, "antfly-runtime-tables", .fast, 224_000_000);
+    try expectReservation(.linux_debug, "antfly-unicode-slug-tables", .debug, 133_000_000);
+    try expectReservation(.linux_debug, "antfly-runtime-tables", .debug, 226_000_000);
+    try expectReservation(.linux_debug, "antfly-storage-ordinals", .debug, 161_000_000);
+    try expectReservation(.linux_debug, "antfly-pdf-font-assets", .debug, 183_000_000);
+    try std.testing.expect(Remote.linux_fast.reservation("antfly-runtime-distributed", .fast) == null);
     try std.testing.expect(Remote.darwin_debug.reservation("antfly-runtime-cli", .fast) == null);
     try std.testing.expect(Remote.darwin_debug.reservation("antfly-inference-core", .debug) == null);
+}
+
+test "stripped Linux Fast can pair serverless with either large compiler under 20 GiB" {
+    const profile = Remote.linux_fast;
+    const api = profile.reservation("antfly-runtime-api_kernel", .fast).?;
+    const storage = profile.reservation("antfly-storage-kernel", .fast).?;
+    const serverless = profile.reservation("antfly-runtime-serverless", .fast).?;
+    try std.testing.expect(@max(api, storage) + serverless <= 20 * gib);
+    try std.testing.expect(api + storage > 20 * gib);
 }

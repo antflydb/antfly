@@ -56,10 +56,11 @@ pub const StrippedRemote = enum {
     const MB = 1_000_000;
     const GB = 1_000_000_000;
     const measurements = [_]Measurement{
-        // Native arm64 macOS, Zig 0.17, stripped fast, no local inference.
-        // The compiler reported this exact peak on a4179b8098.
-        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_020_006_400 },
-        .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040 },
+        // Native arm64 macOS API peak from a4179b8098. Linux Fast API,
+        // storage kernel and serverless from isolated jobs in 53072200036.
+        // Use the larger of sampled RSS and the single-job process high water mark.
+        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_020_006_400, .linux_fast = 11_285_479_424 },
+        .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040, .linux_fast = 11_237_855_232 },
         // Opt-in staging. Backend peaks include the concurrent Clang child.
         .{ .name = "antfly-runtime-api_kernel-bc", .linux_debug = 6_038_634_496, .linux_debug_timed = 8_516_177_920, .darwin_debug = 6_318_620_672, .darwin_debug_timed = 10 * GB },
         .{ .name = "antfly-storage-kernel-bc", .linux_debug = 7_393_394_688, .linux_debug_timed = 9_030_660_096, .darwin_debug = 6_684_786_688, .darwin_debug_timed = 9_647_112_192 },
@@ -67,14 +68,14 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-storage-kernel-codegen", .linux_debug = 7_994_195_968, .darwin_debug = 8_414_674_944 },
         .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
         .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },
-        .{ .name = "antfly-runtime-serverless", .darwin_debug_timed = 6_541_869_056, .darwin_debug = 4_730_421_248, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
+        .{ .name = "antfly-runtime-serverless", .darwin_debug_timed = 6_541_869_056, .darwin_debug = 4_730_421_248, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992, .linux_fast = 4_531_306_496 },
         .{ .name = "antfly-runtime-cli", .darwin_debug = 2_443_919_360, .linux_debug = 3 * GB, .darwin_fast = 3_580_870_656 },
         .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
         .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_322_975_232, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
-        .{ .name = "antfly-storage-ordinals", .linux_debug_timed = 306_208_768, .darwin_debug_timed = 306_200_576, .darwin_debug = 140 * MB, .linux_debug = 160 * MB, .darwin_fast = 121 * MB, .linux_fast = 137 * MB },
-        .{ .name = "antfly-unicode-slug-tables", .linux_debug_timed = 285_327_360, .darwin_debug_timed = 292_405_248, .darwin_debug = 117 * MB, .darwin_fast = 115 * MB },
-        .{ .name = "antfly-runtime-tables", .linux_debug_timed = 386_269_184, .darwin_debug_timed = 413_204_480, .darwin_debug = 231 * MB, .darwin_fast = 242 * MB },
-        .{ .name = "antfly-pdf-font-assets", .linux_debug_timed = 331_649_024, .darwin_debug_timed = 336_691_200, .darwin_debug = 170 * MB, .linux_debug = 182 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
+        .{ .name = "antfly-storage-ordinals", .linux_debug_timed = 306_208_768, .darwin_debug_timed = 306_200_576, .darwin_debug = 140 * MB, .linux_debug = 161 * MB, .darwin_fast = 121 * MB, .linux_fast = 138 * MB },
+        .{ .name = "antfly-unicode-slug-tables", .linux_debug_timed = 285_327_360, .darwin_debug_timed = 292_405_248, .darwin_debug = 117 * MB, .linux_debug = 133 * MB, .darwin_fast = 115 * MB, .linux_fast = 132 * MB },
+        .{ .name = "antfly-runtime-tables", .linux_debug_timed = 386_269_184, .darwin_debug_timed = 413_204_480, .darwin_debug = 231 * MB, .linux_debug = 226 * MB, .darwin_fast = 242 * MB, .linux_fast = 224 * MB },
+        .{ .name = "antfly-pdf-font-assets", .linux_debug_timed = 331_649_024, .darwin_debug_timed = 336_691_200, .darwin_debug = 170 * MB, .linux_debug = 183 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
         .{ .name = "antfly-build-info", .darwin_debug = 98 * MB, .linux_debug = 94 * MB, .darwin_fast = 103 * MB, .linux_fast = 123 * MB },
         .{ .name = "antfly-debug-entry", .darwin_debug = 442 * MB },
         .{ .name = "antfly-server-entry", .darwin_fast = 471 * MB },

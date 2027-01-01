@@ -523,20 +523,22 @@ measurement leaves the existing reservation in place.
 
 | Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
 | --- | ---: | ---: | ---: | ---: |
-| API kernel | 13.29 | 16.76 | 22.75 | — |
-| Storage adapter | 11.59 | 14.53 | 26.63 | — |
+| API kernel | 13.29 | 16.76 | 27.96 | 12.61 |
+| Storage adapter | 11.59 | 14.53 | 26.63 | 12.56 |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
 | Distributed | 9.21 | 11.18 | 17.99 | — |
-| Serverless | 5.29 | 6.71 | 8.63 | — |
+| Serverless | 5.29 | 6.71 | 8.63 | 5.06 |
 | CLI | 2.73 | 3.35 | 4.00 | — |
 | Local query | 0.19 | 0.21 | 0.16 | — |
 | Enrichment | 1.48 | 2.24 | 1.63 | 0.79 |
 | Storage ordinals | 0.16 | 0.18 | 0.14 | 0.15 |
+| Unicode slug tables | 0.13 | 0.15 | 0.13 | 0.15 |
+| Runtime tables | 0.26 | 0.25 | 0.27 | 0.25 |
 | PDF fonts | 0.19 | 0.20 | 0.16 | 0.18 |
 | Build info | 0.11 | 0.11 | 0.12 | 0.14 |
 | Debug entry | 0.49 | — | — | — |
 | Mapped Fast entry | — | — | 0.53 | — |
-| Native compiler runtime | 0.19 | — | 0.19 | — |
+| Native compiler runtime | 0.26 | — | 0.26 | — |
 | Zig executable link | — | 4.47 | 2.09 | — |
 
 A cold stripped Debug repeat of `runtime-unit-serverless` on Apple Silicon
@@ -550,8 +552,14 @@ truncates MaxRSS to decimal MB or GB, so a reported 12G becomes a 13 GB
 upper bound before adding headroom. The two storage reservations total
 29.06 GiB, down from 38 GiB. The 20 GiB CI job still serializes them.
 The [Linux release job](https://github.com/antflydb/antfly/actions/runs/52242750825/job/161559065997)
-compiled the server with symbols. Only the stripped shared provider and
-asset measurements from the embedded build are used for Linux Fast.
+compiled the server with symbols, so only its stripped embedded providers
+and assets qualify here. The [isolated Linux Fast jobs](https://github.com/antflydb/antfly/actions/runs/53072200036)
+measured API, storage adapter and serverless independently on x86_64 GNU
+with baseline CPU, stripping enabled and local inference disabled at `b1ca546fc4`.
+Each used one worker and a fresh cache. API and storage peaked at 10.51
+and 10.47 GiB. For serverless the process high water mark of 4.22 GiB
+exceeded the 4.20 GiB sample. A 20 GiB scheduler can pair serverless with
+either larger unit. The two larger units still run separately.
 
 The Apple Silicon measurements used a 36 GiB Mac on `d62a26821d` with
 `-Dmetal=false -Dcuda=false`. We recorded per-process RSS at one-second
@@ -572,14 +580,15 @@ at c05aa09e80. This run used `--release=fast -Dstrip=true -j1`,
 `-Dlocal-inference=false` and `-Dstatement-terminal-trace=false` with
 the default link. Both compilers exceeded their reservations even though
 the build reported 83 successful steps. The updated values use the same
-20% headroom. The wrapper still enforces its host budget. This profile
-requires at least 26.63 GiB of scheduler capacity with a single worker.
+20% headroom. The wrapper still enforces its host budget. The API kernel's
+25,020,006,400-byte peak at `a4179b8098` now sets the largest claim for
+this profile at 27.96 GiB.
 
 The stripped Apple Silicon ReleaseFast link on the encryption follow-up
 (CLI SHA-256 prefix `ce6f01ba6d78`, `-Dlocal-inference=false -j1`) peaked
 at 1,778,221,056 bytes. Zig reported the overrun of the old link budget
-even though all 99 build steps completed. The executable link now reserves
-2,133,865,472 bytes with the same 20% margin and 256-byte rounding.
+even though all 99 build steps completed. The current reservation uses the higher peak at
+`c05aa09e80` with the same 20% margin and 256-byte rounding.
 
 The initial cold Debug comparison used separate empty local caches, a
 shared toolchain, six jobs, and a temporary linker map. The original
