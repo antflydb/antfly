@@ -9367,7 +9367,7 @@ fn runPlannedHiddenStates(self: *ArchSession, cb: *ops.ComputeBackend, allocator
             f.allocator.free(result);
         }
     };
-    return plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, .{ .session = self, .allocator = allocator, .declared = declared });
+    return plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, Forward{ .session = self, .allocator = allocator, .declared = declared });
 }
 
 /// Architectures that run through plans, per backend: the resident encoder

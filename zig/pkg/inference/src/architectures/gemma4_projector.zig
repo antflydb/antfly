@@ -14795,7 +14795,7 @@ var sandwich_tower_plans_lock: std.atomic.Mutex = .unlocked;
 fn sandwichTowerPlans() *plan_mod.Cache {
     platform.sync.lockYielding(&sandwich_tower_plans_lock);
     defer sandwich_tower_plans_lock.unlock();
-    if (sandwich_tower_plans == null) sandwich_tower_plans = .init(planAllocator(), .fromEnv());
+    if (sandwich_tower_plans == null) sandwich_tower_plans = .init(planAllocator(), .{});
     return &sandwich_tower_plans.?;
 }
 
@@ -14908,7 +14908,7 @@ var audio_layer_plans_lock: std.atomic.Mutex = .unlocked;
 fn audioLayerPlans() *plan_mod.Cache {
     platform.sync.lockYielding(&audio_layer_plans_lock);
     defer audio_layer_plans_lock.unlock();
-    if (audio_layer_plans == null) audio_layer_plans = .init(planAllocator(), .fromEnv());
+    if (audio_layer_plans == null) audio_layer_plans = .init(planAllocator(), .{});
     return &audio_layer_plans.?;
 }
 

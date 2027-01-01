@@ -180,7 +180,7 @@ pub const Objective = struct {
 
     pub fn init(a: A, cb: *const CB, cfg: gpt.Config) !Objective {
         if (cb.kind() != .cuda) return error.CudaRequired;
-        return .{ .a = a, .cb = cb, .cfg = cfg, .prompts = .init(a, .fromEnv()) };
+        return .{ .a = a, .cb = cb, .cfg = cfg, .prompts = .init(a, .{}) };
     }
 
     pub fn deinit(self: *Objective) void {
