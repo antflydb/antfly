@@ -265,14 +265,14 @@ pub const Model = struct {
         var weight_bytes: usize = 0;
         // The encoder's F32 matrices load as one F16 copy each; the
         // classifier, projection and upsampler stay F32.
-        const safetensors = tensor_store.singleSafetensorsReader();
-        const convert = safetensors != null and platform.env.getenv("ANTFLY_AB_PARAKEET_METAL_F16") == null;
+        const checkpoint = tensor_store.singleSafetensorsReader();
+        const convert = checkpoint != null and platform.env.getenv("ANTFLY_AB_PARAKEET_METAL_F16") == null;
         for (names) |name| {
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
-            const half = convert and if (safetensors.?.header.tensors.get(name)) |meta| halfEncoderMatrix(name, meta.dtype, meta.shape) else false;
+            const half = convert and if (checkpoint.?.header.tensors.get(name)) |meta| halfEncoderMatrix(name, meta.dtype, meta.shape) else false;
             try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref, .convert_f16 = half });
             weight_bytes += if (half) ref.byte_len / 2 else ref.byte_len;
         }

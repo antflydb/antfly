@@ -453,15 +453,15 @@ pub const Model = struct {
         var weight_bytes: usize = 0;
         // The checkpoint's F32 encoder matrices load as one F16 copy each
         // (the F16 export's choice, `tensorType`); the TDT decoder stays F32.
-        const safetensors = tensor_store.singleSafetensorsReader();
-        const convert = safetensors != null and platform.env.getenv("ANTFLY_AB_PARAKEET_METAL_F16") == null;
+        const checkpoint = tensor_store.singleSafetensorsReader();
+        const convert = checkpoint != null and platform.env.getenv("ANTFLY_AB_PARAKEET_METAL_F16") == null;
         for (names) |name| {
             if (decoder_lane and decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
-            const half = convert and if (safetensors.?.header.tensors.get(name)) |meta|
+            const half = convert and if (checkpoint.?.header.tensors.get(name)) |meta|
                 meta.dtype == .f32 and tensorType(.f16, name, meta.shape) == .F16
             else
                 false;
