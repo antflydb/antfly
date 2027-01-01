@@ -244,7 +244,9 @@ fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, 
     const warm = try allocator.dupe(f64, if (times.items.len > 1) times.items[1..] else times.items);
     defer allocator.free(warm);
     std.mem.sort(f64, warm, {}, std.sort.asc(f64));
-    std.debug.print("image_docs={d} prompt_tokens={d} first_ms={d:.2} warm_median_ms={d:.2} warm_min_ms={d:.2}\nscores:", .{ input.image_documents.len, tokens, times.items[0], warm[warm.len / 2], warm[0] });
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(std.mem.sliceAsBytes(scores));
+    std.debug.print("image_docs={d} prompt_tokens={d} first_ms={d:.2} warm_median_ms={d:.2} warm_min_ms={d:.2}\nscores_hash={x}\nscores:", .{ input.image_documents.len, tokens, times.items[0], warm[warm.len / 2], warm[0], hasher.final() });
     for (scores) |score| std.debug.print(" {d:.6}", .{score});
     std.debug.print("\n", .{});
 }

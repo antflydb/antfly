@@ -13105,6 +13105,35 @@ fn normWarpRowsBf16Eligible(width: usize) bool {
     return width <= 1024 and width % 4 == 0;
 }
 
+/// A BF16-projection sublayer's input norm, written as the BF16 rows its
+/// GEMMs read and nothing else: bit for bit the F32 RMS norm
+/// (`launchRmsNormF32`) followed by `launchF32ToBf16`. Rows of up to 1,024
+/// values take the warp-row form (`normWarpRowsBf16`); wider rows the
+/// one-block-per-row tree (`antfly_rms_tree_bf16`: the 256-thread
+/// `antfly_row_rms_tree_inverse`, scale then weight, rounded to nearest
+/// even once), which is `antfly_rms_norm_f32`'s arithmetic at every width
+/// but its 2,560-wide register schedule. The F32 rows (four bytes a value
+/// written and read back) are never made.
+/// Rows 2,560 wide keep the F32 norm's register schedule: `f32_rows` holds
+/// its rows before the conversion (`preNormF32Scratch`).
+fn preNormRowsBf16(self: *CudaCompute, out: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, width: usize, eps: f32, warp_rows: bool, f32_rows: buffer_mod.DeviceBuffer) !void {
+    if (warp_rows) return self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, out, input, weight, rows, width, eps);
+    const values = try checkedMul(rows, width);
+    if (f32_rows.ptr != 0) {
+        try self.kernels.launchRmsNormF32(&self.ctx, f32_rows, input, weight, rows, width, eps);
+        return self.kernels.launchF32ToBf16(&self.ctx, out, f32_rows, values);
+    }
+    if (rows > std.math.maxInt(u32) or width > std.math.maxInt(u32)) return error.InvalidShape;
+    if (out.len < try checkedMul(values, 2) or input.len < try checkedMul(values, 4) or weight.len < try checkedMul(width, 4)) return error.InvalidShape;
+    try self.lighton.activation.runRms(&self.ctx, .{ out.ptr, input.ptr, weight.ptr }, @intCast(rows), @intCast(width), eps, 0);
+}
+
+/// The F32 rows `preNormRowsBf16` needs for `width` (none but at 2,560).
+fn preNormF32Scratch(self: *CudaCompute, rows: usize, width: usize, warp_rows: bool) !buffer_mod.DeviceBuffer {
+    if (warp_rows or width != 2560) return .{};
+    return allocDeviceBuffer(self, try checkedMul(try checkedMul(rows, width), @sizeOf(f32)));
+}
+
 const gated_ffn_max_chunks = 64;
 
 /// Rows per chunk for a several-thousand-row BF16-projection sublayer: a
@@ -13153,7 +13182,7 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     // The pre-norm writes its F32 rows beside the BF16 ones the GEMMs read
     // (the kernel's contract); both are this call's temporaries.
     const narrow_norm = pre_norm != null and normWarpRowsBf16Eligible(hidden);
-    var normed = if (pre_norm != null and !narrow_norm) try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32))) else buffer_mod.DeviceBuffer{};
+    var normed = if (pre_norm != null) try preNormF32Scratch(self, rows, hidden, narrow_norm) else buffer_mod.DeviceBuffer{};
     defer releaseDeviceBuffer(self, &normed);
     const ffn_chunk_rows = l2RowChunk(self, rows, intermediate * 2 * @sizeOf(f32), try checkedMul(try checkedMul(hidden, intermediate), 4));
     const ffn_padded_rows = if (pre_norm != null) (std.math.divCeil(usize, rows, ffn_chunk_rows) catch unreachable) * ffn_chunk_rows else rows;
@@ -13214,12 +13243,7 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     if (pre_norm) |norm| {
         // The ordinary F32 norm narrowed once, so the GEMMs read exactly what
         // staging the separate norm's output would give them.
-        if (narrow_norm) {
-            try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
-        } else {
-            try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
-            try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
-        }
+        try preNormRowsBf16(self, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps, narrow_norm, normed);
         self.stats.launch_norm += 1;
         self.stats.launch_norm_rms += 1;
         self.stats.bf16_cublaslt_activation_staging_calls += 1;
@@ -13343,10 +13367,11 @@ fn bf16ProjectionCausalAttention(ctx: *anyopaque, request: *const ops.PreNormCau
     };
     if (!packed_rows and !tiles_mod.eligible(&tiles_request_probe)) return null;
 
-    // Rows of up to 1,024 values narrow the warp-row norm in its own pass;
-    // wider rows write the F32 norm and convert it.
+    // Rows of up to 1,024 values narrow the warp-row norm in its own pass,
+    // wider rows the block-tree norm's (`preNormRowsBf16`).
     const narrow_norm = normWarpRowsBf16Eligible(hidden);
-    var normed = if (narrow_norm) buffer_mod.DeviceBuffer{} else try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32)));
+    if (!narrow_norm) try self.lighton.activation.init(&self.ctx);
+    var normed = try preNormF32Scratch(self, rows, hidden, narrow_norm);
     defer releaseDeviceBuffer(self, &normed);
     // Row chunks keep a chunk's F32 keys and values (and its queries, which
     // the head pass rewrites in place) in L2 between the GEMMs and the head
@@ -13405,12 +13430,7 @@ fn bf16ProjectionCausalAttention(ctx: *anyopaque, request: *const ops.PreNormCau
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
     defer if (operation_profile) |*scope| scope.end();
-    if (narrow_norm) {
-        try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
-    } else {
-        try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
-        try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
-    }
+    try preNormRowsBf16(self, normed_bf16, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps, narrow_norm, normed);
     for (0..chunk_count) |chunk| {
         const start = chunk * chunk_rows;
         const n = @min(chunk_rows, rows - start);
