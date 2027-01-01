@@ -24027,7 +24027,7 @@ pub const ApiHttpServer = struct {
                 defer arena.deinit();
                 const tmp = arena.allocator();
                 const bounded = try artifactReadBudget(context);
-                const route = try table_catalog.routedGroupSnapshotUntil(tmp, server.catalogSource(), self.table, member.key, bounded.deadline_ns);
+                const route = try table_catalog.routedGroupSnapshotForRead(tmp, server.catalogSource(), self.table, member.key, bounded);
                 const fence = route.fence() orelse return error.TopologyChanged;
                 if (fence.table_id != self.table_id) return error.CatalogGenerationChanged;
                 var raw = (try server.contextGroupRead(tmp, bounded, fence, self.table, .{
@@ -24340,7 +24340,7 @@ pub const ApiHttpServer = struct {
 
     fn readArtifactDependencies(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, expected_id: ?u64, key: []const u8, artifact: []const u8, enforce_sources: bool) !ArtifactDependencyRead {
         const bounded = try artifactReadBudget(request);
-        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, bounded.deadline_ns);
+        const route = try table_catalog.routedGroupSnapshotForRead(a, self.catalogSource(), table, key, bounded);
         const fence = route.fence() orelse return error.TopologyChanged;
         if (expected_id) |id| if (id != fence.table_id) return error.CatalogGenerationChanged;
         const names = &[_][]const u8{artifact};
@@ -24846,7 +24846,7 @@ pub const ApiHttpServer = struct {
         projection.cancellation = control.cancellation.token();
         projection.deadline_ns = control.deadline(.{ .io = request.deadline_io });
         const bounded = try artifactReadBudget(projection);
-        const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, bounded.deadline_ns);
+        const route = try table_catalog.routedGroupSnapshotForRead(a, self.catalogSource(), table, key, bounded);
         const fence = route.fence() orelse return error.TopologyChanged;
         const wire = local.storage_db_context_host_wire;
         var catalog: ?ProjectionCatalog = null;
@@ -25155,7 +25155,7 @@ pub const ApiHttpServer = struct {
         for (sources) |source| {
             const producer = @import("context_host.zig").findByName(catalog.tables, source) orelse return error.CatalogGenerationChanged;
             const bounded = try artifactReadBudget(request);
-            var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), source, "", "", bounded.deadline_ns);
+            var span = try table_catalog.routedSpanSnapshotForRead(a, self.catalogSource(), source, "", "", bounded);
             defer span.deinit(a);
             if (span.table_id != producer.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
             for (0..span.group_ids.len) |index| {
@@ -25378,7 +25378,7 @@ pub const ApiHttpServer = struct {
                 defer if (filter) |*f| f.deinit();
                 const own_identity = identities[reader.table];
                 const bounded = try artifactReadBudget(request);
-                var span = try table_catalog.routedSpanSnapshotUntil(alloc, self.catalogSource(), dependent.name, "", "", bounded.deadline_ns);
+                var span = try table_catalog.routedSpanSnapshotForRead(alloc, self.catalogSource(), dependent.name, "", "", bounded);
                 defer span.deinit(alloc);
                 if (span.table_id != dependent.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
                 for (0..span.group_ids.len) |shard_index| {
@@ -25749,7 +25749,7 @@ pub const ApiHttpServer = struct {
             };
             if (server.cfg.auth_enabled or request.principal != null) {
                 admission.request = try artifactReadBudget(request);
-                const route = try table_catalog.routedGroupSnapshotUntil(arena, server.catalogSource(), table, key, admission.request.deadline_ns);
+                const route = try table_catalog.routedGroupSnapshotForRead(arena, server.catalogSource(), table, key, admission.request);
                 const fence = route.fence() orelse return error.TopologyChanged;
                 admission.owner_id = fence.table_id;
             }
@@ -64206,6 +64206,10 @@ test "API catalog adapter preserves compact routing for artifact reads" {
     const Fixture = struct {
         generation: *table_catalog.RoutingGeneration,
         acquisitions: usize = 0,
+        stalls: usize = 0,
+        failure: ?anyerror = null,
+        deadline: ?u64 = null,
+        cancel_during_probe: ?*std.atomic.Value(bool) = null,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -64224,6 +64228,17 @@ test "API catalog adapter preserves compact routing for artifact reads" {
             try budget.checkpoint();
             try std.testing.expect(!authoritative);
             self.acquisitions += 1;
+            try std.testing.expectEqual(self.deadline, budget.deadline_ns);
+            if (self.cancel_during_probe) |signal| {
+                signal.store(true, .release);
+                try budget.cancellation.check();
+                return error.MissingCatalogCancellation;
+            }
+            if (self.failure) |err| return err;
+            if (self.stalls != 0) {
+                self.stalls -= 1;
+                return error.CatalogRoutingSnapshotTimeout;
+            }
             self.generation.retain();
             return self.generation;
         }
@@ -64256,6 +64271,43 @@ test "API catalog adapter preserves compact routing for artifact reads" {
     defer span.deinit(a);
     try std.testing.expectEqualSlices(u64, &.{32}, span.group_ids);
     try std.testing.expectEqual(@as(usize, 2), fixture.acquisitions);
+
+    // An early timeout can be retried before the first route is bound.
+    // The second cut cannot validate a replacement table under the old ID.
+    var signal = std.atomic.Value(bool).init(false);
+    const request: api_operation.RequestContext = .{
+        .deadline_ns = platform_time.monotonicNs() +| 3 * std.time.ns_per_s,
+        .cancellation = .fromAtomic(&signal),
+    };
+    fixture.deadline = request.deadline_ns;
+    fixture.stalls = 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, server.readArtifactDependencies(a, request, "docs", 8, "out:1", "brief", true));
+    try std.testing.expectEqual(4, fixture.acquisitions);
+    fixture.stalls = 3;
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, server.readArtifactDependencies(a, request, "docs", 7, "out:1", "brief", true));
+    try std.testing.expectEqual(6, fixture.acquisitions);
+    fixture.cancel_during_probe = &signal;
+    try std.testing.expectError(error.Canceled, server.readArtifactDependencies(a, request, "docs", 7, "out:1", "brief", true));
+    try std.testing.expectEqual(7, fixture.acquisitions);
+
+    fixture.cancel_during_probe = null;
+    signal.store(false, .release);
+    var recovered = try table_catalog.routedSpanSnapshotForRead(a, catalog, "docs", "", "", request);
+    defer recovered.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{32}, recovered.group_ids);
+    try std.testing.expectEqual(9, fixture.acquisitions);
+    fixture.deadline = null;
+    fixture.stalls = 1;
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, table_catalog.routedSpanSnapshotForRead(a, catalog, "docs", "", "", .{}));
+    try std.testing.expectEqual(10, fixture.acquisitions);
+
+    fixture.deadline = request.deadline_ns;
+    for ([_]anyerror{ error.Forbidden, error.CatalogGenerationChanged, error.StorageReadTemporarilyUnavailable }) |denied| {
+        fixture.failure = denied;
+        const before = fixture.acquisitions;
+        try std.testing.expectError(denied, server.readArtifactDependencies(a, request, "docs", 7, "out:1", "brief", true));
+        try std.testing.expectEqual(before + 1, fixture.acquisitions);
+    }
 }
 
 test "status source prefers authoritative schema generation result" {

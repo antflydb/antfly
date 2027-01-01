@@ -2045,7 +2045,24 @@ pub fn routedGroupSnapshotUntil(
     key: []const u8,
     deadline_ns: ?u64,
 ) !RoutedGroupSnapshot {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, catalog.budget(deadline_ns));
+    return takeGroupSnapshot(alloc, try resolveCatalogRoute(alloc, catalog, table_name, .{ .key = key }, catalog.budget(deadline_ns)));
+}
+
+/// Initial discovery for a read. Once a route exists, further work has to
+/// validate that fence, including on another voter.
+pub fn routedGroupSnapshotForRead(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    key: []const u8,
+    request: @import("antfly_local_sources").api_operation.RequestContext,
+) !RoutedGroupSnapshot {
+    const budget = catalog.requestBudget(request);
+    return takeGroupSnapshot(alloc, try resolveReadRoute(alloc, catalog, table_name, .{ .key = key }, budget));
+}
+
+fn takeGroupSnapshot(alloc: std.mem.Allocator, owned: RouteResult) !RoutedGroupSnapshot {
+    var result = owned;
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| .{
@@ -2082,21 +2099,7 @@ pub fn routedGroupIdSnapshotWithBudget(
     group_id: u64,
     budget: RoutingBudget,
 ) !RoutedGroupSnapshot {
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, budget);
-    defer result.deinit(alloc);
-    return switch (result) {
-        .found => |plan| .{
-            .route = plan.groups[0],
-            .metadata_group_id = plan.metadata_group_id,
-            .requires_statement_timeline = plan.requires_statement_timeline,
-            .statement_timeline = plan.statement_timeline,
-            .metadata_incarnation = plan.metadata_incarnation,
-            .catalog_revision = plan.catalog_revision,
-            .topology_epoch = plan.topology_epoch,
-        },
-        .not_found => .{ .route = null, .metadata_group_id = 0, .metadata_incarnation = null, .catalog_revision = 0, .topology_epoch = 0 },
-        .timed_out => error.CatalogRoutingSnapshotTimeout,
-    };
+    return takeGroupSnapshot(alloc, try resolveCatalogRoute(alloc, catalog, table_name, .{ .group = group_id }, budget));
 }
 
 /// Capture exact routes for an already-planned fanout. Request-scoped pinned
@@ -3951,6 +3954,29 @@ fn resolveCatalogRoute(
     );
 }
 
+// A short catalog probe can end while a bounded read is still live.
+// Retry once before choosing a route. Never retry a missing key, a
+// changed generation or an authorization error. Preserve cancellation
+// inside the provider as well as around the attempt.
+fn resolveReadRoute(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    query: RouteQuery,
+    budget: RoutingBudget,
+) !RouteResult {
+    for (0..2) |attempt| {
+        var result: RouteResult = resolveCatalogRoute(alloc, catalog, table_name, query, budget) catch |err| switch (err) {
+            error.CatalogRoutingSnapshotTimeout => .timed_out,
+            else => return err,
+        };
+        errdefer result.deinit(alloc);
+        try budget.checkpoint();
+        if (result != .timed_out or budget.deadline_ns == null or attempt != 0) return result;
+    }
+    unreachable;
+}
+
 fn resolveCatalogRouteForValidation(
     alloc: std.mem.Allocator,
     catalog: CatalogSource,
@@ -4444,10 +4470,25 @@ pub fn routedSpanSnapshotUntil(
     deadline_ns: ?u64,
 ) !RoutedSpanSnapshot {
     const budget = catalog.budget(deadline_ns);
-    var result = try resolveCatalogRoute(alloc, catalog, table_name, .{ .span = .{
-        .from_key = from_key,
-        .to_key = to_key,
-    } }, budget);
+    const query: RouteQuery = .{ .span = .{ .from_key = from_key, .to_key = to_key } };
+    return takeSpanSnapshot(alloc, try resolveCatalogRoute(alloc, catalog, table_name, query, budget), budget);
+}
+
+pub fn routedSpanSnapshotForRead(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    from_key: []const u8,
+    to_key: []const u8,
+    request: @import("antfly_local_sources").api_operation.RequestContext,
+) !RoutedSpanSnapshot {
+    const budget = catalog.requestBudget(request);
+    const query: RouteQuery = .{ .span = .{ .from_key = from_key, .to_key = to_key } };
+    return takeSpanSnapshot(alloc, try resolveReadRoute(alloc, catalog, table_name, query, budget), budget);
+}
+
+fn takeSpanSnapshot(alloc: std.mem.Allocator, owned: RouteResult, budget: RoutingBudget) !RoutedSpanSnapshot {
+    var result = owned;
     defer result.deinit(alloc);
     return switch (result) {
         .found => |plan| try RoutedSpanSnapshot.fromPlanUntil(alloc, plan, budget),
