@@ -28048,8 +28048,6 @@ fn parallelFfnPostResidualOp(
     request: *const ops.ParallelFfnPostResidualRequest,
 ) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (@import("../../util/resident_experts.zig").scheduleOff("parallel_ffn_post_residual"))
-        return null;
     const runtime = if (self.gemma4.a4b_runtime) |*value| value else return null;
     if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or
         request.dim != runtime.config.geometry.hidden_size) return null;

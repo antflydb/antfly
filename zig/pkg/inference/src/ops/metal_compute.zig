@@ -212,54 +212,30 @@ pub const MetalRecurrentState = if (build_options.enable_metal) struct {
     pub fn deinit(_: *@This()) void {}
 };
 
-const A4bMappedMoeRoute = enum {
-    /// Explicit high-memory route: all mapped MoE weights are resident.
-    resident,
-    /// Legacy opt-in probe kept for resident configurations without the full
-    /// resident route enabled.
-    layer0,
+/// The device-route ops (route select, fused expert kernels, prepared
+/// layers) serve a resolved A4B configuration in either residency: on Metal
+/// the packed expert banks of both are mappings of the whole tensor. The
+/// residency picks only the residency request for those mappings.
+fn a4bDeviceRoutesConfigured(config: backend_contracts.A4bInferenceConfig) bool {
+    return config.residency_mode != .auto;
+}
 
-    fn residencyPolicy(self: A4bMappedMoeRoute) metal_runtime_mod.A4bMappedMoeResidencyPolicy {
-        return if (self == .resident) .resident else .streamed;
-    }
-};
-
-fn resolveA4bMappedMoeRoute(
-    config: backend_contracts.A4bInferenceConfig,
-    layer_index: usize,
-    mapped_layer0_requested: bool,
-    resident_mapped_requested: bool,
-) error{A4bMetalRouteUnavailable}!?A4bMappedMoeRoute {
-    if (config.residency_mode == .auto) return error.A4bMetalRouteUnavailable;
-    if (resident_mapped_requested) {
-        if (config.residency_mode != .resident or
-            @as(u16, config.expert_cache_slots) != config.geometry.expert_count)
-        {
-            return error.A4bMetalRouteUnavailable;
-        }
-        return .resident;
-    }
-    if (mapped_layer0_requested and layer_index == 0) return .layer0;
-    return null;
+fn a4bMappedMoeResidencyPolicy(config: backend_contracts.A4bInferenceConfig) metal_runtime_mod.A4bMappedMoeResidencyPolicy {
+    return if (config.residency_mode == .resident and
+        @as(u16, config.expert_cache_slots) == config.geometry.expert_count) .resident else .streamed;
 }
 
 fn a4bExpertSlotArenaEnabled() bool {
-    if (@import("../util/resident_experts.zig").scheduleOff("expert_slot_arena")) return false;
     return getenvBool("ANTFLY_METAL_ENABLE_A4B_EXPERT_SLOT_ARENA");
 }
 
 fn a4bExpertSlotCheckpointReplayEnabled() bool {
-    if (!a4bExpertSlotArenaEnabled() or
-        @import("../util/resident_experts.zig").scheduleOff("expert_slot_checkpoint_replay"))
-    {
-        return false;
-    }
+    if (!a4bExpertSlotArenaEnabled()) return false;
     return getenvBool("ANTFLY_METAL_ENABLE_A4B_EXPERT_SLOT_CHECKPOINT_REPLAY");
 }
 
-pub fn a4bConfigAllowsPreparedResidentMoe(config: backend_contracts.A4bInferenceConfig) bool {
-    return config.residency_mode == .resident and
-        @as(u16, config.expert_cache_slots) == config.geometry.expert_count;
+pub fn a4bConfigAllowsPreparedMoe(config: backend_contracts.A4bInferenceConfig) bool {
+    return a4bDeviceRoutesConfigured(config);
 }
 
 fn mappedMoeGateUpCanFuse(
@@ -403,14 +379,13 @@ fn audioExecutionFlag(comptime name: [*:0]const u8) bool {
     return getenvBool(name);
 }
 
-/// The high-memory A4B bundle for one model: its own resident config, the
-/// raw-prompt qualification lane, or the environment.
-fn residentExpertsFastPathEnabled(self: *const MetalCompute) bool {
-    return resident_experts.fastPathFor(self.residentExperts());
-}
-
-pub fn residentExpertsFeatureEnabled(self: *const MetalCompute, comptime property: []const u8) bool {
-    return resident_experts.featureFor(self.residentExperts(), property);
+/// The routed-expert schedule (fused expert kernels, device routes, parallel
+/// norms, the head norm-RoPE fusion) for a model that runs a shared FFN beside
+/// routed experts, however its experts are held, so the resident and streamed
+/// lanes run the same arithmetic. The raw-prompt qualification lane also
+/// takes it.
+pub fn routedExpertsSharedFfn(self: *const MetalCompute) bool {
+    return resident_experts.resident_decode_request or self.data.a4b_inference != null;
 }
 
 pub fn sameMetalRuntime(expected: ?*anyopaque, actual: ?*anyopaque) bool {
@@ -2798,6 +2773,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// ordered pair, whose sums repeat the one-row kernel's bit for bit.
     fn configureModelRuntime(raw: ?*metal_runtime.RawMetalDecodeRuntime, a4b: ?backend_contracts.A4bInferenceConfig) void {
         const config = a4b orelse return;
+        metal_runtime.antfly_metal_decode_runtime_set_routed_experts_shared_ffn(raw, true);
         if (config.residency_mode == .resident) metal_runtime.antfly_metal_decode_runtime_set_resident_experts(raw, true);
         _ = metal_runtime.antfly_metal_configure_q4_pair_f32_tile(raw, 1);
     }
@@ -3627,7 +3603,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const config = self.data.a4b_inference orelse return false;
-        if (!a4bConfigAllowsPreparedResidentMoe(config)) return false;
+        if (!a4bConfigAllowsPreparedMoe(config)) return false;
         return metal_runtime_mod.antfly_metal_configure_grouped_flash_prefill(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
     }
 
@@ -8573,8 +8549,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
             request.activation != .gelu_new) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        const streamed_request = if (self.data.a4b_inference) |config| config.residency_mode == .streamed else false;
-        if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total, streamed_request) == 0) return null;
+        if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total) == 0) return null;
         if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
         const expert_scale = request.expert_scale orelse return null;
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
@@ -8603,19 +8578,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.ctFromOwnedMetalTensor(out);
     }
 
-    /// The resident mapped route for one token of a qualified A4B model, or
-    /// null: the device-route ops serve only that contract.
+    /// The mapped route for one token of a qualified A4B model in either
+    /// residency, or null: the device-route ops serve only that contract.
     fn deviceRoutedA4bConfig(self: *MetalCompute, layer_index: usize, total: usize, num_experts: usize, top_k: usize) ?backend_contracts.A4bInferenceConfig {
         if (!moeTunedSchedulesEnabled()) return null;
         const config = self.data.a4b_inference orelse return null;
         if (total != 1 or layer_index >= config.geometry.moe_layer_count or
             num_experts != config.geometry.expert_count or top_k != config.geometry.top_k) return null;
-        const resident = residentExpertsFeatureEnabled(
-            self,
-            "resident_mapped_moe",
-        );
-        const route = resolveA4bMappedMoeRoute(config, layer_index, false, resident) catch return null;
-        if (route != .resident) return null;
+        if (!routedExpertsSharedFfn(self) or !a4bDeviceRoutesConfigured(config)) return null;
         return config;
     }
 
@@ -9526,8 +9496,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (request.block_scaled_format) |format| return self.routedExpertsBlockScaled(request, format);
-        // Schedules: the tuned A4B mapped decode (one token, resident
-        // contract), the tuned A4B grouped prefill (its geometry), otherwise
+        // Schedules: the tuned A4B mapped decode (one token, either
+        // residency), the tuned A4B grouped prefill (its geometry), otherwise
         // the generic routed experts.
         const config = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
             if (request.total > 1) if (try self.groupedQ4RoutedExperts(request)) |out| return out;
@@ -9555,10 +9525,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, request.hidden_size, request.inter_size)) orelse return null;
         const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, request.hidden_size, request.inter_size)) orelse return null;
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
-        const fuse_gate_up = residentExpertsFeatureEnabled(
-            self,
-            "fused_gate_up",
-        ) and mappedMoeGateUpCanFuse(gate, up, request.inter_size);
+        const fuse_gate_up = routedExpertsSharedFfn(self) and mappedMoeGateUpCanFuse(gate, up, request.inter_size);
         var input = try self.ownedDeviceMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
         var scale: ?MetalTensor = null;
@@ -9587,7 +9554,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.top_k,
             request.activation,
             false,
-            A4bMappedMoeRoute.resident.residencyPolicy(),
+            a4bMappedMoeResidencyPolicy(config),
             fuse_gate_up,
             scale,
         )) orelse {
@@ -9595,48 +9562,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return null;
         };
         return self.takeTensor(output);
-    }
-
-    fn noteA4bMappedMoeAttempt(self: *MetalCompute, route: A4bMappedMoeRoute, fused_gate_up: bool) void {
-        switch (route) {
-            .layer0 => self.timing_stats.a4b_moe_mapped_layer0_attempts += 1,
-            .resident => {
-                self.timing_stats.a4b_moe_resident_mapped_attempts += 1;
-                if (fused_gate_up) {
-                    self.timing_stats.a4b_moe_resident_fused_gate_up_attempts += 1;
-                } else {
-                    self.timing_stats.a4b_moe_resident_split_gate_up_attempts += 1;
-                }
-            },
-        }
-    }
-
-    fn noteA4bMappedMoeFailure(self: *MetalCompute, route: A4bMappedMoeRoute, fused_gate_up: bool) void {
-        switch (route) {
-            .layer0 => self.timing_stats.a4b_moe_mapped_layer0_failures += 1,
-            .resident => {
-                self.timing_stats.a4b_moe_resident_mapped_failures += 1;
-                if (fused_gate_up) {
-                    self.timing_stats.a4b_moe_resident_fused_gate_up_failures += 1;
-                } else {
-                    self.timing_stats.a4b_moe_resident_split_gate_up_failures += 1;
-                }
-            },
-        }
-    }
-
-    fn noteA4bMappedMoeSuccess(self: *MetalCompute, route: A4bMappedMoeRoute, fused_gate_up: bool) void {
-        switch (route) {
-            .layer0 => self.timing_stats.a4b_moe_mapped_layer0_successes += 1,
-            .resident => {
-                self.timing_stats.a4b_moe_resident_mapped_successes += 1;
-                if (fused_gate_up) {
-                    self.timing_stats.a4b_moe_resident_fused_gate_up_successes += 1;
-                } else {
-                    self.timing_stats.a4b_moe_resident_split_gate_up_successes += 1;
-                }
-            },
-        }
     }
 
     fn moeLinearNoBiasPairOp(
@@ -22401,12 +22326,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         eps: f32,
     ) anyerror!?ops.RmsNormTripleResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const ordered_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
-            !@import("../util/resident_experts.zig").scheduleOff("parallel_ffn_norms");
-        if (!ordered_prefill and !residentExpertsFeatureEnabled(
-            self,
-            "parallel_ffn_norms",
-        )) return null;
+        const ordered_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS");
+        if (!ordered_prefill and !routedExpertsSharedFfn(self)) return null;
         const input_buf = toBuf(input);
         const first_weight_buf = toBuf(first_weight);
         const second_weight_buf = toBuf(second_weight);
@@ -22421,10 +22342,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (input_mt.ndim() != 2 or @as(usize, @intCast(input_mt.dim(1))) != dim) return null;
         const rows: usize = @intCast(input_mt.dim(0));
         if (rows == 0 or (rows > 32 and (!ordered_prefill or rows > 896 or dim != 2816))) return null;
-        if (rows <= 32 and !residentExpertsFeatureEnabled(
-            self,
-            "parallel_ffn_norms",
-        )) return null;
+        if (rows <= 32 and !routedExpertsSharedFfn(self)) return null;
         var first_weight_mt = try self.ownedDeviceMetalTensorFromCt(first_weight);
         defer self.retireTemporaryWorkspaceValue(&first_weight_mt);
         var second_weight_mt = try self.ownedDeviceMetalTensorFromCt(second_weight);
@@ -22449,10 +22367,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         request: *const ops.ParallelFfnPostResidualRequest,
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!residentExpertsFeatureEnabled(
-            self,
-            "parallel_ffn_post_fusion",
-        ) or
+        if (!routedExpertsSharedFfn(self) or
             request.dim == 0) return null;
         const values = [_]CT{
             request.shared,
@@ -22594,8 +22509,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn addScalarOp(ctx: *anyopaque, input: CT, scalar: f32) anyerror!?CT {
         const self: *const MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!residentExpertsFastPathEnabled(self) or
-            @import("../util/resident_experts.zig").scheduleOff("norm_weight_cache")) return null;
+        if (!routedExpertsSharedFfn(self)) return null;
         return addScalarCacheImpl(ctx, input, scalar);
     }
 
@@ -25403,7 +25317,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// resident schedule.
     fn rmsNormAddRmsNormTensorOp(ctx: *anyopaque, input: CT, post_weight: CT, residual: CT, pre_weight: CT, dim: usize, eps: f32) anyerror!?ops.LinearNoBiasPairResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(self, "rms_norm_add_fusion")) return null;
+        if (!self.frame_parallel_row_kernels and !routedExpertsSharedFfn(self)) return null;
         if (dim == 0) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         for ([_]CT{ post_weight, pre_weight }) |weight| {
@@ -25446,7 +25360,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// One row, the scale a one-element device tensor read by the kernel.
     fn rmsNormAddDeviceScaledTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, scale: MetalTensor, dim: usize, eps: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(self, "rms_norm_add_fusion")) return null;
+        if (!self.frame_parallel_row_kernels and !routedExpertsSharedFfn(self)) return null;
         if (dim == 0) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (bufHasAnyQuantizedStorage(toBuf(weight)) or bufElemCount(toBuf(weight)) != dim) return null;
@@ -25499,10 +25413,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         // A plan frame (parallel row kernels) takes the fused norm-add for
         // any decoder; elsewhere only the A4B resident schedule does.
-        if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(
-            self,
-            "rms_norm_add_fusion",
-        )) return null;
+        if (!self.frame_parallel_row_kernels and !routedExpertsSharedFfn(self)) return null;
         if (dim == 0) return null;
         const input_buf = toBuf(input);
         const weight_buf = toBuf(weight);
@@ -27521,12 +27432,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // for the parallel row kernels (a plan's) takes it: a decode step's
         // row, or a planned prompt chunk's rows, as the whole-model and
         // eager prefill routes run them.
-        const parallel_row = self.frame_parallel_row_kernels and
-            !@import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion");
-        if (!parallel_row and !residentExpertsFeatureEnabled(
-            self,
-            "head_norm_rope_fusion",
-        )) return null;
+        const parallel_row = self.frame_parallel_row_kernels;
+        if (!parallel_row and !routedExpertsSharedFfn(self)) return null;
         if (rows == 0 or total_dim == 0 or head_dim == 0 or
             total_dim % head_dim != 0 or rope_dim == 0 or rope_dim > head_dim or
             rope_dim % 2 != 0 or seq_len == 0)
@@ -27574,7 +27481,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// description does not serve.
     fn rmsNormQkvHeadsRopeOp(ctx: *anyopaque, r: *const ops.QkvHeadsNormRopeRequest) anyerror!?ops.LinearNoBiasTripleResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!self.frame_parallel_row_kernels or @import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion")) return null;
+        if (!self.frame_parallel_row_kernels) return null;
         if (!metal_runtime.qkvHeadsGeometrySupported(r.heads, r.kv_heads, r.head_dim, r.rope_dim)) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const q = denseDeviceF32(r.q) orelse return null;
@@ -36310,14 +36217,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const use_a4b_kv_direct_write = layer.moe != null and false;
         if (use_a4b_packed_qkv and !self.a4b_packed_qkv_reported) {
             std.debug.print(
-                "metal_a4b_packed_qkv: enabled=1 class=C off=ANTFLY_A4B_SCHEDULE_OFF:packed_qkv\n",
+                "metal_a4b_packed_qkv: enabled=1 class=C\n",
                 .{},
             );
             self.a4b_packed_qkv_reported = true;
         }
         if (use_a4b_kv_direct_write and !self.a4b_kv_direct_write_reported) {
             std.debug.print(
-                "metal_a4b_kv_direct_write: enabled=1 class=C off=ANTFLY_A4B_SCHEDULE_OFF:kv_direct_write\n",
+                "metal_a4b_kv_direct_write: enabled=1 class=C\n",
                 .{},
             );
             self.a4b_kv_direct_write_reported = true;
@@ -37916,7 +37823,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             fuse_a4b_token_embedding_scale;
         if (fuse_a4b_token_embedding_scale and !self.a4b_embed_scale_fuse_reported) {
             std.debug.print(
-                "metal_a4b_embed_scale_fuse: enabled=1 class=B off=ANTFLY_A4B_SCHEDULE_OFF:embed_scale_fuse\n",
+                "metal_a4b_embed_scale_fuse: enabled=1 class=B\n",
                 .{},
             );
             self.a4b_embed_scale_fuse_reported = true;
@@ -39473,10 +39380,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             var active = true;
             self.cancelDecoderRuntimeFrame(runtime, &active);
         }
-        if (residentExpertsFeatureEnabled(
-            self,
-            "resident_mapped_moe",
-        )) {
+        if (routedExpertsSharedFfn(self)) {
             const config = self.data.a4b_inference orelse return owns_frame;
             if (config.residency_mode == .resident and
                 @as(u16, config.expert_cache_slots) == config.geometry.expert_count)
@@ -52463,53 +52367,26 @@ test "metal_compute: primitive tanh saturates large finite inputs" {
     }
 }
 
-test "metal_compute: streamed A4B policy rejects implicit mapped residency" {
+test "metal_compute: A4B device routes serve both residencies" {
     const geometry = backend_contracts.qualified_a4b_geometries[0];
     const streamed = try backend_contracts.buildA4bInferenceConfig(.{
         .residency_mode = .streamed,
         .memory_budget_mb = 2048,
     }, geometry);
-    try std.testing.expect((try resolveA4bMappedMoeRoute(streamed, 0, false, false)) == null);
-    try std.testing.expect((try resolveA4bMappedMoeRoute(
-        streamed,
-        geometry.moe_layer_count - 1,
-        false,
-        false,
-    )) == null);
-    const layer0 = (try resolveA4bMappedMoeRoute(streamed, 0, true, false)) orelse
-        return error.TestUnexpectedResult;
-    try std.testing.expectEqual(A4bMappedMoeRoute.layer0, layer0);
-    try std.testing.expectEqual(
-        metal_runtime_mod.A4bMappedMoeResidencyPolicy.streamed,
-        layer0.residencyPolicy(),
-    );
-    try std.testing.expect(!a4bConfigAllowsPreparedResidentMoe(streamed));
-    try std.testing.expectError(
-        error.A4bMetalRouteUnavailable,
-        resolveA4bMappedMoeRoute(streamed, 0, false, true),
-    );
+    try std.testing.expect(a4bDeviceRoutesConfigured(streamed));
+    try std.testing.expect(a4bConfigAllowsPreparedMoe(streamed));
+    try std.testing.expectEqual(metal_runtime_mod.A4bMappedMoeResidencyPolicy.streamed, a4bMappedMoeResidencyPolicy(streamed));
 
     const resident = try backend_contracts.buildA4bInferenceConfig(.{
         .residency_mode = .resident,
         .memory_budget_mb = 16384,
     }, geometry);
-    try std.testing.expect(a4bConfigAllowsPreparedResidentMoe(resident));
-    try std.testing.expectEqual(
-        A4bMappedMoeRoute.resident,
-        (try resolveA4bMappedMoeRoute(resident, 1, false, true)).?,
-    );
-    try std.testing.expectEqual(
-        A4bMappedMoeRoute.layer0,
-        (try resolveA4bMappedMoeRoute(resident, 0, true, false)).?,
-    );
-    try std.testing.expect((try resolveA4bMappedMoeRoute(resident, 1, true, false)) == null);
+    try std.testing.expect(a4bDeviceRoutesConfigured(resident));
+    try std.testing.expectEqual(metal_runtime_mod.A4bMappedMoeResidencyPolicy.resident, a4bMappedMoeResidencyPolicy(resident));
 
     var unresolved = streamed;
     unresolved.residency_mode = .auto;
-    try std.testing.expectError(
-        error.A4bMetalRouteUnavailable,
-        resolveA4bMappedMoeRoute(unresolved, 0, false, false),
-    );
+    try std.testing.expect(!a4bDeviceRoutesConfigured(unresolved));
 }
 
 test "metal_compute: mapped A4B gate up fusion requires one packed descriptor" {
