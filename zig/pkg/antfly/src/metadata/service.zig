@@ -2055,6 +2055,23 @@ fn receiptHost(service: anytype) *raft_host.Host {
         service.raft.host.host;
 }
 
+const MetadataReceiptConfirmation = struct {
+    attempted: bool = false,
+
+    fn refresh(self: *@This(), service: anytype, request: api_operation.RequestContext, tracked: bool) !bool {
+        if (self.attempted or !tracked) return false;
+        try request.ensureActive();
+        self.attempted = true;
+        service.ensureLinearizableReadWithContext(request) catch {
+            // A later rejection cannot classify an earlier submission.
+            try request.ensureActive();
+            return false;
+        };
+        try request.ensureActive();
+        return true;
+    }
+};
+
 /// Receipt tracking and driver handoff are identical for in-process and
 /// HTTP proposal owners. Only the native lifecycle waits use platform time.
 /// Keep the caller's clock and cancellation active through every turn.
@@ -2087,7 +2104,8 @@ fn waitForAppliedReceipt(self: anytype, receipt: MetadataProposalReceipt, reques
         @min(local_deadline_ns, caller_deadline_ns)
     else
         local_deadline_ns;
-    while (platform_time.monotonicNs() < deadline_ns) {
+    var confirmation: MetadataReceiptConfirmation = .{};
+    while (true) {
         try request.ensureActive();
         // Capture both generations before observing Raft so neither an
         // apply notification nor a driver handoff can be lost between the
@@ -2128,6 +2146,16 @@ fn waitForAppliedReceipt(self: anytype, receipt: MetadataProposalReceipt, reques
             .unavailable => return error.MetadataMutationOutcomeUnknown,
             .pending => {},
         }
+        // The local wait can expire during a durable append. Keep the
+        // accepted term/index pinned, but hand off the progress driver
+        // before asking for a quorum barrier. Only the next exact receipt
+        // observation can confirm application, never the barrier itself.
+        if (platform_time.monotonicNs() >= deadline_ns) {
+            if (progress_driver_lease) |*lease| lease.deinit();
+            progress_driver_lease = null;
+            if (try confirmation.refresh(self, native, tracked_receipt)) continue;
+            break;
+        }
         if (self.proposal_progress_driver.managed_owned.load(.acquire)) {
             if (progress_driver_lease) |*lease| lease.deinit();
             progress_driver_lease = null;
@@ -2136,7 +2164,7 @@ fn waitForAppliedReceipt(self: anytype, receipt: MetadataProposalReceipt, reques
             progress_driver_lease = self.proposal_progress_driver.tryAcquire();
         }
         const now_ns = platform_time.monotonicNs();
-        if (now_ns >= deadline_ns) break;
+        if (now_ns >= deadline_ns) continue;
         const remaining_ns = deadline_ns - now_ns;
         if (progress_driver_lease != null) {
             try self.runRaftProgressOnly();
@@ -2169,6 +2197,49 @@ fn observeMetadataProposalApply(
     // applied identity within the existing caller deadline; role and current
     // term alone prove neither application nor replacement.
     return .pending;
+}
+
+test "metadata proposal receipt permits one quorum refresh within the original request" {
+    const Fixture = struct {
+        calls: usize = 0,
+        deadline: ?u64 = null,
+        unavailable: bool = false,
+
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.calls != 0;
+        }
+
+        fn ensureLinearizableReadWithContext(self: *@This(), request: api_operation.RequestContext) !void {
+            self.calls += 1;
+            self.deadline = request.deadline_ns;
+            if (self.unavailable) return error.NotLeader;
+        }
+    };
+    var fixture: Fixture = .{};
+    var confirmation: MetadataReceiptConfirmation = .{};
+    const context: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_s };
+    try std.testing.expect(!try confirmation.refresh(&fixture, context, false));
+    try std.testing.expectError(error.DeadlineExceeded, confirmation.refresh(&fixture, .{ .deadline_ns = 0 }, true));
+    try std.testing.expectEqual(0, fixture.calls);
+
+    try std.testing.expect(try confirmation.refresh(&fixture, context, true));
+    try std.testing.expectEqual(context.deadline_ns, fixture.deadline);
+    try std.testing.expect(!try confirmation.refresh(&fixture, context, true));
+    try std.testing.expectEqual(1, fixture.calls);
+
+    fixture.unavailable = true;
+    confirmation = .{};
+    try std.testing.expect(!try confirmation.refresh(&fixture, context, true));
+    try std.testing.expect(!try confirmation.refresh(&fixture, context, true));
+    try std.testing.expectEqual(2, fixture.calls);
+
+    fixture = .{};
+    confirmation = .{};
+    try std.testing.expectError(error.Canceled, confirmation.refresh(&fixture, .{
+        .cancellation = .{ .ptr = &fixture, .is_cancelled_fn = Fixture.canceled },
+    }, true));
+    try std.testing.expectEqual(1, fixture.calls);
 }
 
 test "metadata proposal receipt requires the accepted term at the applied index" {
