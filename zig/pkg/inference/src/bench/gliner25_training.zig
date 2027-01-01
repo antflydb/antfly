@@ -266,7 +266,7 @@ pub fn main(init: std.process.Init) !void {
     defer parsed.deinit();
     const config = parsed.value;
     if (trace_path != null and config.activation_profile != .retained_v1) return error.UnsupportedTraceActivationProfile;
-    if (config.execution != .resident_cuda or config.run.shuffle or config.run.batch_size > 8 or config.run.epochs > 2048 or config.run.scheduler != .constant or config.run.warmup_steps != 0 or config.gold_start != 1 or config.gold_end != 1) return error.UnsupportedBenchmarkConfig;
+    if (config.execution.backendKind() != .cuda or config.run.shuffle or config.run.batch_size > 8 or config.run.epochs > 2048 or config.run.scheduler != .constant or config.run.warmup_steps != 0 or config.gold_start != 1 or config.gold_end != 1) return error.UnsupportedBenchmarkConfig;
     const path = snapshot_path orelse return error.MissingArgument;
     if (!std.fs.path.isAbsolute(path)) return error.InvalidSnapshotPath;
     if (trace_path) |destination| if (!std.fs.path.isAbsolute(destination) or std.mem.eql(u8, path, destination)) return error.InvalidSnapshotPath;

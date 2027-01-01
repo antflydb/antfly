@@ -31148,10 +31148,15 @@ RSS of the hold 4.2 GB.
 ### Not done
 
 - The Qwen4-35B-A3B NVFP4 head end to end (64 conversations, batch 64, 100
-  steps, base 0f747c1fb5 against this head) was still queued on glowworm
-  behind the priority lane. Qwen4 needs a model root with `tokenizer.json`
-  at the top: the release keeps it in `tokenizer-compat/`, and the trainer
-  rejects symlinks outside the root (hard links work).
+  steps, base 0f747c1fb5 against this head) has no result yet. Qwen4 needs a
+  model root with `tokenizer.json` at the top: the release keeps it in
+  `tokenizer-compat/`, and the trainer rejects symlinks outside the root
+  (hard links work). The first capture then failed in 5 s with
+  `FileNotFound`: the run script created the feature-cache directory before
+  the first capture, and `qwen4_feature_store.Store.prepare` takes an
+  existing cache directory as a hit and reads its `manifest.json`. The
+  script no longer creates it; the capture and the timed arms were queued
+  again on glowworm (round 4).
 - Multi-rank data parallelism was not run (one GPU); the one-rank group
   exercises the entry and its capture.
 - The features and joint readouts record frames but none relaunched in the
@@ -31347,3 +31352,158 @@ of that build configuration, not native code. Not chased.
   first build was 261-262 against 259).
 - E2B short decode is at llama.cpp's (106.7-107.6 against 105.7); ~1k and ~3k
   are ahead of it.
+
+## Training on plans, S2: the seeded trainers on plans, 2027-01-01
+
+The seeded trainers (Decider adapters and readout, GLiNER 2.5 boundary
+training, Laya) keep parameters, tapes and optimizer state on the device and
+run three kinds of work there: the resident programs that interpret the
+differentiated graph (`resident_training_program.zig`, one
+`residentTrainingInstruction` per node), the recomputed stages
+(`recomputed_training.zig`), and the device transaction that accumulates,
+checks, clips and applies AdamW (`seeded_device_transaction.zig`). All of it
+called the backend directly.
+
+### What could not run on a plan and why
+
+- Every resident entry took the caller's `?InferenceExecutionControl`, a
+  struct of pointers, so the plan wrapper classified `residentTrainingInstruction`,
+  `residentTrainingPrimitive`, `residentTrainingNorm` and
+  `residentTrainingValidate` as unsupported and left them out of its vtable.
+- `residentTrainingPrimitive` takes a tagged union request (upload, adopt,
+  snapshot, reshape, gather, scatter) and the norm and validation entries take
+  slices of `{tensor, count}` records; neither shape was a plan operand.
+- `boundaryDownload` and the four host loss-gradient entries (GLiNER) write
+  host memory (`[]f32`, or a request holding one), which the plan also
+  rejected.
+- `seeded_training.Execution` had no planned form; about 40 call sites
+  tested `!= .native` to mean "device resident".
+
+### Change
+
+- Plan operands (`plan/compute.zig`), all generic:
+  - `.control`: a `?InferenceExecutionControl` parameter or request field. A
+    call that runs at once gets the caller's; a deferred call runs under the
+    wrapped backend's own, as every other deferred entry does (the caller's
+    may live on its stack).
+  - `.variant`: a const pointer to a tagged union whose payloads are request
+    structs; the active payload is hashed, stored and translated like a
+    request.
+  - `.records`: a const slice of structs of tensors and plain values; copied,
+    each tensor translated.
+  - `.host_out`: a mutable slice of plain values (a download destination) at
+    the top level or in a request; the call answers the host, so it runs at
+    once.
+  - A new trait behaviour, `host`, for the four loss-gradient entries
+    (device math over downloaded logits, no tensor operand): they run at once
+    on the wrapped backend, untranslated, like queries.
+  The five resident entries are now plan entries (ordinary, deferred; the
+  norm and validation are readbacks and end the segment).
+  `residentTrainingBeginBatch`/`EndBatch` run eagerly, so on Metal the
+  transaction's pending nodes still encode into its one command batch.
+- `Execution` gains `planned_cuda` and `planned_metal`, with `isResident()`
+  (every variant but `native`), `isPlanned()` and `matchesBackend(cb)` (the
+  backend's kind, and a `PlanCompute` exactly when planned). Every comparison
+  with `.native` became `isResident()`; every CUDA- or Metal-only decision
+  (cuBLAS reductions, fused AdamW, PyTorch parity profiles, QAT, NCCL) asks
+  `backendKind()`, so a planned CUDA job takes the same arithmetic as the
+  resident one. The optimizer fingerprint hashes the same words for both, so
+  checkpoints move between them.
+- The device transaction's NCCL average reads the wrapped tensors through
+  `PlanCompute.borrow` on a plan.
+- Decider: `decider_adapters.Planned` is a `PlanCompute` over the CUDA
+  backend (`adopt_foreign` for the frozen tail, unframed segments, no device
+  arena). A `Step` is the CUDA backend alone or with a plan; with a plan the
+  trainer, the seeded sessions and the transaction take its backend and each
+  batch is one forward. `trainAdapters` and the readout trainer
+  (`decider_training.run`) both take a `Step`. Their default stays the direct
+  route: the planned step is bit-identical end to end but slower by its plan
+  bookkeeping (below), so the direct route is not deleted yet.
+- GLiNER 2.5: the boundary training owner wraps its device backend in a plan
+  for `planned_cuda`/`planned_metal`, and `Trainer.next` runs each step as one
+  forward. Jobs choose it in their `execution` field; `resident_*` stays the
+  documented choice until the planned step is timed.
+- A plan now drops the guide a forward followed when the forward ends or is
+  abandoned. `end` stores the forward's trace in place of the guide when the
+  two differ, and a call made between forwards (the trainer reading its
+  state back for a checkpoint) then read the freed guide. This crashed the
+  first GLiNER planned run in `expectSameState`; test "plan compute calls
+  between forwards follow no guide".
+- `install-train-decider` builds the Decider trainer alone (timing builds);
+  `install-test-decider-adapters-cuda` the adapter parity test.
+- The Decider arithmetic did not move: the planned transaction issues the same
+  `trainingAdamWManyF32` with the `pytorch_fused` profile (FP64 learning rate
+  and bias corrections) as the resident one. The device-stepped AdamW of S1
+  (F32 `powf` corrections) is not used by the seeded trainers, so no
+  tolerance against PyTorch was needed; moving them onto it, with
+  `CudaCompute`-owned training modules, is what frames of a whole step need
+  (below).
+
+### Verification
+
+All planned arms below are the same backend entries, in the same order,
+recorded by a `PlanCompute` (plan) against the entries issued on the backend
+directly (non-plan, `resident_*`). Both arms start from the same state.
+
+| Check | Backend | Path | Result |
+|---|---|---|---|
+| `decider-adapters-cuda-tests`: 12 adapter updates over alternating batches of 4 and 3 rows (hidden 16, intermediate 32, rank 4, learning rate 0.01) | CUDA (glowworm GB10, Debug) | plan vs direct | every step loss and every adapter weight bit-identical; 12 forwards, 2,712 nodes, 457 eager calls, no unsupported entry |
+| `boundary native trainer CUDA ...` (3 tests: materialized and replay attention, layer recomputation, fused boundary attention; full and heads jobs): each job run again planned after the resident run | CUDA | plan vs direct | 3 passed: every loss term total, the final weights, accumulators, both moments, step counts and the state fingerprint bit-identical (`expectSameState`) |
+| `boundary native trainer resident Metal ...` (5 tests: tiny, ModernBERT, ModernBERT fused attention, replay attention, regional recomputation), same planned rerun | Metal (stinkbug M4 Max) | plan vs direct | 5 passed, bit-identical as above (7 selected, 7 passed) |
+| Decider readout end to end: pplx-decider-flash-v1.2, 48 synthetic states (96 decisions), 3 epochs, batch 8 (36 updates), two repetitions | CUDA, ReleaseFast `train-decider` | base 1d870da8da (direct) vs head (planned) | `readout.safetensors` sha256 identical (c80d8240...), all 36 step NLLs and the final train NLL (1.52100) identical in both repetitions |
+
+Timing, the same end-to-end run (glowworm, one exclusive GPU hold, quiet GPU
+before each arm; `decider_training_timing` brackets the 36 updates with a
+device synchronization):
+
+| Decider readout, 36 updates | base, direct (non-plan) | head, planned (plan) |
+|---|---|---|
+| update loop | 6.79 / 6.22 ms | 8.95 / 9.18 ms |
+| feature extraction | 3,225 / 3,231 ms | 3,229 / 3,288 ms |
+| process wall | 5.18 / 5.14 s | 5.19 / 5.31 s |
+
+The planned update costs about 70 us more (0.18 to 0.25 ms). A readout update
+is a few tiny device calls (an upload, one product, the logits readback, the
+cotangent upload, one contraction and the transaction's checks and AdamW), so
+the plan's per-call bookkeeping (signatures, the segment arena, foreign
+operand lookups, one executor pass per host readback) is of the same size as
+the work. This is why neither trainer defaults to the plan yet.
+
+The LoRA arm of the same run failed in both base and head before training,
+with `PlanDiverged` from the frozen backbone's feature forward
+(`decider-readout` plan key with `last_ffn_input`, `runPlannedDecoder`); it
+is an inference-plan failure, present on base, and was not investigated.
+
+| Check | Result |
+|---|---|
+| `plan-tests` (CUDA) | 145 passed, 28 skipped, 0 failed |
+| `frozen-head-training-tests` (CUDA) | 30 passed, 1 skipped (opt-in timing) |
+| `inkling2-backward-readout-tests` on the Inkling 2 Mini checkpoint (CUDA) | 20 passed, peak RSS 19.5 GB |
+| Full CUDA test binary, filters `QAT`, `CUDA LoRA checkpoint`, `lora state`, `seeded`, `resident training`, `training AdamW`, `plan compute`, `gliner2`, `boundary training`, `Decider` | 411 passed, 33 skipped, 1 failed: "Decider CUDA shared projection staging matches independent projections" (the inference projection kernel, `ops/cuda/families/qwen35/decider/compute.zig`; no plan, not touched here, not checked on base) |
+| "plan compute calls between forwards follow no guide", "plan compute represents the training optimizer entries" (now also the resident, download and loss-gradient entries) | pass |
+| Metal filters `plan compute runs a`, `plan compute represents the training`, `plan compute calls between`, `resident training`, `training AdamW`, `seeded`, `laya` (stinkbug, `-Dtest-architectures=gliner`) | 188 passed, 36 skipped (CUDA-only) |
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true` | Linux pass; the macOS Metal test binary built |
+| `scripts/check_pruned_builds.sh --jobs 2` | 68 builds, 0 failed |
+
+### Not done
+
+- The planned step is not the default anywhere and the direct resident
+  route is not deleted: the plan's per-call cost has to come down first (or
+  the step has to relaunch as frames). Frames need the seeded step free of
+  host data mid-step: the logits readback and cotangent upload (Decider,
+  GLiNER), and the transaction's validation and norm readbacks, which the
+  S1 device-stepped AdamW (gate kernel, sticky status) would replace. That
+  kernel launches modules the frozen trainer binds; the seeded trainers need
+  `CudaCompute`-owned training modules for it, and Decider's PyTorch-fused
+  profile (FP64 bias corrections) would need either an FP64 gate or a
+  reference-validated tolerance against the F32 `powf` corrections.
+- GLiNER 2.5 planned was not timed (CUDA or Metal), so jobs keep
+  `resident_*`.
+- Laya is not planned: its step runs the generic interpreter under Metal
+  decoder frames (`decoderRuntimeBeginFrame`), which a plan hides; unframed
+  on a plan it would dispatch each node on its own. It needs plan frames on
+  Metal over the interpreter and resident entries that accept the plan's
+  frame (they reject an external command frame today).
+- `recomputed_training` runs planned only inside GLiNER's layer
+  recomputation (covered above); it has no other caller.
+- M1 (Qwen4/Gemma 4 heads from planned features) was not started.

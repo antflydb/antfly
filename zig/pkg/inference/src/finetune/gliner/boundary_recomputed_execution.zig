@@ -224,7 +224,7 @@ fn prepare(a: Allocator, built: *const graph.Built, execution: seeded.Execution,
     }
     estimate.parameters = unique;
     estimate.borrowed_gradient_bytes = try add(estimate.head_gradient_bytes, estimate.encoder_gradient_bytes);
-    if (execution == .native) {
+    if (!execution.isResident()) {
         estimate.native_lease_copy_bytes = estimate.result_tensor_bytes - estimate.shared_sum_bytes;
         estimate.native_operand_scratch_bytes = try mul(largest_shared, 2);
     }
@@ -279,7 +279,7 @@ pub fn merge(a: Allocator, backend: *const ops.ComputeBackend, built: *const gra
     try cb.checkExecutionControl();
     switch (execution) {
         .native => if (cb.kind() != .native or cb.vtable.reshapeOp == null) return error.UnsupportedSeededTrainingBackend,
-        .resident_metal, .resident_cuda => if (cb.kind() != execution.backendKind() or cb.vtable.residentTrainingInstruction == null) return error.UnsupportedSeededTrainingBackend,
+        .resident_metal, .resident_cuda, .planned_metal, .planned_cuda => if (!execution.matchesBackend(&cb) or cb.vtable.residentTrainingInstruction == null) return error.UnsupportedSeededTrainingBackend,
     }
     var prepared = try prepare(a, built, execution, primitive, combined);
     defer prepared.deinit();
@@ -320,11 +320,11 @@ pub fn merge(a: Allocator, backend: *const ops.ComputeBackend, built: *const gra
         const incoming = route.head_tensor orelse route.encoder_tensor.?;
         const output = if (route.head_tensor != null and route.encoder_tensor != null) sum: {
             const instruction = ops.resident_program.Instruction{ .op = .add, .output = route.shape, .inputs = .{ route.shape, route.shape, .{}, .{} }, .num_inputs = 2 };
-            break :sum if (execution != .native)
+            break :sum if (execution.isResident())
                 try cb.residentTrainingInstruction(&instruction, &.{ route.head_tensor.?, route.encoder_tensor.? }, .{ .primitive = primitive })
             else
                 try cb.add(route.head_tensor.?, route.encoder_tensor.?);
-        } else if (execution != .native)
+        } else if (execution.isResident())
             try resident.lease(&cb, incoming, route.shape, .{ .program = .{ .instruction = .{ .primitive = primitive } } })
         else
             try cb.primReshape(incoming, route.shape.dims[0..route.shape.rank_]);

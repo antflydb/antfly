@@ -249,7 +249,7 @@ pub fn fit(a: Allocator, source: Source, teacher: distillation.Teacher, options:
     defer if (native_compute) |*value| value.deinit();
     var metal_compute: ?backend_mod.ScratchMetal = null;
     defer if (metal_compute) |*value| value.deinit();
-    const cb = if (source.execution == .resident_metal) blk: {
+    const cb = if (source.execution.backendKind() == .metal) blk: {
         metal_compute = try backend_mod.ScratchMetal.init(a);
         break :blk metal_compute.?.computeBackend();
     } else blk: {
