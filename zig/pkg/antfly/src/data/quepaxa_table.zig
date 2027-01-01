@@ -561,8 +561,8 @@ pub const TableHost = struct {
         // may have checkpointed the choice in the meantime. Probe
         // once without waiting for the replica lock or advancing the log.
         fn completedResult(self: RowAttempt, peer: anytype, sink: anytype, index: u64, proposal: StatementProposal, bytes: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
-            if (self.dispatch != .submitted or proposal != .fresh) return null;
-            const result = peer.tryCommandResult(index, proposal.fresh, bytes, sink) catch return null;
+            if (self.dispatch != .submitted or proposal != .anonymous) return null;
+            const result = peer.trySlotBoundCommandResult(index, proposal.anonymous, bytes, sink) catch return null;
             if (result.applied_index != index) return null;
             return result;
         }
@@ -3278,7 +3278,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const bytes = try commands.encode(alloc, target, .{ .close = through }, null);
                 defer alloc.free(bytes);
                 if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
-                return try self.chooseStatement(alloc, read, null, target, quorum, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random);
+                return try self.chooseStatement(alloc, read, null, target, quorum, prefix, .{ .slot = random.int(u64) }, bytes, random);
             }
             const write = &action.mutation;
             const identity = write.client;
@@ -3359,7 +3359,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .id = if (identity) |key| switch (key) {
                     .command => |durable| .{ .identified = durable.submission },
                     .windowed => |window| .{ .windowed = window.key },
-                } else .{ .fresh = random.int(u128) | 1 },
+                } else .{ .anonymous = random.int(u64) },
             };
             defer port.deinit();
             const execution_key: commands.MutationAttempt.Key = if (identity) |original| switch (original) {
@@ -3424,9 +3424,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try command.requireLiveExecution(@intCast(@max(1, @divFloor(std.Io.Clock.real.now(self.peer.io).nanoseconds, std.time.ns_per_ms))));
                 break :chosen switch (proposal) {
                     inline else => |id, kind| proposal_wait.runTracked(StatementProposal.phase(kind), switch (kind) {
-                        .slot => Peer.chooseSlotBoundAtPrefixUntil,
+                        .slot, .anonymous => Peer.chooseSlotBoundAtPrefixUntil,
                         .windowed => Peer.chooseWindowedAtPrefixUntil,
-                        .identified, .fresh => Peer.chooseAtPrefixUntil,
+                        .identified => Peer.chooseAtPrefixUntil,
                     }, .{
                         self.peer, prefix, if (kind == .identified) id.id else id, bytes, random, self.max_rounds, quorum.clock.deadline_ns,
                     }, &dispatched),
@@ -3469,8 +3469,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     return unknownWriteOutcome(group, index, .apply, interrupted);
                 };
                 break (switch (proposal) {
-                    .slot => |id| self.peer.slotBoundCommandResult(index, id, bytes, self.sink),
-                    .fresh => |id| self.peer.commandResult(index, id, bytes, self.sink),
+                    .slot, .anonymous => |nonce| self.peer.slotBoundCommandResult(index, nonce, bytes, self.sink),
                     .identified => |key| self.peer.commandResult(index, key.id, bytes, self.sink),
                     .windowed => |key| self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), self.sink),
                 }) catch |err| switch (err) {
@@ -5044,7 +5043,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .physical = physical,
                 }, request, null, null);
                 defer a.free(bytes);
-                _ = self.chooseStatement(a, &read, &req, proposal, quorum, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random) catch |err| switch (err) {
+                _ = self.chooseStatement(a, &read, &req, proposal, quorum, prefix, .{ .slot = random.int(u64) }, bytes, random) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
@@ -7465,7 +7464,7 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
         failure: ?anyerror = null,
         receipt: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 298 },
 
-        fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.receipt) {
+        fn trySlotBoundCommandResult(self: *@This(), index: u64, id: u64, bytes: []const u8, _: void) !@TypeOf(self.receipt) {
             self.calls += 1;
             if (self.failure) |err| return err;
             if (index != 298 or id != 73 or !std.mem.eql(u8, bytes, "increments")) return error.WrongApplicationResult;
@@ -7475,7 +7474,7 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
     var peer: Fixture = .{};
     var effects = false;
     var row: TableHost.RowAttempt = .{ .shared_effects = &effects };
-    const proposal: StatementProposal = .{ .fresh = 73 };
+    const proposal: StatementProposal = .{ .anonymous = 73 };
     try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
     row.noteSubmission();
     try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .slot = 73 }, "increments") == null);
@@ -7484,7 +7483,7 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
     try std.testing.expectEqual(298, try confirmed.requireSuccess());
     try std.testing.expectEqual(1, peer.calls);
     try std.testing.expect(row.completedResult(&peer, {}, 299, proposal, "increments") == null);
-    try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .fresh = 74 }, "increments") == null);
+    try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .anonymous = 74 }, "increments") == null);
     try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "changed") == null);
     peer.receipt.applied_index = 299;
     try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
@@ -7506,6 +7505,7 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
         released: std.Io.Event = .unset,
         proposals: usize = 0,
         calls: usize = 0,
+        slot_probes: usize = 0,
         failure: ?anyerror = null,
         result: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 19 },
 
@@ -7528,6 +7528,11 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
             return self.result;
         }
 
+        fn trySlotBoundCommandResult(self: *@This(), index: u64, nonce: u64, bytes: []const u8, sink: void) !@TypeOf(self.result) {
+            self.slot_probes += 1;
+            return self.tryCommandResult(index, nonce, bytes, sink);
+        }
+
         fn tryWindowedCommandResult(self: *@This(), index: u64, key: WindowedKey, bytes: []const u8, sink: void) !@TypeOf(self.result) {
             try key.requireScope(8, @as([32]u8, @splat(1)));
             return self.tryCommandResult(index, key.request, bytes, sink);
@@ -7536,7 +7541,7 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
     const t = std.testing;
     var peer: Fixture = .{};
     const lost = error.RaftBatchWriteOutcomeUnknown;
-    const anonymous: StatementProposal = .{ .fresh = 27 };
+    const anonymous: StatementProposal = .{ .anonymous = 27 };
     var effects = false;
     var row: TableHost.RowAttempt = .{ .shared_effects = &effects };
     try t.expectError(error.PreDispatchDecisionAdmissionUnavailable, anonymous.afterSubmission(&peer, {}, &row, 18, "increment", false, error.PreDispatchDecisionAdmissionUnavailable));
@@ -7561,6 +7566,7 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
     try t.expect(effects);
     try t.expectEqual(.submitted, row.dispatch);
     try t.expectEqual(1, peer.calls);
+    try t.expectEqual(1, peer.slot_probes);
 
     const receipt: types.mutation_admission.Submission = .{ .id = 27, .intent = .rows };
     const keyed: StatementProposal = .{ .identified = &receipt };
@@ -7588,6 +7594,7 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
         }
         peer.failure = null;
     }
+    try t.expectEqual(1, peer.slot_probes);
     // The mutation caller owns completion of the public receipt.
     try t.expect(receipt.result == null);
     const complete: types.mutation_admission.Submission = .{ .id = 27, .intent = .rows, .result = .ordinary_applied };
@@ -8104,7 +8111,7 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
     try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, locked.submit(.single_attempt_row, &dispatched));
     try std.testing.expect(!dispatched);
     var fresh: Fixture = .{ .reply = error.ProposalNotStarted };
-    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, fresh.submit(StatementProposal.phase(.fresh), &dispatched));
+    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, fresh.submit(StatementProposal.phase(.anonymous), &dispatched));
     try std.testing.expect(!dispatched);
     var uncertain: Fixture = .{ .reply = error.Canceled };
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, uncertain.submit(.single_attempt_row, &dispatched));
@@ -8152,7 +8159,9 @@ fn unknownWriteOutcome(group: u64, slot: u64, phase: UnknownWritePhase, err: any
 // Only a supplied request ID may have been chosen on a previous invocation.
 const StatementProposal = union(enum) {
     slot: u64,
-    fresh: u128,
+    // Anonymous mutations and controls both execute at a single slot.
+    // Only the former may resolve an interrupted queued row submission.
+    anonymous: u64,
     windowed: WindowedKey,
     identified: *const types.mutation_admission.Submission,
 
@@ -8160,7 +8169,7 @@ const StatementProposal = union(enum) {
         return switch (self) {
             .identified => |key| key.intent,
             .windowed => .rows,
-            .slot, .fresh => null,
+            .slot, .anonymous => null,
         };
     }
 
@@ -8220,7 +8229,7 @@ const StatementProposal = union(enum) {
                 break :blk peer.tryCommandResult(index, request.id, bytes, sink) catch return null;
             },
             .windowed => |key| peer.tryWindowedCommandResult(index, key, bytes, sink) catch return null,
-            .fresh, .slot => return null,
+            .anonymous, .slot => return null,
         };
         if (result.applied_index != index) return null;
         return result;

@@ -473,6 +473,14 @@ slot-bound command. The command digest includes the position and an invocation
 nonce, so independent identical batches remain distinct. Voters reject the same
 scoped command in another slot and compaction preserves its original position
 and outcome without adding a reusable request key to the lookup index.
+
+The same rule covers physical and logical closes on a statement timeline,
+mutations without a client identity on that timeline and internal maintenance
+of installed policies. Closing an idle timeline advances the durable prefix
+without issuing a new retry key. The log retains the evidence needed to
+verify a specific position. This bounds the lookup cost for these operations
+but does not impose an expiry on caller-provided keys.
+
 Identified API requests continue to use their durable logical keys. The
 public batch key is scoped to the authenticated principal and shard group.
 For that group and catalog incarnation, a retry of the original batch

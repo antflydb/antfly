@@ -7080,6 +7080,12 @@ const QuePaxaWorkHandoff = struct {
             stale = installed;
             stale.proof.quepaxa.?.prefix[0] ^= 1;
             try std.testing.expectError(error.PrefixChanged, successor.submitStatement(client_read, stale, action));
+            const receipt_voter = voters[1].replica;
+            const prior_requests = count: {
+                try receipt_voter.peer.mutex.lock(io);
+                defer receipt_voter.peer.mutex.unlock(io);
+                break :count receipt_voter.log.indexedRequestCount();
+            };
             const written = try successor.submitStatement(client_read, installed, action);
             try std.testing.expectEqual(installed.proof.applied_index + 1, written);
             try first_order.requireRows();
@@ -7193,6 +7199,23 @@ const QuePaxaWorkHandoff = struct {
                     try server.closeStatementRangeForTest(binding.table_id, binding.table, group, next_second);
                     try std.testing.expectEqual(@as(u32, @intCast(count)), network.read_probes.load(.acquire));
                     try std.testing.expectEqual(closed + 3, try voter.replica.appliedIndex());
+                }
+            }
+            // A busy timeline can close continuously without client traffic.
+            // Neither closes nor anonymous writes may create durable lookup
+            // keys. Both client identities still have to survive every close.
+            {
+                try receipt_voter.peer.mutex.lock(io);
+                defer receipt_voter.peer.mutex.unlock(io);
+                const log = &receipt_voter.log;
+                const first = (try log.committedRequest(first_order.id)) orelse return error.MissingFirstReceipt;
+                const second = (try log.committedRequest(4552)) orelse return error.MissingSecondReceipt;
+                try std.testing.expectEqual(written, first.index);
+                try std.testing.expectEqual(closed + 2, second.index);
+                try std.testing.expectEqual(prior_requests + 2, log.indexedRequestCount());
+                for ([_]u64{ physical, closed, closed + 1, closed + 3 }) |index| {
+                    const decision = try log.committedPosition(index);
+                    try std.testing.expect(try log.matchesCommittedSlotBound(index, decision.value));
                 }
             }
             const idle = try successor.observeStatement(request);
