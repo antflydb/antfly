@@ -103,6 +103,55 @@ not a separate `-Dstrip=true` compilation qualification. No release or functiona
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
 
+### Stripped remote Debug memory
+
+To reduce peak compiler memory on native Apple Silicon or baseline x86_64
+GNU/Linux, separate Zig semantic analysis from LLVM machine-code emission
+for the API kernel and storage adapter. This uses the existing bitcode
+pipeline. The final archives keep their link interfaces and native inputs.
+Single-pass compilation remains the default because staging adds serial work.
+
+Run from `zig/` with the pinned Zig 0.17.0 compiler. Omit
+`-Dstage-remote-debug=true` for the control. On Linux add
+`-Dtarget=x86_64-linux-gnu -Dcpu=baseline -Dsystem-blas=false`.
+
+```sh
+bash ../scripts/diagnose-zig-build-memory.sh --command --no-stack-sample \
+  --label staged --interval 0.3 -- \
+  python3 tools/run_bounded_zig_build.py -- build runtime-unit-storage-adapter \
+    runtime-unit-api_kernel runtime-unit-serverless -j1 -Dstrip=true \
+    -Dlocal-inference=false -Doptimize=debug -Dstage-remote-debug=true --summary all
+```
+
+The **Profile Zig compile costs** workflow exposes `remote-units` for Debug
+or Fast and `remote-units-staged` for Debug. Select strip and the native
+GNU target. Both builds use one job and omit the server link. The sampler
+combines the Zig driver and its Clang backend only for the same bitcode
+input in the same poll. Compare the larger of the frontend and combined
+backend peaks and sum their durations. Shared pages can count twice in RSS.
+
+On Apple Silicon, sequential builds of the same sources sampled every 0.3 s
+gave 9.13 → 7.67 GiB for API and 9.39 → 7.83 GiB for storage. Serial spans
+were 76 → 80 s and 75 → 82 s. The two main Mach-O objects had identical
+contents up to their symbol tables, including machine code and relocations.
+Only private anonymous symbol names differed after resolving string offsets.
+The staged archives add 616 and 608 bytes including an empty root object.
+
+The [Linux control](https://github.com/antflydb/antfly/actions/runs/53058209103)
+and [staged run](https://github.com/antflydb/antfly/actions/runs/53059921373)
+measured API at 8.40 → 6.96 GiB and storage at 9.95 → 7.44 GiB.
+Sampled serial spans were 313 → 387 s and 320 → 369 s respectively.
+The unchanged serverless unit took 95 → 119 s on the two runners, so the
+wall-time comparison includes host differences.
+
+Collect timing separately with `scripts/collect_zig_time_report.py`. It
+sets `ANTFLY_ZIG_TIME_REPORT=1` on the instrumented subprocess because
+Zig 0.17 does not forward the Maker flag to the build configurer.
+Per-declaration timing increases RSS. Timed builds use separate observations
+where available and never supply the ordinary compiler peaks.
+
+### Unstripped Linux Debug
+
 On baseline x86_64 GNU/Linux with CX16, the unstripped Debug API and the
 production physical storage engine and server adapter each emit LLVM bitcode
 and then package machine code and native C inputs in a second process. The

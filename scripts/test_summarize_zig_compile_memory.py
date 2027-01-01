@@ -64,6 +64,22 @@ class SummaryTests(unittest.TestCase):
         self.assertTrue(report["aggregate_is_same_poll"])
         self.assertFalse(report["qualification"])
 
+    def test_staged_driver_uses_same_poll_backend_only(self):
+        driver = "zig build-lib o/one.bc --name antfly-runtime-api_kernel"
+        report = summarize(
+            "header\n"
+            f"now\t1\t10\t10\t0\t{driver}\t0\n"
+            f"now\t1\t10\t3\t0\t{driver}\t1\n"
+            "now\t1\t11\t9\t0\tzig clang o/one.bc\t1\n"
+            "now\t1\t12\t20\t0\tzig clang o/two.bc\t1\n"
+        )
+        unit = report["units"]["api_kernel"]
+        self.assertEqual(report["reservation_headroom_percent"], 20)
+        self.assertEqual(unit["peak_rss_bytes"], 10 * 1024)
+        self.assertEqual(unit["peak_with_backend_bytes"], 12 * 1024)
+        self.assertEqual(unit["minimum_reservation_bytes"], 14848)
+        self.assertEqual(report["sampled_compiler_aggregate_peak_bytes"], 32 * 1024)
+
     def test_first_peak_and_aligned_claim(self):
         report = summarize("header\n" + "".join(
             f"now\t{sec}\t10\t{rss}\t1\tzig build-lib --name antfly-runtime-cli\t{sec}\n"

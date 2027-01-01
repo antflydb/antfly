@@ -327,6 +327,9 @@ def main():
         [*command, "--time-report", "--webui=127.0.0.1:0", "--summary", "all"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        # Zig 0.17 parses --time-report in Maker but does not propagate it to
+        # the build configurer. Keep diagnostic memory costs off normal jobs.
+        env={**os.environ, "ANTFLY_ZIG_TIME_REPORT": "1"},
         start_new_session=True,
     )
     connection = None

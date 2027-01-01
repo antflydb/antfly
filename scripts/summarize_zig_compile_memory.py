@@ -76,12 +76,46 @@ def expand_response_files(command, response_dir=None, cache=None, capture_dir=No
     return shlex.join(expand(shlex.split(command)))
 
 
+def include_staged_backends(compilations, samples):
+    """Count a bitcode backend with its driver only during overlapping polls."""
+    inputs = {}
+    for pid, row in compilations.items():
+        if row["kind"] not in ("clang", "build-lib"):
+            continue
+        paths = [arg for arg in shlex.split(row["command"]) if arg.endswith(".bc")]
+        if len(paths) == 1:
+            inputs[pid] = paths[0]
+    if not inputs:
+        return
+    for poll in samples.values():
+        drivers = {}
+        backends = {}
+        for pid, rss in poll.items():
+            path = inputs.get(pid)
+            if path is None:
+                continue
+            if compilations[pid]["kind"] == "build-lib":
+                drivers.setdefault(path, []).append(pid)
+            else:
+                backends[path] = backends.get(path, 0) + rss
+        for path, rss in backends.items():
+            matches = drivers.get(path, [])
+            if len(matches) == 1:
+                pid = matches[0]
+                row = compilations[pid]
+                row["peak_with_backend_bytes"] = max(
+                    row.get("peak_with_backend_bytes", row["peak_rss_bytes"]),
+                    poll[pid] + rss,
+                )
+
+
 def summarize(text, response_dir=None, capture_dir=None):
     units = {}
     compilations = {}
     samples = {}
     precise_samples = True
     response_cache = {}
+    unit_by_pid = {}
     for line in text.splitlines()[1:]:
         fields = line.split("\t")
         if len(fields) not in (6, 7):
@@ -153,11 +187,21 @@ def summarize(text, response_dir=None, capture_dir=None):
                 else match[1].removeprefix("antfly-").replace("-", "_")
             )
         )
+        unit_by_pid[pid] = unit
         row = units.setdefault(unit, {"peak_rss_bytes": 0, "command": command})
         if size > row["peak_rss_bytes"]:
             row.update(peak_rss_bytes=size, command=command)
+    if precise_samples:
+        include_staged_backends(compilations, samples)
+        for pid, unit in unit_by_pid.items():
+            peak = compilations.get(pid, {}).get("peak_with_backend_bytes")
+            if peak is not None:
+                row = units[unit]
+                row["peak_with_backend_bytes"] = max(
+                    row.get("peak_with_backend_bytes", row["peak_rss_bytes"]), peak
+                )
     for row in units.values():
-        claim = reservation(row["peak_rss_bytes"])
+        claim = reservation(row.get("peak_with_backend_bytes", row["peak_rss_bytes"]))
         row["minimum_reservation_bytes"] = claim
         row["minimum_reservation_gib"] = (claim + GIB - 1) // GIB
     return {
@@ -170,7 +214,7 @@ def summarize(text, response_dir=None, capture_dir=None):
             (sum(p.values()) for p in samples.values()), default=0
         ),
         "aggregate_is_same_poll": precise_samples,
-        "reservation_headroom_percent": 25,
+        "reservation_headroom_percent": 20,
         "qualification": False,
     }
 

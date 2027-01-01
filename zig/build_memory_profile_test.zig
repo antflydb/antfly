@@ -117,6 +117,12 @@ fn expectReservation(profile: Remote, name: []const u8, mode: std.lang.Optimize,
 
 test "stripped server compilers reserve twenty percent rounded to scheduler units" {
     try expectReservation(.darwin_debug, "antfly-runtime-api_kernel", .debug, 11_895_603_200);
+    try expectReservation(.darwin_debug, "antfly-runtime-api_kernel-bc", .debug, 6_318_620_672);
+    try expectReservation(.darwin_debug, "antfly-storage-kernel-bc", .debug, 6_684_786_688);
+    try expectReservation(.darwin_debug, "antfly-runtime-api_kernel-codegen", .debug, 8_252_112_896);
+    try expectReservation(.darwin_debug, "antfly-storage-kernel-codegen", .debug, 8_414_674_944);
+    try std.testing.expect(Remote.darwin_debug.compilerReservation("antfly-runtime-api_kernel-bc", .debug, true).? > Remote.darwin_debug.reservation("antfly-runtime-api_kernel-bc", .debug).?);
+    try std.testing.expect(Remote.darwin_fast.reservation("antfly-runtime-api_kernel-bc", .fast) == null);
     try expectReservation(.darwin_debug, "antfly-storage-engine", .debug, 11_000_000_000);
     try expectReservation(.darwin_debug, "antfly-unicode-slug-tables", .debug, 117_000_000);
     try expectReservation(.darwin_fast, "antfly-unicode-slug-tables", .fast, 115_000_000);
@@ -133,6 +139,10 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.darwin_fast, "antfly-native-executable-runtime", .fast, 228_212_736);
     try expectReservation(.darwin_fast, "antfly-runtime-local_query", .fast, 145_000_000);
     try expectReservation(.darwin_fast, "antfly", .fast, 1_871_790_080);
+    try expectReservation(.linux_debug, "antfly-runtime-api_kernel-bc", .debug, 6_038_634_496);
+    try expectReservation(.linux_debug, "antfly-storage-kernel-bc", .debug, 7_393_394_688);
+    try expectReservation(.linux_debug, "antfly-runtime-api_kernel-codegen", .debug, 7_474_970_624);
+    try expectReservation(.linux_debug, "antfly-storage-kernel-codegen", .debug, 7_991_926_784);
     try expectReservation(.linux_debug, "antfly-runtime-local_query", .debug, 187_000_000);
     try expectReservation(.linux_debug, "antfly-runtime-cli", .debug, 3_000_000_000);
     try expectReservation(.linux_debug, "antfly-storage-kernel", .debug, 13_000_000_000);

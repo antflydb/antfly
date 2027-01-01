@@ -45,6 +45,8 @@ pub const StrippedRemote = enum {
     const Measurement = struct {
         name: []const u8,
         darwin_debug: ?u64 = null,
+        darwin_debug_timed: ?u64 = null,
+        linux_debug_timed: ?u64 = null,
         linux_debug: ?u64 = null,
         darwin_fast: ?u64 = null,
         linux_fast: ?u64 = null,
@@ -57,17 +59,22 @@ pub const StrippedRemote = enum {
         // Native arm64 macOS, Zig 0.17, stripped fast, no local inference.
         // The compiler reported this exact peak on a4179b8098.
         .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_020_006_400 },
-        .{ .name = "antfly-storage-kernel", .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040 },
+        .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040 },
+        // Opt-in staging. Backend peaks include the concurrent Clang child.
+        .{ .name = "antfly-runtime-api_kernel-bc", .linux_debug = 6_038_634_496, .darwin_debug = 6_318_620_672, .darwin_debug_timed = 10 * GB },
+        .{ .name = "antfly-storage-kernel-bc", .linux_debug = 7_393_394_688, .darwin_debug = 6_684_786_688, .darwin_debug_timed = 9_647_112_192 },
+        .{ .name = "antfly-runtime-api_kernel-codegen", .linux_debug = 7_474_970_624, .darwin_debug = 8_252_112_896 },
+        .{ .name = "antfly-storage-kernel-codegen", .linux_debug = 7_991_926_784, .darwin_debug = 8_414_674_944 },
         .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
         .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },
-        .{ .name = "antfly-runtime-serverless", .darwin_debug = 4_730_421_248, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
+        .{ .name = "antfly-runtime-serverless", .darwin_debug_timed = 6_541_869_056, .darwin_debug = 4_730_421_248, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
         .{ .name = "antfly-runtime-cli", .darwin_debug = 2_443_919_360, .linux_debug = 3 * GB, .darwin_fast = 3_580_870_656 },
         .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
         .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_322_975_232, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
-        .{ .name = "antfly-storage-ordinals", .darwin_debug = 140 * MB, .linux_debug = 160 * MB, .darwin_fast = 121 * MB, .linux_fast = 137 * MB },
-        .{ .name = "antfly-unicode-slug-tables", .darwin_debug = 117 * MB, .darwin_fast = 115 * MB },
-        .{ .name = "antfly-runtime-tables", .darwin_debug = 231 * MB, .darwin_fast = 242 * MB },
-        .{ .name = "antfly-pdf-font-assets", .darwin_debug = 170 * MB, .linux_debug = 182 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
+        .{ .name = "antfly-storage-ordinals", .linux_debug_timed = 305_950_720, .darwin_debug_timed = 306_200_576, .darwin_debug = 140 * MB, .linux_debug = 160 * MB, .darwin_fast = 121 * MB, .linux_fast = 137 * MB },
+        .{ .name = "antfly-unicode-slug-tables", .linux_debug_timed = 285_327_360, .darwin_debug_timed = 292_405_248, .darwin_debug = 117 * MB, .darwin_fast = 115 * MB },
+        .{ .name = "antfly-runtime-tables", .linux_debug_timed = 386_269_184, .darwin_debug_timed = 413_204_480, .darwin_debug = 231 * MB, .darwin_fast = 242 * MB },
+        .{ .name = "antfly-pdf-font-assets", .linux_debug_timed = 331_649_024, .darwin_debug_timed = 336_691_200, .darwin_debug = 170 * MB, .linux_debug = 182 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
         .{ .name = "antfly-build-info", .darwin_debug = 98 * MB, .linux_debug = 94 * MB, .darwin_fast = 103 * MB, .linux_fast = 123 * MB },
         .{ .name = "antfly-debug-entry", .darwin_debug = 442 * MB },
         .{ .name = "antfly-server-entry", .darwin_fast = 471 * MB },
@@ -78,6 +85,10 @@ pub const StrippedRemote = enum {
     };
 
     pub fn reservation(self: StrippedRemote, name: []const u8, optimize: ?std.lang.Optimize) ?u64 {
+        return self.compilerReservation(name, optimize, false);
+    }
+
+    pub fn compilerReservation(self: StrippedRemote, name: []const u8, optimize: ?std.lang.Optimize, time_report: bool) ?u64 {
         // Darwin's Debug entry links a separate fast compiler runtime.
         const mode: std.lang.Optimize = switch (self) {
             .darwin_debug => if (std.mem.eql(u8, name, "antfly-native-executable-runtime")) .fast else .debug,
@@ -87,7 +98,13 @@ pub const StrippedRemote = enum {
         if (optimize != mode) return null;
         for (measurements) |row| {
             if (!std.mem.eql(u8, row.name, name)) continue;
-            const peak = switch (self) {
+            // Timing instrumentation retains per-declaration data until exit.
+            const timed_peak = if (time_report) switch (self) {
+                .darwin_debug => row.darwin_debug_timed,
+                .linux_debug => row.linux_debug_timed,
+                else => null,
+            } else null;
+            const peak = timed_peak orelse switch (self) {
                 inline else => |profile| @field(row, @tagName(profile)),
             } orelse return null;
             // Reserve 20% above peak, rounded up to Zig's 256-byte units.
@@ -103,11 +120,16 @@ pub const StrippedRemote = enum {
         var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
         defer steps.deinit();
         collectSteps(server, &steps, false);
+        const timed = b.graph.time_report or std.mem.eql(u8, b.graph.environ_map.get("ANTFLY_ZIG_TIME_REPORT") orelse "", "1");
         var it = steps.keyIterator();
         while (it.next()) |step| {
             const artifact = step.*.cast(std.Build.Step.Compile) orelse continue;
             if (artifact.root_module.strip != true) continue;
-            if (self.reservation(artifact.name, artifact.root_module.optimize)) |bytes|
+            const name = if (artifact.root_module.import_table.contains("antfly_archive_source"))
+                b.fmt("{s}-codegen", .{artifact.name})
+            else
+                artifact.name;
+            if (self.compilerReservation(name, artifact.root_module.optimize, timed)) |bytes|
                 artifact.step.max_rss = bytes;
         }
     }

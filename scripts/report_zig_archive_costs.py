@@ -62,7 +62,7 @@ def add_samples(stats, memory):
         if name in observed:
             raise ValueError(f"multiple samples for compiler name {name}")
         observed[name] = step["peak_rss_bytes"]
-        stats[name]["sampled_peak_bytes"] = step["peak_rss_bytes"]
+        stats[name]["sampled_peak_bytes"] = step.get("peak_with_backend_bytes", step["peak_rss_bytes"])
         stats[name]["sampled_span_seconds"] = step["observed_span_s"]
 
 
