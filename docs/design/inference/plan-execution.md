@@ -25983,6 +25983,113 @@ bit-identical to the default: that variable is no longer read (the field
 `q4_0_i8_tiles` has no runtime switch; its stale comment is fixed), so
 there is no vendor-GEMM arm to compare on these models.
 
+### A4B on Metal: one routed-expert schedule for both residencies
+
+Branch `plan-2106-gemma-cuda`. stinkbug (M4 Max), ReleaseFast pruned
+`gpt` dev CLI. Before is the branch's base (`ed88258e9b`).
+
+**What differed.** The resident lane (every expert resident, the
+whole-GGUF mapped buffer) and the streamed lane (2 GB budget, 8 host
+expert slots) gave different prefill logits (the 13th prompt's max
+difference 0.026) and different greedy tokens on 4 of 18 prompts at 256
+tokens. At the divergences the BF16 oracle preferred the resident token
+3 times in 4, so resident arithmetic is the reference. Verified cause: the
+whole routed-expert schedule was keyed on residency, not on what the
+model runs.
+
+- `antfly_metal_resident_experts_for`, `ANTFLY_METAL_A4B_SCHEDULE` and
+  `ANTFLY_METAL_PARALLEL_ROW_NORMS` (metal_kernels.m) and
+  `residentExpertsFeatureEnabled` / `resident_experts.featureFor`
+  (metal_compute.zig, gpt.zig) turned on these only for the resident
+  lane: the pair GEMV at nr4/nsg2, pair-activation fusion, the Q4_0 mmv
+  NR4_NSG4 default, route select (threadgroup and register), the
+  specialized id kernels, the fused expert gate/up + down + reduce, the
+  parallel (SIMD4) norms and triple/post fusions, the head norm-RoPE
+  fusion, `argmax_tg`, the vocabulary head's nr4/nsg1, the routed tail16
+  tiles, and the aligned Q4_0 prefill tiles (keyed on the mapped model
+  buffer).
+- `resolveA4bMappedMoeRoute` and `a4bConfigAllowsPreparedResidentMoe`
+  declined device routes unless `residency_mode == .resident` and every
+  expert had a slot, and `antfly_metal_use_grouped_q4_routed_prefill`
+  sent streamed prompts to the generic `route_group` expert GEMMs.
+- The token's single serial encoder (barrier suppression and the layer
+  compute scope) was also resident-only.
+
+On Metal the streamed lane's packed expert banks are already no-copy
+mappings of the whole `[128 × rows × cols]` tensor, not slot copies. So the
+resident kernels read them as they are, with real expert ids and no slot
+remap (the opt-in slot arena is unused in production).
+
+**Fix.** The schedule is keyed on the mechanism: the model runs a shared
+FFN beside routed experts. The runtime flag is
+`antfly_metal_decode_runtime_set_routed_experts_shared_ffn`, set for any
+resolved A4B configuration. `MetalCompute.routedExpertsSharedFfn` is the
+Zig side, and gpt.zig uses `hasQualifiedA4bDecoder`. Residency now picks
+only memory: the model-wide mapped buffer, frame scratch retention and
+residency requests. The dead layer-0 mapped route and its counters are
+gone. Deleted switches: `ANTFLY_A4B_SCHEDULE_OFF`,
+`ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH`,
+`ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH`,
+`ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME` and
+`ANTFLY_INFERENCE_METAL_STREAMED_PREFILL_ROUTES`.
+
+**After.** Both lanes, the new build (`97c5c3264f`), against the base, with the
+same prompts:
+
+| Check | Before | After |
+|---|---|---|
+| Prefill logits, 13th prompt, resident = streamed | differ (max 0.026) | bit-identical |
+| Prefill logits, 3,486-token prompt (896-row chunks) | differ | bit-identical |
+| Prefill logits, invoice image (291 tokens) | differ | bit-identical |
+| Resident prefill logits against the base | | bit-identical (all three) |
+| Greedy ids at 256 tokens, resident = streamed | 14/18 | 14/18 |
+| Resident ids against the base | | 18/18 |
+| E2B / E4B ids, 6 prompts at 64 tokens, against the base | | 6/6 and 6/6 |
+| Streamed prefill, short prompts, median ms | ~320 | ~295 |
+| Decode tok/s, median, resident / streamed | 104.9 / 101.0 | 104.2 / 101.9 |
+
+E2B and E4B decode speed read 10.1 to 11.6 tok/s and 8.4 to 9.1 tok/s
+in every arm, base included. That is far below their known Metal speed,
+so the host was loaded (another tenant's timing holds and builds ran
+alongside) or this CLI route is slow for them. The 3 to 7% spread between
+arms is inside that noise and is not a measured regression. Prefill is now
+one schedule. The streamed prompt still takes about 110 ms longer than the
+resident one with identical kernel counts, which is page-in of the mapped
+expert banks without the resident lane's residency set.
+
+Still not done:
+
+- Greedy decode still parts on the same four prompts, at tokens 141,
+  160, 199 and 33. The decode kernel counters of the two lanes now match
+  (fused gate/up, down and reduce dispatches, route select, pair GEMV
+  variants), and so does the one-encoder token scope (`97c5c3264f`).
+  Prefill logits are bit-identical. What is left is decode-only and was
+  not found. The candidates are the frame scratch retention (resident
+  keeps 512 MB of released scratch; a kernel that reads reused scratch
+  would show up as exactly this) and the streamed route-miss and
+  checkpoint repair around device route select. Finding it needs a
+  per-step decode logits dump, which the CLI does not have.
+- The filtered Metal test of the rewritten route test ("A4B device
+  routes serve both residencies") was queued on stinkbug and had not run
+  at hand-back.
+
+**The streamed server's 5 GB peak.** It did not reproduce. A4B was loaded
+streamed through a preload entry (`residency_mode: "streamed"`,
+`memory_budget_mb: 2048`; `ANTFLY_A4B_RESIDENCY` is CLI-only, and a small
+`--process-memory-budget-mb` refuses requests instead of streaming). The
+`metal_memory` driver phases on the base build gave `phys_footprint`
+after each phase / peak, MB:
+
+| Lane | short | 3,486-token prompt | image | peak |
+|---|---|---|---|---|
+| streamed (preload) | 649 | 781 | 790 | 1,362 |
+| resident | 747 | 1,163 | 1,473 | 1,572 |
+| llama.cpp (2026-12-23) | | 3,065 | | 3,667 |
+
+The served texts of the two lanes matched on all four phases. The 5 GB
+figure came from an earlier build. Nothing in the streamed peak is left to
+cut against the reference.
+
 ### Not done
 
 - A video oracle, which needs a working video decoder for transformers
