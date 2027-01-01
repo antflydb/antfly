@@ -4679,7 +4679,7 @@ fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .bert_inputs = bert_inputs, .control = control };
-    if (try plan_mod.runDetached(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |hidden| return hidden;
+    if (try plan_mod.runDetached(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward)) |hidden| return hidden;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
@@ -9315,24 +9315,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         defer allocator.free(declared);
         for (inputs, declared) |input, *value| value.* = .{ .tensor = input };
         try archValidateProgramInputs(self, declared);
-        const outputs = try archProgramForward(self, &cb, allocator, declared);
-        defer allocator.free(outputs);
-        defer for (outputs) |value| cb.free(value.value);
-        const result = try allocator.alloc(Tensor, outputs.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (result[0..initialized]) |*value| value.deinit();
-            allocator.free(result);
-        }
-        for (outputs, result) |value, *host| {
-            const shape = try cb.tensorShape(value.value, allocator);
-            defer allocator.free(shape);
-            const data = try cb.toFloat32(value.value, allocator);
-            errdefer allocator.free(data);
-            host.* = try Tensor.initFloat32Owned(allocator, value.name, shape, data);
-            initialized += 1;
-        }
-        return result;
+        return try runPlannedHiddenStates(self, &cb, allocator, inputs, declared) orelse error.PlanUnsupportedOp;
     }
 
     if (self.arch_config == .whisper and inputs.len != 0 and isWhisperEncoderInput(inputs[0]))
@@ -9347,18 +9330,55 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
     return archDispatch(self, &cb, allocator, inputs, control, false);
 }
 
-/// Architectures whose resident encoder forward (`plannedResidentEncoder`)
-/// runs through a plan by default, per backend: they keep no tensor of a
-/// request past it and take their fast paths through backend rewrites
-/// (`plan/rewrites.zig`), not regions or `kind()` branches. An entry goes on
-/// only when its outputs equal the eager path's and it is not slower warm or
-/// cold on that backend (docs/design/inference/plan-execution.md, "Tier 1
-/// encoders on plans"). Their other forwards (classifier, extractor, raw
-/// hidden states) stay eager unless an environment list names them.
-/// `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` (comma separated) adds architectures
-/// for trials with their regions visible, `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES`
-/// as plan-safe (regions hidden) for every forward; `ANTFLY_INFERENCE_PLAN=0`
-/// turns plans off.
+/// A GLiNER encoder's hidden states (the generic task) through a plan from
+/// the model's cache, copied to the host inside the forward, regions hidden
+/// as on the served extraction path (`gliner.boundary_request_device`).
+/// Null when the forward needs an entry plans cannot represent.
+fn runPlannedHiddenStates(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, declared: []const @import("capture.zig").Input) !?[]Tensor {
+    const cache = try planCache(self);
+    const Forward = struct {
+        session: *ArchSession,
+        allocator: std.mem.Allocator,
+        declared: []const @import("capture.zig").Input,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]Tensor {
+            const outputs = try archProgramForward(f.session, backend, f.allocator, f.declared);
+            defer f.allocator.free(outputs);
+            defer for (outputs) |value| backend.free(value.value);
+            const result = try f.allocator.alloc(Tensor, outputs.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (result[0..initialized]) |*value| value.deinit();
+                f.allocator.free(result);
+            }
+            for (outputs, result) |value, *host| {
+                const shape = try backend.tensorShape(value.value, f.allocator);
+                defer f.allocator.free(shape);
+                const data = try backend.toFloat32(value.value, f.allocator);
+                errdefer f.allocator.free(data);
+                host.* = try Tensor.initFloat32Owned(f.allocator, value.name, shape, data);
+                initialized += 1;
+            }
+            return result;
+        }
+
+        pub fn discard(f: @This(), result: []Tensor) void {
+            for (result) |*tensor| tensor.deinit();
+            f.allocator.free(result);
+        }
+    };
+    return plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, .{ .session = self, .allocator = allocator, .declared = declared });
+}
+
+/// Architectures that run through plans, per backend: the resident encoder
+/// forward (`plannedResidentEncoder`) and every other forward of the
+/// architecture (classifier, extractor, raw hidden states; `archRunImpl`).
+/// They keep no tensor of a request past it and take their fast paths
+/// through backend rewrites (`plan/rewrites.zig`), not regions or `kind()`
+/// branches. An entry goes on only when its outputs equal the eager path's
+/// and it is not slower warm or cold on that backend
+/// (docs/design/inference/plan-execution.md, "Tier 1 encoders on plans").
+/// `ANTFLY_INFERENCE_PLAN=0` turns plans off.
 const PlanSafeArchitecture = struct { arch: []const u8, backend: BackendType };
 const plan_safe_architectures = [_]PlanSafeArchitecture{
     // all-MiniLM-L6-v2 on an M4 Max: bit-identical embeddings, 7.1 against
@@ -9384,26 +9404,8 @@ fn planSafeByDefault(self: *const ArchSession) bool {
     return false;
 }
 
-fn planSafeListed(self: *const ArchSession) bool {
-    return architectureListed("ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES", @tagName(self.arch_config));
-}
-
 fn planSafe(self: *const ArchSession) bool {
-    return planSafeByDefault(self) or planSafeListed(self);
-}
-
-fn architectureListed(variable: [:0]const u8, name: []const u8) bool {
-    const listed = platform.env.getenv(variable) orelse return false;
-    var it = std.mem.tokenizeScalar(u8, listed, ',');
-    while (it.next()) |entry| if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), name)) return true;
-    return false;
-}
-
-/// A plan-safe architecture sees no regions and takes its generic paths;
-/// a trial one keeps them visible, so a forward that relies on one runs
-/// eagerly with its fast path.
-fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
-    return if (planSafe(self) or qwen3RerankerPlanned(self)) .hidden else .fallback;
+    return planSafeByDefault(self);
 }
 
 /// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
@@ -9422,16 +9424,13 @@ fn qwen3RerankerPlanned(self: *const ArchSession) bool {
 /// Whether the resident encoder forward runs through a plan.
 fn planEnabled(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
-    if (planSafe(self)) return true;
-    return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
+    return planSafe(self);
 }
 
-/// Whether every other forward (`archRunImpl`) runs through a plan: only
-/// when an environment list names the architecture.
+/// Whether every other forward (`archRunImpl`) runs through a plan.
 fn planEnabledForDispatch(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
-    if (planSafeListed(self) or qwen3RerankerPlanned(self)) return true;
-    return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
+    return planSafe(self) or qwen3RerankerPlanned(self);
 }
 
 /// This model's plans kept between requests, shared by its planned requests.
@@ -9488,7 +9487,7 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     // physical allocation fence. No CUDA recording may pin that scratch.
     if (self.memorilla_profile != null)
         return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
-    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
+    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward)) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }

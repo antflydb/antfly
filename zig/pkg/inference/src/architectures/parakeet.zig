@@ -52,7 +52,7 @@ pub const TranscribeOptions = struct {
     /// only to the caller that asked for it. Zero prepares nothing.
     ahead_owner: u64 = 0,
     /// Whether a chunk's decode overlaps the next chunk's encoder
-    /// forward; null takes `ANTFLY_PARAKEET_ENCODE_AHEAD`, else true.
+    /// forward; null is true.
     encode_ahead: ?bool = null,
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
@@ -76,10 +76,8 @@ const batch_norm_eps: f32 = 1e-5;
 /// `input`. Through `residentInput` the backend answers a tensor either way,
 /// which a plan records without ending its segment: a forward recorded for a
 /// new length otherwise stops at each of these calls.
-/// `ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0` asks `ensureDeviceResident`.
 fn residentHandle(cb: *const ComputeBackend, input: CT) !?CT {
-    if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_DEFERRED_RESIDENCY", true)) return cb.residentInput(input);
-    return cb.ensureDeviceResident(input);
+    return cb.residentInput(input);
 }
 
 /// `residentHandle` for a tensor this call owns, like
@@ -472,7 +470,7 @@ fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: Feature
             defer cb.free(pw_w);
             const pw_b = try w.get("encoder.subsampling.layers.{d}.bias", .{dw_index + 1});
             defer cb.free(pw_b);
-            const next = if (cb.traits().pointwise_conv_as_linear and pointwiseLinear())
+            const next = if (cb.traits().pointwise_conv_as_linear)
                 try pointwiseRelu(cb, depthwise, pw_w, pw_b, channels, height, width)
             else direct: {
                 const pointwise = try cb.conv2d(depthwise, pw_w, pw_b, 1, channels, channels, height, width, 1, 1, 1, 1, 0, 0, 1);
@@ -502,21 +500,13 @@ fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: Feature
 
 /// ReLU of `[1, channels, height, width]` through a two-dimensional view.
 /// A backend whose device activation takes rows would otherwise read the
-/// image back and run it on the host. `ANTFLY_PARAKEET_FLAT_RELU=0` applies
-/// it to the image as is.
+/// image back and run it on the host.
 fn reluImage(cb: *const ComputeBackend, image: CT, channels: usize, height: usize, width: usize) !CT {
-    if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_FLAT_RELU", true)) return cb.relu(image);
     const flat = try cb.primReshape(image, &shapeI64(.{ channels, height * width }));
     defer cb.free(flat);
     const active = try cb.relu(flat);
     defer cb.free(active);
     return cb.primReshape(active, &shapeI64(.{ 1, channels, height, width }));
-}
-
-/// `ANTFLY_PARAKEET_POINTWISE_LINEAR=0` keeps the subsampling 1x1
-/// convolutions on `conv2d`.
-fn pointwiseLinear() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_POINTWISE_LINEAR", true);
 }
 
 /// A 1x1 convolution and ReLU over `[1, channels, height, width]` as one
@@ -1579,7 +1569,8 @@ pub const DeviceDecoder = struct {
         /// the same programs eagerly (the dev CLI's `--decoder-eager`).
         planned: ?bool = null,
         /// Keep each label's first-layer input products (`input_table`);
-        /// default on unless `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0`.
+        /// default on. The browser build (`web/parakeet_api.zig`) keeps the
+        /// embedding instead, 155 MB less.
         input_table: ?bool = null,
     };
 
@@ -1587,21 +1578,19 @@ pub const DeviceDecoder = struct {
     allocator: std.mem.Allocator,
     config: Config,
     window: usize,
-    /// Windows a batch holds at most (`ANTFLY_PARAKEET_TDT_BATCH`, default
-    /// `transducer_step.max_batch`).
+    /// Windows a batch holds at most (`transducer_step.max_batch`).
     capacity: usize,
     table: CT,
     blank_row: []f32,
     /// `table` holds each label's first-layer input projection
     /// (`weight_ih_l0 * embedding`, `[labels, 4h]`) instead of its
     /// embedding, so a step reads one row instead of a 4h x h product.
-    /// `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0` keeps the embedding.
     input_table: bool = false,
     zeros: []f32,
-    /// With `ANTFLY_PARAKEET_TDT_F16=1` the decoder weights (LSTM, output
-    /// projection, joint head) and the label table are F16 copies, read by
-    /// the F16 programs with F32 sums and activations: half the weight
-    /// traffic of each loop iteration. Off by default: on one 60 min
+    /// With `half` the decoder weights (LSTM, output projection, joint head)
+    /// and the label table would be F16 copies, read by the F16 programs
+    /// with F32 sums and activations: half the weight traffic of each loop
+    /// iteration. Off (`init` never sets it): on one 60 min
     /// recording of the eighteen qualified, one window lost eleven words
     /// that the F32 weights (and the reference text) keep (see
     /// plan-execution.md, "Parakeet's TDT decode in F16").
@@ -1751,8 +1740,7 @@ pub const DeviceDecoder = struct {
         try self.reserve(384);
         // The joint head's few rows reduce across a SIMD group (Metal). Its
         // tokens are checked against the step loop's (`native_parakeet`
-        // tests). `ANTFLY_PARAKEET_TDT_PARALLEL_ROWS=0` keeps the ordered
-        // kernels.
+        // tests).
         cb.decoderRuntimeSetParallelRowKernels(true);
         try self.ensurePlan();
         return self;

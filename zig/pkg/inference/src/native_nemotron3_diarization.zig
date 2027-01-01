@@ -276,10 +276,9 @@ pub const Model = struct {
         try compute.initInPlace(allocator);
         errdefer compute.deinit();
         compute.wide_f32_vendor = true;
-        // `ANTFLY_DIARIZATION_CUDA_TF32=0` keeps the encoder's projections on
-        // F32 compute (SIMT GEMMs, and one thread per output below 128 rows).
-        compute.tf32_projections = compute.ctx.info.compute_major >= 8 and
-            platform.env.getenvBoolDefault("ANTFLY_DIARIZATION_CUDA_TF32", true);
+        // The encoder's projections take TF32 tensor cores where the device
+        // has them.
+        compute.tf32_projections = compute.ctx.info.compute_major >= 8;
         try compute.enableGraphBlas(false);
         var weight_bytes: usize = 0;
         for (names) |name| {
@@ -320,10 +319,8 @@ pub const Model = struct {
 
     /// Whether planned whole-recording forwards start from PCM on the backend.
     /// Device backends do; a host backend keeps its FFT, which is cheaper
-    /// than the front end's matrix DFT. `ANTFLY_DIARIZATION_DEVICE_FRONTEND`
-    /// (`0` or `1`) overrides.
+    /// than the front end's matrix DFT.
     fn deviceFrontend(kind: ops.BackendKind) bool {
-        if (platform.env.getenv("ANTFLY_DIARIZATION_DEVICE_FRONTEND")) |value| return !std.mem.eql(u8, value, "0");
         return switch (kind) {
             .metal, .cuda, .webgpu => true,
             else => false,
