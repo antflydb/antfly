@@ -145,7 +145,10 @@ zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
 A prepared statement groups by the length of a protected column and
 returns only counts. Revoking the decrypt grant must deny both a populated
 and an empty result on the same connection, while public reads continue
-to work. The fixture checks access again after regrant and across an election.
+to work. A second prepared count takes the intersection of protected
+values from two tables. It needs both grants even if one input is empty.
+The fixture checks each withdrawal separately and verifies access after
+regrant and across an election.
 
 ### Verify statement proof paging
 

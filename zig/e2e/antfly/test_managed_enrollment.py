@@ -11101,6 +11101,29 @@ def test_clustered_managed_relational_range_reads(
                 assert denied.value.sqlstate == "42501"
             assert read_mixed(public_rows) == [("z-upper", 5)]
 
+        def private_intersection_count(minimum):
+            # Only the count leaves the query. Both independently protected
+            # inputs determine membership, even when the left scan is empty.
+            return reads.execute(
+                "SELECT count(*) FROM ("
+                "SELECT notes FROM range_records WHERE visits >= %s INTERSECT "
+                "SELECT notes FROM range_labels WHERE visits > 0) q",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def check_private_intersection_granted():
+            # The lower record and the upper label share one value. The
+            # negative visits in the wide fixture never enter either input.
+            assert read_mixed(private_intersection_count, 3) == [(1,)]
+            assert read_mixed(private_intersection_count, 100) == [(0,)]
+
+        def check_private_intersection_revoked():
+            for minimum in (3, 100):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege) as denied:
+                    private_intersection_count(minimum)
+                assert denied.value.sqlstate == "42501"
+
         def nested_rank(minimum=5):
             return reads.execute(
                 "SELECT visits, row_number() OVER (PARTITION BY notes ORDER BY visits) "
@@ -13474,7 +13497,10 @@ def test_clustered_managed_relational_range_reads(
             )
         for analyze in (False, True):
             read_mixed(explain_mixed, analyze)
+        check_private_intersection_granted()
         change_grant(4, grant=False)
+        check_private_intersection_revoked()
+        assert read_mixed(private_rows) == rows
         assert read_mixed(public_links) == expected_links
         check_link_denied()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -14369,7 +14395,9 @@ def test_clustered_managed_relational_range_reads(
             assert read_mixed(wide_conditional) == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
         check_hidden_group_granted()
+        check_private_intersection_granted()
         change_grant(2, grant=False)
+        check_private_intersection_revoked()
         check_hidden_group_revoked()
         _managed_sql_check(record_property, "hidden-group-grants")
         check_link_denied()
@@ -14384,6 +14412,7 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 explain_mixed(analyze)
         assert read_mixed(label_pairs) == expected_pairs
+        _managed_sql_check(record_property, "two-source-set-grants")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             ambiguous_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

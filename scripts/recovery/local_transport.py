@@ -65,6 +65,7 @@ MANAGED_SQL_CHECKS = {
         "composite-mapping-grants",
         "set-projection-grants",
         "shared-projection-grants",
+        "two-source-set-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
