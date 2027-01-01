@@ -890,10 +890,21 @@ can lock one document in the batch. An increment can detect the conflict
 before submission while preparing its postimage. A blind write can first
 encounter the lock during ordered apply. In the latter case, splitting
 and retrying the original requests under their own deadlines requires the
-matching command result to certify that no primary row changed. A lost
-reply, a timeout after submission, or an intent error without that proof
-leaves the combined outcome unknown. The queue never resubmits those
-writes on the strength of the error alone.
+matching command result to certify that no primary row changed. The queue
+never resubmits a possibly effective write on the strength of an error.
+
+Cancellation can arrive during the last application step. The
+[peer](../../pkg/antfly/src/quepaxa/peer.zig) checks the durable cursor
+while the operation is protected and returns when it reaches the target.
+It still releases the lock and observes cancellation between entries.
+If an ordinary anonymous write knows its chosen slot and the apply wait
+was interrupted, the caller joins the task and tries the replica lock
+once. The [checkpoint](../../pkg/antfly/src/quepaxa/checkpoint.zig)
+must cover that slot. The [journal](../../pkg/antfly/src/quepaxa/results.zig)
+must match its history prefix and the digest of the original request ID
+and command bytes. This lookup can return a success or a deterministic
+rejection. It never advances the log. A busy replica or missing, corrupt
+or mismatched evidence leaves the outcome unknown.
 
 For schema changes, extension lifecycle commands, enrichment definitions
 and table restores, the [data gateway](../../pkg/antfly/src/data/runtime.zig)

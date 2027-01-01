@@ -1586,6 +1586,7 @@ def write_failure_evidence(path):
     # they cannot crowd out the smaller number of uncertain outcomes.
     refused = deque(maxlen=8)
     unknown = deque(maxlen=16)
+    interrupted = deque(maxlen=8)
     reads = deque(maxlen=12)
     try:
         with path.open(errors="replace") as stream:
@@ -1595,6 +1596,9 @@ def write_failure_evidence(path):
                     or "data read-index wait failed" in line
                 ):
                     reads.append(line.strip()[:512])
+                elif "QuePaxa write wait interrupted " in line:
+                    # A matching local receipt can still resolve this wait.
+                    interrupted.append(line.strip()[:512])
                 elif "data raft pre-admission failed" in line:
                     refused.append(line.strip()[:512])
                 elif any(
@@ -1611,6 +1615,8 @@ def write_failure_evidence(path):
     except OSError as err:
         return {"error": str(err)}
     evidence = {"refusals": list(refused), "unconfirmed": list(unknown)}
+    if interrupted:
+        evidence["interrupted_waits"] = list(interrupted)
     if reads:
         evidence["reads"] = list(reads)
     return evidence

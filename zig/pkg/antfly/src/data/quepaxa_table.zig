@@ -557,6 +557,16 @@ pub const TableHost = struct {
             if (self.shared_effects) |flag| flag.* = true;
         }
 
+        // The apply task has joined, but another local driver may have
+        // checkpointed the choice while this waiter was blocked. Probe
+        // once without waiting for the replica lock or advancing the log.
+        fn completedResult(self: RowAttempt, peer: anytype, sink: anytype, index: u64, proposal: StatementProposal, bytes: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
+            if (self.dispatch != .submitted or proposal != .fresh) return null;
+            const result = peer.tryCommandResult(index, proposal.fresh, bytes, sink) catch return null;
+            if (result.applied_index != index) return null;
+            return result;
+        }
+
         // Results.outcome verified the slot, command digest and prefix.
         // Only the matching durable no-effect decision permits splitting
         // this batch. Keep the dispatch state for individual requests.
@@ -3447,25 +3457,31 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             proposal_wait.write_position = .{ .group = group, .slot = index };
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer apply_timer.end(.consensus_apply_wait_ns);
-            while (true) {
+            const outcome = while (true) {
                 proposal_wait.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
                         _ = proposal_wait.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                         self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                         continue;
                     },
-                    else => return unknownWriteOutcome(group, index, .apply, err),
+                    else => {
+                        if (err == error.RaftBatchWriteOutcomeUnknown) {
+                            if (read.row_attempt) |attempt| {
+                                if (attempt.completedResult(self.peer, self.sink, index, proposal, bytes)) |completed| break completed;
+                            }
+                        }
+                        return unknownWriteOutcome(group, index, .apply, err);
+                    },
                 };
-                break;
-            }
-            const outcome = (switch (proposal) {
-                .slot => |id| self.peer.slotBoundCommandResult(index, id, bytes, self.sink),
-                .fresh => |id| self.peer.commandResult(index, id, bytes, self.sink),
-                .identified => |key| self.peer.commandResult(index, key.id, bytes, self.sink),
-                .windowed => |key| self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), self.sink),
-            }) catch |err| switch (err) {
-                error.RequestExpired => return err,
-                else => return unknownWriteOutcome(group, index, .result, err),
+                break (switch (proposal) {
+                    .slot => |id| self.peer.slotBoundCommandResult(index, id, bytes, self.sink),
+                    .fresh => |id| self.peer.commandResult(index, id, bytes, self.sink),
+                    .identified => |key| self.peer.commandResult(index, key.id, bytes, self.sink),
+                    .windowed => |key| self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), self.sink),
+                }) catch |err| switch (err) {
+                    error.RequestExpired => return err,
+                    else => return unknownWriteOutcome(group, index, .result, err),
+                };
             };
             if (read.row_attempt) |attempt| attempt.noteResult(outcome);
             _ = outcome.requireSuccess() catch |err| {
@@ -7446,6 +7462,48 @@ test "QuePaxa statement queue allows retry only before a fresh row can have effe
     try std.testing.expectEqual(error.EnrichmentRetryInProgress, row.failure(error.EnrichmentRetryInProgress));
 }
 
+test "QuePaxa statement queue resolves an interrupted apply only from its checkpointed row result" {
+    const Fixture = struct {
+        calls: usize = 0,
+        failure: ?anyerror = null,
+        receipt: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 298 },
+
+        fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.receipt) {
+            self.calls += 1;
+            if (self.failure) |err| return err;
+            if (index != 298 or id != 73 or !std.mem.eql(u8, bytes, "increments")) return error.WrongApplicationResult;
+            return self.receipt;
+        }
+    };
+    var peer: Fixture = .{};
+    var effects = false;
+    var row: TableHost.RowAttempt = .{ .shared_effects = &effects };
+    const proposal: StatementProposal = .{ .fresh = 73 };
+    try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
+    row.noteSubmission();
+    try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .slot = 73 }, "increments") == null);
+    try std.testing.expectEqual(0, peer.calls);
+    const confirmed = row.completedResult(&peer, {}, 298, proposal, "increments").?;
+    try std.testing.expectEqual(298, try confirmed.requireSuccess());
+    try std.testing.expectEqual(1, peer.calls);
+    try std.testing.expect(row.completedResult(&peer, {}, 299, proposal, "increments") == null);
+    try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .fresh = 74 }, "increments") == null);
+    try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "changed") == null);
+    peer.receipt.applied_index = 299;
+    try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
+    peer.receipt = .{ .applied_index = 298, .rejection = error.IntentConflict, .primary_effect_absent = true };
+    for ([_]anyerror{ error.ReadUnavailable, error.ApplicationResultPending, error.WrongApplicationHistory, error.ApplicationRecoveryRequired }) |err| {
+        peer.failure = err;
+        try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
+        try std.testing.expect(effects);
+    }
+    peer.failure = null;
+    const rejected = row.completedResult(&peer, {}, 298, proposal, "increments").?;
+    try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
+    row.noteResult(rejected);
+    try std.testing.expect(!effects);
+}
+
 test "QuePaxa statement queue splits only on a witnessed no-effect intent rejection" {
     var effects = false;
     var attempt: TableHost.RowAttempt = .{ .shared_effects = &effects };
@@ -8058,7 +8116,13 @@ const ConsensusWait = struct {
             // A cancellation callback can supply any error, including one
             // that normally indicates a safe retry. Never trust it as proof.
             if (phase == .admission) return err;
-            if (self.write_position) |position| return unknownWriteOutcome(position.group, position.slot, .wait, err);
+            if (self.write_position) |position| {
+                // The caller can still resolve an interrupted apply against
+                // its exact durable receipt before reporting an outcome.
+                if (admitUnknownWriteLog(.wait)) std.log.warn("QuePaxa write wait interrupted group_id={} slot={} err={s}", .{
+                    position.group, position.slot, @errorName(err),
+                });
+            }
             return error.RaftBatchWriteOutcomeUnknown;
         }
         const result = try joined;

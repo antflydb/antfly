@@ -625,12 +625,16 @@ class ComparisonTests(unittest.TestCase):
                 + "\n"
                 + "warning: data raft pre-admission failed phase=metadata_refresh\n"
                 * 60
+                + "warning: QuePaxa write wait interrupted group_id=5 slot=3 err=Canceled\n"
+                * 32
                 + "warning: data read-index wait failed error=ReadIndexTimeout\n" * 40
                 + "info: antfly_stall_lookup phase=lookup_unavailable err=StorageBusy\n"
                 + "warning: data raft document apply deferred\n" * 100
             )
             report = write_failure_evidence(path)
             self.assertEqual(report["unconfirmed"], errors)
+            self.assertEqual(len(report["interrupted_waits"]), 8)
+            self.assertIn("slot=3 err=Canceled", report["interrupted_waits"][-1])
             self.assertEqual(len(report["refusals"]), 8)
             self.assertEqual(len(report["reads"]), 12)
             self.assertIn("StorageBusy", report["reads"][-1])
