@@ -8123,6 +8123,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .kvCacheWrite = &kvCacheWriteOp,
     .pagedKvView = &pagedKvViewOp,
     .unmaskedAttentionRetrieval = &embeddingGemma2VisionAttentionOp,
+    .unmaskedAttentionReduced = &unmaskedAttentionReducedOp,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .mulMatId = &mulMatIdOp,
@@ -10692,8 +10693,11 @@ const ElementwiseChunks = struct {
     const chunk = 4096;
     input: []const f32,
     output: []f32,
-    kind: enum { silu, scale },
+    kind: enum { silu, scale, clamp },
     factor: f32 = 1,
+    /// `.clamp` bounds, each optional.
+    low: ?f32 = null,
+    high: ?f32 = null,
 
     fn runRows(self: ElementwiseChunks, start: usize, end: usize) void {
         const from = start * chunk;
@@ -10707,6 +10711,15 @@ const ElementwiseChunks = struct {
             },
             .scale => for (out, self.input[from..to]) |*value, x| {
                 value.* = x * self.factor;
+            },
+            .clamp => {
+                @memcpy(out, self.input[from..to]);
+                if (self.low) |low| for (out) |*value| {
+                    value.* = @max(value.*, low);
+                };
+                if (self.high) |high| for (out) |*value| {
+                    value.* = @min(value.*, high);
+                };
             },
         }
     }
@@ -27450,7 +27463,7 @@ fn KRawQ8K(comptime F: type) type {
         }
 
         /// Rows in pairs against one eight-column panel with SMMLA; an
-        /// unpaired last row takes the one-row form.
+        /// unpaired last row pairs with itself.
         fn panelRows(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, o: usize) void {
             const row_bytes = row_blocks * bb;
             const x_bytes = row_blocks * k_raw_q8_block_bytes;
@@ -27464,11 +27477,17 @@ fn KRawQ8K(comptime F: type) type {
                     F.buildPair(&operands[gb][p], raw[(o + 2 * p) * row_bytes + b * bb ..][0..bb], raw[(o + 2 * p + 1) * row_bytes + b * bb ..][0..bb]);
                 };
                 var r: usize = 0;
-                while (r + 1 < rows) : (r += 2) {
+                while (r < rows) : (r += 2) {
+                    // An unpaired last row pairs with itself: a row's bits
+                    // are the same at every row count, and the pair form
+                    // reuses the widened operands where the one-row form
+                    // read the blocks again.
+                    const paired = r + 1 < rows;
+                    const r1 = if (paired) r + 1 else r;
                     const x0 = q_input[r * x_bytes ..][0..x_bytes];
-                    const x1 = q_input[(r + 1) * x_bytes ..][0..x_bytes];
+                    const x1 = q_input[r1 * x_bytes ..][0..x_bytes];
                     const out0 = output[r * out_dim + o ..][0..k_raw_panel_cols];
-                    const out1 = output[(r + 1) * out_dim + o ..][0..k_raw_panel_cols];
+                    const out1 = output[r1 * out_dim + o ..][0..k_raw_panel_cols];
                     var acc: [pairs]F32x4 = undefined;
                     inline for (0..pairs) |p| acc[p] = if (g == 0) @splat(0) else .{ out0[2 * p], out0[2 * p + 1], out1[2 * p], out1[2 * p + 1] };
                     for (0..group) |gb| {
@@ -27478,12 +27497,13 @@ fn KRawQ8K(comptime F: type) type {
                     inline for (0..pairs) |p| {
                         out0[2 * p] = acc[p][0];
                         out0[2 * p + 1] = acc[p][1];
-                        out1[2 * p] = acc[p][2];
-                        out1[2 * p + 1] = acc[p][3];
+                        if (paired) {
+                            out1[2 * p] = acc[p][2];
+                            out1[2 * p + 1] = acc[p][3];
+                        }
                     }
                 }
             }
-            if (rows % 2 == 1) columns(q_input[(rows - 1) * x_bytes ..][0..x_bytes], raw, output[(rows - 1) * out_dim ..][0..out_dim], 1, row_blocks, out_dim, o, o + k_raw_panel_cols);
         }
 
         /// Columns `first..end` of every row: whole eight-column panels in
@@ -29027,7 +29047,7 @@ const Q4_0Raw = struct {
     }
 
     /// Row pairs from `first_row` (even) against the four-column panel at
-    /// `o` with SMMLA; an unpaired last row takes the one-row form.
+    /// `o` with SMMLA; an unpaired last row pairs with itself.
     fn panelRows(x: Rows, raw: []const u8, bias: ?[]const f32, output: []f32, out_dim: usize, first_row: usize, end_row: usize, o: usize) void {
         const row_bytes = x.row_blocks * block_bytes;
         var operands: [q4_0_raw_matmul_max_row_blocks * 8]U8x16 = undefined;
@@ -29048,11 +29068,16 @@ const Q4_0Raw = struct {
             weight_scales[b] = scales;
         }
         var r = first_row;
-        while (r + 1 < end_row) : (r += 2) {
+        while (r < end_row) : (r += 2) {
+            // An unpaired last row pairs with itself: each element is the
+            // same expression in both forms, and the pair form reuses the
+            // widened panel where the one-row form read the blocks again.
+            const paired = r + 1 < end_row;
+            const r1 = if (paired) r + 1 else r;
             const x0 = x.q_values[r * x.in_dim ..][0..x.in_dim];
-            const x1 = x.q_values[(r + 1) * x.in_dim ..][0..x.in_dim];
+            const x1 = x.q_values[r1 * x.in_dim ..][0..x.in_dim];
             const s0 = x.scales[r * x.row_blocks ..][0..x.row_blocks];
-            const s1 = x.scales[(r + 1) * x.row_blocks ..][0..x.row_blocks];
+            const s1 = x.scales[r1 * x.row_blocks ..][0..x.row_blocks];
             var acc_a: F32x4 = @splat(0);
             var acc_b: F32x4 = @splat(0);
             for (0..x.row_blocks) |b| {
@@ -29079,17 +29104,18 @@ const Q4_0Raw = struct {
                 acc_b += F32x4{ values[o + 2], values[o + 3], values[o + 2], values[o + 3] };
             }
             const out0 = output[r * out_dim ..][0..out_dim];
-            const out1 = output[(r + 1) * out_dim ..][0..out_dim];
             out0[o] = acc_a[0];
             out0[o + 1] = acc_a[1];
-            out1[o] = acc_a[2];
-            out1[o + 1] = acc_a[3];
             out0[o + 2] = acc_b[0];
             out0[o + 3] = acc_b[1];
-            out1[o + 2] = acc_b[2];
-            out1[o + 3] = acc_b[3];
+            if (paired) {
+                const out1 = output[r1 * out_dim ..][0..out_dim];
+                out1[o] = acc_a[2];
+                out1[o + 1] = acc_a[3];
+                out1[o + 2] = acc_b[2];
+                out1[o + 3] = acc_b[3];
+            }
         }
-        if (r < end_row) columns(x, raw, bias, output, out_dim, r, end_row, o, o + panel_cols);
     }
 
     /// Rows `first_row..end_row` (a tile starting on an even row), columns
@@ -36265,19 +36291,38 @@ fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
     return owned_output.intoLike(input);
 }
 
+/// Unmasked token-major attention under the reduced contract (the Gemma 4
+/// vision tower's): system BLAS score and value GEMMs over blocks of query
+/// and key rows (`denseAttentionHostWithGemmIo`, EmbeddingGemma 2's tower
+/// schedule) instead of the per-lane flash loop, which ran at about a third
+/// of their rate (E2B, 1440 px, 16 layers of 2,430 rows: 982 of 1,774 ms).
+/// Shapes it does not cover take `sdpaOp`.
+fn unmaskedAttentionReducedOp(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, sequence: usize, heads: usize, dim: usize) anyerror!CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (!native.useBlas() or sequence < 32) return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
+    const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidAttentionShape;
+    const hidden = std.math.mul(usize, heads, dim) catch return error.InvalidAttentionShape;
+    const shape = [_]i64{ std.math.cast(i64, rows) orelse return error.InvalidAttentionShape, std.math.cast(i64, hidden) orelse return error.InvalidAttentionShape };
+    for ([_]CT{ q, k, v }) |tensor| {
+        const stored = tensorStoredShape(tensor) orelse return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
+        if (!std.mem.eql(i64, stored, &shape)) return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
+    }
+    const output = try observedAttention(linalg.denseAttentionHostWithGemmIo, linalg.denseAttentionHostWithGemmIoObserved, .{ native.SegmentAttentionGemm, self.allocator, self.io, try getDataChecked(q), try getDataChecked(k), try getDataChecked(v), batch, sequence, heads, dim });
+    const tensor = try self.makeOwnedBuf(output);
+    errdefer freeTensor(self, tensor);
+    return self.withLogicalShape(tensor, &shape);
+}
+
 /// `min(max(x, min_value), max_value)` per element, each bound optional.
 fn clampScalarOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const data = getData(input);
     var owned_output = try OwnedDenseOutput.alloc(self, data.len);
     defer owned_output.deinit();
-    const out = owned_output.storage.?;
-    for (data, out) |value, *slot| {
-        var clamped = value;
-        if (min_value) |low| clamped = @max(clamped, low);
-        if (max_value) |high| clamped = @min(clamped, high);
-        slot.* = clamped;
-    }
+    // Split over the pool like the other elementwise entries: a Gemma 4
+    // tower clamps every projection's input and output, 14 times a layer
+    // (E2B, 1440 px: 354 of 1,774 ms on one core).
+    try (ElementwiseChunks{ .input = data, .output = owned_output.storage.?, .kind = .clamp, .low = min_value, .high = max_value }).dispatch(self.io);
     return owned_output.intoLike(input);
 }
 
@@ -36366,19 +36411,41 @@ fn rmsNormOp(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyer
     try prepareDataRead(input);
     try prepareDataRead(weight);
     const geometry = try kernel_geometry.DenseRows.init(getData(input).len, dim);
-    var owned_output = try OwnedDenseOutput.copy(self, getData(input));
+    var owned_output = try OwnedDenseOutput.alloc(self, getData(input).len);
     defer owned_output.deinit();
-    const output = owned_output.storage.?;
-    activations_mod.rmsNorm(output, getData(weight), geometry.width, eps);
+    try (RmsNormRows{ .input = getData(input), .output = owned_output.storage.?, .weight = getData(weight), .width = geometry.width, .eps = eps }).dispatch(self.io);
     return owned_output.intoLike(input);
 }
+
+/// `activations.rmsNorm` over row ranges split across the pool; rows are
+/// independent, so the split gives the same bits (a Qwen3 reranker batch
+/// of 8 x 561 rows: 113 norms took 137 ms on one core).
+const RmsNormRows = struct {
+    input: []const f32,
+    output: []f32,
+    weight: []const f32,
+    width: usize,
+    eps: f32,
+
+    fn runRows(self: RmsNormRows, start: usize, end: usize) void {
+        if (start >= end) return;
+        const out = self.output[start * self.width .. end * self.width];
+        if (out.ptr != self.input.ptr) @memcpy(out, self.input[start * self.width .. end * self.width]);
+        activations_mod.rmsNorm(out, self.weight, self.width, self.eps);
+    }
+
+    fn dispatch(self: RmsNormRows, io: ?std.Io) !void {
+        try dispatchRowRanges(RmsNormRows, io, self, self.output.len / self.width, self.output.len);
+    }
+};
 
 fn rmsNormConsumeInputOp(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     defer maybeDiscardMappedWeightAfterUse(self, weight);
     const buf = uniqueOwnedDenseBuf(input) orelse return null;
     try prepareDataRead(weight);
-    activations_mod.rmsNorm(buf.data, getData(weight), dim, eps);
+    if (dim == 0 or buf.data.len % dim != 0) return error.InvalidTensorShape;
+    try (RmsNormRows{ .input = buf.data, .output = buf.data, .weight = getData(weight), .width = dim, .eps = eps }).dispatch(self.io);
     return input;
 }
 
@@ -38766,9 +38833,36 @@ fn ropePerItemOp(
         }
     }
 
-    ropeCore(output, positions, head_dim, rope_dim, theta, freq_scale, consecutive_pairs);
+    try (RopeChunks{ .output = output, .positions = positions, .head_dim = head_dim, .rope_dim = rope_dim, .theta = theta, .freq_scale = freq_scale, .consecutive_pairs = consecutive_pairs }).dispatch(self.io);
     return self.makeBuf(output, true);
 }
+
+/// `ropeCore` over head-sized chunks split across the pool: each chunk's
+/// rotation depends only on its own position, so the split gives the same
+/// bits (a Qwen3 reranker batch of 8 x 561 rows: 56 rotations took 173 ms
+/// on one core).
+const RopeChunks = struct {
+    const tokens_per_row = 64;
+    output: []f32,
+    positions: []const usize,
+    head_dim: usize,
+    rope_dim: usize,
+    theta: f32,
+    freq_scale: f32,
+    consecutive_pairs: bool,
+
+    fn runRows(self: RopeChunks, start: usize, end: usize) void {
+        const from = start * tokens_per_row;
+        const to = @min(end * tokens_per_row, self.positions.len);
+        if (from >= to) return;
+        ropeCore(self.output[from * self.head_dim .. to * self.head_dim], self.positions[from..to], self.head_dim, self.rope_dim, self.theta, self.freq_scale, self.consecutive_pairs);
+    }
+
+    fn dispatch(self: RopeChunks, io: ?std.Io) !void {
+        const rows = std.math.divCeil(usize, self.positions.len, tokens_per_row) catch unreachable;
+        try dispatchRowRanges(RopeChunks, io, self, rows, self.output.len);
+    }
+};
 
 fn gqaCausalAttentionOp(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, attn_bias_ct: ?CT, batch: usize, seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
@@ -54110,6 +54204,94 @@ test "layerNormConsumeInput reuses uniquely owned dense buffer" {
     try std.testing.expectApproxEqAbs(@as(f32, -0.4472136), out[1], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 0.4472136), out[2], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 1.3416407), out[3], 1e-4);
+}
+
+test "native clamp, RMS norm and per-item rotation split over the pool give the serial bits" {
+    const a = std.testing.allocator;
+    var weight_store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weight_store, null);
+    compute.io = std.testing.io;
+    defer compute.deinit();
+    // Past the 256K-element floor at which the split takes more workers.
+    const rows: usize = 1100;
+    const width: usize = 256;
+    const head_dim: usize = 64;
+    const values = try a.alloc(f32, rows * width);
+    defer a.free(values);
+    var rng = std.Random.DefaultPrng.init(0x636c616d);
+    for (values) |*value| value.* = rng.random().floatNorm(f32) * 3;
+    values[17] = std.math.nan(f32);
+    const input = try compute.makeBuf(values, false);
+    defer freeTensor(&compute, input);
+    _ = try compute.withLogicalShape(input, &.{ @intCast(rows), @intCast(width) });
+
+    for ([_][2]?f32{ .{ -1.5, 2.0 }, .{ null, 0.5 }, .{ -0.25, null } }) |bounds| {
+        const got = (try clampScalarOp(&compute, input, bounds[0], bounds[1])).?;
+        defer freeTensor(&compute, got);
+        for (values, getData(got)) |x, y| {
+            var want = x;
+            if (bounds[0]) |low| want = @max(want, low);
+            if (bounds[1]) |high| want = @min(want, high);
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(y)));
+        }
+    }
+
+    var gamma: [width]f32 = undefined;
+    for (&gamma, 0..) |*value, i| value.* = 0.5 + @as(f32, @floatFromInt(i % 7)) * 0.125;
+    const weight = try compute.makeBuf(gamma[0..], false);
+    defer freeTensor(&compute, weight);
+    values[17] = 1;
+    const normed = try rmsNormOp(&compute, input, weight, width, 1e-6);
+    defer freeTensor(&compute, normed);
+    const serial = try a.dupe(f32, values);
+    defer a.free(serial);
+    activations_mod.rmsNorm(serial, &gamma, width, 1e-6);
+    try std.testing.expectEqualSlices(u32, @ptrCast(serial), @ptrCast(getData(normed)));
+
+    const batch: usize = 4;
+    const lengths = [_]usize{ 275, 200, 275, 1 };
+    const offsets = [_]usize{ 0, 96, 3, 511 };
+    const rotated = try ropePerItemOp(&compute, input, batch, rows / batch, head_dim, head_dim, 1_000_000, 1, &lengths, &offsets, false);
+    defer freeTensor(&compute, rotated);
+    const heads = width / head_dim;
+    const positions = try a.alloc(usize, rows * heads);
+    defer a.free(positions);
+    @memset(positions, 0);
+    for (0..batch) |b| for (0..lengths[b]) |pos| for (0..heads) |h| {
+        positions[(b * (rows / batch) + pos) * heads + h] = offsets[b] + pos;
+    };
+    const want = try a.dupe(f32, values);
+    defer a.free(want);
+    ropeCore(want, positions, head_dim, head_dim, 1_000_000, 1, false);
+    try std.testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(getData(rotated)));
+}
+
+test "native reduced unmasked attention matches the flash schedule" {
+    const a = std.testing.allocator;
+    var weight_store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weight_store, null);
+    compute.io = std.testing.io;
+    defer compute.deinit();
+    const batch: usize = 2;
+    const sequence: usize = 300;
+    const heads: usize = 3;
+    const dim: usize = 64;
+    const count = batch * sequence * heads * dim;
+    var tensors: [3]CT = undefined;
+    var made: usize = 0;
+    defer for (tensors[0..made]) |tensor| freeTensor(&compute, tensor);
+    var rng = std.Random.DefaultPrng.init(0x61747465);
+    while (made < 3) : (made += 1) {
+        const data = try a.alloc(f32, count);
+        for (data) |*value| value.* = rng.random().floatNorm(f32);
+        tensors[made] = try compute.makeOwnedBuf(data);
+        _ = try compute.withLogicalShape(tensors[made], &.{ @intCast(batch * sequence), @intCast(heads * dim) });
+    }
+    const got = try unmaskedAttentionReducedOp(&compute, tensors[0], tensors[1], tensors[2], batch, sequence, heads, dim);
+    defer freeTensor(&compute, got);
+    const want = try sdpaOp(&compute, tensors[0], tensors[1], tensors[2], &.{}, null, batch, sequence, heads, dim);
+    defer freeTensor(&compute, want);
+    for (getData(want), getData(got)) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-5);
 }
 
 test "rmsNormConsumeInput reuses uniquely owned dense buffer" {
