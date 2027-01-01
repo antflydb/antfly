@@ -194,36 +194,28 @@ pub fn relativeBoundaryAttentionOp(ctx: *anyopaque, call: *const boundary.Relati
     // thread ran faster: 53 against 71 ms a request at 119 tokens
     // (docs/design/inference/plan-execution.md, GLiNER2.5 in the browser on
     // plans). Longer sequences share rows and take the compact attention.
-    if (call.relative_rows + 1 >= 2 * call.sequence) return self.ownedF32(try expandedAttention(self.allocator, call, input));
+    if (call.relative_rows + 1 >= 2 * call.sequence) return self.ownedF32(try pairAttention(self.allocator, call, input));
     const output = try compact.forward(self.allocator, null, .{ .batch = call.batch, .sequence = call.sequence, .heads = call.heads, .head_dim = call.head_dim, .relative_rows = call.relative_rows }, input);
     return self.ownedF32(output);
 }
 
-/// The attention over the expanded relative tables (`2 * sequence - 1` rows,
-/// one per offset, gathered through the offset map): the position scores as
-/// one dot product per query and key, inside the tiled online-softmax
-/// attention (`linalg.debertaDisentangledAttentionHost`). Masked query rows
-/// are zero, as in the compact attention.
-fn expandedAttention(allocator: std.mem.Allocator, call: *const boundary.RelativeAttentionCall, input: compact.Input) ![]f32 {
+/// The relative attention with one dot product per query and key for the
+/// position scores, inside the tiled online-softmax attention
+/// (`linalg.debertaDisentangledAttentionHostMapped`, reading the compact
+/// rows through the offset map). Masked query rows are zero, as in the
+/// compact attention.
+fn pairAttention(allocator: std.mem.Allocator, call: *const boundary.RelativeAttentionCall, input: compact.Input) ![]f32 {
     const linalg = @import("inference_linalg");
     const n = call.sequence;
     const hidden = try std.math.mul(usize, call.heads, call.head_dim);
-    const offsets = try std.math.sub(usize, try std.math.mul(usize, n, 2), 1);
-    if (input.map.len != offsets or input.mask.len != try std.math.mul(usize, call.batch, n)) return error.InvalidBoundaryDeviceShape;
-    const qr = try allocator.alloc(f32, try std.math.mul(usize, offsets, hidden));
-    defer allocator.free(qr);
-    const kr = try allocator.alloc(f32, qr.len);
-    defer allocator.free(kr);
-    for (input.map, 0..) |raw, k| {
-        if (raw < 0 or @as(usize, @intCast(raw)) >= call.relative_rows) return error.InvalidBoundaryRouting;
-        const row: usize = @intCast(raw);
-        @memcpy(qr[k * hidden ..][0..hidden], input.qr[row * hidden ..][0..hidden]);
-        @memcpy(kr[k * hidden ..][0..hidden], input.kr[row * hidden ..][0..hidden]);
-    }
+    if (input.mask.len != try std.math.mul(usize, call.batch, n)) return error.InvalidBoundaryDeviceShape;
     const mask = try allocator.alloc(i64, input.mask.len);
     defer allocator.free(mask);
     for (mask, input.mask) |*wide, value| wide.* = value;
-    const output = try linalg.debertaDisentangledAttentionHost(allocator, input.q, input.k, input.v, qr, kr, mask, call.batch, n, call.heads, call.head_dim);
+    const output = linalg.debertaDisentangledAttentionHostMapped(allocator, input.q, input.k, input.v, input.qr, input.kr, input.map, call.relative_rows, mask, call.batch, n, call.heads, call.head_dim) catch |err| switch (err) {
+        error.InvalidAttentionShape => return error.InvalidBoundaryDeviceShape,
+        else => return err,
+    };
     errdefer allocator.free(output);
     for (input.mask, 0..) |value, token| {
         if (value == 0) @memset(output[token * hidden ..][0..hidden], 0);
@@ -291,7 +283,7 @@ test "wasm boundary kernels follow the shared GPU element bodies" {
     try std.testing.expectError(error.InvalidBoundaryDeviceShape, cb.boundaryKernel(&.{ .kind = .mask_rows, .inputs = &.{ values, values }, .dims = .{ 3, 2, 0, 0, 0, 0, 0, 0 } }));
 }
 
-test "wasm expanded relative attention matches the compact attention" {
+test "wasm per-pair relative attention matches the compact attention" {
     try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(7);
@@ -325,7 +317,7 @@ test "wasm expanded relative attention matches the compact attention" {
         const expected = try compact.forward(a, null, .{ .batch = batch, .sequence = n, .heads = heads, .head_dim = d, .relative_rows = rows }, input);
         defer a.free(expected);
         const call = boundary.RelativeAttentionCall{ .query = undefined, .key = undefined, .value = undefined, .relative_query = undefined, .relative_key = undefined, .relative_ids = undefined, .mask = undefined, .batch = batch, .sequence = n, .heads = heads, .head_dim = d, .relative_rows = rows };
-        const actual = try expandedAttention(a, &call, input);
+        const actual = try pairAttention(a, &call, input);
         defer a.free(actual);
         for (expected, actual) |e, v| try std.testing.expectApproxEqAbs(e, v, 1e-5);
     }
