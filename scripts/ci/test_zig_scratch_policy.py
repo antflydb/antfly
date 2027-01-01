@@ -18412,12 +18412,13 @@ class DatabaseFilePolicy(unittest.TestCase):
             for method in methods
         )
         actual = Counter(storage_io_sites(ROOT))
-        self.assertEqual(
-            actual,
-            expected,
-            "Review inheritance of storage, staging and key dependencies. "
-            f"New I/O {actual - expected}. Removed {expected - actual}",
-        )
+        # A diff of both complete inventories can hide the changed sites
+        # when CI truncates the failure. Preserve the count at each site.
+        if actual != expected:
+            self.fail(
+                "Review inheritance of storage, staging and key dependencies. "
+                f"New I/O {actual - expected}. Removed {expected - actual}"
+            )
 
     def test_leann_statement_pin_preserves_generation_and_protection(self):
         graph = (ROOT / "antfly-embedded/src/storage/leann_store.zig").read_text()

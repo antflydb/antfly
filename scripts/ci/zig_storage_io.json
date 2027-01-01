@@ -534,6 +534,7 @@
     ["acquireNativeStorageLease", "NativeStorage"],
     ["transferNativeStorageOwnership", "NativeStorage"],
     ["writeMarkerForTest", "writeFile"],
+    ["checkManagedDirectoryRewrap", "writeFile", "writeFile", "begin_atomic_write", "writeFile", "writeFile", "writeFile"],
     ["writeUnknownTombstoneFixture", "writeFileAbsolute"],
     ["openRunSource", "openLeasedImmutableSource"],
     ["writeSignalForTest", "native.write"]
@@ -1456,7 +1457,8 @@
     ["acquire", "createFile", "openFile"]
   ],
   "antfly/src/standalone/runtime.zig": [
-    ["writeFileAtomically", "createFilePortable", "writer", "rename"]
+    ["writeFileAtomically", "createFilePortable", "writer", "rename"],
+    ["exercisePinnedPortableCopy", "seed_files.copy"]
   ],
   "antfly/src/storage/backup_repository.zig": [
     ["verifyFileDigest", "openFileAbsolute", "openFile"],
