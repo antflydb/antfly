@@ -7865,6 +7865,11 @@ pub const Node = struct {
             a4b_request,
         );
         defer allocator.free(text);
+        // Loading the model and its tokenizer freed large construction
+        // buffers (the GGUF vocabulary parse, the tokenizer's JSON tree) that
+        // the allocator keeps dirty in the process footprint until a
+        // pressure event; release them once the warm request is done.
+        _ = platform.allocator.reclaimUnusedProcessMemory();
         const elapsed_ms = elapsedMs(started_at_ns, embedTimingNowNs());
         std.log.info(
             "warmed inference generator model={s} elapsed_ms={d} resolve_ms={d} load_ms={d} setup_ms={d} generate_ms={d}",
