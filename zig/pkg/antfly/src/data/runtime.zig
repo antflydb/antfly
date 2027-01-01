@@ -1075,6 +1075,7 @@ fn publicApiHttpxConfig(
         .host = cfg.bind_host,
         .port = cfg.bind_port,
         .max_body_size = cfg.max_request_bytes,
+        .handler_thread_stack_size = antfly.public_api.http_server.public_api_handler_stack_size,
         .max_route_body_size = @import("antfly_public_limits").max_route_body_bytes,
         .header_read_timeout_ms = cfg.header_read_timeout_ms,
         .body_read_timeout_ms = cfg.body_read_timeout_ms,
@@ -26554,6 +26555,7 @@ pub const DataServer = struct {
         errdefer observer_lease.release();
         runtime.* = httpx.HttpRuntime.init(self.alloc, .{
             .observer_io = observer_lease.io(),
+            .handler_thread_stack_size = listener_config.handler_thread_stack_size,
             .max_active_h1_requests = listener_config.max_connections,
             .max_active_connections = @as(usize, listener_config.max_connections) +| health_metrics.max_connections,
             .max_active_requests = @as(usize, listener_config.max_request_tasks) +| health_metrics.max_connections,
@@ -72706,6 +72708,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(public_api_max_active_requests, cfg.max_active_requests);
 
             const server_config = publicApiHttpxConfig(cfg, null);
+            try std.testing.expectEqual(@import("antfly_local_sources").runtime_thread_config.catalog_stack_size, server_config.handler_thread_stack_size);
             try std.testing.expectEqual(public_api_max_connection_threads, server_config.max_connections);
             try std.testing.expectEqual(public_api_max_active_requests, server_config.max_request_tasks);
             try std.testing.expectEqual(public_api_max_active_requests, server_config.max_h1_inflight_bodies);

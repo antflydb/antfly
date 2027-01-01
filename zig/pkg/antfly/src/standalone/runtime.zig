@@ -9136,6 +9136,7 @@ pub fn runFromIterator(
     defer http_observer_lease.release();
     var http_runtime = httpx.HttpRuntime.init(alloc, .{
         .observer_io = http_observer_lease.io(),
+        .handler_thread_stack_size = public_http_config.handler_thread_stack_size,
         .max_active_h1_requests = public_http_config.max_connections,
         .max_active_connections = @as(usize, public_http_config.max_connections) +| antfly.common.health_server.max_connections,
         .max_active_requests = @as(usize, public_http_config.max_request_tasks) +| antfly.common.health_server.max_connections,
@@ -9675,6 +9676,7 @@ fn publicHttpServerConfig(bind_host: []const u8, bind_port: u16) httpx.ServerCon
         .host = bind_host,
         .port = bind_port,
         .max_body_size = antfly.public_api.http_server.public_api_max_request_body_bytes,
+        .handler_thread_stack_size = antfly.public_api.http_server.public_api_handler_stack_size,
         .max_route_body_size = @import("antfly_public_limits").max_route_body_bytes,
         .max_streamed_body_size = native_checkpoint_upload_limit,
         // Bound aggregate request-body buffering across HTTP/1 and HTTP/2.
@@ -14773,6 +14775,7 @@ test "only native checkpoint resume admits large streamed uploads" {
 
 test "standalone public HTTP server is restart-safe and uses public API request body limit" {
     const cfg = publicHttpServerConfig("127.0.0.1", 8080);
+    try std.testing.expectEqual(@import("antfly_local_sources").runtime_thread_config.catalog_stack_size, cfg.handler_thread_stack_size);
     try std.testing.expect(cfg.reuse_address);
     try std.testing.expect(!cfg.reuse_port);
     try std.testing.expectEqual(antfly.public_api.http_server.public_api_max_request_body_bytes, cfg.max_body_size);

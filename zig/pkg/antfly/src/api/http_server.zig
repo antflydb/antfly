@@ -561,6 +561,9 @@ fn parseSseEventsAlloc(alloc: std.mem.Allocator, body: []const u8) ![]TestSseEve
 }
 
 pub const public_api_max_request_body_bytes: usize = public_limits.max_request_body_bytes;
+/// After durable registration, SQL session enrollment can still run catalog
+/// work on the HTTP/1 connection or HTTP/2 request worker.
+pub const public_api_handler_stack_size = @import("antfly_local_sources").runtime_thread_config.catalog_stack_size;
 const max_concurrent_restore_jobs: usize = 2;
 /// Research and retrieval job passes queued or running in the background lane.
 const max_scheduled_agent_jobs: usize = 8;
