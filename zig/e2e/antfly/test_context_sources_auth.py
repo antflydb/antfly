@@ -6319,11 +6319,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     edge_observations = {}
 
-    def edge_published():
+    def edge_published(initial):
         response = api.request_raw("POST", query_path, json=reachable)
         code = response.status_code
         edge_observations[code] = edge_observations.get(code, 0) + 1
-        if response.status_code == 503:
+        if initial and _setup_unavailable(response) == "index_rebuilding":
             return None
         assert response.status_code == 200, response.text
         return response.json()["responses"][0]["hits"]["hits"]
@@ -6333,13 +6333,20 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert "classified comet" in str(api.get(path)["_artifacts"]["brief"])
         # Graph contributors publish asynchronously after the generator responds.
         edge_observations.clear()
-        hits = _wait_until(edge_published, timeout=30)
+        hits = _wait_until(lambda: edge_published(initial), timeout=30)
         assert hits, (
             edge_observations,
             _projection_status(api, "edge_outputs", "relations"),
         )
         assert {hit["_id"] for hit in hits} == {"fact"}
-        walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
+        # A reachable hit proves the edge was published. A traversal can
+        # still need a backfilling reader on another range. Only the first
+        # populated traversal may wait for that exact readiness response.
+        traversal = _public_projection_control(
+            lambda: api.request_raw("POST", query_path, json=graph, timeout=10),
+            initial=initial,
+        )
+        walk = traversal.json()["responses"][0]["graph_results"]["walk"]
         assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
         filtered = api.post(query_path, stored_walk)["responses"][0]["graph_results"]
         assert [node["key"] for node in filtered["walk"]["nodes"]] == ["fact"]
