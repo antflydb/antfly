@@ -255,7 +255,15 @@ pub const Pipeline = struct {
             visual_total += prepared[index].visual_tokens;
         }
         const layer_count = prepared[members[0]].prepared.deepstack_layer_count;
-        const total_rows = try std.math.mul(usize, batch, seq_len);
+        // Several prompts pack their rows back to back where the backend's
+        // attention sublayer takes packed causal prompts.
+        const packing = packedPromptRows(cb, self.gpt_config);
+        var packed_total: usize = 0;
+        for (members) |index| packed_total += prepared[index].prompt_tokens;
+        const total_rows = if (packing) packed_total else try std.math.mul(usize, batch, seq_len);
+        const starts = try self.allocator.alloc(i32, batch + 1);
+        defer self.allocator.free(starts);
+        starts[0] = 0;
         const positions = try self.allocator.alloc(u32, try std.math.mul(usize, total_rows, 3));
         defer self.allocator.free(positions);
         @memset(positions, 0);
@@ -271,7 +279,8 @@ pub const Pipeline = struct {
             const document = &prepared[index];
             const tokens = document.prompt_tokens;
             if (document.prepared.deepstack_layer_count != layer_count) return error.InvalidDeepstackContext;
-            const row_base = slot * seq_len;
+            const row_base = if (packing) @as(usize, @intCast(starts[slot])) else slot * seq_len;
+            starts[slot + 1] = @intCast(row_base + tokens);
             for (0..3) |axis| @memcpy(
                 positions[axis * total_rows + row_base ..][0..tokens],
                 document.prepared.plan.mrope_positions[axis * tokens ..][0..tokens],
@@ -297,13 +306,16 @@ pub const Pipeline = struct {
                 const rows = try cb.fromFloat32Shape(zeros, &.{ @intCast(total_rows), @intCast(hidden) });
                 errdefer cb.free(rows);
                 for (members, 0..) |index, slot| {
-                    if (!try cb.copyRows2D(self.allocator, rows, slot * seq_len, prepared[index].prepared.input_embeddings.?, 0, prepared[index].prompt_tokens, hidden)) {
+                    const row_base = if (packing) @as(usize, @intCast(starts[slot])) else slot * seq_len;
+                    if (!try cb.copyRows2D(self.allocator, rows, row_base, prepared[index].prepared.input_embeddings.?, 0, prepared[index].prompt_tokens, hidden)) {
                         cb.free(rows);
                         break :copied;
                     }
                 }
                 break :blk rows;
             }
+            // Packing needs the row copy.
+            if (packing) return error.UnsupportedOperation;
             // A backend without the row copy, or one that declined these
             // tensors (Metal), joins the prompts and their zero padding row
             // blocks in order.
@@ -337,7 +349,7 @@ pub const Pipeline = struct {
         defer if (batch != 1) cb.free(embeddings);
 
         const planned = (self.config.planned orelse true) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal);
-        return (try self.scoreBatchDevice(embeddings, batch, seq_len, visual_total, layer_count, positions, mask, deepstack, final_rows, planned)) orelse error.UnsupportedOperation;
+        return (try self.scoreBatchDevice(embeddings, batch, seq_len, visual_total, layer_count, positions, mask, deepstack, final_rows, planned, if (packing) starts else null)) orelse error.UnsupportedOperation;
     }
 
     /// `scoreBatch`'s forward over device inputs
@@ -347,11 +359,14 @@ pub const Pipeline = struct {
     /// first, so on CUDA the planned forward records its frames once per
     /// shape and later batches of that shape replay them without running its
     /// calls. Null when the backend takes no integer uploads.
-    fn scoreBatchDevice(self: *Pipeline, embeddings: CT, batch: usize, seq_len: usize, visual_total: usize, layer_count: usize, positions: []const u32, mask: []const bool, deepstack: []const f32, final_rows: []const i64, planned: bool) !?[]f32 {
+    fn scoreBatchDevice(self: *Pipeline, embeddings: CT, batch: usize, seq_len: usize, visual_total: usize, layer_count: usize, positions: []const u32, mask: []const bool, deepstack: []const f32, final_rows: []const i64, planned: bool, packed_starts: ?[]const i32) !?[]f32 {
         const cb = self.cb;
         const allocator = self.allocator;
         const hidden: usize = @intCast(self.gpt_config.hidden_size);
-        const total_rows = batch * seq_len;
+        const total_rows = if (packed_starts) |starts| @as(usize, @intCast(starts[batch])) else batch * seq_len;
+        const starts_ct: ?CT = if (packed_starts) |starts| (try cb.fromInt32Shape(starts, &.{@intCast(batch + 1)})) orelse return null else null;
+        defer if (starts_ct) |tensor| cb.free(tensor);
+        const rows_per_forward = if (packed_starts != null) total_rows else seq_len;
         const positions_ct = (try cb.fromInt32Shape(@as([]const i32, @ptrCast(positions)), &.{@intCast(positions.len)})) orelse return null;
         defer cb.free(positions_ct);
         // Each tap's visual rows, then the tap's zero row.
@@ -395,9 +410,10 @@ pub const Pipeline = struct {
         const rows: gpt_arch.Qwen3VlDeepstackRows = .{ .table = table, .table_rows = table_rows, .indices = indices };
         const decode_context = gpt_arch.DecodeContext{
             .attention_mode = .full_recompute,
-            .total_sequence_len = seq_len,
-            .query_sequence_len = seq_len,
-            .kv_sequence_len = seq_len,
+            .total_sequence_len = rows_per_forward,
+            .query_sequence_len = rows_per_forward,
+            .kv_sequence_len = rows_per_forward,
+            .packed_causal = if (starts_ct) |starts| .{ .starts = starts, .prompts = batch, .longest = seq_len } else null,
             .mrope_positions = positions,
             .mrope_positions_device = positions_ct,
             .qwen3vl_visual_mask = mask,
@@ -420,9 +436,9 @@ pub const Pipeline = struct {
         const forward = Forward{
             .allocator = allocator,
             .cfg = self.gpt_config,
-            .inputs = .{ .embeddings = embeddings, .final_rows = finals, .head_rows = head_rows, .host_final_rows = final_rows, .host_head_rows = head_ids },
-            .batch = batch,
-            .seq_len = seq_len,
+            .inputs = .{ .embeddings = embeddings, .final_rows = finals, .head_rows = head_rows, .host_final_rows = final_rows, .host_head_rows = head_ids, .prompts = if (packed_starts != null) batch else 0 },
+            .batch = if (packed_starts != null) 1 else batch,
+            .seq_len = rows_per_forward,
             .decode_context = &decode_context,
         };
         var replay_inputs: std.ArrayList(CT) = .empty;
@@ -430,8 +446,9 @@ pub const Pipeline = struct {
         try replay_inputs.appendSlice(allocator, &.{ embeddings, positions_ct, table });
         try replay_inputs.appendSlice(allocator, indices);
         try replay_inputs.appendSlice(allocator, &.{ finals, head_rows });
+        if (starts_ct) |starts| try replay_inputs.append(allocator, starts);
         var hasher = std.hash.Wyhash.init(0x71336d72);
-        hasher.update(std.mem.asBytes(&[_]usize{ batch, seq_len, hidden, self.gpt_config.num_hidden_layers, layer_count, visual_total, @backingInt(cb.kind()) }));
+        hasher.update(std.mem.asBytes(&[_]usize{ batch, seq_len, hidden, self.gpt_config.num_hidden_layers, layer_count, visual_total, @backingInt(cb.kind()), total_rows, @intFromBool(packed_starts != null) }));
         var direct = cb.*;
         const logits = if (planned)
             (try plan_mod.runDetachedReplayable(cb.*, multimodalPlans(), hasher.final(), plan_mod.streamedReplayOptions(cb), Forward, forward, .{ .inputs = replay_inputs.items, .host = 0 })) orelse try forward.run(&direct)
@@ -439,6 +456,14 @@ pub const Pipeline = struct {
             try forward.run(&direct);
         defer cb.free(logits);
         return try gpt_arch.qwen3RerankerScores(cb, allocator, logits, batch);
+    }
+
+    /// Whether a batch of prompts on `cb` packs its rows: the CUDA attention
+    /// sublayer takes packed causal prompts of this geometry.
+    fn packedPromptRows(cb: *const ops.ComputeBackend, cfg: gpt_arch.Config) bool {
+        if (comptime !@import("build_options").enable_cuda) return false;
+        if (cb.kind() != .cuda) return false;
+        return @import("../ops/cuda/cuda_compute.zig").CudaCompute.packedCausalAttentionEnabled(cb, cfg.num_attention_heads, cfg.effectiveKVHeadsForLayer(0), cfg.effectiveHeadDimForLayer(0));
     }
 
     fn prepareDocument(

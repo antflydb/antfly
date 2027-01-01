@@ -802,6 +802,11 @@ pub const cuda_paged_relative_tiles =
 pub const PagedCausal = struct {
     name: []const u8,
     head_dim: u32,
+    /// Also render `<varlen>`: packed sequences of different lengths, one
+    /// z-block each (`renderCudaPagedCausalVarlenEntry`).
+    varlen: ?[]const u8 = null,
+    /// Also render the packed entry with F16 queries and BF16 output.
+    varlen_f16q_bf16o: ?[]const u8 = null,
 };
 
 /// The CUDA causal paged prefill: F32 queries against 16-token pages of F16
@@ -833,6 +838,22 @@ pub const cuda_paged_causal_tiles =
     \\    return uint32_t(__half_as_ushort(__float2half_rn(a))) | (uint32_t(__half_as_ushort(__float2half_rn(b))) << 16);
     \\}
     \\
+    \\// F16 queries are the F32 queries rounded as `pack_pair` rounds them.
+    \\__device__ uint32_t pack_pair(__half a, __half b) {
+    \\    return uint32_t(__half_as_ushort(a)) | (uint32_t(__half_as_ushort(b)) << 16);
+    \\}
+    \\
+    \\__device__ __half to_half(float a) { return __float2half_rn(a); }
+    \\__device__ __half to_half(__half a) { return a; }
+    \\
+    \\__device__ void store_output(float* output, size_t index, float value) { output[index] = value; }
+    \\
+    \\// BF16 output: the F32 value rounded to nearest even (`antfly_f32_to_bf16`).
+    \\__device__ void store_output(unsigned short* output, size_t index, float value) {
+    \\    const unsigned bits = __float_as_uint(value);
+    \\    output[index] = (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    \\}
+    \\
     \\template<bool Transpose>
     \\__device__ void load_pair(const __half* source, uint32_t& a, uint32_t& b) {
     \\    const uint32_t offset = __cvta_generic_to_shared(source);
@@ -858,9 +879,9 @@ pub const cuda_paged_causal_tiles =
     \\        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     \\}
     \\
-    \\template<unsigned HeadDim>
+    \\template<unsigned HeadDim, typename Query = float, typename Output = float>
     \\__device__ __forceinline__ void tile(
-    \\    float* output, const float* query, const __half* keys, const __half* values, const uint32_t* page_ids,
+    \\    Output* output, const Query* query, const __half* keys, const __half* values, const uint32_t* page_ids,
     \\    unsigned rows, unsigned heads, unsigned kv_heads, unsigned capacity, unsigned page_count,
     \\    unsigned query_start, float scale
     \\) {
@@ -897,8 +918,8 @@ pub const cuda_paged_causal_tiles =
     \\    #pragma unroll
     \\    for (unsigned d = 0; d < HeadDim / 16; ++d) {
     \\        const unsigned element = d * 16 + pair;
-    \\        const float* low = query + (valid[0] ? query_head[0] * HeadDim : 0);
-    \\        const float* high = query + (valid[1] ? query_head[1] * HeadDim : 0);
+    \\        const Query* low = query + (valid[0] ? query_head[0] * HeadDim : 0);
+    \\        const Query* high = query + (valid[1] ? query_head[1] * HeadDim : 0);
     \\        q[d][0] = pack_pair(low[element], low[element + 1]);
     \\        q[d][1] = pack_pair(high[element], high[element + 1]);
     \\        q[d][2] = pack_pair(low[element + 8], low[element + 9]);
@@ -1012,8 +1033,8 @@ pub const cuda_paged_causal_tiles =
     \\        #pragma unroll
     \\        for (unsigned d = 0; d < HeadDim / 8; ++d) {
     \\            const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
-    \\            output[idx] = out[d][r * 2] * inverse;
-    \\            output[idx + 1] = out[d][r * 2 + 1] * inverse;
+    \\            store_output(output, idx, out[d][r * 2] * inverse);
+    \\            store_output(output, idx + 1, out[d][r * 2 + 1] * inverse);
     \\        }
     \\    }
     \\}
@@ -1033,9 +1054,9 @@ pub const cuda_paged_causal_tiles =
     \\// Wide head dims: 64 query rows by 64 keys with the queries staged once
     \\// in shared memory and one buffer holding the key tile, then the value
     \\// tile. Softmax state and output stay in registers.
-    \\template<unsigned HeadDim>
+    \\template<unsigned HeadDim, typename Query = float, typename Output = float>
     \\__device__ __forceinline__ void shared_query_tile(
-    \\    float* output, const float* query, const __half* keys, const __half* values, const uint32_t* page_ids,
+    \\    Output* output, const Query* query, const __half* keys, const __half* values, const uint32_t* page_ids,
     \\    unsigned rows, unsigned heads, unsigned kv_heads, unsigned capacity, unsigned page_count,
     \\    unsigned query_start, float scale
     \\) {
@@ -1075,7 +1096,7 @@ pub const cuda_paged_causal_tiles =
     \\        const unsigned row = first_row + tile_row / group;
     \\        const size_t head = size_t(row) * heads + kv_head * group + tile_row % group;
     \\        query_tile[tile_row][tile_column(tile_row, feature)] =
-    \\            row < rows ? __float2half_rn(query[head * HeadDim + feature]) : __float2half_rn(0.0f);
+    \\            row < rows ? to_half(query[head * HeadDim + feature]) : __float2half_rn(0.0f);
     \\    }
     \\
     \\    const unsigned end = query_start + min(rows, first_row + tile_rows);
@@ -1198,8 +1219,8 @@ pub const cuda_paged_causal_tiles =
     \\        #pragma unroll
     \\        for (unsigned d = 0; d < HeadDim / 8; ++d) {
     \\            const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
-    \\            output[idx] = out[d][r * 2] * inverse;
-    \\            output[idx + 1] = out[d][r * 2 + 1] * inverse;
+    \\            store_output(output, idx, out[d][r * 2] * inverse);
+    \\            store_output(output, idx + 1, out[d][r * 2 + 1] * inverse);
     \\        }
     \\    }
     \\}
@@ -1228,6 +1249,41 @@ pub fn renderCudaPagedCausalEntry(comptime desc: PagedCausal) []const u8 {
     , .{ desc.name, desc.head_dim, pagedCausalThreads(desc.head_dim), if (desc.head_dim > 128) "shared_query_tile" else "tile" });
 }
 
+/// Packed causal prompts in one launch: sequence `z` is rows `[starts[z],
+/// starts[z + 1])` of `query`, `output`, `keys` and `values` (token-major,
+/// contiguous, each its own positions from zero; the identity page table).
+/// The grid's x extent covers the longest sequence; blocks past a shorter
+/// sequence's rows return at once.
+pub fn renderCudaPagedCausalVarlenEntry(comptime desc: PagedCausal) []const u8 {
+    return renderVarlen(desc, desc.varlen orelse @compileError("no varlen entry name"), "float", "float");
+}
+
+/// The packed entry reading F16 queries (the F32 queries rounded as the
+/// tiles round them) and writing BF16 rows (the F32 output rounded to
+/// nearest even): the same arithmetic, two-byte rows in and out.
+pub fn renderCudaPagedCausalVarlenHalfEntry(comptime desc: PagedCausal) []const u8 {
+    return renderVarlen(desc, desc.varlen_f16q_bf16o orelse @compileError("no entry name"), "__half", "unsigned short");
+}
+
+fn renderVarlen(comptime desc: PagedCausal, comptime name: []const u8, comptime query: []const u8, comptime output: []const u8) []const u8 {
+    return fmt(
+        \\extern "C" __global__ __launch_bounds__({2d})
+        \\void {0s}(
+        \\    {4s}* output, const {5s}* query, const __half* keys, const __half* values, const uint32_t* starts,
+        \\    unsigned heads, unsigned kv_heads, float scale
+        \\) {{
+        \\    const unsigned start = starts[blockIdx.z];
+        \\    const unsigned rows = starts[blockIdx.z + 1] - start;
+        \\    output += size_t(start) * heads * {1d};
+        \\    query += size_t(start) * heads * {1d};
+        \\    keys += size_t(start) * kv_heads * {1d};
+        \\    values += size_t(start) * kv_heads * {1d};
+        \\    antfly_paged_causal_prefill_f16::{3s}<{1d}, {5s}, {4s}>(output, query, keys, values, nullptr, rows, heads, kv_heads, rows, 0u, 0u, scale);
+        \\}}
+        \\
+    , .{ name, desc.head_dim, pagedCausalThreads(desc.head_dim), if (desc.head_dim > 128) "shared_query_tile" else "tile", output, query });
+}
+
 /// Threads of a block.
 pub fn pagedCausalThreads(head_dim: usize) usize {
     return if (head_dim > 128) 128 else 256;
@@ -1247,7 +1303,11 @@ pub fn pagedCausalSharedBytes(head_dim: usize) usize {
 pub fn renderCudaPagedCausalSource(comptime descs: []const PagedCausal) []const u8 {
     comptime {
         var out: []const u8 = "#include <cuda_fp16.h>\n#include <stdint.h>\n#include <math.h>\n\n" ++ cuda_paged_causal_tiles;
-        for (descs) |d| out = out ++ "\n" ++ renderCudaPagedCausalEntry(d);
+        for (descs) |d| {
+            out = out ++ "\n" ++ renderCudaPagedCausalEntry(d);
+            if (d.varlen != null) out = out ++ "\n" ++ renderCudaPagedCausalVarlenEntry(d);
+            if (d.varlen_f16q_bf16o != null) out = out ++ "\n" ++ renderCudaPagedCausalVarlenHalfEntry(d);
+        }
         return out;
     }
 }

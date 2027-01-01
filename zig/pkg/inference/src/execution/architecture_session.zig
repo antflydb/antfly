@@ -9464,16 +9464,57 @@ fn runReranker(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.A
     const attention_mask = inputs[1].asInt64();
     if (batch == 0 or seq_len == 0 or input_ids.len != total or attention_mask.len != total) return error.InvalidRerankerInputShape;
 
-    const narrow = try allocator.alloc(i32, total);
-    defer allocator.free(narrow);
-    for (narrow, input_ids) |*out, id| out.* = std.math.cast(i32, id) orelse return error.InvalidRerankerInputShape;
-    const ids = (try cb.fromInt32Shape(narrow, &.{@intCast(total)})) orelse return null;
-    defer cb.free(ids);
+    // Several prompts pack their real rows back to back where the backend's
+    // attention sublayer takes packed causal prompts: no padded row is
+    // projected or attended.
+    const packing = packedRerankerRows(cb, cfg);
     const final_rows = try gpt_arch.activeFinalRowIndices(i64, allocator, attention_mask, batch, seq_len);
     defer allocator.free(final_rows);
+    var rows = total;
+    var starts_host: ?[]i32 = null;
+    defer if (starts_host) |values| allocator.free(values);
+    var longest: usize = seq_len;
+    if (packing) {
+        const offsets = try allocator.alloc(i32, batch + 1);
+        starts_host = offsets;
+        offsets[0] = 0;
+        longest = 0;
+        for (final_rows, 0..) |last, b| {
+            const length = std.math.cast(usize, last) orelse return error.InvalidRerankerInputShape;
+            const count = length + 1 - b * seq_len;
+            longest = @max(longest, count);
+            offsets[b + 1] = std.math.cast(i32, @as(usize, @intCast(offsets[b])) + count) orelse return error.InvalidRerankerInputShape;
+        }
+        rows = @intCast(offsets[batch]);
+    }
+    const narrow = try allocator.alloc(i32, rows);
+    defer allocator.free(narrow);
+    const packed_ids = try allocator.alloc(i64, if (packing) rows else 0);
+    defer allocator.free(packed_ids);
+    const row_positions_host = try allocator.alloc(i32, if (packing) rows else 0);
+    defer allocator.free(row_positions_host);
+    const packed_finals = try allocator.alloc(i64, if (packing) batch else 0);
+    defer allocator.free(packed_finals);
     const final_narrow = try allocator.alloc(i32, batch);
     defer allocator.free(final_narrow);
-    for (final_narrow, final_rows) |*out, row| out.* = std.math.cast(i32, row) orelse return error.InvalidRerankerInputShape;
+    if (packing) {
+        const offsets = starts_host.?;
+        for (0..batch) |b| {
+            const begin: usize = @intCast(offsets[b]);
+            const count: usize = @as(usize, @intCast(offsets[b + 1])) - begin;
+            for (0..count) |at| {
+                packed_ids[begin + at] = input_ids[b * seq_len + at];
+                row_positions_host[begin + at] = @intCast(at);
+            }
+            packed_finals[b] = @intCast(begin + count - 1);
+        }
+    }
+    const host_ids: []const i64 = if (packing) packed_ids else input_ids;
+    const host_finals: []const i64 = if (packing) packed_finals else final_rows;
+    for (narrow, host_ids) |*out, id| out.* = std.math.cast(i32, id) orelse return error.InvalidRerankerInputShape;
+    const ids = (try cb.fromInt32Shape(narrow, &.{@intCast(rows)})) orelse return null;
+    defer cb.free(ids);
+    for (final_narrow, host_finals) |*out, row| out.* = std.math.cast(i32, row) orelse return error.InvalidRerankerInputShape;
     const finals = (try cb.fromInt32Shape(final_narrow, &.{@intCast(batch)})) orelse return null;
     defer cb.free(finals);
     const head_ids = try gpt_arch.qwen3RerankerHeadRows(cb);
@@ -9486,17 +9527,32 @@ fn runReranker(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.A
     var positions: ?ops.CT = null;
     defer if (positions) |tensor| cb.free(tensor);
     if (cfg.family == .qwen3_vl) {
-        const values = try gpt_arch.qwen3VlTextMropePositions(allocator, attention_mask, batch, seq_len);
+        const values = if (packing) packed_positions: {
+            const axes = try allocator.alloc(u32, 3 * rows);
+            for (0..3) |axis| {
+                for (row_positions_host, 0..) |position, row| axes[axis * rows + row] = @intCast(position);
+            }
+            break :packed_positions axes;
+        } else try gpt_arch.qwen3VlTextMropePositions(allocator, attention_mask, batch, seq_len);
         positions_host = values;
         positions = (try cb.fromInt32Shape(@as([]const i32, @ptrCast(values)), &.{@intCast(values.len)})) orelse return null;
     }
-    const decode_context: ?gpt_arch.DecodeContext = if (positions_host) |values| .{
+    var starts: ?ops.CT = null;
+    defer if (starts) |tensor| cb.free(tensor);
+    var row_positions: ?ops.CT = null;
+    defer if (row_positions) |tensor| cb.free(tensor);
+    if (packing) {
+        starts = (try cb.fromInt32Shape(starts_host.?, &.{@intCast(batch + 1)})) orelse return null;
+        if (cfg.family != .qwen3_vl) row_positions = (try cb.fromInt32Shape(row_positions_host, &.{@intCast(rows)})) orelse return null;
+    }
+    const decode_context: ?gpt_arch.DecodeContext = if (positions_host != null or packing) .{
         .attention_mode = .full_recompute,
-        .total_sequence_len = seq_len,
-        .query_sequence_len = seq_len,
-        .kv_sequence_len = seq_len,
-        .mrope_positions = values,
+        .total_sequence_len = if (packing) rows else seq_len,
+        .query_sequence_len = if (packing) rows else seq_len,
+        .kv_sequence_len = if (packing) rows else seq_len,
+        .mrope_positions = positions_host,
         .mrope_positions_device = positions,
+        .packed_causal = if (packing) .{ .starts = starts.?, .row_positions = row_positions, .prompts = batch, .longest = longest } else null,
     } else null;
 
     const Forward = struct {
@@ -9514,20 +9570,22 @@ fn runReranker(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.A
     const forward = Forward{
         .allocator = allocator,
         .cfg = cfg,
-        .inputs = .{ .ids = ids, .final_rows = finals, .head_rows = head_rows, .host_ids = input_ids, .host_final_rows = final_rows, .host_head_rows = head_ids },
-        .batch = batch,
-        .seq_len = seq_len,
+        .inputs = .{ .ids = ids, .final_rows = finals, .head_rows = head_rows, .host_ids = host_ids, .host_final_rows = host_finals, .host_head_rows = head_ids, .prompts = if (packing) batch else 0 },
+        .batch = if (packing) 1 else batch,
+        .seq_len = if (packing) rows else seq_len,
         .decode_context = if (decode_context) |*context| context else null,
     };
-    var replay_inputs: [4]ops.CT = .{ ids, finals, head_rows, undefined };
-    var replay_count: usize = 3;
-    if (positions) |tensor| {
-        replay_inputs[3] = tensor;
-        replay_count = 4;
-    }
+    var replay_inputs: [6]ops.CT = undefined;
+    var replay_count: usize = 0;
+    for ([_]?ops.CT{ ids, finals, head_rows, positions, starts, row_positions }) |maybe| if (maybe) |tensor| {
+        replay_inputs[replay_count] = tensor;
+        replay_count += 1;
+    };
     const logits = if (cache) |plans| planned: {
         var hasher = std.hash.Wyhash.init(0x71337270);
         hasher.update(std.mem.asBytes(&planKey(self, inputs)));
+        // Packed forwards of one padded shape differ in their row count.
+        if (packing) hasher.update(std.mem.asBytes(&rows));
         break :planned (try plan_mod.runDetachedReplayable(cb.*, plans, hasher.final(), plan_mod.streamedReplayOptions(cb), Forward, forward, .{ .inputs = replay_inputs[0..replay_count], .host = 0 })) orelse return null;
     } else try forward.run(cb);
     defer cb.free(logits);
@@ -9539,6 +9597,17 @@ fn runReranker(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.A
     const result = try allocator.alloc(Tensor, 1);
     result[0] = output_tensor;
     return result;
+}
+
+/// Whether a Qwen3 reranker request on `cb` packs its prompts' rows: the
+/// CUDA attention sublayer takes packed causal prompts of this geometry.
+fn packedRerankerRows(cb: *const ops.ComputeBackend, cfg: gpt_arch.Config) bool {
+    if (comptime !build_options.enable_cuda) return false;
+    if (cfg.family != .qwen3 and cfg.family != .qwen3_vl) return false;
+    for (0..cfg.num_hidden_layers) |layer| {
+        if (cfg.effectiveHeadDimForLayer(layer) != cfg.effectiveHeadDimForLayer(0) or cfg.effectiveKVHeadsForLayer(layer) != cfg.effectiveKVHeadsForLayer(0)) return false;
+    }
+    return @import("../ops/cuda/cuda_compute.zig").CudaCompute.packedCausalAttentionEnabled(cb, cfg.num_attention_heads, cfg.effectiveKVHeadsForLayer(0), cfg.effectiveHeadDimForLayer(0));
 }
 
 /// The architecture's forward on `cb`, which may be a plan's backend.

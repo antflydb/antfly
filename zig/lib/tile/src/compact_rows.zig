@@ -21,7 +21,8 @@
 //! its pooled output. Two entries keep rows at two bytes between projections:
 //! packed Q/K/V heads to F16 attention rows, a per-layer input gate with
 //! its normalization, a BF16-only norm and a residual add with the norm after
-//! it.
+//! it. One entry prepares causal attention inputs from separate Q/K/V
+//! projections: normalized, rotated F32 queries and F16 keys and values.
 //!
 //! Tile codegen writes this source into the regions of
 //! `pkg/inference/src/ops/cuda/compact_rows.cu`; the PTX beside it is rebuilt
@@ -162,10 +163,14 @@ pub const cuda_source =
     \\// the row's position (`positions[r]` when `explicit_positions`, else
     \\// `r % sequence`); value heads are normalized only. Each value is rounded
     \\// to F16 once. The output is [rows * heads, dim] query rows, then
-    \\// [rows * kv_heads, dim] key rows, then as many value rows.
+    \\// [rows * kv_heads, dim] key rows, then as many value rows. A launch over
+    \\// rows `[first_row, first_row + rows)` of a request of `plane_rows` rows
+    \\// (0: `rows`) reads its own source rows and writes and positions the
+    \\// request's rows.
     \\struct antfly_packed_qkv_params {
     \\    unsigned int rows, heads, kv_heads, dim, sequence, explicit_positions, bf16_input;
     \\    float eps, theta;
+    \\    unsigned int first_row, plane_rows;
     \\};
     \\
     \\__device__ __forceinline__ float antfly_packed_qkv_value(const void* input, size_t index, bool bf16) {
@@ -183,12 +188,13 @@ pub const cuda_source =
     \\    const unsigned int row = pair / slots, slot = pair - row * slots;
     \\    const bool query = slot < p.heads, value = slot >= p.heads + p.kv_heads;
     \\    const bool bf16 = p.bf16_input != 0u;
-    \\    const unsigned int position = p.explicit_positions ? (unsigned int)positions[row] : row % p.sequence;
+    \\    const unsigned int global = p.first_row + row, plane = p.plane_rows ? p.plane_rows : p.rows;
+    \\    const unsigned int position = p.explicit_positions ? (unsigned int)positions[global] : global % p.sequence;
     \\    const size_t source = ((size_t)row * slots + slot) * p.dim;
-    \\    const size_t query_values = (size_t)p.rows * p.heads * p.dim, key_values = (size_t)p.rows * p.kv_heads * p.dim;
-    \\    __half* out = query ? output + ((size_t)row * p.heads + slot) * p.dim
-    \\        : !value ? output + query_values + ((size_t)row * p.kv_heads + (slot - p.heads)) * p.dim
-    \\        : output + query_values + key_values + ((size_t)row * p.kv_heads + (slot - p.heads - p.kv_heads)) * p.dim;
+    \\    const size_t query_values = (size_t)plane * p.heads * p.dim, key_values = (size_t)plane * p.kv_heads * p.dim;
+    \\    __half* out = query ? output + ((size_t)global * p.heads + slot) * p.dim
+    \\        : !value ? output + query_values + ((size_t)global * p.kv_heads + (slot - p.heads)) * p.dim
+    \\        : output + query_values + key_values + ((size_t)global * p.kv_heads + (slot - p.heads - p.kv_heads)) * p.dim;
     \\    const float* weight = query ? q_weight : k_weight;
     \\    float sum = 0.0f;
     \\    for (unsigned int d = lane; d < p.dim; d += 32u) {
@@ -330,6 +336,130 @@ pub const cuda_source =
     \\        out[base + c] = __bfloat16_as_ushort(__float2bfloat16_rn(residual[base + c] * inv * second_weight[c]));
     \\}
     \\
+    \\// native-program:entry antfly_qkv_rms_rope_rows_f16kv_sg32
+    \\
+    \\// Causal attention inputs from three F32 projections in one pass: `q`
+    \\// [rows, heads * dim], `k` and `v` [rows, kv_heads * dim]. One 32-lane
+    \\// warp owns one (row, head) slot, four warps a CTA. Query and key heads
+    \\// are RMS-normalized with the arithmetic of `antfly_rms_norm_f32_warp_rows`
+    \\// (four-wide strided squares, an xor butterfly, `x * rsqrt(mean + eps) *
+    \\// w`), then rotated split-half with the arithmetic of `antfly_rope_f32`
+    \\// at the row's position, for row `r` of a launch that starts at row
+    \\// `first_row` of the request (`g = first_row + r`): `g % sequence`
+    \\// (`positions` mode 0), `positions[g]` (mode 1), or for M-RoPE (mode 2)
+    \\// `positions[axis * position_rows + g]` with the axis of pair `j` interleaved as `antfly_qwen3vl_mrope_f32`
+    \\// chooses it (1 when `j % 3 == 1` and `j < 3 * section_height`, 2 when
+    \\// `j % 3 == 2` and `j < 3 * section_width`, else 0). The angle is
+    \\// `(position * freq_scale) * theta^(-2j / dim)`, with `sinf` and `cosf`. Queries are written F32 in place of `q`, or rounded to F16 into `q_half`
+    \\// when it is given; keys are
+    \\// rounded to F16 into `k_out` and values copied to F16 into `v_out`
+    \\// (token-major, the layout the causal tiles read). `dim` is a multiple of
+    \\// four of at most 1,024.
+    \\struct antfly_qkv_rows_params {
+    \\    unsigned int rows, heads, kv_heads, dim, sequence, positions, section_height, section_width, first_row, position_rows;
+    \\    float eps, theta, freq_scale;
+    \\};
+    \\
+    \\extern "C" __global__ void __launch_bounds__(128) antfly_qkv_rms_rope_rows_f16kv_sg32(
+    \\    float* q, const float* k, const float* v, const float* q_weight, const float* k_weight, const int* positions,
+    \\    __half* k_out, __half* v_out, __half* q_half, antfly_qkv_rows_params p) {
+    \\    const unsigned int slots = p.heads + 2u * p.kv_heads;
+    \\    const unsigned int pair = blockIdx.x * 4u + (threadIdx.x >> 5);
+    \\    const unsigned int lane = threadIdx.x & 31u;
+    \\    if (pair >= p.rows * slots) return;
+    \\    const unsigned int row = pair / slots, slot = pair - row * slots;
+    \\    const bool query = slot < p.heads, value = slot >= p.heads + p.kv_heads;
+    \\    if (value) {
+    \\        const size_t at = ((size_t)row * p.kv_heads + (slot - p.heads - p.kv_heads)) * p.dim;
+    \\        for (unsigned int d = lane; d < p.dim; d += 32u) v_out[at + d] = __float2half_rn(v[at + d]);
+    \\        return;
+    \\    }
+    \\    const size_t at = query ? ((size_t)row * p.heads + slot) * p.dim : ((size_t)row * p.kv_heads + (slot - p.heads)) * p.dim;
+    \\    const float* x = query ? q + at : k + at;
+    \\    const float* weight = query ? q_weight : k_weight;
+    \\    float sum = 0.0f;
+    \\    const float4* x4 = reinterpret_cast<const float4*>(x);
+    \\    for (unsigned int i = lane; i < p.dim / 4u; i += 32u) {
+    \\        const float4 t = x4[i];
+    \\        sum += t.x * t.x;
+    \\        sum += t.y * t.y;
+    \\        sum += t.z * t.z;
+    \\        sum += t.w * t.w;
+    \\    }
+    \\    #pragma unroll
+    \\    for (unsigned int offset = 16u; offset > 0u; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    \\    const float scale = rsqrtf(sum / (float)p.dim + p.eps);
+    \\    const unsigned int global = p.first_row + row;
+    \\    const unsigned int row_position = p.positions == 0u ? global % p.sequence : (unsigned int)positions[global];
+    \\    const unsigned int half = p.dim / 2u;
+    \\    // Each lane reads and writes only its own pairs, after the butterfly.
+    \\    for (unsigned int j = lane; j < half; j += 32u) {
+    \\        const float x0 = x[j] * scale * weight[j];
+    \\        const float x1 = x[half + j] * scale * weight[half + j];
+    \\        unsigned int axis = 0u;
+    \\        if (p.positions == 2u) {
+    \\            if ((j % 3u) == 1u && j < p.section_height * 3u) axis = 1u;
+    \\            else if ((j % 3u) == 2u && j < p.section_width * 3u) axis = 2u;
+    \\        }
+    \\        const unsigned int position = axis == 0u ? row_position : (unsigned int)positions[axis * p.position_rows + global];
+    \\        const float angle = ((float)position) * p.freq_scale * (1.0f / powf(p.theta, (2.0f * (float)j) / (float)p.dim));
+    \\        const float s = sinf(angle);
+    \\        const float c = cosf(angle);
+    \\        const float first = x0 * c - x1 * s, second = x0 * s + x1 * c;
+    \\        if (query && q_half) {
+    \\            q_half[at + j] = __float2half_rn(first);
+    \\            q_half[at + half + j] = __float2half_rn(second);
+    \\        } else if (query) {
+    \\            q[at + j] = first;
+    \\            q[at + half + j] = second;
+    \\        } else {
+    \\            k_out[at + j] = __float2half_rn(first);
+    \\            k_out[at + half + j] = __float2half_rn(second);
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\// native-program:entry antfly_rms_norm_warp_rows_bf16
+    \\
+    \\// The RMS norm of `antfly_rms_norm_f32_warp_rows` written only as the BF16
+    \\// rows a projection reads: one warp per row of `dim` values (a multiple of
+    \\// four, at most 1,024), eight rows a CTA, four-wide strided squares and
+    \\// an xor butterfly, `x * rsqrt(mean + eps) * w` rounded to nearest even
+    \\// with the bias of `antfly_f32_to_bf16`, so the rows equal that norm's
+    \\// F32 output narrowed by the separate conversion.
+    \\extern "C" __global__ void __launch_bounds__(256) antfly_rms_norm_warp_rows_bf16(
+    \\    unsigned short* out, const float* input, const float* weight, unsigned int rows, unsigned int dim, float eps) {
+    \\    const unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    \\    const unsigned int lane = threadIdx.x & 31u;
+    \\    if (row >= rows) return;
+    \\    const float4* x4 = reinterpret_cast<const float4*>(input + (size_t)row * dim);
+    \\    float sum = 0.0f;
+    \\    for (unsigned int i = lane; i < dim / 4u; i += 32u) {
+    \\        const float4 v = x4[i];
+    \\        sum += v.x * v.x;
+    \\        sum += v.y * v.y;
+    \\        sum += v.z * v.z;
+    \\        sum += v.w * v.w;
+    \\    }
+    \\    #pragma unroll
+    \\    for (unsigned int offset = 16u; offset > 0u; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    \\    const float scale = rsqrtf(sum / (float)dim + eps);
+    \\    const float4* w4 = reinterpret_cast<const float4*>(weight);
+    \\    ushort4* y4 = reinterpret_cast<ushort4*>(out + (size_t)row * dim);
+    \\    for (unsigned int i = lane; i < dim / 4u; i += 32u) {
+    \\        const float4 v = x4[i];
+    \\        const float4 w = w4[i];
+    \\        const float y[4] = {v.x * scale * w.x, v.y * scale * w.y, v.z * scale * w.z, v.w * scale * w.w};
+    \\        unsigned short b[4];
+    \\        #pragma unroll
+    \\        for (unsigned int j = 0; j < 4u; ++j) {
+    \\            const unsigned int bits = __float_as_uint(y[j]);
+    \\            b[j] = (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    \\        }
+    \\        y4[i] = make_ushort4(b[0], b[1], b[2], b[3]);
+    \\    }
+    \\}
+    \\
 ;
 
 /// The head preparation in f64: RMS-normalize, weight, rotate, scale.
@@ -357,8 +487,8 @@ pub fn referenceHead(input: []const f32, weight: ?[]const f32, rotate: bool, the
     }
 }
 
-test "compact rows export eight entries with their launch bounds" {
-    const names = [_][]const u8{ "antfly_head_rms_rope_rows_f32_sg32", "antfly_segment_mean_rows_f32", "antfly_masked_mean_rows_f32", "antfly_rows_prefix_l2_f32", "antfly_packed_qkv_rms_rope_rows_f16_sg32", "antfly_scaled_rms_gelu_product_rows_bf16", "antfly_rms_norm_rows_bf16", "antfly_residual_rms_norm_pair_rows_f32_bf16" };
+test "compact rows export ten entries with their launch bounds" {
+    const names = [_][]const u8{ "antfly_head_rms_rope_rows_f32_sg32", "antfly_segment_mean_rows_f32", "antfly_masked_mean_rows_f32", "antfly_rows_prefix_l2_f32", "antfly_packed_qkv_rms_rope_rows_f16_sg32", "antfly_scaled_rms_gelu_product_rows_bf16", "antfly_rms_norm_rows_bf16", "antfly_residual_rms_norm_pair_rows_f32_bf16", "antfly_qkv_rms_rope_rows_f16kv_sg32", "antfly_rms_norm_warp_rows_bf16" };
     var cursor: usize = 0;
     for (names) |name| {
         cursor = (std.mem.indexOfPos(u8, cuda_source, cursor, "// native-program:entry ") orelse return error.MissingEntry) + "// native-program:entry ".len;

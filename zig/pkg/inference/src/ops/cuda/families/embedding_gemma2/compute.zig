@@ -1311,9 +1311,14 @@ pub fn embeddingCompactAttention(ctx: *anyopaque, layer: usize, input: CT, posit
     try ensureCount(q_norm, dim);
     try ensureCount(k_norm, dim);
     if (!cuda_compute.cudaCublasLtEnabled() or self.ctx.info.compute_major < 8) return null;
-    var normalized = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, hidden), 2));
+    // Row chunks of several-thousand-row forwards keep a chunk's packed
+    // Q/K/V rows in L2 for the head pass; every chunk projects the same row
+    // count from the padded normalized rows (`cuda_compute.l2RowChunk`).
+    const chunk_rows = cuda_compute.l2RowChunk(self, rows, width * 2, try checkedMul(try checkedMul(hidden, width), 2));
+    const chunk_count = std.math.divCeil(usize, rows, chunk_rows) catch unreachable;
+    var normalized = try allocOperationScratch(self, try checkedMul(try checkedMul(chunk_count * chunk_rows, hidden), 2));
     defer releaseDeviceBuffer(self, &normalized);
-    const projected_bytes = try checkedMul(try checkedMul(rows, width), if (compact_qkv_bf16) 2 else 4);
+    const projected_bytes = try checkedMul(try checkedMul(chunk_rows, width), if (compact_qkv_bf16) 2 else 4);
     var joined = try allocOperationScratch(self, projected_bytes);
     defer releaseDeviceBuffer(self, &joined);
     var prepared = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, width), 2));
@@ -1330,21 +1335,28 @@ pub fn embeddingCompactAttention(ctx: *anyopaque, layer: usize, input: CT, posit
     var profile_scope = cuda_compute.beginPrefillProfile(self, .attention, rows);
     defer if (profile_scope) |*scope| scope.end();
     try self.kernels.compact_rows.normBf16(&self.ctx, normalized, input_tensor.buffer, input_norm.buffer, rows, hidden, p.eps);
-    if (compact_qkv_bf16)
-        _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, normalized, packed_weights, workspace, rows, hidden, width, .{})
-    else
-        _ = try blas.matmulBf16WeightF32OutWithTuning(&self.ctx, joined, normalized, packed_weights, workspace, rows, hidden, width, .{});
-    try self.kernels.compact_rows.packedQkv(&self.ctx, prepared, joined, q_norm.buffer, k_norm.buffer, if (position_tensor) |t| t.buffer else null, .{
-        .rows = p.rows,
-        .heads = p.heads,
-        .kv_heads = p.kv_heads,
-        .dim = p.dim,
-        .sequence = p.sequence,
-        .explicit_positions = @intFromBool(position_tensor != null),
-        .bf16_input = @intFromBool(compact_qkv_bf16),
-        .eps = p.eps,
-        .theta = p.theta,
-    });
+    for (0..chunk_count) |chunk| {
+        const start = chunk * chunk_rows;
+        const n = @min(chunk_rows, rows - start);
+        const source = buffer_mod.DeviceBuffer{ .ptr = normalized.ptr + start * hidden * 2, .len = chunk_rows * hidden * 2 };
+        if (compact_qkv_bf16)
+            _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, source, packed_weights, workspace, chunk_rows, hidden, width, .{})
+        else
+            _ = try blas.matmulBf16WeightF32OutWithTuning(&self.ctx, joined, source, packed_weights, workspace, chunk_rows, hidden, width, .{});
+        try self.kernels.compact_rows.packedQkv(&self.ctx, prepared, joined, q_norm.buffer, k_norm.buffer, if (position_tensor) |t| t.buffer else null, .{
+            .rows = @intCast(n),
+            .heads = p.heads,
+            .kv_heads = p.kv_heads,
+            .dim = p.dim,
+            .sequence = p.sequence,
+            .explicit_positions = @intFromBool(position_tensor != null),
+            .bf16_input = @intFromBool(compact_qkv_bf16),
+            .eps = p.eps,
+            .theta = p.theta,
+            .first_row = @intCast(start),
+            .plane_rows = p.rows,
+        });
+    }
     const key_bytes = try checkedMul(try checkedMul(rows, kv * dim), 2);
     const query_bytes = try checkedMul(query_values, 2);
     if (!try self.kernels.grouped_flash.runCompact(&self.ctx, .{
@@ -1405,36 +1417,63 @@ pub fn embeddingPerLayerInput(ctx: *anyopaque, layer: usize, hidden_rows: CT, em
     // layer (the embeddings are read-only through the forward).
     const embedding_bytes = try checkedMul(try checkedMul(rows, hidden), 2);
     const embedding_mirror = embedding_tensor.bf16_mirror.ptr != 0 and embedding_tensor.bf16_mirror.len >= embedding_bytes;
+    // Row chunks of several-thousand-row forwards keep a chunk's projection
+    // and gate rows in L2 for the gated norm. Every chunk projects the same
+    // row count: the embeddings' BF16 copy and the hidden rows' BF16 mirror
+    // (`embeddingFeedForwardBlock`) carry the padding rows.
+    const chunk_rows = cuda_compute.l2RowChunk(self, rows, width * 6, try checkedMul(try checkedMul(hidden, width), 4));
+    const chunk_count = std.math.divCeil(usize, rows, chunk_rows) catch unreachable;
+    if (chunk_count > 64) return null;
+    const padded_bytes = try checkedMul(try checkedMul(chunk_count * chunk_rows, hidden), 2);
+    const chunked = chunk_count > 1;
+    const hidden_mirror_padded = hidden_tensor.bf16_mirror.ptr != 0 and hidden_tensor.bf16_mirror.len >= padded_bytes;
+    if (chunked and !hidden_mirror_padded) return null;
     var staged: buffer_mod.DeviceBuffer = .{};
     errdefer if (staged.ptr != 0) cuda_compute.discardUnpublishedDeviceBuffer(self, &staged);
-    if (!embedding_mirror) staged = try allocDeviceBuffer(self, embedding_bytes);
-    const embedding_rows = if (embedding_mirror) embedding_tensor.bf16_mirror else staged;
-    var projected = try allocOperationScratch(self, try checkedMul(values, 4));
+    if (!embedding_mirror or (chunked and embedding_tensor.bf16_mirror.len < padded_bytes)) staged = try allocDeviceBuffer(self, if (chunked) padded_bytes else embedding_bytes);
+    const embedding_rows = if (staged.ptr == 0) embedding_tensor.bf16_mirror else staged;
+    const chunk_values = try checkedMul(chunk_rows, width);
+    var projected = try allocOperationScratch(self, try checkedMul(chunk_values, 4));
     defer releaseDeviceBuffer(self, &projected);
-    var gate = try allocOperationScratch(self, try checkedMul(values, 2));
+    var gate = try allocOperationScratch(self, try checkedMul(chunk_values, 2));
     defer releaseDeviceBuffer(self, &gate);
     var product = try allocOperationScratch(self, try checkedMul(values, 2));
     defer releaseDeviceBuffer(self, &product);
     var output = try cuda_compute.OwnedF32Output.alloc2(self, rows, hidden, try checkedMul(rows, hidden));
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
-    var bank_projection = (try cuda_compute.prepareBf16Projection(self, projected, embedding_rows, slice, workspace, rows, hidden, width, false)) orelse return null;
-    defer bank_projection.deinit();
+    var bank_projections: [64]cuda_compute.Bf16Projection = undefined;
+    var prepared_banks: usize = 0;
+    defer for (bank_projections[0..prepared_banks]) |*plan| plan.deinit();
+    const projected_rows = if (chunked) chunk_rows else rows;
+    for (0..chunk_count) |chunk| {
+        const start = chunk * chunk_rows;
+        const source = buffer_mod.DeviceBuffer{ .ptr = embedding_rows.ptr + start * hidden * 2, .len = projected_rows * hidden * 2 };
+        bank_projections[chunk] = (try cuda_compute.prepareBf16Projection(self, projected, source, slice, workspace, projected_rows, hidden, width, false)) orelse return null;
+        prepared_banks += 1;
+    }
     var out_projection = (try cuda_compute.prepareBf16Projection(self, output.buffer, product, out_weight, workspace, rows, width, hidden, false)) orelse return null;
     defer out_projection.deinit();
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var profile_scope = cuda_compute.beginPrefillProfile(self, .ple_dense, rows);
     defer if (profile_scope) |*scope| scope.end();
-    if (!embedding_mirror) {
+    if (staged.ptr != 0) {
         try self.kernels.launchF32ToBf16(&self.ctx, staged, embedding_tensor.buffer, rows * hidden);
+        if (embedding_mirror and embedding_tensor.owns_bf16_mirror) cuda_compute.discardUnpublishedDeviceBuffer(self, &embedding_tensor.bf16_mirror);
         embedding_tensor.bf16_mirror = staged;
         embedding_tensor.owns_bf16_mirror = true;
         staged = .{};
     }
-    try bank_projection.submit(self);
     try cuda_compute.convertBf16ActivationForCublasLt(self, hidden_tensor, activation, rows);
-    _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, gate, activation.buffer, gate_weight, workspace, rows, hidden, width, .{});
-    try self.kernels.compact_rows.gatedNorm(&self.ctx, product, gate, projected, norm.buffer, rows, width, p.scale, p.eps);
+    for (bank_projections[0..chunk_count], 0..) |*bank_plan, chunk| {
+        const start = chunk * chunk_rows;
+        const n = @min(chunk_rows, rows - start);
+        try bank_plan.submit(self);
+        const source = buffer_mod.DeviceBuffer{ .ptr = activation.buffer.ptr + start * hidden * 2, .len = projected_rows * hidden * 2 };
+        _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, gate, source, gate_weight, workspace, projected_rows, hidden, width, .{});
+        const destination = buffer_mod.DeviceBuffer{ .ptr = product.ptr + start * width * 2, .len = n * width * 2 };
+        try self.kernels.compact_rows.gatedNorm(&self.ctx, destination, gate, projected, norm.buffer, n, width, p.scale, p.eps);
+    }
     try out_projection.submit(self);
     self.stats.bf16_cublaslt_linear_calls += 3;
     return output.intoTensor();
@@ -1480,9 +1519,15 @@ pub fn embeddingFeedForwardBlock(ctx: *anyopaque, layer: usize, input: CT, atten
     const module = try self.encoderMultimodalModule();
     var residual = try allocOperationScratch(self, try checkedMul(values, 4));
     defer releaseDeviceBuffer(self, &residual);
-    var normalized = try allocOperationScratch(self, try checkedMul(values, 2));
+    // Row chunks of several-thousand-row forwards keep a chunk's gate/up rows
+    // in L2 for the GELU product; every chunk projects the same row count
+    // from the padded normalized rows.
+    const chunk_rows = cuda_compute.l2RowChunk(self, rows, width * 2, try checkedMul(try checkedMul(hidden, width), 2));
+    const chunk_count = std.math.divCeil(usize, rows, chunk_rows) catch unreachable;
+    const padded_values = try checkedMul(chunk_count * chunk_rows, hidden);
+    var normalized = try allocOperationScratch(self, try checkedMul(padded_values, 2));
     defer releaseDeviceBuffer(self, &normalized);
-    var joined = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, width), 2));
+    var joined = try allocOperationScratch(self, try checkedMul(try checkedMul(chunk_rows, width), 2));
     defer releaseDeviceBuffer(self, &joined);
     var product = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, intermediate), 2));
     defer releaseDeviceBuffer(self, &product);
@@ -1495,14 +1540,22 @@ pub fn embeddingFeedForwardBlock(ctx: *anyopaque, layer: usize, input: CT, atten
     errdefer self.allocator.free(shape);
     var output = try allocDeviceBuffer(self, try checkedMul(values, 4));
     errdefer cuda_compute.discardUnpublishedDeviceBuffer(self, &output);
-    var mirror = try allocDeviceBuffer(self, try checkedMul(values, 2));
+    // The mirror carries the per-layer input's padding rows when it chunks.
+    const ple_chunk = cuda_compute.l2RowChunk(self, rows, hidden * 6, try checkedMul(hidden, hidden) * 4);
+    var mirror = try allocDeviceBuffer(self, try checkedMul(try checkedMul((std.math.divCeil(usize, rows, ple_chunk) catch unreachable) * ple_chunk, hidden), 2));
     errdefer cuda_compute.discardUnpublishedDeviceBuffer(self, &mirror);
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var profile_scope = cuda_compute.beginPrefillProfile(self, .ffn_block, rows);
     defer if (profile_scope) |*scope| scope.end();
     try self.kernels.compact_rows.residualNormPair(&self.ctx, residual, normalized, input_tensor.buffer, attention_tensor.buffer, norms[0].buffer, norms[1].buffer, rows, hidden, p.eps);
-    _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, normalized, packed_weights, workspace, rows, hidden, width, .{});
-    try module.launchPackedGelu(&self.ctx, product, joined, @intCast(rows), @intCast(intermediate));
+    for (0..chunk_count) |chunk| {
+        const start = chunk * chunk_rows;
+        const n = @min(chunk_rows, rows - start);
+        const source = buffer_mod.DeviceBuffer{ .ptr = normalized.ptr + start * hidden * 2, .len = chunk_rows * hidden * 2 };
+        const destination = buffer_mod.DeviceBuffer{ .ptr = product.ptr + start * intermediate * 2, .len = n * intermediate * 2 };
+        _ = try blas.matmulBf16WeightBf16OutWithTuning(&self.ctx, joined, source, packed_weights, workspace, chunk_rows, hidden, width, .{});
+        try module.launchPackedGelu(&self.ctx, destination, joined, @intCast(n), @intCast(intermediate));
+    }
     try down_projection.submit(self);
     try self.kernels.launchRmsNormAddF32Bf16(&self.ctx, output, mirror, down, norms[2].buffer, residual, rows, hidden, p.eps);
     self.stats.bf16_cublaslt_linear_calls += 2;

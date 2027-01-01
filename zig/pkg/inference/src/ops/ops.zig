@@ -2356,6 +2356,7 @@ pub const DecoderRuntimeApplyMultiplyAdd2Request = backend_contracts.DecoderRunt
 pub const RunDenseFfnResidualRequest = backend_contracts.RunDenseFfnResidualRequest;
 pub const RunGatedFfnResidualRequest = backend_contracts.RunGatedFfnResidualRequest;
 pub const GatedFfnNoBiasRequest = backend_contracts.GatedFfnNoBiasRequest;
+pub const PreNormCausalAttentionRequest = backend_contracts.PreNormCausalAttentionRequest;
 pub const RunAttentionRequest = backend_contracts.RunAttentionRequest;
 pub const DeepSeekV4CompressedAttentionPath = backend_contracts.DeepSeekV4CompressedAttentionPath;
 pub const DeepSeekV4CompressedComponentRequest = backend_contracts.DeepSeekV4CompressedComponentRequest;
@@ -5640,6 +5641,11 @@ pub const ComputeBackend = struct {
         /// Apply a gated FFN strip without a residual epilogue. Backends may
         /// fuse gate/up projection, activation/multiply, and down projection.
         gatedFfnNoBias: ?*const fn (ctx: *anyopaque, request: *const GatedFfnNoBiasRequest) anyerror!?CT = null,
+
+        /// Run a whole pre-norm causal self-attention sublayer, residual
+        /// included (`PreNormCausalAttentionRequest`). Null when the backend
+        /// declines; the caller then runs the separate steps.
+        preNormCausalAttention: ?*const fn (ctx: *anyopaque, request: *const PreNormCausalAttentionRequest) anyerror!?CT = null,
 
         /// Rank-r adapter epilogue: `base + scale * down @ up^T` with F32
         /// `base [rows, out_dim]`, `down [rows, rank]` and `up [out_dim, rank]`
@@ -9508,6 +9514,11 @@ pub const ComputeBackend = struct {
         if (self.vtable.gatedFfnNoBias) |op| {
             return op(self.ptr, request);
         }
+        return null;
+    }
+
+    pub fn preNormCausalAttention(self: *const ComputeBackend, request: *const PreNormCausalAttentionRequest) !?CT {
+        if (self.vtable.preNormCausalAttention) |op| return op(self.ptr, request);
         return null;
     }
 

@@ -545,7 +545,7 @@ pub const bf16_logit_heads = nativeProfile("bf16_logit_heads", "bf16_logit_heads
 pub const grouped_bf16_matmul = nativeProfile("grouped_bf16_matmul", "grouped_bf16_matmul.ptx", "grouped_bf16_matmul.cu", 80, grouped_bf16_matmul_entries, &.{ "--fmad=false", "-std=c++17" });
 
 /// Entries of the `lib/tile` causal paged prefill (`prefill_attention.PagedCausal`).
-pub const paged_causal_tiles_entries = .{ .d128 = "antfly_paged_causal_prefill_f16_d128_m128n64", .d256 = "antfly_paged_causal_prefill_f16_d256_m64n64" };
+pub const paged_causal_tiles_entries = .{ .d128 = "antfly_paged_causal_prefill_f16_d128_m128n64", .d256 = "antfly_paged_causal_prefill_f16_d256_m64n64", .d128_varlen = "antfly_paged_causal_prefill_f16_d128_m128n64_varlen", .d256_varlen = "antfly_paged_causal_prefill_f16_d256_m64n64_varlen", .d128_varlen_f16q_bf16o = "antfly_paged_causal_prefill_f16q_bf16o_d128_m128n64_varlen", .d256_varlen_f16q_bf16o = "antfly_paged_causal_prefill_f16q_bf16o_d256_m64n64_varlen" };
 pub const paged_causal_tiles_f16 = nativeProfile("paged_causal_prefill_f16_m128n64", "paged_causal_prefill_f16_m128n64.ptx", "paged_causal_prefill_f16_m128n64.cu", 80, paged_causal_tiles_entries, &.{ "--fmad=false", "-std=c++17" });
 
 /// Entries of the `lib/tile` dense BF16 K16 tiles (`dense_bf16_projection.cuda_k16_tiles`).
