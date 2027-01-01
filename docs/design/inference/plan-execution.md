@@ -28838,3 +28838,78 @@ passed except four, none in code this round touched:
 - "native model cache retirement and foreign dequant payload unwind every
   allocation failure": the Q4_K prepared-panel case on ARM, where Q4_K builds
   no prepared copies.
+
+## Browser builds after the 2026-12-31 merges, 2027-01-01
+
+Branch `plan-2106-wasmfix2` (plan-2106 c3899b6766). Follows "Whisper
+encoder callers on the plan" above, whose wasm32 fix later merges undid.
+
+### What failed
+
+`zig build -Dwasm=true wasm` failed on wasm32 under Zig 0.17, which has no
+64-bit atomics in a single-threaded wasm32 build:
+
+- `operation_gate.Gate.next_nonce` and `Record.nonce`,
+  `weight_source.panel_epoch` and `QuantizedStorage.panel16_epoch`, and
+  `native_compute.WeightStore.last_file_cache_pressure_probe_ns` were
+  `std.atomic.Value(u64)`.
+- The prefetch queue's `lock`, `signal` and `drainBudget` asked a `void`
+  executor for its `Io` on freestanding targets. Weight lookups take the
+  queue lock whether or not a queue is installed.
+- `quantizedDequantSgemmEnabled` and its scratch switch read the
+  environment through `std.c.getenv`, which needs libc.
+- The embedded `wasm-test` image's inference build options lacked
+  `enable_native_quant_dispatch_stats`.
+
+`test-web-projector` did not compile: its hand-kept import list lacked
+`antfly_platform`, `antfly_media` and others.
+
+### Fix
+
+Native, Metal and CUDA builds compile the same code as before:
+
+- The five counters are `platform.atomic.Value(u64)`. That is
+  `std.atomic.Value` everywhere except single-threaded wasm32, where it is
+  a plain value.
+- The prefetch queue takes its `Io` from one helper. On freestanding
+  targets the helper returns `std.Io.failing` (no concurrency). There is no
+  worker there, so the mutexes never contend and no one waits on the events.
+- The two switches read through `platform.env.getenv`, which is the libc
+  read where libc is linked and returns null in the browser.
+- The embedded image's options set `enable_native_quant_dispatch_stats =
+  false`.
+- `test-web-projector` reuses the main test suite's module, so its imports
+  and links match the runtime under test.
+- Model discovery in the browser no longer lists `gemma` and `gemma2` as
+  generative types: load refuses them. The Gemma 1/2/3 removal had already
+  updated the web tests. Every wasm export that the web JS and tests call
+  is present in the wasm32 build (716 exports).
+
+### Checks
+
+- Every step of the zig-base / wasm CI job passes. The builds ran on
+  glowworm: embedded `wasm-test`, `inference-wasm` (CPU, WebGPU and
+  wasm64), `test-wasm-compute`, and the wasm32 and wasm64 `wasm` builds.
+  The Node tests ran under Node 24 on the laptop, against those artifacts.
+  glowworm's Node 22 has no `Float16Array` and no table64, so it fails the
+  extraction runtime and wasm64 ABI tests regardless of this change. The
+  Node results: embedded client and OPFS pass; extraction, Laya, Decide
+  and backends runtime give 16 passed and 3 skipped (missing model
+  fixtures); WebGPU worker transfers give 10 passed; both the wasm32 and
+  wasm64 ABI tests pass. `web/test-whisper-wasm.mjs` and
+  `web/test-projector-wasm.mjs` also pass.
+- `test-web-projector`: 221 passed, 96 skipped.
+- `zig build check -Dstrip=true` passes on glowworm with and without
+  `-Dcuda=true`, and on stinkbug (macOS, Metal).
+- `scripts/check_pruned_builds.sh --jobs 2`: 68 builds, 0 failed.
+- Filtered Debug run of the installed test binary (glowworm, CPU):
+  "provider operation", "prefetch queue", "prepared panel identities",
+  "live host cache denial enables mapped-page pressure mode", "dequant
+  sgemm", "weight store without a prefetch queue" and "Native held F32
+  source witnesses": 22 selected, 20 passed, 2 skipped (they need Metal or
+  CUDA).
+
+### Not done
+
+- Nothing in CI builds wasm32 on every inference change. The regressions
+  came from merges that did not run the wasm job.
