@@ -26,6 +26,72 @@ The dated entries below record observations on specific builds. The
 
 ### Current follow-up checks
 
+The [embedded recovery checks](../../scripts/recovery/encryption_qualification.py)
+added at `85ef15b94f` require seven more named engine results. They cover
+validated counts on empty and populated restores, a closed graph gate
+during replacement, source replay after a catalog change, retryable read
+contention, and Lite shutdown with a pending allocator certificate.
+The release parser passed 414 offline checks (log `889d658bdc43`), including
+rejection of missing or skipped results. Six separate suites covering
+storage policy, the callback ABI, key dependencies, local recovery and
+transport passed 3,171 tests (log `c06394bf5f81`).
+
+[Two more required cases](https://github.com/antflydb/antfly/commit/3b27f3a055)
+check retirement of a selected job and movement of an unvisited job
+behind a foreground scan. The scan rechecks both the durable and
+in-memory directory revisions under the scheduler lock. A restore
+without an enrichment driver leaves new source audits to a capable
+owner. It keeps existing serving gates in place. All 414 verifier
+tests passed again (log `d2f3bcad897b`). The second host found all
+280 selected cases in the refreshed bundle (`8118cafd302c`).
+
+The [focused build](https://github.com/antflydb/antfly/commit/f820a0dfbd)
+passed 160 build steps and 333 tests (log `5fa188cf8838`). The first
+compile needed a wider type when converting the capped delay to
+nanoseconds. The producer selection test then observed a new chunk
+after requesting a full catalog drain. It now checks both boundaries.
+The selected page reaches its target without creating a sibling chunk
+or recording a sibling receipt. The full drain creates one chunk.
+
+Eight additional suites for schemas, recovery authority, restore and
+benchmark fixtures passed 379 checks (log `057d40ccc564`). This run
+omitted three volume tests that require disposable mounts.
+
+An earlier library (`f40c1f8f46d0`) exposed several issues in supplemental
+SDK tests. Directory reads could return `IndexRebuilding` after an idle
+drain. Two captured checkpoints reported incomplete per-source coverage
+at a complete replay position. Background graph reads could also leak
+`ReadUnavailable` as an internal error. Closing a reopened Lite database
+after foreign-key changes could hang. The two previous-reader tests
+require an older format reader outside the v0.3.12 upgrade scope.
+
+On the rebuilt library `e01fa3d04c70`, nine C API checks passed (log
+`c36c35fe2694`). Fifty independent cold Lite reopen tests completed
+on encrypted APFS (report `e442f894d61f`). The graph run passed
+eight cases and failed all sixteen grouped-source cases, including
+twelve after a reopen (log `264f8ace25ff`). In a separate run, pytest
+reported 320 passes and 26 deselections (log `78b15ec06341`). That
+run selected no grouped-source cases, so it cannot qualify the combined
+suite.
+
+[Grouped source recovery](https://github.com/antflydb/antfly/commit/46ae8f67a3)
+now reads the group's baseline and outstanding work in the same storage
+snapshot. Multiple documents can contribute to one private unit. Only
+ordinary document sources use the document count for reconciliation,
+including on an index that consumes both kinds of input. Four more
+required cases cover group identity, cold reopen, mixed-source repair
+and scoped producer selection. The second host found all 280 expected
+tests in the new fixture bundle (`bb37c94c982f`). The local transport,
+release and callback ABI suites passed 2,535 tests (log `e64b020ffd6e`)
+after updating the parity assertion from 309 to 322.
+
+The stripped Debug package at `46ae8f67a3` matched all 7,344 source
+hashes (manifest `ec0fd82d4f62`). All 191 build steps and 355 focused
+tests passed without skips or leaks (log `b466ffc39b83`). The embedded
+library `ce2fd15a04cd` passed all 24 graph tests on encrypted APFS in
+40.06 seconds, including the sixteen grouped-source cases that failed
+on the preceding build (report `0d3be837f828`).
+
 The branch now includes [#2358](https://github.com/antflydb/antfly/pull/2358)
 from main at `611d20a987`. The reader uses one analyzer lease for lexical
 planning and capture. A canceled wait must return the original authority
@@ -65,7 +131,14 @@ requires an idle autocommit session, a complete refusal and one unambiguous
 retry flag. All 426 offline fixture cases passed with network and process
 creation disabled (log `5dd7a7873318`).
 
-The same encrypted run on CLI `83bf18629f8b` finished with 12 passes,
+The plaintext control on CLI `83bf18629f8b` passed all 18 managed
+checkpoint cases in 5,942.11 s (report `3eb0ff42ecc1`). This includes
+12 enrollment cases and six voter, supersession and cold restart cases.
+The first comparison expected an older OpenSSL digest. A fresh check
+matched all three package digests, including OpenSSL 3.5.10
+(`837503869305`) and HAProxy 3.5.0 (`ebf4333414fa`).
+
+The encrypted run on CLI `83bf18629f8b` finished with 12 passes,
 five failures and one setup error in 9,955.15 s (log `e1575f91778c`).
 In the Raft replacement case, a survivor reported `NotLeader` during a
 status read. The [checkpoint client](../../zig/pkg/antfly/src/metadata/managed_checkpoint_client.zig)
@@ -114,6 +187,18 @@ process memory samples with the combined server peak.
 These single-trial Debug runs verify recovery. Use the stripped
 ReleaseFast package for the larger workloads and repeated measurements.
 
+### Component checks for CLI `39347131ab42`
+
+The stripped Debug [build](https://github.com/antflydb/antfly/commit/ed50866479)
+reported 9,880 passes, 12 skips, zero failures and zero leaks across
+151 test executions (log `cd56fede3c53`). The skipped cases were five Lite
+throughput benchmarks and seven OCR replay tests. The release verifier
+at [the corresponding revision](https://github.com/antflydb/antfly/commit/76e1c70835)
+accepted all 309 required results, including all three encrypted reader
+lifetimes and both 4,096-range activations. The largest wire page was
+462,083 bytes for both Raft and QuePaxa. Neither the thirteen newer
+requirements nor the ten packaged drills are included in that result.
+
 ### Local evidence for CLI `39347131ab42`
 
 The [standby TLS drill](../../zig/e2e/antfly/test_standby.py) passed
@@ -144,6 +229,47 @@ The combined offline run started at `289b412dcf` and passed 14,713 tests
 across 86 selections (log `e0f83130ae33`). The separate transport suite
 with standby TLS and initial child proof checks passed 2,120 tests
 (log `c668de9995f6`). The suites overlap.
+
+The following results use the same CLI and embedded library
+`f40c1f8f46d0`. The two initial child proof cases lost signing checkpoints
+and recovered separate Raft and QuePaxa incarnations (`7cd5c9dba03f`
+and `80aa1ffbfcc5`). Neither cluster changed consensus backend.
+
+| Local check | Cases | Report SHA-256 prefix |
+| --- | ---: | --- |
+| Initial child ML-DSA-87 proofs | 2 | `c3aacb643d6c` |
+| Superseded statement receipts and original standby acknowledgment | 4 | `db72519a2fcb` |
+| Retirement with a missing voter and a recovered quorum | 2 | `daf775ef48a9` |
+| Data account rotation and remount | 2 | `69f628be6f63` |
+| QuePaxa five-voter restore, supersession, quorum loss and shard rosters | 4 | `095541eaeb99` |
+| Encrypted voter replacement, selected two-host and cold recovery checks | 6 of 18 | `87e23c639b0d` |
+| Managed document and relational grants | 5 | `eccbf2694cee` |
+| Managed key rotation | 2 | `9e9b388d71e2` |
+| Managed SQL, 256-row sparse joins, leader failover and both column-role configurations | 3 | `95057571c961` |
+| Signed backup, restore replay and admission through Go, Python, Rust, the CLI and both Node entry points | 1 matrix | `7574ec780c3e` |
+| Ranked revocation and downstream selector grants | 2 and 3 | `387ca0707e0a`, `4a630d6b0f56` |
+| Embedded KMS, encrypted archives, directory indexes and protected patches | 110 | `271d568c8ebd` |
+| Protected tables with the v0.3.12 baseline available | 70 | `9026aa2b07c8` |
+| Indexed archive and generation remounts | 6 | log `20bd1f89eddd` |
+| GCS and S3 loopback TLS | 1 each | `3f6a9b6787d5`, `7eae08a8ffbf` |
+| OAuth issuer TLS and lake KMS | 18 and 8 | `74841c1d8213`, `189b4761bd03` |
+| Go SDK ingress and cluster relay | 4 and 1 | `7fa3936ed3c0`, `8c5755a08d61` |
+| Consensus peer TLS | 7 | `7941df1b5191` |
+| Signed Raft and QuePaxa native backups and local dual-signature data and metadata signers | 6 | `937a35f2f888` |
+| Raft and QuePaxa peer recovery, with a separate encrypted APFS remount in each case | 5 | `49377dd616b7` |
+| Session continuity and expiry | 2 each | `3dbc838f65a8`, `d59b4821cad1` |
+
+The first QuePaxa reconnect run saw a suspended worker assignment just
+after the cold majority denied a second session. The revised probe waits
+only for a committed worker identity and never repeats an ambiguous
+`BEGIN`. Both backends then denied admission before and after restart.
+The continuity runs admitted the first fresh session on a different
+voter after 122.4 s for Raft and 123.1 s for QuePaxa. These are elapsed
+times in a quota test with a 60 s TTL and retention after rollback.
+
+The two small Lite archive comparisons verified both AFB and AFE outputs
+and distinct per-stream identities (`68ae9d0e97a2`, `3928e6790b53`).
+Performance and peak memory require the separate ReleaseFast runs.
 
 ### Results before #2358
 
@@ -1235,7 +1361,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-309 engine regressions and ten packaged drills. The query builder must
+322 engine regressions and ten packaged drills. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior
