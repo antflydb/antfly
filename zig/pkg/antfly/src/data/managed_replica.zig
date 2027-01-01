@@ -17,6 +17,7 @@
 //! supplies an authenticated full catalog cut and pins its metadata authority.
 //! No peer transport, native table writer, or retained snapshot is admitted.
 const std = @import("std");
+const test_data_runtime = if (@import("builtin").is_test) @import("runtime.zig") else struct {};
 const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const local = @import("antfly_local_sources");
@@ -6271,7 +6272,7 @@ test "controlled native replica publishes the encrypted primary with WAL and app
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     const physical = try local.storage_db_root_identity.loadOrCreate(a, io, root);
-    const cfg: @import("runtime.zig").DataServerConfig = .{
+    const cfg: test_data_runtime.DataServerConfig = .{
         .replica_root_dir = root,
         .store_registration = .{ .store_id = 19, .node_id = 4 },
         .primary_key_registry = .{ .directory = root },
@@ -6587,7 +6588,7 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
     var context: ?*anyopaque = null;
     try kernel_errors.statusToError(kernel_abi.antfly_storage_context_create(&.{}, &context));
     defer std.testing.expectEqual(kernel_abi.Status.ok, kernel_abi.antfly_storage_context_destroy(context)) catch unreachable;
-    const runtime = @import("runtime.zig");
+    const runtime = test_data_runtime;
     const transport = @import("../raft/transport/managed_cohort.zig");
     var router = transport.Router.init(a, io, 4);
     defer router.deinit();
@@ -6873,7 +6874,7 @@ test "controlled data replica requires catalog and physical authority for both d
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
-    const config: @import("runtime.zig").DataServerConfig = .{
+    const config: test_data_runtime.DataServerConfig = .{
         .replica_root_dir = root,
         .store_registration = .{ .store_id = 19, .node_id = 4 },
         .primary_key_registry = .{ .directory = root },

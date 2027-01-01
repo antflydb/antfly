@@ -16,6 +16,7 @@
 //! Production worker integration fixture: real metadata Raft/apply store,
 //! immutable native seals, scoped owners, and distributed integrity activation.
 const std = @import("std");
+const test_standalone = if (@import("builtin").is_test) @import("../standalone/runtime.zig") else struct {};
 const http = @import("http_server.zig");
 const metadata_service = @import("../metadata/service.zig");
 
@@ -1022,7 +1023,7 @@ pub fn runStandaloneMigration(comptime Driver: type, portable: bool) !void {
     defer alloc.free(path);
     var runtime = try db.background_runtime.BackendRuntimeHandle.init(alloc, .{ .backend = .io_threaded });
     defer runtime.deinit();
-    var catalog = try @import("../standalone/runtime.zig").DirectWriterTestCatalog.init(alloc, root, path, runtime.ptr());
+    var catalog = try test_standalone.DirectWriterTestCatalog.init(alloc, root, path, runtime.ptr());
     defer catalog.deinit();
     try runWithPolicy(Driver, false, catalog.status(), null, .{ .portable = portable, .migration = true, .restart_after_commit = true });
 }

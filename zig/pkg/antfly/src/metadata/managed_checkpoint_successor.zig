@@ -325,6 +325,41 @@ const membership_intent = @import("managed_membership_intent.zig");
 const WalState = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
 const Core = @import("raft_engine").core;
 
+/// Barrier request shared by the transport and the local membership
+/// round. Verifying the requested cut needs the prepared successor and
+/// the voter's WAL, without a mounted learner or the data server.
+pub const MembershipRequest = struct {
+    operation: [32]u8,
+    phase: membership_intent.Phase,
+    barrier: activation.Cut,
+    node: u64,
+
+    /// The authenticated peer supplies only the requested cut. The voter
+    /// independently reconstructs the message from its own committed WAL.
+    pub fn acknowledge(
+        self: MembershipRequest,
+        a: A,
+        io: std.Io,
+        root: []const u8,
+        requester: u64,
+        prepared: *const Prepared,
+        wal: *WalState,
+        status: Core.Status,
+        owner: WalState.PlacementOwner,
+    ) !activation.Approval {
+        if (self.phase == .learner or requester == 0 or requester != self.barrier.leader or
+            self.node != owner.node or owner.replica == 0 or owner.replica > prepared.voters.len or
+            !std.meta.eql(self.operation, prepared.operation))
+            return error.CheckpointActivationChanged;
+        const voter = prepared.voters[@intCast(owner.replica - 1)];
+        const message = try prepared.acknowledgmentMessage(a, wal, status, owner, self.phase);
+        if (!std.meta.eql(message, try voter.message(self.barrier))) return error.CheckpointActivationChanged;
+        var identity = try signing.load(a, io, root);
+        defer std.crypto.secureZero(u8, &identity.seed);
+        return activation.Approval.issue(a, io, root, voter, self.barrier, &identity);
+    }
+};
+
 /// Rebuild from authenticated metadata on every resume. Only the entries
 /// applied by this exact owner determine the next step.
 pub const Prepared = struct {
@@ -986,7 +1021,7 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     }
     const leader = owners[1];
     var prior_votes: [slots.len]activation.Verified = undefined;
-    const rounds = @import("../data/managed_membership_round.zig");
+    const rounds = if (@import("builtin").is_test) @import("../data/managed_membership_round.zig") else struct {};
     var round: rounds.Round = .{};
     var prior_request: ?rounds.Request = null;
     var prior_proof: activation.Approval = undefined;

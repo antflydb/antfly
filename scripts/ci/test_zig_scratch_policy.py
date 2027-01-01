@@ -2322,11 +2322,11 @@ class HybridProofPolicy(unittest.TestCase):
     def test_all_checkpoint_approvals_use_the_enrolled_voter_and_cut(self):
         src = ROOT / "antfly/src"
         for driver, route, cut in (
-            ("managed_membership_round", "acknowledge", "self.barrier"),
-            ("managed_replica", "approveSuccessor", "decision.cut"),
-            ("runtime", "approveCheckpointActivation", "cut"),
+            ("metadata/managed_checkpoint_successor", "acknowledge", "self.barrier"),
+            ("data/managed_replica", "approveSuccessor", "decision.cut"),
+            ("data/runtime", "approveCheckpointActivation", "cut"),
         ):
-            body = function_flow((src / f"data/{driver}.zig").read_text(), route)
+            body = function_flow((src / f"{driver}.zig").read_text(), route)
             self.assertEqual(body.count(".Approval.issue("), 1)
             self.assertIn(f",voter,{cut},&", body)
             self.assertNotIn(".raft_checkpoint_policy_activation", body)

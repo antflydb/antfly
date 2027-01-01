@@ -17,8 +17,9 @@
 """Report potential, analyzed, and emitted reachability in Antfly's Zig graph.
 
 The source graph follows literal relative ``@import("*.zig")`` edges. It makes
-accidental barrel imports and surprising paths visible, but includes imports in
-lazy declarations and tests. A Zig ``--time-report`` JSON is the authoritative
+accidental barrel imports and surprising paths visible, including imports in
+lazy declarations and tests. Only codegen reachability omits explicitly
+test-guarded imports. A Zig ``--time-report`` JSON is the authoritative
 view of files that a particular compiler invocation loaded and declarations it
 analyzed. A cross-compiled ELF object is the authoritative view of emitted
 machine-code/data sections. Passing multiple reports ranks lazy file overlap,
@@ -40,8 +41,33 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve()
 REPO_ROOT = SCRIPT.parents[2]
 DEFAULT_SOURCE_ROOT = REPO_ROOT / "zig/pkg/antfly/src"
-IMPORT_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
+IMPORT_RE = re.compile(r'@import\s*\(\s*"([^"\n]+)"\s*\)')
 GENERATED_SECTION_ID_RE = re.compile(r"\.\d+$")
+
+# Only the imported operand in this exact test selector is absent from
+# production. The same file can be imported elsewhere without a guard.
+_TEST_IMPORT = re.compile(
+    r'\bif\s*\(\s*@import\s*\(\s*"builtin"\s*\)\s*\.\s*is_test\s*\)'
+    r'\s*(?P<guarded>@import\s*\(\s*"[^"\\\n]+\.zig"\s*\))'
+    r"\s*else\s+struct\s*\{\s*\}"
+)
+_NON_CODE = re.compile(
+    r"""//[^\n]*|\\\\[^\n]*|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'"""
+)
+
+
+def _in_code(text: str, offset: int) -> bool:
+    # Zig comments and literal tokens are line-local, including each line
+    # of a multiline string. Only tokenize lines containing an edge or guard.
+    start = text.rfind("\n", 0, offset) + 1
+    end = text.find("\n", offset)
+    for token in _NON_CODE.finditer(text, start, len(text) if end < 0 else end):
+        if token.start() >= offset:
+            break
+        if token.end() > offset:
+            return False
+    return True
+
 
 DEFAULT_ROOTS = {
     "data": "data/mod.zig",
@@ -209,6 +235,7 @@ class ImportGraph:
         if not self.source_root.is_dir():
             raise ValueError(f"source root is not a directory: {self.source_root}")
         self._edge_cache: dict[Path, tuple[Path, ...]] = {}
+        self._codegen_edges: dict[Path, tuple[Path, ...]] = {}
         self._line_cache: dict[Path, int] = {}
         if package_roots is None:
             package_roots = (
@@ -269,14 +296,28 @@ class ImportGraph:
                 return f"@{name}/{path.relative_to(root).as_posix()}"
         raise ValueError(f"source path escapes configured packages: {path}")
 
-    def relative_edges(self, path: Path) -> tuple[Path, ...]:
-        cached = self._edge_cache.get(path)
+    def relative_edges(self, path: Path, *, codegen: bool = False) -> tuple[Path, ...]:
+        cache = self._codegen_edges if codegen else self._edge_cache
+        cached = cache.get(path)
         if cached is not None:
             return cached
 
-        targets: list[Path] = []
         text = path.read_text(encoding="utf-8", errors="replace")
-        for value in IMPORT_RE.findall(text):
+        guarded = (
+            {
+                match.start("guarded")
+                for match in _TEST_IMPORT.finditer(text)
+                if _in_code(text, match.start())
+            }
+            if "is_test" in text
+            else set()
+        )
+        # Resolve each occurrence once. Deduplicate only after classifying
+        # it so a guarded import can never hide an ordinary production edge.
+        targets: list[Path] = []
+        production: list[Path] = []
+        for match in IMPORT_RE.finditer(text):
+            value = match[1]
             if not value.endswith(".zig"):
                 continue
             target = (path.parent / value).resolve()
@@ -284,19 +325,28 @@ class ImportGraph:
                 continue
             if target.is_file():
                 targets.append(target)
+                if match.start() not in guarded and _in_code(text, match.start()):
+                    production.append(target)
+
         # Follow only selected catalog members, never the entire catalog:
         # broadening a selector import would invent implementation dependencies.
-        members = re.findall(r'@import\("antfly_local_sources"\)\.(\w+)', text)
-        for alias in re.findall(
+        def member(match: re.Match[str], active: bool = True) -> None:
+            selected = self.local_sources.get(match[1], ())
+            targets.extend(selected)
+            if active and selected and _in_code(text, match.start()):
+                production.extend(selected)
+
+        for match in re.finditer(r'@import\("antfly_local_sources"\)\.(\w+)', text):
+            member(match)
+        for alias in re.finditer(
             r'const (\w+) = @import\("antfly_local_sources"\);', text
         ):
-            members.extend(re.findall(rf"\b{re.escape(alias)}\.(\w+)", text))
-        targets.extend(
-            target for name in members for target in self.local_sources.get(name, ())
-        )
-        result = tuple(dict.fromkeys(targets))
-        self._edge_cache[path] = result
-        return result
+            active = _in_code(text, alias.start())
+            for match in re.finditer(rf"\b{re.escape(alias[1])}\.(\w+)", text):
+                member(match, active)
+        self._edge_cache[path] = tuple(dict.fromkeys(targets))
+        self._codegen_edges[path] = tuple(dict.fromkeys(production))
+        return cache[path]
 
     def closure(self, start_paths: Iterable[Path]) -> set[Path]:
         seen: set[Path] = set()
@@ -309,7 +359,9 @@ class ImportGraph:
             queue.extend(self.relative_edges(path))
         return seen
 
-    def shortest_path(self, start: Path, target: Path) -> list[Path]:
+    def shortest_path(
+        self, start: Path, target: Path, *, codegen: bool = False
+    ) -> list[Path]:
         parent: dict[Path, Path | None] = {start: None}
         queue = collections.deque([start])
         while queue:
@@ -322,7 +374,7 @@ class ImportGraph:
                     cursor = parent[cursor]
                 result.reverse()
                 return result
-            for child in self.relative_edges(path):
+            for child in self.relative_edges(path, codegen=codegen):
                 if child not in parent:
                     parent[child] = path
                     queue.append(child)
@@ -1161,7 +1213,7 @@ def check_codegen_boundary(graph: ImportGraph) -> bool:
         target = graph.resolve_source(target_name)
         # Relocated inference host files are checked as Apache package sources
         # by check_apache_boundary.py instead of this server-only import graph.
-        path = graph.shortest_path(source, target)
+        path = graph.shortest_path(source, target, codegen=True)
         if not path:
             continue
         clean = False

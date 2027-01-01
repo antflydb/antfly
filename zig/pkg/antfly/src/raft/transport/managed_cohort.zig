@@ -29,7 +29,7 @@ const peer_address = @import("../../metadata/managed_replica_cohort.zig").Candid
 const wire = @import("../../metadata/managed_table_file.zig");
 const signing = local.storage_db_root_signing_identity;
 const successor = @import("../../metadata/managed_checkpoint_successor.zig");
-const MembershipRequest = @import("../../data/managed_membership_round.zig").Request;
+const MembershipRequest = successor.MembershipRequest;
 const RowActivation = @import("../../data/managed_row_log.zig").Activation;
 
 pub const open_path = "/raft/v2/managed-cohort/open";
