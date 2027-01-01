@@ -4871,8 +4871,18 @@ keyring, and reopens all three data voters. The GCS report requires an
 upload and a media read over the approved TLS profile. Listing the bucket
 alone cannot satisfy it.
 
-Build the fixture with Go 1.27 and run either focused check from the repository
-root after building Antfly. The GCS run does not require MinIO or the AWS CLI.
+The [lake KMS tests](e2e/antfly/test_lake_sql.py) check authenticated
+unwrap reuse and cache key rotation for local, Raft and QuePaxa storage.
+The eight cases cover HTTPS and strict hybrid TLS with a disposable KMS.
+The strict cases check the negotiated group on each successful KMS request.
+Set `ANTFLY_PQ_OPENSSL` to choose the OpenSSL executable that generates
+the local certificate for the HTTPS controls.
+
+Build the fixture with Go 1.27 and run the focused checks from the repository
+root after building Antfly. The GCS run only needs its own emulator. The
+combined local suite includes all three groups in its 92 server cases and
+requires MinIO, the AWS CLI, `fake-gcs-server` and the proxy in addition to
+the other server and client prerequisites.
 
 ```sh
 go build -trimpath -ldflags='-s -w' -o zig/zig-out/s3-tls-proxy \
@@ -4881,6 +4891,8 @@ zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
   --binary zig/zig-out/bin/antfly --focus gcs-loopback-tls
 zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
   --binary zig/zig-out/bin/antfly --focus s3-loopback-tls
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --binary zig/zig-out/bin/antfly --focus lake-kms
 ```
 
 These checks use disposable loopback identities and a local HTTP upstream.
