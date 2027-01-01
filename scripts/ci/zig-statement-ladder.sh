@@ -295,7 +295,12 @@ if [[ "$stage" == release ]]; then
         "retrieval agent revocation while a sink blocks stops further events"
         "retrieval agent revocation stops remote query, tree and web tools before handoff"
         "retrieval agent revocation takes precedence over failed model and owner calls"
-        "retrieval agent sse reports generator disconnects in model-directed rounds"
+        "httpx agent generation queue releases revoked sources before dispatch"
+        "httpx agent generation queue returns permits on timeout cancellation and shutdown"
+        "httpx agent generation never offers replay after a previous model submission"
+        "httpx agent generation requires readmission after a producer changes"
+        "research agent request cancellation supersedes queued provider refusal"
+        "retrieval agent sse distinguishes unsent overload from generator transport failures"
         "research agent revocation stops report generation on first pass and model fallback"
         "research job store survives reopen and recovers interrupted attempts"
         "retained read client search cohort keeps graph model inputs across a physical replacement"
@@ -745,9 +750,11 @@ if [[ "$stage" == release ]]; then
     # The embedding owner has fixed filters. Keep the provider and sink
     # cases in their own invocation to avoid filtering other test owners.
     "${build[@]}" admission-api-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
+    "${build[@]}" antfly-agent-generation-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" antfly-retrieval-test "${flags[@]}" \
-        -Dtest-filter="retrieval agent sse reports generator disconnects in model-directed rounds" \
+        -Dtest-filter="retrieval agent sse distinguishes unsent overload from generator transport failures" \
         -Dtest-filter="retrieval agent revocation" \
+        -Dtest-filter="research agent request cancellation supersedes queued provider refusal" \
         -Dtest-filter="research agent revocation" \
         -Dtest-filter="research job store survives reopen" \
         2>&1 | tee -a "$reports/component.log"

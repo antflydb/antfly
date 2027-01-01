@@ -896,7 +896,9 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-285 engine regressions and ten packaged drills. Nine checks added after
+290 engine regressions and ten packaged drills. Five agent checks cover
+revocation, queue cancellation, prior submission, producer changes and
+research cancellation after a provider refusal. Nine checks added after
 #2340 cover HTTP vote repair, retained prefixes, queued writes, committed
 WAL replacements, coordinator retries and canceled catalog polling.
 Eight backup admission

@@ -11716,10 +11716,10 @@ test "retrieval agent sse distinguishes unsent overload from generator transport
     }
 
     // Check the model boundary directly so the final response guard cannot
-    // mask a lost source grant. Neither transport may publish the disconnect
-    // as a generator failure once the read is revoked or cancelled.
-    for ([_]bool{ false, true }) |cancel| {
-        var fake = Fake{ .failure = error.ConnectionResetByPeer, .after_dispatch = if (cancel) .cancelled else .revoked };
+    // mask a lost source grant. Neither transport may publish a disconnect
+    // or retryable refusal once the read is revoked or cancelled.
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.GeneratorOutboundOverloaded }) |failure| for ([_]bool{ false, true }) |cancel| {
+        var fake = Fake{ .failure = failure, .after_dispatch = if (cancel) .cancelled else .revoked };
         const runner = QueryRunner{
             .ptr = &fake,
             .authorization = .{ .context = &fake, .check_fn = Fake.authorize },
@@ -11736,7 +11736,7 @@ test "retrieval agent sse distinguishes unsent overload from generator transport
         fake.calls = 0;
         try std.testing.expectError(expected, execute(a, runner, model, request ++ "true}"));
         try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    }
+    };
 }
 
 test "retrieval agent sse uses a stable generation failure name" {

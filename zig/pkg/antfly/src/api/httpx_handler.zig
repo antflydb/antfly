@@ -30198,7 +30198,7 @@ test "httpx agent generation never offers replay after a previous model submissi
     try serving.await(io);
     try std.testing.expectEqual(@as(usize, 1), count.load(.acquire));
 
-    var blocker = try pool.acquire(runner.request_context);
+    var blocker = try pool.acquire(runner.request_context, .{});
     defer blocker.release();
     try std.testing.expectError(error.GeneratorTransportFailure, runner.iface().executeChain(a, chain, messages));
     runner.iface().checkpointSaved();

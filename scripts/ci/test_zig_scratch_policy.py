@@ -11272,6 +11272,39 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             )[0],
         )
 
+    def test_agent_queue_preserves_the_read_grant_until_dispatch(self):
+        api = ROOT / "antfly/src/api"
+        handler = (api / "httpx_handler.zig").read_text()
+        runner = handler.split("const AgentGenerationRunner = struct", 1)[1]
+        handoff = function_flow(runner, "executeChain")
+        self.assertIn(
+            ".authorization=ApiHttpServer.ManagedReadFence.generationControl(&runner.admission)",
+            handoff[handoff.index("runner.delivery.executeChain(") :],
+        )
+        source = (api / "agent_generation.zig").read_text()
+        dispatch = function_flow(source, "executeChain")
+        lease = dispatch.index("self.pool.acquire(context,options.authorization)")
+        self.assertLess(lease, dispatch.index("self.pool.networkIo()"))
+        self.assertLess(lease, dispatch.index("generating.executeChainWithOptions("))
+
+        # An idle slot, an oversubscribed pool and a delayed handoff must
+        # all consult the same read fence. A queue cancellation carries the
+        # original error so a denial cannot become retryable overload.
+        acquire = function_flow(source, "acquire")
+        check = function_flow(source.split("const Wait = struct", 1)[1], "check")
+        self.assertIn("tryself.authorization.check();", check)
+        reserve = acquire.index("self.outstanding.tryAcquireLease(")
+        self.assertIn(".authorization=authorization,", acquire[:reserve])
+        self.assertIn("trywait.check();", acquire[:reserve])
+        queue = acquire.index("self.active.acquire(", reserve)
+        self.assertIn("trywait.check();", acquire[reserve:queue])
+        release = acquire.index("errdeferslot.release();", queue)
+        self.assertIn(".is_cancelled=Wait.cancelled,", acquire[queue:release])
+        self.assertIn("if(failure)|cause|returncause;", acquire[queue:release])
+        self.assertIn(
+            "trywait.check();", acquire[release : acquire.index("return.{.ticket=")]
+        )
+
     def test_typed_decisions_recheck_after_provider_admission(self):
         root = ROOT / "antfly-embedded/src"
         runtime = (root / "functions/runtime.zig").read_text()
