@@ -480,7 +480,19 @@ def _drill_sources():
         "consensus": rolling.BENCH,
         "e2e": local.E2E,
     }
-    sources = {}
+    # Some drill fixtures import helpers from script tests. Name those
+    # dependencies explicitly so a partial bundle still attempts to pin
+    # every required file without loading or parsing any test module.
+    sources = {
+        f"scripts/{name}": modules.parent / name
+        for name in (
+            "test_collect_quepaxa_catalog_inventory.py",
+            "test_collect_quepaxa_data_inventory.py",
+            "test_managed_lifecycle.py",
+            "test_quepaxa_journals.py",
+            "test_verify_gcs_native_copies.py",
+        )
+    }
     for area, root in roots.items():
         operation_control.check()
         for path in root.iterdir():

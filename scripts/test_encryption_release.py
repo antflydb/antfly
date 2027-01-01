@@ -15,9 +15,11 @@
 
 """Offline checks for the encrypted release gate and pinned report audit."""
 
+import ast
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import stat
@@ -1934,6 +1936,78 @@ def _audit_args(binary, log, path, digest):
         "--max-age-seconds",
         "3600",
     ]
+
+
+def test_release_package_includes_only_reachable_script_test_helpers():
+    # Check the checkout here, not on a rehearsal host with a reduced bundle.
+    # Walk local imports inside functions too, and follow cycles only once.
+    scripts = Path(gate.__file__).resolve().parents[1]
+    candidates = {path.stem: path for path in scripts.glob("test_*.py")}
+    sources = gate._drill_sources()
+    bundled = {
+        path for name, path in sources.items() if name.startswith("scripts/test_")
+    }
+    pending = [p for p in sources.values() if p.suffix == ".py" and p not in bundled]
+    required = set()
+    while pending:
+        path = pending.pop()
+        source = path.read_text()
+        # Most E2E modules are large and only import their local siblings.
+        if candidates.keys().isdisjoint(re.findall(r"\btest_\w+", source)):
+            continue
+        for node in ast.walk(ast.parse(source, filename=str(path))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = (
+                    [alias.name for alias in node.names]
+                    if node.module == "scripts"
+                    else [node.module or ""]
+                )
+            else:
+                continue
+            for name in names:
+                helper = candidates.get(name.removeprefix("scripts."))
+                if helper is None or helper in required:
+                    continue
+                assert not (gate.local.E2E / helper.name).exists(), helper.name
+                required.add(helper)
+                pending.append(helper)
+    assert bundled == required
+
+
+def test_isolated_fixture_digest_requires_script_test_helpers(tmp_path, monkeypatch):
+    # A missing helper must fail pinning even if it never appeared in iterdir.
+    helpers = {
+        name: path.read_bytes()
+        for name, path in gate._drill_sources().items()
+        if name.startswith("scripts/test_")
+    }
+    assert "scripts/test_verify_gcs_native_copies.py" in helpers
+    recovery = tmp_path / "scripts/recovery"
+    recovery.mkdir(parents=True)
+    monkeypatch.setattr(gate, "__file__", str(recovery / "encryption_release.py"))
+    monkeypatch.setattr(gate.local, "E2E", recovery)
+    monkeypatch.setattr(gate.rolling, "BENCH", recovery)
+    monkeypatch.setattr(gate.local, "released_proof_sources", lambda: {})
+    for name, contents in helpers.items():
+        (tmp_path / name).write_bytes(contents)
+    (tmp_path / "scripts/test_unrelated.py").write_text("unrelated")
+    expected = evidence.canonical_json_sha256(
+        {
+            name: hashlib.sha256(contents).hexdigest()
+            for name, contents in helpers.items()
+        }
+    )
+    assert gate.fixture_digest() == expected
+    for name, contents in helpers.items():
+        helper = tmp_path / name
+        helper.write_bytes(contents + b"\n# changed")
+        assert gate.fixture_digest() != expected
+        helper.unlink()
+        with pytest.raises(FileNotFoundError, match=helper.name):
+            gate.fixture_digest()
+        helper.write_bytes(contents)
 
 
 def test_fixture_digest_tracks_names_and_contents_without_local_generations(
