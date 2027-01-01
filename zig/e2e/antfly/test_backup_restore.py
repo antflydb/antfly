@@ -5947,13 +5947,53 @@ def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "outcome,body,retry",
+    [
+        ("not-proposed-v1", b"NotLeader", True),
+        ("not-proposed-v1", b"metadata authority unavailable", True),
+        ("not-proposed-v1", b"MetadataSnapshotHeadMismatch", True),
+        ("not-proposed-v1", b"UnsupportedOperation", False),
+        ("not-proposed-v1", b"Forbidden", False),
+        ("unknown-v1", b"metadata authority unavailable", False),
+        ("not-proposed-v1, unknown-v1", b"metadata authority unavailable", False),
+        (None, b"metadata authority unavailable", False),
+        (
+            None,
+            b'{"error":"REQUEST_DISPATCH_UNAVAILABLE","message":"request was not dispatched"}',
+            True,
+        ),
+        (
+            "unknown-v1",
+            b'{"error":"REQUEST_DISPATCH_UNAVAILABLE","message":"request was not dispatched"}',
+            False,
+        ),
+        (None, b'{"error":"REQUEST_DISPATCH_UNAVAILABLE"}', False),
+    ],
+)
+def test_setup_root_enrollment_requires_nonapplication_proof(outcome, body, retry):
+    from store_root_fixture import _root_retry_proven
+
+    response = requests.Response()
+    response.headers["X-Antfly-Metadata-Not-Leader"] = "true"
+    if outcome is not None:
+        response.headers["X-Antfly-Raft-Mutation-Outcome"] = outcome
+    response._content = body
+    for status in (200, 401, 403, 409, 503, 504):
+        response.status_code = status
+        assert _root_retry_proven(response) == (status == 503 and retry)
+
+
+@pytest.mark.parametrize(
     "outcome,applied",
     [
         ("not-applied-v1", False),
+        ("not-proposed-v1", False),
+        ("not-proposed-v1", True),
         ("unknown-v1", True),
         ("unknown-v1", False),
         ("timeout", False),
         ("wrong-pq-key", True),
+        ("redirected-status", True),
     ],
 )
 def test_setup_root_enrollment_recovers_exact_identity(monkeypatch, outcome, applied):
@@ -5981,8 +6021,9 @@ def test_setup_root_enrollment_recovers_exact_identity(monkeypatch, outcome, app
     submissions = []
     observations = []
 
-    def post(url, *, data, **_):
+    def post(url, *, data, allow_redirects, **_):
         nonlocal applied
+        assert not allow_redirects
         request = json.loads(data)
         response = requests.Response()
         if "store_root_enroll" in request:
@@ -5992,8 +6033,11 @@ def test_setup_root_enrollment_recovers_exact_identity(monkeypatch, outcome, app
                 if outcome == "timeout":
                     raise requests.Timeout()
                 response.status_code = 503
+                response._content = b"metadata authority unavailable"
                 response.headers["X-Antfly-Raft-Mutation-Outcome"] = (
-                    "unknown-v1" if outcome == "wrong-pq-key" else outcome
+                    "unknown-v1"
+                    if outcome in ("wrong-pq-key", "redirected-status")
+                    else outcome
                 )
                 return response
             applied = True
@@ -6001,6 +6045,8 @@ def test_setup_root_enrollment_recovers_exact_identity(monkeypatch, outcome, app
             assert request == {"store_root_enrollment_status": identity}
             observations.append(url)
         response.status_code = 200 if applied else 404
+        if outcome == "redirected-status":
+            response.status_code = 307
         actual = (
             dict(identity, pq_key_id=[0xFF] * 32)
             if outcome == "wrong-pq-key"
@@ -6022,14 +6068,15 @@ def test_setup_root_enrollment_recovers_exact_identity(monkeypatch, outcome, app
     )
 
     enroll = ThreeByThreeBackupCluster._enroll_root_internally
-    if outcome == "wrong-pq-key" or (not applied and outcome != "not-applied-v1"):
+    replay = not applied and outcome in ("not-applied-v1", "not-proposed-v1")
+    if outcome in ("wrong-pq-key", "redirected-status") or (not applied and not replay):
         with pytest.raises(AssertionError):
             enroll(cluster, proof)
         assert len(submissions) == 1
         assert observations
     else:
         enroll(cluster, proof)
-        assert len(submissions) == (2 if outcome == "not-applied-v1" else 1)
+        assert len(submissions) == (2 if replay else 1)
         assert len(set(submissions)) == len(submissions)
         assert len(set(observations)) == 3
     assert proof["identity"]["pq_key_id"] == "cc" * 32

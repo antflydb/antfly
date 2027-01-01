@@ -1063,6 +1063,9 @@ jobs:
             test_backup_restore.py::test_online_merge_setup_batches_preserve_complete_corpus
             test_backup_restore.py::test_native_archive_retries_only_rejected_preparation
             test_backup_restore.py::test_archive_diagnostics_only_read_the_current_attempt
+            test_backup_restore.py::test_setup_root_enrollment_requires_nonapplication_proof
+            test_backup_restore.py::test_setup_root_enrollment_recovers_exact_identity
+            test_sql_boot_enrollment.py::test_fk_publication_poll_respects_read_deadline
             test_backup_restore.py::test_online_merge_setup_batches_stop_on_ambiguous_failure
             test_backup_restore.py::test_manual_split_lost_reply_observes_the_next_attempt_only
             test_backup_restore.py::test_handoff_marker_history_survives_replacement

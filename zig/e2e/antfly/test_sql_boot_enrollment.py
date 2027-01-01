@@ -1636,6 +1636,100 @@ def _reject_fk_mutations(cluster, writer, parent_api, insert, delete):
         )
 
 
+def _public_fk_table_id(writer, name, *, timeout_s=5):
+    response = requests.get(
+        writer + "/tables/" + name,
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=timeout_s,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    assert response.status_code == 200
+    table_id = int(response.json()["table_id"])
+    assert table_id > 0
+    return table_id
+
+
+def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45):
+    # CREATE already returned. Only repeat the read proving publication,
+    # and keep the replacement check after recovery a single observation.
+    deadline = time.monotonic() + timeout_s
+
+    def observe():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            table_id = _public_fk_table_id(writer, name, timeout_s=min(5, remaining))
+        except requests.ReadTimeout:
+            return None
+        return table_id if time.monotonic() < deadline else None
+
+    return wait_until(observe, timeout_s=timeout_s, retry_not_found=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["published", "expired", "late", "denied", "unmarked", "connection", "replacement"],
+)
+def test_fk_publication_poll_respects_read_deadline(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import helpers
+
+    now = 0
+    calls = []
+    writer = "http://unused.invalid"
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setitem(globals(), "time", clock)
+    monkeypatch.setattr(helpers, "time", clock)
+
+    def read(url, *, auth, timeout, allow_redirects):
+        assert url == writer + "/tables/remote_child"
+        assert auth == ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert not allow_redirects
+        calls.append(timeout)
+        if len(calls) == 1 or case == "expired":
+            sleep(timeout)
+            raise requests.ReadTimeout()
+        if case == "connection":
+            raise requests.ConnectionError()
+        if case == "late":
+            sleep(timeout)
+        response = requests.Response()
+        response.status_code = {"denied": 403, "unmarked": 503}.get(case, 200)
+        response._content = b'{"table_id": 19}'
+        if case == "published" and len(calls) == 2:
+            response.status_code = 404
+        if case == "published" and len(calls) == 3:
+            response.status_code = 503
+            response._content = b'{"retryable": true}'
+        return response
+
+    monkeypatch.setattr(requests, "get", read)
+    if case == "replacement":
+        with pytest.raises(requests.ReadTimeout):
+            _public_fk_table_id(writer, "remote_child")
+        assert calls == [5]
+        return
+    if case in {"denied", "unmarked", "connection"}:
+        error = requests.ConnectionError if case == "connection" else requests.HTTPError
+        with pytest.raises(error):
+            _wait_for_public_fk_table_id(writer, "remote_child", timeout_s=9)
+        assert calls == [5, 3]
+        return
+    result = _wait_for_public_fk_table_id(writer, "remote_child", timeout_s=9)
+    if case == "published":
+        assert result == 19 and calls == [5, 3, 2, 1]
+    else:
+        assert result is None and calls == [5, 3] and now == 9
+
+
 @_encrypted_fk_clusters
 @pytest.mark.usefixtures("_preparation_authority")
 def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
@@ -1700,17 +1794,7 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
         "CONSTRAINT remote_fk FOREIGN KEY (parent_id) REFERENCES remote_parent(id))"
     )
 
-    def public_id(name):
-        response = requests.get(
-            writer + "/tables/" + name,
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=5,
-        )
-        if response.ok:
-            return int(response.json()["table_id"])
-        return None
-
-    child_id = wait_until(lambda: public_id("remote_child"), timeout_s=45)
+    child_id = _wait_for_public_fk_table_id(writer, "remote_child")
     assert child_id, cluster.debug_logs()
 
     def image(index, table):
@@ -1731,7 +1815,7 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     assert restarted["unclean_restart"]
     assert boot(1) == parent_boot
     assert image(1, parent_id) == original_parent
-    replacement = public_id("remote_child")
+    replacement = _public_fk_table_id(writer, "remote_child")
     assert replacement and replacement != child_id
     assert wait_until(
         lambda: _single_range_enforced(writer, "remote_child"), timeout_s=30

@@ -99,6 +99,42 @@ def volume_store_proof(binary, volume, node_id, incarnation):
     )
 
 
+_DISPATCH_REFUSAL = (
+    b'{"error":"REQUEST_DISPATCH_UNAVAILABLE","message":"request was not dispatched"}'
+)
+_ROOT_OUTCOME = "X-Antfly-Raft-Mutation-Outcome"
+
+
+def _root_retry_proven(response):
+    # Match the internal catalog client. A leader hint alone is not a
+    # non-admission receipt. Duplicate outcome headers are joined by
+    # requests and cannot equal a single, canonical outcome.
+    if response.status_code != 503:
+        return False
+    outcome = response.headers.get(_ROOT_OUTCOME)
+    if outcome == "not-applied-v1":
+        return True
+    if outcome is None:
+        return response.content == _DISPATCH_REFUSAL
+    if outcome != "not-proposed-v1":
+        return False
+    # A lost quorum can stop the request at preflight, or the owner can
+    # prove it was rejected before the first proposal. Keep unsupported
+    # protocols, permission errors and other terminal failures visible.
+    return response.content in (
+        b"metadata authority unavailable",
+        b"MetadataTopologyNotSubmitted",
+        b"NotLeader",
+        b"ProposalDropped",
+        b"LeaderTransferInProgress",
+        b"MetadataLinearizableReadTimeout",
+        b"MetadataSnapshotHeadMismatch",
+        b"MetadataSnapshotUnavailable",
+        b"ReconcileLeaseNotHeld",
+        b"NativeRestoreIdentityProtocolUnavailable",
+    )
+
+
 def enroll_internal_store_root(proof, authorities, debug_logs):
     # Keep the CLI representation intact. Internal identity and Ed25519
     # fields are byte arrays, while the ML-DSA binding stays hexadecimal.
@@ -132,6 +168,7 @@ def enroll_internal_store_root(proof, authorities, debug_logs):
                 "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
             },
             timeout=min(6, remaining),
+            allow_redirects=False,
         )
 
     def confirmed():
@@ -146,8 +183,9 @@ def enroll_internal_store_root(proof, authorities, debug_logs):
             if response.status_code in (404, 503):
                 return False
             response.raise_for_status()
+            assert response.status_code == 200
             assert response.json() == identity
-        return True
+        return time.monotonic() < deadline
 
     # Only explicit non-application permits a new submission. After
     # transport loss or an unknown outcome, observe the exact identity.
@@ -164,17 +202,33 @@ def enroll_internal_store_root(proof, authorities, debug_logs):
         except (requests.ConnectionError, requests.Timeout):
             response = None
         if response is not None:
-            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            if response.ok:
+            outcome = response.headers.get(_ROOT_OUTCOME)
+            if response.status_code == 200:
                 assert response.json() == identity
-            elif response.status_code == 503 and outcome == "not-applied-v1":
+            elif _root_retry_proven(response):
                 if wait_until(
                     confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
                 ):
                     return
                 continue
-            elif response.status_code != 503 or outcome != "unknown-v1":
+            elif response.status_code == 503 and outcome != "unknown-v1":
+                # A diagnostic must not contain the signed request, the
+                # response body, or an arbitrary value from a header.
+                marker = (
+                    "absent"
+                    if outcome is None
+                    else (
+                        "not-proposed-v1" if outcome == "not-proposed-v1" else "other"
+                    )
+                )
+                raise AssertionError(
+                    f"store-root enrollment HTTP 503 outcome={marker} bytes={len(response.content)}"
+                )
+            elif response.status_code != 503:
                 response.raise_for_status()
+                raise AssertionError(
+                    f"unexpected store-root enrollment HTTP {response.status_code}"
+                )
         assert wait_until(confirmed, timeout_s=max(0, deadline - time.monotonic())), (
             debug_logs()
         )
