@@ -24505,6 +24505,7 @@ pub extern fn antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
     token_capacity: usize,
     key_row_bytes: usize,
     v_row_stride: usize,
+    preserve_rows: bool,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_compact_attention_span_slot(
     runtime: ?*RawMetalDecodeRuntime,

@@ -296,6 +296,7 @@ extern fn antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
     token_capacity: usize,
     key_row_bytes: usize,
     v_row_stride: usize,
+    preserve_rows: bool,
 ) c_int;
 extern fn antfly_metal_decode_runtime_attention_span_slot_info(
     runtime: ?*const RawMetalDecodeRuntime,
@@ -1979,6 +1980,7 @@ fn runSplitGqaCheck(
             physical_tokens,
             key_row_bytes,
             kv_width,
+            true,
         ) != 0)
     {
         return error.GeneratedMetalKernelFailed;

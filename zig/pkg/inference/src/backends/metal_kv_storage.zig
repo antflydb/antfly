@@ -406,6 +406,7 @@ pub const MetalKvStorage = struct {
         ring_page_count: usize,
         key_row_bytes: usize,
         v_row_stride: usize,
+        preserve_rows: bool,
     ) !void {
         if (self.cold_bank) |bank| {
             if (!bank.adopted or ring_page_count != 0 or page_size_tokens != bank.window.page_size) return error.DeviceWriteFallback;
@@ -421,10 +422,13 @@ pub const MetalKvStorage = struct {
         if (required_tokens <= current) return;
         if (self.capacity_owners[slot][0] != null or self.capacity_owners[slot][1] != null) return error.DeviceKvCapacityAdmissionRequired;
         self.capacity_epoch = try std.math.add(u64, self.capacity_epoch, 1);
+        // Without live rows the runtime retires a growing plane before it
+        // allocates the replacement, so the slot's planes are gone from here.
+        if (!preserve_rows) self.slot_buffer_capacity_tokens[slot] = 0;
         const exact = ring_page_count > 0;
         if (!exact) if (requestBackingCapacity(self.prefill_backing_capacity, required_tokens, page_size_tokens)) |known| {
             // A refusal leaves the ordinary growth step below in charge.
-            if (metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(self.runtime, slot, @backingInt(self.format), known, key_row_bytes, v_row_stride) == 0) {
+            if (metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(self.runtime, slot, @backingInt(self.format), known, key_row_bytes, v_row_stride, preserve_rows) == 0) {
                 self.slot_buffer_capacity_tokens[slot] = known;
                 return;
             }
@@ -440,6 +444,7 @@ pub const MetalKvStorage = struct {
             target,
             key_row_bytes,
             v_row_stride,
+            preserve_rows,
         );
         if (rc != 0) return error.DeviceWriteFallback;
         self.slot_buffer_capacity_tokens[slot] = target;
@@ -803,6 +808,7 @@ pub const MetalKvStorage = struct {
                 0,
                 key_row_bytes,
                 v_row_stride,
+                true,
             );
             const selected_rc = metal_runtime.antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
                 self.runtime,
@@ -866,6 +872,7 @@ pub const MetalKvStorage = struct {
                 ring_page_count,
                 key_row_bytes,
                 v_row_stride,
+                !write.no_live_rows,
             ) catch break :paged -9999;
             binding.physical_base_tokens = if (ring_page_count > 0) 0 else block_offsets[0];
             binding.logical_contiguous = extent.contiguous;
@@ -914,6 +921,7 @@ pub const MetalKvStorage = struct {
                 ring_page_count,
                 key_row_bytes,
                 v_row_stride,
+                !write.no_live_rows,
             ) catch break :blk -9999;
             break :blk metal_runtime.antfly_metal_decode_runtime_update_attention_span_from_f32_key_device_slot(
                 self.runtime,
@@ -1034,6 +1042,7 @@ pub const MetalKvStorage = struct {
             ring_page_count,
             layout.key_row_bytes,
             layout.v_row_stride,
+            !reserve.no_live_rows,
         );
     }
 
@@ -1237,6 +1246,7 @@ pub const MetalKvStorage = struct {
             destination_capacity,
             layout.key_row_bytes,
             layout.v_row_stride,
+            true,
         );
         if (reserve_rc != 0) return error.DeviceWriteFallback;
         self.slot_buffer_capacity_tokens[destination_slot] = destination_capacity;
@@ -2163,6 +2173,7 @@ test "selected Metal GPU scorer matches decoded-key oracle before and after repa
                 rows,
                 layout.key_row_bytes,
                 layout.v_row_stride,
+                true,
             ));
             break :blk try owned.slotInfo(binding.slot);
         } else null;
@@ -2536,6 +2547,7 @@ test "Metal compressed cyclic append writes only the newest physical rows" {
             2 * ring_tokens,
             info.key_row_bytes,
             width,
+            true,
         ));
         const counters = growth.snapshot();
         try std.testing.expectEqual(@as(u64, 1), counters.metal_command_submissions);
@@ -2555,6 +2567,28 @@ test "Metal compressed cyclic append writes only the newest physical rows" {
         try std.testing.expectApproxEqAbs(expected / 127, scale, 0.000001);
         for (keys[4..]) |key| try std.testing.expectEqual(@as(u8, 127), key);
     }
+
+    // Dead rows: the growing planes are replaced with no copy submitted.
+    {
+        var growth = @import("../execution/runtime_observation.zig").Scope.init();
+        defer growth.deinit();
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
+            metal,
+            binding.slot,
+            @backingInt(owner.format),
+            4 * ring_tokens,
+            info.key_row_bytes,
+            width,
+            false,
+        ));
+        const counters = growth.snapshot();
+        try std.testing.expectEqual(@as(u64, 0), counters.metal_command_submissions);
+    }
+    const replaced = try owner.slotInfo(binding.slot);
+    try std.testing.expect(replaced.encoded_key_handle != grown.encoded_key_handle);
+    try std.testing.expect(replaced.v_handle != grown.v_handle);
+    try std.testing.expectEqual(4 * ring_tokens * info.key_row_bytes, replaced.encoded_key_capacity);
+    try std.testing.expectEqual(4 * ring_tokens * width * @sizeOf(f32), replaced.v_capacity);
 }
 
 test "Metal paged KV reuses only the exact physical mapping after a suffix write" {
@@ -2739,7 +2773,7 @@ test "Metal grouped F16 KV append preserves scalar rows, private COW targets and
     _ = try storage.truncateSequence(original, 1);
     const old_id = storage.blockTable(shared).?.last().?;
     try storage.reserveTokenCapacity(original, 4);
-    for (0..2) |layer| try owner.reserveSlotCapacity(owner.global_layer_slots.get(@intCast(layer)).?, 2 * (n + 3), 2, 0, width * 2, width);
+    for (0..2) |layer| try owner.reserveSlotCapacity(owner.global_layer_slots.get(@intCast(layer)).?, 2 * (n + 3), 2, 0, width * 2, width, true);
     for (views) |view| try storage.appendTokens(view.kv_cache.sequence_id, 1);
     try std.testing.expect(old_id != storage.blockTable(original).?.last().?);
     const k = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = 16, .byte_len = n * width * 4 };
@@ -2845,7 +2879,7 @@ test "Metal zero-growth encoded KV COW fences all planes once and preserves exac
         for (0..2) |index| {
             const slot = owner.global_layer_slots.get(@intCast(index)).?;
             const before = try owner.slotInfo(slot);
-            try owner.reserveSlotCapacity(slot, 8, 2, 0, before.key_row_bytes, before.v_row_stride);
+            try owner.reserveSlotCapacity(slot, 8, 2, 0, before.key_row_bytes, before.v_row_stride, true);
             const prepared = try owner.slotInfo(slot);
             handles[index] = .{ prepared.encoded_key_handle.?, prepared.v_handle.? };
         }

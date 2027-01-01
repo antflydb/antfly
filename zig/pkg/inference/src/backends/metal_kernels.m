@@ -51739,8 +51739,33 @@ static int antfly_metal_decode_runtime_prepare_attention_span_buffers(
             runtime->attention_span_encoded_key_buffers[slot] == nil || runtime->attention_span_v_buffers[slot] == nil)
         {
             id<MTLBuffer> old_buffers[2] = { runtime->attention_span_encoded_key_buffers[slot], runtime->attention_span_v_buffers[slot] };
-            const size_t old_sizes[2] = { runtime->attention_span_encoded_key_capacities[slot], runtime->attention_span_v_capacities[slot] };
+            size_t old_sizes[2] = { runtime->attention_span_encoded_key_capacities[slot], runtime->attention_span_v_capacities[slot] };
             const size_t requested[2] = { encoded_bytes, v_bytes };
+            // Rows the caller will not read again: retire a plane that is too
+            // small before allocating its replacement, so the two never hold
+            // memory together. A command buffer that encoded the old plane
+            // keeps it (retained references, or the retiring set).
+            if (!preserve_rows) {
+                const size_t plan_slots[2] = { ANTFLY_METAL_GRAPH_PLAN_ATTENTION_SPAN_KEY_SLOT, ANTFLY_METAL_GRAPH_PLAN_ATTENTION_SPAN_VALUE_SLOT };
+                for (size_t plane = 0; plane < 2; ++plane) {
+                    if (old_buffers[plane] == nil || old_sizes[plane] >= requested[plane]) continue;
+                    if (antfly_metal_keep_replaced_workspace(runtime, old_buffers[plane]) != 0) return -10;
+                    if (slot == 0 && runtime->graph_plan_buffers[plan_slots[plane]] == old_buffers[plane]) {
+                        runtime->graph_plan_buffers[plan_slots[plane]] = nil;
+                        runtime->graph_plan_capacities[plan_slots[plane]] = 0;
+                        runtime->graph_plan_requested_bytes[plan_slots[plane]] = 0;
+                    }
+                    if (plane == 0) {
+                        runtime->attention_span_encoded_key_buffers[slot] = nil;
+                        runtime->attention_span_encoded_key_capacities[slot] = 0;
+                    } else {
+                        runtime->attention_span_v_buffers[slot] = nil;
+                        runtime->attention_span_v_capacities[slot] = 0;
+                    }
+                    old_buffers[plane] = nil;
+                    old_sizes[plane] = 0;
+                }
+            }
             id<MTLBuffer> new_buffers[2] = { old_buffers[0], old_buffers[1] };
             size_t new_sizes[2] = { old_sizes[0], old_sizes[1] };
             size_t copy_bytes[2] = { 0, 0 };
@@ -79466,13 +79491,16 @@ int antfly_metal_decode_runtime_discard_paged_kv_slot(
 /// marking any logical tokens as written. MetalKvStorage uses this at
 /// sequence-growth boundaries so suffix writes do not have to reallocate or
 /// copy old slot contents on the attention hot path.
+// `preserve_rows` false: the slot's rows are dead (no sequence reads them
+// again), so a plane that grows is replaced without a copy and retired first.
 int antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
     antfly_metal_decode_runtime *runtime,
     size_t slot,
     uint32_t format,
     size_t token_capacity,
     size_t key_row_bytes,
-    size_t v_row_stride
+    size_t v_row_stride,
+    bool preserve_rows
 ) {
     if (runtime == NULL) return -1;
     if (slot >= ANTFLY_METAL_ATTENTION_SPAN_SLOT_CAPACITY) return -2;
@@ -79497,7 +79525,7 @@ int antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
     const size_t v_row_bytes = v_row_stride * v_element_bytes;
     if (token_capacity > SIZE_MAX / v_row_bytes) return -7;
     const size_t v_bytes = token_capacity * v_row_bytes;
-    return antfly_metal_decode_runtime_ensure_attention_span_slot_buffers(runtime, slot, encoded_bytes, v_bytes);
+    return antfly_metal_decode_runtime_prepare_attention_span_buffers(runtime, slot, encoded_bytes, v_bytes, preserve_rows);
 }
 
 // Copy selected encoded K/V rows into an already leased and reserved staging

@@ -312,6 +312,10 @@ pub const KvSuffixWrite = struct {
     sequence_owned_global: bool = false,
     logical_blocks: ?[]const block.KvBlockId = null,
     page_size_tokens: u16 = 0,
+    /// Set by `prepareDeviceSuffixWrite`: the write starts at the sequence's
+    /// first token and no other KV row in the pool is live, so a backend may
+    /// replace a growing plane without copying it (see `poolRowsDeadBeyond`).
+    no_live_rows: bool = false,
 };
 
 pub const KvLayerGather = struct {
@@ -355,6 +359,8 @@ pub const DeviceKvLayerReserve = struct {
     sequence_owned_global: bool = false,
     logical_blocks: ?[]const block.KvBlockId = null,
     page_size_tokens: u16 = 0,
+    /// As `KvSuffixWrite.no_live_rows`, for a sequence with no tokens yet.
+    no_live_rows: bool = false,
 };
 
 pub const DeviceKvLayer = struct {
@@ -763,7 +769,22 @@ pub const KvStorageRuntime = struct {
         enriched.allow_swa_ring = enriched.allow_swa_ring and sequence_state.block_table.shared_prefix_blocks == 0;
         enriched.logical_blocks = try self.logicalBlocksWithReservations(write.sequence_id);
         enriched.page_size_tokens = page_size;
+        enriched.no_live_rows = write.total_token_count == write.suffix_token_count and self.poolRowsDeadBeyond(sequence_state);
         return enriched;
+    }
+
+    /// True when `state` is the only attached sequence, shares no prefix and
+    /// holds every block in use: no row of the pool outside its own blocks
+    /// is read again. A retained prefix (prompt cache) or another sequence
+    /// keeps its blocks in use, so this is false while either exists.
+    fn poolRowsDeadBeyond(self: *KvStorageRuntime, state: *const SequenceState) bool {
+        if (state.block_table.shared_prefix_blocks != 0) return false;
+        var attached: usize = 0;
+        for (self.sequences.items) |sequence| attached += @intFromBool(sequence.active);
+        if (attached != 1) return false;
+        const pool = self.storage.hostPool() orelse return false;
+        const in_use = pool.liveBlocks() - pool.freeListBlocks();
+        return in_use == state.block_table.blocks.items.len + state.reserved_tail_blocks.items.len;
     }
 
     pub fn reserveLayerKvDeviceCapacity(
@@ -794,6 +815,7 @@ pub const KvStorageRuntime = struct {
             .allow_swa_ring = allow_swa_ring and sequence_state.block_table.shared_prefix_blocks == 0,
             .logical_blocks = try self.logicalBlocksWithReservations(sequence_id),
             .page_size_tokens = self.storage.config.page_size_tokens,
+            .no_live_rows = sequence_state.block_table.tokenCount(self.storage.config.page_size_tokens) == 0 and self.poolRowsDeadBeyond(sequence_state),
         });
     }
 
@@ -1869,6 +1891,51 @@ test "storage runtime device writes count reserved blocks as capacity" {
     try std.testing.expectEqual(@as(usize, 3), hook_context.last_logical_block_count);
     try std.testing.expectEqual(@as(u16, 4), hook_context.last_page_size_tokens);
     try std.testing.expect(hook_context.last_allow_swa_ring);
+}
+
+test "a device write from a sole sequence's first token marks the pool's other rows dead" {
+    const allocator = std.testing.allocator;
+    var runtime = try KvStorageRuntime.init(allocator, .{
+        .backend = .metal,
+        .dtype = .f32,
+        .page_size_tokens = 4,
+        .num_layers_packed = 1,
+        .num_kv_heads = 1,
+        .head_dim = 4,
+    });
+    defer runtime.deinit();
+    const write = struct {
+        fn at(id: SequenceId, total: usize, suffix: usize) KvSuffixWrite {
+            return .{ .sequence_id = id, .layer_index = 0, .total_token_count = total, .suffix_token_count = suffix, .position_offset = total - suffix, .num_kv_heads = 1, .head_dim = 4 };
+        }
+    };
+
+    // A finished request leaves its blocks on the free list: dead.
+    const first = try runtime.attachSequence(runtime.poolId());
+    try runtime.appendTokens(first, 8);
+    try runtime.releaseSequence(first);
+    const second = try runtime.attachSequence(runtime.poolId());
+    try runtime.reserveTokenCapacity(second, 12);
+    try std.testing.expect((try runtime.prepareDeviceSuffixWrite(write.at(second, 12, 12))).no_live_rows);
+    // A later chunk reads the rows before it.
+    try std.testing.expect(!(try runtime.prepareDeviceSuffixWrite(write.at(second, 12, 4))).no_live_rows);
+
+    // A retained prefix keeps its blocks in use.
+    try runtime.appendTokens(second, 8);
+    var retained: std.ArrayListUnmanaged(block.KvBlockId) = .empty;
+    defer retained.deinit(allocator);
+    try runtime.retainSequencePrefixBlocks(second, 8, &retained);
+    try runtime.releaseSequence(second);
+    const third = try runtime.attachSequence(runtime.poolId());
+    try runtime.reserveTokenCapacity(third, 4);
+    try std.testing.expect(!(try runtime.prepareDeviceSuffixWrite(write.at(third, 4, 4))).no_live_rows);
+    runtime.releaseRetainedBlocks(retained.items);
+    try std.testing.expect((try runtime.prepareDeviceSuffixWrite(write.at(third, 4, 4))).no_live_rows);
+
+    // So does another attached sequence.
+    const other = try runtime.attachSequence(runtime.poolId());
+    try std.testing.expect(!(try runtime.prepareDeviceSuffixWrite(write.at(third, 4, 4))).no_live_rows);
+    try runtime.releaseSequence(other);
 }
 
 test "SWA ring geometry includes the largest in-flight suffix" {
