@@ -7079,6 +7079,27 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         ):
             self.assertIn(part, job)
 
+    def test_release_ladder_retains_drill_inputs_and_logs_both_pins(self):
+        ladder = (ROOT.parents[1] / "scripts/ci/zig-statement-ladder.sh").read_text()
+        block = ladder.split(
+            'if [[ -n "${ANTFLY_QUALIFY_ENCRYPTED_VOLUMES:-}" ]]; then', 1
+        )[1].split("\n        fi", 1)[0]
+        steps = (
+            'cp bench/consensus/hosted_catalog_recovery.py "$reports/hosted_catalog_recovery.py"',
+            "print(fixture_digest())",
+            "fixtures_sha256=$fixtures_sha256",
+            '-B -m recovery.encryption_release --binary "$ANTFLY_BIN"',
+            '--fixtures-sha256 "$fixtures_sha256"',
+            '> "$reports/encryption-release.json"',
+            '-B - "$reports" "$fixtures_sha256"',
+            "digest = retained_report_digest(",
+            'root / "encryption-release.json", root / "hosted_catalog_recovery.py", sys.argv[2]',
+            "report_sha256={digest}",
+        )
+        positions = [block.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("--enrollment-driver", block)
+
     def test_encrypted_reader_checks_share_the_pq_release_ladder(self):
         ladder = (ROOT.parents[1] / "scripts/ci/zig-statement-ladder.sh").read_text()
         for name in (

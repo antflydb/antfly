@@ -1463,9 +1463,30 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         # turn a partial matrix into passing release evidence.
         unset ANTFLY_STATEFUL_URL
         if [[ -n "${ANTFLY_QUALIFY_ENCRYPTED_VOLUMES:-}" ]]; then
-            PYTHONPATH="$PWD/../scripts${PYTHONPATH:+:$PYTHONPATH}" "${runner[@]}" \
-                -B -m recovery.encryption_release --binary "$ANTFLY_BIN" \
-                --component-log "$reports/component.log" > "$reports/encryption-release.json"
+            # Keep both independent pins in the build log. The archived driver
+            # is evidence for offline audit only. Live drills use this checkout.
+            (
+                export PYTHONPATH="$PWD/../scripts${PYTHONPATH:+:$PYTHONPATH}"
+                cp bench/consensus/hosted_catalog_recovery.py "$reports/hosted_catalog_recovery.py"
+                fixtures_sha256=$("${runner[@]}" -B -c \
+                    'from recovery.encryption_release import fixture_digest; print(fixture_digest())')
+                echo "encryption release fixtures_sha256=$fixtures_sha256"
+                "${runner[@]}" -B -m recovery.encryption_release --binary "$ANTFLY_BIN" \
+                    --component-log "$reports/component.log" --fixtures-sha256 "$fixtures_sha256" \
+                    > "$reports/encryption-release.json"
+                "${runner[@]}" -B - "$reports" "$fixtures_sha256" <<'PY'
+import sys
+from pathlib import Path
+
+from recovery.encryption_release import retained_report_digest
+
+root = Path(sys.argv[1])
+digest = retained_report_digest(
+    root / "encryption-release.json", root / "hosted_catalog_recovery.py", sys.argv[2]
+)
+print(f"encryption release report_sha256={digest}")
+PY
+            )
         fi
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_survives_lost_reply_and_restart receipt-recovery test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_identified_increment_survives_recovery concurrent-receipts test_replication_conformance 4

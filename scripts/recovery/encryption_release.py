@@ -480,12 +480,13 @@ def _drill_sources():
         "consensus": rolling.BENCH,
         "e2e": local.E2E,
     }
-    # Some drill fixtures import helpers from script tests. Name those
-    # dependencies explicitly so a partial bundle still attempts to pin
-    # every required file without loading or parsing any test module.
+    # Include indirect imports such as the catalog fixture used by the
+    # stopped-voter inventory helper. Keep the import paths in the bundle
+    # and pin every required file even on a host with a partial checkout.
     sources = {
         f"scripts/{name}": modules.parent / name
         for name in (
+            "fixtures/quepaxa_catalog.py",
             "test_collect_quepaxa_catalog_inventory.py",
             "test_collect_quepaxa_data_inventory.py",
             "test_managed_lifecycle.py",
@@ -536,6 +537,21 @@ def _check_fixture_digest(actual, expected):
         raise ValueError("invalid release fixture digest")
     if expected is not None and actual != expected:
         raise ValueError("release fixture digest differs from approved inputs")
+
+
+def retained_report_digest(path, driver, fixtures_sha256):
+    """Bind the ladder's saved files to the completed run before logging its digest."""
+    source = PinnedInventory.load(path)
+    generation, digest = local.fingerprint(driver)
+    report = source.document
+    _check_fixture_digest(report["fixtures_sha256"], fixtures_sha256)
+    if (
+        report["sha256"]["hosted_catalog_recovery"] != digest
+        or report["rolling_enrollment"]["sha256"]["hosted_catalog_recovery"] != digest
+    ):
+        raise ValueError("archived enrollment driver differs from the completed run")
+    _check_inputs((*source.pins, (driver, generation)))
+    return source.sha256
 
 
 def _check_inputs(generations, sources=None):

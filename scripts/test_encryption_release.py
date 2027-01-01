@@ -1942,10 +1942,15 @@ def test_release_package_includes_only_reachable_script_test_helpers():
     # Check the checkout here, not on a rehearsal host with a reduced bundle.
     # Walk local imports inside functions too, and follow cycles only once.
     scripts = Path(gate.__file__).resolve().parents[1]
-    candidates = {path.stem: path for path in scripts.glob("test_*.py")}
+    candidates = {
+        ".".join(path.relative_to(scripts).with_suffix("").parts): path
+        for path in (*scripts.glob("test_*.py"), *(scripts / "fixtures").rglob("*.py"))
+    }
     sources = gate._drill_sources()
     bundled = {
-        path for name, path in sources.items() if name.startswith("scripts/test_")
+        path
+        for name, path in sources.items()
+        if name.startswith(("scripts/test_", "scripts/fixtures/"))
     }
     pending = [p for p in sources.values() if p.suffix == ".py" and p not in bundled]
     required = set()
@@ -1953,24 +1958,24 @@ def test_release_package_includes_only_reachable_script_test_helpers():
         path = pending.pop()
         source = path.read_text()
         # Most E2E modules are large and only import their local siblings.
-        if candidates.keys().isdisjoint(re.findall(r"\btest_\w+", source)):
+        if "fixtures" not in source and candidates.keys().isdisjoint(
+            re.findall(r"\btest_\w+", source)
+        ):
             continue
         for node in ast.walk(ast.parse(source, filename=str(path))):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
-                names = (
-                    [alias.name for alias in node.names]
-                    if node.module == "scripts"
-                    else [node.module or ""]
-                )
+                module = node.module or ""
+                names = [module, *(f"{module}.{alias.name}" for alias in node.names)]
             else:
                 continue
             for name in names:
                 helper = candidates.get(name.removeprefix("scripts."))
                 if helper is None or helper in required:
                     continue
-                assert not (gate.local.E2E / helper.name).exists(), helper.name
+                relative = helper.relative_to(scripts)
+                assert not (gate.local.E2E / relative).exists(), relative
                 required.add(helper)
                 pending.append(helper)
     assert bundled == required
@@ -1981,9 +1986,10 @@ def test_isolated_fixture_digest_requires_script_test_helpers(tmp_path, monkeypa
     helpers = {
         name: path.read_bytes()
         for name, path in gate._drill_sources().items()
-        if name.startswith("scripts/test_")
+        if name.startswith(("scripts/test_", "scripts/fixtures/"))
     }
     assert "scripts/test_verify_gcs_native_copies.py" in helpers
+    assert "scripts/fixtures/quepaxa_catalog.py" in helpers
     recovery = tmp_path / "scripts/recovery"
     recovery.mkdir(parents=True)
     monkeypatch.setattr(gate, "__file__", str(recovery / "encryption_release.py"))
@@ -1991,8 +1997,10 @@ def test_isolated_fixture_digest_requires_script_test_helpers(tmp_path, monkeypa
     monkeypatch.setattr(gate.rolling, "BENCH", recovery)
     monkeypatch.setattr(gate.local, "released_proof_sources", lambda: {})
     for name, contents in helpers.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(contents)
     (tmp_path / "scripts/test_unrelated.py").write_text("unrelated")
+    (tmp_path / "scripts/fixtures/unrelated.py").write_text("unrelated")
     expected = evidence.canonical_json_sha256(
         {
             name: hashlib.sha256(contents).hexdigest()
@@ -2084,6 +2092,33 @@ def test_archived_fixture_pin_is_independent_of_current_sources(
         report["fixtures_sha256"] = invalid
         with pytest.raises(ValueError, match="fixture digest"):
             gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
+def test_ladder_records_the_saved_release_and_retains_the_enrollment_driver(release):
+    binary, log, path, report = release
+    archived = path.parent / "reports" / "hosted_catalog_recovery.py"
+    archived.parent.mkdir()
+    archived.write_bytes(gate.rolling.DRIVER.read_bytes())
+    pin = gate.fixture_digest()
+    expected = _save_report(path, report)
+    digest = gate.retained_report_digest(path, archived, pin)
+    assert digest == expected
+    gate.rolling.DRIVER.write_bytes(b"newer checkout")
+    result = gate.audit(
+        binary, log, path, digest, 3600, enrollment_driver=archived, fixtures_sha256=pin
+    )
+    assert result["status"] == "consistent"
+    with pytest.raises(ValueError, match="fixture digest"):
+        gate.retained_report_digest(path, archived, "0" * 64)
+    archived.write_bytes(b"wrong archived driver")
+    with pytest.raises(ValueError, match="archived enrollment driver"):
+        gate.retained_report_digest(path, archived, pin)
+    report["sha256"]["hosted_catalog_recovery"] = hashlib.sha256(
+        archived.read_bytes()
+    ).hexdigest()
+    _save_report(path, report)
+    with pytest.raises(ValueError, match="archived enrollment driver"):
+        gate.retained_report_digest(path, archived, pin)
 
 
 def test_audit_uses_the_archived_driver_only_as_data(release, monkeypatch, capsys):
