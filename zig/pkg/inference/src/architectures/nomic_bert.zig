@@ -295,9 +295,9 @@ pub fn forwardEmbeddingPlanned(
             return forwardCT(backend, f.allocator, f.config, f.input_ids, f.attention_mask, f.token_type_ids, f.batch, f.seq_len);
         }
     };
-    const forward = Forward{ .allocator = allocator, .config = config, .input_ids = input_ids, .attention_mask = attention_mask, .token_type_ids = token_type_ids, .batch = batch, .seq_len = seq_len };
+    const encoder = Forward{ .allocator = allocator, .config = config, .input_ids = input_ids, .attention_mask = attention_mask, .token_type_ids = token_type_ids, .batch = batch, .seq_len = seq_len };
     const key = plan_mod.key("nomic_bert:encoder", &.{ batch, seq_len, @intFromBool(token_type_ids != null), config.hidden_size, config.num_hidden_layers });
-    const hidden = (try plan_mod.runDetached(allocator, cb.*, cache, key, .hidden, Forward, forward)) orelse return null;
+    const hidden = (try plan_mod.runDetached(allocator, cb.*, cache, key, .hidden, Forward, encoder)) orelse return null;
     defer cb.free(hidden);
     return (try cb.nomicBertPoolNormalize(&.{
         .hidden = hidden,
