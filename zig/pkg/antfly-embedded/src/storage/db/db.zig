@@ -11284,6 +11284,7 @@ pub const DB = struct {
                 .intent_conflict => .intent_conflict,
                 .version_conflict => .version_conflict,
                 .topology_busy => .topology_busy,
+                .history_full => .history_full,
                 else => return error.InvalidTimelineRecord,
             } else null);
             n += 1;
@@ -217538,6 +217539,77 @@ test "storage.db snapshot admission recovers ordered history controls without as
     try std.testing.expectEqualDeep(recovered.progress, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
     try db.applyOrderedTimelineMutation(.{ .timestamp_ns = 8, .writes = &.{.{ .key = "after", .value = "{}" }} }, .{ .term = 2, .index = 4 }, .{ .lineage = lineage, .physical = 8 }, true);
     try std.testing.expectEqual(@as(u64, 4), (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress.position.index);
+}
+
+test "storage.db snapshot admission persists a pressured row refusal and unblocks the ordered consumer" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-history-full");
+    defer dir.cleanup();
+    const grant: @import("../history_consumer.zig").Grant = .{
+        .namespace = @import("online_source_contract.zig").namespaceBytes(F.namespace),
+        .authority = @splat(1),
+        .sequence = 1,
+        .consumer = @splat(2),
+        .definition = @splat(3),
+        .expires_at_seconds = 1000,
+        .policy_revision = 1,
+        .limit = 4 * 1024 * 1024,
+    };
+    const payload = try a.alloc(u8, 2560 * 1024);
+    defer a.free(payload);
+    @memset(payload, 'x');
+    const prefix = "{\"v\":\"";
+    @memcpy(payload[0..prefix.len], prefix);
+    @memcpy(payload[payload.len - 2 ..], "\"}");
+    const client = try types.ClientReceipt.init("docs", 11, 42, @splat(4));
+    const refused: OrderedApplyReceipt = .{ .term = 1, .index = 4 };
+    const request: types.BatchRequest = .{
+        .source_producer = .ordinary,
+        .writes = &.{.{ .key = "b", .value = payload }},
+        .timestamp_ns = 70,
+        .document_version_scheme = .revision_v1,
+        .sync_level = .write,
+    };
+    const epoch = blk: {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        const baseline = try F.init(true).start(&db);
+        const enrollment = try db.applyOrderedHistoryConsumerControlAt(.{ .enroll = grant }, .{ .term = 1, .index = 2 }, true, baseline.owner.lineage);
+        try std.testing.expect(enrollment == .applied);
+        var first = request;
+        first.writes = &.{.{ .key = "a", .value = payload }};
+        first.timestamp_ns = 60;
+        try db.applyOrderedTimelineMutation(first, .{ .term = 1, .index = 3 }, .{ .lineage = F.clock.lineage, .physical = 60 }, true);
+        // A failed primary transaction leaves both the row and the receipt
+        // absent. Only the subsequent no-effect decision records a refusal.
+        try std.testing.expectError(error.HistoryFull, db.applyOrderedTimelineMutationWithAdmission(request, refused, F.clock, true, .{ .client = client }));
+        try std.testing.expect((try db.get(a, "b")) == null);
+        try std.testing.expect((try db.timelineRejection(refused, F.clock.lineage)) == null);
+        try db.recordTimelineRejectionWithAdmission(refused, F.clock.lineage, .history_full, .{ .client = client });
+        break :blk enrollment.applied.consumer.?.epoch;
+    };
+
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    try std.testing.expect((try db.get(a, "b")) == null);
+    try std.testing.expectEqual(F.visibility.Rejection.history_full, (try db.timelineRejection(refused, F.clock.lineage)).?);
+    const ack = try db.applyOrderedHistoryConsumerControlAt(.{ .acknowledge = .{
+        .reference = .{ .namespace = grant.namespace, .authority = grant.authority, .consumer = grant.consumer, .epoch = epoch, .grant = grant.sequence, .definition = grant.definition },
+        .previous = 0,
+        .next = 1,
+    } }, .{ .term = 2, .index = 5 }, true, F.clock.lineage);
+    try std.testing.expect(ack == .applied);
+    try std.testing.expectEqual(@as(u64, 1), ack.applied.consumer.?.acknowledged);
+    const history = try apply_receipts.clientHistory(a, db.core.store, client);
+    try std.testing.expectError(error.HistoryFull, types.mutation_admission.recorded(types.mutation_admission.decide(client.digest, history, .{})));
+
+    // A new request can now reclaim the acknowledged frame on demand.
+    const fresh = try types.ClientReceipt.init("docs", 11, 43, @splat(4));
+    _ = try db.applyOrderedTimelineMutationWithAdmission(request, .{ .term = 2, .index = 6 }, F.clock, true, .{ .client = fresh });
+    const stored = try db.get(a, "b") orelse return error.MissingAcknowledgedWrite;
+    defer a.free(stored);
+    try std.testing.expectEqualStrings(payload, stored);
 }
 
 test "storage.db snapshot admission records the refusal of an identified row during a backup fence" {

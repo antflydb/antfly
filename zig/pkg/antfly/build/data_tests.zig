@@ -552,6 +552,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "shard state snapshot v4 requires native authority and projects only verified native rows",
         "shard state snapshot recovers the installed statement route after owner replacement",
         "shard state snapshot round trips split control state",
+        "shard state snapshot suppresses only the rejected statement delta across reopen",
         "shard state snapshot validates large split delta controls without allocating",
         "shard state snapshot rejects duplicate and out-of-range documents",
         "shard state store finalize split reclaims right-hand document range",

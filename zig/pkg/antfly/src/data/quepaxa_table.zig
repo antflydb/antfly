@@ -108,6 +108,15 @@ pub const SplitDeltaPage = struct {
     after: u64,
     through: u64,
     deltas: projection_wire.SplitDeltas,
+
+    // Rows can reach the projection before the owner records a durable
+    // refusal and empties their delta. The quorum read certifies only its
+    // applied prefix, even if the projection has a later sequence.
+    fn upperBound(after: u64, projected: u64, requested: ?u64, applied: u64) !u64 {
+        const last = requested orelse projected;
+        if (after > last or last > projected or last > applied) return error.PrefixChanged;
+        return last;
+    }
 };
 
 pub const OnlineReadAccess = enum { live_merge, retained_merge, rewrite_source };
@@ -6181,8 +6190,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const ack = observed.acknowledgement orelse return error.SplitBootstrapIncomplete;
                     if (ack.transition_id != capture.command.transition_id or ack.attempt_epoch != capture.command.attempt_epoch or
                         ack.destination_group_id != capture.command.destination_group_id) return error.ConflictingSplitTransition;
-                    const last = capture.through orelse observed.delta_sequence;
-                    if (ack.delta_sequence > last or last > observed.delta_sequence) return error.PrefixChanged;
+                    const last = try SplitDeltaPage.upperBound(ack.delta_sequence, observed.delta_sequence, capture.through, index);
                     capture.page = .{
                         .after = ack.delta_sequence,
                         .through = last,
@@ -7232,6 +7240,16 @@ test "QuePaxa coalesces ordered counter transforms without crossing a same-key b
 fn captureFinalizedSplitRouting(alloc: std.mem.Allocator, source: catalog.CatalogSource, table: []const u8, clock: catalog.RoutingBudget, cancellation: types.CancellationToken) !catalog.AuthoritativeTableRoutingSnapshot {
     const budget = source.requestBudget(.{ .deadline_ns = clock.deadline_ns, .deadline_io = clock.io, .cancellation = cancellation });
     return (try catalog.captureTableRouting(alloc, source, table, budget, true)) orelse error.TopologyChanged;
+}
+
+test "QuePaxa mounted split serves only completed deltas from the applied prefix" {
+    const bound = SplitDeltaPage.upperBound;
+    try std.testing.expectError(error.PrefixChanged, bound(35, 38, null, 37));
+    try std.testing.expectError(error.PrefixChanged, bound(35, 38, 38, 37));
+    try std.testing.expectEqual(@as(u64, 37), try bound(35, 38, 37, 37));
+    try std.testing.expectEqual(@as(u64, 38), try bound(35, 38, null, 38));
+    try std.testing.expectError(error.PrefixChanged, bound(35, 38, 39, 39));
+    try std.testing.expectError(error.PrefixChanged, bound(35, 38, 34, 38));
 }
 
 test "QuePaxa mounted split only lets an alternate voter release an existing grant" {

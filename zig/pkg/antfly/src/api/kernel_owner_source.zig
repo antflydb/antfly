@@ -5616,6 +5616,15 @@ pub const ProvisionedKernelOwnerSource = struct {
             // the same projection, whose receipt is atomic with its effects.
             // Do not classify raw capacity errors from the consensus WAL.
             if (err == error.NoSpaceLeft or err == error.DiskQuota) return error.ApplyStorageFull;
+            // Only this receipt-backed error consumes the position. Raw
+            // HistoryFull from a lease, control or decision stays pending.
+            if (err == error.TimelineHistoryFull) {
+                const batch = decoded.rows orelse return error.InvalidTimelineRecord;
+                if (!@import("../data/statement_entry.zig").canRejectHistory(batch.req)) return error.InvalidTimelineRecord;
+                decoded.control_rejection = error.HistoryFull;
+                lease.entry.apply_handoff_until_ns.store(0, .release);
+                return;
+            }
             if (err == error.TimelineTopologyBusy and decoded.rows != null) {
                 decoded.control_rejection = error.IntegrityTopologyBusy;
                 lease.entry.apply_handoff_until_ns.store(0, .release);

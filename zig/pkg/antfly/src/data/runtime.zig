@@ -1488,6 +1488,7 @@ pub const RaftTableApplyStateMachine = struct {
                 result = @errorName(err);
                 return err;
             };
+            try finishHistoryRefusal(&prepared.decoded, job.projection, job.group, job.term, job.index, job.bytes);
         }
 
         pub fn deinit(job: *@This()) void {
@@ -2909,6 +2910,20 @@ pub const RaftTableApplyStateMachine = struct {
         return .exact;
     }
 
+    // Both engines project literal rows before the authoritative DB.
+    // Do not release a waiter, advance apply or serve the delta until
+    // rejection cleanup completes. Repeating it after a crash is safe.
+    fn finishHistoryRefusal(decoded: *const @import("statement_entry.zig").Owned, store: ?*DataRaftApplyStore, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+        const rejection = decoded.control_rejection orelse return;
+        if (rejection != error.HistoryFull) return;
+        const projection = store orelse return error.StorageKernelOwnerUnavailable;
+        projection.rejectStatementRows(group, term, index, bytes) catch |err| {
+            if (err == error.SplitSourceProjectionNotReady or committedBatchDeferred(err))
+                return error.RaftApplyWriterUnavailable;
+            return err;
+        };
+    }
+
     fn applyInlineStatement(self: *RaftTableApplyStateMachine, owner: *antfly.public_api.ProvisionedKernelOwnerSource, group_id: u64, entry: raft_engine.core.Entry, target: @import("statement_entry.zig").Target, decoded: *@import("statement_entry.zig").Owned) !void {
         const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         owner.applyDecodedStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, decoded, terminalFailure, false) catch |err| {
@@ -2920,6 +2935,7 @@ pub const RaftTableApplyStateMachine = struct {
             self.recordApplyRejection(group_id, entry.index, entry.term, outcome, outcome == .intent_conflict and decoded.ordered_intent_rejection);
             return;
         };
+        try finishHistoryRefusal(decoded, self.topology_apply_store, group_id, entry.term, entry.index, entry.data);
         if (DataServer.trace_statement_rounds) current_apply.owner = platform_time.monotonicNs() -| owner_start;
         return self.finishStatementEntry(group_id, entry, target.table, target.fence.table_id, decoded);
     }
@@ -45888,6 +45904,11 @@ pub const DataServer = struct {
             table_contract,
         );
         const source_seq = try source_store.currentSplitDeltaSequence(self.alloc, source_group_id);
+        // The raw delta can precede native apply. A history rejection
+        // replaces its speculative rows with an empty sequence barrier.
+        // Pin the upper bound before checking completed application.
+        if (source_seq != 0 and source_seq > (self.localDataRaftAppliedIndex(source_group_id) orelse 0))
+            return error.SplitSourceProjectionNotReady;
         const source_ack = try self.splitProgressForSource(transition_id, attempt_epoch, source_group_id, destination_group_id);
         const after_seq = if (source_ack) |ack| ack else 0;
         if (try transitionHasCoordinatedConstraints(work_alloc, table_contract)) {
@@ -72972,6 +72993,7 @@ fn consumerTests() type {
                 unlabelled.source_producer = .unlabelled;
                 try std.testing.expect(ordinary.visibilityAttempt(unlabelled, null, false) == null);
                 var attempt = ordinary.visibilityAttempt(rows, null, false) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(.preparing, attempt.dispatch);
                 try std.testing.expect(attempt.shared_effects == null);
                 try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, attempt.failure(error.StorageReadTemporarilyUnavailable));
                 try std.testing.expectEqual(error.Canceled, attempt.failure(error.Canceled));

@@ -136,7 +136,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // publication. No new fields are stored or sent between voters.
 // Version 182 preserves group-scoped repair notifications when the
 // storage owner and the scheduler are linked through the kernel ABI.
-pub const abi_version: u32 = 182;
+// Version 183 retires a speculative row projection after the native
+// statement owner has recorded a deterministic rejection at that entry.
+pub const abi_version: u32 = 183;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1227,6 +1229,8 @@ pub const DataApplyProjectionKind = enum(u32) {
     verify_staged_native_return = 22,
     /// after_sequence=accepted compact index, through_sequence=snapshot index.
     compact_snapshot_history = 23,
+    /// Exact term, index and encoded entry of rejected ordinary rows.
+    reject_statement_rows = 24,
 };
 
 /// The former reserved word selects the verified directory policy. Ordinary

@@ -99,12 +99,14 @@ pub const Rejection = enum(u8) {
     intent_conflict = 3,
     version_conflict = 4,
     topology_busy = 5,
+    history_full = 6,
 
     pub fn failure(self: Rejection) anyerror {
         return switch (self) {
             .intent_conflict => error.IntentConflict,
             .version_conflict => error.TimelineVersionConflict,
             .topology_busy => error.IntegrityTopologyBusy,
+            .history_full => error.HistoryFull,
         };
     }
 };
@@ -134,7 +136,7 @@ pub const History = union(enum) {
         return switch (bytes[0]) {
             0, 1 => if (!std.mem.allEqual(u8, &value, 0)) error.CorruptOutcomeMarker else if (bytes[0] == 1) .absent else .pending,
             2 => .{ .committed = value },
-            3, 4, 5 => .{ .rejected = .{ .fingerprint = value, .reason = @fromBackingInt(@intCast(bytes[0])) } },
+            3, 4, 5, 6 => .{ .rejected = .{ .fingerprint = value, .reason = @fromBackingInt(@intCast(bytes[0])) } },
             else => error.CorruptOutcomeMarker,
         };
     }

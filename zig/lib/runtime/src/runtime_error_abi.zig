@@ -1558,6 +1558,7 @@ pub const Detail = enum(c_int) {
     timeline_unique_constraint_violation = 1409,
     managed_write_superseded = 1410,
     internal_service_secret_missing = 1411,
+    timeline_history_full = 1412,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2104,6 +2105,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.VersionConflict => status(.conflict, .version_conflict),
         error.TimelineVersionConflict => status(.conflict, .timeline_version_conflict),
         error.TimelineTopologyBusy => status(.conflict, .timeline_topology_busy),
+        error.TimelineHistoryFull => status(.conflict, .timeline_history_full),
         error.TimelineUniqueConstraintViolation => status(.conflict, .timeline_unique_constraint_violation),
         error.TimelineArtifactEpochChanged => status(.conflict, .timeline_artifact_epoch_changed),
         error.TimelineArtifactScopeChanged => status(.conflict, .timeline_artifact_scope_changed),
@@ -3695,6 +3697,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .version_conflict => "VersionConflict",
         .timeline_version_conflict => "TimelineVersionConflict",
         .timeline_topology_busy => "TimelineTopologyBusy",
+        .timeline_history_full => "TimelineHistoryFull",
         .timeline_unique_constraint_violation => "TimelineUniqueConstraintViolation",
         .timeline_artifact_epoch_changed => "TimelineArtifactEpochChanged",
         .timeline_artifact_scope_changed => "TimelineArtifactScopeChanged",
@@ -4582,7 +4585,7 @@ test "durable policy rejections remain distinct from unrecorded errors" {
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {
-    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.TimelineUniqueConstraintViolation, error.TimelineTopologyBusy, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.TimelineDagCycle, error.TimelineDagCapacity, error.TimelineDagNotReady, error.TimelineDagOwnerChanged, error.TimelineDagRevisionChanged, error.TimelineDagBusy, error.TimelineDagAttemptConflict, error.TimelineDagInvalidMutation, error.MergePageRequired }) |err| {
+    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineHistoryFull, error.TimelineVersionConflict, error.TimelineUniqueConstraintViolation, error.TimelineTopologyBusy, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.TimelineDagCycle, error.TimelineDagCapacity, error.TimelineDagNotReady, error.TimelineDagOwnerChanged, error.TimelineDagRevisionChanged, error.TimelineDagBusy, error.TimelineDagAttemptConflict, error.TimelineDagInvalidMutation, error.MergePageRequired }) |err| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
         try std.testing.expectEqual(err, errorFromStatus(value));

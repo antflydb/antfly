@@ -413,6 +413,12 @@ pub const RaftApplyStore = struct {
         predecessor: ?projection_wire.StatementPredecessor = null,
     };
 
+    pub fn rejectStatementRows(self: *RaftApplyStore, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+        var response = try self.projection(.{ .kind = .reject_statement_rows, .group_id = group, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr != null) return error.InvalidDataApplyBatch;
+    }
+
     pub fn statementRouteForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) !EntryRoute {
         var response = try self.projection(.{ .kind = .statement_route, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
