@@ -1143,6 +1143,8 @@ jobs:
             test_managed_enrollment.py::test_document_checkpoint_audits_stopped_voters_before_restart
             test_managed_enrollment.py::test_checkpoint_prefix_requires_all_voters_in_one_report
             test_managed_enrollment.py::test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart
+            test_managed_enrollment.py::test_checkpoint_document_recovery_shares_one_deadline_across_rows
+            test_managed_enrollment.py::test_checkpoint_transfer_reconciles_the_first_write_without_replay
             test_managed_enrollment.py::test_managed_pgwire_startup_retries_only_before_a_session_exists
             test_managed_enrollment.py::test_managed_pgwire_startup_propagates_unproven_refusals
             test_managed_enrollment.py::test_managed_pgwire_startup_does_not_extend_connection_budget
