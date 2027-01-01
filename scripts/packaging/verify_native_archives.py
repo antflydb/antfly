@@ -60,6 +60,8 @@ def verify(directory: Path, platform: dict, products: list[str]) -> None:
             library = "lib/libantfly.dylib" if darwin else "lib/libantfly.so"
             binaries = ["antfly"] if product == "server" else []
             for name in members:
+                if Path(name).name in {"antfly.map", "antfly.map.raw"}:
+                    raise ValueError(f"{path.name}: private server link map: {name}")
                 if GREP_ASSET.match(name):
                     raise ValueError(f"{path.name}: independent grep asset: {name}")
             apple_bridge = (

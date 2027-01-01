@@ -19,8 +19,8 @@ import io
 import tarfile
 import tempfile
 import unittest
-from unittest import mock
 from pathlib import Path
+from unittest import mock
 
 from verify_native_archives import verify
 
@@ -69,7 +69,7 @@ class NativeArchivesTests(unittest.TestCase):
                 else:
                     verify(root, platform, ["embedded"])
 
-    def test_runtime_archives_exclude_both_grep_names_and_support_files(self):
+    def test_runtime_archives_exclude_grep_assets_and_private_maps(self):
         platform = {
             "archive_os": "Linux",
             "archive_arch": "arm64",
@@ -99,6 +99,9 @@ class NativeArchivesTests(unittest.TestCase):
                     "completions/grepaf.bash",
                     "share/antfly-grep/schema/file.json",
                     "share/man/man1/grepaf.1",
+                    "antfly.map",
+                    "share/antfly.map",
+                    "lib/antfly.map.raw",
                 ):
                     with self.subTest(product=product, extra=extra):
                         with tarfile.open(path, "w:gz") as archive:
@@ -108,9 +111,12 @@ class NativeArchivesTests(unittest.TestCase):
                                 member.size = len(header)
                                 archive.addfile(member, io.BytesIO(header))
                         if extra:
-                            with self.assertRaisesRegex(
-                                ValueError, "independent grep asset"
-                            ):
+                            reason = (
+                                "private server link map"
+                                if "antfly.map" in extra
+                                else "independent grep asset"
+                            )
+                            with self.assertRaisesRegex(ValueError, reason):
                                 verify(root, platform, [product])
                         else:
                             verify(root, platform, [product])

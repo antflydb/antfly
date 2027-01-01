@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -183,6 +184,140 @@ class ReleaseLicenseTests(unittest.TestCase):
                         )
                         self.assertEqual(uuid, info.split()[1])
 
+    def test_archive_rejects_unstripped_products(self):
+        for product in ("server", "embedded"):
+            with self.subTest(product=product):
+                result = subprocess.run(
+                    [
+                        "bash",
+                        ROOT / "scripts/packaging/build_zig_release_archive.sh",
+                        "--product",
+                        product,
+                        "--version",
+                        "test",
+                        "--target",
+                        "aarch64-linux-gnu.2.28",
+                        "--archive-name",
+                        "test.tar.gz",
+                        "--out-dir",
+                        "out",
+                        "--strip",
+                        "false",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("require --strip true", result.stderr)
+
+    def check_stripped_link(self, target, sdk=None):
+        # A private function must be addressable in the map but absent from
+        # the shipped symbol table. Exercise the same linker adapters as Zig.
+        cache = ROOT / "zig/.zig-cache"
+        cache.mkdir(exist_ok=True)
+        tools = ROOT / "zig/tools"
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            root = Path(tmp)
+            source = root / "storage.zig"
+            source.write_text(
+                "noinline fn read(arg: i32) i32 { return arg +% 1; }\n"
+                "pub export fn main(argc: i32) i32 { return read(argc); }\n"
+            )
+            obj = root / "storage.o"
+            linked = root / "linked"
+            link_map = root / "antfly.map"
+            subprocess.run(
+                [
+                    "zig",
+                    "build-obj",
+                    "-target",
+                    target,
+                    "-Ofast",
+                    "-fstrip",
+                    "-ffunction-sections",
+                    "-lc",
+                    "-fno-compiler-rt",
+                    "-fno-ubsan-rt",
+                    f"-femit-bin={obj}",
+                    source,
+                ],
+                cwd=ROOT / "zig",
+                check=True,
+            )
+            if sdk:
+                link = [
+                    tools / "native_executable_link.py",
+                    "--arch",
+                    "arm64",
+                    "--deployment",
+                    "15.0",
+                    "--sdk",
+                    sdk,
+                    "--object",
+                    obj,
+                    "--output",
+                    linked,
+                    "--map",
+                    link_map,
+                ]
+            else:
+                link = [
+                    tools / "linux_executable_link.py",
+                    "zig",
+                    target,
+                    "fast",
+                    linked,
+                    link_map,
+                    obj,
+                ]
+            subprocess.run([sys.executable, *link], cwd=ROOT / "zig", check=True)
+            staged = root / "antfly"
+            private = root / "private"
+            subprocess.run(
+                [
+                    "bash",
+                    ROOT / "scripts/packaging/stage_server_symbols.sh",
+                    target,
+                    linked,
+                    staged,
+                    private,
+                    "true",
+                    link_map,
+                ],
+                check=True,
+            )
+            self.assertEqual(linked.read_bytes(), staged.read_bytes())
+            self.assertFalse((private / "antfly").exists())
+            lines = (private / "antfly.map").read_text().splitlines()
+            frame = next(line for line in lines if line.endswith("storage.read"))
+            pc = int(frame.split()[0], 16)
+            self.assertIn("storage.read + 0x0", server_link_map.lookup(lines, pc))
+            names = subprocess.run(
+                ["llvm-nm", "--defined-only", staged],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertNotIn("storage.read", names.stdout)
+
+    @unittest.skipUnless(
+        shutil.which("zig") and shutil.which("llvm-nm"), "Zig and LLVM required"
+    )
+    def test_stripped_elf_maps(self):
+        for target in ("x86_64-linux-gnu.2.28", "aarch64-linux-gnu.2.28"):
+            with self.subTest(target=target):
+                self.check_stripped_link(target)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and all(shutil.which(t) for t in ("zig", "xcrun", "llvm-dwarfdump", "llvm-nm")),
+        "macOS SDK, Zig and LLVM required",
+    )
+    def test_stripped_macho_map(self):
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        self.check_stripped_link("aarch64-macos.15.0", sdk)
+
     def test_removed_cli_products_are_rejected_before_building(self):
         for product in ("lite", "inference"):
             with self.subTest(product=product):
@@ -265,6 +400,7 @@ class ReleaseLicenseTests(unittest.TestCase):
                 "sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts/packaging'))\n"
                 "from fixture_process import run_fixture\n"
                 "args = sys.argv[1:]\n"
+                "assert args.count('-Dstrip=true') == 1 and '-Dstrip=false' not in args\n"
                 "Path('build-args.json').write_text(json.dumps(args))\n"
                 "prefix = Path(args[args.index('--prefix') + 1])\n"
                 "if os.environ.get('RELEASE_CACHE_PROBE_ZIG'):\n"
@@ -323,6 +459,7 @@ pub fn build(b: *std.Build) void {
             for name, script in {
                 "uname": "#!/bin/sh\necho Linux\n",
                 "llvm-config": f"#!/bin/sh\necho '{llvm}'\n",
+                "llvm-dwarfdump": "#!/bin/sh\necho 'UUID: fixture'\n",
             }.items():
                 command = tools / name
                 command.write_text(script)
@@ -389,7 +526,9 @@ pub fn build(b: *std.Build) void {
                 if compile_failed:
                     break  # Later cases require this first provider/cache to exist.
                 with self.subTest(product=product, target=target):
-                    mapped = product == "server" and "linux" in target
+                    mapped = product == "server" and (
+                        apple_enabled or "linux" in target
+                    )
                     built = subprocess.run(
                         [
                             "bash",
