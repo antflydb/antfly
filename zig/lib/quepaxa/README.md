@@ -1758,6 +1758,24 @@ outcome never authorizes SQL replay.
 The [fault tests](../../pkg/antfly/src/api/sql/testing/command_producer_test.zig)
 drop control replies and interrupt receipt recovery across cold starts.
 
+The January 1 UTC [managed enrollment run](../../e2e/antfly/test_managed_enrollment.py)
+passed six relational checkpoint transfers. Each cluster compacted history,
+restarted the donor, issued further pgwire writes and reopened the transferred
+checkpoint. Both the default file cipher and AES-256-GCM passed with strict
+post-quantum transport in each deployment.
+
+| Catalog | Ordinary shards | Protected files |
+| --- | --- | --- |
+| Raft | Raft | Raft cohort |
+| QuePaxa | Raft | Raft cohort |
+| QuePaxa | QuePaxa | Raft cohort |
+
+All six runs used the same stripped Debug executable on macOS arm64 with
+local inference disabled. Its Zig sources match `6a5e18af62` and its SHA-256
+is `d0e0059c3d9f8ac274b9e0d89a869e1ee214e31d2ccdcf2f71f89b3f961d3200`.
+The metadata listener recorded SQL execution and prepared statement creation,
+execution and deletion on both engines.
+
 SQL relation boot claims and lifetime reads use the shared catalog handlers.
 The first authorized operation activates the required catalog decoder.
 Boot claims bind the enrolled physical root and current reporter incarnation.
