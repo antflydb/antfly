@@ -114,6 +114,28 @@ def test_dense_audit_accounts_for_payloads_without_current(
     with pytest.raises(ValueError, match="wal-1.afpw"):
         encrypted_indexes.verify_dense_postings(*probe_args, "dense")
 
+    # A torn replacement of the serving checkpoint cannot exempt an older
+    # generation from authentication or make its WAL a committed extent.
+    staged = active / "CURRENT.tmp-905"
+    staged.write_bytes(b"partial")
+    with pytest.raises(ValueError, match="wal-1.afpw"):
+        encrypted_indexes.scan_interrupted_dense_postings(
+            *probe_args, "dense", recovery_notes={}
+        )
+    extra_fields.clear()
+    with pytest.raises(ValueError, match="unfinished vector publication"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    seen.clear()
+    interrupted_notes = {}
+    interrupted = encrypted_indexes.scan_interrupted_dense_postings(
+        *probe_args, "dense", recovery_notes=interrupted_notes
+    )
+    assert interrupted == set(interrupted_notes) == pending | {staged}
+    assert ("index-artifact", segment) in seen
+    for wal in pending:
+        assert interrupted_notes[wal] == notes[wal]
+    assert staged.read_bytes() == b"partial"
+
 
 def test_dense_postings_use_physical_index_names(tmp_path, monkeypatch, probe_args):
     stores = {

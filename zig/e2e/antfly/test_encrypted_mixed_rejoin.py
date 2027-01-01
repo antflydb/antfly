@@ -857,12 +857,14 @@ def test_mixed_rejoin_writer_recovery_gate(case):
     cluster.restart_cold_majority.side_effect = (
         lambda *, metadata, voters, inspect_stopped: inspect_stopped()
     )
-    pending = {Path("wal-1.afps")}
+    postings = Path("indexes/generated/posting-segments")
+    pending = {postings / "wal-1.afpw"}
     scan = Mock(return_value=set())
     audit = Mock()
     check = Mock()
     if case == "replay":
-        scan.side_effect = [pending, pending, set()]
+        # Reclaiming a staging file can precede publication of the WAL tip.
+        scan.side_effect = [pending | {postings / "CURRENT.tmp-905"}, pending, set()]
     elif case == "persistent":
         scan.return_value = pending
     elif case == "scan":
