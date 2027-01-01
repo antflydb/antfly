@@ -25607,6 +25607,235 @@ Tests on 6763e4ce75:
   tile per threadgroup, one SIMD group per row.
 - Logit deltas after the first step were not measured (see above).
 
+### Gemma 4 KV checkpoint fit on Metal (host FP64), 2027-01-01
+
+Branch `plan-2106-gemma-metal-a3` (on 55d6e0a69f, the restore round). This is
+stage A3: a Metal server prepares and exports checkpoints. The user decided
+(binding) that the Metal fit runs on the host in FP64 through Accelerate
+(BLAS and LAPACK), mirroring the CUDA FP64 fit. There is no F32 GPU fit, no
+env switch and no model or device gate.
+
+**What failed.** A Metal server refused `prepare` in `validateAdmission`
+(`Receiver.prepares` was CUDA only). Behind it, six things were CUDA only:
+
+1. `PrepareRequest.hostPlan` returned `UnsupportedCompactionQueryRoute`
+   without CUDA. It sized the fit from the CUDA fitter.
+2. `snapshotAttentionMatchState` and `Shadow.init` required
+   `kind() == .cuda`. The Metal KV hook had no exact readback
+   (`readExactAttentionMatchKv`) and no `cloneExactPrefix`, so the snapshot
+   and the shadow's prefix clone had nothing to call.
+3. `collectAttentionMatchQueries` required CUDA. The prepare path's
+   `exact_split` repeat mode needs CUDA's repeat attention kernels
+   (`AttentionMatchRepeatScope`).
+4. `probeAttentionMatchFit` required a CUDA context. It built its fitters,
+   device limit, revision, activity and upload from it.
+5. A Metal checkpoint request kept its sliding layers in the window ring
+   (`prepareChunkWindow`, `ringRequestEligible`). The snapshot and the
+   clone need every row at its logical position. CUDA already refused the
+   window for checkpoint requests.
+6. `Shadow.initEmpty` required a receiver. A1/A2 had added that check, and
+   it failed "checkpoint shadow provisioning failure retires metadata and
+   execution ownership at every allocation failure". That test had not been
+   in the earlier filter sets. It provisions through a probe backend that
+   is not a receiver.
+
+**Fixes.**
+
+- `runtime/kv/attention_match_host_fit.zig` is the host FP64 fitter, a
+  `runtime.kv.attention_match.Backend` like the CUDA `Fitter`. It runs the
+  same algorithm with the same column-major calls:
+  - attention: `cblas_dgemm` scores, the `normalize` kernel's softmax in
+    host loops, and the value `dgemm`;
+  - values: the ridge-augmented least squares through `dgeqrf_`,
+    `dormqr_` (Qᵀ) and `cblas_dtrsm`;
+  - selection: CUDA's `selectReference` step for step. That is the greedy
+    residual choice, then active-set NNLS over the chosen columns, with an
+    incremental twice-reorthogonalized QR (`cblas_dgemv`, `cblas_daxpy`),
+    Givens deletion, `cblas_dtrsv` and the same `fitMassActive` fallback.
+
+  Only reduction orders differ. Output-only validation runs in 16-query
+  chunks, so its scratch fits the declared workspace. Every callback
+  allocates from the solver's bounded scratch. `workspaceBytes` declares
+  the CUDA fitter's host arrays plus one q×m selection basis. The fitter is
+  available where the build links the system BLAS on macOS
+  (`available = macos and enable_system_blas`).
+- The fit's linear algebra is backend-neutral at the `Backend` interface.
+  `decoder_checkpoint` picks the fitter by receiver: CUDA keeps its device
+  fit (cooperative selection, the same workers and limits), and Metal uses
+  N host fitters under `engine.prepareParallel` with the planned worker
+  count. `hostPlan` sizes with the build's fitter (`FitSizing`). Revision,
+  activity and the diagnostic upload and install go through the receiver;
+  the install stays CUDA only. The CUDA control flow and the kernels are
+  unchanged.
+- `MetalKvStorage.readExactAttentionMatchKv` reads a full-history f16 or
+  f32 binding whose rows sit at their logical positions: identity pages
+  from row zero, all rows written, no ring, selection or compaction. It
+  reads with `antfly_metal_buffer_download` and expands halves in place
+  (`half_exact.expandReadback`). `cloneExactPrefix` validates every donor
+  first. It then leases a full-history slot in the empty shadow owner,
+  reserves the request's capacity, copies keys and values device to device
+  (`antfly_metal_buffer_copy`) and sets the binding. On failure the shadow
+  is left empty again. `device_clone.Request` already demanded identity
+  pages on CUDA.
+- The repeat pass on Metal runs the ordinary chunked prompt attention. The
+  exact repeat modes still select CUDA's repeat kernels on CUDA only. Query
+  capture (`captureSelectionQueries`) was already backend-neutral.
+- Metal checkpoint requests keep full-history sliding layers: `!checkpoint`
+  in the Metal arm of `prepareChunkWindow`.
+- `Shadow.initEmpty` checks only the dtype. `initUnderExecution` checks the
+  backend kind, and the restore checks the receiver.
+- Tooling:
+  - `antfly-inference-dev gpt attention-match-fit [--backend host|cuda]
+    <fixture>...` fits dumped heads with the serving policy
+    (`fittingOptions`) and writes the kept positions, bias, keys and values.
+  - Prepare requests now honour `ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_FIXTURE`
+    (diagnostic; `_FULL_HEAD`, `_ALL_HEADS`).
+  - `qualify_native_checkpoint_quality.py` takes `--backend metal`.
+  - Both qualification runners check Metal memory from ps samples; Metal
+    device memory is unified and not separated.
+
+**Evidence.** E4B Q4_0 (`google/gemma-4-E4B-it-qat-q4_0-gguf`) from each
+host's store. Metal runs used stinkbug (M4 Max) with a ReleaseFast bench
+server of 83cdb91410. CUDA runs used the GB10 with a ReleaseFast install of
+the same commit. Every path is the planned one. The prefill, the shadow's
+repeat pass and the resumed decode are the server defaults. The fit is host
+code on Metal and the CUDA device fit on CUDA.
+
+Fit parity on identical inputs. The fixtures are all eight global-layer
+heads dumped by the Metal prepare of the "violet-729" fact fixture: 8,189
+rows, head dim 512, 1,024 or 4,096 training queries and 256 or 1,024
+held-out queries per head. The same files were fitted by the host fitter on
+stinkbug and by the CUDA fitter on the GB10 (cooperative selection, 27,077
+cooperative launches, 0 restarts). Both used `gpt attention-match-fit`:
+
+| Head (donor layer, KV head) | Kept rows, host / CUDA | Same row set | max abs bias (log β) diff | max rel β diff | max abs value diff | max value diff / max abs value | held-out mass error, host / CUDA | held-out output RMSE, host / CUDA |
+|---|---|---|---|---|---|---|---|---|
+| 5, 0 | 5,183 / 5,183 | yes | 0 | 0 | 5.96e-8 | 7.4e-10 | 0.0437134438814748 / 0.043713443881478575 | 0.003450509746830836 / …907 |
+| 5, 1 | 8,189 / 8,189 (preserved) | yes | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 |
+| 11, 0 | 3,680 / 3,680 | yes | 0 | 0 | 0 | 0 | 0.035415829208982 / …98412 | 0.0054955712116428 / …2771 |
+| 11, 1 | 3,680 / 3,680 | yes | 0 | 0 | 0 | 0 | 0.0065858145345908 / …87397 | 0.0025202821670303 / …0297 |
+| 17, 0 | 5,183 / 5,183 | yes | 0 | 0 | 0 | 0 | 0.028145906858064 / …60732 | 0.0032125449441045 / …4493 |
+| 17, 1 | 3,680 / 3,680 | yes | 0 | 0 | 5.96e-8 | 7.5e-10 | 0.026633164477012 / …01436 | 0.0081555188828613 / …6131 |
+| 23, 0 | 3,680 / 3,680 | yes | 0 | 0 | 0 | 0 | 0.031785936154178 / …1748 | 0.0082733334429427 / …2673 |
+| 23, 1 | 3,680 / 3,680 | yes | 0 | 0 | 0 | 0 | 0.014474737590286 / …8517 | 0.0067480196431427 / …2473 |
+
+Both fits keep the same rows in every head, with the same retention retries
+(2 in each of the two 5,183-row heads and in the preserved head) and the
+same preserved head. The stored
+bias (f32) is bit-identical. Two stored values in two heads differ by one
+f32 ulp (5.96e-8 at magnitudes near 0.5); every other stored value is
+identical. The FP64 validation metrics agree to about 1e-13 relative. The
+tolerance I'd set is "same row set, stored f32 bias and values within a few
+f32 ulps, metrics within 1e-9 relative". Both fits are FP64 with only
+reduction orders differing, so the differences sit far below the f32
+storage rounding. The result is much tighter than that bound. Untimed
+(correctness lane), one fitter each: host 8.9 s for the eight heads, CUDA
+28.0 s.
+
+Metal export (prepared on Metal) and resume, stinkbug, f32 encoding (wire
+version 2). `qualify_native_checkpoint_http.py --backend metal` passed in
+full: 8,189 logical tokens, compacted, fitted savings 1.756, 195,542,184
+bytes, sha256 7c1ae3a1….
+
+| Request | Metal exporter / importer (stinkbug) | CUDA importer (GB10, `--import-only` of the Metal file) |
+|---|---|---|
+| baseline, full KV | "violet-729" | |
+| same-process resume (8,189 cached) | "violet-729" | "violet-729" |
+| appended multi-chunk resume (9,626 prompt, 8,189 cached) | "violet-729" | "violet-729" |
+| SSE resume | "violet-729" (twice) | "violet-729" |
+| changed prefix / corrupted checksum | 400 `KvCheckpointPrefixMismatch` / `KvCheckpointChecksum` | the same |
+| recovery after the rejections | "violet-729" | "violet-729" |
+| fresh-process resume and appended resume | "violet-729", "violet-729" | |
+| worker peak | exporter 1.26 GB RSS, importer 0.78 GB RSS (ps samples) | 3.39 GB RSS, 3.40 GB GPU |
+
+Three more Metal exports (the timing runs below) wrote the same file: the
+same sha256 each time. The CUDA export of the same commit (same fixture,
+f32) passed the full CUDA roundtrip. Its file is byte-identical to the
+A1/A2 branch's stored export (sha256 84b29a92…, 189,355,836 bytes, savings
+1.830), so the CUDA fit's results are unchanged. The two backends' files
+differ because their forwards do. The Metal and CUDA prefills round
+differently, so the snapshot keys and values and the captured queries
+differ. The fit's parity is the table above.
+
+Bounded 8k quality on Metal (suite 11b58796…, the 16 critical cases, f16
+encoding), `qualify_native_checkpoint_quality.py --backend metal`, passed:
+
+| | Full KV | Compacted resume |
+|---|---|---|
+| Correct | 13/16 | 13/16 |
+| Failing cases | v2-code-01, v2-code-03, v2-instruction-03 | the same |
+| Regressions | | none (drop 0.0 points in every category) |
+| Outcomes | | 8 compacted, 8 unchanged (insufficient savings) |
+
+The failures are the same three cases as CUDA's and the L4's. Worker peak
+was 1.75 GB RSS.
+
+Fit time per checkpoint on stinkbug. Each run held the GPU lock and the
+build slot's `--timing` gate, with no compile overlapping. Each was a full
+HTTP roundtrip of the fact fixture (8,189 tokens, f32 checkpoint of
+195,542,184 bytes, 4 fit workers):
+
+| Run | fit (ms) | query capture (ms) | snapshot (ms) | export write (ms) | whole prepare request (s) |
+|---|---|---|---|---|---|
+| 1 | 5,201 | 938 | 293 | 247 | 12.45 |
+| 2 | 5,176 | 908 | 299 | 212 | 12.30 |
+| 3 | 4,784 | 906 | 262 | 224 | 12.06 |
+| median | 5,176 | 908 | 293 | 224 | 12.30 |
+
+The quality run's 16 prepares (f16 encoding, 8,251 to 8,443 tokens,
+103.6 to 162.1 MB checkpoints) fitted in 6.3 to 11.5 s, median 9.3 s. That
+run was not timing-gated. For reference only: the GB10's CUDA fit of its
+own export took 15.0 to 16.3 s in the shared correctness lane, which is
+not a timing.
+
+**Tests.** Final head d125a1ba1e (plan-2106 f6e26831ef merged):
+
+- `zig build check -Dstrip=true` passes on the GB10 with and without
+  `-Dcuda=true`. On macOS it passed on 83cdb91410; for the final head, see
+  the hand-back.
+- CUDA, GB10, Debug, `-Dtest-architectures=gpt`, shared lane,
+  `ANTFLY_TEST_CUDA_REPEAT=1`: 201 selected, 169 passed, 32 skipped, 0
+  failed. Peak 0.62 GB RSS. Filters: "attention match", "attention_match",
+  "checkpoint shadow", "checkpoint request admission", "request replay
+  reaches architecture capture", "planned prompt chunks", "plain steps
+  after a speculative", "decode state reserves KV ahead", "CUDA prefill KV
+  reservation", "native checkpoint exact host plan", "device clone". The
+  skips are Metal, PJRT and other families' tests. The first run, on
+  83cdb91410, failed two tests. One was the `initEmpty` precondition
+  (item 6). The other was "checkpoint shadow queries reject typed automatic
+  replay before reading source KV": the first version of the Metal gate
+  checked for a receiver before the replay guards. It now checks the
+  backend kind first, as before (d125a1ba1e).
+- Metal, stinkbug, Debug, `-Dtest-architectures=gpt`, on 6c0a5b6b0d (the
+  final head without d125a1ba1e, which only reorders CUDA-side
+  preconditions): 193 selected, 166 passed, 27 skipped, 0 failed. Peak
+  0.23 GB RSS. Filters: "attention match", "attention_match", "checkpoint
+  request admission", "checkpoint shadow", "native checkpoint exact host
+  plan", "device clone", "Metal KV hook", "Metal KV binding". They include
+  the two new host fitter tests and the three Metal restore tests. The host
+  fitter tests check attention, summary and values against the reference
+  solver, and run a full residual fit that keeps the reference's rows with
+  bias and values within 1e-6. The host plan test (now run on host-fit
+  builds) and the shadow provisioning test are in too.
+- `check_pruned_builds.sh` was not run. Both Macs were at or under their
+  disk floors during this round, and glowworm's build slots were shared.
+
+**Not done.**
+
+- `probeAttentionMatchCycles`, the diagnostic fit install
+  (`ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_INSTALL`) and the fitted clone
+  (`cloneInstalledAttentionMatch`, used by `verifyRestoredAttentionMatch` and
+  the cycle probe) remain CUDA only. A Metal shadow clone of a restored
+  fitted cache, and a Metal snapshot of one (re-export of a resumed
+  checkpoint), do not exist.
+- Rotated (compressed) rows are still refused on Metal. The fit itself
+  supports `rotated4` candidates on the host, but Metal cannot serve them.
+- The host fit uses Accelerate's threads inside each worker. Four workers
+  on stinkbug reach 5.2 s; no sweep of workers against BLAS threads was
+  made.
+- The 26B-A4B model was not exercised (other agents hold stinkbug's memory
+  for it).
+
 
 ## Native CPU kernels, round 6, 2026-12-31
 

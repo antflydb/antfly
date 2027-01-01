@@ -456,7 +456,7 @@ pub fn fitMassActive(allocator: std.mem.Allocator, a: []const f64, q: usize, m: 
 /// Householder QR of ridge-augmented [A; sqrt(lambda) I], avoiding normal
 /// equations (which square the condition number). RHS columns are transformed
 /// together, and one scratch vector is reused for each reflector.
-fn fitValues(allocator: std.mem.Allocator, a: []const f64, y: []const f64, q: usize, m: usize, d: usize, ridge: f64, control: Control, out: []f64) !void {
+pub fn fitValues(allocator: std.mem.Allocator, a: []const f64, y: []const f64, q: usize, m: usize, d: usize, ridge: f64, control: Control, out: []f64) !void {
     const rows = try add(q, m);
     const qr = try allocator.alloc(f64, try mul(rows, m));
     defer allocator.free(qr);

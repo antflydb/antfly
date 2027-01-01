@@ -31,6 +31,7 @@ pub const attention_match_queries = @import("attention_match_queries.zig");
 pub const attention_match_transaction = @import("attention_match_transaction.zig");
 pub const attention_match_snapshot = @import("attention_match_snapshot.zig");
 pub const attention_match_device_bytes = @import("attention_match_device_bytes.zig");
+pub const attention_match_host_fit = @import("attention_match_host_fit.zig");
 pub const half_exact = @import("half_exact.zig");
 pub const device_clone = @import("device_clone.zig");
 pub const selection = @import("selection.zig");
@@ -51,6 +52,7 @@ test {
     _ = attention_match_checkpoint;
     _ = attention_match_resume;
     _ = attention_match_device_bytes;
+    _ = attention_match_host_fit;
     _ = attention_match_engine;
     _ = attention_match_quantized;
     _ = attention_match_queries;

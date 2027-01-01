@@ -47,6 +47,7 @@ const storage_runtime = @import("../runtime/kv/storage_runtime.zig");
 const selection = @import("../runtime/kv/selection.zig");
 const pool_mod = @import("../runtime/kv/pool.zig");
 const turboquant = @import("../runtime/kv/turboquant.zig");
+const half_exact = @import("../runtime/kv/half_exact.zig");
 const metal_runtime = @import("metal_runtime.zig");
 
 /// Matches the `format` values accepted by
@@ -1351,6 +1352,116 @@ pub const MetalKvStorage = struct {
         }
     }
 
+    /// The full-history plane layout an exact checkpoint read or clone
+    /// accepts: an f16 or f32 binding whose rows sit at their logical
+    /// positions (identity pages from row zero), all of them written.
+    fn exactPlaneLayout(self: *MetalKvStorage, binding: SlotBinding, tokens: usize, heads: u32, dim: u32) !struct { info: SlotInfo, key_row_bytes: usize, value_row_bytes: usize } {
+        if (self.format != .f16 and self.format != .raw_f32) return error.UnsupportedKvSnapshotLayout;
+        if (binding.ring_page_count != 0 or binding.selected_positions != null or binding.compactable_global or
+            !binding.logical_contiguous or binding.physical_base_tokens != 0 or binding.written_tokens != tokens or
+            binding.position_offset != 0) return error.UnsupportedKvSnapshotLayout;
+        const width = std.math.mul(usize, heads, dim) catch return error.InvalidKvCheckpoint;
+        const element: usize = if (self.format == .f16) 2 else 4;
+        const row_bytes = std.math.mul(usize, width, element) catch return error.InvalidKvCheckpoint;
+        const info = try self.slotInfo(binding.slot);
+        if (info.encoded_key_handle == null or info.v_handle == null or info.key_row_bytes != row_bytes or info.v_row_stride != width)
+            return error.UnsupportedKvSnapshotLayout;
+        const plane_bytes = std.math.mul(usize, tokens, row_bytes) catch return error.InvalidKvCheckpoint;
+        if (plane_bytes > info.encoded_key_capacity or plane_bytes > info.v_capacity) return error.UnsupportedKvSnapshotLayout;
+        return .{ .info = info, .key_row_bytes = row_bytes, .value_row_bytes = row_bytes };
+    }
+
+    /// Fenced exact-prefix readback for a checkpoint snapshot. Half rows land
+    /// in the first half of each output and expand in place after both reads.
+    fn readExactAttentionMatchKv(
+        ctx: *anyopaque,
+        range: storage_runtime.attention_match_snapshot.Range,
+        keys: []f32,
+        values: []f32,
+    ) anyerror!void {
+        const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (self.attention_match != null) return error.UnsupportedAttentionMatchRoute;
+        if (self.cold_bank != null) return error.UnsupportedKvSnapshotLayout;
+        if (range.count == 0 or range.start > range.logical_length or range.count > range.logical_length - range.start or
+            range.heads == 0 or range.dim == 0) return error.InvalidKvCheckpoint;
+        const width = try std.math.mul(usize, range.heads, range.dim);
+        const elements = try std.math.mul(usize, range.count, width);
+        if (keys.len != elements or values.len != elements or elements > storage_runtime.attention_match_snapshot.chunk_elements) return error.InvalidKvCheckpoint;
+        const binding = self.slot_map.get(.{ .sequence_id = range.sequence, .layer_index = range.layer }) orelse return error.DeviceReadUnsupported;
+        const layout = try self.exactPlaneLayout(binding, range.logical_length, range.heads, range.dim);
+        const offset = try std.math.mul(usize, range.start, layout.key_row_bytes);
+        const bytes = try std.math.mul(usize, range.count, layout.key_row_bytes);
+        if (metal_runtime.antfly_metal_buffer_download(self.runtime, layout.info.encoded_key_handle, offset, @ptrCast(keys.ptr), bytes) != 0) return error.MetalDeviceReadFailed;
+        if (metal_runtime.antfly_metal_buffer_download(self.runtime, layout.info.v_handle, offset, @ptrCast(values.ptr), bytes) != 0) return error.MetalDeviceReadFailed;
+        if (self.format == .f16) {
+            half_exact.expandReadback(keys);
+            half_exact.expandReadback(values);
+        }
+    }
+
+    /// Clone an exact prefix into this empty owner (a private shadow on the
+    /// same runtime): each donor's rows are copied device to device into a
+    /// full-history slot reserved for the request's capacity. On failure this
+    /// owner is left empty again; the source is never modified.
+    fn cloneExactPrefix(
+        ctx: *anyopaque,
+        source_hook: storage_runtime.DeviceWriteHook,
+        request: storage_runtime.device_clone.Request,
+    ) anyerror!storage_runtime.device_clone.Result {
+        const destination: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        if (source_hook.vtable != &hook_vtable or source_hook.ctx == ctx) return error.InvalidDeviceKvClone;
+        const source: *MetalKvStorage = @ptrCast(@alignCast(source_hook.ctx));
+        if (destination.attention_match != null or source.attention_match != null) return error.UnsupportedAttentionMatchRoute;
+        if (source.runtime != destination.runtime or source.format != destination.format or
+            (source.format != .f16 and source.format != .raw_f32) or destination.slot_map.count() != 0 or
+            destination.global_layer_slots.count() != 0 or source.cold_bank != null or destination.cold_bank != null or
+            request.page_size != destination.page_size_tokens) return error.DeviceKvCloneUnsupported;
+        const element_bytes: usize = if (source.format == .f16) 2 else 4;
+        const allocation_bound = try request.allocationBytes(element_bytes);
+        // Validate every donor before allocating or copying.
+        for (request.donors) |donor| {
+            const binding = source.slot_map.get(.{ .sequence_id = request.source_sequence, .layer_index = donor.layer }) orelse return error.InvalidDeviceKvClone;
+            _ = source.exactPlaneLayout(binding, request.tokens, donor.heads, donor.dim) catch return error.UnsupportedDeviceKvCloneLayout;
+        }
+        errdefer destination.releaseCloneBindings();
+        var copied_bytes: usize = 0;
+        for (request.donors) |donor| {
+            try request.check();
+            const original = source.slot_map.get(.{ .sequence_id = request.source_sequence, .layer_index = donor.layer }).?;
+            const planes = try source.exactPlaneLayout(original, request.tokens, donor.heads, donor.dim);
+            const width = @as(usize, donor.heads) * donor.dim;
+            const binding = try destination.acquireBinding(.{ .sequence_id = request.destination_sequence, .layer_index = donor.layer }, 0, true, false);
+            try destination.reserveSlotCapacity(binding.slot, request.capacity, request.page_size, 0, planes.key_row_bytes, width);
+            const target = try destination.slotInfo(binding.slot);
+            const bytes = try std.math.mul(usize, request.tokens, planes.key_row_bytes);
+            if (target.encoded_key_handle == null or target.v_handle == null or bytes > target.encoded_key_capacity or bytes > target.v_capacity) return error.DeviceKvCloneUnsupported;
+            if (metal_runtime.antfly_metal_buffer_copy(destination.runtime, planes.info.encoded_key_handle, 0, target.encoded_key_handle, 0, bytes) != 0 or
+                metal_runtime.antfly_metal_buffer_copy(destination.runtime, planes.info.v_handle, 0, target.v_handle, 0, bytes) != 0)
+                return error.DeviceKvCloneFailed;
+            binding.written_tokens = request.tokens;
+            binding.position_offset = 0;
+            binding.physical_base_tokens = 0;
+            binding.logical_contiguous = true;
+            copied_bytes = try std.math.add(usize, copied_bytes, try std.math.mul(usize, bytes, 2));
+        }
+        try request.check();
+        return .{ .allocation_bound_bytes = allocation_bound, .copied_bytes = copied_bytes, .donors = request.donors.len };
+    }
+
+    /// Return a clone destination to empty: drop its bindings and the
+    /// full-history slots it leased.
+    fn releaseCloneBindings(self: *MetalKvStorage) void {
+        var bindings = self.slot_map.iterator();
+        while (bindings.next()) |entry| {
+            if (entry.value_ptr.selected_positions) |positions| self.allocator.free(positions);
+            if (entry.value_ptr.ownsSlot()) self.reclaimSlot(entry.value_ptr.slot);
+        }
+        self.slot_map.clearRetainingCapacity();
+        var globals = self.global_layer_slots.valueIterator();
+        while (globals.next()) |slot| self.reclaimSlot(slot.*);
+        self.global_layer_slots.clearRetainingCapacity();
+    }
+
     fn hookDeinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
         hookDeinitWithBoundary(ctx, allocator, null);
     }
@@ -2024,6 +2135,8 @@ test "Metal KV binding only covers successfully encoded tokens" {
 
 const hook_vtable: storage_runtime.DeviceWriteHook.VTable = .{
     .writeLayerKvSuffix = MetalKvStorage.writeLayerKvSuffix,
+    .readExactAttentionMatchKv = MetalKvStorage.readExactAttentionMatchKv,
+    .cloneExactPrefix = MetalKvStorage.cloneExactPrefix,
     .gatherLayerKv = MetalKvStorage.gatherLayerKv,
     .gatherLayerKeys = MetalKvStorage.gatherLayerKeys,
     .gatherLayerKvDevice = MetalKvStorage.gatherLayerKvDevice,

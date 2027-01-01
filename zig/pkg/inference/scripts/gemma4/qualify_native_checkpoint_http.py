@@ -732,12 +732,16 @@ def main():
             raise AssertionError("server changed during qualification")
         for label in ["exporter", "importer"]:
             memory = evidence[label]["memory"]
-            if memory["samples"] < 2 or memory["errors"] or not memory["gpu_uuids"]:
-                raise AssertionError(f"{label}: incomplete memory evidence")
-            for key, limit in [
-                ("peak_host_rss_bytes", 8 * 1024**3),
-                ("peak_gpu_memory_bytes", 18 * 1024**3),
-            ]:
+            limits = [("peak_host_rss_bytes", 8 * 1024**3)]
+            if args.backend == "metal":
+                # ps samples RSS only; Metal allocations are unified memory.
+                if memory["samples"] < 2:
+                    raise AssertionError(f"{label}: incomplete memory evidence")
+            else:
+                if memory["samples"] < 2 or memory["errors"] or not memory["gpu_uuids"]:
+                    raise AssertionError(f"{label}: incomplete memory evidence")
+                limits.append(("peak_gpu_memory_bytes", 18 * 1024**3))
+            for key, limit in limits:
                 if memory[key] is None or memory[key] > limit:
                     raise AssertionError(
                         f"{label}: {key}={memory[key]} exceeds {limit}"
