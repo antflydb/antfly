@@ -12796,9 +12796,9 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
 /// staging of an F32 product would), and the down GEMM reads that product
 /// directly with F32 output. The separate route writes an F32 product and
 /// then stages it to BF16 again: 14 bytes a row x intermediate value held
-/// against 10 here, and one pass fewer. BF16 gate and up outputs (6 bytes)
-/// moved the 0.6B reranker's scores away from the F32 oracle (8 x 4k: max
-/// |d| 0.049 to 0.055). Plans every GEMM before any launch, so a decline runs nothing; every
+/// against 10 here, and one pass fewer. F32 gate and up keep the product the
+/// separate route's staging gives, bit for bit; BF16 gate and up outputs
+/// (6 bytes) would round twice more. Plans every GEMM before any launch, so a decline runs nothing; every
 /// buffer comes from the ordinary allocator (the plan arena in a planned
 /// forward) in a fixed order. With a pre-norm (`preNormResidual`, the whole
 /// FFN sublayer) the RMS norm's rows are narrowed once into the BF16
