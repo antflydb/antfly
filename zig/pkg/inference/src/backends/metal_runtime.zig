@@ -41017,6 +41017,116 @@ test "metal native activation host ABI copies fallback output buffer" {
     }
 }
 
+test "metal bounded activation multiply equals the clip, product and clip passes" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    const rows: usize = 7;
+    const dim: usize = 96;
+    const shape = [_]i32{ @intCast(rows), @intCast(dim) };
+    var gate_data: [rows * dim]f32 = undefined;
+    var up_data: [rows * dim]f32 = undefined;
+    for (&gate_data, &up_data, 0..) |*gate, *up, i| {
+        const pattern = [_]f32{ -9.0, -4.5, -4.49, -1.0, -0.125, 0.0, 0.125, 1.0, 4.46, 4.47, 9.0 };
+        gate.* = pattern[i % pattern.len] * (1.0 + @as(f32, @floatFromInt(i % 5)) * 0.03125);
+        up.* = pattern[(i * 7) % pattern.len] * (1.0 - @as(f32, @floatFromInt(i % 3)) * 0.0625);
+    }
+    const Case = struct { gate: ops.ScalarBounds, up: ops.ScalarBounds, out: ops.ScalarBounds };
+    const cases = [_]Case{
+        .{ .gate = .{ .min = -4.5, .max = 4.46875 }, .up = .{ .min = -4.5, .max = 4.46875 }, .out = .{ .min = -12.25, .max = 12.1875 } },
+        .{ .gate = .{ .max = 2.0 }, .up = .{}, .out = .{ .min = -0.5 } },
+        .{ .gate = .{}, .up = .{ .min = -1.0 }, .out = .{} },
+    };
+    for (cases) |case| {
+        var gate = try testDeviceTensorFromSlice(runtime, &gate_data, &shape);
+        defer gate.deinit();
+        var up = try testDeviceTensorFromSlice(runtime, &up_data, &shape);
+        defer up.deinit();
+
+        var fused = (try decoderRuntimeApplyActivationMultiplyBounded(&provider, gate, up, .gelu, case.gate, case.up, case.out)) orelse return error.TestUnexpectedResult;
+        defer fused.deinit();
+
+        // The separate passes: each clip, the product, the clip of the product.
+        var gate_clipped = if (case.gate.any()) (try decoderRuntimeGemma4AudioClamp(&provider, gate, case.gate.min, case.gate.max)).? else try gate.retainedCopy();
+        defer gate_clipped.deinit();
+        var up_clipped = if (case.up.any()) (try decoderRuntimeGemma4AudioClamp(&provider, up, case.up.min, case.up.max)).? else try up.retainedCopy();
+        defer up_clipped.deinit();
+        var product = (try decoderRuntimeApplyActivationMultiply(&provider, gate_clipped, up_clipped, .gelu)).?;
+        defer product.deinit();
+        var expected = if (case.out.any()) (try decoderRuntimeGemma4AudioClamp(&provider, product, case.out.min, case.out.max)).? else try product.retainedCopy();
+        defer expected.deinit();
+
+        var fused_view = try fused.readView();
+        defer fused_view.deinit();
+        var expected_view = try expected.readView();
+        defer expected_view.deinit();
+        const got = try tensorHostSlice(&fused_view);
+        const want = try tensorHostSlice(&expected_view);
+        try std.testing.expectEqual(want.len, got.len);
+        for (want, got) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    }
+}
+
+test "metal parallel FFN epilogue applies the layer scale as a separate scale pass would" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    const hidden: usize = 256;
+    const shape = [_]i32{ 1, @intCast(hidden) };
+    const weight_shape = [_]i32{@intCast(hidden)};
+    var shared_data: [hidden]f32 = undefined;
+    var routed_data: [hidden]f32 = undefined;
+    var residual_data: [hidden]f32 = undefined;
+    var weights: [3][hidden]f32 = undefined;
+    for (0..hidden) |i| {
+        const x: f32 = @floatFromInt(i);
+        shared_data[i] = @sin(x * 0.37) * 3.0;
+        routed_data[i] = @cos(x * 0.11) * 1.5;
+        residual_data[i] = @sin(x * 0.05) * 7.0;
+        for (&weights, 0..) |*w, k| w[i] = 0.5 + 0.25 * @as(f32, @floatFromInt(k)) + @sin(x * 0.2) * 0.125;
+    }
+    var shared = try testDeviceTensorFromSlice(runtime, &shared_data, &shape);
+    defer shared.deinit();
+    var routed = try testDeviceTensorFromSlice(runtime, &routed_data, &shape);
+    defer routed.deinit();
+    var residual = try testDeviceTensorFromSlice(runtime, &residual_data, &shape);
+    defer residual.deinit();
+    var shared_w = try testDeviceTensorFromSlice(runtime, &weights[0], &weight_shape);
+    defer shared_w.deinit();
+    var routed_w = try testDeviceTensorFromSlice(runtime, &weights[1], &weight_shape);
+    defer routed_w.deinit();
+    var combined_w = try testDeviceTensorFromSlice(runtime, &weights[2], &weight_shape);
+    defer combined_w.deinit();
+    const scale_value: f32 = 0.0517578125;
+    const scale_data = [_]f32{scale_value};
+    var scale = try testDeviceTensorFromSlice(runtime, &scale_data, &[_]i32{1});
+    defer scale.deinit();
+
+    var plain = (try decoderRuntimeApplyParallelFfnPostResidualWeightDevice(&provider, shared, shared_w, routed, routed_w, combined_w, residual, hidden, 1e-6)) orelse return error.TestUnexpectedResult;
+    defer plain.deinit();
+    var separate = (try decoderRuntimeApplyScale(&provider, plain, scale_value)) orelse return error.TestUnexpectedResult;
+    defer separate.deinit();
+    inline for (.{ ParallelFfnOutputScale{ .host = scale_value }, ParallelFfnOutputScale{ .device = scale } }) |output_scale| {
+        var fused = (try decoderRuntimeApplyParallelFfnPostResidualScaledDevice(&provider, shared, shared_w, routed, routed_w, combined_w, residual, hidden, 1e-6, output_scale)) orelse return error.TestUnexpectedResult;
+        defer fused.deinit();
+        var fused_view = try fused.readView();
+        defer fused_view.deinit();
+        var separate_view = try separate.readView();
+        defer separate_view.deinit();
+        const got = try tensorHostSlice(&fused_view);
+        const want = try tensorHostSlice(&separate_view);
+        for (want, got) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    }
+}
+
 test "metal native activation multiply device rows match host" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
