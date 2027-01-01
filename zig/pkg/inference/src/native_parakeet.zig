@@ -451,14 +451,22 @@ pub const Model = struct {
         source.* = null;
         errdefer compute_factory.closeMetalWeights(allocator, store);
         var weight_bytes: usize = 0;
+        // The checkpoint's F32 encoder matrices load as one F16 copy each
+        // (the F16 export's choice, `tensorType`); the TDT decoder stays F32.
+        const safetensors = tensor_store.singleSafetensorsReader();
+        const convert = safetensors != null and platform.env.getenv("ANTFLY_AB_PARAKEET_METAL_F16") == null;
         for (names) |name| {
             if (decoder_lane and decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
-            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
-            weight_bytes += ref.byte_len;
+            const half = convert and if (safetensors.?.header.tensors.get(name)) |meta|
+                meta.dtype == .f32 and tensorType(.f16, name, meta.shape) == .F16
+            else
+                false;
+            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref, .convert_f16 = half });
+            weight_bytes += if (half) ref.byte_len / 2 else ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
         try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);

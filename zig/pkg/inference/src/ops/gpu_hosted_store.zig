@@ -83,6 +83,10 @@ pub const LazyWeightEntry = struct {
     /// Quantize the dense source to Q8_0 when it loads (Laya
     /// `weight_quantization`). Reloads after eviction quantize again.
     quantize_q8_0: bool = false,
+    /// Round a dense F32 source to one F16 copy when it loads (a model's
+    /// load-time precision for its matrices, as an F16 export would store
+    /// them). Reloads after eviction round again.
+    convert_f16: bool = false,
     active_tier: ResidencyTier = .disk,
     last_access_epoch: u64 = 0,
 };
@@ -667,6 +671,42 @@ pub fn ensureHostLazyWeightLoadedSimple(data: *WeightStore, entry: *LazyWeightEn
         }
         entry.loaded_bytes = bytes;
         entry.quantized_storage = storage;
+        entry.active_tier = .host;
+        return;
+    }
+    if (entry.convert_f16) {
+        var dense = try tensor_store.loadTensorRef(&entry.tensor_ref);
+        defer dense.deinit();
+        const source = &dense.tensor;
+        if (source.dtype != .f32 or source.data.len % 4 != 0) return error.InvalidTensorType;
+        const count = source.data.len / 4;
+        const bytes = count * @sizeOf(f16);
+        if (data.tier_cache) |*tier_cache| {
+            tier_cache.reserve(.host, bytes) catch |err| {
+                tier_cache.noteDenied(.host, bytes);
+                return err;
+            };
+        }
+        errdefer if (data.tier_cache) |*tier_cache| tier_cache.noteRelease(.host, bytes);
+        const half = try data.allocator.alloc(f16, count);
+        errdefer data.allocator.free(half);
+        for (half, 0..) |*value, index| value.* = @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, source.data[index * 4 ..][0..4], .little))));
+        // A pointwise convolution's trailing unit kernel axis goes, so it
+        // loads as the matrix its F16 export stores.
+        const source_shape = if (source.shape.len == 3 and source.shape[2] == 1) source.shape[0..2] else source.shape;
+        const shape = try data.allocator.dupe(i64, source_shape);
+        errdefer data.allocator.free(shape);
+        entry.host_loaded = .{ .tensor = .{
+            .data = std.mem.sliceAsBytes(half),
+            .dtype = .f16,
+            .shape = shape,
+            .name = entry.tensor_ref.name,
+            .allocator = data.allocator,
+            .owns_data = true,
+            .owns_shape = true,
+            .data_alignment = .of(f16),
+        } };
+        entry.loaded_bytes = bytes;
         entry.active_tier = .host;
         return;
     }
