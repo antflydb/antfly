@@ -109,9 +109,35 @@ const FeatureBatch = struct {
     }
 };
 
+// Borrow complete records from the reader. Only records crossing a buffer
+// boundary need scratch space. The returned slice expires on the next call.
+fn nextLine(a: A, reader: *std.Io.Reader, scratch: *std.ArrayList(u8), max_bytes: usize) !?[]const u8 {
+    scratch.clearRetainingCapacity();
+    while (true) {
+        const bytes = reader.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return if (scratch.items.len == 0) null else scratch.items,
+            else => return err,
+        };
+        const end = std.mem.findAny(u8, bytes, "\r\n") orelse bytes.len;
+        if (end > max_bytes - scratch.items.len) return error.LineTooLong;
+        const delimited = end < bytes.len;
+        reader.toss(end + @as(usize, @intFromBool(delimited)));
+        if (delimited and scratch.items.len == 0) {
+            if (end == 0) continue;
+            return bytes[0..end];
+        }
+        try scratch.appendSlice(a, bytes[0..end]);
+        if (delimited) return scratch.items;
+    }
+}
+
 fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, max_batch_rows: usize, last_ffn_input: bool) !Dataset {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(64 * 1024 * 1024));
-    defer a.free(bytes);
+    const input = try std.Io.Dir.cwd().openFile(io, file, .{});
+    defer input.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = input.readerStreaming(io, &buffer);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(a);
     var result: Dataset = .{};
     errdefer result.deinit(a);
     const pad = @max(tok.specialTokens().pad_id, 0);
@@ -120,8 +146,7 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
         batch.clear(a);
         batch.rows.deinit(a);
     }
-    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
-    while (lines.next()) |line| {
+    while (try nextLine(a, &reader.interface, &scratch, 64 * 1024 * 1024)) |line| {
         const parsed = try std.json.parseFromSlice(Record, a, line, .{});
         defer parsed.deinit();
         const r = parsed.value;
@@ -350,6 +375,26 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     try cwd.writeFile(io, .{ .sub_path = report_path, .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA readout: {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
+}
+
+test "GLiDE CUDA training streams splits in order with a per-record limit" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "\n1234567\r\n\rabc\rd\n\n7654321" });
+    const file = try tmp.dir.openFile(io, "data", .{});
+    defer file.close(io);
+    var buffer: [3]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(a);
+    for ([_][]const u8{ "1234567", "abc", "d", "7654321" }) |expected| {
+        try std.testing.expectEqualStrings(expected, (try nextLine(a, &reader.interface, &scratch, 7)).?);
+    }
+    try std.testing.expect(try nextLine(a, &reader.interface, &scratch, 7) == null);
+    var oversized = std.Io.Reader.fixed("12345678\n");
+    try std.testing.expectError(error.LineTooLong, nextLine(a, &oversized, &scratch, 7));
 }
 
 test "GLiDE CUDA readout objective scales and masks the gradient for each row" {

@@ -349,6 +349,9 @@ Job paths should be absolute when using the standalone Zig build step.
 
 Each JSONL line contains one text decision and a zero-based target option.
 Options can have different descriptions and counts across examples.
+Training and evaluation files are streamed in order. The 64 MiB limit applies
+to each record, not the entire file. Allow host memory for cached features
+(4 KiB per example for GLiDE-0.4B), labels and training prompt hashes.
 
 ```json
 {"text":"My package has not arrived.","instruction":"Choose the support queue.","options":[{"key":"billing","description":"Payments and refunds"},{"key":"delivery","description":"Shipping and tracking"}],"target":1}
