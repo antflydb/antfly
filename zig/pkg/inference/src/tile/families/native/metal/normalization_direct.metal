@@ -36,34 +36,7 @@ kernel void antfly_apply_head_rms_rope(device const float *input [[buffer(0)]], 
         else output[base + d] = value;
     }
 }
-{{qkv_heads}}kernel void antfly_prefill_split_heads_f16_pages(device const float *q, device const float *k, device const float *v,
-    device const float *qw, device const float *kw, device float *qo, device half *ko, device half *vo,
-    device const uint *pages, constant antfly_qkv_head_params &p, constant antfly_metal_paged_f32_kv_seed_params &cache,
-    uint group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]]) {
-    uint head = group * 4u + sg;
-    if (head < p.q.total_heads) {
-        antfly_split_head_to<true>(q, qw, qo + head*p.q.head_dim, p.q, head, lane);
-        return;
-    }
-    head -= p.q.total_heads;
-    bool key = head < p.k.total_heads;
-    if (!key) head = (head-p.k.total_heads)*32u+lane;
-    if (head >= p.k.total_heads) return;
-    uint logical = cache.total_tokens-cache.suffix_tokens + head/p.k.heads_per_row;
-    uint physical = pages[logical/cache.page_size] + logical%cache.page_size;
-    uint col = (head%p.k.heads_per_row)*p.k.head_dim;
-    if (key) {
-        antfly_split_head_to<true>(k, kw, ko + physical*cache.key_row_floats+col, p.k, head, lane);
-    } else {
-        uint base = head*p.v.head_dim;
-        float sum = 0.0f;
-        for (uint i=0; i<p.v.head_dim; ++i) { float x=v[base+i]; sum+=x*x; }
-        float inv = rsqrt(sum/float(p.v.head_dim)+p.v.eps);
-        for (uint i=0; i<p.v.head_dim; ++i) vo[physical*cache.v_row_stride+col+i]=half(v[base+i]*inv);
-    }
-}
-kernel void antfly_rms_residual_rms_f32_256(
+{{qkv_heads}}kernel void antfly_rms_residual_rms_f32_256(
     device const float *input [[buffer(0)]], device const float *post_weight [[buffer(1)]],
     device const float *residual [[buffer(2)]], device const float *pre_weight [[buffer(3)]],
     device float *sum [[buffer(4)]], device float *normalized [[buffer(5)]],

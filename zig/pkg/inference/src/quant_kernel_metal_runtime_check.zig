@@ -1176,7 +1176,6 @@ const flash_prefill_hd512_shapes = [_]FlashPrefillShape{
 };
 
 const SplitGqaCheckCase = struct {
-    resident: bool = false,
     name: []const u8,
     shape: FlashPrefillShape,
 };
@@ -1218,7 +1217,7 @@ const split_gqa_checks = [_]SplitGqaCheckCase{
     .{ .name = "decode_gqa_split_q1_kv2003_hd512_global", .shape = .{ .q_len = 1, .kv_tokens = 2003, .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 2002, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
     .{ .name = "decode_gqa_split_a4b_q1_hd256_swa1024", .shape = .{ .q_len = 1, .kv_tokens = 513, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .query_position_offset = 512, .sliding_window = 1024, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
     // Reversed pages, a masked prefix, and a partial last value tile.
-    .{ .name = "decode_gqa_split_resident_q1_hd256_swa1024", .resident = true, .shape = .{ .q_len = 1, .kv_tokens = 1039, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .query_position_offset = 1038, .sliding_window = 1024, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
+    .{ .name = "decode_gqa_split_q1_hd256_swa1024_full_window", .shape = .{ .q_len = 1, .kv_tokens = 1039, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .query_position_offset = 1038, .sliding_window = 1024, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
     .{ .name = "decode_gqa_split_a4b_q1_hd512_global", .shape = .{ .q_len = 1, .kv_tokens = 513, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 512, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
 };
 
@@ -1903,8 +1902,6 @@ fn runSplitGqaCheck(
     check: SplitGqaCheckCase,
     expected_variant: ?SplitGqaVariant,
 ) !SplitGqaCheckResult {
-    const previous_residency = metal_runtime.antfly_metal_set_resident_decode_request(check.resident);
-    defer _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_residency);
     const shape = check.shape;
     const q_len = shape.q_len;
     const kv = shape.kv_tokens;
@@ -2352,8 +2349,7 @@ test "quant kernel metal runtime split GQA checks cover production shapes and po
             try std.testing.expectEqual(@as(usize, 1), shape.q_len);
             try std.testing.expectEqual(@as(usize, 512), shape.head_dim);
             try std.testing.expectEqual(@as(usize, 0), shape.sliding_window);
-        } else if (check.resident) {
-            try std.testing.expectEqual(@as(usize, 1039), shape.kv_tokens);
+        } else if (shape.kv_tokens == 1039) {
             try std.testing.expectEqual(@as(usize, 1024), shape.sliding_window);
         } else {
             try std.testing.expectEqual(@as(usize, 513), shape.kv_tokens);

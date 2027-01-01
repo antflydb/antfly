@@ -31,7 +31,6 @@ const is_freestanding = @import("builtin").os.tag == .freestanding;
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const qwen35_execution = @import("qwen35_execution.zig");
-const resident_experts = @import("../util/resident_experts.zig");
 const ops = @import("../ops/ops.zig");
 const backend_contracts = @import("../graph/backend_contracts.zig");
 const resident_ops = @import("../graph/resident_ops.zig");
@@ -1913,7 +1912,7 @@ pub fn forwardHiddenOnly(
         effective_decode_context != null and effective_decode_context.?.attention_mode == .paged_prefill and
         effective_decode_context.?.kv_batch == null and effective_decode_context.?.selection_query_capture == null and
         effective_decode_context.?.packed_terminal_rows == null and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL", resident_experts.resident_decode_request and query_seq_len == 896))
+        getenvBool("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL"))
     blk: {
         cache_context = effective_decode_context.?.*;
         cache_context.discard_a4b_prefill_tail = true;
@@ -4791,24 +4790,18 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
         gemma4_runtime.isQualifiedA4bArchitecture(config);
     const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
-        // These resident prompt chunks fit one command frame on the qualified M4 Max.
-        const resident_chunk = resident_experts.resident_decode_request and
-            decode_context.?.kv_batch == null and decode_context.?.selection_query_capture == null and
-            (query_seq_len == 870 or query_seq_len == 896 or query_seq_len == 166);
-        // Every other single-sequence chunk also takes the stack in one frame:
+        // A single-sequence chunk takes the stack in one frame:
         // a frame per layer costs a wait and a synchronous hidden-state copy
         // per layer with the device idle through both, which is most of a
         // short prompt's prefill. Chunks above the qualified 896 rows take
         // proportionally fewer layers per frame, so a frame's device time
         // does not grow with the chunk.
-        const stack_chunk = !resident_chunk and decode_context.?.kv_batch == null and
+        const stack_chunk = decode_context.?.kv_batch == null and
             decode_context.?.selection_query_capture == null;
-        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk or stack_chunk);
+        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", stack_chunk);
         const limit: usize = if (large_frames) @max(8, config.num_hidden_layers) else 8;
         const default_layers: usize = if (platform.env.getenv("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS") != null)
             if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1
-        else if (large_frames and resident_chunk)
-            config.num_hidden_layers
         else if (large_frames and stack_chunk)
             prefillStackFrameLayers(config.num_hidden_layers, query_seq_len)
         else
@@ -8362,10 +8355,6 @@ fn decoderBlockImpl(
             try attnProject(cb, allocator, config, normed, total, hidden_size, @intCast(q_projection_dim), layer, "q", &name_buf);
         var q_projected_owned = true;
         defer if (q_projected_owned) freeTensorWithCleanup(cb, q_projected, raw_overrides.cleanup);
-        const separate_kv_prefill = cb.kind() == .metal and resident_experts.resident_decode_request and
-            total > 1 and hidden_size == 2816 and num_kv_heads * head_dim == 2048 and
-            (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV") or
-                (total == 870 and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_F32_KV")));
         const k: CT, const v_omitted_local: bool, const v_local: CT = if (shares_kv)
             .{ try createZeroCT(cb, allocator, total, kv_dim), false, try createZeroCT(cb, allocator, total, kv_dim) }
         else if (attn_k_slot != null and attn_v_slot != null and (config.family == .qwen3 or config.family == .qwen3_vl)) blk_kv: {
@@ -8394,7 +8383,7 @@ fn decoderBlockImpl(
                 .out_dim = num_kv_heads * head_dim,
             })) orelse try attnProjectPair(cb, config, normed, total, hidden_size, num_kv_heads * head_dim, layer, "k", "v", &name_buf);
             break :blk_kv .{ kv.first, false, kv.second };
-        } else if (config.family == .gemma and !config.layerOmitsVProj(layer) and !separate_kv_prefill) blk_kv: {
+        } else if (config.family == .gemma and !config.layerOmitsVProj(layer)) blk_kv: {
             if (attn_k_slot != null and attn_v_slot != null) {
                 const kv = (try cb.decoderRuntimeApplyLinearPair(&.{
                     .slot_a = attn_k_slot.?,
@@ -8468,38 +8457,6 @@ fn decoderBlockImpl(
     defer if (q_gate) |gate| freeTensorWithCleanup(cb, gate, raw_overrides.cleanup);
     defer freeTensorWithCleanup(cb, K, raw_overrides.cleanup);
 
-    const paged_heads: ?CT = if (comptime build_options.enable_metal) fused: {
-        if ((total != 896 and total != 166) or trace_sink != null or cb.kind() != .metal or
-            batch != 1 or shares_kv or q_gate != null or !gemma4_runtime.isQualifiedA4bArchitecture(config) or
-            config.global_head_dim == 0 or config.position_encoding != .rope or config.rope_layout == .consecutive_pairs) break :fused null;
-        errdefer if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup);
-        const dc = decode_context orelse break :fused null;
-        if (dc.selection_query_capture != null or dc.forward_kv_reuse != null or dc.kv_batch != null or
-            (layer + 1 == config.num_hidden_layers and (dc.discard_a4b_prefill_tail or dc.packed_terminal_rows != null))) break :fused null;
-        const metal = @import("../ops/metal/families/gemma4.zig");
-        if (!metal.prefillSplitHeadsAvailable(cb) or debugTensorStatsEnabled() or debugLastRowEnabled() or shouldDumpGatedLayer(layer)) break :fused null;
-        var weights: [2]CT = undefined;
-        var count: usize = 0;
-        defer for (weights[0..count]) |weight| cb.free(weight);
-        for ([_][]const u8{ "q", "k" }, 0..) |proj, i| {
-            const name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.{s}_norm.weight", .{ layer, proj });
-            const base = getModelWeight(cb, config, name) catch |err| switch (err) {
-                error.MissingWeight, error.WeightNotFound => break :fused null,
-                else => return err,
-            };
-            errdefer cb.free(base);
-            weights[i] = try maybeAdjustNormWeight(cb, allocator, config, base, head_dim);
-            if (weights[i] != base) cb.free(base);
-            count += 1;
-        }
-        var attention = attentionContext(seq_len, dc);
-        attention.layer_index = kv_layer_index;
-        setLayerAttentionWindow(&attention, config, layer, dc);
-        if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
-        break :fused try metal.trySplitHeadPrefillAttention(cb, Q, K, V, weights[0], weights[1], attention, num_heads, num_kv_heads, head_dim, config.layerRopeActiveDim(layer), config.layerRopeEffectiveTheta(layer), config.rope_freq_scale, config.norm_eps);
-    } else null;
-    defer if (paged_heads) |out| freeTensorWithCleanup(cb, out, raw_overrides.cleanup);
-
     // Gemma 4: apply bare RMS normalization to V (no weight, matching HF v_norm with_scale=False).
     // Use all-ones weight since bare RMS norm is rmsNorm(x, ones, dim, eps).
     // One token's Q and K head norms + RoPE and V's bare norm, as one entry
@@ -8507,7 +8464,7 @@ fn decoderBlockImpl(
     var fused_qkv_q: ?CT = null;
     var fused_qkv_k: ?CT = null;
     const V_normed = blk: {
-        if (paged_heads != null or config.global_head_dim == 0 or shares_kv) break :blk V;
+        if (config.global_head_dim == 0 or shares_kv) break :blk V;
         defer if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup);
         const v_dim: usize = head_dim;
         if (!v_omitted and total == 1 and batch == 1 and trace_sink == null and cb.vtable.rmsNormQkvHeadsRope != null and
@@ -8590,7 +8547,7 @@ fn decoderBlockImpl(
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "k_raw", layer, K, num_kv_heads * head_dim);
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "v_norm", layer, V_normed, num_kv_heads * head_dim);
 
-    var qk_already_roped = paged_heads != null or projected.prepared_rope or fused_qkv_q != null;
+    var qk_already_roped = projected.prepared_rope or fused_qkv_q != null;
     var fused_q_rope: ?CT = fused_qkv_q;
     var fused_k_rope: ?CT = fused_qkv_k;
     // A layer that reads its keys from a donor layer (Gemma 4's shared-KV
@@ -8605,7 +8562,7 @@ fn decoderBlockImpl(
     // rotates each row at its own position (`plainKvBatchAttention`); the
     // fused norm and RoPE take one offset from the decode context.
     const row_batched = decode_context != null and decode_context.?.plain_kv_batch != null;
-    if (fused_qkv_q == null and paged_heads == null and !row_batched and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
+    if (fused_qkv_q == null and !row_batched and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
         const rope_dim = config.layerRopeActiveDim(layer);
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const offset = positionOffset(seq_len, total, decode_context);
@@ -8626,7 +8583,7 @@ fn decoderBlockImpl(
         qk_already_roped = true;
     }
 
-    const Q_attn = if (paged_heads != null or projected.prepared_rope)
+    const Q_attn = if (projected.prepared_rope)
         Q
     else if (fused_q_rope) |roped_q|
         roped_q
@@ -8637,7 +8594,7 @@ fn decoderBlockImpl(
     defer if (Q_attn != Q) freeTensorWithCleanup(cb, Q_attn, raw_overrides.cleanup);
 
     // Shared KV layers skip K head norm (K is read from the donor layer's cache).
-    const K_attn = if (paged_heads != null or projected.prepared_rope)
+    const K_attn = if (projected.prepared_rope)
         K
     else if (fused_k_rope) |roped_k|
         roped_k
@@ -8863,11 +8820,11 @@ fn decoderBlockImpl(
 
         // Attention (with optional RoPE)
         const attn_core_started_at = monotonicNowNs();
-        const attn_out = paged_heads orelse if (qk_already_roped)
+        const attn_out = if (qk_already_roped)
             try applyPreparedAttention(cb, config, Q_for_attn, K_attn, V_normed, batch, seq_len, num_heads, num_kv_heads, head_dim, layer, kv_layer_index, shares_kv, decode_context)
         else
             try applyAttentionWithCleanup(cb, config, Q_for_attn, K_attn, V_normed, batch, seq_len, num_heads, num_kv_heads, head_dim, layer, kv_layer_index, shares_kv, decode_context, raw_overrides.cleanup);
-        defer if (paged_heads == null) freeTensorWithCleanup(cb, attn_out, raw_overrides.cleanup);
+        defer freeTensorWithCleanup(cb, attn_out, raw_overrides.cleanup);
         debug_timing_stats.attention_core_nanos += @intCast(monotonicNowNs() - attn_core_started_at);
         if (decode_context) |dc| {
             if (dc.discard_a4b_prefill_tail and layer + 1 == config.num_hidden_layers and trace_sink == null) {

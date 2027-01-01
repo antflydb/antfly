@@ -177,7 +177,6 @@ const graph_quant_matmul = @import("../graph/quant_matmul.zig");
 const quant_codec = @import("../gguf/quant_codec.zig");
 const gguf_tensor_types = @import("../gguf/tensor_types.zig");
 const linalg = @import("inference_linalg");
-const resident_experts = @import("../util/resident_experts.zig");
 
 const ocrLogitSummary = @import("../util/ocr_parity.zig").ocrLogitSummary;
 
@@ -384,10 +383,9 @@ fn audioExecutionFlag(comptime name: [*:0]const u8) bool {
 /// The routed-expert schedule (fused expert kernels, device routes, parallel
 /// norms, the head norm-RoPE fusion) for a model that runs a shared FFN beside
 /// routed experts, however its experts are held, so the resident and streamed
-/// lanes run the same arithmetic. The raw-prompt qualification lane also
-/// takes it.
+/// lanes run the same arithmetic.
 pub fn routedExpertsSharedFfn(self: *const MetalCompute) bool {
-    return resident_experts.resident_decode_request or self.data.a4b_inference != null;
+    return self.data.a4b_inference != null;
 }
 
 pub fn sameMetalRuntime(expected: ?*anyopaque, actual: ?*anyopaque) bool {
