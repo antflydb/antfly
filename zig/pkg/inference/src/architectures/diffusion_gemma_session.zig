@@ -149,8 +149,8 @@ test "DiffusionGemma resident video checks image attachments before projector ad
 /// else the checkpoint processor's `image_processor.max_soft_tokens`
 /// (`processor_config.json` beside the GGUF, where Transformers and vLLM read
 /// their default), else 280, that processor's default. Each must be one of
-/// the processor's budgets (70, 140, 280, 560, 1,120). CUDA serves 280: its
-/// source tower's padded planes and workspace are qualified at 280 only.
+/// the processor's budgets (70, 140, 280, 560, 1,120). CUDA serves 280, the
+/// budget its tower was checked against the checkpoint reference at.
 fn imageTokenBudget(a: std.mem.Allocator, gguf_path: []const u8, kind: backends.BackendType) !usize {
     const env = @import("antfly_platform").env;
     const requested: usize = if (env.getenv("ANTFLY_DIFFUSIONGEMMA_MAX_IMAGE_TOKENS")) |text|
@@ -159,7 +159,7 @@ fn imageTokenBudget(a: std.mem.Allocator, gguf_path: []const u8, kind: backends.
         try processorImageTokenBudget(a, std.fs.path.dirname(gguf_path) orelse ".") orelse projector_mod.default_max_image_tokens;
     if (!projector_mod.isImageTokenBudget(requested)) return error.InvalidImageTokenBudget;
     if (kind == .cuda and requested != projector_mod.default_max_image_tokens) {
-        std.log.warn("DiffusionGemma CUDA serves {d}-token images; the {d}-token budget is qualified on Metal only", .{ projector_mod.default_max_image_tokens, requested });
+        std.log.warn("DiffusionGemma CUDA serves {d}-token images; the {d}-token budget is checked on Metal only", .{ projector_mod.default_max_image_tokens, requested });
         return projector_mod.default_max_image_tokens;
     }
     return requested;
