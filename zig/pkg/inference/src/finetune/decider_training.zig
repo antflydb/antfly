@@ -163,10 +163,12 @@ fn evaluate(head: *const decider.Head, dataset: Dataset) !Metrics {
     return total;
 }
 
-/// One readout update as one forward of the plan.
-fn update(a: A, planned: *adapters.Planned, trainer: *controller.Trainer, hidden: []const f32, labels: []const Label, head: *const decider.Head, capture: ?[]const u8) !f64 {
+/// One readout update on `step`'s backend: one forward of its plan when
+/// planned.
+fn update(a: A, step: adapters.Step, trainer: *controller.Trainer, hidden: []const f32, labels: []const Label, head: *const decider.Head, capture: ?[]const u8) !f64 {
+    const planned = step.planned orelse return updateOn(a, step.cb, trainer, hidden, labels, head, capture);
     planned.begin(labels.len, true);
-    const loss = updateOn(a, &planned.cb, trainer, hidden, labels, head, capture) catch |err| {
+    const loss = updateOn(a, step.cb, trainer, hidden, labels, head, capture) catch |err| {
         planned.plan.abandon();
         return err;
     };
@@ -280,14 +282,15 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const active_options = train.optionCount();
     const active_weights = head.readout[0 .. active_options * head.hidden_size];
     const dims = [_]i32{ @intCast(active_options), @intCast(head.hidden_size) };
-    // The readout trains on plans only: every resident entry of an update
-    // is recorded by the plan over `cb`.
-    var planned = try adapters.Planned.init(a, &cb);
-    defer planned.deinit();
-    var trainer = try controller.Trainer.init(a, &planned.cb, &.{.{ .name = "weight", .values = active_weights, .dimensions = &dims, .group = 0 }}, .{
+    // Updates run on the CUDA backend directly: the planned update
+    // (`adapters.Step` with a plan) is bit-identical but its plan
+    // bookkeeping costs about 70 us a readout update (plan-execution.md,
+    // "Training on plans, S2").
+    const step = adapters.Step{ .cb = &cb };
+    var trainer = try controller.Trainer.init(a, step.cb, &.{.{ .name = "weight", .values = active_weights, .dimensions = &dims, .group = 0 }}, .{
         .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = @floatCast(cfg.learning_rate) } }},
         .max_grad_norm = 0,
-        .execution = .planned_cuda,
+        .execution = step.execution(),
     });
     defer trainer.deinit();
     trainer.collective = collective;
@@ -301,7 +304,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         var i: usize = 0;
         while (i < train.labels.items.len) {
             const end = @min(i + local.batch_size, train.labels.items.len);
-            const loss = try update(a, &planned, &trainer, train.hidden.items[i * head.hidden_size .. end * head.hidden_size], train.labels.items[i..end], head, if (cfg.capture_trajectory) stage.path else null);
+            const loss = try update(a, step, &trainer, train.hidden.items[i * head.hidden_size .. end * head.hidden_size], train.labels.items[i..end], head, if (cfg.capture_trajectory) stage.path else null);
             try losses.append(a, if (collective) |active| try active.meanLoss(&compute.ctx, loss) else loss);
             i = end;
         }

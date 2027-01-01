@@ -278,12 +278,11 @@ fn batch(a: A, step: Step, tail: Tail, plan: *BatchPlan, trainer: *controller.Tr
     return metrics;
 }
 
-/// Where a step runs: the CUDA backend directly (the reference arm) or
-/// through `planned`.
-const Step = struct {
+/// Where a step runs: the CUDA backend directly or through `planned`.
+pub const Step = struct {
     cb: *const ops.ComputeBackend,
     planned: ?*Planned = null,
-    fn execution(self: Step) seeded.Execution {
+    pub fn execution(self: Step) seeded.Execution {
         return if (self.planned != null) .planned_cuda else .resident_cuda;
     }
 };
@@ -372,11 +371,11 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
         while (it.next()) |plan| plan.deinit();
         plans.deinit();
     }
-    // The adapters train on plans only: every resident entry of the step
-    // is recorded by the plan over `cb`.
-    var planned = try Planned.init(a, cb);
-    defer planned.deinit();
-    const step = Step{ .cb = &planned.cb, .planned = &planned };
+    // The step runs on the CUDA backend directly until the planned step
+    // (`Step` with a plan, bit-identical) costs no more host time: a planned
+    // readout update is about 70 us slower (plan-execution.md, "Training on
+    // plans, S2").
+    const step = Step{ .cb = cb };
     var trainer = try startTrainer(a, step.cb, tail, cfg, step.execution());
     defer trainer.deinit();
     trainer.collective = collective;
