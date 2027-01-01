@@ -858,8 +858,26 @@ pub const CloseSchedule = struct {
         catalog_until: u64,
         started_ns: u64,
         attempt: u8 = 0,
+        allowance_ns: u64 = operation_ns,
         ready_ns: u64 = 0,
         fallback: ?Target = null,
+
+        // A mounted close obtains an authoritative route and a fresh
+        // quorum before it can propose and apply the exact prefix. Bound
+        // the entire visit, including the token probe and any busy retry.
+        // A slow range must still yield to its siblings well before the
+        // foreground admission clock expires.
+        pub fn start(table: []const u8, table_id: u64, group: u64, mounted: bool, catalog_now: u64, now: u64) Visit {
+            const allowance: u64 = if (mounted) std.time.ns_per_s else operation_ns;
+            return .{
+                .table = table,
+                .table_id = table_id,
+                .group = group,
+                .catalog_until = catalog_now +| allowance,
+                .started_ns = now,
+                .allowance_ns = allowance,
+            };
+        }
 
         pub fn orderedTarget(v: Visit, initial: Target, raised_goal: ?Target) Target {
             var next = raised_goal orelse initial;
@@ -883,7 +901,7 @@ pub const CloseSchedule = struct {
         }
 
         pub fn deadline(v: Visit) u64 {
-            return v.started_ns +| operation_ns;
+            return v.started_ns +| v.allowance_ns;
         }
     };
 
@@ -1282,6 +1300,23 @@ pub fn checkControlWake() !void {
 }
 
 pub fn checkCloseSchedule() !void {
+    // Keep the catalog and runtime clocks independent, and never refresh
+    // either deadline when a mounted vote yields to an unvisited sibling.
+    const Visit = CloseSchedule.Visit;
+    for ([_]bool{ false, true }) |mounted| {
+        const allowance: u64 = if (mounted) std.time.ns_per_s else 250 * std.time.ns_per_ms;
+        const first = Visit.start("docs", 7, 16, mounted, 400, 90);
+        try std.testing.expectEqual(400 + allowance, first.catalog_until);
+        try std.testing.expectEqual(90 + allowance, first.deadline());
+        var queue: CloseSchedule.Retries = .{};
+        queue.behindSiblings(first, .{ .physical_ns = 1, .decision = Time.tick(1) }, 200);
+        const retry = queue.pop();
+        try std.testing.expectEqual(first.catalog_until, retry.catalog_until);
+        try std.testing.expectEqual(first.deadline(), retry.deadline());
+        const last = Visit.start("docs", 7, 16, mounted, std.math.maxInt(u64) - 1, std.math.maxInt(u64) - 2);
+        try std.testing.expectEqual(std.math.maxInt(u64), last.catalog_until);
+        try std.testing.expectEqual(std.math.maxInt(u64), last.deadline());
+    }
     const tick = CloseSchedule.quantum;
     // Two slices cover sixteen ranges without paying two full quanta.
     // A notification arriving mid-sweep is reserved for the next pass.
