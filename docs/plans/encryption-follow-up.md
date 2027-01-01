@@ -570,6 +570,36 @@ The transport and release controller run passed 2,347 offline tests
 local server suite. The separate emulator results above do not establish
 that the whole suite passed in one run.
 
+### January 1 UTC frozen checkpoint and release evidence
+
+With CLI `016167cd0a44`, the first cold Raft attempts saw an
+uncertain implicit commit. One transaction was durably aborted.
+Another remained undecided for the entire observation window. The
+fixture now closes a failed session without sending a terminal statement.
+It checks the original transaction ID and reads the full row, including
+the import marker. An unresolved decision still stops the run. A new
+attempt requires both a durable abort and the unchanged previous row.
+
+A replacement subsequently installed the encrypted checkpoint but
+the new SQL connection returned an unknown enrollment result during
+cold restart. The [fixture](../../zig/e2e/antfly/test_backup_restore.py)
+now requires all three catalogs to confirm the same placement, a
+new term, fresh reports from each restarted voter and an applied
+index at least as high as the pre-shutdown cut. The first cold SQL
+read uses the replacement for quorum. Connection retries require a
+definite startup rejection. Both the offline and replacement voter
+cases passed together on encrypted arm64 APFS in 398.14 seconds
+(report `b1c102aafe39`). The run confirms recovery without showing
+which decision paths ran during the successful attempt.
+
+The expanded offline workflow passed 861 cases using the CLI and
+the existing auth-seed helper (log `024fcdaa6077`). The 262-case
+release contract and transport tests passed 2,368 offline checks
+(log `4e653511d191`). Separate native log `62484a51b26e` at
+`38aa51c0e6` recorded 9,037 passes and 13 skips, including successful
+Raft and QuePaxa recovery at 4,096 ranges. The three failed build
+steps described above disqualify it as a release log.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
