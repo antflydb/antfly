@@ -885,6 +885,33 @@ A caller binds a `GroupWriter` to a mounted group and requests a minimum guarant
 
 The shared `RoutedBatchWriter` bounds participant writes by the earlier of the caller’s deadline and the forwarding budget. Local callbacks preserve cancellation and carry that absolute deadline through nested operations, including DAG source fencing. When forwarding over HTTP, the client caps both the forwarding and catalog admission headers at the remaining transport timeout. A zero budget or a catalog route for a different group fails before dispatch. The existing `RoutedRaftBatchWriter` name remains an alias for callers of the same callback interface. [Routed participant writes](../../pkg/antfly/src/api/internal_group_operations.zig)
 
+When a gateway loses the reply to a coordinator abort, it can read the
+decision for the original transaction under one recovery deadline. A pending
+decision permits another abort attempt. A definitive commit or abort
+ends recovery. If the deadline expires before the gateway can establish
+the decision, the client receives an unknown outcome. The gateway never
+reruns the SQL statement to discover its result.
+
+A prepare rejection can carry a version mismatch alongside the existing
+conflict message. The gateway can then identify the failed read guard
+after it proves the abort. A participant that sends only the message
+reports a generic conflict. Duplicate, contradictory or unrecognized
+details cannot prove a version mismatch or establish non-admission.
+The [transaction tests](../../e2e/antfly/test_transactions.py) commit a
+competing write after preflight and interrupt both decision and status
+replies.
+
+The [ordinary DDL journal](../../pkg/antfly/src/api/sql/catalog/ordinary_catalog.zig)
+can resolve a lost reply while the catalog is still applying the change.
+After an uncertain submission the gateway makes at most three observations,
+checking current authorization each time. Transient read failures and
+missing entries share that budget. A malformed result stops recovery.
+If the result remains unknown, submit the original recovery token to
+`POST /db/v1/sql/operations/status`. An empty journal entry alone cannot
+prove rejection. The [paired fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
+drops the committed reply and blocks the initiating gateway's observations
+before restarting a majority without the replying metadata voter.
+
 Two proposals for the same foreign key plan can target the same revision.
 For example, provisioning a child and canceling it can both pass validation
 before either commits. The losing entry applies as a no-op. For an initial
@@ -919,6 +946,27 @@ encounter the lock during ordered apply. In the latter case, splitting
 and retrying the original requests under their own deadlines requires the
 matching command result to certify that no primary row changed. The queue
 never resubmits a possibly effective write on the strength of an error.
+
+A stalled changefeed can fill the retained history budget. Waiting at the
+head of the log would also block the consumer acknowledgments that release
+space. For an ordinary document batch the [storage owner](../../pkg/antfly/src/data/statement_entry.zig)
+aborts the row transaction and durably records the refusal at that position.
+An identified write also retains its rejection under the original request
+identity. Before either engine reports completion, the projection discards
+its root proof and replaces any speculative split delta at the same index
+with an empty barrier. A split can stream only through completed apply.
+
+For grouped QuePaxa writes the durable result carries evidence that the
+entire command had no row effects. A matching capacity refusal completes
+all waiting requests with backpressure. This keeps consumer acknowledgments
+from waiting behind another proposal for each row. A missing witness after
+submission leaves the grouped outcome unknown.
+
+After a definite `429 table_backpressured` rejection, a client can retry
+with a fresh identity. If an earlier attempt lost its reply, recover that
+outcome first. Later throttling does not prove that earlier attempt failed.
+Failure to persist the refusal stalls apply. A committed participant
+decision cannot be rejected to free history space.
 
 Cancellation can arrive during the last application step. The
 [peer](../../pkg/antfly/src/quepaxa/peer.zig) checks the durable cursor
@@ -1470,6 +1518,18 @@ use that policy through the shared dispatcher.
 | [Ordinary SQL](../../pkg/antfly/src/api/sql/catalog/ordinary_catalog.zig) | Database and schema comments use ordinary mutations. Table and column descriptions use relation commands. Views and security labels carry their typed payloads. Collation create, rename and drop go through preparation and durable admission. |
 | [SQL lifecycle](../../pkg/antfly/src/api/sql/catalog/catalog.zig) | Coordinated database retirement owns SQL DROP DATABASE. The ordinary REST restricted drop has a separate content and owner check. |
 | [Replication DDL](../../pkg/antfly/src/api/sql/catalog/replication_ddl.zig) | Publication DDL carries its own envelope. Subscription create, alter and drop use prepared commands. |
+
+[Security labels](../../pkg/antfly/src/system_catalog/security_labels.zig)
+use envelope revision 13. Admission checks both the revision and the
+payload before selecting a decoder. Ordinary labels require version 233.
+An SELinux approval or authority update requires version 388. Unknown
+envelopes still require the current decoder.
+
+A [journaled SQL mutation](../../pkg/antfly/src/api/sql/recovery/catalog_recovery.zig)
+can report an upgrade requirement immediately when the catalog proves that
+it rejected the request before submission. A bare HTTP 426 does not prove
+that. After possible submission, the gateway checks the original receipt
+and returns a recovery token if the outcome remains uncertain.
 
 [Managed table reads](../../pkg/antfly/src/system_catalog/replicated_reads.zig)
 share administrative authorization and projection for point routes, range

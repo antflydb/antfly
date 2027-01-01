@@ -403,14 +403,53 @@ def test_stateless_commit_requires_the_precise_abort_or_unknown_response():
     response.status_code = 409
     response.json = lambda: {
         "status": "aborted",
-        "conflict": {"table": "users", "key": "account"},
+        "conflict": {
+            "table": "users",
+            "key": "account",
+            "kind": "version_conflict",
+            "participant": {"phase": "prepare"},
+        },
     }
     with pytest.raises(AssertionError):
         assert_stateless_commit_outcome(response, conflict=None)
     with pytest.raises(AssertionError):
         assert_stateless_commit_outcome(response, conflict=("users", "other"))
     assert_stateless_commit_outcome(response, conflict=("users", "account"))
+    result = response.json()
+    response.json = lambda: result
+    result["conflict"]["kind"] = "intent_conflict"
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=("users", "account"))
+    result["conflict"]["kind"] = "version_conflict"
+    result["conflict"]["participant"]["phase"] = "begin"
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=("users", "account"))
     assert recorded == ["stateless_outcome_unknown", "stateless_aborted"]
+
+
+def test_decoder_rejection_evidence_excludes_pending_or_unrelated_responses():
+    recorded = []
+    result = {
+        "code": "53300",
+        "retryable": True,
+        "transaction_status": "idle",
+        "message": "No schema change was admitted.",
+    }
+    response = SimpleNamespace(
+        status_code=503, json=lambda: result, _record_gateway_outcome=recorded.append
+    )
+    assert_catalog_outcome(response, "ddl_decoder_unavailable")
+    for invalid in (
+        {"code": "55P03"},
+        {"message": "Unrelated failure"},
+        {"transaction_status": "aborted"},
+        {"retryable": False},
+        {"catalog_receipt": {"state": "unknown"}},
+    ):
+        response.json = lambda invalid=invalid: result | invalid
+        with pytest.raises(AssertionError):
+            assert_catalog_outcome(response, "ddl_decoder_unavailable")
+    assert recorded == ["ddl_decoder_unavailable"]
 
 
 def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():

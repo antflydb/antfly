@@ -95,6 +95,7 @@ _LABEL_REPLY = (
     _DISCOVERY
     + "test_schema_label_recovers_lost_reply_on_cold_metadata_quorum[label_reply-{engine}]"
 )
+_LABEL_REFUSAL = _DISCOVERY + "test_label_decoder_refusal_requires_owner_proof"
 _OCC_ABORT = (
     "test_transactions.py::test_replicated_stale_occ_recovers_lost_abort_and_status"
 )
@@ -109,6 +110,16 @@ _BATCH = f"POST {_TABLE}/batch"
 # the outcome the test explicitly asserted on its own gateway response.
 GATEWAY_OUTCOMES = {
     _LABEL_REPLY: ("POST /db/v1/sql", 409, "ddl_outcome_unknown"),
+    _LABEL_REFUSAL + "[denied-{engine}]": (
+        "POST /db/v1/sql",
+        503,
+        "ddl_decoder_unavailable",
+    ),
+    _LABEL_REFUSAL + "[unproven-{engine}]": (
+        "POST /db/v1/sql",
+        409,
+        "ddl_outcome_unknown",
+    ),
     _OCC_ABORT + "[lost-abort-status-{engine}]": (_COMMIT, 409, "stateless_aborted"),
     _OCC_ABORT + "[lost-abort-all-status-{engine}]": (
         _COMMIT,
@@ -401,6 +412,8 @@ RECOVERY_ROLES = {
     _CREATE_REPLY + "[create_unconfirmed-{engine}]": {"data": (f"GET {_TABLE}",)},
     _SCHEMA_REPLY: {"data": (f"GET {_TABLE}",)},
     _LABEL_REPLY: {"data": ("POST /db/v1/sql", "POST /db/v1/sql/operations/status")},
+    _LABEL_REFUSAL + "[denied-{engine}]": {"data": ("POST /db/v1/sql",)},
+    _LABEL_REFUSAL + "[unproven-{engine}]": {"data": ("POST /db/v1/sql",)},
     _DROP_REPLY: {"data": (f"POST {_TABLE}", f"GET {_TABLE}")},
     _MANAGED_HANDOFF: {
         "metadata": (

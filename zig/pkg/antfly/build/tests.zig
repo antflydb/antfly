@@ -1409,6 +1409,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     ordinary_catalog_audit.addFileArg2(b.path("tools/audit_test_selection.py"), .{ .make_absolute = true });
     for ([_][]const u8{
         "SQL catalog ordinary scoped evolution observes lost replies without replaying mutations",
+        "SQL catalog ordinary decoder rejection requires a submission witness",
         "SQL catalog ordinary connectionless database creation returns a recoverable receipt",
         "SQL catalog ordinary typed table unknown admission recovers after cold reopen and executor fencing",
         "SQL catalog ordinary recovery rejects label substitution and current authorization revocation",
@@ -3797,6 +3798,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx antfly reads preserve availability and terminal failures",
         "typed routed batch preserves forwarding cancellation and identity conflicts",
         "db graph search filters result nodes and hidden traversal intermediates",
+        "internal transaction prepare preserves the version conflict without proving non-admission",
+        "internal transaction prepare requires unambiguous conflict and non-admission evidence",
         "internal transaction HTTP responses prove not-proposed only before decision",
         "internal transaction ingress establishes and validates pre-decision deadline",
         "retained read ingress translates transport deadlines into the native owner clock",

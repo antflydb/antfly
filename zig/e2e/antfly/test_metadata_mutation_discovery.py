@@ -46,6 +46,8 @@ DDL_REPLY_TARGETS = {
     "role_reply": "authorization",
     "type_reply": "type",
     "label_reply": "catalog",
+    "label_denied": "catalog",
+    "label_unproven": "catalog",
     "routine_reply": "routine",
     "cast_reply": "cast",
 }
@@ -139,6 +141,7 @@ def metadata_transport_fault(monkeypatch, request):
     elif mode == "prepared_abort_unconfirmed":
         withheld_outcome = "sql_prepared_outcome"
     committed_reply = []
+    refused_labels = []
     decoder_prepared = threading.Event()
     handoff_operation = None
     exact_outcome = threading.Event()
@@ -262,6 +265,26 @@ def metadata_transport_fault(monkeypatch, request):
             if drop_ddl and "sql_sequence_prepare" in call:
                 decoder_prepared.set()
             ddl = call.get(f"sql_{ddl_target}_mutate", {}) if drop_ddl else {}
+            if mode in ("label_denied", "label_unproven") and enabled.is_set():
+                if "sql_catalog_outcome" in call:
+                    exact_outcome.set()
+                if ddl.get("sql_security_label"):
+                    # An upgrade response can also come from a proxy after
+                    # forwarding the POST. Only an owner proof rules that out.
+                    with fault_lock:
+                        refused_labels.append(ddl["mutation"]["name"])
+                    observed.set()
+                    refusal = b"TableTopologyProtocolUpgradeRequired"
+                    self.send_response(426)
+                    if mode == "label_denied":
+                        self.send_header(
+                            "X-Antfly-Raft-Mutation-Outcome", "not-proposed-v1"
+                        )
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(refusal)))
+                    self.end_headers()
+                    self.wfile.write(refusal)
+                    return
             mutation = call.get("sql_prepared_mutate", {})
             operation = mutation.get("operation", {})
             advance = operation.get("advance", {})
@@ -465,7 +488,10 @@ def metadata_transport_fault(monkeypatch, request):
         command_with_metadata_proxy,
     )
     try:
-        yield enabled, observed, exact_outcome, committed_reply
+        if mode in ("label_denied", "label_unproven"):
+            yield enabled, observed, exact_outcome, refused_labels
+        else:
+            yield enabled, observed, exact_outcome, committed_reply
     finally:
         stopped.set()
         for proxy in proxies:
@@ -1156,6 +1182,43 @@ def test_journaled_ddl_recovers_lost_reply_on_cold_metadata_quorum(
     _recover_cold_catalog_reply(
         three_by_three_backup_cluster, metadata_transport_fault, kind, template
     )
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize(
+    "metadata_transport_fault,proven",
+    [
+        pytest.param("label_denied", True, id="denied"),
+        pytest.param("label_unproven", False, id="unproven"),
+    ],
+    indirect=["metadata_transport_fault"],
+)
+def test_label_decoder_refusal_requires_owner_proof(
+    metadata_transport_fault, proven, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    enabled, refused, observed, attempts = metadata_transport_fault
+    writer = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        execute_distributed_sql(cluster, session, writer, "CREATE SCHEMA label_gate")
+        enabled.set()
+        response = session.post(
+            writer + "/sql",
+            json={
+                "statement": "SECURITY LABEL FOR antfly ON SCHEMA label_gate IS 'internal'"
+            },
+            timeout=30,
+            allow_redirects=False,
+        )
+        assert refused.is_set() and attempts == ["label_gate"], attempts
+        if proven:
+            assert_catalog_outcome(response, "ddl_decoder_unavailable")
+            assert not observed.is_set()
+        else:
+            pending = assert_unknown_ddl(response)["catalog_receipt"]
+            assert pending["name"] == "label_gate" and pending["operation"] == "alter"
+            assert observed.is_set()
 
 
 @backups._replication_backends(auth_enabled=True)

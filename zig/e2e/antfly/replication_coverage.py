@@ -66,6 +66,13 @@ def assert_catalog_outcome(response, expected):
         assert response.status_code == 503, response.status_code
         assert response.text.strip() == expected, response.text
         assert "X-Antfly-Raft-Mutation-Outcome" not in response.headers
+    elif expected == "ddl_decoder_unavailable":
+        assert response.status_code == 503, response.status_code
+        result = response.json()
+        assert result["code"] == "53300" and result["retryable"] is True
+        assert result["transaction_status"] == "idle"
+        assert "No schema change was admitted." in result["message"]
+        assert result.get("catalog_receipt") is None
     elif expected == "unknown-v1":
         assert response.status_code == 409, response.text
         assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == expected
@@ -106,7 +113,10 @@ def assert_stateless_commit_outcome(response, *, conflict):
         assert response.status_code == 409, response.status_code
         result = response.json()
         assert result["status"] == "aborted"
-        assert (result["conflict"]["table"], result["conflict"]["key"]) == conflict
+        detail = result["conflict"]
+        assert (detail["table"], detail["key"]) == conflict
+        assert detail["kind"] == "version_conflict"
+        assert detail["participant"]["phase"] == "prepare"
         _record_gateway_outcome(response, "stateless_aborted")
 
 

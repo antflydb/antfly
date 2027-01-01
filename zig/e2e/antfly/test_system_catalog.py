@@ -2483,17 +2483,30 @@ def test_distributed_sql_security_labels_survive_cold_majority(
                         return resource
             return None
 
-        created = sql(f"CREATE SCHEMA {name}", "CREATE SCHEMA", name, "create")
+        # Schema creation and rename use the ordinary namespace route.
+        # Only the journaled label operation has a recovery token.
+        created = _execute_distributed_sql(
+            cluster, session, origin, f"CREATE SCHEMA {name}"
+        )
+        assert created["command_tag"] == "CREATE SCHEMA", created
+        initial = wait_until(lambda: schema_record(range(3), name), timeout_s=30)
+        assert initial, cluster.debug_logs()
+        schema_id = str(initial["id"])
         applied = sql(
             f"SECURITY LABEL FOR antfly ON SCHEMA {name} IS 'internal'",
             "SECURITY LABEL",
             name,
             "alter",
         )
-        moved = sql(
-            f"ALTER SCHEMA {name} RENAME TO {renamed}", "ALTER SCHEMA", name, "rename"
+        assert str(applied["object_id"]) == schema_id
+        moved = _execute_distributed_sql(
+            cluster, session, origin, f"ALTER SCHEMA {name} RENAME TO {renamed}"
         )
-        assert created["object_id"] == applied["object_id"] == moved["object_id"]
+        assert moved["command_tag"] == "ALTER SCHEMA", moved
+        renamed_record = wait_until(
+            lambda: schema_record(range(3), renamed), timeout_s=30
+        )
+        assert renamed_record and str(renamed_record["id"]) == schema_id
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         origin = cluster.data_api_urls[survivors[0]]
         recovered = _committed_sql_catalog_receipt(
