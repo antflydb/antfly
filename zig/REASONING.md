@@ -778,7 +778,7 @@ although the generator was reachable and never received those requests. A
 saturated server therefore tells clients not to retry a request that is safe
 to retry.
 
-### Changes after the rerun, not yet measured
+### Changes after the rerun
 
 Both address the rerun's one systematic error, a correct retrieval followed by
 a wrong derivation in the model.
@@ -810,6 +810,36 @@ Limits: 20 questions; a stand-in model reached through subagents instead of a
 pinned API model, with no control over sampling; gold paragraphs are 39% of the
 corpus, far denser than a real one; strict F1 penalizes date and number
 formats in every arm.
+
+### Third run with those changes, 2027-01-01
+
+Same 20 questions, arms and stand-in model, on a build that also carries the
+generation queueing from PR 2355. All 60 sessions finished without a restart.
+
+| Arm | Correct | Strict F1 | Abstain | Wrong | Proven | Proven, wrong | Model calls |
+|---|---|---|---|---|---|---|---|
+| retrieval | 17 | 0.57 | 1 | 2 | n/a | n/a | 8.1 |
+| reason, catalog | 17 | 0.72 | 1 | 2 | 19 | 2 | 4.9 |
+| reason, search | 18 | 0.72 | 1 | 1 | 18 | 1 | 10.2 |
+
+- The answer statement used a function or arithmetic in 14 of 19 proven catalog
+  runs and 13 of 18 proven search runs. Catalog strict F1 rose from 0.57 to
+  0.72, mostly because answers now restate a returned value instead of a
+  sentence around it. Correct counts moved by at most one question per arm,
+  which is inside run-to-run noise at this size.
+- `answer_in_bindings` was true for 20 proven runs (18 correct) and false for
+  17 (16 correct). False marked the runs whose last step the query language
+  cannot express (character codes, binary, sorting letters, date arithmetic
+  across formats), as intended, but it did not predict wrong answers here.
+  Both wrong answers with a true flag returned a computed value that answered
+  a misread question, which a containment check cannot catch.
+- The same two questions stayed wrong in every arm that answered them (gold 11
+  and gold 19), so the remaining errors are in reading the question, not in
+  retrieval or derivation.
+- Concurrency: with PR 2355, 32 concurrent agent requests against a slow
+  generator all succeeded (14 before). About 50 open sessions exceeded
+  admission and the excess was rejected at once with HTTP 429 `query capacity
+  exhausted`, before any model call, so no session was left half-run.
 
 ## Non-Goals
 
