@@ -1075,6 +1075,10 @@ not implement that engine feature.
 
 ## Grow the qualified table without repeating sample OCR
 
+See [ingestion throughput](benchmarks/ingestion-throughput.md) for five-minute
+completion checks, bounded handoff, pinned reader overlap, the footer recovery
+benchmark and optional parallel archive downloads with `--range-streams`.
+
 Keep the sample's table, state directory, sealed publication, document IDs,
 immutable GCS generations, page-window size, reader and index configuration.
 Raw staging never calls Antfly. Do not recreate the sample table or replace a
