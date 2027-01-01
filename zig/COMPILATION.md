@@ -144,9 +144,10 @@ Sampled serial spans were 313 → 387 s and 320 → 369 s respectively.
 The unchanged serverless unit took 95 → 119 s on the two runners, so the
 wall-time comparison includes host differences.
 
-Collect timing separately with `scripts/collect_zig_time_report.py`. It
-sets `ANTFLY_ZIG_TIME_REPORT=1` on the instrumented subprocess because
-Zig 0.17 does not forward the Maker flag to the build configurer.
+Collect timing separately with `scripts/collect_zig_time_report.py`. Pass
+`-Dprofile-compiler-time=true` to the bounded build in this run, as the
+workflow does. Zig 0.17 can reuse the normal build graph when only the
+Maker flag `--time-report` changes.
 Per-declaration timing increases RSS. Timed builds use separate observations
 where available and never supply the ordinary compiler peaks.
 

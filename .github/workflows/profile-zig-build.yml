@@ -155,7 +155,8 @@ jobs:
             fi
             cat /proc/meminfo
             cat /proc/self/cgroup
-            zig env
+            # Zig seeks to offset zero on regular files. Preserve the profile header.
+            zig env | cat
           } > .benchmark-results/compile-costs/profile.txt
       - name: Measure selected build without changing concurrency
         env:
@@ -286,7 +287,7 @@ jobs:
           steps=("$BUILD_STEP")
           if [ "$BUILD_STEP" = products ]; then steps=(antfly capi runtime-archives); fi
           if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
-            steps=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel -Dlocal-inference=false -j1)
+            steps=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel -Dlocal-inference=false -Dprofile-compiler-time=true -j1)
             if [ "$BUILD_STEP" = remote-units-staged ]; then steps+=(-Dstage-remote-debug=true); fi
           fi
           args=(build "${steps[@]}" "-Dtarget=$BUILD_TARGET" -Dcpu=baseline "-Doptimize=$BUILD_OPTIMIZE" "-Dstrip=$BUILD_STRIP" "-Dshared-pdf-templates=$SHARED_PDF_TEMPLATES" "-Dshared-pdf-sessions=$SHARED_PDF_SESSIONS" "-Dshared-image-operations=$SHARED_IMAGE_OPERATIONS" "-Dshared-lake-execution=$SHARED_LAKE_EXECUTION" -Dmetal=false -Dcuda=false -Dsystem-blas=false)

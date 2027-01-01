@@ -1560,7 +1560,10 @@ pub fn create(b: *std.Build) ?Artifacts {
             }
         }
     }
-    if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly);
+    // Maker can reuse the normal configuration when only --time-report changes.
+    // Key the higher diagnostic reservations into the build graph explicitly.
+    const timed = b.option(bool, "profile-compiler-time", "Reserve memory for --time-report instrumentation") orelse b.graph.time_report;
+    if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly, timed);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }

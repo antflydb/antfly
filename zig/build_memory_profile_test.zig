@@ -121,6 +121,8 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.darwin_debug, "antfly-storage-kernel-bc", .debug, 6_684_786_688);
     try expectReservation(.darwin_debug, "antfly-runtime-api_kernel-codegen", .debug, 8_252_112_896);
     try expectReservation(.darwin_debug, "antfly-storage-kernel-codegen", .debug, 8_414_674_944);
+    try std.testing.expectEqual(@as(u64, 10_219_413_504), Remote.linux_debug.compilerReservation("antfly-runtime-api_kernel-bc", .debug, true).?);
+    try std.testing.expectEqual(@as(u64, 10_836_792_320), Remote.linux_debug.compilerReservation("antfly-storage-kernel-bc", .debug, true).?);
     try std.testing.expect(Remote.darwin_debug.compilerReservation("antfly-runtime-api_kernel-bc", .debug, true).? > Remote.darwin_debug.reservation("antfly-runtime-api_kernel-bc", .debug).?);
     try std.testing.expect(Remote.darwin_fast.reservation("antfly-runtime-api_kernel-bc", .fast) == null);
     try expectReservation(.darwin_debug, "antfly-storage-engine", .debug, 11_000_000_000);
@@ -142,7 +144,7 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.linux_debug, "antfly-runtime-api_kernel-bc", .debug, 6_038_634_496);
     try expectReservation(.linux_debug, "antfly-storage-kernel-bc", .debug, 7_393_394_688);
     try expectReservation(.linux_debug, "antfly-runtime-api_kernel-codegen", .debug, 7_474_970_624);
-    try expectReservation(.linux_debug, "antfly-storage-kernel-codegen", .debug, 7_991_926_784);
+    try expectReservation(.linux_debug, "antfly-storage-kernel-codegen", .debug, 7_994_195_968);
     try expectReservation(.linux_debug, "antfly-runtime-local_query", .debug, 187_000_000);
     try expectReservation(.linux_debug, "antfly-runtime-cli", .debug, 3_000_000_000);
     try expectReservation(.linux_debug, "antfly-storage-kernel", .debug, 13_000_000_000);
