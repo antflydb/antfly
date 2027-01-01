@@ -274,6 +274,7 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort keeps graph model inputs on the pinned text page"
         "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback"
         "standalone shared public HA table backup and restore stage a pinned portable copy before publication"
+        "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation"
         "semantic query planning reuses equivalent embeddings across tables and isolates principals"
         "retrieval agent revocation while a sink blocks stops further events"
         "retrieval agent revocation stops remote query, tree and web tools before handoff"

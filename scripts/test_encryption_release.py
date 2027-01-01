@@ -179,6 +179,7 @@ def test_release_requires_pinned_import_and_split_payload_recovery():
     checks = _engine_results()
     for name in (
         "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
+        "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation",
         "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
     ):
         assert name in migration.STORAGE_TESTS
@@ -187,6 +188,20 @@ def test_release_requires_pinned_import_and_split_payload_recovery():
             gate.engine_checks(
                 (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
             )
+
+
+def test_release_requires_distinct_bootstrap_and_active_ha_restore_results():
+    bootstrap = "standalone shared public HA table backup and restore stage a pinned portable copy before publication"
+    active = "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation"
+    checks = _engine_results()
+    complete = "".join(checks.values()) + "Build Summary: 1/1 steps succeeded\n"
+    assert gate.engine_checks(complete.splitlines())["engine_checks"] == sorted(checks)
+    for missing, other in ((active, bootstrap), (bootstrap, active)):
+        # Repeating one phase or skipping the other cannot prove both outcomes.
+        for replacement in (checks[other], checks[missing].replace("OK", "SKIP")):
+            invalid = complete.replace(checks[missing], replacement)
+            with pytest.raises(ValueError, match=missing):
+                gate.engine_checks(invalid.splitlines())
 
 
 def test_release_requires_isolated_embeddings_provider_revocation_and_close_budget():

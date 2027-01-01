@@ -104,6 +104,7 @@ STORAGE_TESTS = (
     "retained read client search cohort preserves idle close slices across lookup timeouts",
     "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
     "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
+    "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation",
     "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption",
     "schema validation publication retained query recipes bind exact primary text selection",
     "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",
