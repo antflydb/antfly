@@ -24732,9 +24732,8 @@ shapes are faster on the general Q4 matrix route. Concurrent dispatch is not
 part of the fix: the tiled projection now takes only the 1,536-input
 attention shapes, and its `ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4`
 trial, which opened A4B's 2,816-wide shapes to it by environment, is
-deleted with its report line (5948531694). A4B takes none of it by default.
-The trial's on/off A4B arm waits in the wolfspider job (see Not done): the
-2,560-wide shapes lost on E4B.
+deleted with its report line (5948531694). A4B takes none of it by default,
+and the trial gained nothing on A4B (below).
 
 ### Result (E2B and E4B, stinkbug, served, against llama.cpp 1.2.0)
 
@@ -24759,23 +24758,62 @@ this is not comparable with llama-server's 3.7 and 5.7 GB. Both paths are
 planned. E4B decode after 3,473 tokens stays 0.1 ms behind llama.cpp, as
 before.
 
+### A4B (stinkbug, served, resident, against llama.cpp 1.2.0)
+
+The A4B GGUF now lives on stinkbug. Every arm's log shows
+`gemma4_a4b_runtime: mode=resident`. Arms were interleaved as base,
+unfenced concurrent, fenced concurrent, trial, grid, llama.cpp, then the
+same in reverse. Each value is the mean of the two rounds' medians (ms):
+
+| row | base | fenced concurrent | trial on | grid | llama.cpp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| first token, 194 / 197 tokens | 204.4 | 201.3 | 205.0 | 205.1 | 204.85 |
+| first token, 797 / 800 tokens | 592.5 | 589.6 | 592.6 | 594.6 | 653.6 |
+| first token, 3,477 / 3,480 tokens | 2,660 | 2,652 | 2,661 | 2,665 | 2,746 |
+| decode after 194 | 10.05 | 9.88 | 10.19 | 10.23 | 9.83 |
+| decode after 797 | 10.32 | 10.17 | 10.35 | 10.51 | 10.06 |
+| decode after 3,477 | 10.74 | 10.78 | 11.08 | 11.05 | 10.48 |
+
+On A4B, unlike dense Gemma, the concurrent encoder gains: 1.5% on the
+short first token and 1.5 to 1.7% on decode after 194 and 797 tokens, with
+the same 65-token texts as base. Its frames carry independent branches: the
+shared FFN beside the router and routed experts. Without the fence, the
+194- and 797-token texts changed between repetitions, so undeclared
+dispatches do race there. The concurrent encoder is now the default for a
+runtime whose routed experts are resident. The key is the runtime's
+resident-experts mark, not the model. Dispatches that declared no accesses
+are fenced: the first dispatch after a declaration runs where the range
+tracker places it, and any other dispatch waits for all earlier work, as
+does the dispatch after it. A test checks that no undeclared dispatch runs
+unfenced, including under barrier suppression (8dba781790). Streamed A4B
+and dense models keep the serial encoder.
+
+The `PREFILL_PACKED_DENSE_Q4` trial gained nothing on any row and is
+deleted.
+
+The one-dimensional prefill attention grid (d0165e479e) keeps the same ids.
+It costs 0.7 to 5 ms up to 3,477 tokens (0.1 to 0.35%), and at depth it
+gains (32,227 tokens here, 16-token ids the same):
+
+| 32,227 / 32,230 tokens | base | grid | llama.cpp |
+| --- | ---: | ---: | ---: |
+| first token | 33,624 | 33,059 | 35,015 |
+
+That is 1.7% at 32k, and the attention share, with the grid's gain, grows
+with depth. It is brought in (d1b0fb5cc8).
+
+The 194-token first token with the explicit-backend host fix is 204.4 ms
+against llama.cpp's 204.85 (level, as expected). With the concurrent
+encoder it is 201.3.
+
 ### Not done
 
-- A4B rows (decode with concurrent dispatch, the one-dimensional prefill
-  attention grid at 3,477 and 31,932 tokens, the 194-token first token with
-  the host fix): A4B runs only on wolfspider. Through this session its GPU
-  read 100% device utilization with none of our processes running, and
-  18 GB wired left 4 to 10 GB free, under the 18.4 GB resident model. The
-  measurement job (serial, unfenced and fenced concurrent, grid, llama.cpp,
-  plus an encoder-timing attribution arm) waits on an idle GPU and 24 GB
-  free, and did not start. The grid commit (d0165e479e) is not brought in.
-- A4B decode: given the E2B/E4B result (a dependency chain in which 99.5%
-  of declared calls barrier, and the barriers cost more than the
-  overlap), concurrent dispatch is not expected to close A4B's 4 to 6%.
-  The next step is per-kernel attribution against llama.cpp (experts,
-  router, attention) once wolfspider is free.
-- The fence and regime-gated concurrency are not committed (no gain
-  anywhere). In the measured patch, the dispatch helpers call a fence
-  that consumes a one-dispatch token granted by
-  `prepare_planned_compute_accesses`; anything else takes a global barrier
-  before it and leaves one pending for the next dispatch.
+- A4B decode after 797 and 3,477 tokens stays 1 to 3% behind llama.cpp
+  (10.17 against 10.06, 10.78 against 10.48). Per-kernel attribution
+  against llama.cpp (experts, router, attention) is not done. The encoder
+  timing run gives frame totals only (11.3 ms a decode frame with timing
+  on, 32 encoders).
+- The table's A4B concurrent arm is the measurement patch's
+  `ANTFLY_BENCH_CONCURRENT=1` on the fence build. The head's default run
+  (resident-experts mark, grid included) against base and llama.cpp
+  follows below if measured.
