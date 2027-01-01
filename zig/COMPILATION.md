@@ -399,6 +399,14 @@ for HTTP, restore, query, mutation, SQL and serverless ownership. Check the
 stripped Debug graph and embedded link with
 `python3 tools/check_query_owner_cache.py --operations --report .zig-cache/operations.json`.
 
+The API and storage kernels use `lib/raft/src/contracts.zig`. Import the
+same record definitions from the full Raft engine and keep private consensus
+code in the distributed owner. The cache probe rebuilds Raft tests as a
+positive control when the engine changes. For restore planning, SQL trigger
+preparation borrows `api/restore_source_table.zig` and the standalone tests
+reach the worker fixture through the API test driver. Editing the planner
+should leave storage and serverless cached.
+
 | Unit | Owns | Must not own |
 |---|---|---|
 | Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |

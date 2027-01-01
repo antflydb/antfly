@@ -47,6 +47,44 @@ compiler work, had no peak benefit and did not isolate the actual file
 checks. Discarded before spending Linux or deployment qualification runs on
 it. No production ABI, persisted state, cancellation or publication change.
 
+## Restore target validation
+
+The stripped Debug API and storage archives each emitted 75,040 bytes for
+`metadata.restore_staging.Plan.validateShape`. The method also validates
+schema transitions, trigger handoffs, generations and source proofs. Passing
+the private plan and allocator across archives would couple their layouts.
+Moving validations ahead of other checks can change which error is returned.
+
+To estimate potential savings, a private compile-only probe replaced the
+entire method with an unresolved external call. The API archive lost 142,544
+bytes, including 102,448 bytes of machine code (0.075% of its text). This
+includes unreachable helpers and changes to inferred errors. It omits the
+cost of a safe adapter. The probe was never linked or used to restore data.
+
+A second experiment isolated just the table identity checks. Two synthetic
+callers projected the source, destination, replaced ID and borrowed name
+into bounded arrays for one call per cohort. No heap allocation or per-row
+callback was needed. The screening harness used about 2 KiB per input
+record to model a wide target. It checked valid inputs and rejected name,
+ID, source, replacement and skipped-table conflicts for counts up to 128.
+
+| Darwin arm64, stripped | 1 table | 8 tables | 32 tables | 128 tables | Combined archive bytes | Linked bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Debug | 1.51× | 0.38× | 0.31× | 0.25× | 1,438,280 → 2,155,096 | 1,978,824 → 2,471,448 |
+| ReleaseFast | ~1.5× | 0.81× | 0.80× | 0.76× | 3,976 → 4,392 | 207,416 → 207,464 |
+
+Ratios are median elapsed time with the provider divided by direct time
+over 25 alternating pairs. Both callers ran in each pair. Single-table
+Debug rose from 134 to 203 ns. ReleaseFast measured just 2 to 3 ns at
+whole-nanosecond resolution. The small executables include their own
+runtime support, so their size changes cannot predict server link size.
+
+A 15-pair follow-up iterated the original inputs by pointer in each caller.
+Debug elapsed ratios ranged from 0.11 to 0.29. ReleaseFast ratios ranged
+from 0.95 to 1.04 with no consistent benefit. Neither prototype changes
+production validation. Both stopped at screening, before full restore or
+Linux throughput qualification.
+
 ## Other candidates
 
 * **Query.** `antfly/src/storage/local_query_dispatch.zig` already passes one
@@ -100,7 +138,7 @@ embedded link separately. The normal query-only probe remains available by
 omitting `--operations`. The profile workflow's `operation-cache` selection
 uses the Linux x86_64 baseline.
 
-| Darwin arm64, stripped Debug, one job | Control (s) | Source selection (s) | Repeat with planner checks (s) | Rebuilt units after selection |
+| Earlier Darwin arm64 runs, stripped Debug, one job | Control (s) | Source selection (s) | Repeat with planner checks (s) | Rebuilt units after selection |
 |---|---:|---:|---:|---|
 | Initial | 323 | 335 | 329 | All |
 | Warm | 26 | 24 | 24 | None |
@@ -121,3 +159,49 @@ The five compared Darwin archives retained identical Mach-O machine code
 sections on the repeat. Archive size differences were −80 bytes for API,
 +72 for storage, −64 for serverless and zero for the embedded engine and
 local query dispatcher. No full server link was needed.
+
+## Isolating Raft and HTTP restore planning
+
+API and storage require proposal admission, read states and operator status.
+The Raft contract root now exposes the same types as the consensus engine.
+The distributed unit still compiles the full engine. A type identity test
+checks both views in the same compilation. The matrix includes the Raft
+library tests to prove a consensus edit reached the compiler.
+
+Two other edges pulled the HTTP restore planner into storage and serverless.
+SQL trigger preparation only consumes the borrowed source table. The
+standalone tests use the existing HTTP test driver to reach the worker
+fixture. Neither change moves a restore decision or adds an ABI. An edit to
+the shared source table can still invalidate its consumers.
+
+| Darwin arm64, stripped Debug, one job | Wall seconds | Child CPU seconds | Rebuilt units | Embedded link |
+|---|---:|---:|---|---|
+| Initial | 344 | 343 | All | Linked |
+| Warm | 34 | 23 | None | Cached |
+| HTTP handler | 112 | 101 | API | Cached |
+| Raft core | 37 | 26 | Raft tests | Cached |
+| HTTP restore planner | 104 | 104 | API | Cached |
+| Private Lite staging | 205 | 180 | Storage and embedded | Relinked |
+
+The previous Raft edit took 188 seconds. The repeat includes a new positive
+control and the host was shared. Each of the six phases passed all 103
+steps. The five production archives retained identical Mach-O text section
+digests relative to the previous selection. The API archive grew by eight
+bytes. The other four had unchanged sizes.
+
+For a matched planner comparison, build just API, storage and serverless
+from 216a886a59 and d69af70f12 in fresh overlays, repeat warm, then append
+a comment to `api/restore_staging_driver.zig`. Both runs used the same
+compiler and flags as the Darwin matrix. Each passed 46 steps per phase.
+The initial API machine code also matched after the edit.
+
+| Three-unit phase | Wall seconds | User + system seconds | Maximum process RSS, GiB |
+|---|---:|---:|---:|
+| Initial | 225 → 212 | 236 → 228 | 10.50 → 10.49 |
+| Warm | 23 → 21 | 23 → 21 | 1.16 → 1.16 |
+| Planner edit | 204 → 96 | 204 → 98 | 9.40 → 9.15 |
+
+The edit rebuilt all three units before the change and only API afterward.
+The peak is the maximum reported by Darwin time for the serial command.
+The small cold and peak differences are single observations on a shared
+machine. No scheduler budget changes are based on them.
