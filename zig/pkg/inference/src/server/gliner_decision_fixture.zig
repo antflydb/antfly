@@ -78,6 +78,7 @@ pub fn comparisonValue(a: std.mem.Allocator, response: std.json.Value) !std.json
 }
 
 test "GLiNER captured decisions translate to the public contract and retain reference labels" {
+    try built_architectures.skipUnless(.gliner);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -106,6 +107,7 @@ test "GLiNER captured decisions translate to the public contract and retain refe
 }
 
 test "GLiNER captured private decisions validate diagnostics and preserve exact learned fields" {
+    try built_architectures.skipUnless(.gliner);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -137,6 +139,7 @@ test "GLiNER captured private decisions validate diagnostics and preserve exact 
 }
 
 test "GLiNER captured decision confidence metadata rejects malformed private and public forms" {
+    try built_architectures.skipUnless(.gliner);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -176,3 +179,5 @@ test "GLiNER captured decision confidence metadata rejects malformed private and
     , .{});
     try std.testing.expectError(error.InvalidDecideOutput, comparisonValue(a, wrong_public_method));
 }
+
+const built_architectures = @import("../architectures/built.zig");

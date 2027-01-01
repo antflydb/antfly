@@ -24,8 +24,6 @@ const gpt_arch = @import("../architectures/gpt.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const generation = @import("../pipelines/generation.zig");
 const runtime = @import("../runtime/root.zig");
-const gemma3_mm = @import("../pipelines/gemma3_multimodal.zig");
-const gemma3_vision = @import("../architectures/gemma3_vision.zig");
 const model_manager_mod = @import("../server/model_manager.zig");
 const c_file = @import("../util/c_file.zig");
 const quant_codec = @import("../gguf/quant_codec.zig");
@@ -2887,5 +2885,5 @@ fn configureBackendPreference(session_manager: *backends.SessionManager, choice:
 }
 
 fn printUsage() void {
-    print("usage: antfly inference compare <native-model-dir> <reference-model-dir> <prompt> [--image path] [--runtime-parity] [--sequential] [--quality-eval] [--prompt-file PATH] [--max-prompts N] [--json-out PATH] [--weight-binding-audit] [--binding-audit-layer-limit N] [--activation-trace] [--activation-trace-all-rows] [--activation-trace-layer-limit N] [--activation-trace-layer N] [--activation-trace-row N] [--backend auto|native|cuda|metal] [--native-backend auto|native|cuda|metal] [--reference-backend auto|native|cuda|metal] [--top-k N] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--no-chat-template] [--raw-prompt]\n", .{});
+    print("usage: antfly-inference-dev compare <native-model-dir> <reference-model-dir> <prompt> [--image path] [--runtime-parity] [--sequential] [--quality-eval] [--prompt-file PATH] [--max-prompts N] [--json-out PATH] [--weight-binding-audit] [--binding-audit-layer-limit N] [--activation-trace] [--activation-trace-all-rows] [--activation-trace-layer-limit N] [--activation-trace-layer N] [--activation-trace-row N] [--backend auto|native|cuda|metal] [--native-backend auto|native|cuda|metal] [--reference-backend auto|native|cuda|metal] [--top-k N] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--no-chat-template] [--raw-prompt]\n", .{});
 }

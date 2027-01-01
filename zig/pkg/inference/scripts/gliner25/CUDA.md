@@ -96,7 +96,7 @@ request pipeline. CUDA artifacts are generated with the repository-pinned CUDA
 zig/pkg/inference/scripts/regen-cuda-artifacts.sh --write --all
 ```
 
-Resident training additionally embeds a CUDA 12.8.93 activation, prefix-scan,
+Resident training additionally embeds a CUDA 13.0.88 activation, prefix-scan,
 reduction, gather-backward, binary-loss derivative and span-feature PTX module to match the pinned PyTorch 2.9.1+cu128 math. The CUDA driver loads it before weight
 upload; Python and NVRTC are not runtime dependencies. Its hash is bound into
 the training checkpoint identity. This module uses driver PTX compilation,
@@ -150,17 +150,17 @@ Portable exported weights do not acquire these resume restrictions. CPU/Metal de
 prefix graph. Component parity is tested against the pinned deterministic Python
 profile; this does not by itself qualify sustained training parity.
 
-Regeneration needs NVRTC 12.8.93 but no GPU:
+Regeneration needs NVRTC 13.0.88 (every checked-in PTX is built with CUDA 13.0) but no GPU:
 
 ```sh
 python3 zig/pkg/inference/scripts/regen-cuda-training-math.py --write \
-  --nvrtc /path/to/cuda-12.8/lib64/libnvrtc.so.12
+  --nvrtc /path/to/cuda-13.0/lib64/libnvrtc.so.13
 python3 zig/pkg/inference/scripts/regen-cuda-training-math.py --check \
-  --nvrtc /path/to/cuda-12.8/lib64/libnvrtc.so.12
+  --nvrtc /path/to/cuda-13.0/lib64/libnvrtc.so.13
 python3 zig/pkg/inference/scripts/test_regen_cuda_training_math.py
 ```
 
-`ANTFLY_CUDA128_NVRTC` can supply the compiler path instead. The checked-in
+`ANTFLY_CUDA_PTX_NVRTC` can supply the compiler path instead. The checked-in
 manifest binds the source, compiler/options and PTX bytes; the ordinary CI
 contract suite checks it without requiring NVRTC or a GPU. Regeneration
 verification remains a separate compiler-backed check.

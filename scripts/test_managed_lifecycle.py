@@ -2415,10 +2415,7 @@ def _sealed_import(db, receipt):
     db.finish_plaintext_migration.return_value = receipt
 
 
-@pytest.mark.parametrize("boundary", ["stage", "publish"])
-def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
-    secret = secrets.token_bytes(32)
-    cursor = tmp_path / "checkpoint"
+def _sealed_migration(tmp_path):
     db = Mock()
     table = db.protected_table.return_value
     plan = dict(
@@ -2446,11 +2443,19 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     table.file_inventory.return_value = dict(
         table_id=4, file_generations=[dict(role="active", presence="file")]
     )
+    table.policy.return_value = dict(policy=dict(table_id=4))
+    return db, plan
+
+
+@pytest.mark.parametrize("boundary", ["stage", "publish"])
+def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
+    secret = secrets.token_bytes(32)
+    cursor = tmp_path / "checkpoint"
+    db, plan = _sealed_migration(tmp_path)
 
     def step():
         return advance(db, plan, cursor, operator_secret=secret)
 
-    table.policy.return_value = dict(policy=dict(table_id=4))
     preflight = db.protected_table
     if boundary == "publish":
         assert step()["phase"] == "staged"
@@ -9077,6 +9082,80 @@ def test_fleet_invalid_timeout_never_admits_an_intent(tmp_path, seconds):
     with pytest.raises(ValueError, match="invalid lifecycle timeout"):
         call("--timeout-seconds", seconds)
     assert not list(state.iterdir())
+
+
+@pytest.fixture
+def migration_limits():
+    return {
+        "max_rows": 4,
+        "max_bytes": 1 << 20,
+        "memory_bytes": 4 << 20,
+        "concurrency": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("parent", "member"), [(110.0, 103.5), (103.5, 110.0), (103.5, None)]
+)
+def test_migration_native_calls_keep_earliest_deadline(
+    tmp_path, lifecycle_clock, migration_limits, parent, member
+):
+    from recovery import operation_control
+
+    db, plan = _sealed_migration(tmp_path)
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "checkpoint"
+
+    def step():
+        return advance(db, plan, checkpoint, operator_secret=secret, deadline=member)
+
+    with operation_control.admitted(parent, migration_limits) as controller:
+        lifecycle_clock.return_value = 100.125
+        assert step()["phase"] == "staged"
+        copy = db.migrate_plaintext_table.call_args.kwargs
+        assert copy["timeout_ms"] == 3375
+        assert copy["max_rows"] == migration_limits["max_rows"]
+        assert copy["max_batch_bytes"] == migration_limits["memory_bytes"] // 4
+
+        lifecycle_clock.return_value = 101.25
+        db.list_tables.side_effect = [[], ["docs"]]
+        assert step()["phase"] == "complete"
+        publish = db.finish_plaintext_migration.call_args.kwargs
+        assert publish["publish"] and publish["timeout_ms"] == 2250
+        assert operation_control.current() is controller
+        assert controller.deadline == parent
+
+
+def test_migration_late_copy_resumes_sealed_stage_with_fresh_member_deadline(
+    tmp_path, lifecycle_clock, migration_limits
+):
+    from recovery import operation_control
+
+    db, plan = _sealed_migration(tmp_path)
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "checkpoint"
+    copy = db.migrate_plaintext_table.side_effect
+
+    def late_reply(*args, **kwargs):
+        receipt = copy(*args, **kwargs)
+        lifecycle_clock.return_value = 102.0
+        return receipt
+
+    db.migrate_plaintext_table.side_effect = late_reply
+    with operation_control.admitted(110.0, migration_limits):
+        with pytest.raises(VerificationError, match="deadline exceeded"):
+            advance(db, plan, checkpoint, operator_secret=secret, deadline=102.0)
+        assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+        db.finish_plaintext_migration.assert_not_called()
+        # A durable verified reservation survives a late native reply.
+        # Reopen it within the retry allowance even if the export is gone.
+        Path(plan["source"]).unlink()
+        resumed = advance(db, plan, checkpoint, operator_secret=secret, deadline=103.5)
+        assert resumed["phase"] == "staged"
+        db.migrate_plaintext_table.assert_called_once()
+        db.finish_plaintext_migration.assert_called_once()
+        verify = db.finish_plaintext_migration.call_args.kwargs
+        assert not verify["publish"] and verify["timeout_ms"] == 1500
 
 
 def test_migration_deadline_covers_source_hash_before_intent(

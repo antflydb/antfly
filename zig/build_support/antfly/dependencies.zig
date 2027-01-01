@@ -564,6 +564,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             "transparent graph relations forward order",
             "managed join stars",
             "SQL streaming joins",
+            "protected spill",
             "managed SQL primary-key",
             "protected Lite",
             "SQL plan cache",

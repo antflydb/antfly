@@ -17,6 +17,7 @@
 //! addresses. A selected predecessor grants readable logical data only; padded
 //! output capacity is issued separately by its retained allocation Lease.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 const ops = @import("../ops/ops.zig");
 const route = @import("kernel_route.zig");
@@ -723,7 +724,7 @@ test "invocation validation worklist excludes immutable programs and refresh is 
             try std.testing.expectEqualSlices(NodeId, &.{ 0, 1 }, selection.invocation_nodes);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "invocation worklist validates dynamic owners once and always rejects changed public facts" {
@@ -1014,5 +1015,5 @@ test "route alias topology indexes branches duplicate edges and allocation failu
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

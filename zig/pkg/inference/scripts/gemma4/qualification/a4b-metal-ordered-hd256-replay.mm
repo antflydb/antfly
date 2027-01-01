@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
         NSString *nativeTemplate=[NSString stringWithContentsOfFile:[NSString stringWithUTF8String:argv[2]]
                                                              encoding:NSUTF8StringEncoding error:&err];
         if (!nativeTemplate) { std::fprintf(stderr,"%s\n",err.localizedDescription.UTF8String); return 4; }
-        NSString *include=@"#include \"../../../graph/templates/metal_paged_decode_native.metal\"";
+        NSString *include=@"#include \"../../../../../../lib/tile/src/templates/metal_paged_decode_native.metal\"";
         if ([generated rangeOfString:include].location==NSNotFound) return 5;
         NSString *source=[generated stringByReplacingOccurrencesOfString:include withString:nativeTemplate];
         id<MTLComputePipelineState> pipelines[2];

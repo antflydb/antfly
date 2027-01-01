@@ -38,6 +38,7 @@ class FederationTests(unittest.TestCase):
         self.catalog_status = 200
         self.search_status = 200
         self.search_failure = None
+        self.search_result = None
         self.docs_failure = None
         self.changed = False
         self.partial = False
@@ -60,7 +61,14 @@ class FederationTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-            def reply(self, payload, status=200, retry_after=None):
+            def reply(
+                self,
+                payload,
+                status=200,
+                retry_after=None,
+                oversized=False,
+                stall=False,
+            ):
                 assert self.headers["Authorization"] == "Bearer search-only"
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -69,8 +77,35 @@ class FederationTests(unittest.TestCase):
                         self.send_header("Retry-After", value)
                 elif retry_after is not None:
                     self.send_header("Retry-After", retry_after)
+                body = (
+                    payload
+                    if isinstance(payload, bytes)
+                    else json.dumps(payload).encode()
+                )
+                if oversized:
+                    body += b" " * (1 << 20)
+                    self.send_header("Content-Length", str(len(body)))
+                if stall:
+                    self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                self.wfile.write(json.dumps(payload).encode())
+                if stall:
+                    # No first chunk. A status-only caller must close without
+                    # waiting for the upstream to finish writing diagnostics.
+                    self.connection.settimeout(2)
+                    try:
+                        if self.connection.recv(1) == b"":
+                            owner.client_closed.set()
+                    except ConnectionResetError:
+                        owner.client_closed.set()
+                    except TimeoutError:
+                        pass
+                    return
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    # The client can close as soon as it sees the error size.
+                    if not oversized:
+                        raise
 
             def do_GET(self):
                 owner.requests.append(self.path)
@@ -108,6 +143,8 @@ class FederationTests(unittest.TestCase):
                 assert self.path == "/sources/v1/search"
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.requests.append(data)
+                if owner.search_result is not None:
+                    return self.reply(owner.search_result)
                 if owner.search_failure:
                     return self.reply({"error": "private-body"}, *owner.search_failure)
                 if owner.docs_failure:
@@ -121,9 +158,15 @@ class FederationTests(unittest.TestCase):
                                 {
                                     "source_id": "a",
                                     "status": status,
+                                    "observed_at": 1,
                                     "retry_after": delay,
                                 },
-                                {"source_id": "b", "status": "ok", "retry_after": 42},
+                                {
+                                    "source_id": "b",
+                                    "status": "ok",
+                                    "observed_at": 1,
+                                    "retry_after": 42,
+                                },
                             ],
                             "partial": True,
                             "truncated": False,
@@ -144,11 +187,13 @@ class FederationTests(unittest.TestCase):
                             {
                                 "source_id": "a",
                                 "status": "ok",
+                                "observed_at": 1,
                                 **owner.evidence,
                             },
                             {
                                 "source_id": "b",
                                 "status": "throttled" if owner.partial else "ok",
+                                "observed_at": 1,
                                 "truncated": owner.partial,
                             },
                         ][: len(data["sources"])],
@@ -249,6 +294,90 @@ class FederationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertTrue(json.loads(result.stdout)["partial"])
 
+    def test_matches_outcomes_by_identity_before_disclosing_hits(self):
+        args = ["--source=all", "--allow-live", "--search=question"]
+        healthy = {"source_id": "b", "status": "ok", "observed_at": 1}
+        busy = {
+            "source_id": "a",
+            "status": "throttled",
+            "observed_at": 1,
+            "retry_after": 5,
+        }
+        self.search_result = {
+            "hits": [{"item_id": "item", "source_id": "b", "title": "Live hit"}],
+            "outcomes": [healthy, busy],
+            "partial": True,
+            "truncated": False,
+        }
+        result = self.cli(*args)
+        self.assertIn("Live hit", result.stdout)
+        self.assertIn("Retry docs in 5s", result.stderr)
+        self.search_result["hits"] = []
+        for outcomes in (
+            [healthy, healthy],
+            [healthy, dict(busy, source_id="unknown")],
+            [busy, dict(busy, source_id="b")],
+        ):
+            self.search_result["outcomes"] = outcomes
+            result = self.cli(*args, "--json")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("InvalidSourceResponse", result.stderr)
+
+    def test_rejects_invalid_observations_and_extra_hits_before_output(self):
+        args = ["--source=all", "--allow-live", "--search=question", "--json"]
+        good = {"source_id": "a", "status": "ok", "observed_at": 1}
+        live = {"source_id": "b", "status": "ok", "observed_at": 1}
+        hit = {"item_id": "item", "source_id": "a", "title": "Private title"}
+        for observation in [
+            {},
+            {"observed_at": 0},
+            {"observed_at": -1},
+            {"observed_at": "1"},
+            {"observed_at": 1.5},
+            {"observed_at": 1},
+        ]:
+            with self.subTest(observation=observation):
+                many = observation == {"observed_at": 1}
+                self.search_result = {
+                    "hits": [
+                        dict(hit, item_id=str(i)) for i in range(11 if many else 1)
+                    ],
+                    "outcomes": [
+                        good,
+                        {"source_id": "b", "status": "ok", **observation},
+                    ],
+                    "partial": False,
+                    "truncated": False,
+                }
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Private title", result.stderr)
+        self.search_result["hits"].pop()
+        self.search_result["outcomes"] = [good, live]
+        self.assertEqual(len(json.loads(self.cli(*args).stdout)["hits"]), 10)
+
+    def test_duplicate_retry_hints_only_discard_the_advisory(self):
+        args = ["--source=all", "--allow-live", "--search=question"]
+        raw = (
+            b'{"hits":[{"item_id":"item","source_id":"b","title":"Live hit"}],'
+            b'"outcomes":[{"source_id":"a","status":"throttled","observed_at":1,"retry_after":86401,"retry_after":7},'
+            b'{"source_id":"b","status":"ok","observed_at":1}],"partial":true,"truncated":false}'
+        )
+        self.search_result = raw
+        result = self.cli(*args)
+        self.assertIn("Live hit", result.stdout)
+        self.assertNotIn("Retry ", result.stderr)
+        result = self.cli(*args, "--json")
+        self.assertEqual(result.stdout.rstrip().encode(), raw)
+        self.search_result = raw.replace(
+            b'"status":"ok"', b'"status":"throttled","status":"ok"'
+        )
+        result = self.cli(*args, "--json")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+
     def test_mixed_indexed_failure_preserves_live_hit(self):
         args = ["--source=all", "--allow-live", "--search=question"]
         for status, delay, advisory in (
@@ -296,11 +425,14 @@ class FederationTests(unittest.TestCase):
                     self.assertEqual(len(self.requests), 1 if phase == "catalog" else 3)
 
     def test_ranked_retry_after_is_advisory(self):
+        future = formatdate(time.time() + 3600, usegmt=True)
+        wrong_day = ("Mon" if future.startswith("Sun") else "Sun") + future[3:]
         for status, header, expected in (
             (503, "7", "Retry in 7s"),
             (429, "86400", "Retry in 86400s"),
-            (503, formatdate(time.time() + 3600, usegmt=True), "Retry in "),
-            (503, formatdate(time.time() + 3600, usegmt=True).replace(":", "-"), None),
+            (503, future, "Retry in "),
+            (503, wrong_day, None),
+            (503, future.replace(":", "-"), None),
             (429, ("1", "60"), None),
             (503, ("7", "7"), None),
             (503, "Sun, 06 Nov 1994 08:49:37 GMT", None),
@@ -334,6 +466,42 @@ class FederationTests(unittest.TestCase):
                 # Two catalog pages followed by exactly one search.
                 self.assertEqual(len(self.requests), 3)
                 self.assertEqual(self.requests[-1]["sources"], ["a"])
+
+    def test_oversized_error_keeps_retry_after_without_replaying_live_search(self):
+        for status, error in (
+            (429, "SourceRateLimited"),
+            (503, "SourceServiceUnavailable"),
+        ):
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.search_failure = status, "7", True
+                result = self.cli(
+                    "--source=chat", "--allow-live", "--search=private-query", "--json"
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"HTTP {status}", result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertIn("Retry in 7s", result.stderr)
+                self.assertNotIn("private-", result.stderr)
+                self.assertEqual(len(self.requests), 3)
+                self.assertEqual(self.requests[-1]["sources"], ["b"])
+
+    def test_stalled_error_keeps_status_and_closes_without_replaying(self):
+        self.client_closed = threading.Event()
+        self.search_failure = 429, "7", False, True
+        result = self.cli(
+            "--source=chat", "--allow-live", "--search=private-query", "--json"
+        )
+        self.assertTrue(self.client_closed.wait(1), result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("HTTP 429", result.stderr)
+        self.assertIn("SourceRateLimited", result.stderr)
+        self.assertIn("Retry in 7s", result.stderr)
+        self.assertNotIn("private-", result.stderr)
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.requests[-1]["sources"], ["b"])
 
     def test_published_freshness_required_before_output(self):
         scalar = self.evidence["freshness"]

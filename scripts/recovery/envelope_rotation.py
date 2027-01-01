@@ -27,6 +27,7 @@ from .authority import read_bytes
 from .checkpoint_archive import checkpoint_archive_dependencies
 from .drills import verify_denial_diagnostic
 from .evidence import (
+    check_catalog_generation,
     file_generation,
     mutable_table_primary,
     unique_fields,
@@ -38,8 +39,10 @@ from .managed_generations import JOURNAL_LOCKS, require_idle
 from .native import run_command, verify_directory_control
 from .staging import sync_directory
 from .quepaxa import (
+    CATALOG_GROUP,
     CATALOG_STORES,
     catalog_directory,
+    catalog_snapshot_owner,
     metadata_role,
     parse_consensus_owner,
 )
@@ -55,6 +58,7 @@ from .replica_directories import (
 from .key_dependency import (
     DIRECTORY_POLICY_FIELDS,
     EnvelopeDependency,
+    quepaxa_generation,
     valid_name,
     valid_nonempty_pin,
 )
@@ -694,7 +698,7 @@ def require_voter_roots(items, base, roots):
             raise ValueError("voter WAL inventory requires a covering directory root")
 
 
-def _check_metadata_pairs(base, items):
+def _check_metadata_pairs(base, items, generations):
     """Reconcile native catalog and agent stores per physical root on replay."""
     directories = {}
     raft_pairs = {}
@@ -719,14 +723,15 @@ def _check_metadata_pairs(base, items):
             continue
         if store in directories:
             raise ValueError("duplicate QuePaxa store directory")
-        directories[store] = key["owner"]
+        directories[store] = key
 
     for pair in raft_pairs.values():
         if pair.keys() != {"wal", "apply"} or len(set(pair.values())) != 1:
             raise ValueError("incomplete or inconsistent Raft catalog pair")
 
     pairs = {}
-    for store, owner in directories.items():
+    for store, key in directories.items():
+        owner = key["owner"]
         location = catalog_directory(store, owner, directories)
         if location is None:
             continue
@@ -734,9 +739,34 @@ def _check_metadata_pairs(base, items):
             raise ValueError("QuePaxa metadata WAL in data voter directory")
         root, role = location
         identity = parse_consensus_owner(owner)[:-1]
+        incarnation, _, group, _, node = identity
+        if role == "wal" and group == CATALOG_GROUP:
+            # Each disk keeps its original signer enrollment even when it is
+            # no longer a live voter. A selected WAL cannot stand in for the
+            # initial journal, or vice versa, under the same consensus owner.
+            pin = quepaxa_generation(key)
+            if (store.parent != root) != (pin is not None) or (
+                pin is not None
+                and (
+                    pin.get("catalog_owner") != catalog_snapshot_owner(incarnation)
+                    or pin["catalog_node"] != node
+                    or store.parent.name != "quepaxa-wal-" + pin["id"]
+                )
+            ):
+                raise ValueError("QuePaxa catalog WAL differs from selection")
+            if generations is not None:
+                enrollment = (
+                    pin["voter_generation"]
+                    if pin
+                    else key.get("quepaxa_voter_generation")
+                )
+                check_catalog_generation(root, generations, enrollment)
         # Retained images can share all consensus identifiers with the live
         # voter. Never join a projection to the WAL on a different disk.
-        pairs.setdefault(root, {})[role] = identity
+        pair = pairs.setdefault(root, {})
+        if role in pair:
+            raise ValueError("duplicate QuePaxa metadata role on one disk")
+        pair[role] = identity
     for pair in pairs.values():
         if pair.keys() != CATALOG_STORES.keys() or len(set(pair.values())) != 1:
             raise ValueError("incomplete or inconsistent QuePaxa metadata pair")
@@ -752,7 +782,7 @@ def check_voter_controls(base, items, receipts, *, family, generations=None):
         and voter_control_family(base, item) == family
     ]
     if family == "metadata":
-        _check_metadata_pairs(base, items)
+        _check_metadata_pairs(base, items, generations)
     if not keys:
         return []
     stores = {Path(os.path.abspath(base / key["path"])).parent for key in keys}

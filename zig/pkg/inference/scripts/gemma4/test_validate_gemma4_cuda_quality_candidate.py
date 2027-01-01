@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -54,45 +55,6 @@ def custom_spec() -> candidate_validator.CandidateSpec:
         baseline_gate_value="required-baseline",
         candidate_gate_value="required-candidate",
     )
-
-
-def splitk_spec() -> candidate_validator.CandidateSpec:
-    return quality.resolve_catalog_spec(
-        candidate_validator.GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID
-    )
-
-
-def splitk_timing(enabled: bool, *, persistent_replays: int = 295) -> dict:
-    spec = splitk_spec()
-    counters = {
-        counter.name: 0
-        for counter in (
-            spec.required_route_counters
-            + spec.required_baseline_route_counters
-            + spec.forbidden_route_counters
-        )
-    }
-    if enabled:
-        counters.update(
-            {item.name: item.exact_count for item in spec.qualification_route_counts}
-        )
-    else:
-        counters.update(
-            {
-                "launch_attention_gqa_decode_score_prework": 140,
-                "launch_attention_gqa_decode_score_prework_tiled64_hd256": 112,
-                "launch_attention_gqa_decode_score_prework_tiled64_hd512": 28,
-            }
-        )
-    metadata = candidate_validator.DEFAULT_TIMING_METADATA
-    counters.update(
-        {
-            metadata.persistent_replay_counter: persistent_replays,
-            metadata.graph_discard_counter: 0,
-            metadata.graph_capacity_skip_counter: 0,
-        }
-    )
-    return {"cuda": counters}
 
 
 def sample(tokens: list[int], text: str, errors: list[str] | None = None) -> dict:
@@ -375,69 +337,51 @@ class DivergenceTests(unittest.TestCase):
 
 
 class RouteAndEnvironmentTests(unittest.TestCase):
-    def test_splitk_catalog_contract_is_selected_and_fully_attested(self) -> None:
-        suite = quality.load_suite(SUITE_PATH)
-        spec = splitk_spec()
-        quality.validate_quality_candidate_contract(suite, spec)
-        self.assertEqual("exact-v1", suite.profile_name)
-        self.assertFalse(suite.profile["allow_token_divergence"])
-        self.assertEqual("off", spec.baseline_gate_value)
-        self.assertEqual("required-splitk-online-sm89", spec.candidate_gate_value)
-        self.assertEqual(
-            [140, 112, 28],
-            [item.exact_count for item in spec.qualification_route_counts],
-        )
-        self.assertTrue(spec.require_persistent_replay)
-        self.assertEqual(
-            {
-                "benchmark_prompt_tokens": 2051,
-                "lengths": [300],
-                "cache_dtype": "f16",
-                "prefill_chunk_size": 512,
-                "capture_kv_capacity": 2432,
-            },
-            {
-                key: quality.candidate_spec_identity(spec)["qualification_workload"][
-                    key
-                ]
-                for key in (
-                    "benchmark_prompt_tokens",
-                    "lengths",
-                    "cache_dtype",
-                    "prefill_chunk_size",
-                    "capture_kv_capacity",
-                )
-            },
+    def exact_replay_spec(self) -> candidate_validator.CandidateSpec:
+        # Synthetic contract: locked per-route counts plus persistent replay,
+        # the checks that catalog candidates with qualification_route_counts
+        # (and custom candidates by default) rely on.
+        return dataclasses.replace(
+            custom_spec(),
+            qualification_route_counts=(
+                candidate_validator.RouteCountExpectation("candidate_hd256", 112),
+                candidate_validator.RouteCountExpectation("candidate_hd512", 28),
+            ),
+            require_persistent_replay=True,
         )
 
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
-                evidence, errors = quality.route_evidence(
-                    splitk_timing(enabled),
-                    spec,
-                    enabled,
-                    enforce_exact_qualification_counts=True,
-                    generated_token_count=300,
-                )
-                self.assertEqual([], errors)
-                self.assertTrue(evidence["persistent_graph_replay"]["required"])
-                self.assertEqual(
-                    292, evidence["persistent_graph_replay"]["minimum_replays"]
-                )
-                self.assertEqual(
-                    295,
-                    evidence["counters"][
-                        candidate_validator.DEFAULT_TIMING_METADATA.persistent_replay_counter
-                    ],
-                )
+    def exact_replay_timing(self, *, persistent_replays: int = 295) -> dict:
+        metadata = candidate_validator.DEFAULT_TIMING_METADATA
+        return {
+            "cuda": {
+                "candidate_hd256": 112,
+                "candidate_hd512": 28,
+                "candidate_fallbacks": 0,
+                "baseline_route": 0,
+                metadata.persistent_replay_counter: persistent_replays,
+                metadata.graph_discard_counter: 0,
+                metadata.graph_capacity_skip_counter: 0,
+            }
+        }
 
-    def test_splitk_exact_counts_fallbacks_and_graph_replay_fail_closed(self) -> None:
-        spec = splitk_spec()
-        timing = splitk_timing(True, persistent_replays=291)
-        timing["cuda"]["launch_attention_gqa_decode_splitk_online_sm89"] = 139
-        timing["cuda"][
-            "launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks"
-        ] = 1
+    def test_exact_counts_and_persistent_replay_are_attested(self) -> None:
+        spec = self.exact_replay_spec()
+        evidence, errors = quality.route_evidence(
+            self.exact_replay_timing(),
+            spec,
+            True,
+            enforce_exact_qualification_counts=True,
+            generated_token_count=300,
+        )
+        self.assertEqual([], errors)
+        self.assertTrue(evidence["persistent_graph_replay"]["required"])
+        self.assertEqual(292, evidence["persistent_graph_replay"]["minimum_replays"])
+
+    def test_exact_counts_fallbacks_and_graph_replay_fail_closed(self) -> None:
+        spec = self.exact_replay_spec()
+        timing = self.exact_replay_timing(persistent_replays=291)
+        timing["cuda"]["candidate_hd256"] = 111
+        timing["cuda"]["candidate_fallbacks"] = 1
         timing["cuda"][
             candidate_validator.DEFAULT_TIMING_METADATA.graph_discard_counter
         ] = 1
@@ -448,7 +392,7 @@ class RouteAndEnvironmentTests(unittest.TestCase):
             enforce_exact_qualification_counts=True,
             generated_token_count=300,
         )
-        self.assertTrue(any("locked count 140" in error for error in errors))
+        self.assertTrue(any("locked count 112" in error for error in errors))
         self.assertTrue(any("forbidden route/fallback" in error for error in errors))
         self.assertTrue(
             any("persistent replays 291 below 292" in error for error in errors)

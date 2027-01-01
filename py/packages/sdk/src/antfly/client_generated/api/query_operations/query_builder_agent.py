@@ -9,6 +9,7 @@ from ...models.error import Error
 from ...models.inference_capacity_error import InferenceCapacityError
 from ...models.query_builder_request import QueryBuilderRequest
 from ...models.query_builder_result import QueryBuilderResult
+from ...models.query_dependency_error import QueryDependencyError
 from ...models.query_temporarily_unavailable_error import QueryTemporarilyUnavailableError
 from ...types import Response
 
@@ -34,7 +35,15 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult | None:
+) -> (
+    Error
+    | Error
+    | QueryDependencyError
+    | InferenceCapacityError
+    | QueryTemporarilyUnavailableError
+    | QueryBuilderResult
+    | None
+):
     if response.status_code == 200:
         response_200 = QueryBuilderResult.from_dict(response.json())
 
@@ -54,6 +63,27 @@ def _parse_response(
         response_500 = Error.from_dict(response.json())
 
         return response_500
+
+    if response.status_code == 502:
+
+        def _parse_response_502(data: object) -> Error | QueryDependencyError:
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                response_502_type_0 = QueryDependencyError.from_dict(data)
+
+                return response_502_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            if not isinstance(data, dict):
+                raise TypeError()
+            response_502_type_1 = Error.from_dict(data)
+
+            return response_502_type_1
+
+        response_502 = _parse_response_502(response.json())
+
+        return response_502
 
     if response.status_code == 503:
 
@@ -84,7 +114,14 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult]:
+) -> Response[
+    Error
+    | Error
+    | QueryDependencyError
+    | InferenceCapacityError
+    | QueryTemporarilyUnavailableError
+    | QueryBuilderResult
+]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -97,7 +134,14 @@ def sync_detailed(
     *,
     client: AuthenticatedClient,
     body: QueryBuilderRequest,
-) -> Response[Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult]:
+) -> Response[
+    Error
+    | Error
+    | QueryDependencyError
+    | InferenceCapacityError
+    | QueryTemporarilyUnavailableError
+    | QueryBuilderResult
+]:
     """Build a search query from natural language
 
      Uses an LLM to translate natural language search intent into a structured Antfly query.
@@ -117,7 +161,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult]
+        Response[Error | Error | QueryDependencyError | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult]
     """
 
     kwargs = _get_kwargs(
@@ -135,7 +179,15 @@ def sync(
     *,
     client: AuthenticatedClient,
     body: QueryBuilderRequest,
-) -> Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult | None:
+) -> (
+    Error
+    | Error
+    | QueryDependencyError
+    | InferenceCapacityError
+    | QueryTemporarilyUnavailableError
+    | QueryBuilderResult
+    | None
+):
     """Build a search query from natural language
 
      Uses an LLM to translate natural language search intent into a structured Antfly query.
@@ -155,7 +207,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult
+        Error | Error | QueryDependencyError | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult
     """
 
     return sync_detailed(
@@ -168,7 +220,14 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient,
     body: QueryBuilderRequest,
-) -> Response[Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult]:
+) -> Response[
+    Error
+    | Error
+    | QueryDependencyError
+    | InferenceCapacityError
+    | QueryTemporarilyUnavailableError
+    | QueryBuilderResult
+]:
     """Build a search query from natural language
 
      Uses an LLM to translate natural language search intent into a structured Antfly query.
@@ -188,7 +247,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult]
+        Response[Error | Error | QueryDependencyError | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult]
     """
 
     kwargs = _get_kwargs(
@@ -204,7 +263,15 @@ async def asyncio(
     *,
     client: AuthenticatedClient,
     body: QueryBuilderRequest,
-) -> Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult | None:
+) -> (
+    Error
+    | Error
+    | QueryDependencyError
+    | InferenceCapacityError
+    | QueryTemporarilyUnavailableError
+    | QueryBuilderResult
+    | None
+):
     """Build a search query from natural language
 
      Uses an LLM to translate natural language search intent into a structured Antfly query.
@@ -224,7 +291,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Error | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult
+        Error | Error | QueryDependencyError | InferenceCapacityError | QueryTemporarilyUnavailableError | QueryBuilderResult
     """
 
     return (

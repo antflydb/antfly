@@ -243,4 +243,134 @@ static __device__ __forceinline__ void routed_q4_q8_plane_projection(
         }
     }
 }
+// R route tiles of one expert by C tiles of eight columns, on the GGUF
+// blocks themselves. A warp reuses every activation fragment across its
+// column tiles and every weight fragment across its route tiles, which pays
+// for reading the nibbles and scales at their GGUF addresses. Each output
+// is the packed-plane projection's sum: one integer MMA a K block, scaled
+// by the row and column block scales and added in K order. R = 1 serves
+// packets with at most a tile of routes an expert, where wider blocks
+// would carry empty tiles.
+template <bool Paired, unsigned C, unsigned R>
+static __device__ __forceinline__ void routed_q4_q8_block_projection(
+    float* out, const unsigned char* input, const unsigned char* bank, const unsigned char* up_bank,
+    const unsigned* tiles, unsigned width, unsigned columns, unsigned top_k, size_t expert_stride,
+    size_t up_stride, unsigned activation) {
+    const unsigned lane = threadIdx.x, row = lane / 4, sub = lane % 4;
+    const unsigned col = (blockIdx.y * blockDim.y + threadIdx.y) * 8 * C;
+    const unsigned* tags = tiles + (size_t)blockIdx.x * 16 * R;
+    const unsigned first = tags[0];
+    if (first == ~0u || col >= columns) return;
+    const unsigned expert = first & 255u, blocks = width / 32;
+    unsigned tag[R][2];
+    const unsigned char* inputs[R][2];
+    bool live[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+        // Routes fill an expert's slots in order, so an empty tile starts empty.
+        live[r] = tags[r * 16] != ~0u;
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            tag[r][i] = tags[r * 16 + row + 8 * i];
+            const unsigned route = tag[r][i] == ~0u ? 0u : tag[r][i] >> 8;
+            inputs[r][i] = input + (size_t)(Paired ? route / top_k : route) * blocks * 36;
+        }
+    }
+    const unsigned char* weights[Paired ? 2 : 1];
+    weights[0] = bank + expert * expert_stride + (size_t)(col + row) * blocks * 18;
+    if constexpr (Paired) weights[1] = up_bank + expert * up_stride + (size_t)(col + row) * blocks * 18;
+    float sums[Paired ? 2 : 1][R][C][4] = {};
+    // Two GGUF blocks are nine aligned words: a scale and sixteen nibble
+    // bytes, twice. A lane reads one word of each block and takes the two
+    // bytes that straddle its word from its neighbour. Eight blocks of
+    // every column tile are read before any is multiplied, so each weight
+    // line is consumed by one burst of loads instead of staying live across
+    // seven K steps of every resident warp.
+    constexpr unsigned Q = 8;
+    for (unsigned k0 = 0; k0 < blocks; k0 += 2 * Q) {
+        uint32_t w0[Paired ? 2 : 1][C][Q], w1[Paired ? 2 : 1][C][Q], w4[Paired ? 2 : 1][C][Q];
+#pragma unroll
+        for (unsigned c = 0; c < C; ++c) {
+#pragma unroll
+            for (unsigned part = 0; part < (Paired ? 2u : 1u); ++part) {
+#pragma unroll
+                for (unsigned q = 0; q < Q; ++q) {
+                    w0[part][c][q] = w1[part][c][q] = w4[part][c][q] = 0u;
+                    if (k0 + 2 * q >= blocks) continue;
+                    const uint32_t* w = reinterpret_cast<const uint32_t*>(weights[part] + ((size_t)c * 8 * blocks + k0 + 2 * q) * 18);
+                    w0[part][c][q] = w[sub];
+                    w1[part][c][q] = w[5 + sub];
+                    if (sub == 3) w4[part][c][q] = w[4];
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Q; ++q) {
+            if (k0 + 2 * q >= blocks) break;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned k = k0 + 2 * q + h;
+                uint32_t a[R][4];
+                float scale[R][2];
+#pragma unroll
+                for (unsigned r = 0; r < R; ++r) {
+                    if (!live[r]) continue;
+                    const unsigned char* xl = inputs[r][0] + k * 36;
+                    const unsigned char* xh = inputs[r][1] + k * 36;
+                    const uint32_t* al = reinterpret_cast<const uint32_t*>(xl + 4);
+                    const uint32_t* ah = reinterpret_cast<const uint32_t*>(xh + 4);
+                    a[r][0] = al[sub];
+                    a[r][1] = ah[sub];
+                    a[r][2] = al[sub + 4];
+                    a[r][3] = ah[sub + 4];
+                    scale[r][0] = antfly_half_to_float(*reinterpret_cast<const unsigned short*>(xl));
+                    scale[r][1] = antfly_half_to_float(*reinterpret_cast<const unsigned short*>(xh));
+                }
+#pragma unroll
+                for (unsigned c = 0; c < C; ++c) {
+#pragma unroll
+                    for (unsigned part = 0; part < (Paired ? 2u : 1u); ++part) {
+                        const uint32_t v0 = w0[part][c][q], v4 = w4[part][c][q];
+                        uint32_t packed;
+                        float even, odd;
+                        if (h == 0) {
+                            const uint32_t next = __shfl_sync(~0u, v0, (lane + 1) & 31u);
+                            packed = (v0 >> 16) | ((sub == 3 ? v4 : next) << 16);
+                            even = antfly_half_to_float((unsigned short)__shfl_sync(~0u, v0, sub * 8));
+                            odd = antfly_half_to_float((unsigned short)__shfl_sync(~0u, v0, sub * 8 + 4));
+                        } else {
+                            packed = w1[part][c][q];
+                            even = antfly_half_to_float((unsigned short)(__shfl_sync(~0u, v4, sub * 8 + 3) >> 16));
+                            odd = antfly_half_to_float((unsigned short)(__shfl_sync(~0u, v4, sub * 8 + 7) >> 16));
+                        }
+#pragma unroll
+                        for (unsigned r = 0; r < R; ++r) {
+                            if (!live[r]) continue;
+                            int dot[4];
+                            routed_q4_q8_mma_word(dot, a[r][0], a[r][1], a[r][2], a[r][3], packed);
+#pragma unroll
+                            for (unsigned j = 0; j < 4; ++j)
+                                sums[part][r][c][j] = __fmaf_rn(__fmul_rn((j & 1) ? odd : even, scale[r][j / 2]),
+                                                                 (float)dot[j], sums[part][r][c][j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const unsigned t = tag[r][j / 2];
+            if (t == ~0u) continue;
+#pragma unroll
+            for (unsigned c = 0; c < C; ++c) {
+                float v = sums[0][r][c][j];
+                if constexpr (Paired) v = antfly_decoder_activation_precise_f32(v, activation) * sums[1][r][c][j];
+                out[(size_t)(t >> 8) * columns + col + c * 8 + 2 * sub + j % 2] = v;
+            }
+        }
+    }
+}
 #endif

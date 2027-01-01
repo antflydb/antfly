@@ -975,7 +975,7 @@ const LocalStandaloneMetadata = struct {
                 if (!std.mem.eql(u8, prior.indexes_json, table.indexes_json)) {
                     var arena = std.heap.ArenaAllocator.init(metadata.alloc);
                     defer arena.deinit();
-                    try @import("antfly_local_sources").api_index_metadata.aliases.validateDefaultTextMutation(metadata.alloc, prior.indexes_json, table.indexes_json);
+                    try @import("antfly_local_sources").api_index_metadata.aliases.validateSourceMutation(metadata.alloc, prior.indexes_json, table.indexes_json);
                     if (metadata.system_catalog_state) |*catalog| try @import("../system_catalog/graph_bindings.zig").validateTableMutations(arena.allocator(), catalog.index.graphsForTable(table.table_id), table.table_id, table.indexes_json);
                 }
             }
@@ -4374,10 +4374,7 @@ const LocalStandaloneMetadata = struct {
                 }
                 const observed = store.fkGenerationPublicationStatusJson(alloc, group_ids.main_metadata_group_id, command.child_table_id) catch return error.MetadataMutationOutcomeUnknown;
                 errdefer alloc.free(observed);
-                var parsed = record_reader.parseFromSlice(publication.Publication, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
-                defer parsed.deinit();
-                if (!std.mem.eql(u8, &parsed.value.plan.id, &command.plan_id) or parsed.value.revision != command.expected_revision + 1)
-                    return error.MetadataMutationOutcomeUnknown;
+                try command.requireObserved(alloc, observed);
                 return observed;
             },
             .fk_initial_create_prepare => |request| {
@@ -4450,7 +4447,7 @@ const LocalStandaloneMetadata = struct {
                 // The replicated apply path deliberately treats stale begins
                 // as no-ops. A local writer can reject them before admission:
                 // hold this same mutation lane through preflight and commit.
-                store.preflightFkInitialCreateCommand(group_ids.main_metadata_group_id, bytes) catch |err| switch (err) {
+                const expected = store.preflightFkInitialCreateCommand(group_ids.main_metadata_group_id, bytes) catch |err| switch (err) {
                     error.OutOfMemory => return error.MetadataAdmissionMemoryUnavailable,
                     else => return err,
                 };
@@ -4460,10 +4457,7 @@ const LocalStandaloneMetadata = struct {
                 self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
                 const observed = store.fkInitialCreateStatusJson(alloc, group_ids.main_metadata_group_id, command.child_table_id) catch return error.MetadataMutationOutcomeUnknown;
                 errdefer alloc.free(observed);
-                var parsed = record_reader.parseFromSlice(publication.InitialPublication, alloc, observed, .{ .allocate = .alloc_always }) catch return error.MetadataMutationOutcomeUnknown;
-                defer parsed.deinit();
-                if (!std.mem.eql(u8, &parsed.value.plan.id, &command.plan_id) or parsed.value.revision != command.expected_revision + 1)
-                    return error.MetadataMutationOutcomeUnknown;
+                try expected.requireObserved(observed);
                 return observed;
             },
             // Native standalone metadata uses the same durable policy catalog
@@ -16233,6 +16227,33 @@ fn exerciseStandaloneFkPublication(ordinary: bool) !void {
     return exerciseStandaloneFkPublicationMode(ordinary, false, false);
 }
 
+// The background scheduler is paused for reply-loss injection. A native
+// owner can defer schema reconciliation or wait for another child shard
+// after installation. Give the ordinary coordinator another sweep only
+// while the complete durable publication is unchanged.
+fn stepStandaloneFkFixture(
+    server: *antfly.data.runtime.DataServer,
+    context: antfly.public_api.operation.RequestContext,
+    child_table_id: u64,
+    before: []const u8,
+    fault: antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.Fault,
+) !void {
+    const alloc = std.testing.allocator;
+    const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (true) {
+        try context.ensureActive();
+        antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, fault) catch |err| {
+            if (err != error.GenerationAdmissionPending or platform_time.monotonicNs() >= deadline) return err;
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+            const observed = try server.status_source.systemCatalog(alloc, context, .{ .fk_generation_publication_status = child_table_id });
+            defer alloc.free(observed);
+            try std.testing.expect(std.mem.eql(u8, before, observed));
+            continue;
+        };
+        return;
+    }
+}
+
 fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, public_cascade: bool) !void {
     const alloc = std.testing.allocator;
     const publication = @import("../metadata/fk_generation_publication.zig");
@@ -16443,8 +16464,8 @@ fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, pub
             // restart can finish the exact operation without a schema rebind.
             const lose_install_reply = state.value.phase == .installing_child and !lost_install_reply;
             if (step == 0 or lose_install_reply) {
-                try std.testing.expectError(error.InjectedPublicationReplyLoss, antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, .before_metadata_mutate));
-            } else try antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, .none);
+                try std.testing.expectError(error.InjectedPublicationReplyLoss, stepStandaloneFkFixture(&server, context, child.table_id, json, .before_metadata_mutate));
+            } else try stepStandaloneFkFixture(&server, context, child.table_id, json, .none);
             lost_install_reply = lost_install_reply or lose_install_reply;
             if ((step == 0 and round == 0) or lose_install_reply) {
                 server.deinit();
@@ -16497,7 +16518,7 @@ fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, pub
             defer state.deinit();
             if (state.value.phase == .published) break;
             if (iteration == 31) return error.GenerationAdmissionPending;
-            try antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, .none);
+            try stepStandaloneFkFixture(&server, context, parent.table_id, bytes, .none);
         }
     }
     try finalizeStandaloneFkFixtureSchemas(alloc, &metadata, &server);
@@ -18309,6 +18330,21 @@ test "standalone shared restore HA policy mirrors mixed publication and durable 
 }
 
 test "standalone shared public HA table backup and restore use one coordinated engine" {
+    try exercisePublicHaTableRestore(.native, .replicating);
+}
+
+test "standalone shared public HA table backup and restore stage a pinned portable copy before publication" {
+    try exercisePublicHaTableRestore(.portable, .bootstrap);
+}
+
+test "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation" {
+    try exercisePublicHaTableRestore(.portable, .replicating);
+}
+
+fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comptime phase: enum { bootstrap, replicating }) !void {
+    // Bootstrap imports the pinned seed before there is a table-scoped WAL.
+    // After activation only a dependency-complete cohort can be restored.
+    const replicating = phase == .replicating;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -18328,6 +18364,27 @@ test "standalone shared public HA table backup and restore use one coordinated e
     const Driver = antfly.public_api.http_server.RestoreWorkerTestDriver;
     var config = try Driver.nodeConfig(alloc);
     defer config.deinit();
+    // Fresh destinations have no predecessor cutover. Yield the actual
+    // worker at import so cancellation and retry do not race publication.
+    const ImportGate = struct {
+        const owner = @import("../api/restore_owner.zig");
+        inner: owner.Port,
+        held: std.atomic.Value(bool) = .init(true),
+        entered: std.atomic.Value(bool) = .init(false),
+        resumed: std.atomic.Value(bool) = .init(false),
+
+        fn execute(ptr: *anyopaque, scratch: std.mem.Allocator, name: []const u8, group: u64, request: owner.Request, context: @import("antfly_local_sources").api_operation.RequestContext) anyerror!owner.Response {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (request.action == .import_page and self.held.load(.acquire)) {
+                self.entered.store(true, .release);
+                return error.RestoreStagingWait;
+            }
+            const result = try self.inner.execute(scratch, name, group, request, context);
+            if (request.action == .import_page) self.resumed.store(true, .release);
+            return result;
+        }
+    };
+    var gate: ImportGate = undefined;
     var data = antfly.data.runtime.DataServer.initFromLocalMetadataSources(alloc, .{
         .enable_data_raft = false,
         .replica_root_dir = root,
@@ -18335,8 +18392,8 @@ test "standalone shared public HA table backup and restore use one coordinated e
         .snapshot_root_dir = try std.fmt.allocPrint(a, "{s}/snapshots", .{root}),
         .backend_runtime = runtime.ptr(),
         .store_registration = .{ .node_id = 1, .store_id = 1, .api_url = "http://localhost", .role = "data" },
-        .hot_standby = .{ .admin_context = .{ .primary = &primary }, .internal_primary = &primary },
-        .api_server_cfg = .{ .deployment_mode = .standalone, .node_config = &config, .hot_standby_failover_safe_mutations_only = true },
+        .hot_standby = if (replicating) .{ .admin_context = .{ .primary = &primary }, .internal_primary = &primary } else .{},
+        .api_server_cfg = .{ .deployment_mode = .standalone, .node_config = &config, .hot_standby_failover_safe_mutations_only = replicating },
     }, metadata.catalogSource(), metadata.statusSource());
     defer data.deinit();
     try data.initApiServer();
@@ -18350,12 +18407,31 @@ test "standalone shared public HA table backup and restore use one coordinated e
     try LocalStandaloneMetadata.createTable(&metadata, alloc, "docs", .{ .indexes_json = try a.dupe(u8, "{}") });
     _ = try data.write_source.source().batch(alloc, "docs", .{ .writes = &.{.{ .key = "row", .value = "{\"value\":\"before\"}" }}, .timestamp_ns = 1 });
     const original = metadata.findTableByNameLocked("docs").?.table_id;
-    const request_body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"format\":\"native\",\"location\":\"file://{s}/archive\",\"connection\":\"test-backups\"}}", .{root});
+    const request_body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"format\":\"{s}\",\"location\":\"file://{s}/archive\",\"connection\":\"test-backups\"}}", .{ @tagName(format), root });
     var backup = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs/backup", .content_type = "application/json", .body = request_body });
     defer backup.deinit(alloc);
     if (backup.status != 201) std.debug.print("HA public backup status={d} body={s}\n", .{ backup.status, backup.body });
     try std.testing.expectEqual(@as(u16, 201), backup.status);
     _ = try data.write_source.source().batch(alloc, "docs", .{ .writes = &.{.{ .key = "row", .value = "{\"value\":\"after\"}" }}, .timestamp_ns = 2 });
+    if (format == .portable) {
+        gate = .{ .inner = server.cfg.restore_owner.? };
+        server.cfg.restore_owner = .{ .ptr = &gate, .execute_fn = ImportGate.execute };
+        try exercisePinnedPortableCopy(a, root, server, &metadata, original, &gate, replicating);
+        const copy = try resolvePortableCopy(a, &metadata);
+        try std.testing.expectEqual(original, metadata.findTableByNameLocked("docs").?.table_id);
+        if (replicating) {
+            try std.testing.expect(copy == null);
+            try std.testing.expect(!gate.entered.load(.acquire));
+            return;
+        }
+        const destination = copy orelse return error.MissingPublishedCopy;
+        for ([_][]const u8{ "docs", destination.storage_name }, [_][]const u8{ "after", "before" }) |table, expected| {
+            const row = (try data.read_source.source().lookup(alloc, table, "row", .{}, .read_index)).?;
+            defer alloc.free(row.json);
+            if (std.mem.indexOf(u8, row.json, expected) == null) return error.RestoredCopyRowMismatch;
+        }
+        return;
+    }
     const restore_body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"location\":\"file://{s}/archive\",\"connection\":\"test-backups\"}}", .{root});
     var restore = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs/restore", .content_type = "application/json", .body = restore_body });
     defer restore.deinit(alloc);
@@ -18379,6 +18455,121 @@ test "standalone shared public HA table backup and restore use one coordinated e
         if (entry.record.table_id == 0) metadata_effects += 1 else owner_effects += 1;
     }
     try std.testing.expect(metadata_effects != 0 and owner_effects != 0);
+}
+
+const PortableCopyBinding = struct { table_id: u64, storage_name: []const u8 };
+
+fn resolvePortableCopy(a: std.mem.Allocator, metadata: *LocalStandaloneMetadata) !?PortableCopyBinding {
+    try lockAtomicForRequest(&metadata.mutex, antfly.public_api.operation.RequestContext{});
+    defer metadata.mutex.unlock();
+    const physical = (try metadata.resolveSystemCatalogLocked(.{ .table = "docs_copy" })) orelse return null;
+    return .{ .table_id = physical.table_id, .storage_name = try a.dupe(u8, physical.name) };
+}
+
+fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *ApiHttpServer, metadata: *LocalStandaloneMetadata, original: u64, gate: anytype, comptime replicating: bool) !void {
+    const backups = @import("antfly_local_sources").api_local_backups;
+    const jobs = antfly.public_api.restore_jobs;
+    const staging = @import("../metadata/restore_staging.zig");
+    const Driver = antfly.public_api.http_server.RestoreWorkerTestDriver;
+    const io = std.testing.io;
+    // Reproduce the independent repository of a portable export, preserving
+    // the exact wire pin and sealed shard without the aggregate manifest.
+    const source = try std.fmt.allocPrint(a, "{s}/archive", .{root});
+    const destination = try std.fmt.allocPrint(a, "{s}/independent", .{root});
+    const raw = try readFileAlloc(a, io, try backups.metadataPath(a, source, "daily"), backups.max_backup_manifest_bytes);
+    const manifest = try backups.parseTableBackupManifest(a, raw, "daily");
+    try std.testing.expectEqual(original, manifest.table_id);
+    try std.testing.expectEqual(@as(usize, 1), manifest.shards.len);
+    const shard = manifest.shards[0];
+    const generation = shard.accepted_generation_summary_digest orelse return error.MissingGenerationSummary;
+    for ([_][]const u8{ "daily-metadata.json", shard.snapshot_path }) |relative| {
+        const from = try std.fs.path.join(a, &.{ source, relative });
+        const to = try std.fs.path.join(a, &.{ destination, relative });
+        try @import("../storage/hot_standby/seed_files.zig").copy(io, from, to);
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    const pin = std.fmt.bytesToHex(digest, .lower);
+    const body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"location\":\"file://{s}\",\"connection\":\"test-backups\",\"table_manifest_sha256\":\"{s}\"}}", .{ destination, pin });
+    for ([_]bool{ true, false }) |cancel| {
+        gate.entered.store(false, .release);
+        gate.resumed.store(false, .release);
+        var restore = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs_copy/restore", .content_type = "application/json", .body = body });
+        defer restore.deinit(server.alloc);
+        if (replicating) {
+            try std.testing.expectEqual(@as(u16, 409), restore.status);
+            try std.testing.expect(std.mem.indexOf(u8, restore.body, "dependency-complete cohort") != null);
+            return;
+        }
+        if (restore.status != 202) std.debug.print("bootstrap restore status={d} body={s}\n", .{ restore.status, restore.body });
+        try std.testing.expectEqual(@as(u16, 202), restore.status);
+        const admitted = try std.json.parseFromSliceLeaky(struct { job_id: []const u8, table_manifest_sha256: []const u8 }, a, restore.body, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqualStrings(&pin, admitted.table_manifest_sha256);
+        const id = try std.fmt.parseUnsigned(u64, admitted.job_id, 10);
+        const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+        while (!gate.entered.load(.acquire)) {
+            if (platform_time.monotonicNs() >= deadline) {
+                const bytes = (try server.restore_job_store.load(a, id)) orelse return error.RestoreJobNotFound;
+                const stalled = try record_reader.parseFromSliceLeaky(jobs.JobState, a, bytes, .{});
+                std.debug.print("pinned portable import timeout phase={s} error={s}\n", .{ @tagName(stalled.phase), stalled.last_error orelse "none" });
+                return error.TestUnexpectedResult;
+            }
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        const record = (try server.restore_job_store.load(a, id)) orelse return error.RestoreJobNotFound;
+        const current = try record_reader.parseFromSliceLeaky(jobs.JobState, a, record, .{});
+        try std.testing.expectEqual(jobs.SourceKind.table_snapshot, current.source_kind);
+        if (current.staging_attempt_id == 0) return error.MissingRestoreStageAttempt;
+        const plan_id = try staging.idForAttempt(id, current.staging_attempt_id);
+        const source_status = metadata.statusSource();
+        const encoded = (try source_status.getRestoreStaging(a, plan_id, .{})) orelse return error.MissingRestoreReservation;
+        const reservation = try std.json.parseFromSliceLeaky(staging.Job, a, encoded, .{});
+        try std.testing.expectEqual(@as(usize, 1), reservation.plan.targets.len);
+        const target = reservation.plan.targets[0];
+        try std.testing.expectEqual(original, target.source_table_id);
+        if (target.table.table_id == original) return error.RestoredCopyReusedSourceId;
+        const binding = target.catalog_binding orelse return error.MissingRestoreCatalogBinding;
+        try std.testing.expectEqualStrings("docs_copy", binding.name);
+        try std.testing.expectEqual(system_catalog.default_namespace_id, binding.parent_id);
+        try std.testing.expectEqualStrings(target.table.name, binding.storage_name);
+        if (std.mem.eql(u8, binding.storage_name, "docs")) return error.RestoredCopyReusedSourceName;
+        if (try resolvePortableCopy(a, metadata) != null) return error.UnpublishedCopyVisible;
+        try std.testing.expectEqual(target.table.table_id, binding.id);
+        try std.testing.expectEqual(1, target.table.desired_replica_count);
+        try std.testing.expectEqual(@as(usize, 1), target.source_generation_admissions.len);
+        try std.testing.expectEqualDeep(generation, target.source_generation_admissions[0].digest);
+        var snapshot = (try source_status.adminSnapshot()).?;
+        defer source_status.freeAdminSnapshot(&snapshot);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.tables.len);
+        try std.testing.expectEqual(original, snapshot.tables[0].table_id);
+        if (cancel) {
+            var cancellation = try server.handlePublicRestoreJob(id, true, null);
+            defer cancellation.deinit(server.alloc);
+            try std.testing.expectEqual(@as(u16, 200), cancellation.status);
+        } else gate.held.store(false, .release);
+        const terminal = try Driver.wait(a, server, restore.body);
+        const finished = try record_reader.parseFromSliceLeaky(jobs.JobState, a, terminal, .{});
+        if (finished.phase != (if (cancel) jobs.Phase.cancelled else jobs.Phase.succeeded))
+            std.debug.print("bootstrap import terminal phase={s} error={s}\n", .{ @tagName(finished.phase), finished.last_error orelse "none" });
+        try std.testing.expectEqualStrings(&pin, finished.table_manifest_sha256.?);
+        // A cooperative RestoreStagingWait keeps the current owner permit.
+        // The import must run again without minting a new attempt. A process
+        // restart instead needs a fresh owner, checked by the cold fixture.
+        try std.testing.expectEqual(current.staging_attempt_id, finished.staging_attempt_id);
+        try std.testing.expectEqual(current.attempt_id, finished.attempt_id);
+        try std.testing.expectEqual(!cancel, gate.resumed.load(.acquire));
+        if (cancel) {
+            try std.testing.expectEqual(jobs.Phase.cancelled, finished.phase);
+            try std.testing.expectEqual(jobs.StagingResolution.canceled, finished.staging_resolution);
+            if (try resolvePortableCopy(a, metadata) != null) return error.CanceledCopyVisible;
+        } else {
+            try std.testing.expectEqual(jobs.Phase.succeeded, finished.phase);
+            try std.testing.expectEqual(jobs.StagingResolution.published, finished.staging_resolution);
+            const published = (try resolvePortableCopy(a, metadata)) orelse return error.MissingPublishedCopy;
+            try std.testing.expectEqual(target.table.table_id, published.table_id);
+            try std.testing.expectEqualStrings(binding.storage_name, published.storage_name);
+        }
+    }
 }
 
 test "standalone standby catalog create rejects before contended locks" {
@@ -22242,7 +22433,8 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/alias-snapshot", .{tmp.sub_path});
     var source = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = root });
     defer source.deinit();
-    const group: u64 = 21;
+    const group = group_ids.main_metadata_group_id;
+    try source.replaceStandaloneCatalog(group, 0, &.{}, &.{}, "{}");
     const ready = try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"complete\":true}", .{});
     const request: aliases.Request = .{ .index = "a", .idempotency_key = "first" };
     const first: antfly.metadata.TableRecord = .{ .table_id = 42, .name = "docs", .indexes_json = try aliases.put(scratch, "{\"a\":{\"type\":\"full_text\"},\"b\":{\"type\":\"full_text\"}}", "live", request, ready, 1) };
@@ -22253,6 +22445,11 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     const snapshot = try source.snapshotBuilder().buildSnapshot(scratch, group);
     var restored = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-restored", .{root}) });
     defer restored.deinit();
+    // The receiving catalog owns standalone admission. A sender's alias
+    // snapshot cannot establish that authority on an uninitialized voter.
+    try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(scratch, group, 100, snapshot));
+    try std.testing.expect(try restored.tableByName(a, group, "docs") == null);
+    try restored.replaceStandaloneCatalog(group, 0, &.{}, &.{}, "{}");
     try std.testing.expect(try restored.snapshotBuilder().installSnapshot(scratch, group, 100, snapshot));
     const current = (try restored.tableByName(a, group, "docs")).?;
     defer antfly.metadata.table_manager.freeTable(a, current);
@@ -22264,6 +22461,39 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     const after = (try restored.tableByName(a, group, "docs")).?;
     defer antfly.metadata.table_manager.freeTable(a, after);
     try std.testing.expectEqualStrings(second.indexes_json, after.indexes_json);
+}
+
+test "index alias standalone rejects live graph group replacement before publication" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const path = try std.fmt.allocPrint(a, "{s}/catalog.json", .{root});
+    var backend = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
+    defer backend.deinit();
+    var metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://localhost", root, path, backend.ptr(), null, .local);
+    defer metadata.deinit();
+    try LocalStandaloneMetadata.createTable(&metadata, alloc, "docs", .{});
+    const before = try antfly.metadata.table_manager.cloneTable(a, metadata.findTableByNameLocked("docs").?.*);
+    var installed = before;
+    installed.indexes_json =
+        \\{"facts":{"type":"graph","source":{"artifact":"edges","path":"$"}},"enrichments":[
+        \\{"name":"threads","kind":"group","source":{"group_by":"thread","order_by":"seq","field":"body"}},
+        \\{"name":"topics","kind":"group","source":{"group_by":"topic","order_by":"seq","field":"body"}},
+        \\{"name":"edges","kind":"asset","source_artifact_name":"threads","producer":{"type":"copy"}}]}
+    ;
+    try LocalStandaloneMetadata.replaceTableDefinition(&metadata, before, installed);
+    const revision = metadata.durable_revision;
+    const epoch = metadata.epoch;
+    try std.testing.expectError(error.EnrichmentInUse, LocalStandaloneMetadata.putArtifactEnrichment(&metadata, alloc, "docs", "edges",
+        \\{"name":"edges","kind":"asset","source_artifact_name":"topics","producer":{"type":"copy"}}
+    ));
+    try std.testing.expectEqual(revision, metadata.durable_revision);
+    try std.testing.expectEqual(epoch, metadata.epoch);
+    try std.testing.expectEqualStrings(installed.indexes_json, metadata.findTableByNameLocked("docs").?.indexes_json);
 }
 
 test "index alias standalone graph CAS rejects convergence before durable publication" {

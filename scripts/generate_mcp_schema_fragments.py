@@ -41,6 +41,7 @@ class Fragment:
     tool_input: bool = False
     aliases: dict[str, str] = field(default_factory=dict)
     exclude_deprecated: bool = False
+    exclusive_inputs: tuple[tuple[str, str], ...] = ()
 
 
 FRAGMENTS = (
@@ -50,7 +51,14 @@ FRAGMENTS = (
         exclude_deprecated=True,
     ),
     Fragment("BackupRequest", "mcp_backup_input_schema.json", tool_input=True),
-    Fragment("RestoreRequest", "mcp_restore_input_schema.json", tool_input=True),
+    Fragment(
+        "RestoreRequest",
+        "mcp_restore_input_schema.json",
+        tool_input=True,
+        exclusive_inputs=(
+            ("table_manifest_sha256", "destination_primary_key_policy_id"),
+        ),
+    ),
     Fragment(
         "BatchRequest",
         "mcp_batch_input_schema.json",
@@ -82,6 +90,7 @@ QUERY_REQUEST_PROPERTIES = (
     "limit",
     "offset",
     "timeout_ms",
+    "consistency",
     "read_requirements",
     "execution",
     "order_by",
@@ -336,6 +345,13 @@ def generated_content(fragment: Fragment, schemas: dict[str, Any]) -> str:
             )
     if fragment.tool_input:
         schema = tool_input_schema(schema, fragment.aliases)
+        for pair in fragment.exclusive_inputs:
+            fields = [lower_camel(name) for name in pair]
+            if not all(name in schema["properties"] for name in fields):
+                raise ValueError(
+                    f"unknown input in {fragment.component} constraint {pair}"
+                )
+            schema.setdefault("allOf", []).append({"not": {"required": fields}})
     return json.dumps(schema, separators=(",", ":"), ensure_ascii=False) + "\n"
 
 

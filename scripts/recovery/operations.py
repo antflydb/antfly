@@ -104,6 +104,9 @@ class Step:
     data: dict
     done: bool = True
     evidence: dict | None = None
+    # Read-only, turn-local validation after receipt sync. Never persisted
+    # or required to replay an already committed receipt after detachment.
+    check_receipt: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -455,15 +458,21 @@ def _private_directory(directory):
     )
 
 
+def check_checkpoint_directory(path, directory):
+    _private_directory(directory)
+    lifecycle._check_directory(path, directory)
+
+
 @contextmanager
-def _locked(path, writable):
+def locked_checkpoint_directory(path, writable):
+    """Hold exclusive progress or shared observation on a private directory."""
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        _private_directory(directory)
+        check_checkpoint_directory(path, directory)
         fcntl.flock(
             directory, (fcntl.LOCK_EX if writable else fcntl.LOCK_SH) | fcntl.LOCK_NB
         )
-        lifecycle._check_directory(path, directory)
+        check_checkpoint_directory(path, directory)
         yield directory
     finally:
         os.close(directory)
@@ -730,6 +739,7 @@ def _dispatch(cursor, adapter, deadline, check_current):
             isinstance(step, Step)
             and type(step.data) is dict
             and _DISPATCH not in step.data
+            and (step.check_receipt is None or callable(step.check_receipt))
             and type(step.done) is bool,
             "invalid operation step",
         )
@@ -772,9 +782,19 @@ def _dispatch(cursor, adapter, deadline, check_current):
                 require(
                     original.get("stopped_verified") is True, "missing stopped recovery"
                 )
+
+        def check_receipt():
+            # A final inventory scan may block. Keep the live admission
+            # fence last, including when the inventory check succeeds.
+            if step.check_receipt is not None:
+                step.check_receipt()
+            if admission_check is not None:
+                admission_check()
+
         ctx.check()
+        fence = check_receipt if step.check_receipt is not None else admission_check
         cursor.save(
-            before_replace=admission_check,
+            before_replace=fence,
             phase=next_phase,
             data=step.data,
             claimed=False,
@@ -815,6 +835,9 @@ def _dispatch(cursor, adapter, deadline, check_current):
                 # Keep the live fence and any stopped-store lease through
                 # replacement of the claim by the authenticated receipt.
                 accept(step)
+                # Only guards that support a post-admission check opt in.
+                # The controller still holds the authenticated slot lock.
+                return getattr(guard, "check_output", None)
     except Exception as exc:
         # Retain the exact input even after a committed, unacknowledged turn.
         cursor.check()
@@ -840,6 +863,7 @@ def run(
     expected=None,
     check_current=lambda: None,
     approval=None,
+    prepare_report=None,
 ):
     """Inspect or advance at most one turn under a bounded invocation budget."""
     require(action in ACTIONS, "invalid operation action")
@@ -925,7 +949,9 @@ def run(
 
     with (
         operation_control.admitted(deadline, request["limits"]),
-        _locked(path, action not in ("plan", "status")) as directory,
+        locked_checkpoint_directory(
+            path, action not in ("plan", "status")
+        ) as directory,
     ):
         cursor = Cursor(
             directory,
@@ -944,6 +970,20 @@ def run(
             expected is None or expected == digest(state),
             "operation changed since preview",
         )
+        check_output = None
+
+        def finish():
+            report = cursor.report()
+            # A direct caller receives the report itself. Only an encoder
+            # skipping an intermediate turn may defer the output fence.
+            # Failure after assembly is a lost reply to the durable turn.
+            if prepare_report is None or prepare_report(report):
+                if check_output is not None:
+                    check_output()
+                check_invocation()
+                cursor.check()
+            return report
+
         if phase == "complete" and action in ("status", "plan", "advance"):
             # A successful audit records a historical fact. It cannot extend
             # the lifetime of a retirement decision or its external inputs.
@@ -956,21 +996,21 @@ def run(
                     cursor.check()
 
                 current()
-                revalidate(cursor.report(), deadline, current)
+                check_output = revalidate(cursor.report(), deadline, current)
                 current()
         if action in ("status", "plan"):
-            return cursor.report()
+            return finish()
         if phase in TERMINAL:
             require(
                 action == "advance" or (action == "cancel" and phase == "cancelled"),
                 "operation already finished",
             )
-            return cursor.report()
+            return finish()
         if action in ("pause", "resume"):
             paused = action == "pause"
             if state["paused"] != paused:
                 cursor.save(paused=paused)
-            return cursor.report()
+            return finish()
         if action == "cancel":
             require(
                 not state["publication_started"]
@@ -1005,9 +1045,9 @@ def run(
                     approval == retirement_approval(state),
                     "retirement approval required",
                 )
-        _dispatch(cursor, adapter, deadline, check_current)
+        check_output = _dispatch(cursor, adapter, deadline, check_current)
         cursor.check()
-        return cursor.report()
+        return finish()
 
 
 def retirement_approval(state):

@@ -413,7 +413,7 @@
       "antfly_apply_head_rms_rope"
      ],
      "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION"
+      "ANTFLY_A4B_SCHEDULE_OFF"
      ],
      "backend": "metal",
      "fusedOps": [
@@ -545,7 +545,7 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION"
+      "ANTFLY_A4B_SCHEDULE_OFF"
      ],
      "backend": "metal",
      "fusedOps": [

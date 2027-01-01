@@ -109,7 +109,6 @@ int main(void) {
 class MetalPrecisePolicyTests(unittest.TestCase):
     RUNTIME_SOURCES = (
         BACKENDS / "metal_kernels.m",
-        BACKENDS / "metal_mtp_head_impl.h",
         ROOT / "zig/pkg/inference/src/ops/metal/bf16_mps.mm",
     )
 

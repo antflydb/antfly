@@ -96,6 +96,31 @@ def interrupt_checks():
             signal.signal(signum, handler)
 
 
+@contextmanager
+def checkpoint_publication():
+    """Finish reporting a committed prefix before honoring a stop request.
+
+    The caller invokes begin immediately before the atomic rename. Deadline,
+    generation and evidence checks still apply throughout publication.
+    """
+    with interrupt_checks() as stop:
+        token = None
+
+        def begin():
+            nonlocal token
+            stop()
+            token = _interrupted.set(None)
+
+        try:
+            yield begin
+        finally:
+            if token is not None:
+                _interrupted.reset(token)
+    # Restore the caller's handlers before checking the latched signal.
+    # A failed sync or verification takes precedence over cancellation.
+    stop()
+
+
 @dataclass(frozen=True)
 class Budget:
     deadline: float

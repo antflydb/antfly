@@ -16,6 +16,7 @@
 """Exercise SQL boot controls across a real ML-DSA enrollment."""
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -40,9 +41,14 @@ from conftest import (
     resolve_binary_path,
     setting_authority_header,
 )
-from helpers import ddl_publication_pending, ddl_topology_pending, wait_until
+from helpers import (
+    ddl_publication_pending,
+    ddl_topology_pending,
+    local_address_unavailable,
+    wait_until,
+)
 from store_root_fixture import registered_local_incarnation
-from test_backup_restore import _quepaxa_backend
+from test_backup_restore import _protected_voter, _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
 three_by_three_backup_cluster = _cluster_fixture
@@ -85,6 +91,10 @@ def _single_range_enforced(api, table):
         )
     except requests.Timeout:
         return False
+    except requests.ConnectionError as err:
+        if not local_address_unavailable(err):
+            raise
+        return False
     if not response.ok:
         return False
     status = response.json()
@@ -106,12 +116,18 @@ def test_enforcement_poll_needs_positive_evidence_after_timeout(monkeypatch):
         def json(self):
             return {"state": "enforced", "ranges": [{"state": self.state}]}
 
+    no_address = requests.ConnectionError()
+    no_address.__cause__ = OSError(errno.EADDRNOTAVAIL, "local port unavailable")
+    refused = requests.ConnectionError()
+    refused.__cause__ = OSError(errno.ECONNREFUSED, "voter unavailable")
     replies = iter(
         [
             requests.ReadTimeout(),
+            no_address,
             Status("installing"),
             Status("enforced"),
             requests.ConnectionError(),
+            refused,
         ]
     )
 
@@ -124,9 +140,11 @@ def test_enforcement_poll_needs_positive_evidence_after_timeout(monkeypatch):
     monkeypatch.setattr(requests, "get", read)
     assert not _single_range_enforced("http://unused.invalid", "child")
     assert not _single_range_enforced("http://unused.invalid", "child")
+    assert not _single_range_enforced("http://unused.invalid", "child")
     assert _single_range_enforced("http://unused.invalid", "child")
-    with pytest.raises(requests.ConnectionError):
-        _single_range_enforced("http://unused.invalid", "child")
+    for _ in range(2):
+        with pytest.raises(requests.ConnectionError):
+            _single_range_enforced("http://unused.invalid", "child")
 
 
 def _sql(server, statement, *, api_url=None, recovery_probe=False):
@@ -547,14 +565,132 @@ def _check_quepaxa_recovery_authority(cluster, boot, image):
     assert wait_until(rejected_by_owner, timeout_s=20), cluster.debug_logs()
 
 
-def _boot_observation(metadata_url, table_id=None, *, node=2):
+def _enroll_with_decoder_check(cluster, *, minimum, initial=None):
+    """Check the registration decoder independently of the ordinary table ceiling."""
+    if cluster.backend != "quepaxa":
+        cluster._enroll_store_roots()
+        return
+
+    from test_backup_restore import _is_metadata_not_leader_response
+
+    def status(index, deadline):
+        # This POST reads a linearizable snapshot. Root enrollment and decoder
+        # assertions stay outside the loop. Never substitute another voter.
+        while (remaining := deadline - time.monotonic()) > 0:
+            cluster.assert_processes_alive()
+            response = cluster.metadata_snapshot_response(
+                index, request_timeout_s=min(remaining, 5)
+            )
+            if response.status_code == 200:
+                return response.json()["status"]
+            if (
+                response.status_code != 503
+                or not _is_metadata_not_leader_response(response)
+                or response.text.strip() != "metadata authority unavailable"
+            ):
+                raise AssertionError(
+                    f"catalog voter {index + 1} returned HTTP {response.status_code}"
+                )
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise AssertionError(f"catalog voter {index + 1} did not establish authority")
+
+    baseline = status(0, time.monotonic() + 10)
+    if initial is not None:
+        assert baseline["store_registration_protocol_version"] == initial
+    ceiling = baseline["table_topology_protocol_version"]
+    cluster._enroll_store_roots()
+    deadline = time.monotonic() + 10
+    for index in range(len(cluster.metadata_procs)):
+        current = status(index, deadline)
+        assert current["store_registration_protocol_version"] >= minimum
+        assert current["table_topology_protocol_version"] == ceiling
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["transient", "denied", "unknown", "unmarked", "stale", "topology", "expired"],
+)
+def test_enrollment_snapshot_retries_only_proven_authority_loss(monkeypatch, problem):
+    from types import SimpleNamespace
+
+    calls = []
+    now = 0.0
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setitem(
+        globals(), "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    )
+
+    def snapshot(index, *, request_timeout_s):
+        assert 0 < request_timeout_s <= 5
+        calls.append(index)
+        if problem == "expired" and calls == [0, "enroll", 0]:
+            sleep(request_timeout_s)
+        response = requests.Response()
+        if index == 1 and problem == "expired":
+            # The two enrolled voters together consume the shared budget.
+            sleep(request_timeout_s)
+        if calls == [0, "enroll", 0, 1] and problem not in {"stale", "topology"}:
+            response.status_code = 403 if problem == "denied" else 503
+            if problem != "unmarked":
+                response.headers["X-Antfly-Metadata-Not-Leader"] = "true"
+            response._content = (
+                b"unknown"
+                if problem == "unknown"
+                else b"metadata authority unavailable"
+            )
+        else:
+            response.status_code = 200
+            response._content = json.dumps(
+                {
+                    "status": {
+                        "store_registration_protocol_version": (
+                            391
+                            if len(calls) == 1 or (problem == "stale" and index == 1)
+                            else 401
+                        ),
+                        "table_topology_protocol_version": (
+                            138 if problem == "topology" and index == 1 else 137
+                        ),
+                    }
+                }
+            ).encode()
+        return response
+
+    cluster = SimpleNamespace(
+        backend="quepaxa",
+        metadata_procs=[1, 2, 3],
+        assert_processes_alive=lambda: None,
+        metadata_snapshot_response=snapshot,
+        _enroll_store_roots=lambda: calls.append("enroll"),
+    )
+    if problem == "transient":
+        _enroll_with_decoder_check(cluster, minimum=401, initial=391)
+        assert calls == [0, "enroll", 0, 1, 1, 2]
+    else:
+        with pytest.raises(AssertionError):
+            _enroll_with_decoder_check(cluster, minimum=401, initial=391)
+        assert calls == [0, "enroll", 0, 1]
+        if problem == "expired":
+            assert now == 10
+
+
+def _boot_observation(metadata_url, table_id=None, *, node=2, timeout_s=4):
     query = {"node": node}
     if table_id is not None:
         query["binding_table"] = table_id
-    return _catalog_read(metadata_url, {"sql_relation_boot_read": query}, grant="admin")
+    return _catalog_read(
+        metadata_url,
+        {"sql_relation_boot_read": query},
+        grant="admin",
+        timeout_s=timeout_s,
+    )
 
 
-def _catalog_read(metadata_url, request, *, grant="read"):
+def _catalog_read(metadata_url, request, *, grant="read", timeout_s=4):
     body = json.dumps(request).encode()
     response = requests.post(
         metadata_url + "/internal/v1/system-catalog",
@@ -563,15 +699,19 @@ def _catalog_read(metadata_url, request, *, grant="read"):
             **internal_service_headers(),
             **setting_authority_header(body, grant),
             "Content-Type": "application/json",
-            "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
+            "X-Antfly-Raft-Mutation-Remaining-Ms": str(
+                max(1, min(3000, int(timeout_s * 1000)))
+            ),
             "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
             "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
         },
-        timeout=4,
+        timeout=timeout_s,
+        allow_redirects=False,
     )
     if response.status_code in (409, 503, 504):
         return None
     response.raise_for_status()
+    assert response.status_code == 200
     return response.json()
 
 
@@ -1270,23 +1410,18 @@ def test_raft_sql_boot_resumes_private_fk_with_replicated_parent(
             id="raft",
         ),
         _quepaxa_backend(auth_enabled=True, snapshot_enrollment_nodes=()),
-        pytest.param(
-            {
-                "backend": "raft",
-                "auth_enabled": True,
-                "owner_volume": True,
-                "snapshot_enrollment_nodes": (),
-                "protect_raft_wal": True,
-                "protect_primary": True,
-                "protect_raft_transfer": True,
-            },
-            id="protected-raft",
+        _protected_voter(
+            "raft",
+            test_id="protected-raft",
+            auth_enabled=True,
+            owner_volume=True,
+            snapshot_enrollment_nodes=(),
         ),
-        _quepaxa_backend(
+        _protected_voter(
+            "quepaxa",
             test_id="protected-quepaxa",
             auth_enabled=True,
             owner_volume=True,
-            protect_quepaxa_replica=True,
             snapshot_enrollment_nodes=(),
         ),
     ],
@@ -1296,26 +1431,13 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        baseline = cluster.metadata_snapshot(0)["status"]
-        # The initial split decoder already supports signed registrations.
-        # Root enrollment must advance the independent native FK lifetime
-        # capability without advancing the ordinary table command ceiling.
-        assert baseline["store_registration_protocol_version"] == 391
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
     protected = (
         f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING" in cluster.process_env
     )
-    cluster._enroll_store_roots()
+    _enroll_with_decoder_check(cluster, minimum=401, initial=391)
     if cluster.backend == "quepaxa":
-        for index in range(len(cluster.metadata_procs)):
-            status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 401
-            assert (
-                status["table_topology_protocol_version"]
-                == baseline["table_topology_protocol_version"]
-            )
         # Root enrollment activates the proof decoder after the initial
         # registration. Re-register immediately instead of waiting for a probe.
         owner = cluster.data_procs[0]
@@ -1513,20 +1635,8 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
 _encrypted_fk_clusters = pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        _quepaxa_backend(
-            auth_enabled=True, owner_volume=True, protect_quepaxa_replica=True
-        ),
-        pytest.param(
-            dict(
-                backend="raft",
-                auth_enabled=True,
-                owner_volume=True,
-                protect_raft_wal=True,
-                protect_primary=True,
-                protect_raft_transfer=True,
-            ),
-            id="raft",
-        ),
+        _protected_voter("quepaxa", auth_enabled=True, owner_volume=True),
+        _protected_voter("raft", auth_enabled=True, owner_volume=True),
     ],
     indirect=True,
 )
@@ -1551,6 +1661,154 @@ def _reject_fk_mutations(cluster, writer, parent_api, insert, delete):
             rejected.text,
             cluster.debug_logs(),
         )
+
+
+def _public_fk_table_id(writer, name, *, timeout_s=5, replacement=None):
+    response = requests.get(
+        writer + "/tables/" + name,
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=timeout_s,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    assert response.status_code == 200
+    table_id = int(response.json()["table_id"])
+    assert table_id > 0
+    if replacement is not None:
+        original, constraint = replacement
+        if table_id == original or constraint not in response.text:
+            return None
+    return table_id
+
+
+def _wait_for_fk_read(read, *, timeout_s, request_limit, retry_not_found=False):
+    # Only for positive observations. A missed read cannot establish
+    # that a voter is fenced or that a write had no effect.
+    deadline = time.monotonic() + timeout_s
+
+    def observe():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            result = read(min(request_limit, remaining))
+        except requests.ReadTimeout:
+            return None
+        except requests.ConnectionError as err:
+            if not local_address_unavailable(err):
+                raise
+            return None
+        return result if time.monotonic() < deadline else None
+
+    return wait_until(observe, timeout_s=timeout_s, retry_not_found=retry_not_found)
+
+
+def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45, replacement=None):
+    # CREATE already returned. Only repeat the read proving publication.
+    # The recovery check without a new CREATE uses a single direct read.
+    return _wait_for_fk_read(
+        lambda budget: _public_fk_table_id(
+            writer, name, timeout_s=budget, replacement=replacement
+        ),
+        timeout_s=timeout_s,
+        request_limit=5,
+        retry_not_found=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "published",
+        "expired",
+        "late",
+        "denied",
+        "unmarked",
+        "connection",
+        "replacement",
+        "no-address",
+        "refused",
+        "stale",
+    ],
+)
+def test_fk_publication_poll_respects_read_deadline(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import helpers
+
+    now = 0
+    calls = []
+    writer = "http://unused.invalid"
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setitem(globals(), "time", clock)
+    monkeypatch.setattr(helpers, "time", clock)
+
+    def read(url, *, auth, timeout, allow_redirects):
+        assert url == writer + "/tables/remote_child"
+        assert auth == ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert not allow_redirects
+        calls.append(timeout)
+        if len(calls) == 1 or case == "expired":
+            sleep(timeout)
+            raise requests.ReadTimeout()
+        if case == "connection":
+            raise requests.ConnectionError()
+        if case in ("no-address", "refused") and len(calls) == 2:
+            code = errno.EADDRNOTAVAIL if case == "no-address" else errno.ECONNREFUSED
+            try:
+                raise OSError(code, "socket")
+            except OSError as error:
+                raise requests.ConnectionError() from error
+        if case == "late":
+            sleep(timeout)
+        response = requests.Response()
+        response.status_code = {"denied": 403, "unmarked": 503}.get(case, 200)
+        response._content = b'{"table_id": 19}'
+        if case == "stale":
+            if len(calls) == 2:
+                response._content = b'{"table_id": 18, "constraint": "lost_fk"}'
+            if len(calls) == 4:
+                response._content = b'{"table_id": 19, "constraint": "lost_fk"}'
+        if case == "published" and len(calls) == 2:
+            response.status_code = 404
+        if case == "published" and len(calls) == 3:
+            response.status_code = 503
+            response._content = b'{"retryable": true}'
+        return response
+
+    monkeypatch.setattr(requests, "get", read)
+    if case == "replacement":
+        with pytest.raises(requests.ReadTimeout):
+            _public_fk_table_id(writer, "remote_child")
+        assert calls == [5]
+        return
+    if case in {"denied", "unmarked", "connection", "refused"}:
+        error = (
+            requests.ConnectionError
+            if case in ("connection", "refused")
+            else requests.HTTPError
+        )
+        with pytest.raises(error):
+            _wait_for_public_fk_table_id(writer, "remote_child", timeout_s=9)
+        assert calls == [5, 3]
+        return
+    result = _wait_for_public_fk_table_id(
+        writer,
+        "remote_child",
+        timeout_s=9,
+        replacement=(18, "lost_fk") if case == "stale" else None,
+    )
+    if case == "no-address":
+        assert result == 19 and calls == [5, 3, 2]
+    elif case in ("published", "stale"):
+        assert result == 19 and calls == [5, 3, 2, 1]
+    else:
+        assert result is None and calls == [5, 3] and now == 9
 
 
 @_encrypted_fk_clusters
@@ -1617,17 +1875,7 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
         "CONSTRAINT remote_fk FOREIGN KEY (parent_id) REFERENCES remote_parent(id))"
     )
 
-    def public_id(name):
-        response = requests.get(
-            writer + "/tables/" + name,
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=5,
-        )
-        if response.ok:
-            return int(response.json()["table_id"])
-        return None
-
-    child_id = wait_until(lambda: public_id("remote_child"), timeout_s=45)
+    child_id = _wait_for_public_fk_table_id(writer, "remote_child")
     assert child_id, cluster.debug_logs()
 
     def image(index, table):
@@ -1648,7 +1896,7 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     assert restarted["unclean_restart"]
     assert boot(1) == parent_boot
     assert image(1, parent_id) == original_parent
-    replacement = public_id("remote_child")
+    replacement = _public_fk_table_id(writer, "remote_child")
     assert replacement and replacement != child_id
     assert wait_until(
         lambda: _single_range_enforced(writer, "remote_child"), timeout_s=30
@@ -1681,6 +1929,203 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     assert sql("SELECT parent_id FROM remote_child")["rows"] == [["43"]]
 
 
+def _replacement_boot(metadata, node, old_boot, *, require_fk=False):
+    current = _boot_observation(metadata, node=node)
+    return _validate_replacement(current, node, old_boot, require_fk=require_fk)
+
+
+def _validate_replacement(current, node, old_boot, *, require_fk=False):
+    if not current or not current["registration_current"]:
+        return None
+    previous = old_boot["record"]
+    boot = current.get("record")
+    if not boot or boot["generation"] <= previous["generation"]:
+        return None
+    assert boot["node_id"] == previous["node_id"] == node
+    assert boot["identity"] == previous["identity"]
+    assert boot["unclean_restart"] and boot["instance"] != previous["instance"]
+    assert boot["phase"] in {"recovering", "ready"}
+    assert current["sql_binding_pq_key_id"] == old_boot["sql_binding_pq_key_id"]
+    if require_fk:
+        pin = current.get("fk_generation_pq_key_id")
+        if not pin:
+            return None
+        assert pin == old_boot["fk_generation_pq_key_id"]
+    return boot
+
+
+def _wait_for_ready_fk_owner(metadata, node, previous, *, timeout_s=120):
+    def read(budget):
+        current = _boot_observation(metadata, node=node, timeout_s=budget)
+        boot = _validate_replacement(current, node, previous)
+        return current if boot and boot["phase"] == "ready" else None
+
+    return _wait_for_fk_read(read, timeout_s=timeout_s, request_limit=4)
+
+
+def _require_recovering_fk_owner(metadata, node, previous):
+    # Use a direct observation while the parent is stopped. A missed
+    # catalog read or an old registration cannot establish the fence.
+    boot = _replacement_boot(metadata, node, previous)
+    assert boot and boot["phase"] == "recovering"
+
+
+def _restart_private_fk_owner(cluster, index, metadata, previous, gate):
+    cluster.restart_crashed_node(metadata=False, index=index)
+    if gate is None:
+        return None
+    # SIGKILL cannot fence the old boot in the catalog. A surviving worker
+    # can still submit publish_child with the already released image until
+    # the catalog admits the next boot. Recovery may need the gate open
+    # before it can move from recovering to ready.
+    node = cluster.data_node_ids[index]
+    after = wait_until(
+        lambda: _replacement_boot(metadata, node, previous), timeout_s=60
+    )
+    assert after, cluster.debug_logs()
+    gate.heal()
+    return after
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["recovered", "late", "denied", "wrong-key", "stale", "recovering", "unavailable"],
+)
+def test_fk_owner_poll_requires_exact_live_boot_within_deadline(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import helpers
+
+    node = 5
+    previous = dict(
+        registration_current=True,
+        sql_binding_pq_key_id=[9] * 32,
+        record=dict(
+            node_id=node,
+            identity={"node_id": node},
+            phase="ready",
+            generation=3,
+            instance=[1],
+        ),
+    )
+    replacement = dict(
+        previous["record"], generation=4, instance=[2], unclean_restart=True
+    )
+    current = dict(previous, record=replacement)
+    now = 0
+    calls = []
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setitem(globals(), "time", clock)
+    monkeypatch.setattr(helpers, "time", clock)
+    monkeypatch.setitem(globals(), "internal_service_headers", dict)
+    monkeypatch.setitem(globals(), "setting_authority_header", lambda *_: {})
+
+    def post(url, *, data, headers, timeout, allow_redirects):
+        assert url == "http://catalog.invalid/internal/v1/system-catalog"
+        assert json.loads(data) == {"sql_relation_boot_read": {"node": node}}
+        assert not allow_redirects
+        assert int(headers["X-Antfly-Raft-Mutation-Remaining-Ms"]) == min(
+            3000, timeout * 1000
+        )
+        calls.append(timeout)
+        if len(calls) == 1 and case not in ("recovering", "unavailable"):
+            try:
+                raise OSError(errno.EADDRNOTAVAIL, "local port unavailable")
+            except OSError as err:
+                raise requests.ConnectionError() from err
+        response = requests.Response()
+        response.status_code = {"denied": 403, "unavailable": 503}.get(case, 200)
+        if case == "late":
+            sleep(timeout)
+        if case == "wrong-key":
+            current["sql_binding_pq_key_id"] = [8] * 32
+        if case == "recovering":
+            replacement["phase"] = "recovering"
+        response._content = json.dumps(
+            previous if case == "stale" else current
+        ).encode()
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    metadata = "http://catalog.invalid"
+    if case in ("recovering", "unavailable"):
+        if case == "recovering":
+            _require_recovering_fk_owner(metadata, node, previous)
+        else:
+            with pytest.raises(AssertionError):
+                _require_recovering_fk_owner(metadata, node, previous)
+        assert calls == [4]
+    elif case in ("wrong-key", "denied"):
+        with pytest.raises(
+            AssertionError if case == "wrong-key" else requests.HTTPError
+        ):
+            _wait_for_ready_fk_owner(metadata, node, previous, timeout_s=3)
+        assert calls == [3, 2]
+    else:
+        observed = _wait_for_ready_fk_owner(metadata, node, previous, timeout_s=3)
+        if case == "recovered":
+            assert observed == current and calls == [3, 2]
+        else:
+            assert observed is None and now == 3
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_private_fk_publication_waits_for_replacement_boot(monkeypatch, index):
+    from types import SimpleNamespace
+
+    nodes = [101, 102]
+    node = nodes[index]
+    old = dict(node_id=node, generation=2, identity={"node_id": node}, instance=[1])
+    previous = dict(
+        record=old, sql_binding_pq_key_id="owner", registration_current=True
+    )
+    replacement = dict(
+        old, generation=3, instance=[2], unclean_restart=True, phase="recovering"
+    )
+    current = dict(previous, record=replacement)
+    states = iter([None, previous, dict(current, registration_current=False), current])
+    steps = []
+
+    def observe(url, *, node):
+        assert url == "metadata" and node == nodes[index]
+        steps.append("read")
+        return next(states)
+
+    def wait(check, *, timeout_s):
+        assert timeout_s > 0
+        for _ in range(3):
+            assert check() is None
+        return check()
+
+    monkeypatch.setitem(globals(), "_boot_observation", observe)
+    monkeypatch.setitem(globals(), "wait_until", wait)
+    cluster = SimpleNamespace(
+        data_node_ids=nodes,
+        restart_crashed_node=lambda metadata, index: steps.append((metadata, index)),
+    )
+    gate = SimpleNamespace(heal=lambda: steps.append("heal"))
+    assert (
+        _restart_private_fk_owner(cluster, index, "metadata", previous, gate)
+        == replacement
+    )
+    assert steps == [(False, index), "read", "read", "read", "read", "heal"]
+
+    for bad in (
+        dict(current, sql_binding_pq_key_id="changed"),
+        dict(current, record=dict(replacement, instance=old["instance"])),
+        dict(current, record=dict(replacement, unclean_restart=False)),
+        dict(current, record=dict(replacement, identity={"node_id": 99})),
+    ):
+        monkeypatch.setitem(globals(), "_boot_observation", lambda *a, **k: bad)
+        with pytest.raises(AssertionError):
+            _replacement_boot("metadata", node, previous)
+
+
 _PARENT_STOPS = {
     "replicated-stage": ("initial_fk_parent_receipt", "staging_parents"),
     "replicated-activated": ("initial_fk_activated", "acknowledging_parents"),
@@ -1693,7 +2138,7 @@ _PARENT_STOPS = {
 
 @pytest.fixture
 def private_child_gate(request, monkeypatch):
-    """Hold the requested transition until the private child owner stops."""
+    """Hold the transition through the replacement owner's catalog claim."""
     if request.node.callspec.params["scenario"] == "before-stamp":
         yield None
         return
@@ -1732,18 +2177,7 @@ def test_encrypted_private_fk_owner_loss(
     from test_backup_restore import _table_directory_stores, _verify_directory_key
 
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        ceiling = cluster.metadata_snapshot(0)["status"][
-            "table_topology_protocol_version"
-        ]
-    cluster._enroll_store_roots()
-    if cluster.backend == "quepaxa":
-        # The registration decoder is independent of the ordinary table
-        # command ceiling. Check both before taking any data owner offline.
-        for index in range(len(cluster.metadata_procs)):
-            status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 396
-            assert status["table_topology_protocol_version"] == ceiling
+    _enroll_with_decoder_check(cluster, minimum=396)
     replicated = scenario.startswith("replicated-")
     parent_only = scenario.startswith("parent-only-")
     stop_phase = (
@@ -1772,7 +2206,7 @@ def test_encrypted_private_fk_owner_loss(
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
 
-    def ready(after=0, node=node):
+    def ready(node):
         observed = _boot_observation(metadata, node=node)
         if (
             observed
@@ -1780,7 +2214,7 @@ def test_encrypted_private_fk_owner_loss(
             and observed.get("sql_binding_pq_key_id")
         ):
             boot = observed["record"]
-            if boot and boot["phase"] == "ready" and boot["generation"] > after:
+            if boot and boot["phase"] == "ready" and boot["generation"] > 0:
                 return observed
         return None
 
@@ -1960,7 +2394,6 @@ def test_encrypted_private_fk_owner_loss(
                 statement,
             )
             return
-        private_child_gate.heal()
     pending_tables = [parent["table"]["table_id"] for parent in job["plan"]["parents"]]
     assert set(pending_tables) == set(parent_owners) | (
         {other_id} if replicated else set()
@@ -2010,7 +2443,7 @@ def test_encrypted_private_fk_owner_loss(
             parent_process = cluster.data_procs[parent_owners[table_id][0]]
             parent_process.send_signal(signal.SIGSTOP)
             held.callback(parent_process.send_signal, signal.SIGCONT)
-        cluster.restart_crashed_node(metadata=False, index=0)
+        _restart_private_fk_owner(cluster, 0, metadata, before, private_child_gate)
         if remote:
 
             def canceling():
@@ -2023,7 +2456,7 @@ def test_encrypted_private_fk_owner_loss(
             assert not blocked["parent_canceled"]
             assert "lost_parent_boots" not in blocked
             assert directory.is_dir()
-            assert not ready(before["record"]["generation"])
+            _require_recovering_fk_owner(metadata, node, before)
             # Crash with an outstanding receipt. The recovered child must
             # neither forget its journal nor adopt the old private image.
             _committed_private_retirement(root, job, wait=True)
@@ -2065,8 +2498,8 @@ def test_encrypted_private_fk_owner_loss(
                     assert not progress["parent_canceled"]
                     assert progress["native_initialized"] == image
                     assert waiting.is_file() and directory.is_dir()
-                    assert not ready(before["record"]["generation"])
-    after = wait_until(lambda: ready(before["record"]["generation"]), timeout_s=120)
+                    _require_recovering_fk_owner(metadata, node, before)
+    after = _wait_for_ready_fk_owner(metadata, node, before)
     assert after, cluster.debug_logs()
     assert after["record"]["unclean_restart"]
     assert before["sql_binding_pq_key_id"] == after["sql_binding_pq_key_id"]
@@ -2122,7 +2555,7 @@ def test_encrypted_private_fk_owner_loss(
         cluster.restart_crashed_node(metadata=True, index=2)
     trash.unlink()
     cluster.restart_crashed_node(metadata=False, index=0)
-    replayed = wait_until(lambda: ready(after["record"]["generation"]), timeout_s=120)
+    replayed = _wait_for_ready_fk_owner(metadata, node, after)
     assert replayed and replayed["record"]["unclean_restart"], cluster.debug_logs()
     assert replayed["sql_binding_pq_key_id"] == before["sql_binding_pq_key_id"]
     assert _catalog_read(metadata, query) == terminal
@@ -2136,12 +2569,7 @@ def test_encrypted_private_fk_owner_loss(
         owner_node = cluster.data_node_ids[index]
         if table_id in lost_tables:
             loss = losses[lost_tables.index(table_id)]
-            recovered_parent = wait_until(
-                lambda prior=old_boot, owner=owner_node: ready(
-                    prior["record"]["generation"], owner
-                ),
-                timeout_s=120,
-            )
+            recovered_parent = _wait_for_ready_fk_owner(metadata, owner_node, old_boot)
             assert recovered_parent and recovered_parent["record"]["unclean_restart"], (
                 cluster.debug_logs()
             )
@@ -2175,19 +2603,9 @@ def test_encrypted_private_fk_owner_loss(
         _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=writer)
     _sql(cluster, statement, api_url=writer)
 
-    def published():
-        response = requests.get(
-            writer + "/tables/lost_child",
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=5,
-        )
-        return (
-            response.ok
-            and int(response.json()["table_id"]) != child
-            and "lost_fk" in response.text
-        )
-
-    assert wait_until(published, timeout_s=45), cluster.debug_logs()
+    assert _wait_for_public_fk_table_id(
+        writer, "lost_child", replacement=(child, "lost_fk")
+    ), cluster.debug_logs()
     if remote or replicated:
         assert wait_until(
             lambda: _single_range_enforced(writer, "lost_child"), timeout_s=30
@@ -2249,34 +2667,11 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
             json.loads(Path(ring).read_text())["active"],
         )
 
-    cluster.restart_crashed_node(metadata=False, index=1)
-
-    def replacement(*, require_fk=False):
-        current = _boot_observation(metadata, node=parent_node)
-        if not current or not current["registration_current"]:
-            return None
-        boot = current.get("record")
-        if not boot or boot["generation"] <= old_boot["record"]["generation"]:
-            return None
-        assert current["sql_binding_pq_key_id"] == old_boot["sql_binding_pq_key_id"]
-        if require_fk:
-            pin = current.get("fk_generation_pq_key_id")
-            if not pin:
-                return None
-            assert pin == old_boot["fk_generation_pq_key_id"]
-        assert (
-            boot["unclean_restart"]
-            and boot["instance"] != old_boot["record"]["instance"]
-        )
-        return boot
-
-    after = wait_until(replacement, timeout_s=60)
-    assert after, cluster.debug_logs()
-    gate.heal()
+    after = _restart_private_fk_owner(cluster, 1, metadata, old_boot, gate)
     published = job["phase"] == "publishing_child"
 
-    def terminal():
-        state = _catalog_read(metadata, query)
+    def terminal(budget):
+        state = _catalog_read(metadata, query, timeout_s=budget)
         if not state:
             return None
         assert state["plan_digest"] == job["plan_digest"]
@@ -2285,7 +2680,7 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
             return state
         return None
 
-    settled = wait_until(terminal, timeout_s=90)
+    settled = _wait_for_fk_read(terminal, timeout_s=90, request_limit=4)
     assert settled, cluster.debug_logs()
     assert settled["phase"] == ("published" if published else "canceled")
     assert not settled.get("native_initialized")
@@ -2309,7 +2704,9 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
         assert not settled["child_released"]
 
     def parent_ready():
-        state = replacement(require_fk=not published)
+        state = _replacement_boot(
+            metadata, parent_node, old_boot, require_fk=not published
+        )
         if not state or state["phase"] != "ready":
             return False
         assert state["generation"] == after["generation"]
@@ -2454,23 +2851,12 @@ def _rewrap_replacement_primaries(cluster, node, groups):
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        pytest.param(
-            {
-                "backend": "raft",
-                "auth_enabled": True,
-                "data_voters": 4,
-                "protect_raft_wal": True,
-                "owner_volume": True,
-                "protect_primary": True,
-                "protect_raft_transfer": True,
-            },
-            id="raft",
-        ),
-        _quepaxa_backend(
+        _protected_voter("raft", auth_enabled=True, data_voters=4, owner_volume=True),
+        _protected_voter(
+            "quepaxa",
             auth_enabled=True,
             data_voters=4,
             owner_volume=True,
-            protect_quepaxa_replica=True,
             repair_placements=True,
         ),
     ],

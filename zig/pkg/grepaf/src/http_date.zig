@@ -19,13 +19,6 @@ const std = @import("std");
 pub fn parse(raw: []const u8, now: i64) ?i64 {
     const value = std.mem.trim(u8, raw, " \t");
     const weekday = value[0 .. std.mem.indexOfAny(u8, value, " ,") orelse return null];
-    const weekdays = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-    var valid_day = false;
-    for (weekdays) |name| if (std.mem.eql(u8, weekday, name)) {
-        valid_day = true;
-        break;
-    };
-    if (!valid_day) return null;
     // Match the wire layout before reading any fields. Tokenizing on all
     // punctuation also accepts negative fields and malformed time separators.
     const rest = value[weekday.len..];
@@ -50,13 +43,7 @@ pub fn parse(raw: []const u8, now: i64) ?i64 {
     const second = number(clock[6..8]) orelse return null;
     const years = if (asctime) rest[17..21] else rest[9 .. rest.len - 13];
     var year: i64 = number(years) orelse return null;
-    if (obsolete) {
-        // RFC 850 dates more than 50 years in the future denote the past century.
-        const current_year: i64 = @intCast((std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, now)) }).getEpochDay().calculateYearDay().year);
-        year += @divFloor(current_year, 100) * 100;
-        if (year > current_year + 50) year -= 100;
-    }
-    if (year < 1601 or year > 9999 or hour > 23 or minute > 59 or second > 59) return null;
+    if (hour > 23 or minute > 59 or second > 59) return null;
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     var month: i64 = 0;
     for (months, 1..) |name, index| if (std.mem.eql(u8, name, month_name)) {
@@ -65,13 +52,18 @@ pub fn parse(raw: []const u8, now: i64) ?i64 {
     };
     if (month == 0) return null;
     if (obsolete) {
+        // Resolve RFC 850 years against the latest date 50 years ahead,
+        // even if that date falls in the next century.
         const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, now)) };
         const current = epoch.getEpochDay().calculateYearDay();
+        const latest_year = @as(i64, current.year) + 50;
+        year += @divFloor(latest_year, 100) * 100;
         const md = current.calculateMonthDay();
         const current_month: i64 = @backingInt(md.month);
         const later = month > current_month or (month == current_month and (day > @as(i64, md.day_index) + 1 or (day == @as(i64, md.day_index) + 1 and hour * 3600 + minute * 60 + second > @mod(now, 86400))));
-        if (year == @as(i64, current.year) + 50 and later) year -= 100;
+        if (year > latest_year or (year == latest_year and later)) year -= 100;
     }
+    if (year < 1601 or year > 9999) return null;
     const leap = @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
     const month_days = [_]u8{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     if (day == 0 or day > month_days[@intCast(month - 1)]) return null;
@@ -81,6 +73,12 @@ pub fn parse(raw: []const u8, now: i64) ?i64 {
     const yoe = y - era * 400;
     const doy = @divFloor(153 * (month + @as(i64, if (month > 2) -3 else 9)) + 2, 5) + day - 1;
     const days = era * 146097 + yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy - 719468;
+    // The Unix epoch was a Thursday. Validate against the resolved year.
+    const weekdays: []const []const u8 = if (obsolete)
+        &.{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }
+    else
+        &.{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    if (!std.mem.eql(u8, weekday, weekdays[@intCast(@mod(days + 4, 7))])) return null;
     return days * 86400 + hour * 3600 + minute * 60 + second;
 }
 
@@ -122,9 +120,17 @@ test "HTTP-date formats, obsolete year rollover and bounded Retry-After" {
         try t.expectEqual(@as(?u64, null), retryMilliseconds(invalid, timestamp, 30_000));
 }
 
+test "Retry-After rejects a mismatched weekday in every HTTP date format" {
+    const now = parse("Thu, 01 Jan 2026 12:00:00 GMT", 0).?;
+    for ([_][]const u8{ "Fri, 01 Jan 2026 12:00:07 GMT", "Friday, 01-Jan-26 12:00:07 GMT", "Fri Jan  1 12:00:07 2026" }) |value|
+        try std.testing.expectEqual(@as(?u64, null), retrySeconds(value, now));
+}
+
 test "RFC850 fifty-year boundary includes month day and time" {
     const now = parse("Fri, 16 Oct 2026 12:00:00 GMT", 0).?;
-    try std.testing.expectEqual(parse("Fri, 16 Oct 2076 12:00:00 GMT", now), parse("Friday, 16-Oct-76 12:00:00 GMT", now));
-    try std.testing.expectEqual(parse("Fri, 16 Oct 1976 12:00:01 GMT", now), parse("Friday, 16-Oct-76 12:00:01 GMT", now));
-    try std.testing.expectEqual(parse("Fri, 17 Oct 1976 00:00:00 GMT", now), parse("Friday, 17-Oct-76 00:00:00 GMT", now));
+    try std.testing.expectEqual(parse("Fri, 16 Oct 2076 12:00:00 GMT", now).?, parse("Friday, 16-Oct-76 12:00:00 GMT", now).?);
+    try std.testing.expectEqual(parse("Sat, 16 Oct 1976 12:00:01 GMT", now).?, parse("Saturday, 16-Oct-76 12:00:01 GMT", now).?);
+    try std.testing.expectEqual(parse("Sun, 17 Oct 1976 00:00:00 GMT", now).?, parse("Sunday, 17-Oct-76 00:00:00 GMT", now).?);
+    const century_end = parse("Fri, 31 Dec 1999 23:59:59 GMT", 0).?;
+    try std.testing.expectEqual(@as(?u64, 1), retrySeconds("Saturday, 01-Jan-00 00:00:00 GMT", century_end));
 }

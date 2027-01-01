@@ -1714,7 +1714,6 @@ def test_partition_birth_fault_targets_only_new_child_receipts():
 class OcrPublicationFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
-        self.block_decoder = threading.Event()
         self.hold_extraction = threading.Event()
         self.extraction_append = None
         self.extraction_publisher = None
@@ -1729,6 +1728,20 @@ class OcrPublicationFault(OwnerLinkFault):
         offset = 123 + (32 if body[122] & 2 else 0) + 48
         entry = parse_owner_control(body[offset:-32], "")
         batch = entry.get("batch")
+        # An activated shard wraps the batch in statement_entry.Wire.
+        # Only decode its declared row field, never arbitrary document text.
+        if "statement_v1" in entry:
+            stamp = entry["statement_v1"]
+            rows = entry.get("statement_rows")
+            if (
+                batch is not None
+                or not isinstance(stamp, list)
+                or len(stamp) != 128
+                or stamp[:4] != list(b"ATS1")
+                or not isinstance(rows, str)
+            ):
+                return None
+            batch = parse_owner_control(rows, "")
         if not isinstance(batch, dict):
             return None
         publication = batch.get("_artifact_publication")
@@ -1744,11 +1757,6 @@ class OcrPublicationFault(OwnerLinkFault):
         if path != "/quepaxa/v1/peer" or len(body) < 45:
             return False
         sender = int.from_bytes(body[5:13], "little")
-        receiver = int.from_bytes(body[13:21], "little")
-        if self.block_decoder.is_set():
-            # Only voter 6's capability checks fail. Ordinary replication
-            # and maintenance stay live.
-            return body[:5] == b"QPN1\x13" and 6 in (sender, receiver)
         if not self.hold_extraction.is_set():
             return False
         mode = self.extraction_mode(body)
@@ -1765,6 +1773,40 @@ class OcrPublicationFault(OwnerLinkFault):
             if self.extraction_publisher is None:
                 self.extraction_publisher = sender
             return sender == self.extraction_publisher
+
+
+def test_ocr_fault_only_matches_an_extraction_publication_in_the_command():
+    publication = {
+        "_artifact_publication": {
+            "producer_kind": "enrichment",
+            "producer_name": "document_units_v1",
+            "mode": "publish",
+        }
+    }
+
+    def record(payload, predecessor=False):
+        frame = bytearray(123)
+        frame[:5] = b"QPN1\x01"
+        frame[122] = 3 if predecessor else 1
+        frame.extend(bytes((32 if predecessor else 0) + 48))
+        frame.extend(json.dumps(payload).encode())
+        return bytes(frame) + bytes(32)
+
+    extract = OcrPublicationFault.extraction_mode
+    assert extract(record({"batch": publication})) == "publish"
+    entry = {
+        "statement_v1": list(b"ATS1" + bytes(124)),
+        "batch": None,
+        "statement_rows": json.dumps(publication),
+    }
+    assert extract(record(entry, True)) == "publish"
+    for invalid in (
+        {"batch": publication},
+        {"statement_v1": [0] * 128},
+        {"statement_rows": "{"},
+        {"statement_rows": json.dumps({"inserts": {"decoy": publication}})},
+    ):
+        assert extract(record({**entry, **invalid})) is None
 
 
 class CdcUploadFault(OwnerLinkFault):
@@ -2315,6 +2357,74 @@ def test_dag_activation_probe_does_not_probe_its_own_forwarded_requests():
     assert fault.stale_acquire == (409, "GraphConstraintRevisionChanged")
 
 
+class PendingBeginFault(OwnerLinkFault):
+    """Withhold one applied coordinator reply until a status probe returns."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.probed = threading.Event()
+        self.coordinator = None
+        self.accepted = []
+        self.transactions = set()
+        self.phases = []
+        self.prepared = set()
+
+    def block(self, index, body):
+        return False
+
+    def observe_request(self, body):
+        with self.lock:
+            if not self.coordinator or not body.get("_fault_path", "").endswith(
+                "/txn-prepare"
+            ):
+                return
+            identity = self.transaction_identity(body)
+            if identity and identity[0] == self.coordinator[0]:
+                if not self.prepared:
+                    self.phases.append("prepare")
+                self.prepared.add(identity[1])
+
+    def observe_response(self, index, body, response):
+        path = body.get("_fault_path", "")
+        if not path.endswith("/txn-status") or response.status_code != 200:
+            return
+        with self.lock:
+            if (
+                self.coordinator == self.transaction_identity(body)
+                and not self.prepared
+            ):
+                self.phases.append(response.json().get("status"))
+                self.probed.set()
+
+    def drop_reply(self, index, body):
+        if (
+            not body.get("_fault_path", "").endswith("/txn-begin")
+            or body.get("source_producer") != "ordinary"
+            or body.get("retain_terminal") is not False
+            or len(body.get("participants", ())) < 2
+        ):
+            return False
+        with self.lock:
+            identity = self.transaction_identity(body)
+            if not identity:
+                return False
+            # A follower receives the complete roster too. Only a second
+            # acceptance at the original group can confirm the coordinator.
+            self.transactions.add(identity[0])
+            if self.coordinator and self.coordinator != identity:
+                return False
+            self.accepted.append(body.copy())
+            self.phases.append("begin")
+            if self.coordinator is not None:
+                return False
+            self.coordinator = identity
+            self.reply_dropped.set()
+        # Let the caller's real response deadline expire. Keep other
+        # connections open for the quorum read and matching confirmation.
+        self.probed.wait(10)
+        return True
+
+
 class BackupReplyFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
@@ -2754,9 +2864,11 @@ def inject_owner_link_fault(window, params, monkeypatch):
         "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
+    elif window == "pending_coordinator":
+        fault_type = PendingBeginFault
     elif window == "partition_child_receipt":
         fault_type = PartitionBirthFault
-    elif window in ("ocr_decoder", "ocr_stage"):
+    elif window == "ocr_stage":
         fault_type = OcrPublicationFault
     elif window.startswith("cdc_"):
         fault_type = CdcUploadFault
@@ -2828,7 +2940,7 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     proxy_raft = (
         peers_only
         or params.get("crash") == "raft_quorum"
-        or window in ("initial_fk_child_provision", "ocr_decoder", "ocr_stage")
+        or window in ("initial_fk_child_provision", "ocr_stage")
     )
     proxy_catalog = (
         window
@@ -3140,6 +3252,61 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
 @pytest.fixture
 def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
     return three_by_three_backup_cluster
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["pending_coordinator"], indirect=True)
+def test_pending_coordinator_begin_confirms_original_batch(
+    faulted_merge_cluster, owner_link_fault
+):
+    cluster = faulted_merge_cluster
+    fault = owner_link_fault
+    table = "pending_coordinator"
+    rows = {"0:left": {"value": 7}, "z:right": {"value": 8}}
+    with requests.Session() as session:
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 2}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        with cluster.additional_data_frontend() as (ingress, _, gateway):
+            for key in rows:
+                assert backups._seed_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    {key + "-warm": {"value": 0}},
+                    api_url=ingress,
+                )
+            # Issue exactly one public mutation, with no retained request key.
+            response = session.post(
+                f"{ingress}/tables/{table}/batch",
+                json={"inserts": rows, "sync_level": "write"},
+                timeout=40,
+                allow_redirects=False,
+            )
+            assert gateway.poll() is None
+            assert fault.reply_dropped.is_set(), response.status_code
+            assert response.status_code == 201, (response.status_code, response.text)
+            assert response.json()["inserted"] == len(rows)
+            assert fault.phases == ["begin", "pending", "begin", "prepare"]
+            assert len(fault.accepted) == 2 and fault.accepted[0] == fault.accepted[1]
+            assert len(fault.transactions) == 1
+            assert len(fault.prepared) == 2
+        for key, expected in rows.items():
+            actual = wait_until(
+                lambda key=key: backups._lookup_doc_from_url(
+                    session,
+                    cluster.data_api_urls[1],
+                    table,
+                    key,
+                    consistency="read_index",
+                ),
+                timeout_s=20,
+            )
+            assert actual == expected, cluster.debug_logs()
 
 
 @backups.both_replication_backends

@@ -22886,6 +22886,26 @@ test "api query contract lowers live context filters into stored-row filters" {
     try std.testing.expectError(error.UnsupportedQueryRequest, lowerPublicFilterToRowFilterAlloc(alloc, match.value));
 }
 
+test "api query contract global distance bounds survive worker transport" {
+    const alloc = std.testing.allocator;
+    const body =
+        \\{"embeddings":{"worker_vectors":[0,1,0]},"indexes":["worker_vectors"],"distance_under":0.1,"distance_over":-0.25,"limit":10}
+    ;
+    var parsed = try parsePublicQueryRequest(alloc, null, "docs", body);
+    defer parsed.deinit(alloc);
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(alloc, parsed.req);
+    defer alloc.free(wire);
+    var worker = try parseQueryRequest(alloc, null, "docs", wire);
+    defer worker.deinit(alloc);
+    for ([_]db_mod.types.SearchRequest{ parsed.req, worker.req }) |req| {
+        try std.testing.expectEqual(1, req.dense_queries.len);
+        const dense = req.dense_queries[0];
+        try std.testing.expectEqualStrings("worker_vectors", dense.index_name);
+        try std.testing.expectEqual(@as(?f32, 0.1), dense.query.max_distance orelse req.distance_under);
+        try std.testing.expectEqual(@as(?f32, -0.25), dense.query.min_distance orelse req.distance_over);
+    }
+}
+
 test "api query contract per-index distances follow the selected index through worker transport" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{

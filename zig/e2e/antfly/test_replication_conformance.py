@@ -216,7 +216,8 @@ def _assert_promotion_fence(record, request):
     assert record["forced"] is False and record["token"]
 
 
-def _promote_applied_standby(cluster, table, *, acknowledged_lsn=0):
+def _promote_applied_writer(cluster, *, acknowledged_lsn=0):
+    """Verify the frozen RemoteApply prefix before testing any public listener."""
     primary, standby = cluster.primary, cluster.standby
     lsn = ha._primary_lsn(cluster)
     assert lsn >= acknowledged_lsn
@@ -249,12 +250,28 @@ def _promote_applied_standby(cluster, table, *, acknowledged_lsn=0):
     assert promotion["new_identity"] == receipt["identity"]
     assert promotion["forced"] is False and promotion["data_loss_possible"] is False
     assert promotion["switch_lsn"] == tail + 1
-    ha._wait_for_promoted_primary_missing_lookup(cluster, table, "absent")
     rejected = primary.admin_post(
         "/write/check", {"role": "primary", "expected_identity": ha._identity(cluster)}
     )
     assert rejected["decision"]["action"] == "reject_fenced_primary"
-    return standby.url + ha.DB_API_ROOT
+    return receipt
+
+
+def _promote_applied_standby(cluster, table, *, acknowledged_lsn=0):
+    _promote_applied_writer(cluster, acknowledged_lsn=acknowledged_lsn)
+    ha._wait_for_promoted_primary_missing_lookup(cluster, table, "absent")
+    return cluster.standby.url + ha.DB_API_ROOT
+
+
+def _assert_recovered_writer(cluster, identity, tail):
+    decision = ha._wait_for_promoted_write_check(
+        cluster, {"role": "standby", "expected_identity": identity}
+    )["decision"]
+    assert decision["action"] == "open_promoted_primary"
+    assert decision["role"] == "promoted_standby"
+    assert decision["identity"] == identity
+    assert decision["durable_lsn"] == tail + 1
+    assert decision["next_lsn"] == tail + 2
 
 
 def _binary():
@@ -1040,6 +1057,7 @@ def _restart_promoted_receipt(
     batch,
     receipt,
     *,
+    writer_lsn=None,
     primary_ring=None,
     volume_offline=None,
 ):
@@ -1069,8 +1087,13 @@ def _restart_promoted_receipt(
         standby.ha_root / "fence.wal",
     )
     agreed = fence(primary)
-    assert fence(standby) == agreed
-    assert standby.admin_get("/primary/status")["snapshot"]["current_lsn"] == lsn + 1
+    authority = standby.admin_get("/fence/current")
+    assert check_receipt(authority) == agreed
+    cut = authority["receipt"]
+    initial_writer = writer_lsn is None
+    if initial_writer:
+        writer_lsn = lsn + 1
+    assert ha._promoted_writer_lsn(standby, cut) == writer_lsn
     # Check the former primary while its listener still accepts requests.
     # Recover the same fence from disk again below, without that listener.
     fresh = f"fresh-{key}"
@@ -1094,19 +1117,22 @@ def _restart_promoted_receipt(
     if volume_offline is not None:
         cluster.remount_stopped_volume(volume_offline)
     standby.start()
-    decision = ha._wait_for_promoted_write_check(
-        cluster, {"role": "standby", "expected_identity": promoted}
-    )["decision"]
-    assert decision["action"] == "open_promoted_primary"
-    assert decision["role"] == "promoted_standby"
-    assert decision["identity"] == promoted
-    assert decision["durable_lsn"] == lsn + 1
-    assert decision["next_lsn"] == lsn + 2
-    ha._wait_for_promoted_primary_missing_lookup(cluster, backend.table, "absent")
+    _assert_recovered_writer(cluster, promoted, lsn)
+    assert ha._promoted_writer_lsn(standby, cut) == writer_lsn
     assert fence(standby) == agreed
+    # A public lookup can establish the first statement on a cold timeline.
+    # Pin the recovered writer before the lookup, then measure both mutation
+    # attempts against the same ready writer without interleaved queries.
+    ha._wait_for_promoted_primary_missing_lookup(cluster, backend.table, "absent")
+    ready_lsn = ha._promoted_writer_lsn(standby, cut)
+    if initial_writer:
+        assert ready_lsn == writer_lsn
+    else:
+        assert ready_lsn in (writer_lsn, writer_lsn + 1)
     replay = backend.batch(batch, key=key)
     assert replay.status_code == 201, replay.text
     assert replay.json() == receipt
+    assert ha._promoted_writer_lsn(standby, cut) == ready_lsn
 
     # A recovered receipt needs no new mutation. A fresh ID still requires a
     # replacement synchronous standby and must not advance the promoted log.
@@ -1114,7 +1140,7 @@ def _restart_promoted_receipt(
     assert blocked.status_code == 503, blocked.text
     assert blocked.json()["code"] == "ha_mutation_not_replicated"
     assert blocked.json()["surface"] == "document_batch"
-    assert standby.admin_get("/primary/status")["snapshot"]["current_lsn"] == lsn + 1
+    assert ha._promoted_writer_lsn(standby, cut) == ready_lsn
 
     with monkeypatch.context() as original:
         # Only the standby directory was rewrapped.

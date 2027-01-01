@@ -24,19 +24,8 @@ pub const SessionExecutorOptions = struct {
     shared_moe_cache: ?*@import("../runtime/moe/shared.zig").SharedExpertCache = null,
 };
 
-/// Existing specialized schedules remain ahead of the common live CPU path.
-/// Selection belongs to execution, independently of serving publication.
-pub fn prefersSpecializedSession(session: @import("../backends/backends.zig").Session) bool {
-    return @import("build_options").enable_metal and session.backend() == .metal;
-}
-
 pub fn createSessionExecutor(allocator: std.mem.Allocator, session: @import("../backends/backends.zig").Session, options: SessionExecutorOptions) !?model_runtime.ModelExecutor {
     const config = options.config orelse @import("../architectures/session_factory.zig").getGptConfig(session) orelse return null;
-    if (comptime @import("build_options").enable_metal) {
-        const specialized = @import("../graph/metal_executor.zig");
-        if (prefersSpecializedSession(session) and specialized.supportsSession(session))
-            return try specialized.createModelExecutor(allocator, session, config, options.kv_dtype, options.shared_moe_cache);
-    }
     const live = @import("live_model_executor.zig");
     if (!live.supportsSession(session)) return null;
     return try live.createModelExecutor(allocator, session, config, options.kv_dtype, options.shared_moe_cache);

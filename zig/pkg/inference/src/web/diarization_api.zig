@@ -41,6 +41,7 @@ const wasm_compute = @import("../ops/wasm_compute.zig");
 const ops = @import("../ops/ops.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
 const WeightPool = @import("weight_pool.zig").WeightPool;
+const plan_mod = @import("../plan/root.zig");
 
 pub const abi_version: u32 = 1;
 pub const max_models = 2;
@@ -56,15 +57,51 @@ pub const Model = struct {
     tensors: usize = 0,
     weight_bytes: usize = 0,
     finalized: bool = false,
+    /// The plan every forward runs through, made at `finalize`.
+    session: ?plan_mod.Session = null,
+
+    const Forward = struct {
+        model: *Model,
+        allocator: std.mem.Allocator,
+        input: []const f32,
+        rows: usize,
+
+        fn discard(self: @This(), result: []f32) void {
+            self.allocator.free(result);
+        }
+    };
 
     fn embed(context: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.embed(&self.cb, allocator, self.config, features, frames);
+        const Embed = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.embed(cb, f.allocator, f.model.config, f.input, f.rows);
+            }
+            pub const discard = Forward.discard;
+        };
+        const forward = Forward{ .model = self, .allocator = allocator, .input = features, .rows = frames };
+        const session = if (self.session) |*active| active else return error.ModelNotFinalized;
+        return session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, forward);
     }
 
     fn step(context: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.stepLogits(&self.cb, allocator, self.config, embeds, rows);
+        const Step = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.stepLogits(cb, f.allocator, f.model.config, f.input, f.rows, null);
+            }
+            pub const discard = Forward.discard;
+        };
+        const forward = Forward{ .model = self, .allocator = allocator, .input = embeds, .rows = rows };
+        const session = if (self.session) |*active| active else return error.ModelNotFinalized;
+        return session.run(plan_mod.key("diarization-step", &.{rows}), Step, forward);
+    }
+
+    /// Plan statistics, or null before `finalize`.
+    pub fn planStats(self: *const Model) ?plan_mod.Stats {
+        const session = self.session orelse return null;
+        const plan = session.active() orelse return null;
+        return plan.stats;
     }
 
     fn backend(self: *Model) analysis.Backend {
@@ -82,7 +119,7 @@ fn findSlot(handle: u32) !*Slot {
     return error.InvalidHandle;
 }
 
-fn get(handle: u32) !*Model {
+pub fn get(handle: u32) !*Model {
     return (try findSlot(handle)).model.?;
 }
 
@@ -156,6 +193,7 @@ pub fn finalize(handle: u32) !void {
         try arch.validateWeights(model.config, model, Lookup.contains);
     }
     model.silence = try arch.silenceEmbedding(&model.cb, model.backing, model.config);
+    model.session = try plan_mod.Session.initRequired(model.backing, model.cb, null);
     model.finalized = true;
     model.pool.packing = false;
 }
@@ -164,6 +202,7 @@ pub fn unload(handle: u32) void {
     const slot = findSlot(handle) catch return;
     const model = slot.model.?;
     for (&streams) |*entry| if (entry.stream) |stream| if (stream.model == model) closeStream(entry);
+    if (model.session) |*session| session.deinit();
     model.cb.deinit();
     if (model.silence.len != 0) model.backing.free(model.silence);
     model.pool.deinit();
@@ -228,7 +267,7 @@ pub fn diarizeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32,
     const model = try ready(handle);
     const samples = try audio.copyOrResample(allocator, pcm, sample_rate, model.config.sampling_rate);
     defer allocator.free(samples);
-    var live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers));
+    var live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers), null);
     defer live.deinit();
     try live.feed(samples);
     try live.finish();
@@ -264,7 +303,7 @@ pub fn openStream(allocator: std.mem.Allocator, handle: u32, profile: u32, max_s
     if (next_stream == 0) return error.StreamHandlesExhausted;
     const stream = try allocator.create(Stream);
     errdefer allocator.destroy(stream);
-    stream.* = .{ .model = model, .live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers)) };
+    stream.* = .{ .model = model, .live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers), null) };
     const id = next_stream;
     next_stream +%= 1;
     slot.* = .{ .handle = id, .stream = stream };

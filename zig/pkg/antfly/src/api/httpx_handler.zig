@@ -20,6 +20,8 @@
 /// Each handler method extracts wire parameters from the httpx Context, calls
 /// a typed operation, and adapts its owned result to an httpx.Response.
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
+const AgentGeneration = @import("agent_generation.zig");
 const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
@@ -933,7 +935,7 @@ const RetrievalSseSink = struct {
         // the same public denial as a revoked credential.
         if (retrieval_agent.isReadPolicyError(err))
             return emitJson(self, self.context.allocator, "error", denied_event);
-        if (@import("agent_context.zig").failure(err)) |detail| {
+        if (agent_errors.failure(err)) |detail| {
             const json = try std.json.Stringify.valueAlloc(self.context.allocator, detail.payload(err), .{});
             defer self.context.allocator.free(json);
             return emitJson(self, self.context.allocator, "error", json);
@@ -1088,7 +1090,7 @@ const AgentQueryRunner = struct {
                 .scan_key_page = runScanKeyPage,
                 .probe_incoming_edges = probeIncomingEdges,
             },
-            .io = runner.server.agentConcurrencyIo(),
+            .io = runner.server.generation_pool.researchIo(),
         };
     }
 
@@ -1265,6 +1267,8 @@ test "artifact graph expansion keeps the agent owner through the structural key 
 /// Request-scoped generation for native agents. Every model round is a
 /// cancellation and deadline boundary.
 const AgentGenerationRunner = struct {
+    server: ?*ApiHttpServer = null,
+    delivery: AgentGeneration,
     admission: ?ApiHttpServer.ManagedReadFence = null,
     chatgpt: ?*@import("antfly_local_sources").chatgpt_manager.Manager = null,
     personal_owner: ?[]const u8 = null,
@@ -1281,7 +1285,8 @@ const AgentGenerationRunner = struct {
     fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
         return .{
             .ptr = runner,
-            .vtable = &.{ .execute_chain = executeChain, .check = check },
+            .vtable = &.{ .execute_chain = executeChain, .check = check, .memory_module = generateWithMemoryModule },
+            .submitted_since_checkpoint = &runner.delivery.submitted,
         };
     }
 
@@ -1289,6 +1294,29 @@ const AgentGenerationRunner = struct {
         const runner: *@This() = @ptrCast(@alignCast(raw));
         try runner.request_context.check();
         if (runner.admission) |admission| try admission.checkAgent();
+    }
+
+    fn generateWithMemoryModule(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]const u8 {
+        const runner: *@This() = @ptrCast(@alignCast(ptr));
+        const server = runner.server orelse return error.MissingGenerationConfig;
+        const connection = if (server.cfg.local_inference_connection_target != null) common_config.local_inference_connection_id else common_config.default_inference_connection_id;
+        const operation = "generate";
+        const owner = try server.inferenceConnectionAdmissionOwner(connection, operation);
+        if (owner == .caller and !server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
+        defer if (owner == .caller) server.releaseInference();
+        const cancellation = if (runner.request_context.cancellation) |token| httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null;
+        var client = httpx.Client.initWithConfig(a, runner.io, .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 }, .equivalent_route = try common_config.provider_transport_route.configured() });
+        defer client.deinit();
+        try check(ptr);
+        var result = try connections_api.invokeInferenceConnectionWithMethod(a, if (owner == .target) null else &client, server.cfg.node_config, server.cfg.local_inference_connection_target, server.cfg.secret_store, connection, operation, body, cancellation, runner.request_context.deadline_ns orelse connections_api.inferenceInvocationDeadlineNs(), .{}, .post);
+        defer result.deinit(a);
+        try check(ptr);
+        return switch (result.status) {
+            200 => try a.dupe(u8, result.body),
+            400, 404, 413 => error.InvalidRetrievalAgentRequest,
+            429, 503 => error.InferenceCapacityUnavailable,
+            else => error.GenerationFailed,
+        };
     }
 
     fn executeChain(
@@ -1307,9 +1335,7 @@ const AgentGenerationRunner = struct {
         };
         // Pinning a provider can block after the outer admission check.
         try check(ptr);
-        var client = httpx.Client.initWithConfig(a, runner.io, .{ .keep_alive = false });
-        defer client.deinit();
-        return try generating_runtime.executeChainWithOptions(a, &client, chain, .{
+        return runner.delivery.executeChain(a, runner.io, chain, .{
             .chatgpt = runner.chatgpt,
             .authorization = ApiHttpServer.ManagedReadFence.generationControl(&runner.admission),
             .chatgpt_failure = &runner.chatgpt_failure,
@@ -3291,8 +3317,8 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |response| return response;
-        const body = (try ctx.body()) orelse "";
         const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        const body = (try ctx.body()) orelse "";
         if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try protocol_adapters.executeA2aRequest(
             self.api_server,
@@ -6235,10 +6261,10 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "statement required");
         if (body.len > transport.max_request_bytes) return textResponse(ctx, 413, "statement too large");
-        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| switch (err) {
-            error.Forbidden, error.StoredDestinationAuthorizationMissing, error.StoredDestinationAuthorizationInvalid, error.StoredDestinationAuthorizationRevoked, error.UserNotFound, error.ApiKeyNotFound, error.ApiKeyExpired => return textResponse(ctx, 403, "forbidden"),
-            error.InvalidContextSourcesConfig => return textResponse(ctx, 400, "invalid statement"),
-            else => return textResponse(ctx, 503, "statement unavailable"),
+        const result = transport.serve(ctx.allocator, self.api_server, body) catch |err| {
+            const refusal = transport.rejection(err);
+            if (refusal.status == 500) std.log.debug("context statement issuer failed error={s}", .{@errorName(err)});
+            return textResponse(ctx, refusal.status, refusal.message);
         };
         _ = ctx.response.bodyOwned(ctx.allocator, result);
         try ctx.setHeader("content-type", "application/octet-stream");
@@ -6302,6 +6328,7 @@ pub const AntflyApiHandler = struct {
             const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, control) catch |err| {
                 const outcome = switch (err) {
                     error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired, error.ManagedPrivateValueTooLarge => wire.raft_mutation_outcome_committed,
+                    error.ManagedWriteSuperseded => wire.raft_mutation_outcome_not_applied,
                     error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => wire.raft_mutation_outcome_unknown,
                     else => wire.raft_mutation_outcome_not_proposed,
                 };
@@ -6375,6 +6402,7 @@ pub const AntflyApiHandler = struct {
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
             error.RetainedReadRestartRequired => 409,
             error.NativePrimaryRetired, error.RestoreJobFenced, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
+            error.ManagedWriteSuperseded => 503,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => 504,
             else => return err,
         };
@@ -6622,7 +6650,7 @@ pub const AntflyApiHandler = struct {
     fn internalQueryPlanningErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         if (err == error.InvalidQueryRequest or err == error.UnsupportedQueryRequest)
             return textResponse(ctx, 400, @errorName(err));
-        const normalized = internal_query_operations.normalizeQueryEmbeddingOperationalError(err) orelse return err;
+        const normalized = internal_query_operations.queryEmbeddingOperationalError(err) orelse return err;
         return switch (normalized) {
             error.QueryEmbeddingInputTooLarge => textResponse(ctx, 413, "query embedding input too large"),
             error.InferenceAttributionDenied => textResponse(ctx, 403, "inference attribution denied"),
@@ -7826,7 +7854,17 @@ pub const AntflyApiHandler = struct {
         };
         if (!acquired) return switch (class) {
             .none => unreachable,
-            .query => try queryOverloadedResponse(ctx),
+            .query => blk: {
+                // Both limits can fill together at the default query budget.
+                // Preserve the specific retry contract for a full agent queue.
+                if (comptime std.mem.eql(u8, operation_id, "retrievalAgent") or std.mem.eql(u8, operation_id, "researchAgent")) {
+                    if (self.api_server.generation_pool.full()) {
+                        if (ctx.h1_sock != null) try ctx.setHeader("Connection", "close");
+                        break :blk (try respondGenerationOutputError(ctx, error.GeneratorOutboundOverloaded)).?;
+                    }
+                }
+                break :blk try queryOverloadedResponse(ctx);
+            },
             .write => try writeOverloadedResponse(ctx),
             .inference => try inferenceOverloadedResponse(ctx),
         };
@@ -12273,16 +12311,13 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const body_data = (try ctx.body()) orelse {
             return jsonErrorResponse(ctx, 400, "invalid query builder request");
         };
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try self.api_server.executeQueryBuilderAgentWithContext(body_data, authenticated_identity, self.agentRequestContext(ctx));
-        defer response.deinit(self.api_server.alloc);
-        _ = ctx.status(response.status);
-        try ctx.setHeader("content-type", response.content_type);
-        for (response.headers) |header| try ctx.setHeader(header.name, header.value);
-        _ = ctx.response.body(response.body);
-        return ctx.response.build();
+        return releaseBufferedRead(ctx, admission, &response, self.api_server.alloc, .query);
     }
 
     fn agentRequestContext(self: *AntflyApiHandler, ctx: *httpx.Context) managed_embedder.RequestContext {
@@ -12336,6 +12371,8 @@ pub const AntflyApiHandler = struct {
         const personal_owner = self.personalOwner(ctx, authenticated_identity) catch null;
         defer if (personal_owner) |owner| ctx.allocator.free(owner);
         var generation_runner = RetrievalGenerationRunner{
+            .server = self.api_server,
+            .delivery = .{ .pool = &self.api_server.generation_pool },
             .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity),
             .chatgpt = if (self.api_server.connectorCapabilities().chatgpt.enabled) self.api_server.cfg.chatgpt else null,
             .personal_owner = personal_owner,
@@ -12482,6 +12519,8 @@ pub const AntflyApiHandler = struct {
                 .request_context = request_context,
             },
             .generation = .{
+                .server = self.api_server,
+                .delivery = .{ .pool = &self.api_server.generation_pool },
                 .admission = ApiHttpServer.ManagedReadFence.agent(identity),
                 .antfly_provider = self.api_server.antfly_provider,
                 .secret_store = self.api_server.cfg.secret_store,
@@ -12495,9 +12534,6 @@ pub const AntflyApiHandler = struct {
     }
 
     fn respondGenerationOutputError(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
-        if (@import("agent_context.zig").failure(err)) |detail| {
-            return try ctx.status(detail.status).json(detail.payload(err));
-        }
         var response = (try http_server_mod.generationOutputErrorResponse(ctx.allocator, err)) orelse return null;
         return try respondOwnedContextualResponse(ctx, &response, ctx.allocator);
     }
@@ -29085,8 +29121,9 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
             var ctx = httpx.Context.init(a, std.testing.io, &request);
             defer ctx.deinit();
             var owned = contextual_operations.jsonWithStatus(status, try a.dupe(u8, private), true);
-            owned.headers = try a.alloc(contextual_operations.Header, 1);
+            owned.headers = try a.alloc(contextual_operations.Header, if (status == 503) 2 else 1);
             owned.headers[0] = .{ .name = try a.dupe(u8, "Location"), .value = try a.dupe(u8, "/jobs/private-id") };
+            if (status == 503) owned.headers[1] = .{ .name = try a.dupe(u8, "Retry-After"), .value = try a.dupe(u8, "1") };
             const job = status == 202 or status == 409;
             var response = if (job)
                 try AntflyApiHandler.releaseBufferedRead(&ctx, admission, &owned, a, .agent_job)
@@ -29097,11 +29134,13 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
                 try std.testing.expectEqual(@as(u16, if (job) 404 else 403), response.status.code);
                 try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
                 try std.testing.expect(response.headers.get("Location") == null);
+                try std.testing.expect(response.headers.get("Retry-After") == null);
                 try std.testing.expect(response.headers.get("Access-Control-Allow-Origin") == null);
             } else {
                 try std.testing.expectEqual(status, response.status.code);
                 try std.testing.expectEqualStrings(private, response.body.?);
                 try std.testing.expectEqualStrings("/jobs/private-id", response.headers.get("Location").?);
+                if (status == 503) try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
             }
         }
         var request = try httpx.Request.init(a, .POST, "/");
@@ -29840,7 +29879,10 @@ test "httpx agent generation explicit endpoints do not inherit node credentials"
         var group = std.Io.Group.init;
         try group.concurrent(io, Upstream.serve, .{ &upstream, &failure });
         defer group.cancel(io);
+        var pool = AgentGeneration.Pool.init(a, .{});
+        defer pool.deinit();
         var runner = AgentGenerationRunner{
+            .delivery = .{ .pool = &pool },
             .antfly_provider = .{ .ptr = undefined, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Upstream.unexpected },
             .secret_store = null,
             .io = io,
@@ -29871,7 +29913,10 @@ test "httpx agent generation linked providers retain precedence and cancellation
         }
     };
     var local = Local{};
+    var pool = AgentGeneration.Pool.init(a, .{});
+    defer pool.deinit();
     var runner = AgentGenerationRunner{
+        .delivery = .{ .pool = &pool },
         .antfly_provider = .{ .ptr = &local, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Local.generate },
         .secret_store = null,
         .io = std.testing.io,
@@ -29911,7 +29956,10 @@ test "httpx agent generation remote inference retains request deadlines and canc
         var group = std.Io.Group.init;
         try group.concurrent(io, Upstream.serve, .{&upstream});
         defer group.cancel(io);
+        var pool = AgentGeneration.Pool.init(a, .{});
+        defer pool.deinit();
         var runner = AgentGenerationRunner{
+            .delivery = .{ .pool = &pool },
             .antfly_provider = null,
             .secret_store = null,
             .io = io,
@@ -29924,6 +29972,330 @@ test "httpx agent generation remote inference retains request deadlines and canc
             .inference_api_key = "node-inference-fixture",
         };
         try std.testing.expectError(if (cancel) error.Cancelled else error.Timeout, runner.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = "" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }}));
+    }
+}
+
+test "httpx agent generation reports refused and dropped generator connections as terminal upstream failures" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Upstream = struct {
+        fn serve(server: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            server.handleOne() catch |err| {
+                failure.* = err;
+            };
+        }
+    };
+    // Close a dynamically assigned listener before the first model round.
+    const refused = blk: {
+        var upstream = try httpx.TestServer.start(a, io, &.{});
+        defer upstream.deinit();
+        break :blk try a.dupe(u8, upstream.baseUrl());
+    };
+    defer a.free(refused);
+    try expectRetrievalGeneratorFailure(io, refused, .transport);
+
+    // Once a POST has been received, losing its response is ambiguous.
+    for ([_]httpx.testing_mod.ResponseSpec{
+        .{ .disconnect_before_response = true },
+        .{ .body = "{\"choices\":[]}", .truncate_body_at = 5 },
+    }) |spec| {
+        var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/v1/chat/completions", .respond = spec }});
+        defer upstream.deinit();
+        var failure: ?anyerror = null;
+        var group = std.Io.Group.init;
+        try group.concurrent(io, Upstream.serve, .{ &upstream, &failure });
+        defer group.cancel(io);
+        try expectRetrievalGeneratorFailure(io, upstream.baseUrl(), .transport);
+        try group.await(io);
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
+    }
+}
+
+test "httpx agent generation rejects saturation before sending with a retryable local error" {
+    const a = std.testing.allocator;
+    var upstream = try httpx.TestServer.start(a, std.testing.io, &.{.{ .method = .POST, .path = "/v1/chat/completions", .respond = .{ .status = 500 } }});
+    defer upstream.deinit();
+    {
+        var serving = try std.testing.io.concurrent(httpx.TestServer.handleOne, .{&upstream});
+        defer serving.cancel(std.testing.io) catch {};
+        try expectRetrievalGeneratorFailure(std.testing.io, upstream.baseUrl(), .overload);
+    }
+    try std.testing.expectEqual(@as(usize, 0), upstream.routeHitCount(0));
+}
+
+test "httpx agent generation queues 32 slow requests without occupying shared outbound workers" {
+    const a = std.testing.allocator;
+    const platform = @import("antfly_platform");
+    const benchmark = platform.env.getenvUsize("ANTFLY_AGENT_LOAD_REQUESTS");
+    const count = benchmark orelse 32;
+    const active = 16;
+    if (count < 32 or count > 512 or count % active != 0) return error.InvalidBenchmarkSize;
+    const Fixture = struct {
+        var start: std.Io.Event = .unset;
+        var release: std.Io.Event = .unset;
+        var received: std.atomic.Value(usize) = .init(0);
+        var failed: std.atomic.Value(bool) = .init(false);
+        var delay_ms: u64 = 0;
+        finished_ns: u64 = 0,
+        failure: ?anyerror = null,
+
+        fn hold(_: httpx.testing_mod.RequestInfo) !void {
+            _ = received.fetchAdd(1, .acq_rel);
+            try release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
+            if (delay_ms != 0) try std.testing.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
+        }
+
+        fn serve(self: *@This(), upstream: *httpx.TestServer, requests: usize) void {
+            // TestServer's counters are single-threaded. Each acceptor owns
+            // its own counters and borrows the shared listening socket.
+            var listener = upstream.*;
+            var hits = [_]usize{0};
+            listener.route_hits = &hits;
+            for (0..requests) |_| listener.handleOne() catch |err| {
+                self.failure = err;
+                failed.store(true, .release);
+                return;
+            };
+        }
+
+        fn run(self: *@This(), server: *ApiHttpServer, body: []const u8) void {
+            start.wait(std.testing.io) catch return;
+            defer self.finished_ns = platform_time.monotonicNs();
+            request(server, body, 200) catch |err| {
+                self.failure = err;
+                failed.store(true, .release);
+            };
+        }
+
+        fn request(server: *ApiHttpServer, body: []const u8, expected: u16) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            var req = try httpx.Request.init(alloc, .POST, "http://localhost/db/v1/agents/retrieval");
+            defer req.deinit();
+            req.body = body;
+            var ctx = httpx.Context.init(alloc, std.testing.io, &req);
+            defer ctx.deinit();
+            ctx.application_deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_s +| delay_ms *| 32 *| std.time.ns_per_ms;
+            var handler = AntflyApiHandler{ .api_server = server };
+            var response = try handler.retrievalAgent(&ctx);
+            defer response.deinit();
+            if (response.status.code != expected) std.debug.print("unexpected retrieval response {d}: {s}\n", .{ response.status.code, response.body orelse "" });
+            try std.testing.expectEqual(expected, response.status.code);
+            if (expected == 503) {
+                try std.testing.expectEqualStrings("1", response.header("Retry-After").?);
+                const payload = try std.json.parseFromSliceLeaky(metadata_openapi.QueryTemporarilyUnavailableError, alloc, response.body.?, .{});
+                try std.testing.expectEqualStrings("generator_outbound_overloaded", payload.code);
+                try std.testing.expect(payload.retryable);
+            } else {
+                const result = try std.json.parseFromSliceLeaky(metadata_openapi.RetrievalAgentResult, alloc, response.body.?, .{});
+                try std.testing.expectEqualStrings("slow answer", result.generation.?);
+            }
+        }
+    };
+    const io = std.testing.io;
+    var api = std.Io.Threaded.init(a, .{ .async_limit = .nothing, .concurrent_limit = .limited(8) });
+    defer api.deinit();
+    var config = try common_config.Config.parseFromSlice(a,
+        \\{"resources":{"query":{"admission":{"max_concurrent_generations":16,"max_queued_generations":16}}}}
+    );
+    defer config.deinit();
+    config.resources.query.admission.max_concurrent_requests = @intCast(count + 1);
+    config.resources.query.admission.max_queued_generations = @intCast(count - active);
+    var status = AuthStatusSource{};
+    const reads = table_reads.TableReadSource{ .ptr = undefined, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
+    var server = ApiHttpServer.init(a, .{
+        .imported_runtime_io = .{ .api = api.io(), .api_network = api.io() },
+        .query_max_concurrent_requests = config.resources.query.admission.max_concurrent_requests,
+        .node_config = &config,
+    }, status.iface(), reads, null);
+    defer server.deinit();
+    var upstream = try httpx.TestServer.startWithBacklog(a, io, &.{.{
+        .method = .POST,
+        .path = "/v1/chat/completions",
+        .assert_request = Fixture.hold,
+        .respond = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"slow answer\"},\"finish_reason\":\"stop\"}]}" },
+    }}, active * 2);
+    defer upstream.deinit();
+    // Supply one evidence row so every request produces a final answer in a
+    // single model call, without depending on a database or a second round.
+    const body = try std.fmt.allocPrint(a,
+        \\{{"query":"answer","stream":false,"queries":[],"messages":[{{"role":"tool","name":"source_search","tool_call_id":"1","content":"evidence"}}],"steps":{{"generation":{{}}}},"generator":{{"provider":"openai","model":"fixture","api_key":"unused","url":"{s}/v1"}}}}
+    , .{upstream.baseUrl()});
+    defer a.free(body);
+    const callers = try a.alloc(Fixture, count);
+    defer a.free(callers);
+    @memset(callers, .{});
+    var providers: [active]Fixture = @splat(.{});
+    var serving = std.Io.Group.init;
+    defer serving.cancel(io);
+    var group = std.Io.Group.init;
+    defer group.cancel(io);
+    defer Fixture.release.set(io);
+    Fixture.delay_ms = if (benchmark != null) platform.env.getenvU64("ANTFLY_AGENT_LOAD_DELAY_MS") orelse 50 else 0;
+    for (&providers) |*provider| try serving.concurrent(io, Fixture.serve, .{ provider, &upstream, count / active });
+    for (callers) |*caller| try group.concurrent(io, Fixture.run, .{ caller, &server, body });
+    const started_ns = platform_time.monotonicNs();
+    Fixture.start.set(io);
+    const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
+    while (server.generation_pool.outstanding.stats().in_flight != count or Fixture.received.load(.acquire) < active) {
+        if (Fixture.failed.load(.acquire) or platform_time.monotonicNs() >= deadline) return error.GenerationQueueDidNotFill;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try Fixture.request(&server, body, 503);
+    {
+        try std.testing.expect(server.tryAcquireQuery());
+        defer server.releaseQuery();
+        try Fixture.request(&server, body, 503);
+    }
+    // The general API pool must still make real HTTP requests while all
+    // active generator responses are held and all waiters are queued.
+    var peer = try httpx.TestServer.start(a, io, &.{.{ .method = .GET, .path = "/", .respond = .{ .body = "ok" } }});
+    defer peer.deinit();
+    var health = try io.concurrent(httpx.TestServer.handleOne, .{&peer});
+    defer health.cancel(io) catch {};
+    var client = httpx.Client.initWithConfig(a, server.inferenceIo(), .{ .keep_alive = false });
+    defer client.deinit();
+    var response = try client.get(peer.baseUrl(), .{ .timeout_ms = 3000 });
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status.code);
+    try health.await(io);
+    try std.testing.expectEqual(active, Fixture.received.load(.acquire));
+    Fixture.release.set(io);
+    try group.await(io);
+    if (benchmark != null) {
+        const durations = try a.alloc(u64, count);
+        defer a.free(durations);
+        var errors: usize = 0;
+        for (callers, durations) |caller, *duration| {
+            duration.* = caller.finished_ns - started_ns;
+            if (caller.failure != null) errors += 1;
+        }
+        std.mem.sort(u64, durations, {}, std.sort.asc(u64));
+        const rps = @as(f64, @floatFromInt(count * std.time.ns_per_s)) / @as(f64, @floatFromInt(durations[count - 1]));
+        std.debug.print("agent_load n={d} active={d} delay_ms={d} rps={d:.1} p95_ms={d} p99_ms={d} peak_rss_bytes={d} errors={d}\n", .{
+            count,                                                  active,                                                 Fixture.delay_ms, rps, durations[(95 * count - 1) / 100] / std.time.ns_per_ms,
+            durations[(99 * count - 1) / 100] / std.time.ns_per_ms, platform.process_memory.snapshot().peak_resident_bytes, errors,
+        });
+    }
+    for (callers) |task| if (task.failure) |err| return err;
+    try std.testing.expectEqual(count, Fixture.received.load(.acquire));
+    try serving.await(io);
+    for (providers) |task| if (task.failure) |err| return err;
+    try std.testing.expectEqual(0, server.generation_pool.outstanding.stats().in_flight);
+}
+
+test "httpx agent generation never offers replay after a previous model submission" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var upstream = try httpx.TestServer.start(a, io, &.{.{
+        .method = .POST,
+        .path = "/chat/completions",
+        .respond = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}" },
+    }});
+    defer upstream.deinit();
+    var serving = try io.concurrent(httpx.TestServer.handleOne, .{&upstream});
+    defer serving.cancel(io) catch {};
+    const Probe = struct {
+        fn notify(ptr: *anyopaque) void {
+            const count: *std.atomic.Value(usize) = @ptrCast(@alignCast(ptr));
+            _ = count.fetchAdd(1, .monotonic);
+        }
+    };
+    var count = std.atomic.Value(usize).init(0);
+    var pool = AgentGeneration.Pool.init(a, .{ .max_concurrent_generations = 1, .max_queued_generations = 0 });
+    defer pool.deinit();
+    var runner = AgentGenerationRunner{
+        .delivery = .{ .pool = &pool },
+        .antfly_provider = null,
+        .secret_store = null,
+        .io = io,
+        .request_context = .{ .io = io, .deadline_ns = null, .submission = .{ .ptr = &count, .notify = Probe.notify } },
+        .inference_api_url = null,
+        .inference_api_key = null,
+    };
+    const chain = &[_]generating_runtime.ChainLink{.{ .generator = .{ .provider = .openai, .model = "fixture", .api_key = "unused", .url = upstream.baseUrl() } }};
+    const messages = &[_]generating_runtime.ChatMessage{.{ .role = .user, .content = .{ .text = "synthetic" } }};
+    var result = try runner.iface().executeChain(a, chain, messages);
+    defer result.deinit();
+    try serving.await(io);
+    try std.testing.expectEqual(@as(usize, 1), count.load(.acquire));
+
+    var blocker = try pool.acquire(runner.request_context, .{});
+    defer blocker.release();
+    try std.testing.expectError(error.GeneratorTransportFailure, runner.iface().executeChain(a, chain, messages));
+    runner.iface().checkpointSaved();
+    try std.testing.expectError(error.GeneratorOutboundOverloaded, runner.iface().executeChain(a, chain, messages));
+    try std.testing.expectEqual(@as(usize, 1), count.load(.acquire));
+}
+
+fn expectRetrievalGeneratorFailure(io: std.Io, url: []const u8, expected: enum { transport, overload }) !void {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
+    defer request.deinit();
+    const body = try std.fmt.allocPrint(a,
+        \\{{"query":"hello?","queries":[{{"table":"docs"}}],"stream":false,"max_internal_iterations":2,"steps":{{"generation":{{}}}},"generator":{{"provider":"openai","model":"fixture","api_key":"unused","url":"{s}/v1"}}}}
+    , .{url});
+    defer a.free(body);
+    request.body = body;
+    var status = AuthStatusSource{};
+    // The generator must plan a query before any table read can run.
+    const reads = table_reads.TableReadSource{ .ptr = undefined, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
+    var server = ApiHttpServer.init(a, .{ .imported_runtime_io = .{ .api = io, .api_network = io } }, status.iface(), reads, null);
+    defer server.deinit();
+    if (expected == .overload) server.generation_pool.network = std.Io.Threaded.init(a, .{
+        .async_limit = .nothing,
+        .concurrent_limit = .nothing,
+    });
+    var handler = AntflyApiHandler{ .api_server = &server };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var ctx = httpx.Context.init(arena.allocator(), io, &request);
+    defer ctx.deinit();
+    var response = try handler.retrievalAgent(&ctx);
+    defer response.deinit();
+    if (expected == .overload) {
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.header("Retry-After").?);
+        const payload = try std.json.parseFromSlice(metadata_openapi.QueryTemporarilyUnavailableError, a, response.body.?, .{});
+        defer payload.deinit();
+        try std.testing.expectEqualStrings("generator_outbound_overloaded", payload.value.code);
+        try std.testing.expect(payload.value.retryable);
+        return;
+    }
+    try std.testing.expectEqual(@as(u16, 502), response.status.code);
+    try std.testing.expect(response.header("Retry-After") == null);
+    const payload = try std.json.parseFromSlice(metadata_openapi.QueryDependencyError, a, response.body.?, .{});
+    defer payload.deinit();
+    try std.testing.expectEqualStrings("generator_transport_failure", payload.value.code);
+    try std.testing.expect(!payload.value.retryable);
+}
+
+test "httpx agent generation leaves raw errors unclaimed and preserves classified query outages" {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
+    defer request.deinit();
+    const cause = error.ConnectionRefused;
+    const cases = .{
+        .{ internal_query_operations.embeddingProviderError(cause), "query_embedding_temporarily_unavailable" },
+        .{ @import("../reranking/mod.zig").normalizeOperationalError(cause), "reranker_temporarily_unavailable" },
+    };
+    inline for (cases) |case| {
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        try std.testing.expect(try AntflyApiHandler.respondQueryOperationalError(&ctx, cause) == null);
+        try std.testing.expect(try AntflyApiHandler.respondGenerationOutputError(&ctx, cause) == null);
+        var response = (try AntflyApiHandler.respondQueryOperationalError(&ctx, case[0])).?;
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.header("Retry-After").?);
+        const payload = try std.json.parseFromSlice(metadata_openapi.QueryTemporarilyUnavailableError, a, response.body.?, .{});
+        defer payload.deinit();
+        try std.testing.expectEqualStrings(case[1], payload.value.code);
+        try std.testing.expect(payload.value.retryable);
     }
 }
 
@@ -29989,7 +30361,7 @@ test "httpx agent generation output failures preserve context errors across stre
             err == error.CatalogGenerationChanged or err == error.TableGenerationChanged or err == error.InferenceAttributionDenied)
         {
             try std.testing.expect(std.mem.endsWith(u8, transport.bytes.items, "event: error\ndata: {\"error\":\"Forbidden\"}\n\n"));
-        } else if (@import("agent_context.zig").failure(err)) |detail| {
+        } else if (agent_errors.failure(err)) |detail| {
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, @errorName(err)) != null);
             var json_ctx = httpx.Context.init(a, std.testing.io, &request);
             defer json_ctx.deinit();
@@ -34903,6 +35275,7 @@ test "managed point read requires a service credential and forwards the scoped g
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             const row = rows[0];
             try std.testing.expectEqualStrings("\xff", row.key);
+            if (std.mem.eql(u8, input.grant, "superseded")) return error.ManagedWriteSuperseded;
             if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
             if (std.mem.eql(u8, input.grant, "boundary")) return error.RuntimeBoundaryFailure;
             if (std.mem.eql(u8, input.grant, "oversized")) return error.ManagedPrivateValueTooLarge;
@@ -34989,6 +35362,7 @@ test "managed point read requires a service credential and forwards the scoped g
     const cases = [_]struct { grant: []const u8, status: u16, outcome: ?[]const u8 }{
         .{ .grant = "writer", .status = 401, .outcome = null },
         .{ .grant = "reader", .status = 403, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .grant = "superseded", .status = 503, .outcome = wire.raft_mutation_outcome_not_applied },
         .{ .grant = "unknown", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
         .{ .grant = "boundary", .status = 504, .outcome = wire.raft_mutation_outcome_unknown },
         .{ .grant = "oversized", .status = 413, .outcome = wire.raft_mutation_outcome_committed },

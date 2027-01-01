@@ -33,10 +33,11 @@ pub const Input = struct {
     text_lengths: []const usize,
     query_mask: []const bool,
     precision: enum { f32, f16 } = .f32,
-    experimental_bf16_linears: bool = false,
     execution_policy: device_math.ExecutionPolicy = .reference_v1,
     required_outputs: RequiredHeadOutputs = .{},
     control: ?Control = null,
+    /// The encoder context whose open streamed segment this head continues.
+    segment_donor: ?*device_math.Context = null,
 };
 
 pub const RequiredHeadOutputs = struct {
@@ -168,6 +169,7 @@ pub const Prepared = struct {
         const q = o.input.queries;
         const n = o.input.text_length + 1;
         const d = o.config.head.boundary_dim;
+        o.math.stageDownloads(&.{ self.marginals.start_logits, self.marginals.end_logits, self.projected_starts, self.projected_ends });
         const start = try o.math.download(self.marginals.start_logits, try count(&.{ b, q, n }), true);
         defer o.allocator.free(start);
         const end = try o.math.download(self.marginals.end_logits, start.len, true);
@@ -284,28 +286,31 @@ fn validateInputTensor(cb: *const compute.ComputeBackend, allocator: std.mem.All
 }
 
 pub fn prepare(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, config: *const boundary.Config, input: Input, limits: Limits) !Prepared {
-    if ((cb.kind() != .metal and cb.kind() != .cuda) or cb.vtable.regions.relative_boundary.device == null) return error.UnsupportedGlinerBoundaryDevice;
+    if (!device_math.Context.supportedBackend(cb)) return error.UnsupportedGlinerBoundaryDevice;
     try cb.checkExecutionControl();
     if (input.control) |control| try control.check();
     _ = try plan(config, input, limits);
     const text_count = try count(&.{ input.batch, input.text_length, config.encoder.hidden_size });
     const query_count = try count(&.{ input.batch, input.queries, config.encoder.hidden_size });
-    try validateInputTensor(cb, allocator, input.text_states, text_count);
-    try validateInputTensor(cb, allocator, input.query_states, query_count);
+    // A planned encoder's outputs are pending plan nodes: their recorded
+    // sizes answer this without ending the plan's segment for a shape query.
+    if (input.segment_donor) |donor| {
+        try donor.expectOwned(input.text_states, text_count);
+        try donor.expectOwned(input.query_states, query_count);
+    } else {
+        try validateInputTensor(cb, allocator, input.text_states, text_count);
+        try validateInputTensor(cb, allocator, input.query_states, query_count);
+    }
     const o = try createOwner(cb, allocator, config, input, limits);
     errdefer o.destroy();
     return prepareOwned(o, text_count, query_count);
 }
 
 fn createOwner(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, config: *const boundary.Config, input: Input, limits: Limits) !*Owner {
-    const math = try device_math.Context.create(allocator, cb, limits, input.control);
+    const math = try device_math.Context.createAfter(allocator, cb, limits, input.control, input.segment_donor);
     errdefer math.destroy();
     math.configure(input.execution_policy);
-    if (input.experimental_bf16_linears) {
-        if (cb.kind() != .cuda or input.execution_policy != .reference_v1) return error.UnsupportedGlinerBoundaryPrecision;
-        math.encoder_precision = .bf16;
-        math.experimental_bf16_heads = true;
-    }
+    if (input.segment_donor) |donor| try math.adoptSegment(donor);
     const o = try allocator.create(Owner);
     errdefer allocator.destroy(o);
     const lengths = try allocator.dupe(usize, input.text_lengths);
@@ -694,6 +699,7 @@ pub fn forwardDevice(cb: *const compute.ComputeBackend, allocator: std.mem.Alloc
     _ = try prepared.propose();
     var result = try score(&prepared);
     errdefer result.deinit();
+    result.context().stageDownloads(&.{ result.pair_logits, result.null_logits, result.count_log_rates });
     try result.context().finishSegment();
     return result;
 }

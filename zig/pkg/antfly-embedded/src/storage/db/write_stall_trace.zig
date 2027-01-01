@@ -111,7 +111,7 @@ pub fn deferred(comptime stage: []const u8, lock: u64, index: u64) void {
 pub fn deferredWithState(comptime stage: []const u8, lock: u64, index: u64, readers: usize, writer: bool, waiting_writers: u64, priority_readers: u64) void {
     if (!enabled()) return;
     const Site = struct {
-        var next = std.atomic.Value(u64).init(0);
+        var next = platform.atomic.Value(u64).init(0);
         const label = stage;
     };
     const now = platform.time.monotonicNs();

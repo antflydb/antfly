@@ -16,6 +16,7 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,21 +47,29 @@ func publishedRead(ctx context.Context, query json.RawMessage) bool {
 // Only explicitly read-only operations enter this policy.
 func (p *Publisher) callRead(ctx context.Context, method, path string, body any) ([]byte, error) {
 	query, _ := body.(json.RawMessage)
-	return retrySourceRead(ctx, query, func(wait context.Context) ([]byte, error) {
-		return p.callContentType(wait, method, path, body, "application/json")
+	return retrySourceRead(ctx, query, func(wait context.Context, cancel context.CancelFunc) ([]byte, error) {
+		return p.callContentType(wait, cancel, method, path, body, "application/json")
 	})
 }
 
-func retrySourceRead(ctx context.Context, query json.RawMessage, read func(context.Context) ([]byte, error)) ([]byte, error) {
-	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+func retrySourceRead(ctx context.Context, query json.RawMessage, read func(context.Context, context.CancelFunc) ([]byte, error)) ([]byte, error) {
+	// Each attempt can interrupt its own error-body read. Keep one absolute
+	// deadline across dispatches and backoff, independent of that cancellation.
+	cutoff := time.Now().Add(30 * time.Second)
 	for attempt := 0; ; attempt++ {
+		wait, cancel := context.WithDeadline(ctx, cutoff)
 		if err := wait.Err(); err != nil {
+			cancel()
 			return nil, err
 		}
-		data, err := read(wait)
-		if wait.Err() != nil {
-			return nil, wait.Err()
+		data, err := read(wait, cancel)
+		expired := wait.Err() == context.DeadlineExceeded
+		cancel()
+		if cause := ctx.Err(); cause != nil {
+			return nil, cause
+		}
+		if expired {
+			return nil, context.DeadlineExceeded
 		}
 		if err == nil {
 			return data, nil
@@ -79,12 +88,41 @@ func retrySourceRead(ctx context.Context, query json.RawMessage, read func(conte
 		}
 		timer := time.NewTimer(delay)
 		select {
-		case <-wait.Done():
+		case <-ctx.Done():
 			timer.Stop()
-			return nil, wait.Err()
+			return nil, ctx.Err()
 		case <-timer.C:
 		}
 	}
+}
+
+// Preserve a negative decision even when a second retryable field follows it.
+// Repeated fields and non-boolean values cannot authorize a replay.
+type queryRetryFlag struct{ seen, allowed bool }
+
+func (f *queryRetryFlag) UnmarshalJSON(raw []byte) error {
+	f.allowed = !f.seen && bytes.Equal(raw, []byte("true"))
+	f.seen = true
+	return nil
+}
+
+func allowsQueryRetry(raw []byte, complete bool) bool {
+	// A proxy may provide only the status and a Retry-After header. Once
+	// bytes have arrived, do not trust a partial or oversized error envelope.
+	if len(raw) == 0 {
+		return true
+	}
+	if !complete {
+		return false
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return true // Plain gateway errors carry no structured retry decision.
+	}
+	var fields struct {
+		Retryable queryRetryFlag `json:"retryable"`
+	}
+	return json.Unmarshal(raw, &fields) == nil && (!fields.Retryable.seen || fields.Retryable.allowed)
 }
 
 func transientReadStatus(status int) bool {
@@ -95,9 +133,17 @@ func transientReadStatus(status int) bool {
 	return false
 }
 
+func retryForbidden(err error) bool {
+	var decision interface{ AntflyRetryability() (bool, bool) }
+	if !errors.As(err, &decision) {
+		return false
+	}
+	retry, known := decision.AntflyRetryability()
+	return known && !retry
+}
+
 func retryableSourceRead(err error) bool {
-	var permanent *permanentQueryError
-	if errors.As(err, &permanent) {
+	if retryForbidden(err) {
 		return false
 	}
 	var status *PublishHTTPError

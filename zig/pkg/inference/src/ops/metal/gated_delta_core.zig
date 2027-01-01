@@ -27,7 +27,7 @@ const metal_compute_mod = @import("../metal_compute.zig");
 const MetalCompute = metal_compute_mod.MetalCompute;
 const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
-const Qwen35LinearState = metal_compute_mod.Qwen35LinearState;
+const MetalRecurrentState = metal_compute_mod.MetalRecurrentState;
 const testMetalWeightStoreInit = metal_compute_mod.testMetalWeightStoreInit;
 const metal_runtime = MetalCompute.metal_runtime;
 const toBuf = MetalCompute.toBuf;
@@ -67,8 +67,8 @@ pub fn gatedDeltaSideWeight(self: *MetalCompute, cb: *const ops.ComputeBackend, 
 
 /// The qualified 128-channel DeltaNet core has no host readbacks. Each
 /// invocation owns scratch; only history and small weights survive it.
-pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearState, request: anytype) !?CT {
-    if (cb.kind() != .metal or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
+pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *MetalRecurrentState, request: anytype) !?CT {
+    if (!cb.isDirect(.metal) or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
     if (request.seq_len == 0 or request.seq_len > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or request.value_heads == 0 or request.value_heads > 64 or request.value_heads % request.key_heads != 0) return error.InvalidTensorShape;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
@@ -145,6 +145,283 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearS
     return try self.ctFromOwnedMetalTensor(output);
 }
 
+/// `gatedDeltaStep` through the generated step kernel, which reads the
+/// state slots and writes the other two directly.
+fn tileStep(self: *MetalCompute, request: *const ops.GatedDeltaStepRequest, runtime: *anyopaque, conv_in: *MetalTensor, conv_out: *MetalTensor, recurrent_in: *MetalTensor, recurrent_out: *MetalTensor) !?CT {
+    if (conv_in.deviceHandle() == conv_out.deviceHandle() and conv_in.deviceByteOffset() == conv_out.deviceByteOffset()) return error.InvalidTensorShape;
+    if (recurrent_in.deviceHandle() == recurrent_out.deviceHandle() and recurrent_in.deviceByteOffset() == recurrent_out.deviceByteOffset()) return error.InvalidTensorShape;
+    const cb = self.computeBackend();
+    var weights: [4]MetalTensor = undefined;
+    var weight_count: usize = 0;
+    defer for (weights[0..weight_count]) |*weight| weight.deinit();
+    for ([_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight }) |input| {
+        weights[weight_count] = try stepSideWeight(self, &cb, input);
+        weight_count += 1;
+    }
+    var inputs: [4]MetalTensor = undefined;
+    var input_count: usize = 0;
+    defer for (inputs[0..input_count]) |*input| input.deinit();
+    for ([_]CT{ request.mixed, request.z, request.beta, request.a }) |input| {
+        inputs[input_count] = try self.ownedDeviceMetalTensorFromCt(input);
+        input_count += 1;
+    }
+    const value_width = request.value_heads * request.value_head_dim;
+    var output = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, request.rows * value_width * 4, .private, &.{ @intCast(request.rows), @intCast(value_width) });
+    errdefer output.deinit();
+    conv_out.invalidateHostMirror();
+    recurrent_out.invalidateHostMirror();
+    const tensors = [_]*const MetalTensor{ &inputs[0], &inputs[1], &inputs[2], &inputs[3], &weights[0], &weights[1], &weights[2], &weights[3], conv_in, conv_out, recurrent_in, recurrent_out, &output };
+    var handles: [13]?*anyopaque = undefined;
+    var offsets: [13]usize = undefined;
+    for (tensors, &handles, &offsets) |tensor, *handle, *offset| {
+        if (!tensor.isDevice() or tensor.dtype != .f32) return error.UnsupportedTensorType;
+        handle.* = tensor.deviceHandle();
+        offset.* = tensor.deviceByteOffset();
+    }
+    const raw = self.provider_impl.raw_decode_runtime orelse return null;
+    const rc = metal_runtime_mod.antfly_metal_decode_runtime_gated_delta_step(raw, &handles, &offsets, @intCast(request.rows), @intCast(request.key_heads), @intCast(request.value_heads), @intFromBool(request.head_map == .tiled), @intFromBool(request.gate == .sigmoid), request.eps);
+    if (rc != 0) return error.GatedDeltaStepMetalFailed;
+    return try self.ctFromOwnedMetalTensor(output);
+}
+
+/// Make a layer's device history and recurrent matrix before any eager
+/// core ran: a sequence whose prompt chunks were planned gets its state
+/// from their write-back (`gpt.PlainRecurrentState.writeBack`). Side
+/// weights stay lazy, as the eager core loads them on first use.
+pub fn ensureState(cb: *const ops.ComputeBackend, state: *MetalRecurrentState, key_heads: usize, value_heads: usize, dim: usize, kernel: usize) !void {
+    if (!cb.isDirect(.metal)) return error.UnsupportedOperation;
+    if (state.key_heads != 0 and (state.key_heads != key_heads or state.value_heads != value_heads)) return error.InvalidTensorShape;
+    const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
+    const runtime: *anyopaque = @ptrCast(raw);
+    const channels = (key_heads * 2 + value_heads) * dim;
+    for (&state.conv) |*tensor| {
+        if (tensor.* == null) tensor.* = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, runtime, channels * kernel * 4, .private, &.{ @intCast(channels), @intCast(kernel) });
+    }
+    if (state.recurrent == null) state.recurrent = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, runtime, value_heads * dim * dim * 4, .private, &.{ @intCast(value_heads), @intCast(dim), @intCast(dim) });
+    state.key_heads = key_heads;
+    state.value_heads = value_heads;
+    state.initialized = true;
+}
+
+/// Retained views of a prefilled layer's current conv history and recurrent
+/// matrix: where a planned step's recurrent state is copied from and
+/// written back to.
+pub fn stateViews(cb: *const ops.ComputeBackend, state: *MetalRecurrentState) !?[2]CT {
+    if (!cb.isDirect(.metal) or !state.initialized) return null;
+    const conv = if (state.conv[0]) |*tensor| tensor else return null;
+    const recurrent = if (state.recurrent) |*tensor| tensor else return null;
+    const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const conv_ct = try self.ctFromOwnedMetalTensor(try conv.retainedCopy());
+    errdefer cb.free(conv_ct);
+    const recurrent_ct = try self.ctFromOwnedMetalTensor(try recurrent.retainedCopy());
+    return .{ conv_ct, recurrent_ct };
+}
+
+/// A side weight as an f32 device tensor. A model weight's copy is kept by
+/// its immutable value identity: reading it back every step would wait on
+/// the frame in flight, which stops planned steps from running ahead.
+fn stepSideWeight(self: *MetalCompute, cb: *const ops.ComputeBackend, input: CT) !MetalTensor {
+    const source = toBuf(input);
+    if (source.mutable_state or source.owned) return self.gatedDeltaSideWeight(cb, input);
+    const entry = source.lazy_entry orelse return self.gatedDeltaSideWeight(cb, input);
+    const identity = MetalCompute.immutableModelValueIdentity(entry);
+    if (self.gated_delta_step_weights.getPtr(identity)) |cached| return cached.retainedCopy();
+    var device = try self.gatedDeltaSideWeight(cb, input);
+    errdefer device.deinit();
+    try self.gated_delta_step_weights.ensureUnusedCapacity(self.allocator, 1);
+    self.gated_delta_step_weights.putAssumeCapacityNoClobber(identity, try device.retainedCopy());
+    return device;
+}
+
+/// The tuned F32 projection kernels qualify at most this many rows; a
+/// longer projection runs as row chunks written into one output.
+pub const max_projection_rows = 16384;
+
+/// `linearNoBias` over any row count, in chunks of `max_projection_rows`.
+pub fn linearRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
+    if (rows <= max_projection_rows) return cb.linearNoBias(input, weight, rows, in_dim, out_dim);
+    const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(out_dim) })) orelse
+        return cb.linearNoBias(input, weight, rows, in_dim, out_dim);
+    errdefer cb.free(output);
+    var start: usize = 0;
+    while (start < rows) : (start += max_projection_rows) {
+        const len = @min(max_projection_rows, rows - start);
+        const in_view = try cb.sliceRows2D(allocator, input, start, len, in_dim);
+        defer cb.free(in_view);
+        const out_view = try cb.sliceRows2D(allocator, output, start, len, out_dim);
+        defer cb.free(out_view);
+        try cb.linearNoBiasInto(allocator, in_view, weight, out_view, len, in_dim, out_dim);
+    }
+    return output;
+}
+
+/// `ComputeBackend.depthwiseGatedDelta` over packed sequences: the packed
+/// core (one dispatch per stage for every sequence), or the qualified core
+/// one sequence at a time where the packed kernels are missing. A projection
+/// runs after it. A request without `segments` declines, so single-sequence
+/// callers keep their paths.
+pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGatedDeltaRequest) anyerror!?CT {
+    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+    if (request.segments.len == 0) return null;
+    try request.validate();
+    const geometry = request.geometry;
+    if (geometry.key_dim != 128 or geometry.value_dim != 128 or request.kernel != 4) return null;
+    const cb = self.computeBackend();
+    const n: usize = geometry.rows;
+    const count = request.segmentCount();
+    const kh: usize = geometry.key_heads;
+    const vh: usize = geometry.value_heads;
+    const width = vh * 128;
+    const meta = try self.allocator.alloc(u32, n + count * 2);
+    defer self.allocator.free(meta);
+    for (0..count) |i| {
+        const start, const len = request.segment(i);
+        for (0..len) |t| meta[start + t] = @intCast(t);
+        meta[n + 2 * i] = @intCast(start);
+        meta[n + 2 * i + 1] = @intCast(len);
+    }
+    const fields = .{
+        .mixed = request.mixed,
+        .z = request.z,
+        .beta = request.beta,
+        .a = request.a,
+        .conv_weight = request.conv_weight,
+        .a_log = request.a_log,
+        .dt_bias = request.dt_bias,
+        .norm_weight = request.norm_weight,
+        .meta = @as([]const u32, meta),
+        .tokens = n,
+        .rows = count,
+        .key_heads = kh,
+        .value_heads = vh,
+        .dim = @as(usize, 128),
+        .value_dim = @as(usize, 128),
+        .conv_kernel = @as(usize, 4),
+        .eps = request.eps,
+    };
+    const core = (try MetalCompute.packedDeltaCore(&cb, fields)) orelse serial: {
+        const output = (try cb.allocUninitF32Shape(&.{ @intCast(n), @intCast(width) })) orelse return null;
+        errdefer cb.free(output);
+        var state: MetalRecurrentState = .{};
+        defer state.deinit();
+        const channels = (2 * kh + vh) * 128;
+        for (0..count) |i| {
+            const start, const len = request.segment(i);
+            const views = [_]CT{
+                try cb.sliceRows2D(self.allocator, request.mixed, start, len, channels),
+                try cb.sliceRows2D(self.allocator, request.z, start, len, width),
+                try cb.sliceRows2D(self.allocator, request.beta, start, len, vh),
+                try cb.sliceRows2D(self.allocator, request.a, start, len, vh),
+                try cb.sliceRows2D(self.allocator, output, start, len, width),
+            };
+            defer for (views) |view| cb.free(view);
+            // Every sequence starts from a zero history.
+            state.reset();
+            const out = (try gatedDeltaLinearCore(&cb, &state, .{
+                .destination = @as(?CT, views[4]),
+                .mixed = views[0],
+                .z = views[1],
+                .beta = views[2],
+                .a = views[3],
+                .conv_weight = request.conv_weight,
+                .a_log = request.a_log,
+                .dt_bias = request.dt_bias,
+                .norm_weight = request.norm_weight,
+                .seq_len = len,
+                .key_heads = kh,
+                .value_heads = vh,
+                .dim = @as(usize, 128),
+                .value_dim = @as(usize, 128),
+                .conv_kernel = @as(usize, 4),
+                .eps = request.eps,
+            })) orelse return null;
+            cb.free(out);
+        }
+        break :serial output;
+    };
+    const matrix = request.projection orelse return core;
+    defer cb.free(core);
+    const projected = try linearRows(&cb, self.allocator, core, matrix, n, width, request.hidden);
+    defer cb.free(projected);
+    return try cb.add(projected, request.residual.?);
+}
+
+/// `ComputeBackend.gatedDeltaStep` over caller-owned state tensors. The core
+/// reads one conv history and writes the next, as in eager decode; it
+/// advances the recurrent matrix in place, so a distinct `recurrent_out`
+/// starts as a copy of `recurrent_in`.
+pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepRequest) anyerror!?CT {
+    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+    // The generated step (lib/tile gated_delta_step) serves every head map
+    // and gate; the qualified core, grouped heads with a SiLU gate.
+    const tile = request.head_map != .grouped or request.gate != .silu;
+    if (request.key_head_dim != 128 or request.value_head_dim != 128 or request.kernel != 4) return null;
+    if (!tile and request.eps != 1e-6) return null;
+    if (request.rows == 0 or request.rows > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or
+        request.value_heads == 0 or request.value_heads > 64 or request.value_heads % request.key_heads != 0) return null;
+    const raw = self.provider_impl.raw_decode_runtime orelse return null;
+    if (metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;
+    const runtime: *anyopaque = @ptrCast(raw);
+    const dim = request.key_head_dim;
+    const channels = (request.key_heads * 2 + request.value_heads) * dim;
+    const value_width = request.value_heads * dim;
+    const conv_in = if (toBuf(request.conv_in).metal_tensor) |*tensor| tensor else return null;
+    const conv_out = if (toBuf(request.conv_out).metal_tensor) |*tensor| tensor else return null;
+    const recurrent_in = if (toBuf(request.recurrent_in).metal_tensor) |*tensor| tensor else return null;
+    const recurrent_state = if (toBuf(request.recurrent_out).metal_tensor) |*tensor| tensor else return null;
+    for ([_]*MetalTensor{ conv_in, conv_out, recurrent_in, recurrent_state }) |tensor| {
+        if (!tensor.isDevice() or tensor.dtype != .f32 or tensor.device.?.ref.runtime != runtime) return null;
+    }
+    if (conv_in.elemCount() != channels * request.kernel or conv_out.elemCount() != channels * request.kernel or
+        recurrent_in.elemCount() != request.value_heads * dim * dim or recurrent_state.elemCount() != request.value_heads * dim * dim) return error.InvalidTensorShape;
+    // The history kernel reads every input column before any CTA writes:
+    // an in-place history would race, so the two must differ.
+    if (conv_in.deviceHandle() == conv_out.deviceHandle() and conv_in.deviceByteOffset() == conv_out.deviceByteOffset()) return error.InvalidTensorShape;
+    if (tile) return tileStep(self, request, runtime, conv_in, conv_out, recurrent_in, recurrent_state);
+    const cb = self.computeBackend();
+    var weights: [4]MetalTensor = undefined;
+    var weight_count: usize = 0;
+    defer for (weights[0..weight_count]) |*weight| weight.deinit();
+    for ([_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight }) |input| {
+        weights[weight_count] = try stepSideWeight(self, &cb, input);
+        weight_count += 1;
+    }
+    var mixed = try self.ownedDeviceMetalTensorFromCt(request.mixed);
+    defer mixed.deinit();
+    var z = try self.ownedDeviceMetalTensorFromCt(request.z);
+    defer z.deinit();
+    var beta = try self.ownedDeviceMetalTensorFromCt(request.beta);
+    defer beta.deinit();
+    var a = try self.ownedDeviceMetalTensorFromCt(request.a);
+    defer a.deinit();
+    const gate_offset = request.rows * channels * @sizeOf(f32);
+    const gate_width = std.mem.alignForward(usize, request.value_heads * 2, 4);
+    const core_offset = gate_offset + request.rows * gate_width * @sizeOf(f32);
+    const scratch_bytes = core_offset + request.rows * value_width * @sizeOf(f32);
+    var scratch = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, scratch_bytes, .private, &.{@intCast(scratch_bytes / @sizeOf(f32))});
+    defer scratch.deinit();
+    var output = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, request.rows * value_width * 4, .private, &.{ @intCast(request.rows), @intCast(value_width) });
+    errdefer output.deinit();
+    conv_out.invalidateHostMirror();
+    recurrent_state.invalidateHostMirror();
+    if (recurrent_in.deviceHandle() != recurrent_state.deviceHandle() or recurrent_in.deviceByteOffset() != recurrent_state.deviceByteOffset())
+        try recurrent_in.copyInto(recurrent_state);
+    const tensors = [_]*const MetalTensor{ &mixed, &weights[0], &beta, &a, &weights[1], &weights[2], conv_in, conv_out, recurrent_state, &scratch, &scratch, &scratch, &z, &weights[3], &output };
+    var handles: [15]?*anyopaque = undefined;
+    var offsets: [15]usize = undefined;
+    for (tensors, &handles, &offsets) |tensor, *handle, *offset| {
+        if (!tensor.isDevice() or tensor.dtype != .f32) return error.UnsupportedTensorType;
+        handle.* = tensor.deviceHandle();
+        offset.* = tensor.deviceByteOffset();
+    }
+    offsets[10] += gate_offset;
+    offsets[11] += core_offset;
+    const rc = metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_device(raw, &handles, &offsets, request.rows, request.key_heads, request.value_heads, dim, request.kernel, 1);
+    if (rc != 0) return error.Qwen35MetalCoreFailed;
+    return try self.ctFromOwnedMetalTensor(output);
+}
+
 test "LightOnOCR3 shared side weights retain immutable identities and bounded device ownership" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
@@ -204,4 +481,217 @@ test "LightOnOCR3 shared side weights retain immutable identities and bounded de
     try std.testing.expect(bypass_a.deviceHandle() != bypass_b.deviceHandle());
     try std.testing.expectEqual(@as(usize, 1), compute.lighton_shared_core_weights.count());
     try std.testing.expectEqual(retained_bytes, compute.lighton_shared_core_weight_bytes);
+}
+
+test "Metal gated delta step ping-pongs caller state and matches native" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    try checkStepAgainstNative(1, 2, .grouped, .silu);
+}
+
+test "Metal generated gated delta step takes tiled heads and a sigmoid gate" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    try checkStepAgainstNative(2, 4, .tiled, .sigmoid);
+    try checkStepAgainstNative(2, 4, .grouped, .sigmoid);
+}
+
+fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.GatedDeltaStepRequest.HeadMap, gate: ops.GatedDeltaStepRequest.Gate) !void {
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    // The step writes its state in place, so the state must be device storage.
+    compute.upload_f32_inputs = true;
+    const cb = compute.computeBackend();
+    const native_mod = @import("../native_compute.zig");
+    var native_store = native_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_store.deinitOwned();
+    var native = native_mod.NativeCompute.init(allocator, &native_store, null);
+    defer native.deinit();
+    const host = ops.ComputeBackend{ .ptr = &native, .vtable = &native_mod.vtable_impl };
+    const dim = 128;
+    const kernel = 4;
+    const rows = 8;
+    const channels = (2 * kh + vh) * dim;
+    const width = vh * dim;
+    var prng = std.Random.DefaultPrng.init(0x5eed35);
+    const random = prng.random();
+    const mixed = try allocator.alloc(f32, rows * channels);
+    defer allocator.free(mixed);
+    const z = try allocator.alloc(f32, rows * width);
+    defer allocator.free(z);
+    var beta: [rows * vh]f32 = undefined;
+    var a: [rows * vh]f32 = undefined;
+    const conv_weight = try allocator.alloc(f32, channels * kernel);
+    defer allocator.free(conv_weight);
+    var a_log: [vh]f32 = undefined;
+    var dt_bias: [vh]f32 = undefined;
+    var norm_weight: [dim]f32 = undefined;
+    for ([_][]f32{ mixed, z, &beta, &a, conv_weight, &a_log, &dt_bias, &norm_weight }) |buf| {
+        for (buf) |*v| v.* = (random.float(f32) * 2 - 1) * 0.5;
+    }
+    const results = [_][]f32{ try allocator.alloc(f32, rows * width), try allocator.alloc(f32, rows * width) };
+    defer for (results) |values| allocator.free(values);
+    var states: [2][2][]f32 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } };
+    defer for (states) |pair| for (pair) |values| if (values.len != 0) allocator.free(values);
+    for ([_]*const ops.ComputeBackend{ &cb, &host }, results, &states) |backend, out, *state_out| {
+        const zero_conv = try allocator.alloc(f32, channels * kernel);
+        defer allocator.free(zero_conv);
+        @memset(zero_conv, 0);
+        const zero_recurrent = try allocator.alloc(f32, vh * dim * dim);
+        defer allocator.free(zero_recurrent);
+        @memset(zero_recurrent, 0);
+        const conv_states = [_]CT{ try backend.fromFloat32Shape(zero_conv, &.{ channels, kernel }), try backend.fromFloat32Shape(zero_conv, &.{ channels, kernel }) };
+        defer for (conv_states) |state| backend.free(state);
+        const recurrent_states = [_]CT{ try backend.fromFloat32Shape(zero_recurrent, &.{ vh, dim * dim }), try backend.fromFloat32Shape(zero_recurrent, &.{ vh, dim * dim }) };
+        defer for (recurrent_states) |state| backend.free(state);
+        var parity: usize = 0;
+        const weights = [_]CT{
+            try backend.fromFloat32Shape(conv_weight, &.{ channels, kernel }),
+            try backend.fromFloat32Shape(&a_log, &.{vh}),
+            try backend.fromFloat32Shape(&dt_bias, &.{vh}),
+            try backend.fromFloat32Shape(&norm_weight, &.{dim}),
+        };
+        defer for (weights) |weight| backend.free(weight);
+        var at: usize = 0;
+        for ([_]usize{ 5, 1, 1, 1 }) |n| {
+            const inputs = [_]CT{
+                try backend.fromFloat32Shape(mixed[at * channels ..][0 .. n * channels], &.{ @intCast(n), channels }),
+                try backend.fromFloat32Shape(z[at * width ..][0 .. n * width], &.{ @intCast(n), width }),
+                try backend.fromFloat32Shape(beta[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh }),
+                try backend.fromFloat32Shape(a[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh }),
+            };
+            defer for (inputs) |input| backend.free(input);
+            const core = (try backend.gatedDeltaStep(&.{
+                .mixed = inputs[0],
+                .z = inputs[1],
+                .beta = inputs[2],
+                .a = inputs[3],
+                .conv_weight = weights[0],
+                .a_log = weights[1],
+                .dt_bias = weights[2],
+                .norm_weight = weights[3],
+                .conv_in = conv_states[parity],
+                .conv_out = conv_states[1 - parity],
+                .recurrent_in = recurrent_states[parity],
+                .recurrent_out = recurrent_states[1 - parity],
+                .rows = n,
+                .key_heads = kh,
+                .value_heads = vh,
+                .key_head_dim = dim,
+                .value_head_dim = dim,
+                .kernel = kernel,
+                .eps = 1e-6,
+                .head_map = head_map,
+                .gate = gate,
+            })) orelse return error.TestUnexpectedResult;
+            defer backend.free(core);
+            const values = try backend.toFloat32(core, allocator);
+            defer allocator.free(values);
+            @memcpy(out[at * width ..][0 .. n * width], values);
+            at += n;
+            parity = 1 - parity;
+        }
+        state_out.* = .{ try backend.toFloat32(conv_states[parity], allocator), try backend.toFloat32(recurrent_states[parity], allocator) };
+    }
+    for (results[0], results[1]) |device, reference| try std.testing.expectApproxEqAbs(reference, device, 2e-4);
+    for (states[0], states[1]) |device_state, reference_state| {
+        for (device_state, reference_state) |device, reference| try std.testing.expectApproxEqAbs(reference, device, 2e-4);
+    }
+}
+
+test "Metal packed depthwise gated delta matches each sequence on the qualified core and adds its projection" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    compute.upload_f32_inputs = true;
+    const cb = compute.computeBackend();
+    const kh = 2;
+    const vh = 4;
+    const dim = 128;
+    const kernel = 4;
+    const hidden = 64;
+    const lengths = [_]usize{ 37, 3, 20 };
+    const n = lengths[0] + lengths[1] + lengths[2];
+    const channels = (2 * kh + vh) * dim;
+    const width = vh * dim;
+    var prng = std.Random.DefaultPrng.init(0x7ac7ed);
+    const random = prng.random();
+    var host: [8][]f32 = undefined;
+    const counts = [_]usize{ n * channels, n * width, n * vh, n * vh, channels * kernel, vh, vh, dim };
+    for (&host, counts) |*values, count| {
+        values.* = try allocator.alloc(f32, count);
+        for (values.*) |*v| v.* = (random.float(f32) * 2 - 1) * 0.5;
+    }
+    defer for (host) |values| allocator.free(values);
+    var tensors: [8]CT = undefined;
+    for (&tensors, host, 0..) |*tensor, values, i| tensor.* = if (i < 4)
+        try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(values.len / n) })
+    else
+        try cb.fromFloat32Shape(values, &.{@intCast(values.len)});
+    defer for (tensors) |tensor| cb.free(tensor);
+    const segments = [_]u32{ 0, lengths[0], lengths[0], lengths[1], lengths[0] + lengths[1], lengths[2] };
+    var request: ops.DepthwiseGatedDeltaRequest = .{
+        .mixed = tensors[0],
+        .z = tensors[1],
+        .beta = tensors[2],
+        .a = tensors[3],
+        .conv_weight = tensors[4],
+        .a_log = tensors[5],
+        .dt_bias = tensors[6],
+        .norm_weight = tensors[7],
+        .geometry = .{ .rows = n, .key_heads = kh, .value_heads = vh, .key_dim = dim, .value_dim = dim },
+        .kernel = kernel,
+        .eps = 1e-6,
+        .segments = &segments,
+    };
+    const packed_core = (try cb.depthwiseGatedDelta(&request)) orelse return error.SkipZigTest;
+    defer cb.free(packed_core);
+    const got = try cb.toFloat32(packed_core, allocator);
+    defer allocator.free(got);
+    var start: usize = 0;
+    for (lengths) |len| {
+        var views: [4]CT = undefined;
+        for (&views, tensors[0..4], [_]usize{ channels, width, vh, vh }) |*view, input, columns| view.* = try cb.sliceRows2D(allocator, input, start, len, columns);
+        defer for (views) |view| cb.free(view);
+        var state: MetalRecurrentState = .{};
+        defer state.deinit();
+        const alone = (try gatedDeltaLinearCore(&cb, &state, .{ .destination = @as(?CT, null), .mixed = views[0], .z = views[1], .beta = views[2], .a = views[3], .conv_weight = tensors[4], .a_log = tensors[5], .dt_bias = tensors[6], .norm_weight = tensors[7], .seq_len = len, .key_heads = @as(usize, kh), .value_heads = @as(usize, vh), .dim = @as(usize, dim), .value_dim = @as(usize, dim), .conv_kernel = @as(usize, kernel), .eps = @as(f32, 1e-6) })) orelse return error.SkipZigTest;
+        defer cb.free(alone);
+        const want = try cb.toFloat32(alone, allocator);
+        defer allocator.free(want);
+        for (want, got[start * width ..][0 .. len * width]) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 1e-4);
+        start += len;
+    }
+    const projection_values = try allocator.alloc(f32, hidden * width);
+    defer allocator.free(projection_values);
+    for (projection_values) |*v| v.* = (random.float(f32) * 2 - 1) * 0.05;
+    const residual_values = try allocator.alloc(f32, n * hidden);
+    defer allocator.free(residual_values);
+    for (residual_values) |*v| v.* = random.float(f32) * 2 - 1;
+    const projection = try cb.fromFloat32Shape(projection_values, &.{ hidden, width });
+    defer cb.free(projection);
+    const residual = try cb.fromFloat32Shape(residual_values, &.{ n, hidden });
+    defer cb.free(residual);
+    request.projection = projection;
+    request.residual = residual;
+    request.hidden = hidden;
+    const layer = (try cb.depthwiseGatedDelta(&request)).?;
+    defer cb.free(layer);
+    const out = try cb.toFloat32(layer, allocator);
+    defer allocator.free(out);
+    for (0..n) |row| for (0..hidden) |col| {
+        var sum: f64 = residual_values[row * hidden + col];
+        for (0..width) |k| sum += @as(f64, got[row * width + k]) * projection_values[col * width + k];
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(sum)), out[row * hidden + col], 1e-3);
+    };
+    // Without segments the op leaves single-sequence callers their paths.
+    request.segments = &.{};
+    try std.testing.expect((try cb.depthwiseGatedDelta(&request)) == null);
 }

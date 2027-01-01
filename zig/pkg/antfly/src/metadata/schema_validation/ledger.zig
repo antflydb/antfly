@@ -2795,7 +2795,12 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
         var destination = preparations[0].value;
         destination.physical_root_incarnation = 87;
         var replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
-        first = try original.prepareQuePaxaAdoption(.{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) }, work, root, &pq);
+        const Certificate = @import("bootstrap.zig").CertifiedPreparation;
+        var certificate = try Certificate.signQuePaxa(replacement, root);
+        // Match the live replay worker. The assignment signature and
+        // the retained bootstrap certificate are verified independently.
+        try certificate.countersign(root, &pq);
+        first = try original.prepareQuePaxaAdoption(.{ .bootstrap = certificate }, work, root, &pq);
         var forged = first;
         work.generation -= 1;
         forged.lineage.quepaxa_replay.work = work.encode();
@@ -2808,7 +2813,9 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
         destination.physical_root_incarnation = 88;
         replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
         const control: reads.ReplayControl = .{ .head = head, .owner = adopted };
-        const proposal: @FieldType(roots.Request, "proposal") = .{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) };
+        certificate = try Certificate.signQuePaxa(replacement, root);
+        try certificate.countersign(root, &pq);
+        const proposal: @FieldType(roots.Request, "proposal") = .{ .bootstrap = certificate };
         stale = try control.prepareQuePaxaAdoption(proposal, work, root, &pq);
         try std.testing.expectError(error.GenerationPublicationChanged, prepareRootAdoption(&write, stale, &context));
         work.generation = 5;

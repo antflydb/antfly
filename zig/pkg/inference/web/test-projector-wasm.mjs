@@ -37,7 +37,6 @@ const requiredExports = [
   'load_projector_gguf',
   'projector_kind',
   'unload_projector',
-  'gpt_projector_vision_encode',
   'gpt_projector_image_encode',
   'gpt_projector_audio_encode',
   'gpt_forward_multimodal_gemma4',
@@ -58,7 +57,6 @@ console.log('\nTest 2: InferenceWeb multimodal projector helpers exist');
 const helperMethods = [
   'loadProjectorGguf',
   'unloadProjector',
-  'gptProjectorVisionEncode',
   'gptProjectorImageEncode',
   'gptProjectorAudioEncode',
   'gptForwardMultimodalGemma4',
@@ -91,8 +89,6 @@ inferenceRuntime._workerCall = async (type, extra = {}, transfer = []) => {
       return { handle: 17, kind: 'clip_gemma4_image_audio' };
     case 'unload-projector':
       return { ok: true };
-    case 'gpt-projector-vision-encode':
-      return { output: new Float32Array([1, 2, 3, 4]) };
     case 'gpt-projector-image-encode':
       return { embeddings: new Float32Array([0.5, 1.5]), tokensPerImage: [77] };
     case 'gpt-projector-audio-encode':
@@ -114,12 +110,6 @@ if (loadedProjector.handle !== 17 || loadedProjector.kind !== 'clip_gemma4_image
 }
 
 await inferenceRuntime.unloadProjector(17);
-
-const visionOutput = await inferenceRuntime.gptProjectorVisionEncode(10, 17, new Float32Array([0.1, 0.2, 0.3, 0.4]), 2);
-if (!(visionOutput instanceof Float32Array) || visionOutput.length !== 4) {
-  console.error('  FAIL: gptProjectorVisionEncode did not return worker output');
-  process.exit(1);
-}
 
 const imageEncoded = await inferenceRuntime.gptProjectorImageEncode(17, new Uint8Array([9, 8, 7]));
 if (!(imageEncoded.embeddings instanceof Float32Array) || imageEncoded.tokensPerImage[0] !== 77) {
@@ -169,7 +159,6 @@ if (!(cachedMultimodalOutput instanceof Float32Array) || cachedMultimodalOutput.
 const expectedRpcSequence = [
   'load-projector',
   'unload-projector',
-  'gpt-projector-vision-encode',
   'gpt-projector-image-encode',
   'gpt-projector-audio-encode',
   'gpt-forward-multimodal-gemma4',
@@ -186,19 +175,19 @@ if (!(workerCalls[0].extra.projectorBytes instanceof Uint8Array) || workerCalls[
   console.error('  FAIL: load-projector did not transfer projector bytes');
   process.exit(1);
 }
-if (!(workerCalls[3].extra.imageBytes instanceof Uint8Array) || workerCalls[3].transfer.length !== 1) {
+if (!(workerCalls[2].extra.imageBytes instanceof Uint8Array) || workerCalls[2].transfer.length !== 1) {
   console.error('  FAIL: gpt-projector-image-encode did not transfer image bytes');
   process.exit(1);
 }
-if (!(workerCalls[4].extra.audioBytes instanceof Uint8Array) || workerCalls[4].transfer.length !== 1) {
+if (!(workerCalls[3].extra.audioBytes instanceof Uint8Array) || workerCalls[3].transfer.length !== 1) {
   console.error('  FAIL: gpt-projector-audio-encode did not transfer audio bytes');
   process.exit(1);
 }
-if (!Array.isArray(workerCalls[5].extra.expandedIds) || workerCalls[5].extra.expandedIds[0] !== 101) {
+if (!Array.isArray(workerCalls[4].extra.expandedIds) || workerCalls[4].extra.expandedIds[0] !== 101) {
   console.error('  FAIL: gpt-forward-multimodal-gemma4 did not normalize expandedIds for worker transport');
   process.exit(1);
 }
-if (!Array.isArray(workerCalls[6].extra.expandedIds) || workerCalls[6].extra.expandedIds[2] !== 103) {
+if (!Array.isArray(workerCalls[5].extra.expandedIds) || workerCalls[5].extra.expandedIds[2] !== 103) {
   console.error('  FAIL: gpt-forward-cached-multimodal-gemma4 did not normalize expandedIds for worker transport');
   process.exit(1);
 }

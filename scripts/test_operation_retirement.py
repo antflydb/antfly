@@ -334,14 +334,14 @@ def test_approval_pins_receipt_and_retry_recovers_one_cut(voters, monkeypatch):
     assert h.file.exists() and h.recovery.exists() and h.inventory.exists()
 
 
-def cli_approval(h):
+def cli_inputs(h):
     root = h.file.parent
     config = root / "op.json"
     config.write_text(json.dumps(h.plan))
     secret = root / "credential"
     secret.write_bytes(h.secret)
     secret.chmod(0o600)
-    args = [
+    return [
         "--plan",
         str(config),
         "--state-dir",
@@ -349,6 +349,10 @@ def cli_approval(h):
         "--controller-secret-file",
         str(secret),
     ]
+
+
+def cli_approval(h):
+    args = cli_inputs(h)
     preview = encryption_operation.run(["plan", *args])
     assert preview["plan"]["estimated"]["scopes"] == len(h.scope["scopes"])
     proposed = encryption_operation.run(
@@ -568,6 +572,44 @@ def test_retirement_checks_declared_roots_after_receipt_encoding(
     assert "retirement evidence changed" in result["reason"]
 
 
+@pytest.mark.parametrize("action", ["advance", "status"])
+def test_operation_cli_rechecks_archive_after_receipt_encoding(
+    approved_archive, monkeypatch, capsys, action
+):
+    h, root = approved_archive
+    args = cli_inputs(h)
+    approval = advance_to(h.turn, "retire")["required_approval"]
+    if action == "status":
+        assert h.turn(approval=approval)["finished"]
+    else:
+        args = [*args, "--retirement-approval", approval]
+    encode = operation_control.encode_report
+    member = root / "new.afe"
+
+    def add_member(report):
+        assert report["phase"] == "complete"
+        encoded = encode(report)
+        member.write_bytes(b"new")
+        return encoded
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operation_control, "encode_report", add_member)
+        assert encryption_operation.main([action, *args]) == 1
+    assert json.loads(capsys.readouterr().out) == dict(
+        version=1, error="rejected", finished=False
+    )
+    # The final receipt is already durable. An unacknowledged publication
+    # may be read again only once the original inventory reconciles.
+    saved = h.slot.read_bytes()
+    assert json.loads(saved)["state"]["phase"] == "complete"
+    assert encryption_operation.main(["status", *args]) == 1
+    assert not json.loads(capsys.readouterr().out)["finished"]
+    member.unlink()
+    assert encryption_operation.main([action, *args]) == 0
+    assert json.loads(capsys.readouterr().out)["finished"]
+    assert h.slot.read_bytes() == saved
+
+
 def test_expiry_after_proposal_requires_new_plan(voters):
     h = voters
     approval = advance_to(h.turn, "retire")["required_approval"]
@@ -578,6 +620,34 @@ def test_expiry_after_proposal_requires_new_plan(voters):
         rejected.value.report["phase"] == "retire"
         and not rejected.value.report["finished"]
     )
+
+
+def test_inventory_cli_keeps_original_lease_through_final_encoding(
+    inventories, monkeypatch, capsys
+):
+    h = inventory_case(inventories, True)
+    args = cli_inputs(h)
+    adapter = retirement_lifecycle.InventoryAdapter
+    monkeypatch.setattr(
+        retirement_lifecycle,
+        "InventoryAdapter",
+        lambda plan: adapter(plan, clock=lambda: h.now),
+    )
+    encode = operation_control.encode_report
+
+    def expire(report):
+        # Intermediate turns must not serialize or refresh an observation.
+        assert report["phase"] == "complete"
+        encoded = encode(report)
+        h.now = audit.timestamp(report["evidence"]["verify"]["valid_until"])
+        return encoded
+
+    monkeypatch.setattr(operation_control, "encode_report", expire)
+    assert encryption_operation.main(["advance", *args, "--max-turns", "24"]) == 1
+    assert json.loads(capsys.readouterr().out) == dict(
+        version=1, error="rejected", finished=False
+    )
+    assert json.loads(h.slot.read_bytes())["state"]["phase"] == "complete"
 
 
 def test_signed_progress_pause_resume_cancel_after_inventory_withdrawal(voters):

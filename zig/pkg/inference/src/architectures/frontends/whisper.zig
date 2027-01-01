@@ -135,6 +135,7 @@ fn decoder(ptr: *anyopaque, cb: *const ops.ComputeBackend, allocator: std.mem.Al
 }
 
 test "model program Whisper encoder and decoder execute through PJRT across cache hits" {
+    try built_architectures.skipUnless(.whisper);
     if (comptime !@import("build_options").enable_pjrt) return error.SkipZigTest;
     const a = std.testing.allocator;
     var client = @import("pjrt").pjrt.Client.initFromEnv(a) catch |err| switch (err) {
@@ -196,6 +197,7 @@ test "model program Whisper encoder and decoder execute through PJRT across cach
 }
 
 test "model program Whisper resident self and immutable cross KV match full prefix" {
+    try built_architectures.skipUnless(.whisper);
     if (comptime !@import("build_options").enable_pjrt) return error.SkipZigTest;
     const a = std.testing.allocator;
     var client = @import("pjrt").pjrt.Client.initFromEnv(a) catch |err| switch (err) {
@@ -320,3 +322,5 @@ test "model program Whisper resident self and immutable cross KV match full pref
     try std.testing.expectEqual(handles.len, state.banks().len);
     for (state.banks(), handles) |buffer, handle| try std.testing.expectEqual(handle, @intFromPtr(buffer.handle));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

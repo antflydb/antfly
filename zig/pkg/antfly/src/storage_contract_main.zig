@@ -16,6 +16,13 @@
 //! Process fixture for the offline storage CLI on memory-limited builders.
 const std = @import("std");
 
+// This executable runs the physical file codecs without the native engine
+// archive. Use the same operation counters and worker state as the codecs.
+comptime {
+    if (@import("storage_engine_options").shared_storage_core)
+        @import("antfly_local_sources").storage_db_operation_trace.provideState();
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();

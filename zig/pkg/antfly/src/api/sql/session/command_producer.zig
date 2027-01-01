@@ -933,6 +933,17 @@ fn replace(store: *transactions.DurableSessionStore, principal: []const u8, prio
     return replaceControlled(store, principal, prior, next_value, .{});
 }
 
+// A lost FINISH can leave the next command facing an EXECUTING owner.
+// Keep part of the existing cleanup budget for a fresh journal cut and,
+// only for the exact unchanged predecessor, a guarded redelivery.
+fn finishCompareContext(context: RequestContext) RequestContext {
+    var attempt = context.platformDeadline() catch return context;
+    const deadline = attempt.deadline_ns orelse return context;
+    const remaining = deadline -| @import("antfly_platform").time.monotonicNs();
+    attempt.deadline_ns = deadline - @min(remaining / 3, 2 * std.time.ns_per_s);
+    return attempt;
+}
+
 fn replaceControlled(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next_value: Record, context: RequestContext) !void {
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
@@ -940,8 +951,10 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
     const edit: Change = .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } };
     const id = prior.registration.connection;
     const node = prior.registration.lease.node;
-    changeControlled(store, id, principal, node, edit, context) catch |err| {
-        if (err != error.SessionWriteOutcomeUnknown) return err;
+    const finishing = prior.phase == .executing and next.phase == .finishing;
+    const attempt = if (finishing) finishCompareContext(context) else context;
+    changeControlled(store, id, principal, node, edit, attempt) catch |err| {
+        if (err != error.SessionWriteOutcomeUnknown and !(finishing and err == error.DeadlineExceeded)) return err;
         // These transitions only acknowledge control already visible in
         // the native scope. READY still requires a separate, single-use
         // TAKE. Never grant a permit by observing EXECUTING.
@@ -951,14 +964,14 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
             if (observedPublication(store, next, context)) return;
             return err;
         }
-        if (prior.phase != .executing or next.phase != .finishing) return err;
+        if (!finishing) return err;
         switch (checkPublication(store, next, edit.replace.prior_digest, context)) {
             .confirmed => return,
             .unknown => return err,
             .unchanged => {
                 // FINISH only. If the first proposal is still in flight, the
                 // same revision and digest let only one copy replace EXECUTING.
-                changeControlled(store, id, principal, node, edit, context) catch {
+                changeControlled(store, id, principal, node, edit, finishCompareContext(context)) catch {
                     if (!observedPublication(store, next, context)) return err;
                 };
             },

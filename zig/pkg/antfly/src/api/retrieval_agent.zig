@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
 const record_reader = @import("antfly-json").records;
 const ascii_compat = @import("../common/ascii_compat.zig");
 const connections_api = @import("connections.zig");
@@ -433,9 +434,16 @@ pub const GenerationRunner = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     source: generating.ChainControl = .{},
+    /// Shared by every model call since the last durable checkpoint.
+    submitted_since_checkpoint: ?*std.atomic.Value(bool) = null,
+
+    pub fn checkpointSaved(self: GenerationRunner) void {
+        if (self.submitted_since_checkpoint) |flag| flag.store(false, .release);
+    }
 
     pub const VTable = struct {
         check: ?*const fn (*anyopaque) anyerror!void = null,
+        memory_module: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]const u8 = null,
         execute_chain: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -487,7 +495,7 @@ pub const GenerationRunner = struct {
         var result = self.vtable.execute_chain(self.ptr, alloc, chain, messages) catch |err| {
             if (isReadPolicyError(err)) return err;
             try self.check();
-            return err;
+            return agent_errors.generationError(err);
         };
         errdefer result.deinit();
         try self.check();
@@ -822,7 +830,7 @@ fn failAgentResult(
     if (abortsDerivation(err)) return err;
     try live.finishPipeline(true);
     if (format == .json) return err;
-    if (agent_context.failure(err)) |detail| return sseFailureResult(alloc, live, detail.payload(err));
+    if (agent_errors.failure(err)) |detail| return sseFailureResult(alloc, live, detail.payload(err));
     if (if (kind == .retrieval) retryableReadFailure(err) else null) |payload| return sseFailureResult(alloc, live, payload);
     if (err == error.GenerationCapacityUnavailable) return sseFailureResult(alloc, live, connections_api.generationCapacityFailure());
     // Only explicitly classified public errors cross the generation boundary.
@@ -1115,6 +1123,9 @@ fn executeLowered(
 
     const classification_cfg = try parseClassificationConfig(request);
     const generation_cfg = try parseGenerationConfig(arena, request);
+    const module = if (generation_cfg) |cfg| cfg.memory_module else null;
+    if (module != null and supplied) return error.InvalidRetrievalAgentRequest;
+    var memory_citations: ?[]const metadata_openapi.MemoryModuleCitation = null;
     // Completed tool results are untrusted data. Never replay these messages
     // as instructions, authorize a table, or run tools on their behalf.
     if (supplied) {
@@ -1335,6 +1346,10 @@ fn executeLowered(
     var context_events: std.ArrayListUnmanaged(metadata_openapi.AgentContextEvent) = .empty;
     var model_usage: ?metadata_openapi.RetrievalAgentUsage = null;
     if (model_directed) {
+        var tool_budget = exec_options.budget;
+        if (module != null) {
+            if (tool_budget.max_model_calls) |limit| tool_budget.max_model_calls = @max(0, limit - 1);
+        }
         const outcome = executeModelTools(alloc, arena, .{
             .runner = runner,
             .generator = generation_runner orelse return error.MissingGenerationConfig,
@@ -1346,7 +1361,7 @@ fn executeLowered(
             .generation_cfg = generation_cfg,
             .web_config = web_config,
             .fetch_config = fetch_config,
-            .budget = exec_options.budget,
+            .budget = tool_budget,
         }, .{
             .hits = &hit_list,
             .seen = &seen_ids,
@@ -1861,7 +1876,20 @@ fn executeLowered(
         return try finishAgentResult(alloc, format, result, &live);
     }
 
-    if (if (!model_directed) generation_cfg else null) |cfg| {
+    if (module) |cfg| {
+        const exec = generation_runner orelse return error.MissingGenerationConfig;
+        const calls = if (model_usage) |usage| usage.llm_calls orelse 0 else 0;
+        if (exec_options.budget.max_model_calls) |limit| if (calls >= limit) return error.InvalidRetrievalAgentRequest;
+        const generator = generation_cfg.?.chain[0].generator.model;
+        const finding = try generateFromPassages(arena, exec, cfg, generator, request.query, hit_list.items);
+        generated_content = finding.answer;
+        memory_citations = finding.citations;
+        model_used = generator;
+        model_usage = .{ .llm_calls = calls + @as(i64, @intFromBool(finding.called)), .resources_retrieved = @intCast(hit_list.items.len) };
+        if (generated_content) |answer| try live.emitTextChunks("generation", answer);
+        if (finding.citations.len > 0) try live.emitValue("memory_citations", finding.citations);
+        try appendStep(arena, &steps_list, &live, .{ .kind = .generation, .name = "generation", .action = if (finding.answer != null) "generated from ranked passages" else "no supported answer", .status = if (finding.answer != null) .success else .skipped });
+    } else if (if (!model_directed) generation_cfg else null) |cfg| {
         const exec = generation_runner orelse return error.UnsupportedRetrievalAgentRequest;
         var selected_source_ids: []const []const u8 = &.{};
         var messages = try buildGenerationMessagesWithSources(arena, request.query, hit_list.items, cfg, if (request.context_management != null) &selected_source_ids else null);
@@ -1877,8 +1905,8 @@ fn executeLowered(
             var budget = AgentGenerationBudget{ .runner = exec, .used = 1, .limit = exec_options.budget.max_model_calls orelse (summary_limit + 1) };
             const prepared = agent_context.prepareWithSources(arena, &budget, config, cfg.chain, source, .{}, exec.control(), &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = selected_source_ids }}) catch |err| {
                 // Preserve transport cancellation and provider-specific HTTP
-                // handling; only classified context errors become SSE payloads.
-                if (agent_context.failure(err) == null) return err;
+                // handling. Only classified failures become SSE payloads.
+                if (agent_errors.failure(err) == null) return err;
                 return failAgentResult(alloc, format, &live, err, .generation);
             };
             messages = prepared.messages;
@@ -1955,6 +1983,7 @@ fn executeLowered(
         .tool_calls_made = tool_calls_made,
         .classification = classification_result,
         .generation = generated_content,
+        .memory_citations = memory_citations,
         .generation_confidence = generation_confidence,
         .context_relevance = context_relevance,
         .eval_result = eval_result,
@@ -2537,7 +2566,7 @@ fn executeModelTools(
                 try history.append(.user, "No grounded answer is available yet. If web_search is available, call it with a query for web evidence; use fetch to read a returned page in full. Otherwise call build_query with query_index and intent to plan a table scope, then call search with query_index to retrieve evidence. Do not describe tool calls in prose; invoke the provided functions. If search already returned results, provide a nonempty answer grounded in them.", null);
                 continue;
             }
-            if (generation_cfg != null) {
+            if (generation_cfg != null and generation_cfg.?.memory_module == null) {
                 outcome.answer = try arena.dupe(u8, generated.content);
                 try appendStep(arena, steps, live, .{ .kind = .generation, .name = "generation", .action = "generated response from model tool results", .status = .success });
             }
@@ -3512,7 +3541,58 @@ pub fn executeQueryBuilder(
     return try query_builder_agent.executeQueryBuilder(alloc, request, table_schema_fields);
 }
 
+const ModuleFinding = struct {
+    answer: ?[]const u8 = null,
+    citations: []const metadata_openapi.MemoryModuleCitation = &.{},
+    called: bool = false,
+};
+
+/// Use only the projected, authorized hit fields. IDs are local to this
+/// ordered batch, so two tables can safely return the same document key.
+fn generateFromPassages(a: std.mem.Allocator, runner: GenerationRunner, cfg: generating_api_openapi.MemoryModuleConfig, generator: []const u8, question: []const u8, hits: []const QueryHit) !ModuleFinding {
+    const Passage = struct { id: []const u8, text: []const u8 };
+    const Span = struct { passage_id: []const u8, start_byte: usize, end_byte: usize, text: []const u8 };
+    const Result = struct {
+        choices: []const struct { message: struct { content: []const u8 } },
+        memory_diagnostics: struct { abstained: bool, model: []const u8, embedder: []const u8 },
+        citations: []const Span = &.{},
+    };
+    if (hits.len == 0) return .{};
+    const invoke = runner.vtable.memory_module orelse return error.MissingGenerationConfig;
+    const passages = try a.alloc(Passage, hits.len);
+    for (hits, passages, 0..) |hit, *passage, i| {
+        const source = hit._source orelse return error.InvalidRetrievalAgentRequest;
+        const field = source.map.get(cfg.field) orelse return error.InvalidRetrievalAgentRequest;
+        if (field != .string or field.string.len == 0) return error.InvalidRetrievalAgentRequest;
+        passage.* = .{ .id = try std.fmt.allocPrint(a, "{d}", .{i}), .text = field.string };
+    }
+    const body = try std.json.Stringify.valueAlloc(a, .{
+        .model = generator,
+        .messages = .{.{ .role = "user", .content = question }},
+        .max_tokens = cfg.max_tokens,
+        .memory_module = .{ .model = cfg.model, .embedder = cfg.embedder, .passages = passages, .read_mode = cfg.read_mode },
+    }, .{ .emit_null_optional_fields = false });
+    try runner.check();
+    const bytes = try invoke(runner.ptr, a, body);
+    try runner.check();
+    const result = try std.json.parseFromSliceLeaky(Result, a, bytes, .{ .ignore_unknown_fields = true });
+    if (result.choices.len != 1 or !std.mem.eql(u8, result.memory_diagnostics.model, cfg.model) or !std.mem.eql(u8, result.memory_diagnostics.embedder, cfg.embedder)) return error.InvalidMemoryModuleEvidence;
+    const answer = result.choices[0].message.content;
+    if (result.memory_diagnostics.abstained or answer.len == 0) return .{ .called = true };
+    const citations = try a.alloc(metadata_openapi.MemoryModuleCitation, result.citations.len);
+    for (result.citations, citations) |item, *out| {
+        const i = std.fmt.parseInt(usize, item.passage_id, 10) catch return error.InvalidMemoryModuleEvidence;
+        if (i >= passages.len or !std.mem.eql(u8, item.passage_id, passages[i].id)) return error.InvalidMemoryModuleEvidence;
+        const text = passages[i].text;
+        if (item.start_byte >= item.end_byte or item.end_byte > text.len or !std.mem.eql(u8, text[item.start_byte..item.end_byte], item.text))
+            return error.InvalidMemoryModuleEvidence;
+        out.* = .{ .hit_index = @intCast(i), .field = cfg.field, .start_byte = @intCast(item.start_byte), .end_byte = @intCast(item.end_byte), .text = item.text };
+    }
+    return .{ .called = true, .answer = answer, .citations = citations };
+}
+
 const ParsedGenerationConfig = struct {
+    memory_module: ?generating_api_openapi.MemoryModuleConfig = null,
     chain: []const generating.ChainLink,
     system_prompt: ?[]const u8,
     generation_context: ?[]const u8,
@@ -4181,9 +4261,19 @@ fn parseGenerationSteps(
     };
 
     const generation = public_generation;
+    if (generation.memory_module) |module| {
+        if (generation.chain != null or (generation.generator == null and request.chain != null) or generation.generation_context != null or request.document_renderer != null) return error.InvalidRetrievalAgentRequest;
+        if (generation.system_prompt != null and (request.max_internal_iterations orelse 0) == 0) return error.InvalidRetrievalAgentRequest;
+        const generator = generation.generator orelse request.generator orelse return error.MissingGenerationConfig;
+        if (!std.mem.eql(u8, generator.provider orelse "", "antfly") or generator.url != null or generator.api_key != null or generator.model == null or generator.model.?.len == 0) return error.InvalidRetrievalAgentRequest;
+        if (module.field.len == 0 or module.model.len == 0 or module.embedder.len == 0) return error.InvalidRetrievalAgentRequest;
+        if (module.max_tokens) |max| if (max < 1 or max > 128) return error.InvalidRetrievalAgentRequest;
+        if (module.read_mode) |mode| if (std.meta.stringToEnum(enum { none, auto, narrow, wide }, mode) == null) return error.InvalidRetrievalAgentRequest;
+    }
     const chain = try buildGenerationChain(alloc, request, generation);
     return .{
         .chain = chain,
+        .memory_module = generation.memory_module,
         .system_prompt = generation.system_prompt,
         .generation_context = generation.generation_context,
     };
@@ -11660,6 +11750,78 @@ test "retrieval agent supports fixed-body sse streaming" {
     try std.testing.expectEqualStrings("prior", tables.items[0].?);
 }
 
+test "retrieval agent sse distinguishes unsent overload from generator transport failures" {
+    const Fake = struct {
+        failure: anyerror,
+        after_dispatch: enum { active, revoked, cancelled } = .active,
+        calls: usize = 0,
+
+        fn authorize(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.calls != 0 and self.after_dispatch == .revoked) return error.AccessDenied;
+        }
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.calls != 0 and self.after_dispatch == .cancelled) return error.Cancelled;
+        }
+
+        fn generate(ptr: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return self.failure;
+        }
+
+        fn query(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const a = std.testing.allocator;
+    const request =
+        \\{"query":"hello?","queries":[{"table":"docs"}],"max_internal_iterations":2,"steps":{"generation":{}},"generator":{"provider":"openai","model":"fixture","api_key":"unused"},"stream":
+    ;
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.ResourceTemporarilyUnavailable, error.EndOfStream, error.BrokenPipe, error.ConcurrencyUnavailable, error.GeneratorOutboundOverloaded }) |err| {
+        const overload = err == error.GeneratorOutboundOverloaded;
+        var fake = Fake{ .failure = err };
+        const runner = QueryRunner{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } };
+        const model = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } };
+        try std.testing.expectError(if (overload) err else error.GeneratorTransportFailure, executeJson(a, runner, model, request ++ "false}"));
+        const response = try execute(a, runner, model, request ++ "true}");
+        defer a.free(response.body);
+        const events = try parseSseEventsAlloc(a, response.body);
+        defer a.free(events);
+        try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "done"));
+        try std.testing.expectEqual(@as(usize, 1), countSseEvents(events, "error"));
+        const payload = try std.json.parseFromSlice(agent_errors.ErrorPayload, a, firstSseEventData(events, "error").?, .{});
+        defer payload.deinit();
+        try std.testing.expectEqualStrings(if (overload) "generator_outbound_overloaded" else "generator_transport_failure", payload.value.code);
+        try std.testing.expectEqual(overload, payload.value.retryable);
+    }
+
+    // Check the model boundary directly so the final response guard cannot
+    // mask a lost source grant. Neither transport may publish a disconnect
+    // or retryable refusal once the read is revoked or cancelled.
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.GeneratorOutboundOverloaded }) |failure| for ([_]bool{ false, true }) |cancel| {
+        var fake = Fake{ .failure = failure, .after_dispatch = if (cancel) .cancelled else .revoked };
+        const runner = QueryRunner{
+            .ptr = &fake,
+            .authorization = .{ .context = &fake, .check_fn = Fake.authorize },
+            .vtable = &.{ .run_query = Fake.query },
+        };
+        const model = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate, .check = Fake.check } };
+        const expected: anyerror = if (cancel) error.Cancelled else error.AccessDenied;
+        const scoped = try model.forRead(runner);
+        try std.testing.expectError(expected, scoped.executeChain(a, &.{}, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        fake.calls = 0;
+        try std.testing.expectError(expected, executeJson(a, runner, model, request ++ "false}"));
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        fake.calls = 0;
+        try std.testing.expectError(expected, execute(a, runner, model, request ++ "true}"));
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    };
+}
+
 test "retrieval agent sse uses a stable generation failure name" {
     const FakeRunner = struct {
         fn iface() QueryRunner {
@@ -13264,6 +13426,58 @@ test "retrieval agent fetch shrinks non-ASCII pages to the context budget" {
     try std.testing.expectEqual(AgentStatus.completed, parsed.value.status);
 }
 
+test "pipeline memory module projects only the selected field and verifies the original span" {
+    const Fake = struct {
+        corrupt: bool = false,
+
+        fn query(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            return .{ .json = try alloc.dupe(u8,
+                \\{"responses":[{"status":200,"took":1,"hits":{"hits":[{"_id":"doc:a","_score":1.0,"_source":{"body":"In Berlin","other":"private"}}]}}]}
+            ) };
+        }
+
+        fn generate(_: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            return error.GenerationFailed;
+        }
+
+        fn module(ptr: *anyopaque, a: std.mem.Allocator, request: []const u8) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const body = try std.json.parseFromSliceLeaky(std.json.Value, a, request, .{});
+            try std.testing.expectEqualStrings("lab/g", body.object.get("model").?.string);
+            try std.testing.expectEqualStrings("Where?", body.object.get("messages").?.array.items[0].object.get("content").?.string);
+            try std.testing.expectEqual(@as(i64, 32), body.object.get("max_tokens").?.integer);
+            const opt = body.object.get("memory_module").?.object;
+            try std.testing.expectEqualStrings("auto", opt.get("read_mode").?.string);
+            try std.testing.expectEqualStrings("In Berlin", opt.get("passages").?.array.items[0].object.get("text").?.string);
+            try std.testing.expect(std.mem.indexOf(u8, request, "private") == null);
+            return std.json.Stringify.valueAlloc(a, .{
+                .choices = .{.{ .message = .{ .content = "Berlin" } }},
+                .memory_diagnostics = .{ .abstained = false, .model = "lab/m", .embedder = "lab/e" },
+                .citations = .{.{ .passage_id = "0", .text = "Berlin", .start_byte = @as(usize, if (self.corrupt) 0 else 3), .end_byte = 9 }},
+            }, .{});
+        }
+    };
+    var fake = Fake{};
+    const query = QueryRunner{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } };
+    const runner = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate, .memory_module = Fake.module } };
+    const body =
+        \\{"query":"Where?","queries":[{"table":"docs","full_text_search":{"match":"retreat"}}],"stream":false,"generator":{"provider":"antfly","model":"lab/g"},"steps":{"generation":{"memory_module":{"model":"lab/m","embedder":"lab/e","field":"body","read_mode":"auto","max_tokens":32}}}}
+    ;
+    const a = std.testing.allocator;
+    const encoded = try executeJson(a, query, runner, body);
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(RetrievalAgentResult, a, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("Berlin", parsed.value.generation.?);
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.usage.?.llm_calls.?);
+    const citation = parsed.value.memory_citations.?[0];
+    try std.testing.expectEqual(@as(i64, 0), citation.hit_index);
+    try std.testing.expectEqualStrings("body", citation.field);
+    try std.testing.expectEqualStrings("Berlin", citation.text);
+    fake.corrupt = true;
+    try std.testing.expectError(error.InvalidMemoryModuleEvidence, executeJson(a, query, runner, body));
+}
+
 test "pipeline retrieval reports its generation call in usage" {
     const Fake = struct {
         fn query(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
@@ -13757,11 +13971,11 @@ test "retrieval compaction validates exact structured source identities before d
                 if (case.err) |err| {
                     try std.testing.expectEqual(@as(usize, 1), countSseEvents(events, "error"));
                     try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "done"));
-                    const payload = try std.json.parseFromSlice(agent_context.ErrorPayload, std.testing.allocator, firstSseEventData(events, "error").?, .{});
+                    const payload = try std.json.parseFromSlice(agent_errors.ErrorPayload, std.testing.allocator, firstSseEventData(events, "error").?, .{});
                     defer payload.deinit();
                     try std.testing.expectEqualStrings(@errorName(err), payload.value.code);
                     try std.testing.expectEqualStrings(@errorName(err), payload.value.@"error");
-                    try std.testing.expectEqualStrings(agent_context.failure(err).?.message, payload.value.message);
+                    try std.testing.expectEqualStrings(agent_errors.failure(err).?.message, payload.value.message);
                     try std.testing.expect(!payload.value.retryable);
                 } else {
                     try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "error"));

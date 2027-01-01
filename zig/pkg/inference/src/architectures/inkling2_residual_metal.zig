@@ -164,6 +164,7 @@ pub const Stack = struct {
 };
 
 test "Inkling Metal residual stack restores the prelude and retains both cross-pass blocks" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
@@ -214,3 +215,5 @@ test "Inkling Metal residual stack restores the prelude and retains both cross-p
     try message.downloadF32Into(&mixed);
     for (mixed) |value| try std.testing.expectApproxEqAbs(@as(f32, 1), value, 0.00001);
 }
+
+const built_architectures = @import("built.zig");

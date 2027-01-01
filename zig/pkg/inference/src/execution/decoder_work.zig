@@ -106,24 +106,6 @@ test "bounded suffix continuation requires unanimous published successors" {
     try std.testing.expectEqual(null, guess(&long));
 }
 
-/// Host results after the target evaluates a trusted input and optionally a
-/// proposed successor. The second output is public only when the first target
-/// choice verified the proposal. A two-position forward also reserved one KV
-/// slot even if the proposal was rejected.
-pub const VerifiedGreedy = struct {
-    first: u32,
-    second: ?u32,
-    reserved_positions: u1,
-
-    pub fn ordinary(first: u32) VerifiedGreedy {
-        return .{ .first = first, .second = null, .reserved_positions = 0 };
-    }
-
-    pub fn pair(proposal: ?u32, first: u32, second: u32) VerifiedGreedy {
-        return .{ .first = first, .second = if (proposal == first) second else null, .reserved_positions = 1 };
-    }
-};
-
 pub const Prefill = struct {
     prepared_prefix: ?Prefix = null,
     allocator: std.mem.Allocator,

@@ -2671,22 +2671,22 @@ pub const DocumentExtractionOcrConfig = struct {
     mode: ?[]const u8 = null,
     /// Visual descriptions only. Reader-native grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
     caption_format: ?[]const u8 = null,
-    /// Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead.
+    /// Optional external deployment revision. Antfly selectors accept an optional inline revision.
     caption_revision: ?[]const u8 = null,
     /// Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
-    /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+    /// Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
-    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+    /// Optional Antfly vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
     recovery_generator: ?antfly_generating_openapi.AntflyGeneratorConfig = null,
     detector: ?DocumentExtractionReaderConfig = null,
     /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     content_aware: ?bool = null,
-    /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+    /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires an Antfly reader. Disagreements require review.
     preserve_from: ?[]const u8 = null,
-    /// Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+    /// Frozen PDF producers used only to flag literal disagreements during grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
     compare_with: ?[]const []const u8 = null,
     recovery_render: ?DocumentExtractionRenderConfig = null,
 
@@ -4870,7 +4870,7 @@ pub const ExecutionPolicy = struct {
     max_document_pages: ?u32 = null,
     /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
     max_encoded_bytes_per_attachment: ?u64 = null,
-    /// Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
+    /// Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
     max_ocr_recovery_regions: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -9793,12 +9793,15 @@ pub const TranscriberDiarizationConfig = struct {
     model_identity: ?[]const u8 = null,
     /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {

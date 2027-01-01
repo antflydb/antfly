@@ -16,6 +16,7 @@
 //! Frozen dispatch changes producer/consumer times. Keep physical positions
 //! separate from the NodeIds used by interpreter value-handle reclamation.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 const buffers = @import("buffer_plan.zig");
 const region = @import("region_route.zig");
@@ -144,7 +145,7 @@ const Fixture = struct {
 
 test "frozen region retains an activation past elided consumer using separate runtime and physical times" {
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 test "frozen region cannot consume an external activation before its producer is scheduled" {

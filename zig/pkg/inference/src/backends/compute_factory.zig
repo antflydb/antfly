@@ -16,6 +16,7 @@
 //! Backend construction from resolved storage and execution policy. Model
 //! adapters translate architecture metadata before entering this boundary.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const build_options = @import("build_options");
 const ops = @import("../ops/ops.zig");
 const native = @import("../ops/native_compute.zig");
@@ -36,6 +37,9 @@ pub const NativePolicy = struct {
     decoder_weight_prefix: []const u8 = "model",
     cache_bf16_weight_mirrors: bool = false,
     prepare_native_weight_matrices: bool = true,
+    /// Rank-two F16 and BF16 tensors stay in the checkpoint's type: linears
+    /// read their rows in place instead of an F32 copy of the model.
+    borrow_typed_matrix_weights: bool = false,
 };
 
 pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, budget: ?*memory.RunBudget, io: ?std.Io, policy: NativePolicy) !ops.ComputeBackend {
@@ -80,6 +84,7 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
     compute.bf16_decoder_prefill = policy.bf16_decoder_prefill;
     compute.decoder_weight_prefix = policy.decoder_weight_prefix;
     compute.cache_embeddinggemma2_bf16_weights = policy.cache_bf16_weight_mirrors;
+    compute.borrow_typed_matrix_weights = policy.borrow_typed_matrix_weights;
     return compute.computeBackend();
 }
 
@@ -87,10 +92,36 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
 /// Historical backend field/native-symbol names are implementation adapters.
 pub const MetalPolicy = struct {
     require_f32_linears: bool = false,
+    force_f32_dense_weights: bool = false,
+    shared_bf16_matrices: bool = false,
     prefer_vendor_batched_f32: bool = false,
+    /// Unmasked token-major attention at head width 64 keeps F32 operands,
+    /// probabilities and accumulation on the TensorOps row schedule, whose
+    /// online softmax sums in a different order than the one-row kernel.
+    f32_tensor_attention: bool = false,
+    /// With `f32_tensor_attention`, masked attention (a per-token key mask)
+    /// takes the row schedule too; head width 32 has its own entry.
+    f32_tensor_attention_masks: bool = false,
+    /// Unmasked token-major attention at head width 64 that the Qwen3-VL
+    /// policy would take runs on the packed half TensorOps kernel for any
+    /// head count: Q/K/V packed once into head-major half planes, F32
+    /// accumulation, online softmax over 128-key steps.
+    packed_tensor_attention: bool = false,
+    /// Stride-1 conv1d runs as unfolded rows through the dense projection.
+    dense_conv1d: bool = false,
     encoder_rms_norm: bool = false,
     deferred_attention: bool = false,
     projection_fusions: bool = false,
+    /// Few-row RMS norms take the threadgroup reduce, a different FP32
+    /// summation order than the serial one; declared by models whose tokens
+    /// were checked under it.
+    parallel_row_norms: bool = false,
+    /// Greedy steps screen a Q6_K vocabulary head through a Q4_0 copy of it
+    /// unless a long-prompt request is in flight
+    /// (`metal_runtime.Q6HeadScreen.proxy_by_default`); the environment
+    /// still forces either screen. Exact either way; the copy is memory
+    /// spent for speed, declared by models whose step it pays for.
+    greedy_head_screen: bool = false,
 };
 
 /// Exact caller allocator request for the ORIGINAL receiving-header
@@ -134,7 +165,13 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     try compute.initInPlaceWithKernelJitOptions(allocator, weights, budget, io, jit);
     errdefer compute.deinit();
     compute.require_f32_linears = policy.require_f32_linears;
+    compute.force_f32_dense_weights = policy.force_f32_dense_weights;
+    compute.shared_bf16_matrices = policy.shared_bf16_matrices;
     compute.prefer_vendor_batched_f32 = policy.prefer_vendor_batched_f32;
+    compute.f32_tensor_attention = policy.f32_tensor_attention;
+    compute.f32_tensor_attention_masks = policy.f32_tensor_attention_masks;
+    compute.packed_tensor_attention = policy.packed_tensor_attention;
+    compute.dense_conv1d = policy.dense_conv1d;
     compute.qwen35_ocr_deferred_attention = policy.deferred_attention;
     compute.lightonocr3_projections = policy.projection_fusions;
     // Engine callers carry this explicit provider-operation capability through
@@ -145,18 +182,23 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
         metal_runtime.antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(raw, @intFromBool(policy.encoder_rms_norm));
         metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
         metal_runtime.antfly_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
+        metal_runtime.antfly_metal_decode_runtime_set_parallel_row_norms(raw, @intFromBool(policy.parallel_row_norms));
+        const screen: metal_runtime.Q6HeadScreen = if (policy.greedy_head_screen) .proxy_by_default else .follow_environment;
+        _ = metal_runtime.antfly_metal_configure_q6_head_screen(raw, @backingInt(screen));
     }
     return compute.ownedComputeBackend();
 }
 
 /// The caller already owns the shared provider's execution lease. This owner
 /// must neither acquire it again nor release it when the borrowed backend dies.
-pub fn borrowMetalProvider(allocator: std.mem.Allocator, weights: *MetalWeights, io: ?std.Io, jit: MetalJitOptions, require_f32_linears: bool) !ops.ComputeBackend {
+pub fn borrowMetalProvider(allocator: std.mem.Allocator, weights: *MetalWeights, io: ?std.Io, jit: MetalJitOptions, policy: MetalPolicy) !ops.ComputeBackend {
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
     const compute = try allocator.create(metal.MetalCompute);
     errdefer allocator.destroy(compute);
     compute.* = try metal.MetalCompute.initBorrowingSharedProvider(allocator, weights, io, jit);
-    compute.require_f32_linears = require_f32_linears;
+    compute.require_f32_linears = policy.require_f32_linears;
+    compute.force_f32_dense_weights = policy.force_f32_dense_weights;
+    compute.shared_bf16_matrices = policy.shared_bf16_matrices;
     var backend = compute.ownedComputeBackend();
     errdefer backend.deinit();
     try backend.beginRequest();
@@ -179,7 +221,7 @@ test "backend factory native construction and outputs unwind every allocation fa
             try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 pub fn acquireCuda(compute: *if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute else void, budget: ?*memory.RunBudget) !ops.ComputeBackend {
@@ -408,7 +450,7 @@ test "explicit cold Native factory construction and tensor retirement unwind eve
         }
     };
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), Case.run, .{});
 }
 
 /// Cold allocation before reader/provider/model execution lanes. The retained
@@ -672,5 +714,5 @@ test "Native admitted observer parent allocation failure retires child before ac
             try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

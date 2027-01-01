@@ -194,14 +194,17 @@ fn parity(comptime backend: enum { native, metal, cuda }) !void {
 }
 
 test "GLiNER bounded window composition pinned native" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.native);
 }
 test "GLiNER bounded window composition pinned Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try parity(.metal);
 }
 
 test "GLiNER bounded window composition pinned CUDA" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     try parity(.cuda);
 }
@@ -225,3 +228,5 @@ const EncodeAllocationFailure = struct {
         }
     }
 };
+
+const built_architectures = @import("../architectures/built.zig");

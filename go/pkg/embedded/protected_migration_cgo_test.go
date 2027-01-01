@@ -386,12 +386,12 @@ func TestProtectedPlaintextPagesResumeAfterReopen(t *testing.T) {
 	}
 }
 
-// This fixture was written by the released v0.3.10 arm64 CLI using lite
+// This fixture was written by the released v0.3.12 arm64 CLI using lite
 // export on a closed v7 Lite database. Pin the release bytes independently
 // of the package being tested.
 func TestProtectedReleasedFieldMigration(t *testing.T) {
-	const pin = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954"
-	source, err := filepath.Abs("testdata/field-v0.3.10.afb")
+	const pin = "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718"
+	source, err := filepath.Abs("testdata/field-v0.3.12.afb")
 	if err != nil {
 		t.Fatal(err)
 	}

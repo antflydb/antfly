@@ -33,9 +33,30 @@ const publication_scheduler = @import("catalog_publication.zig");
 const WorkToken = @import("job_state.zig").WorkToken;
 const replica_root = @import("../replication/replica_root.zig");
 
+/// Offline catalog operations release the replica lock to reopen a voter.
+/// The sibling name must keep referring to this lock throughout publication.
+pub const MetadataRootLock = struct {
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    file: std.Io.File,
+
+    pub fn close(self: MetadataRootLock, io: std.Io) void {
+        self.file.close(io);
+        self.allocator.free(self.path);
+    }
+
+    pub fn requireCurrent(self: MetadataRootLock, io: std.Io) !void {
+        const named = std.Io.Dir.cwd().statFile(io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return error.SourceFileChanged,
+            else => return err,
+        };
+        if (named.kind != .file or named.inode != (try self.file.stat(io)).inode) return error.SourceFileChanged;
+    }
+};
+
 /// Both metadata process modes hold the same lock for the configured root.
 /// Keep the lock beside the root so an empty QuePaxa directory can enroll.
-pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engine: enum { raft, quepaxa }) !std.Io.File {
+pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engine: enum { raft, quepaxa }) !MetadataRootLock {
     const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, root, a) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -54,15 +75,19 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
         else => return err,
     };
     errdefer lock.close(io);
+    const path = try std.fs.path.join(a, &.{ parent_path, lock_name });
+    errdefer a.free(path);
+    const held: MetadataRootLock = .{ .file = lock, .allocator = a, .path = path };
+    try held.requireCurrent(io);
     if (engine == .raft) {
         const replica_dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return lock,
+            error.FileNotFound => return held,
             else => return err,
         };
         defer replica_dir.close(io);
         if (try replica_root.hasEnrollment(io, replica_dir)) return error.QuePaxaCatalogRoot;
     }
-    return lock;
+    return held;
 }
 
 /// The production mount installs all application callbacks together.

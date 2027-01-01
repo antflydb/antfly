@@ -24,6 +24,7 @@ const metal_command_planner = @import("../../../graph/metal_command_planner.zig"
 const metal_runtime_mod = @import("../../../backends/metal_runtime.zig");
 const ops = @import("../../ops.zig");
 const std = @import("std");
+const platform = @import("antfly_platform");
 const metal_compute_mod = @import("../../metal_compute.zig");
 const MetalCompute = metal_compute_mod.MetalCompute;
 const getenvBool = metal_compute_mod.getenvBool;
@@ -135,8 +136,7 @@ pub fn executeQwen3DensePrefillFrame(
     // existing serial planned scope through attention and FFN, retaining
     // the established barriers when concurrent dispatch is requested.
     const short_scope = request.rows >= 9 and request.rows <= 64 and
-        metal_runtime_mod.appleSimdgroupFeatureEnabled("ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS", true) and
-        !getenvBool("ANTFLY_METAL_DISABLE_QWEN3_SMALL_ENCODER");
+        metal_runtime_mod.appleSimdgroupDeviceDefault();
     const owns_short_scope = if (short_scope) try decoderRuntimeBeginPlannedComputeScopeOp(ctx) else false;
     defer if (owns_short_scope) decoderRuntimeEndPlannedComputeScopeOp(ctx);
 
@@ -269,6 +269,7 @@ pub fn executeQwen3DensePrefillFrame(
 }
 
 test "Qwen cold frame metadata all OOM and move preserve allocator custody without SDK work" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -346,5 +347,7 @@ test "Qwen cold frame metadata all OOM and move preserve allocator custody witho
             try std.testing.expect(receiver.active_prefill_frame_contract_storage.command_ops.len > 0);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

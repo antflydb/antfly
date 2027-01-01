@@ -122,7 +122,7 @@ def main():
                         (c.c_uint64(x.data_ptr()), 0) for x in (actual, q, k, v)
                     ]
                     gpu.launch(
-                        "florence_cross_q1_f32",
+                        "antfly_cross_attention_q1_h12_d64_f32",
                         (batch * 12, 1),
                         256,
                         *pointers,

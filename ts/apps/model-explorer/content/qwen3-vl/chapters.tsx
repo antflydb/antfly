@@ -214,11 +214,9 @@ export function Qwen3VlChapters({ spec }: ChaptersProps) {
           <p>
             Qwen3-VL-specific integration: <code>antfly_apply_mrope</code>, the Conv3D/merger vision
             path, and DeepStack injection. Attention, quantized linear primitives and frame planning
-            are shared, while the VL-specific fast paths ship behind their own flags:
+            are shared, and the VL-specific fast paths are always on. Profiling has its own flag:
           </p>
           <p>
-            <EnvFlagChip name="ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME" defaultOn={false} />{" "}
-            <EnvFlagChip name="ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN" defaultOn={false} />{" "}
             <EnvFlagChip name="ANTFLY_QWEN3VL_PROFILE" defaultOn={false} />
           </p>
           <p>

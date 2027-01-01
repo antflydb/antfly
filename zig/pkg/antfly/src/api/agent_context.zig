@@ -84,33 +84,6 @@ pub fn completedEvidence(a: std.mem.Allocator, system: g.ChatMessage, evidence: 
     });
 }
 
-pub const ErrorPayload = struct {
-    @"error": []const u8,
-    code: []const u8,
-    message: []const u8,
-    retryable: bool = false,
-};
-pub const Failure = struct {
-    status: u16,
-    message: []const u8,
-    /// One public error contract for JSON, buffered SSE and live transports.
-    pub fn payload(self: @This(), err: anyerror) ErrorPayload {
-        return .{ .@"error" = @errorName(err), .code = @errorName(err), .message = self.message };
-    }
-};
-pub fn failure(err: anyerror) ?Failure {
-    return switch (err) {
-        error.InvalidContextRequest => .{ .status = 400, .message = "context_management requires positive, bounded input/output budgets within the destination and summarizer context windows" },
-        error.ContextOutputReservationTooSmall => .{ .status = 400, .message = "increase context_management.reserved_output_tokens to cover every destination generator output limit" },
-        error.UnsupportedContextMedia, error.UnsupportedContextHistoryMetadata => .{ .status = 400, .message = "agent context management requires text-only public history; opaque provider metadata cannot be imported through this agent API" },
-        error.AgentContextBudgetExceeded, error.InsufficientContextReduction, error.MemoryLimitExceeded => .{ .status = 413, .message = "protected context and validated memory exceed target_input_tokens; increase the destination budget or reduce evidence/history" },
-        error.CompactionUnitTooLarge => .{ .status = 413, .message = "one complete exchange plus memory, instructions and schema exceeds the summarizer input budget; increase summarizer_context_window_tokens or reduce tool output" },
-        error.ContextCompactionBatchLimitExceeded => .{ .status = 422, .message = "max_summary_batches exhausted before context fit; increase the bounded limit or reduce history" },
-        error.InvalidContextSummary, error.ContextSummaryMissingCitation, error.ContextSummaryTruncated => .{ .status = 502, .message = "summarizer returned invalid, incomplete or unattributed memory; authoritative history was preserved; select a suitable summarizer or increase summary_output_tokens" },
-        else => null,
-    };
-}
-
 pub fn publicHistory(a: std.mem.Allocator, messages: ?[]const @import("antfly_generating_openapi").ChatMessage) ![]const g.ChatMessage {
     const input = messages orelse return &.{};
     const out = try a.alloc(g.ChatMessage, input.len);

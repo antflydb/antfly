@@ -1155,6 +1155,13 @@ fn AdapterFor(comptime Group: type) type {
                 return self.submitCatalog(comparison, submitted);
             }
 
+            // The proposal gate uses the peer's awake clock. Keep the
+            // original absolute deadline across encoding and lock waits.
+            fn proposalDeadline(self: *@This()) ?u64 {
+                const peer_clock = RoutingBudget.initIo(null, self.group.peer.io);
+                return peer_clock.deadlineFrom(.{ .deadline_ns = self.request.deadline_ns, .io = self.request.deadline_io });
+            }
+
             fn submitCatalog(self: *@This(), input: anytype, submitted: ?*bool) !Catalog.CommittedReceipt {
                 const compared = @TypeOf(input) == ApplyCompare;
                 const command = if (compared) input.command() else input;
@@ -1167,8 +1174,11 @@ fn AdapterFor(comptime Group: type) type {
                 defer if (dispatched) {
                     if (submitted) |observed| observed.* = true;
                 };
-                const propose = if (compared) Group.proposeComparedAtApply else Group.proposeFreshAfterObserved;
-                return runRequest(Catalog.CommittedReceipt, self.group, self.request, propose, .{ self.group, self.catalog_worker, cut, id, input, &dispatched }) catch |err| {
+                const result = if (compared)
+                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeComparedAtApply, .{ self.group, self.catalog_worker, cut, id, input, &dispatched })
+                else
+                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeFreshAfterObserved, .{ self.group, self.catalog_worker, cut, id, input, &dispatched, self.proposalDeadline() });
+                return result catch |err| {
                     // A proposal allowed to follow other commands cannot
                     // infer non-admission from a competing slot after send.
                     if (compared and dispatched) return error.MetadataMutationOutcomeUnknown;
@@ -1179,6 +1189,9 @@ fn AdapterFor(comptime Group: type) type {
                     if (command == .activate_topology_protocol and !dispatched and err == error.QuorumUnavailable)
                         return error.MetadataMutationNotApplied;
                     const mapped = observedProposalError(err, dispatched);
+                    if (command == .apply_system_catalog and mapped == error.MetadataMutationOutcomeUnknown) {
+                        std.log.warn("QuePaxa catalog proposal interrupted prefix={} err={s}", .{ cut.index, @errorName(err) });
+                    }
                     if (command == .apply_transaction_sessions and mapped == error.MetadataMutationOutcomeUnknown) {
                         std.log.debug("transaction session proposal outcome unknown at catalog prefix={} err={s}", .{ cut.index, @errorName(err) });
                     }
@@ -1211,7 +1224,7 @@ fn AdapterFor(comptime Group: type) type {
                 defer if (dispatched) {
                     if (submitted) |observed| observed.* = true;
                 };
-                const receipt = runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfterObserved, .{ self.group, cut, command, &dispatched }) catch |err| {
+                const receipt = runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfterUntil, .{ self.group, cut, command, &dispatched, self.proposalDeadline() }) catch |err| {
                     event = if (err == error.PrefixChanged) .prefix_changed else if (dispatched) .proposal_error else .admission_error;
                     return observedProposalError(err, dispatched);
                 };

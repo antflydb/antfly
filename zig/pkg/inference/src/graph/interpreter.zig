@@ -30,6 +30,7 @@ const InferenceExecutionControl = @import("../execution_control.zig").InferenceE
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const ml = @import("ml");
+const tensor_dispatch = @import("tensor_dispatch.zig");
 const ops_mod = @import("../ops/ops.zig");
 const contracts = @import("backend_contracts.zig");
 const transpose_utils = @import("transpose_utils.zig");
@@ -760,6 +761,7 @@ pub fn execute(
         .runtime_shapes = runtime_shapes,
     };
     defer exec_state.freeMoeState();
+    defer exec_state.freeMoeRouteWeights(cb);
 
     if (options.deferred_input) |deferred| {
         if (deferred.node_id >= deferred.at or deferred.observe >= deferred.at or deferred.at > count or
@@ -1093,6 +1095,7 @@ pub fn captureNodeValues(
         .runtime_shapes = runtime_shapes,
     };
     defer exec_state.freeMoeState();
+    defer exec_state.freeMoeRouteWeights(cb);
 
     for (0..count) |i| {
         if (options.execution_control) |control| try control.check();
@@ -1430,10 +1433,32 @@ pub const ExecState = struct {
     moe_routes: ?ops_mod.MoeRouteSelection = null,
     moe_routes_allocator: std.mem.Allocator = std.heap.page_allocator,
     moe_grouped: ?MoeGroupedState = null,
+    /// Route weights of each `fused_moe_select_routes_tensor` node (whose
+    /// value is the route ids), released at the routes' last consumer.
+    moe_route_weights: std.ArrayListUnmanaged(struct { node: NodeId, weights: CT }) = .empty,
 
     pub fn isLastUseBy(self: *const ExecState, input_id: NodeId, node_id: NodeId) bool {
         const idx: usize = @intCast(input_id);
         return idx < self.last_use.len and self.last_use[idx] == node_id;
+    }
+
+    fn moeRouteWeights(self: *const ExecState, node: NodeId) ?CT {
+        for (self.moe_route_weights.items) |entry| if (entry.node == node) return entry.weights;
+        return null;
+    }
+
+    fn releaseMoeRouteWeights(self: *ExecState, cb: *const ComputeBackend, node: NodeId) void {
+        for (self.moe_route_weights.items, 0..) |entry, index| if (entry.node == node) {
+            cb.free(entry.weights);
+            _ = self.moe_route_weights.swapRemove(index);
+            return;
+        };
+    }
+
+    pub fn freeMoeRouteWeights(self: *ExecState, cb: *const ComputeBackend) void {
+        for (self.moe_route_weights.items) |entry| cb.free(entry.weights);
+        self.moe_route_weights.deinit(std.heap.page_allocator);
+        self.moe_route_weights = .empty;
     }
 
     pub fn freeMoeState(self: *ExecState) void {
@@ -2566,6 +2591,15 @@ pub fn executeNode(
             const value = try cb.acquireWeight(name);
             if (n.output_shape.dtype == .bf16 or n.output_shape.dtype == .f16) {
                 errdefer cb.free(value);
+                // A resident weight may already have its declared physical
+                // format. Keep the acquired handle and let the projection
+                // consume it directly instead of rounding it a second time.
+                const physical = cb.tensorDType(value) catch |err| switch (err) {
+                    error.UnsupportedTensorType => null,
+                    else => return err,
+                };
+                if ((physical == .f16 and n.output_shape.dtype == .f16) or
+                    (physical == .bf16 and n.output_shape.dtype == .bf16)) return value;
                 const converted = (try cb.tryConvertDType(value, n.output_shape.dtype)) orelse return error.UnsupportedTensorType;
                 if (converted != value) cb.free(value);
                 return converted;
@@ -2578,7 +2612,7 @@ pub fn executeNode(
         // ── Fused ops → backend dispatch ──────────────────────────────
 
         .fused_linear => |attrs| {
-            return cb.linear(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.rows, attrs.in_dim, attrs.out_dim);
+            return tensor_dispatch.linear(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.rows, attrs.in_dim, attrs.out_dim);
         },
 
         .fused_linear_no_bias => |attrs| {
@@ -2593,7 +2627,7 @@ pub fn executeNode(
                     attrs.num_projections,
                 );
             }
-            return cb.linearNoBias(V.get(ins[0]), V.get(ins[1]), attrs.rows, attrs.in_dim, attrs.out_dim);
+            return tensor_dispatch.linear(cb, V.get(ins[0]), V.get(ins[1]), null, attrs.rows, attrs.in_dim, attrs.out_dim);
         },
 
         .fused_embedding_lookup => |attrs| {
@@ -2605,10 +2639,7 @@ pub fn executeNode(
         },
 
         .fused_layer_norm => |attrs| {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.layerNormConsumeInput(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps)) |consumed| return consumed;
-            }
-            return cb.layerNorm(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps);
+            return tensor_dispatch.normalize(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
         .fused_rope_table => |attrs| {
@@ -2630,17 +2661,11 @@ pub fn executeNode(
         },
 
         .fused_rms_norm => |attrs| {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.rmsNormConsumeInput(V.get(ins[0]), V.get(ins[1]), attrs.dim, attrs.eps)) |consumed| return consumed;
-            }
-            return cb.rmsNorm(V.get(ins[0]), V.get(ins[1]), attrs.dim, attrs.eps);
+            return tensor_dispatch.normalize(cb, V.get(ins[0]), V.get(ins[1]), null, attrs.dim, attrs.eps, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
-        .fused_gelu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.gelu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.gelu(V.get(ins[0]));
+        .fused_gelu, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_sigmoid, .fused_tanh_act, .fused_elem_add, .fused_elem_multiply, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs => {
+            return tensor_dispatch.elementwise(std.meta.activeTag(n.op), cb, V.get(ins[0]), if (ins.len == 2) V.get(ins[1]) else null, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
         .fused_gelu_exact => {
@@ -2689,13 +2714,6 @@ pub fn executeNode(
             const run = cb.vtable.hardActivation orelse return error.UnsupportedPrimitiveOp;
             return run(cb.ptr, V.get(ins[0]), activation);
         },
-        .fused_relu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.relu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.relu(V.get(ins[0]));
-        },
-
         .fused_silu_backward, .fused_sigmoid_backward, .fused_prefix_scan_v1, .frozen_span_features_v1 => return error.UnsupportedPrimitiveOp,
         .fused_gated_delta => |params| {
             if (ins.len != 3) return error.InvalidInputShape;
@@ -2709,47 +2727,6 @@ pub fn executeNode(
             const output = try @import("../ops/gated_delta_recurrence.zig").fullPrefix(allocator, mixed, beta, decay, params);
             defer allocator.free(output);
             return cb.fromFloat32Shape(output, &.{ @intCast(params.rows), @intCast(@as(usize, params.value_heads) * params.value_dim) });
-        },
-        .fused_silu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.silu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.silu(V.get(ins[0]));
-        },
-
-        .fused_quick_gelu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.quick_gelu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.quickGelu(V.get(ins[0]));
-        },
-
-        .fused_sigmoid => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sigmoid, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.sigmoid(V.get(ins[0]));
-        },
-
-        .fused_tanh_act => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.tanh_act, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.tanh_act(V.get(ins[0]));
-        },
-
-        .fused_elem_add => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.addConsumeLeft(V.get(ins[0]), V.get(ins[1]))) |consumed| return consumed;
-            }
-            return cb.add(V.get(ins[0]), V.get(ins[1]));
-        },
-
-        .fused_elem_multiply => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.multiplyConsumeLeft(V.get(ins[0]), V.get(ins[1]))) |consumed| return consumed;
-            }
-            return cb.multiply(V.get(ins[0]), V.get(ins[1]));
         },
 
         .fused_selected_tied_head_logits => |attrs| {
@@ -2853,7 +2830,7 @@ pub fn executeNode(
                 }
             }
             if (cb.kind() == .cuda and state.options.sdpa_mask == null and batch != 0 and seq_len != 0 and num_heads != 0 and head_dim != 0) {
-                if (try cb.scaledDotProductAttentionFull(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), V.getOpt(if (n.num_inputs == 4) ins[3] else null_node), batch, seq_len, num_heads, head_dim)) |output|
+                if (try tensor_dispatch.fullAttention(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), V.getOpt(if (n.num_inputs == 4) ins[3] else null_node), batch, seq_len, num_heads, head_dim)) |output|
                     return output;
             }
             var synthesized_mask: ?[]i64 = null;
@@ -2872,11 +2849,12 @@ pub fn executeNode(
                 synthesized_mask = full_mask;
                 break :blk full_mask;
             };
-            return cb.scaledDotProductAttention(
+            return tensor_dispatch.attention(
+                cb,
+                .{ .dense = mask },
                 V.get(ins[0]),
                 V.get(ins[1]),
                 V.get(ins[2]),
-                mask,
                 V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
                 batch,
                 seq_len,
@@ -2885,30 +2863,11 @@ pub fn executeNode(
             );
         },
 
-        .fused_causal_self_attention => |attrs| {
-            // If an attention context is provided, use paged attention
-            // path (auto-incrementing layer_index).
-            if (state.options.attention) |base_attn| {
-                var attn = base_attn;
-                attn.layer_index = if (attrs.layer_index == std.math.maxInt(u32))
-                    state.attention_layer
-                else
-                    attrs.layer_index;
-                attn.skip_kv_write = attrs.skip_kv_write;
-                state.attention_layer += 1;
-                return cb.gqaPagedAttention(
-                    V.get(ins[0]),
-                    V.get(ins[1]),
-                    V.get(ins[2]),
-                    V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                    attn,
-                    attrs.batch,
-                    attrs.num_heads,
-                    attrs.num_heads, // kv_heads = num_heads for non-GQA
-                    attrs.head_dim,
-                );
-            }
-            return cb.causalSelfAttention(
+        inline .fused_causal_self_attention, .fused_gqa_causal_attention => |attrs, tag| {
+            const mode = tensor_dispatch.causalMode(tag == .fused_gqa_causal_attention, attrs, state.options.attention, &state.attention_layer);
+            return tensor_dispatch.attention(
+                cb,
+                mode,
                 V.get(ins[0]),
                 V.get(ins[1]),
                 V.get(ins[2]),
@@ -2931,45 +2890,6 @@ pub fn executeNode(
                 attrs.dec_seq,
                 attrs.enc_seq,
                 attrs.num_heads,
-                attrs.head_dim,
-            );
-        },
-
-        .fused_gqa_causal_attention => |attrs| {
-            // If an attention context is provided, route through
-            // gqaPagedAttention with auto-incremented layer_index.
-            const key_rows = if (attrs.kv_seq_len == 0) attrs.seq_len else attrs.kv_seq_len;
-            const request_attention = if (attrs.functional_kv) null else state.options.attention;
-            if (request_attention != null or (attrs.sliding_window orelse 0) != 0 or key_rows != attrs.seq_len) {
-                var attn = request_attention orelse contracts.AttentionContext{ .total_sequence_len = key_rows, .query_sequence_len = attrs.seq_len, .kv_sequence_len = key_rows };
-                attn.layer_index = if (attrs.layer_index == std.math.maxInt(u32))
-                    state.attention_layer
-                else
-                    attrs.layer_index;
-                attn.skip_kv_write = attrs.skip_kv_write;
-                if (attrs.sliding_window) |window| attn.sliding_window = window;
-                state.attention_layer += 1;
-                return cb.gqaPagedAttention(
-                    V.get(ins[0]),
-                    V.get(ins[1]),
-                    V.get(ins[2]),
-                    V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                    attn,
-                    attrs.batch,
-                    attrs.num_heads,
-                    attrs.num_kv_heads,
-                    attrs.head_dim,
-                );
-            }
-            return cb.gqaCausalAttention(
-                V.get(ins[0]),
-                V.get(ins[1]),
-                V.get(ins[2]),
-                V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                attrs.batch,
-                attrs.seq_len,
-                attrs.num_heads,
-                attrs.num_kv_heads,
                 attrs.head_dim,
             );
         },
@@ -3090,7 +3010,8 @@ pub fn executeNode(
         .fused_rope => |attrs| {
             const rope_dim: usize = if (attrs.rope_dim > 0) attrs.rope_dim else attrs.head_dim;
             const position_offset = (try ropePositionOverride(state.options.attention)) orelse attrs.position_offset;
-            return cb.rope(
+            return tensor_dispatch.rotary(
+                cb,
                 V.get(ins[0]),
                 attrs.seq_len,
                 attrs.head_dim,
@@ -3151,14 +3072,14 @@ pub fn executeNode(
             if (metadata.len != try std.math.add(usize, ranges_len, try std.math.add(usize, attrs.queries, attrs.keys))) return error.InvalidAttentionMetadata;
             const ranges: []const u32 = @ptrCast(metadata[0..ranges_len]);
             if (attrs.num_kv_heads != 0) {
-                const run = cb.vtable.segmentAttentionGrouped orelse return error.UnsupportedGroupedAttention;
-                return (try run(cb.ptr, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &.{
+                const request = ops_mod.SegmentAttentionGrouped{
                     .visibility = .{ .ranges = ranges, .query_positions = metadata[ranges_len..][0..attrs.queries], .key_positions = metadata[ranges_len + attrs.queries ..], .window = attrs.window, .queries = attrs.queries, .keys = attrs.keys, .num_heads = attrs.num_heads, .head_dim = attrs.head_dim },
                     .num_kv_heads = attrs.num_kv_heads,
                     .bf16_probability = attrs.bf16_probability,
                     .score_scale = attrs.score_scale orelse (1 / @sqrt(@as(f32, @floatFromInt(attrs.head_dim)))),
                     .control = state.options.execution_control,
-                })) orelse error.UnsupportedGroupedAttention;
+                };
+                return (try tensor_dispatch.segment(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &request)) orelse error.UnsupportedGroupedAttention;
             }
             return cb.segmentAttention(state.allocator orelse graph.allocator, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &.{ .ranges = ranges, .query_positions = metadata[ranges_len..][0..attrs.queries], .key_positions = metadata[ranges_len + attrs.queries ..], .window = attrs.window, .queries = attrs.queries, .keys = attrs.keys, .num_heads = attrs.num_heads, .head_dim = attrs.head_dim });
         },
@@ -3240,6 +3161,61 @@ pub fn executeNode(
             )) orelse return error.MissingRuntimeInput;
         },
 
+        .fused_moe_select_routes_tensor => |attrs| {
+            const routes = (try cb.moeSelectRoutesTensor(&.{
+                .layer_index = attrs.layer_index,
+                .router_logits = V.get(ins[0]),
+                .total = attrs.rows,
+                .num_experts = attrs.num_experts,
+                .top_k = attrs.top_k,
+                .router_logit_scale = attrs.logit_scale,
+                .expert_scale = if (ins.len > 1) V.getOpt(ins[1]) else null,
+                .scoring = if (attrs.biased_sigmoid) .biased_sigmoid else .softmax,
+                .route_bias = if (ins.len > 2) V.getOpt(ins[2]) else null,
+                .route_scale = attrs.route_scale,
+                .bf16_logits = attrs.bf16_logits,
+            })) orelse return error.UnsupportedOperation;
+            errdefer cb.free(routes.ids);
+            state.moe_route_weights.append(std.heap.page_allocator, .{ .node = node_id, .weights = routes.weights }) catch |err| {
+                cb.free(routes.weights);
+                return err;
+            };
+            return routes.ids;
+        },
+
+        .fused_moe_expert_bank => {
+            // The banks are read from this node's inputs, which liveness
+            // keeps alive while this node is.
+            const dummy = [_]f32{0.0};
+            return cb.fromFloat32(&dummy);
+        },
+
+        .fused_moe_routed_experts => |attrs| {
+            const routes_id = ins[1];
+            const select = graph.node(routes_id);
+            const bank = graph.node(ins[2]);
+            if (select.op != .fused_moe_select_routes_tensor or bank.op != .fused_moe_expert_bank or bank.num_inputs != 3) return error.InvalidGraphInput;
+            const weights = state.moeRouteWeights(routes_id) orelse return error.MissingRuntimeInput;
+            const output = (try cb.moeRoutedExperts(&.{
+                .layer_index = attrs.layer_index,
+                .input = V.get(ins[0]),
+                .route_ids = V.get(routes_id),
+                .route_weights = weights,
+                .w1 = V.get(bank.inputs[0]),
+                .w3 = V.get(bank.inputs[1]),
+                .w2 = V.get(bank.inputs[2]),
+                .expert_scale = if (select.num_inputs > 1) V.getOpt(select.inputs[1]) else null,
+                .total = attrs.rows,
+                .hidden_size = attrs.hidden_size,
+                .inter_size = attrs.inter_size,
+                .num_experts = attrs.num_experts,
+                .top_k = attrs.top_k,
+                .activation = @fromBackingInt(@intCast(attrs.activation)),
+            })) orelse return error.UnsupportedOperation;
+            if (state.isLastUseBy(routes_id, node_id)) state.releaseMoeRouteWeights(cb, routes_id);
+            return output;
+        },
+
         .fused_moe_select_routes => |attrs| {
             const alloc = std.heap.page_allocator;
             const sel = (try cb.moeSelectRoutes(
@@ -3313,7 +3289,7 @@ pub fn executeNode(
         // This opt-in backward profile requires the resident executor's
         // admitted FP32 reduction kernel. CPU/Metal default VJPs remain
         // decomposed; do not silently replace requested fused arithmetic.
-        .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
+        .fused_backend_call, .fused_training, .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
 
         .fused_softmax => |attrs| {
             const input_ct = V.get(ins[0]);
@@ -3398,66 +3374,6 @@ pub fn executeNode(
         // The ordinary alias/liveness machinery transfers or clones this
         // identity exactly like other backend-consumed operation outputs.
         .stop_gradient => return V.get(ins[0]),
-        .neg => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.negate, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primNegate(V.get(ins[0]));
-        },
-        .sqrt => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sqrt, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primSqrt(V.get(ins[0]));
-        },
-        .rsqrt => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.rsqrt, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primRsqrt(V.get(ins[0]));
-        },
-        .exp => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.exp, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primExp(V.get(ins[0]));
-        },
-        .log => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.log, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primLog(V.get(ins[0]));
-        },
-        .sin => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sin, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primSin(V.get(ins[0]));
-        },
-        .cos => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.cos, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primCos(V.get(ins[0]));
-        },
-        .tanh => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.tanh_prim, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primTanh(V.get(ins[0]));
-        },
-        .erf => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.erf, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primErf(V.get(ins[0]));
-        },
-        .abs => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.abs, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primAbs(V.get(ins[0]));
-        },
         .add, .mul, .sub, .div, .less_than => {
             // For backends that track tensor shapes (MLX), ensure inputs
             // match their declared shapes before the binary op. The native
@@ -3564,8 +3480,7 @@ pub fn executeNode(
             const result = switch (n.op) {
                 .add => cb.add(a_ct, b_ct),
                 .mul => cb.multiply(a_ct, b_ct),
-                .sub => cb.primSubtract(a_ct, b_ct),
-                .div => cb.primDivide(a_ct, b_ct),
+                .sub, .div => tensor_dispatch.elementwise(std.meta.activeTag(n.op), cb, a_ct, b_ct, false),
                 .less_than => cb.primLessThan(a_ct, b_ct) catch |err| {
                     if (err == error.ShapeMismatch) {
                         std.log.warn("less_than execution failed node_id={d} lhs_id={d} rhs_id={d} lhs_shape={any} rhs_shape={any}", .{
@@ -4317,8 +4232,14 @@ pub fn executeNode(
                 return V.get(ins[0]);
             }
 
-            if (try cb.tryConvertDType(V.get(ins[0]), attrs.target)) |converted| {
+            if (try tensor_dispatch.convert(cb, V.get(ins[0]), attrs.target)) |converted| {
                 return converted;
+            }
+
+            // Some backends publish BF16 through an owning F32 tensor.
+            // A declined storage conversion still needs the rounding step.
+            if (attrs.target == .bf16) {
+                if (try cb.tryRoundBf16F32(V.get(ins[0]))) |rounded| return rounded;
             }
 
             // The native interpreter stores all tensors as f32 buffers.
@@ -4351,8 +4272,9 @@ pub fn executeNode(
                     }
                     return cb.fromFloat32(data);
                 },
-                // float → float (f32/f16/bf16): the underlying buffer is
-                // already f32 in the native backend, so pass through.
+                // A declined narrowing must never silently keep extra
+                // precision. Widening an F32 transport is an identity.
+                .f16, .bf16 => return error.UnsupportedTensorType,
                 else => return V.get(ins[0]),
             }
         },
@@ -6512,6 +6434,101 @@ test "MoE round-trip: trace grouped path → interpret with live routing" {
     for (expected, actual) |e, a| {
         try std.testing.expectEqual(e, a);
     }
+}
+
+test "MoE pair round-trip: traced routes and experts through the optimizer match eager" {
+    if (!build_options.enable_native) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const experts = 4;
+    const hidden = 8;
+    const inter = 6;
+    const total = 3;
+    const top_k = 2;
+    var prng = std.Random.DefaultPrng.init(23);
+    const random = prng.random();
+    var x: [total * hidden]f32 = undefined;
+    var logits: [total * experts]f32 = undefined;
+    var gate_w: [experts * inter * hidden]f32 = undefined;
+    var up_w: [experts * inter * hidden]f32 = undefined;
+    var down_w: [experts * hidden * inter]f32 = undefined;
+    const scale = [experts]f32{ 0.5, 1.5, 1.0, 2.0 };
+    for ([_][]f32{ &x, &logits, &gate_w, &up_w, &down_w }) |values| for (values) |*v| {
+        v.* = random.floatNorm(f32) * 0.5;
+    };
+    const Pair = struct {
+        // Two layers of the pair over the same banks, so CSE sees equal
+        // banks, the second layer on the first's output and its own routes.
+        fn run(cb: *const ComputeBackend, inputs: anytype, held: *std.ArrayList(CT)) !CT {
+            const a = std.testing.allocator;
+            const input = try cb.fromFloat32Shape(inputs.x, &.{ total, hidden });
+            try held.append(a, input);
+            const router = try cb.fromFloat32Shape(inputs.logits, &.{ total, experts });
+            try held.append(a, router);
+            const scale_ct = try cb.fromFloat32Shape(inputs.scale, &.{experts});
+            try held.append(a, scale_ct);
+            const w1 = try cb.fromFloat32Shape(inputs.gate, &.{ experts * inter, hidden });
+            try held.append(a, w1);
+            const w3 = try cb.fromFloat32Shape(inputs.up, &.{ experts * inter, hidden });
+            try held.append(a, w3);
+            const w2 = try cb.fromFloat32Shape(inputs.down, &.{ experts * hidden, inter });
+            try held.append(a, w2);
+            var current = input;
+            var current_logits = router;
+            for (0..2) |layer| {
+                const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = layer, .router_logits = current_logits, .total = total, .num_experts = experts, .top_k = top_k, .expert_scale = scale_ct })) orelse return error.UnsupportedOperation;
+                try held.append(a, routes.ids);
+                try held.append(a, routes.weights);
+                const out = (try cb.moeRoutedExperts(&.{
+                    .layer_index = layer,
+                    .input = current,
+                    .route_ids = routes.ids,
+                    .route_weights = routes.weights,
+                    .w1 = w1,
+                    .w3 = w3,
+                    .w2 = w2,
+                    .expert_scale = scale_ct,
+                    .total = total,
+                    .hidden_size = hidden,
+                    .inter_size = inter,
+                    .num_experts = experts,
+                    .top_k = top_k,
+                    .activation = .silu,
+                })) orelse return error.UnsupportedOperation;
+                try held.append(a, out);
+                current = out;
+                // The next layer routes on different logits.
+                current_logits = try cb.add(current_logits, router);
+                try held.append(a, current_logits);
+            }
+            return current;
+        }
+    };
+    const inputs = .{ .x = &x, .logits = &logits, .scale = &scale, .gate = &gate_w, .up = &up_w, .down = &down_w };
+    var weight_store = WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(allocator, &weight_store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    var eager_held: std.ArrayList(CT) = .empty;
+    defer eager_held.deinit(allocator);
+    defer for (eager_held.items) |ct| cb.free(ct);
+    const eager = try Pair.run(&cb, inputs, &eager_held);
+    const expected = try cb.toFloat32(eager, allocator);
+    defer allocator.free(expected);
+
+    var tracer = TracingCompute.init(allocator);
+    defer tracer.deinit();
+    const cb_t = tracer.backend();
+    var traced_held: std.ArrayList(CT) = .empty;
+    defer traced_held.deinit(allocator);
+    const traced = try Pair.run(&cb_t, inputs, &traced_held);
+    _ = try tracer.markOutput(traced);
+    var optimized = try ml.graph.passes.pipeline.Pipeline.default.run(allocator, tracer.getGraph());
+    defer optimized.deinit();
+    var result = try execute(allocator, &optimized.graph, &cb, .{});
+    defer result.deinit(&cb);
+    const actual = try cb.toFloat32(result.outputs[0], allocator);
+    defer allocator.free(actual);
+    try std.testing.expectEqualSlices(f32, expected, actual);
 }
 
 // ── Lowered / primitive graph execution tests ────────────────────────
@@ -8880,10 +8897,10 @@ pub const EmbeddingIndices = union(enum) { host: []const i64, tensor: CT };
 
 pub fn executeEmbeddingLookup(allocator: std.mem.Allocator, cb: *const ComputeBackend, weight: CT, source: EmbeddingIndices, total: usize, dim: usize) !CT {
     const indices = switch (source) {
-        .host => |ids| return cb.embeddingLookup(weight, ids, total, dim),
+        .host => |ids| return tensor_dispatch.embedding(cb, weight, ids, total, dim),
         .tensor => |tensor| tensor,
     };
-    if (try cb.embeddingLookupTensor(weight, indices, total, dim)) |device_result| {
+    if (try tensor_dispatch.embeddingTensor(cb, weight, indices, total, dim)) |device_result| {
         return device_result;
     }
     var owned_ids: ?[]i64 = null;
@@ -8914,7 +8931,7 @@ pub fn executeEmbeddingLookup(allocator: std.mem.Allocator, cb: *const ComputeBa
         owned_ids = converted;
         break :blk converted;
     };
-    return cb.embeddingLookup(weight, ids, total, dim);
+    return tensor_dispatch.embedding(cb, weight, ids, total, dim);
 }
 
 /// Preserve the ordinary interpreter's per-invocation attention position when
@@ -8950,7 +8967,7 @@ fn checkPrunedRuntimeBindings(allocator: std.mem.Allocator) !void {
 
 test "runtime input remapping prunes removed bindings and preserves owners atomically" {
     try checkPrunedRuntimeBindings(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPrunedRuntimeBindings, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkPrunedRuntimeBindings, .{});
 }
 
 test "scalar affine graph forms preserve scaled branch versus scaled sum" {

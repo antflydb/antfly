@@ -478,12 +478,14 @@ fn allocationLifecycle(a: Allocator, group: Group) !void {
 }
 
 test "boundary training record loss owns gradients and releases allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     var owner = try testOwner(std.testing.allocator);
     defer owner.deinit();
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, allocationLifecycle, .{owner.group()});
 }
 
 test "boundary training record loss requires complete immutable matching and finite inputs" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var owner = try testOwner(a);
     defer owner.deinit();
@@ -512,6 +514,7 @@ test "boundary training record loss requires complete immutable matching and fin
 }
 
 test "boundary training record loss bounds cancellation empty batches and weight options" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var owner = try testOwner(a);
     defer owner.deinit();
@@ -558,7 +561,10 @@ fn backendAllocationLifecycle(a: Allocator, group: Group) !void {
     try std.testing.expectEqual(@as(usize, 2), result.gradients.len);
 }
 test "boundary training record backend releases scalar list and object staging on allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     var owner = try testOwner(std.testing.allocator);
     defer owner.deinit();
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, backendAllocationLifecycle, .{owner.group()});
 }
+
+const built_architectures = @import("../../architectures/built.zig");

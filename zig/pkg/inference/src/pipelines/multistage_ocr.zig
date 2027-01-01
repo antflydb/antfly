@@ -1498,7 +1498,7 @@ fn checkPostprocessOwnership(allocator: std.mem.Allocator) !void {
 
 test "multistage postprocessing transfers compact results and unwinds every allocation failure" {
     try checkPostprocessOwnership(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPostprocessOwnership, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkPostprocessOwnership, .{});
 }
 
 const CtcWorkspaceFixture = struct {
@@ -1591,7 +1591,7 @@ fn checkCtcWorkspace(a: std.mem.Allocator) !void {
 
 test "multistage CTC transfers admitted text through host resident and exported paths" {
     try checkCtcWorkspace(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkCtcWorkspace, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkCtcWorkspace, .{});
 }
 
 test "multistage CTC rejects long dictionary text expansion before backing growth" {
@@ -1771,5 +1771,5 @@ fn checkVisionRecognizerCallerOwnership(backing: std.mem.Allocator) !void {
 
 test "multistage vision recognizer caller transfers owned decoded text and survives later destination failure" {
     try checkVisionRecognizerCallerOwnership(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkVisionRecognizerCallerOwnership, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkVisionRecognizerCallerOwnership, .{});
 }

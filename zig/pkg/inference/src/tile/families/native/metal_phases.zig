@@ -128,6 +128,7 @@ fn encoded(comptime text: []const u8) []const u8 {
 
 const tile = @import("antfly_tile");
 pub const boundary = .{
+    .routed_down_nq8 = @import("antfly_tile").routed_gemv.renderMetalEncodedEntry(@import("antfly_tile").routed_gemv.a4b_down_nq8),
     .bounded_q6_argmax = encoded(@embedFile("metal/bounded_q6_argmax.metal")),
     .gqa_shared_dot = encoded(@import("row_statistics.zig").native_stages.gqa_shared_dot),
     .attention_row_maximum_stages = encoded(@import("row_statistics.zig").native_stages.attention_row_maximum_stages),

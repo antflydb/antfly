@@ -3452,7 +3452,7 @@ def _assert_pdf_review_preview_and_preserve(
     )
     assert server.stats()["png_requests"] == initial_requests
     if decoder_fault:
-        decoder_fault.block_decoder.set()
+        decoder_fault.arm(cluster)
     server.whole_page_text = "Incorrect serial number AB99999999"
 
     def review(before, initial_requests, reason="footer_only"):
@@ -3503,10 +3503,10 @@ def _assert_pdf_review_preview_and_preserve(
 
     final, unit = review(before, initial_requests)
     if decoder_fault:
-        assert decoder_fault.raft_seen.is_set(), cluster.debug_logs()
+        assert decoder_fault.observed(), cluster.debug_logs()
         assert unit["provenance"]["ocr_recovery"] is None
         assert unit["provenance"]["quality"]["status"] == "needs_review"
-        decoder_fault.block_decoder.clear()
+        decoder_fault.release()
         before = _settled_pdf_manifest(stateful_api, table, server, cluster)
         assert before["generation"] == final["generation"]
         _, unit = review(before, initial_requests + 1, "identifier_disagreement")

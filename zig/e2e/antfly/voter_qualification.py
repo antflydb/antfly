@@ -27,6 +27,8 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -45,8 +47,13 @@ from encryption_qualification import (
     assert_index_rows,
     range_rows,
 )
-from recovery_files import contains_marker, file_sha256
-from replica_operation import ReplicaOperation
+from recovery_files import (
+    contains_marker,
+    file_sha256,
+    log_positions,
+    recent_log_blocks,
+)
+from replica_operation import ReplicaOperation, _WORKER
 from retained_root import qualify_directory_inventory
 from retained_statement_qualification import voter_statement
 from detached_operation import operate_detached
@@ -56,7 +63,9 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(SCRIPTS))
     import rewrap_stopped_voter as stopped
+    from recovery.authority import pin_file, read_bytes
     from recovery.quepaxa_journals import confirmed_learner_progress
+    from recovery.replica_directories import group_projection
     from recovery.operation_voter import (
         capture_voters,
         serve_voter_observer,
@@ -320,7 +329,27 @@ def _hold_data_voters(target):
                 process.send_signal(signal.SIGCONT)
 
 
-def _drain_index_writers(nodes, writers):
+@contextmanager
+def _submit_with_held_voters(operation):
+    """Hold data voters at the first verified dispatch through the interruption."""
+    # Admission needs fresh root heartbeats. The operation calls the hook
+    # only after durably claiming the request, while its original deadline
+    # is still in force. A retried turn must keep the same uninterrupted hold.
+    with ExitStack() as interruption:
+        held = False
+
+        def hold_for_restore():
+            nonlocal held
+            if not held:
+                interruption.enter_context(_hold_data_voters(operation.target))
+                held = True
+
+        admitted = operation.submit(before_submit=hold_for_restore)
+        assert held, "migration did not reach the qualified restore dispatch"
+        yield admitted
+
+
+def drain_index_writers(nodes, writers):
     # Imported posting sidecars may not own mutation authority. Their
     # writer still owns the authenticated extent, even on an idle follower.
     assert nodes and len(nodes) == len(writers)
@@ -339,6 +368,59 @@ def audit_recovered_indexes(target, groups, indexes, markers, envelopes):
     drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes)
 
 
+def _wal_close_events(logs, positions):
+    # Only this drain interval, and only the engine's bounded error tags.
+    causes = {
+        b"IndexApplyBusy",
+        b"PostingStoreRequiresReopen",
+        b"VectorBlockStoreRequiresReopen",
+        b"StorageBusy",
+        b"Canceled",
+        b"DeadlineExceeded",
+        b"OutOfMemory",
+        b"NoSpaceLeft",
+        b"DiskQuota",
+    }
+    events = {}
+    prefix = b"encrypted index WAL publication deferred during close err="
+    for path, block in recent_log_blocks(positions):
+        counts = Counter()
+        for line in block.splitlines():
+            _, found, cause = line.rpartition(prefix)
+            if found:
+                counts[cause.decode("ascii") if cause in causes else "other"] += 1
+        if counts:
+            events[logs[path]] = dict(counts)
+    return events
+
+
+def _pending_wal_report(pending, notes):
+    """Describe the missing publication without paths, document keys or index names."""
+    from recovery.index_controls import INDEX_DIRECTORIES
+
+    rows = []
+    for wal in sorted(pending)[:6]:
+        note = notes.get(wal, {})
+        active = note.get("active_extent") or {}
+        rows.append(
+            dict(
+                voter=note.get("voter"),
+                group=note.get("group"),
+                file=INDEX_DIRECTORIES.get(wal.parent.name, "other"),
+                serving_postings=note.get("serving_postings"),
+                generation=note.get("generation"),
+                size=note.get("size"),
+                active=active.get("generation"),
+                committed_bytes=active.get("committed_bytes"),
+                sealed=len(note.get("sealed_extents", ())),
+                checkpoint_at_eof=note.get("checkpoint_at_eof"),
+                authority=wal.with_name("AUTHORITY").is_file(),
+                repair=any(p.name.startswith(".repair-shadow-") for p in wal.parents),
+            )
+        )
+    return rows
+
+
 def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=None):
     """Verify exactly the closed writers for a source, replacement or recovered set."""
     # A replacement is addressed by its incoming node ID and is outside
@@ -349,7 +431,9 @@ def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=
         envelopes = {}
     for path, digest in envelopes.items():
         assert file_sha256(path) == digest, path
-    _drain_index_writers(nodes, tuple(owners.values()))
+    logs = {target.root / f"data-{node}.log": node for node in nodes}
+    positions = tuple(log_positions(logs))
+    drain_index_writers(nodes, tuple(owners.values()))
 
     # Audit the actual stopped files. A successful close alone does not
     # establish that every posting and vector WAL has a published extent.
@@ -357,8 +441,14 @@ def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=
         assert file_sha256(path) == digest, path
     for node in nodes:
         backup.assert_voter_no_cleartext(target._data_volume(node), node, markers)
-    pending = indexes.audit(target, groups, nodes)
-    assert not pending, ("uncommitted vector WALs after drain", len(pending))
+    notes = {}
+    pending = indexes.audit(target, groups, nodes, recovery_notes=notes)
+    assert not pending, (
+        "uncommitted vector WALs after drain",
+        len(pending),
+        _pending_wal_report(pending, notes),
+        _wal_close_events(logs, positions),
+    )
 
 
 @dataclass(frozen=True)
@@ -467,6 +557,34 @@ def _retirement_settled(root):
     return True
 
 
+def _departure_roles(root, paths):
+    """Report only fixed categories and counts, never paths or key material."""
+
+    def role(path):
+        parts = path.relative_to(root).parts
+        if parts[0] == "data-apply-groups":
+            return "group_apply"
+        if parts[0] == "data-apply-store":
+            return "root_apply"
+        if parts[0] == "api-transaction-sessions":
+            return "session"
+        if parts[0].startswith(".antfly-"):
+            return "retirement"
+        if "snapshots" in parts:
+            return "snapshot"
+        if parts[-3:] == ("raft-log", "state-wal", "directory.key"):
+            return "wal"
+        if "indexes" in parts or any(p.startswith(".repair-shadow-") for p in parts):
+            return "index"
+        if "change_journal" in parts:
+            return "journal"
+        if "table-db" in parts:
+            return "table"
+        return "other"
+
+    return dict(Counter(role(path) for path in paths))
+
+
 @dataclass(frozen=True)
 class _RaftDeparture:
     """An enrolled archive and its separately checked, drained source disk."""
@@ -477,9 +595,10 @@ class _RaftDeparture:
     identity: bytes
     data: dict
     wal: dict
+    cancellation: dict
 
     @classmethod
-    def retain(cls, node, cut, destination, envelopes):
+    def retain(cls, target, node, cut, destination, envelopes, cancellation):
         root = cut.root
         identity = (root / "root_identity.checkpoint").read_bytes()
 
@@ -495,10 +614,44 @@ class _RaftDeparture:
         # primary stores, which have just been rewrapped under the successor.
         data = pins(backup._data_apply_directories(root, cut.groups, identity))
         wal = pins(backup._raft_wal_directories(root, node, cut.groups, identity))
+        # An unpublished native restore can leave apply projections even
+        # after the Raft owner has retired the table and consensus trees.
+        # Only this node's confirmed assignments are candidates. A physical
+        # directory, a keyring match or a recovered digest alone is insufficient.
+        assert cancellation["node"] == node and set(cancellation["groups"]).isdisjoint(
+            cut.groups
+        )
+        retained = []
+        for group in cancellation["groups"]:
+            slot = group_projection(identity[12:28].hex(), group)
+            path = root / slot.path
+            key = path / "directory.key"
+            if key not in envelopes:
+                # Cancellation can precede opening the private owner.
+                assert not os.path.lexists(path), "unconfirmed Raft apply projection"
+                continue
+            receipt = backup._verify_directory_key(
+                target.cli_binary,
+                path,
+                slot.owner,
+                target.process_env["ANTFLY_RAFT_DATA_KEYRING"],
+                "test",
+            )
+            assert receipt["sha256"] == envelopes[key].hex()
+            data[str(key.relative_to(root))] = receipt["sha256"]
+            retained.append(group)
         shutil.copytree(root, destination, symlinks=True)
         archive = _PrimaryCut(destination.resolve(strict=True), cut.groups, cut.stores)
         assert archive.root.stat().st_dev == root.stat().st_dev
-        return cls(node, root, archive, identity, data, wal)
+        return cls(
+            node,
+            root,
+            archive,
+            identity,
+            data,
+            wal,
+            dict(cancellation, retained=retained),
+        )
 
     @property
     def binding(self):
@@ -509,6 +662,7 @@ class _RaftDeparture:
             data_sha256=backup.canonical_json_sha256(self.data),
             wal_sha256=backup.canonical_json_sha256(self.wal),
             session_sha256=self.archive.stores["api-transaction-sessions"]["sha256"],
+            cancelled_apply=self.cancellation,
         )
 
     def _check_disk(self, root, primaries, consensus):
@@ -520,7 +674,16 @@ class _RaftDeparture:
             for name, row in primaries.items()
         }
         expected.update({root / name: pin for name, pin in consensus.items()})
-        assert required <= members == expected.keys(), "unexpected Raft departure copy"
+        if not required <= members or members != expected.keys():
+            raise AssertionError(
+                "unexpected Raft departure copy",
+                "archived" if root == self.archive.root else "drained",
+                {
+                    "missing": _departure_roles(root, expected.keys() - members),
+                    "extra": _departure_roles(root, members - expected.keys()),
+                    "unenrolled": _departure_roles(root, required - members),
+                },
+            )
         assert all(file_sha256(path).hex() == pin for path, pin in expected.items()), (
             "changed Raft departure envelope"
         )
@@ -650,8 +813,12 @@ class _RollingRewrap:
                 requests.ConnectionError,
                 requests.Timeout,
             ) as exc:
+                frames = traceback.extract_tb(exc.__traceback__)
                 failures.append(
-                    str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    (
+                        type(exc).__name__,
+                        [(Path(f.filename).name, f.lineno) for f in frames[-2:]],
+                    )
                 )
                 return None
 
@@ -703,7 +870,9 @@ class _RollingRewrap:
         command = [
             sys.executable,
             "-B",
-            SCRIPTS / "encryption_operation.py",
+            "-c",
+            _WORKER,
+            SCRIPTS,
             "--plan",
             path,
             "--state-dir",
@@ -719,19 +888,28 @@ class _RollingRewrap:
             result = subprocess.run(
                 [*command, action, *flags], capture_output=True, timeout=80
             )
-            assert result.stdout, (action, result.returncode, result.stderr[:160])
+            assert result.stdout, (action, result.returncode)
             report = json.loads(result.stdout)
+            # Keep only the private worker's redacted source locations. They
+            # are diagnostics for this turn, never part of a durable receipt.
+            failure = report.pop("failure", None)
             assert report.get("plan", {}).get(
                 "plan_sha256"
-            ) == backup.canonical_json_sha256(plan), (action, report.get("error"))
+            ) == backup.canonical_json_sha256(plan), (
+                action,
+                report.get("error"),
+                failure,
+            )
             previous = report
+            if action == "advance":
+                self.failure = failure
             if result.returncode:
                 assert (
                     action == "advance"
                     and report["claimed"]
                     and report["error"]
                     in ("rejected", "observation_unavailable", "deadline", "io", "busy")
-                ), (action, report["phase"], report["error"])
+                ), (action, report["phase"], report["error"], failure)
                 return None
             return report
 
@@ -754,6 +932,7 @@ class _RollingRewrap:
                     self.node,
                     previous["phase"],
                     previous["error"],
+                    self.failure,
                 )
                 completed = report["progress"]["files"]
                 assert 0 <= completed - observed <= batch
@@ -787,7 +966,45 @@ class _RollingRewrap:
             self.reopen = run
             return receipt
 
-    def finish(self):
+    def _changed_controls(self, stores):
+        """On rejection, report only role counts for immutable restart inputs."""
+        spec = self.operation["spec"]
+        root = Path(spec["root"])
+        remaining = self.operation["limits"]["max_bytes"]
+
+        def read(path):
+            nonlocal remaining
+            if path.resolve(strict=True) != path or path.lstat().st_nlink != 1:
+                raise ValueError("invalid control")
+            raw = read_bytes(pin_file(path), limit=remaining)
+            remaining -= len(raw)
+            return raw
+
+        try:
+            plan = read(Path(spec["plan"]))
+            if hashlib.sha256(plan).hexdigest() != spec["plan_sha256"]:
+                return {"plan": "changed"}
+            modes = json.loads(plan)["storage_modes"]
+        except (OSError, ValueError):
+            return {"plan": "unavailable"}
+        changed = {}
+        for member, expected in (("directory.key", stores), ("wal.protection", modes)):
+            paths = []
+            for name, receipt in expected.items():
+                path = root / name / member
+                if not path.is_relative_to(root) or ".." in path.parts:
+                    return {"plan": "invalid"}
+                try:
+                    if hashlib.sha256(read(path)).hexdigest() == receipt["sha256"]:
+                        continue
+                except (OSError, ValueError):
+                    pass
+                paths.append(path)
+            if paths:
+                changed[member] = _departure_roles(root, paths)
+        return changed
+
+    def finish(self, stores):
         """A separate worker must admit the same operation on the live voter."""
         with serve_voter_observer(
             self.target,
@@ -802,6 +1019,8 @@ class _RollingRewrap:
             "unverified voter restart",
             self.node,
             self.reopen("status")["error"],
+            self.failure,
+            self._changed_controls(stores),
         )
         assert report["phase"] == "complete" and report["finished"]
         assert report == self.reopen("status")
@@ -824,7 +1043,7 @@ class _RollingRewrap:
 def _probe_voter_indexes(
     session, endpoint, snapshot, topology, table, rows, *, schema_version, absent=()
 ):
-    """Compare the public result with the incoming voter's own document index."""
+    """Compare the routed result with every group on the incoming voter."""
     deadline = time.monotonic() + 60
     served = assert_index_rows(
         session.post,
@@ -835,11 +1054,6 @@ def _probe_voter_indexes(
         absent=absent,
         deadline=deadline,
     )
-    if schema_version is not None:
-        # The relational rows/query endpoint can route to another voter.
-        # Its receipt must never claim a local secondary-index read.
-        return served, 0
-
     table_id, groups = topology
     (physical,) = [t["name"] for t in snapshot["tables"] if t["table_id"] == table_id]
     ranges = [r for r in snapshot["ranges"] if r["table_id"] == table_id]
@@ -855,13 +1069,12 @@ def _probe_voter_indexes(
     assert all(by_group.values()), "missing incoming index probe for a restored range"
 
     def local_post(url, **options):
+        headers = {"Authorization": None, **backup.internal_service_headers()}
+        if schema_version is None:
+            headers["X-Antfly-Resolved-Indexes"] = "1"
         response = session.post(
             url,
-            headers={
-                "Authorization": None,
-                **backup.internal_service_headers(),
-                "X-Antfly-Resolved-Indexes": "1",
-            },
+            headers=headers,
             allow_redirects=False,
             **options,
         )
@@ -879,10 +1092,11 @@ def _probe_voter_indexes(
                 local_post,
                 f"{base}/internal/v1/groups/{group}/tables/{quote(physical, safe='')}",
                 expected,
-                schema_version=None,
+                schema_version=schema_version,
                 text_index=VOTER_TEXT_INDEX,
                 absent=absent,
                 deadline=deadline,
+                group_local=True,
             )
         )
     assert sorted(local) == served
@@ -936,12 +1150,12 @@ class Migration:
         return receipt
 
     def _pin_cancelled_groups(self, target, job):
-        # QuePaxa retains private restore owners after cancellation. Pin the
-        # controller's assignments while the job still exists. A directory
-        # on disk alone can never authorize adding a group to a rotation.
-        self.cancelled_groups = {}
-        if target.backend != "quepaxa":
-            return
+        # Both adapters require the private assignments before cancellation.
+        # Only QuePaxa retains primary owners eligible for the rewrap roster.
+        self.cancelled_assignments = {}
+        self.cancelled_groups = (
+            self.cancelled_assignments if target.backend == "quepaxa" else {}
+        )
         owner = target.wait_for_metadata_work_owner() + 1
         for node in target.data_node_ids:
             seen = []
@@ -964,23 +1178,21 @@ class Migration:
             destination, groups, _, _ = pin["targets"][self.source_topology[0]]
             assert len(groups) == len(self.source_topology[1])
             assert pin.pop("assignments") == {(destination, group) for group in groups}
-            if self.cancelled_groups:
+            if self.cancelled_assignments:
                 assert self.cancelled_plan == pin
             self.cancelled_plan = pin
-            self.cancelled_groups[node] = frozenset(groups)
+            self.cancelled_assignments[node] = frozenset(groups)
 
     def _cancelled_receipts(self, target, session, *, only=None):
         # After cancellation the provisioning projection vanishes. Each
         # independently addressed node must still be authorized for each of
         # its tombstones at the same terminal plan revision.
-        if not self.cancelled_groups:
-            return
         pin = self.cancelled_plan
         plan_id = list(struct.pack("<QQ", *pin["staging"]))
         receipts = {}
         revisions = set()
         owner = target.wait_for_metadata_work_owner()
-        for node, groups in self.cancelled_groups.items():
+        for node, groups in self.cancelled_assignments.items():
             if only is not None and node != only:
                 continue
             for group in sorted(groups):
@@ -1032,6 +1244,15 @@ class Migration:
                 assert len(digest) == 32 and any(digest)
                 assert receipts.setdefault(group, digest) == digest
         assert len(revisions) == 1 and len(receipts) == len(self.source_topology[1])
+        if target.backend == "raft":
+            assert only is None
+            self.raft_cancellation = dict(
+                plan_blake3=pin["plan_digest"],
+                job_id=str(pin["staging"][0]),
+                revision=revisions.pop(),
+                groups=sorted(receipts),
+            )
+            return
         if only is not None:
             # Re-read per-owner authority at the terminal revision. These
             # groups have no voting placement and cannot satisfy a quorum.
@@ -1168,19 +1389,7 @@ class Migration:
         self.evidence.record("cancellation", job_id=cancelled_id, published_tables=0)
         self._cancelled_receipts(target, session)
 
-        # The restore controller must see fresh, matching root heartbeats.
-        # Pause only once it has durably claimed the verified CLI request.
-        with ExitStack() as interruption:
-            held = False
-
-            def hold_for_restore():
-                nonlocal held
-                if not held:
-                    interruption.enter_context(_hold_data_voters(target))
-                    held = True
-
-            admitted = self.operation.submit(before_submit=hold_for_restore)
-            assert held, "migration did not reach the qualified restore dispatch"
+        with _submit_with_held_voters(self.operation) as admitted:
             job_id = admitted["job_id"]
             assert job_id != cancelled_id
             running = _pending(session, target, job_id)
@@ -1365,7 +1574,7 @@ class Migration:
             )
             if node != departing
         }
-        _drain_index_writers(tuple(peers), tuple(peers.values()))
+        drain_index_writers(tuple(peers), tuple(peers.values()))
         assert all(proc.poll() is not None for proc in target.data_procs)
         incoming = self.evidence.observations["rejoin"]["node"]
         assert placement == sorted(
@@ -1400,6 +1609,8 @@ class Migration:
     def _stop_for_rewrap(
         self, target, topology, rows, index, indexes, controller, markers
     ):
+        if indexes is None:
+            assert self.workload.mode == "relational", "missing document index probes"
         node = target.data_node_ids[index]
         live = tuple(i for i in range(len(target.data_node_ids)) if i != index)
         controller.before = controller.observe()
@@ -1410,8 +1621,6 @@ class Migration:
         backup._assert_group_local_rows(
             target, topology, rows, voters=live, consistency="read_index"
         )
-        if not indexes:
-            return
         # Scan the actual crash cut before the owner can reclaim any staged
         # files. Never infer publication from temporary names or elapsed time.
         backup.assert_voter_no_cleartext(target._data_volume(node), node, markers)
@@ -1421,17 +1630,22 @@ class Migration:
             backup._assert_group_local_rows(
                 target, topology, rows, consistency="read_index"
             )
-            indexes.check(
-                target,
-                topology[1],
-                indexes.redirected,
-                receiver=(node, target.data_api_urls[index]),
-            )
+            if indexes is not None:
+                indexes.check(
+                    target,
+                    topology[1],
+                    indexes.redirected,
+                    receiver=(node, target.data_api_urls[index]),
+                )
+            # A relational by_body publication can also be interrupted. Reopen
+            # and drain its owner under the predecessor before planning rewrap.
             controller.before = controller.observe()
-            _drain_index_writers((node,), (target.data_procs[index],))
+            drain_index_writers((node,), (target.data_procs[index],))
             backup._assert_group_local_rows(
                 target, topology, rows, voters=live, consistency="read_index"
             )
+            if indexes is None:
+                return
             notes = {}
             pending = indexes.audit(target, topology[1], [node], recovery_notes=notes)
             if not pending:
@@ -1448,15 +1662,7 @@ class Migration:
                 "uncommitted vector WALs",
                 node,
                 len(pending),
-                [
-                    (
-                        wal.name,
-                        wal.with_name("AUTHORITY").is_file(),
-                        any(p.name.startswith(".repair-shadow-") for p in wal.parents),
-                        notes[wal],
-                    )
-                    for wal in sorted(pending)[:6]
-                ],
+                _pending_wal_report(pending, notes),
             )
             progress.append(backup._vector_writer_progress(pending))
 
@@ -1497,53 +1703,10 @@ class Migration:
             cancelled = self.cancelled_groups.get(node, frozenset())
             assert cancelled.isdisjoint(topology[1])
             groups = sorted(cancelled.union(topology[1]))
-            stores, invoke = backup._rewrap_stopped_groups(
-                target,
-                replica,
-                groups,
-                predecessor,
-                successor,
-                operate=partial(controller.operate, replica, predecessor, successor),
-            )
-            assert len(stores) == 1 + 2 * len(groups)
-            cuts[str(node)] = _PrimaryCut(
-                replica.resolve(strict=True), tuple(groups), stores
-            )
-            for name, receipt in stores.items():
-                group = name.split("/", 1)[0]
-                active = group not in {f"group-{value}" for value in cancelled}
-                (identities if active else private).add(receipt["store_id"])
-            try:
-                copies, _ = _audit_successor(
-                    target,
-                    successor,
-                    json.loads(invoke("--inventory-profile", "rotated"))["copies"],
-                )
-            except AssertionError as error:
-                raise AssertionError(
-                    ("voter inventory", node, sorted(topology[1]), sorted(cancelled))
-                ) from error
-            if index == 0:
-                donor = replica.resolve(strict=True)
-                history_manifest = copies
-            elif target.backend == "raft" and node == voter_ids[-1]:
-                # A graceful Raft drain deletes the group directories. Keep
-                # the designated departing voter's own successor image during
-                # its existing stop, separate from voter 4's pre-rotation copy.
-                departure = _RaftDeparture.retain(
-                    node,
-                    cuts[str(node)],
-                    target.root.parent / "departing-voter",
-                    {path.resolve(strict=True): pin for path, pin in envelopes.items()},
-                )
-                cuts[str(node)] = departure.archive
-            controller.during = controller.observe(offline=node)
-            target.voter_primary_keyrings[node] = successor
             with ExitStack() as reads:
                 if index == 0:
-                    # The stopped process cannot own a reader. Pin the
-                    # serving predecessor on a survivor while its peer
-                    # cold-opens the replacement envelopes and catches up.
+                    # Hold the survivor's own cut from before its stopped
+                    # peer's rewrap through cold rejoin and catch-up.
                     gateway = target.data_api_urls[1]
                     row = {"body": "rewrapped" + secrets.token_hex(24)}
                     compare = reads.enter_context(
@@ -1558,6 +1721,62 @@ class Migration:
                             logs=target.data_log_paths,
                         )
                     )
+
+                stores, invoke = backup._rewrap_stopped_groups(
+                    target,
+                    replica,
+                    groups,
+                    predecessor,
+                    successor,
+                    operate=partial(
+                        controller.operate, replica, predecessor, successor
+                    ),
+                )
+                assert len(stores) == 1 + 2 * len(groups)
+                cuts[str(node)] = _PrimaryCut(
+                    replica.resolve(strict=True), tuple(groups), stores
+                )
+                for name, receipt in stores.items():
+                    group = name.split("/", 1)[0]
+                    active = group not in {f"group-{value}" for value in cancelled}
+                    (identities if active else private).add(receipt["store_id"])
+                try:
+                    copies, _ = _audit_successor(
+                        target,
+                        successor,
+                        json.loads(invoke("--inventory-profile", "rotated"))["copies"],
+                    )
+                except AssertionError as error:
+                    raise AssertionError(
+                        (
+                            "voter inventory",
+                            node,
+                            sorted(topology[1]),
+                            sorted(cancelled),
+                        )
+                    ) from error
+                if index == 0:
+                    donor = replica.resolve(strict=True)
+                    history_manifest = copies
+                elif target.backend == "raft" and node == voter_ids[-1]:
+                    # A graceful Raft drain deletes the group directories. Keep
+                    # the designated departing voter's own successor image during
+                    # its existing stop, separate from voter 4's pre-rotation copy.
+                    departure = _RaftDeparture.retain(
+                        target,
+                        node,
+                        cuts[str(node)],
+                        target.root.parent / "departing-voter",
+                        {
+                            path.resolve(strict=True): pin
+                            for path, pin in envelopes.items()
+                        },
+                        dict(self.raft_cancellation, node=node),
+                    )
+                    cuts[str(node)] = departure.archive
+                controller.during = controller.observe(offline=node)
+                target.voter_primary_keyrings[node] = successor
+                if index == 0:
                     backup._batch_cluster_docs_when_writable(
                         target,
                         session,
@@ -1575,7 +1794,7 @@ class Migration:
                 if index == 0:
                     compare(node, target.data_api_urls[index])
             controller.observe(rejoin=True)
-            controller.finish()
+            controller.finish(stores)
 
         assert identities == primary_ids, "rewrap changed the active store identities"
         assert len(private) == 2 * sum(map(len, self.cancelled_groups.values()))

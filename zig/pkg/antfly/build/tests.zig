@@ -278,6 +278,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "replicated LEANN shadow retains",
             "encrypted leann shadow staging",
             "private scratch requires a staging decision",
+            "scratch storage",
+            "encrypted full text scratch",
+            "encrypted sparse scratch",
+            "vector block scratch-only",
+            "enrolled source vector payloads retain scratch-only",
             "protected directory text",
             "cold mapped vector blocks validate every shard before admission",
             "enrolled vector WAL protects sealed and active vectors",
@@ -727,7 +732,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("transaction-completion-test", "Verify frozen distributed completion evidence and committed frame contracts").dependOn(&run_transaction_completion_tests.step);
     const successor_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[2],
-        .filters = &.{ "metadata.quepaxa_successor_reconciliation.", "QuePaxa merge recovery" },
+        .filters = &.{ "metadata.quepaxa_successor_reconciliation.", "QuePaxa merge recovery", "file checkpoint preserves metadata snapshot" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("quepaxa-successor-reconciliation-test", "Verify QuePaxa learner transfer, range recovery and successor retries").dependOn(&b.addRunArtifact(successor_tests).step);
@@ -991,6 +996,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed table file initial cohort checks enrolled voter keys",
             "managed table file acknowledgment authenticates",
             "SQL relation boot proof",
+            "SQL relation lifetime native restore acceptance",
+            "SQL native image attempts durably",
+            "SQL native restore terminal delivery",
             "SQL relation boot requires complete recovery and fallible clean shutdown proof",
             "initial FK retirement ACK signature",
             "hosted initial FK retirement page signature",
@@ -1502,7 +1510,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL pgwire mixed prepared statements",
             "SQL pgwire warm catalog probe",
             "SQL pgwire credential snapshot",
-            "managed coordinator retries only definitely unsubmitted writes",
+            "managed coordinator retries only writes proven to have no effect",
             "managed relational range stream",
             "httpx managed replica rotation requires an admin",
             "HTTP managed public document lookup and batch",
@@ -1645,7 +1653,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa installed maintenance isolates commands", "QuePaxa policy installs reject ordinary ingress", "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa mounted delivered projection", "QuePaxa coalesces passive cancellation", "QuePaxa statement queue separates histories", "mounted document admission follows competing choices", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa index owner controls require current shard work", "QuePaxa data voter resumes selected snapshot", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa graph receipt decoder activation survives a linked catalog restart", "QuePaxa journaled CREATE enrolls timeline support", "QuePaxa scoped metadata voter publishes", "QuePaxa mounted ", "QuePaxa scheduled voters cannot occupy every worker", "QuePaxa two mounted groups", "QuePaxa resumes committed restore pages", "QuePaxa catalog sessions", "replica protection ", "QuePaxa backup decoder admission", "QuePaxa protected native return", "native return lineage", "QuePaxa voter snapshot keeps only confirmed bytes" },
+        .filters = &.{ "QuePaxa installed maintenance isolates commands", "QuePaxa policy installs reject ordinary ingress", "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa mounted delivered projection", "QuePaxa coalesces passive cancellation", "QuePaxa statement queue ", "mounted document admission follows competing choices", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa index owner controls require current shard work", "QuePaxa data voter resumes selected snapshot", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above one GiB", "QuePaxa stops a rejected snapshot transfer without probing smaller limits", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa graph receipt decoder activation survives a linked catalog restart", "QuePaxa journaled CREATE enrolls timeline support", "QuePaxa scoped metadata voter publishes", "QuePaxa mounted ", "QuePaxa scheduled voters cannot occupy every worker", "QuePaxa two mounted groups", "QuePaxa resumes committed restore pages", "QuePaxa catalog sessions", "replica protection ", "QuePaxa backup decoder admission", "QuePaxa protected native return", "native return lineage", "QuePaxa voter snapshot keeps only confirmed bytes" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
@@ -1790,6 +1798,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const retained_http_filters = &.{
         "std http executor exports request Io",
         "std http executor prefers an idle pool member",
+        "std http executor retains socket write failures and uncertain delivery",
     };
     const retained_http_tests = b.addTest(.{
         .name = "retained-http-io-tests",
@@ -2296,6 +2305,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "export and import documents preserve timestamps",
             "portable backup round trips relational rows and schema metadata",
             "export and import preserves portable schema and catalog metadata",
+            "complete embedded database image restores",
             "portable backup curation proposal metadata",
             "portable backup native resolver authority",
             "portable backup resolver projections",
@@ -3997,7 +4007,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "external lake native released filesystem objects migrate",
         "api http server join partition worker tracks matched right ids",
         "query builder runtime preflight injects mandatory row filter",
+        "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant",
         "artifact graph expansion",
+        "api http point lookup retries bounded local readiness races",
         "distributed graph root probe retires resolved keys between shard waves",
         "reranker templates render media into image documents",
         "artifact repair body",
@@ -4236,6 +4248,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "protected Lite documents encrypt the actual document field",
             "protected Lite relational columns and public indexes",
             "protected Lite plaintext migration verifies every row",
+            "encrypted full text scratch",
+            "encrypted sparse scratch",
+            "lite restore staging authenticates promotion scratch",
+            "backup preflight encrypted positional inventory",
+            "backup preflight plain and encrypted portable shards",
             "managed document term binding",
             "managed copy work shares cancellation",
             "managed public candidate selection",
@@ -4586,6 +4603,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed replica WAL pairs",
             "managed replica WAL requires the committed change",
             "wal replica state commit-only Ready avoids sync",
+            "wal replica state proves supersession",
             "wal replica state batches applied watermark persistence",
             "managed Raft rollback fixture",
             "ordinary Raft checkpoint round trips",
@@ -4604,7 +4622,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "context statement issuer",
             "managed point ambiguous writes",
             "managed relational range stream",
-            "managed coordinator retries only definitely unsubmitted writes",
+            "managed coordinator retries only writes proven to have no effect",
             "managed point routing requires an unambiguous",
             "managed point write rechecks the admission cut",
             "managed cohort peer executor shares a bounded pool",
@@ -4845,6 +4863,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "data runtime runRound backs off retryable provision metadata failures",
             "data runtime provisioned root refresh worker backs off retryable metadata failures",
             "remote routing point reads retain restore identity",
+            "remote routing point reads reuse a generation published",
             "data runtime split apply store seeding reuses cached source writer",
             "data raft retry checkpoints survive changed ready windows and publication failure",
         },
@@ -5716,7 +5735,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed point read requires a service credential",
             "managed point ambiguous writes",
             "managed point route admission",
-            "managed coordinator retries only definitely unsubmitted writes",
+            "managed coordinator retries only writes proven to have no effect",
             "catalog admission separates",
             "catalog admission authenticates internal work",
             "catalog capabilities intersect",
@@ -5737,6 +5756,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog root control observes",
             "store-root enrollment status is a body-bound admin read",
             "SQL pgwire native metadata system catalog distinguishes preflight",
+            "SQL pgwire native metadata system catalog mutation distinguishes pre-dispatch rejection",
+            "SQL pgwire native metadata RPC preserves explicit submission evidence",
+            "backup preparation preserves interruption errors",
             "catalog retirement resolves",
             "catalog recovery binds",
             "hosted catalog workflows inherit",
@@ -5838,6 +5860,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "remote policy publication",
             "remote metadata neutral counter",
             "remote metadata source pins read affinity",
+            "remote metadata source backs off between complete catalog passes",
+            "remote graph routing ",
+            "remote graph generation cancellation ",
+            "remote graph cold snapshot affinity ",
             "privacy remote mutation forwarding",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -8582,6 +8608,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // object. Compile this narrow integration slice independently so adding
     // restore coverage does not inflate every standalone runtime test build.
     const standalone_restore_tests = b.addTest(.{
+        // Keep this high-memory owner independently addressable by
+        // -Dmemory-overrides on single-job qualification hosts.
+        .name = "standalone-staged-restore-tests",
         .root_module = standalone_runtime_test_mod,
         .filters = &.{"standalone shared"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -9290,6 +9319,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = db_test_mod,
         .filters = &.{
             "storage.db snapshot admission",
+            "published text query pins no readers after admission timeout or cancellation",
+            "published text query pins highlight source on Lite",
+            "published text query pins highlight source on LSM",
+            "logical query primary lexical planning takes one analysis lease",
+            "text search pins ranking and filter analysis before replay closes admission",
+            "text search pins no secondary analyzer for empty or stored parent predicates",
+            "text stats use postings when segment source is omitted",
+            "match_all native doc values sort streams candidates without exact candidate cap",
             "statement replay resumes after prolonged storage capacity pressure",
             "issue1015 issue1431 full-text capacity pressure",
             "issue-lwa-maint-cap derived worker gives up after a persistent OutcomeUnknown",
@@ -9345,6 +9382,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db explicit doc-id filter resolution honors identity generation",
             "db resolved doc filter normalizes doc keys before composing native ids",
             "algebraic diagnostics skip contended apply and own mutable strings",
+            "algebraic planner status keeps cardinality estimates wider than a wasm32 address",
             "catalog timings admit only complete nested durations",
             "execution separates queue and disjoint page costs across repair yields",
             "execution separates queue and coordinator policy from worker and fold time",
@@ -10689,6 +10727,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = selectTestFilters(b, &.{
             "native backup origin",
             "db native snapshot exports self-contained generation",
+            "db native snapshot LEANN restore",
             "db republish managed primary",
             "db restore snapshot recreates logical store for durable lsm primary backend",
             "db native deferred restore",
@@ -12052,6 +12091,7 @@ pub fn createPdfIntegration(b: *std.Build, options: struct {
         .optimize = options.optimize,
     }));
     options.imports.configure(b, module, options.imports.platform_link_libc);
+    options.imports.build_info.linkTest(module);
     const executable = b.addExecutable(.{ .name = "pdf-ocr-integration", .root_module = module });
     const run = b.addRunArtifact(executable);
     const qualification = b.addRunArtifact(executable);

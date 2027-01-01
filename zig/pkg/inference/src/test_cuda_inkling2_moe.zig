@@ -26,6 +26,7 @@ fn readBf16(bytes: []const u8, i: usize) f32 {
 }
 
 test "CUDA Inkling 2 replays a captured expert backward pass" {
+    try built_architectures.skipUnless(.inkling2);
     const env = @import("antfly_platform").env;
     const input_path = env.getenv("ANTFLY_INKLING2_EXPERT_ADJOINT_INPUT") orelse return error.SkipZigTest;
     const output_path = env.getenv("ANTFLY_INKLING2_EXPERT_ADJOINT_OUTPUT") orelse return error.Inkling2FixtureRequired;
@@ -78,6 +79,20 @@ test "CUDA Inkling 2 replays a captured expert backward pass" {
     try x.copyFromHost(&ctx, input);
     try dy.copyFromHost(&ctx, upstream);
     try expert.run(&blas, &layer, x, dy, dx);
+    if (env.getenvBool("ANTFLY_INKLING2_EXPERT_ADJOINT_BENCHMARK")) {
+        const events = try ctx.createProfileEventPair();
+        defer ctx.destroyProfileEventPair(events);
+        var samples: [15]u64 = undefined;
+        for (&samples) |*us| {
+            try ctx.recordProfileStart(events);
+            try expert.run(&blas, &layer, x, dy, dx);
+            try ctx.recordProfileEnd(events);
+            try ctx.synchronize();
+            us.* = try ctx.readProfileEventPairUs(events);
+        }
+        std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+        std.debug.print("expert backward rows={d} median_us={d} scratch_bytes={d}\n", .{ rows, samples[samples.len / 2], expert.storage.len });
+    }
 
     const stages = expert.backwardTrace();
     inline for (0..stages.len + 1) |i| {
@@ -91,6 +106,7 @@ test "CUDA Inkling 2 replays a captured expert backward pass" {
 }
 
 test "CUDA Inkling 2 loads and executes both resident MoE formats" {
+    try built_architectures.skipUnless(.inkling2);
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(std.testing.allocator, dir);
     defer source.deinit();
@@ -160,6 +176,7 @@ test "CUDA Inkling 2 loads and executes both resident MoE formats" {
 }
 
 test "CUDA Inkling 2 loads and executes same-expert groups with identical BF16 output" {
+    try built_architectures.skipUnless(.inkling2);
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var ctx = try Context.initDefault();
     defer ctx.deinit();
@@ -230,3 +247,5 @@ test "CUDA Inkling 2 loads and executes same-expert groups with identical BF16 o
         }
     }
 }
+
+const built_architectures = @import("architectures/built.zig");

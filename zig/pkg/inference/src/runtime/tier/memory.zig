@@ -269,6 +269,12 @@ pub const SystemMemoryInfo = struct {
     /// Preserve only the emergency reserve inside that bounded view instead
     /// of applying dynamic host headroom a second time.
     live_admission_policy: LiveAdmissionPolicy = .dynamic_pressure,
+    /// This process's own physical footprint when the sample was taken, where
+    /// the probe measures it (macOS). It separates the memory other
+    /// processes occupy, which counts toward the node headroom kept for them,
+    /// from what this process already holds. Null keeps the full node
+    /// headroom on every sample.
+    process_footprint_bytes: ?usize = null,
 };
 
 pub const AvailabilityBasis = enum {
@@ -899,6 +905,11 @@ pub const AdmissionRequest = struct {
     /// Already admitted residency required by this operation. Used only for
     /// intrinsic feasibility, never charged again. Callers must own its leases.
     required_residency: Residency = .{},
+    /// Backend bytes of `amounts` that this process already holds and the
+    /// run reuses (`RetainedRunWorkspace`). The host's availability sample
+    /// already counts them, so the live-memory check does not reserve them
+    /// again. Every policy limit still charges `amounts` in full.
+    resident_live_bytes: usize = 0,
     /// Optional request-local diagnostic; never retained by the controller.
     limit_exceeded: ?*?AdmissionAmounts.LimitExceeded = null,
     failure: ?*AdmissionFailure = null,
@@ -926,6 +937,9 @@ const AdmissionPlan = struct {
     limits_by_backend: [backend_class_count]Limits = .{ .{}, .{} },
     active_backends: [backend_class_count]bool = .{ false, false },
     amounts: AdmissionAmounts = .{},
+    /// Backend bytes of `amounts` the process already holds; see
+    /// `AdmissionRequest.resident_live_bytes`.
+    resident_live_bytes: usize = 0,
 
     fn init(requests: []const AdmissionRequest) !AdmissionPlan {
         var plan = AdmissionPlan{};
@@ -940,6 +954,8 @@ const AdmissionPlan = struct {
             plan.limits_by_backend[index] = if (plan.active_backends[index]) intersectAdmissionLimits(plan.limits_by_backend[index], request.limits) else request.limits;
             plan.active_backends[index] = true;
             plan.amounts = plan.amounts.merge(request.amounts) catch return error.ResourceLimitExceeded;
+            // A request cannot be credited more than its own backend demand.
+            plan.resident_live_bytes +|= @min(request.resident_live_bytes, request.amounts.backendTotalBytesChecked() catch return error.ResourceLimitExceeded);
         }
         return plan;
     }
@@ -1042,6 +1058,218 @@ pub const ReservedGenerationWorkspace = struct {
         return lease;
     }
 };
+
+/// Device KV and scratch that a backend keeps allocated after a run and hands
+/// to the next run on the same session. The process already holds those
+/// bytes, so the host's availability sample already counts them, and a run
+/// that reuses them must not reserve them from that sample a second time.
+///
+/// The backend measures what it holds when a run ends, while it still
+/// excludes other device work on the session, and publishes it here. Credit
+/// goes to one run at a time, and only for demand the held buffers have
+/// already served: a larger run allocates its buffers before the old ones
+/// are released, so it is charged in full. A run that ends without a
+/// measurement leaves nothing known, and the next run is charged in full.
+pub const RetainedRunWorkspace = struct {
+    pub const Bytes = struct {
+        kv_bytes: usize = 0,
+        scratch_bytes: usize = 0,
+
+        fn of(amounts: AdmissionAmounts) Bytes {
+            return .{ .kv_bytes = amounts.backend_kv_bytes, .scratch_bytes = amounts.backend_scratch_bytes };
+        }
+    };
+
+    /// Reads what the backend holds now. Called only by `publish`, whose
+    /// caller excludes the session's device work.
+    pub const Probe = struct {
+        context: *anyopaque,
+        /// Null when the backend cannot be read now.
+        measure: *const fn (*anyopaque) ?Bytes,
+    };
+
+    /// One admitted run's membership; returned to `leave` or `cancel`.
+    pub const Entry = struct {
+        /// For `AdmissionRequest.resident_live_bytes`.
+        resident_live_bytes: usize,
+        publications: u64,
+    };
+
+    probe: ?Probe = null,
+    mutex: std.atomic.Mutex = .unlocked,
+    /// The last measurement.
+    resident: Bytes = .{},
+    /// The largest admitted demand the resident buffers have served.
+    served: Bytes = .{},
+    active: usize = 0,
+    /// Demand of the one run in flight; null while runs overlap.
+    solo_demand: ?Bytes = null,
+    publications: u64 = 0,
+
+    /// Join before admission. The credit is nonzero only when no other run
+    /// of this session is admitted, so two runs never share one buffer's credit.
+    pub fn enter(self: *RetainedRunWorkspace, amounts: AdmissionAmounts) Entry {
+        const demand = Bytes.of(amounts);
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const credit = if (self.active == 0) self.creditLocked(demand) else 0;
+        self.solo_demand = if (self.active == 0) demand else null;
+        self.active += 1;
+        return .{ .resident_live_bytes = credit, .publications = self.publications };
+    }
+
+    /// The admission was refused: nothing ran, so what is known still holds.
+    pub fn cancel(self: *RetainedRunWorkspace) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.active -= 1;
+        if (self.active == 0) self.solo_demand = null;
+    }
+
+    /// The admitted run is over. A run that no measurement followed may have
+    /// released or replaced buffers unseen.
+    pub fn leave(self: *RetainedRunWorkspace, entry: Entry) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.active -= 1;
+        if (self.active == 0) self.solo_demand = null;
+        if (self.publications == entry.publications) {
+            self.resident = .{};
+            self.served = .{};
+        }
+    }
+
+    /// Measure and record what the backend holds. The caller holds the lock
+    /// that excludes this session's device work.
+    pub fn publish(self: *RetainedRunWorkspace) void {
+        const probe = self.probe orelse return;
+        self.record(probe.measure(probe.context) orelse return);
+    }
+
+    pub fn record(self: *RetainedRunWorkspace, measured: Bytes) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        // Smaller than before means buffers were released: what they served
+        // says nothing about the ones that remain.
+        if (measured.kv_bytes < self.resident.kv_bytes) self.served.kv_bytes = 0;
+        if (measured.scratch_bytes < self.resident.scratch_bytes) self.served.scratch_bytes = 0;
+        if (self.active == 1) if (self.solo_demand) |demand| {
+            self.served.kv_bytes = @max(self.served.kv_bytes, demand.kv_bytes);
+            self.served.scratch_bytes = @max(self.served.scratch_bytes, demand.scratch_bytes);
+        };
+        self.resident = measured;
+        self.publications +%= 1;
+    }
+
+    fn creditLocked(self: *const RetainedRunWorkspace, demand: Bytes) usize {
+        const kv = if (demand.kv_bytes <= self.served.kv_bytes) @min(demand.kv_bytes, self.resident.kv_bytes) else 0;
+        const scratch = if (demand.scratch_bytes <= self.served.scratch_bytes) @min(demand.scratch_bytes, self.resident.scratch_bytes) else 0;
+        return kv +| scratch;
+    }
+};
+
+test "live admission does not take reused device buffers from the host again" {
+    // Backend bytes are host memory only where the device shares it.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var workspace = RetainedRunWorkspace{};
+    const run = AdmissionAmounts{ .backend_kv_bytes = mib(2500), .backend_scratch_bytes = mib(200) };
+    const held = RetainedRunWorkspace.Bytes{ .kv_bytes = mib(2400), .scratch_bytes = mib(190) };
+    const Host = struct {
+        // A 36 GiB host keeps 9 GiB back from each sample.
+        fn available(target: *AdmissionController, bytes: usize) void {
+            target.configureLiveMemoryForTesting(.{ .total_bytes = gib(36), .available_bytes = bytes, .availability_basis = .macos_memory_pressure });
+        }
+        fn acquire(target: *AdmissionController, amounts: AdmissionAmounts, resident: usize, pressure: *?AdmissionPressure) !AdmissionLease {
+            return target.tryAcquireRequestsWithPressure(&.{.{ .backend_class = .gpu, .limits = .{}, .amounts = amounts, .resident_live_bytes = resident }}, true, pressure);
+        }
+    };
+    var pressure: ?AdmissionPressure = null;
+
+    // The first run finds nothing resident and takes all of its bytes.
+    Host.available(&controller, gib(14));
+    const first = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), first.resident_live_bytes);
+    var first_lease = try Host.acquire(&controller, run, first.resident_live_bytes, &pressure);
+    try std.testing.expectEqual(mib(2700), first_lease.live_reserved_bytes);
+    workspace.record(held);
+    first_lease.release();
+    workspace.leave(first);
+
+    // The backend keeps the buffers, so the host now reports that much less.
+    Host.available(&controller, gib(14) - mib(2590));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, Host.acquire(&controller, run, 0, &pressure));
+    try std.testing.expectEqual(AdmissionPressure.live_host, pressure.?);
+    const second = workspace.enter(run);
+    try std.testing.expectEqual(mib(2590), second.resident_live_bytes);
+    var second_lease = try Host.acquire(&controller, run, second.resident_live_bytes, &pressure);
+    try std.testing.expectEqual(mib(110), second_lease.live_reserved_bytes);
+    // Policy limits still see the whole run.
+    try std.testing.expectEqual(mib(2700), controller.snapshot().backendTotalBytes());
+
+    // One run at a time reuses them; a refused admission changes nothing.
+    const overlapping = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), overlapping.resident_live_bytes);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, Host.acquire(&controller, run, overlapping.resident_live_bytes, &pressure));
+    workspace.cancel();
+    workspace.record(held);
+    second_lease.release();
+    workspace.leave(second);
+
+    // A run larger than any the planes have served allocates new ones while
+    // the old are still held, so it is charged for them and refused.
+    const larger = AdmissionAmounts{ .backend_kv_bytes = mib(3000), .backend_scratch_bytes = mib(200) };
+    const third = workspace.enter(larger);
+    try std.testing.expectEqual(mib(190), third.resident_live_bytes);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, Host.acquire(&controller, larger, third.resident_live_bytes, &pressure));
+    try std.testing.expectEqual(AdmissionPressure.live_host, pressure.?);
+    workspace.cancel();
+
+    // A smaller run fits in what is held.
+    const smaller = AdmissionAmounts{ .backend_kv_bytes = mib(300), .backend_scratch_bytes = mib(64) };
+    const fourth = workspace.enter(smaller);
+    try std.testing.expectEqual(mib(364), fourth.resident_live_bytes);
+    workspace.cancel();
+}
+
+test "retained run workspace credit follows what the backend measured" {
+    var workspace = RetainedRunWorkspace{};
+    const run = AdmissionAmounts{ .backend_kv_bytes = 100, .backend_scratch_bytes = 20, .host_scratch_bytes = 7 };
+
+    // The estimate is an upper bound: credit stops at what is resident.
+    const first = workspace.enter(run);
+    workspace.record(.{ .kv_bytes = 90, .scratch_bytes = 30 });
+    workspace.leave(first);
+    const second = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 110), second.resident_live_bytes);
+
+    // A run that no measurement followed may have released buffers unseen.
+    workspace.leave(second);
+    const third = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), third.resident_live_bytes);
+
+    // Runs that overlap do not say which of them the buffers served.
+    const fourth = workspace.enter(run);
+    workspace.record(.{ .kv_bytes = 180, .scratch_bytes = 30 });
+    workspace.leave(third);
+    workspace.record(.{ .kv_bytes = 180, .scratch_bytes = 30 });
+    workspace.leave(fourth);
+    const fifth = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), fifth.resident_live_bytes);
+    workspace.record(.{ .kv_bytes = 180, .scratch_bytes = 30 });
+    workspace.leave(fifth);
+    const sixth = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 120), sixth.resident_live_bytes);
+
+    // Released planes take their history with them.
+    workspace.record(.{ .kv_bytes = 40, .scratch_bytes = 30 });
+    workspace.leave(sixth);
+    const seventh = workspace.enter(.{ .backend_kv_bytes = 200, .backend_scratch_bytes = 20 });
+    try std.testing.expectEqual(@as(usize, 20), seventh.resident_live_bytes);
+    workspace.cancel();
+    try std.testing.expectEqual(@as(usize, 0), workspace.active);
+}
 
 /// The exact transient constraint that rejected an admission. Callers that can
 /// reclaim resident resources use this to choose a victim that can actually
@@ -1440,8 +1668,11 @@ pub const AdmissionLease = struct {
             try controller.retainExternalLease(self.external_lease, retained);
         const wake: AdmissionController.LiveWake = if (std.meta.eql(released, AdmissionAmounts{})) .immediate else .with_policy_refund;
         if (self.live_reserved_bytes != 0) {
-            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, retained_live_bytes, wake);
-            self.live_settled_bytes = retained_live_bytes;
+            // A lease admitted with resident credit reserved fewer live bytes
+            // than its amounts; it can settle at most what it reserved.
+            const settled = @min(retained_live_bytes, self.live_reserved_bytes);
+            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, settled, wake);
+            self.live_settled_bytes = settled;
         } else if (retained_live_bytes < self.live_settled_bytes) {
             controller.refundLiveCapacity(0, self.live_settled_epoch, self.live_settled_bytes - retained_live_bytes, wake);
             self.live_settled_bytes = retained_live_bytes;
@@ -2070,7 +2301,7 @@ pub const AdmissionController = struct {
             // accounted against the backend budget and must not also be charged to
             // Linux MemAvailable, or a valid device-resident model is rejected merely
             // because its VRAM footprint exceeds free host RAM.
-            const live_host_incremental = liveHostBytes(amounts) catch {
+            const live_host_incremental = liveHostBytesBeyondResident(amounts, plan.resident_live_bytes) catch {
                 self.release(amounts_by_backend, amounts, external_lease);
                 return error.ResourceLimitExceeded;
             };
@@ -2568,6 +2799,18 @@ pub fn liveHostBytes(amounts: AdmissionAmounts) !usize {
     );
 }
 
+/// The live bytes an admission still has to take from the host: backend bytes
+/// the process already holds are in the availability sample, not ahead of it.
+fn liveHostBytesBeyondResident(amounts: AdmissionAmounts, resident_backend_bytes: usize) !usize {
+    const host = try amounts.hostTotalBytesChecked();
+    if (builtin.os.tag != .macos) return host;
+    return std.math.add(
+        usize,
+        host,
+        (try amounts.backendTotalBytesChecked()) -| resident_backend_bytes,
+    );
+}
+
 /// Preserve the release default on large hosts while guaranteeing that a
 /// container or smaller machine can use at least half of its effective memory.
 /// A fixed multi-GiB floor cannot be applied after cgroup constraints: when the
@@ -2597,7 +2840,12 @@ fn macosLiveAdmissionGrace(total_bytes: usize) usize {
 /// bounded remainder a second time. macOS supplies a system pressure
 /// percentage, with raw Mach page queues as a conservative fallback, and uses
 /// a smaller bounded grace window because its availability sample omits some
-/// reclaimable memory.
+/// reclaimable memory. When the macOS sample carries this process's footprint,
+/// the node headroom is the share of memory kept for the system and other
+/// processes: what they already occupy counts toward it, and the sample keeps
+/// back only its unused part (at least the grace window). Without the
+/// footprint every sample keeps the full node headroom back, which on a
+/// 36 GiB Mac refused a 21 GB load with 24 to 30 GB available.
 fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
     const available = info.available_bytes orelse return 0;
     if (info.live_admission_policy == .explicit_process_envelope)
@@ -2609,7 +2857,11 @@ fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
             @min(available, @max(mib(512), available / 2)),
         ),
         .macos_memory_pressure, .macos_reclaimable_pages => blk: {
-            const normal_capacity = available -| node_headroom;
+            const kept = if (info.process_footprint_bytes) |own| kept: {
+                const others = info.total_bytes -| available -| own;
+                break :kept @max(node_headroom -| others, macosLiveAdmissionGrace(info.total_bytes));
+            } else node_headroom;
+            const normal_capacity = available -| kept;
             const emergency_reserve = @min(
                 available,
                 @max(mib(512), available / 4),
@@ -2622,6 +2874,14 @@ fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
             break :blk available -| capacity;
         },
     };
+}
+
+/// The bytes one more live admission may take from this availability sample:
+/// what `checkLiveHostMemoryWithInfo` admits, for callers that choose between
+/// envelopes before they ask. Null when the host reports no availability.
+pub fn liveHostAdmissionCapacity(info: SystemMemoryInfo) ?usize {
+    const available = info.available_bytes orelse return null;
+    return available -| liveHostAdmissionReserve(info);
 }
 
 fn checkLiveHostMemoryWithInfo(info: SystemMemoryInfo, incremental_bytes: usize) !void {
@@ -2646,6 +2906,20 @@ pub fn withAutomaticScratchFloor(limits: Limits, explicit_scratch_limit: usize, 
         result.scratch_limit_bytes = @max(result.scratch_limit_bytes, required);
     }
     return result;
+}
+
+test "live admission capacity is exactly what the live check admits" {
+    // A 36 GiB Mac at 69 and 70 percent of memory free: the node headroom
+    // leaves just under and just over a 16 GiB envelope.
+    const total: usize = 38_654_705_664;
+    const tight: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = 26_671_746_908, .availability_basis = .macos_memory_pressure };
+    const roomy: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = total / 100 * 70, .availability_basis = .macos_memory_pressure };
+    try std.testing.expectEqual(@as(usize, 17_008_070_492), liveHostAdmissionCapacity(tight).?);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, checkLiveHostMemoryWithInfo(tight, gib(16)));
+    try checkLiveHostMemoryWithInfo(tight, liveHostAdmissionCapacity(tight).?);
+    try std.testing.expect(liveHostAdmissionCapacity(roomy).? >= gib(16));
+    try checkLiveHostMemoryWithInfo(roomy, gib(16));
+    try std.testing.expect(liveHostAdmissionCapacity(.{ .total_bytes = total }) == null);
 }
 
 test "model scratch floors preserve explicit caps and physical memory envelopes" {
@@ -2733,6 +3007,50 @@ pub fn clampUnifiedDeviceLimits(limits: Limits, shared_bytes: usize) Limits {
     out.kv_limit_bytes = intersectAdmissionLimit(out.kv_limit_bytes, out.combined_limit_bytes);
     out.scratch_limit_bytes = intersectAdmissionLimit(out.scratch_limit_bytes, out.combined_limit_bytes);
     return out;
+}
+
+/// On an integrated device (a GB10) the KV planes of a long context share the
+/// one pool with the weights, as on Apple silicon: the derived KV cap follows
+/// the pool, a quarter of the combined limit, and never loosens past it.
+/// Transient request state follows the same rule as Metal's scratch cap: a
+/// category cap of a quarter of the pool, not a reservation; the combined
+/// ledger and the live checks still bound the sum. Operator overrides apply
+/// after this and stay final.
+pub fn unifiedPoolLimits(limits: Limits) Limits {
+    var out = limits;
+    out.kv_limit_bytes = @min(@max(out.kv_limit_bytes, out.combined_limit_bytes / 4), out.combined_limit_bytes);
+    out.scratch_limit_bytes = @min(@max(out.scratch_limit_bytes, out.combined_limit_bytes / 4), out.combined_limit_bytes);
+    return out;
+}
+
+test "the KV cap of an integrated CUDA device follows the pool" {
+    // A GB10: 128 GB of one pool, about 98 GiB admitted after headroom.
+    const discrete = discreteDeviceLimitsForCapacity(gib(98), gib(121));
+    try std.testing.expectEqual(gib(3), discrete.kv_limit_bytes);
+    const unified = unifiedPoolLimits(clampUnifiedDeviceLimits(discrete, gib(98)));
+    try std.testing.expectEqual(gib(98) / 4, unified.kv_limit_bytes);
+    // Inkling 2 Mini's planes at 132,632 prompt tokens (4,525,293,568 bytes)
+    // fit where the 3 GiB ceiling refused them.
+    try std.testing.expect(4_525_293_568 < unified.kv_limit_bytes);
+    // A small pool keeps the larger derived cap and never exceeds the pool.
+    const small = unifiedPoolLimits(.{ .combined_limit_bytes = gib(2), .kv_limit_bytes = mib(768) });
+    try std.testing.expectEqual(mib(768), small.kv_limit_bytes);
+    const tiny = unifiedPoolLimits(.{ .combined_limit_bytes = mib(512), .kv_limit_bytes = gib(3) });
+    try std.testing.expectEqual(mib(512), tiny.kv_limit_bytes);
+}
+
+test "the scratch cap of an integrated CUDA device follows the pool" {
+    const discrete = discreteDeviceLimitsForCapacity(gib(98), gib(121));
+    try std.testing.expectEqual(gib(2), discrete.scratch_limit_bytes);
+    const unified = unifiedPoolLimits(clampUnifiedDeviceLimits(discrete, gib(98)));
+    try std.testing.expectEqual(gib(98) / 4, unified.scratch_limit_bytes);
+    // DiffusionGemma's resident request at 3,480 prompt tokens asked for
+    // 5.9 GB of scratch against the 2 GiB discrete ceiling.
+    try std.testing.expect(@as(usize, 5_900_000_000) < unified.scratch_limit_bytes);
+    const small = unifiedPoolLimits(.{ .combined_limit_bytes = gib(2), .scratch_limit_bytes = mib(768) });
+    try std.testing.expectEqual(mib(768), small.scratch_limit_bytes);
+    const tiny = unifiedPoolLimits(.{ .combined_limit_bytes = mib(512), .scratch_limit_bytes = gib(2) });
+    try std.testing.expectEqual(mib(512), tiny.scratch_limit_bytes);
 }
 
 test "discrete device budgets retain a shared envelope for integrated CUDA" {
@@ -3069,12 +3387,21 @@ fn deriveLimitsForBackend(backend: BackendClass, info: SystemMemoryInfo) Limits 
                     combined,
                 ),
                 .combined_limit_bytes = combined,
+                // On unified memory the planes of a long context share the
+                // one pool with the weights, so the cap follows the pool; a
+                // discrete device keeps its fixed ceiling.
                 .kv_limit_bytes = @min(
-                    clampBytes(combined / 4, mib(768), gib(3)),
+                    if (builtin.os.tag == .macos) @max(combined / 4, mib(768)) else clampBytes(combined / 4, mib(768), gib(3)),
                     combined,
                 ),
+                // The same holds for transient encoder and decoder state: a
+                // page at the vision row cap, a text group at an embedder's
+                // token limit and a body window at an extractor's word limit
+                // each need more than 2 GiB of it. This is a category cap, not
+                // an upfront reservation; the combined ledger and the live
+                // checks still bound the sum.
                 .scratch_limit_bytes = @min(
-                    clampBytes(combined / 8, mib(384), gib(2)),
+                    if (builtin.os.tag == .macos) @max(combined / 4, mib(384)) else clampBytes(combined / 8, mib(384), gib(2)),
                     combined,
                 ),
             };
@@ -3127,6 +3454,10 @@ fn probeSystemMemoryInfoMacos() ?SystemMemoryInfo {
             .macos_memory_pressure
         else
             .macos_reclaimable_pages,
+        .process_footprint_bytes = blk: {
+            const footprint = platform.process_memory.pressureSnapshot().footprint_bytes;
+            break :blk if (footprint == 0) null else @intCast(footprint);
+        },
     };
 }
 
@@ -3817,10 +4148,16 @@ fn geometricTokenCapacityChecked(tokens: usize) !usize {
     return alignForwardChecked(try std.math.add(usize, aligned, growth), 16);
 }
 
-fn generationMaxInflightTokens(prefill_chunk_size: usize) usize {
-    // Generation accepts speculative_k through 16 and writes the proposal
-    // rows plus the verification row into the same live KV span.
-    return @max(@max(prefill_chunk_size, 1), 17);
+/// Rows a sliding layer's ring keeps past its window for writes ahead of
+/// the committed tokens: a speculative round verifies up to
+/// `generation_max_speculative_rows` rows past them, and a pipelined round
+/// in flight behind a round that kept fewer than predicted writes up to as
+/// many again (its rows land past the committed tokens, so they must not
+/// reach a ring slot a live row still holds).
+pub const generation_inflight_rows: usize = 2 * generation_max_speculative_rows;
+
+pub fn generationMaxInflightTokens(prefill_chunk_size: usize) usize {
+    return @max(@max(prefill_chunk_size, 1), generation_inflight_rows);
 }
 
 pub const GenerationKvCapacityPolicy = enum {
@@ -3835,7 +4172,7 @@ fn recurrentStateProduct(values: []const usize) EstimateError!usize {
 /// Persistent CUDA recurrent histories are page-owned, not shared decoder
 /// workspace. Serial generation and reader cohorts use this same envelope.
 pub fn gptRecurrentBackendStateBytes(backend: kv_pool.BackendKind, config: gpt_mod.Config) EstimateError!usize {
-    if (backend != .cuda or !config.qwen35_device_only_state or !config.isQwen35()) return 0;
+    if (backend != .cuda or !config.recurrent_device_only_state or !config.isQwen35()) return 0;
     const key_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_key_heads, config.qwen35_linear_key_head_dim });
     const value_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_value_heads, config.qwen35_linear_value_head_dim });
     const conv_dim = std.math.add(usize, try recurrentStateProduct(&.{ key_dim, 2 }), value_dim) catch return error.ResourceLimitExceeded;
@@ -3878,6 +4215,25 @@ pub fn estimateGptGenerationForKvPolicy(
     prefill_chunk_size: usize,
     kv_capacity_policy: GenerationKvCapacityPolicy,
 ) EstimateError!Estimate {
+    return estimateGptGenerationWithVerification(backend, kv_dtype, config, prompt_tokens, max_tokens, prefill_chunk_size, kv_capacity_policy, .{});
+}
+
+pub const VerificationWorkspace = struct {
+    /// Pending token plus the longest draft eligible for a single forward.
+    rows: usize = 1,
+    host_bytes: usize = 0,
+};
+
+fn estimateGptGenerationWithVerification(
+    backend: kv_pool.BackendKind,
+    kv_dtype: kv_pool.KvDType,
+    config: gpt_mod.Config,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    prefill_chunk_size: usize,
+    kv_capacity_policy: GenerationKvCapacityPolicy,
+    verification: VerificationWorkspace,
+) EstimateError!Estimate {
     if (config.num_hidden_layers == 0 or
         config.hidden_size == 0 or
         config.num_attention_heads == 0 or
@@ -3906,11 +4262,46 @@ pub fn estimateGptGenerationForKvPolicy(
     if (pool_kv_heads == 0 or pool_head_dim == 0) return error.InvalidModelConfig;
     const kv_pair_bytes = kv_dtype.bytesForTokenPairChecked(pool_kv_heads, pool_head_dim) catch
         return error.ResourceLimitExceeded;
+    // CUDA device rows have each layer's own width, a global layer is
+    // reserved once at the request's page-aligned length, and a sliding layer
+    // keeps the rows `deviceWindowStoreTokens` gives.
+    const window_cuda_kv = kv_capacity_policy == .split_swa_ring and
+        backend == .cuda and kv_dtype == .f16 and
+        config.supportsSplitSwaGlobalKvRing();
     var kv_bytes: usize = 0;
     for (0..@as(usize, @intCast(config.num_hidden_layers))) |layer| {
         if (config.layerSharesKv(layer)) continue;
         if (config.usesCompactQwen35Kv() and config.layerUsesQwen35LinearAttention(layer)) continue;
+        if (window_cuda_kv) {
+            const layer_pair_bytes = kv_dtype.bytesForTokenPairChecked(config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer)) catch
+                return error.ResourceLimitExceeded;
+            // The storage decides by the request's own last token, at most
+            // a page below this aligned length: budget the history a page
+            // past the boundary so the estimate is never the smaller.
+            const layer_tokens = if (config.layerUsesSlidingAttention(layer) and
+                !(storage_runtime.deviceWindowKeepsHistory(config.sliding_window, page_aligned_tokens -| generation_kv_page_size_tokens) catch
+                    return error.ResourceLimitExceeded))
+                storage_runtime.deviceWindowStoreTokens(config.sliding_window, generationMaxInflightTokens(prefill_chunk_size), page_aligned_tokens) catch
+                    return error.ResourceLimitExceeded
+            else
+                page_aligned_tokens;
+            kv_bytes = std.math.add(usize, kv_bytes, std.math.mul(usize, layer_tokens, layer_pair_bytes) catch return error.ResourceLimitExceeded) catch
+                return error.ResourceLimitExceeded;
+            continue;
+        }
         var layer_capacity_tokens = if (backend == .metal) metal_capacity_tokens else page_aligned_tokens;
+        var layer_pair_bytes = kv_pair_bytes;
+        // The split route's slots are sized a layer at a time: each holds its
+        // own heads and head width, a local layer the ring and a global one
+        // the history. The F16 planes of a global layer are sized once for
+        // the count the request is known to reach.
+        if (split_gemma_kv) {
+            layer_pair_bytes = kv_dtype.bytesForTokenPairChecked(config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer)) catch
+                return error.ResourceLimitExceeded;
+            if (kv_dtype == .f16 and !config.layerUsesSlidingAttention(layer))
+                layer_capacity_tokens = storage_runtime.sizedOnceKvTokenCapacity(prompt_tokens, max_tokens, generation_kv_page_size_tokens) catch
+                    return error.ResourceLimitExceeded;
+        }
         if (split_gemma_kv and config.layerUsesSlidingAttention(layer)) {
             const ring_pages = storage_runtime.swaRingPageCount(
                 generation_kv_page_size_tokens,
@@ -3922,13 +4313,15 @@ pub fn estimateGptGenerationForKvPolicy(
                 return error.ResourceLimitExceeded;
             layer_capacity_tokens = ring_tokens;
         }
-        const layer_bytes = std.math.mul(usize, layer_capacity_tokens, kv_pair_bytes) catch
+        const layer_bytes = std.math.mul(usize, layer_capacity_tokens, layer_pair_bytes) catch
             return error.ResourceLimitExceeded;
         kv_bytes = std.math.add(usize, kv_bytes, layer_bytes) catch
             return error.ResourceLimitExceeded;
     }
 
-    const scratch_rows = @min(@max(prompt_tokens, 1), @max(prefill_chunk_size, 1));
+    // Chunk downshifts only shrink prefill. Verification still runs at its full width.
+    const prefill_rows = @min(@max(prompt_tokens, 1), @max(prefill_chunk_size, 1));
+    const scratch_rows = @max(prefill_rows, verification.rows);
     const hidden = @as(usize, @intCast(config.hidden_size));
     const heads = @as(usize, @intCast(config.num_attention_heads));
     const head_dim = @as(usize, try estimateMaxHeadDim(config));
@@ -3939,7 +4332,7 @@ pub fn estimateGptGenerationForKvPolicy(
         return error.ResourceLimitExceeded;
     const attn_scratch = checkedProduct(&.{ scratch_rows, @max(attention_width, hidden), 4, @sizeOf(f32) }) catch
         return error.ResourceLimitExceeded;
-    const logits_scratch = std.math.mul(usize, vocab, @sizeOf(f32)) catch
+    const logits_scratch = checkedProduct(&.{ vocab, @max(1, verification.rows), @sizeOf(f32) }) catch
         return error.ResourceLimitExceeded;
     const activation_scratch = std.math.add(usize, hidden_scratch, attn_scratch) catch
         return error.ResourceLimitExceeded;
@@ -3991,7 +4384,11 @@ pub fn estimateGptGenerationForKvPolicy(
     // publication and one generated burst; they never prepare simultaneously.
     const owner_spill_bytes = @import("../kv/writable_blocks.zig").spillHostBytes(total_tokens, @max(prompt_tokens, max_tokens), replay_capacity, generation_kv_page_size_tokens, false) catch return error.ResourceLimitExceeded;
     const paired_spill_bytes = std.math.mul(usize, 2, owner_spill_bytes) catch return error.ResourceLimitExceeded;
-    const host_metadata_bytes = std.math.add(usize, view_metadata_bytes, paired_spill_bytes) catch return error.ResourceLimitExceeded;
+    const kv_metadata = std.math.add(usize, view_metadata_bytes, paired_spill_bytes) catch return error.ResourceLimitExceeded;
+    // A declined CUDA reduction exports the full logits while the tensor is live.
+    const exported_logits = if (backend == .cuda and verification.rows > 1) logits_scratch else 0;
+    const verification_host = std.math.add(usize, verification.host_bytes, exported_logits) catch return error.ResourceLimitExceeded;
+    const host_metadata_bytes = std.math.add(usize, kv_metadata, verification_host) catch return error.ResourceLimitExceeded;
 
     return .{
         .host_metadata_bytes = host_metadata_bytes,
@@ -4011,6 +4408,7 @@ pub fn estimateGptGenerationForKvPolicy(
 }
 
 pub const GptGenerationBudgetComponent = struct {
+    verification: VerificationWorkspace = .{},
     backend: kv_pool.BackendKind,
     kv_dtype: kv_pool.KvDType,
     config: gpt_mod.Config,
@@ -4047,7 +4445,7 @@ pub const GptGenerationBudgetComponent = struct {
     }
 
     pub fn estimate(self: @This(), prompt_tokens: usize, max_tokens: usize, chunk: usize) !Estimate {
-        var result = try estimateGptGenerationForKvPolicy(self.backend, self.kv_dtype, self.config, prompt_tokens, max_tokens, chunk, self.kv_capacity_policy);
+        var result = try estimateGptGenerationWithVerification(self.backend, self.kv_dtype, self.config, prompt_tokens, max_tokens, chunk, self.kv_capacity_policy, self.verification);
         if (self.backend == .native and self.backend_owns_kv) result.kv_bytes = 0;
         if (self.prompt_input_copies != 0 or self.host_prompt_input_copies != 0) {
             const input_bytes = checkedProduct(&.{ prompt_tokens, self.config.hidden_size, @sizeOf(f32) }) catch return error.ResourceLimitExceeded;
@@ -4727,6 +5125,29 @@ test "macOS live admission does not double reserve stable node headroom" {
     _ = try controller.tryReserveLiveCapacityWithInfo(mib(256), info);
     try std.testing.expectEqual(mib(1152), controller.live_capacity_bytes);
     controller.releaseLiveReservation(mib(256));
+}
+
+test "macOS live admission counts memory other processes occupy toward the node headroom" {
+    // A 36 GiB Mac with 24 GB available before a 21 GB load: others occupy
+    // more than the 9 GiB node headroom, so only the grace window stays back.
+    const total = gib(36);
+    const before_load: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = 24_000_000_000, .availability_basis = .macos_memory_pressure, .process_footprint_bytes = mib(300) };
+    try std.testing.expectEqual(macosLiveAdmissionGrace(total), liveHostAdmissionReserve(before_load));
+    try checkLiveHostMemoryWithInfo(before_load, 21_000_000_000);
+    // Without the footprint the full headroom stays back and the load is refused.
+    var unmeasured = before_load;
+    unmeasured.process_footprint_bytes = null;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, checkLiveHostMemoryWithInfo(unmeasured, 21_000_000_000));
+    // Others occupying 4 GiB leave 5 GiB of the headroom unused: that stays back.
+    const quiet: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = gib(31), .availability_basis = .macos_memory_pressure, .process_footprint_bytes = gib(1) };
+    try std.testing.expectEqual(gib(5), liveHostAdmissionReserve(quiet));
+    // This process holding most of the memory does not count as others: the
+    // headroom the others have not used stays back.
+    const loaded: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = gib(8), .availability_basis = .macos_memory_pressure, .process_footprint_bytes = gib(22) };
+    try std.testing.expectEqual(gib(3), liveHostAdmissionReserve(loaded));
+    // Scarcity keeps the emergency reserve.
+    const scarce: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = mib(640), .availability_basis = .macos_reclaimable_pages, .process_footprint_bytes = gib(20) };
+    try std.testing.expectEqual(mib(512), liveHostAdmissionReserve(scarce));
 }
 
 test "macOS live admission bounds grace capacity for large loads" {
@@ -5542,9 +5963,9 @@ test "generation token alignment saturates instead of wrapping below the request
     try std.testing.expectEqual(std.math.maxInt(usize), geometricTokenCapacity(std.math.maxInt(usize)));
 }
 
-test "generation ring estimate covers the maximum speculative verification span" {
-    try std.testing.expectEqual(@as(usize, 17), generationMaxInflightTokens(1));
-    try std.testing.expectEqual(@as(usize, 17), generationMaxInflightTokens(16));
+test "generation ring estimate covers two speculative verification spans in flight" {
+    try std.testing.expectEqual(@as(usize, 34), generationMaxInflightTokens(1));
+    try std.testing.expectEqual(@as(usize, 34), generationMaxInflightTokens(16));
     try std.testing.expectEqual(@as(usize, 128), generationMaxInflightTokens(128));
 }
 
@@ -5582,9 +6003,10 @@ test "gpt generation estimate keeps mixed Gemma global history" {
         512,
         .split_swa_ring,
     );
-    // Four global donor layers retain geometric full history. The other 20
-    // donor layers use the 1,040-token ring actually allocated at runtime.
-    try std.testing.expectEqual(@as(usize, 137_101_312), ring_estimate.kv_bytes);
+    // Four global donor layers hold 2 x 512 rows in planes sized once for
+    // the 2,100 known tokens (2,144 with the two pages of slack). The other
+    // 20 donor layers hold 2 x 256 rows in the 1,040-token ring.
+    try std.testing.expectEqual(@as(usize, 4 * 2_144 * 4_096 + 20 * 1_040 * 2_048), ring_estimate.kv_bytes);
     try std.testing.expect(ring_estimate.kv_bytes < estimate.kv_bytes);
 
     const long_full = try estimateGptGeneration(.metal, .f16, cfg, 65_536, 300, 256);
@@ -5626,9 +6048,130 @@ test "gpt generation estimate covers a sliding ring larger than global growth" {
         16,
         .split_swa_ring,
     );
-    // Local ring: 34 pages = 544 tokens. Global growth: 32 -> 48 tokens. Both
-    // layers use the packed pool's maximum 2 x 512 row geometry.
-    try std.testing.expectEqual(@as(usize, 2_424_832), estimate.kv_bytes);
+    // Local ring: 34 pages = 544 tokens of 2 x 256 rows. Global: the known
+    // tokens plus generationMaxInflightTokens' 34-row margin (two verify spans
+    // in flight) take 72 rows of 2 x 512 with the slack.
+    try std.testing.expectEqual(@as(usize, 544 * 2_048 + 72 * 4_096), estimate.kv_bytes);
+}
+
+test "a routed-expert Gemma request at its context limit is charged a layer at a time" {
+    const cfg = gpt_mod.Config{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 2816,
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .num_global_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .vocab_size = 262_144,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .max_position_embeddings = 262_144,
+        .position_encoding = .rope,
+    };
+    try std.testing.expect(cfg.supportsSplitSwaGlobalKvRing());
+    const ring = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 262_080, 64, 896, .split_swa_ring);
+    // Five global layers of 2 x 512 rows over the history and its two pages
+    // of slack; 25 local layers of 8 x 256 rows in a 121-page ring (the
+    // 1,024-token window and one 896-row chunk in flight).
+    try std.testing.expectEqual(@as(usize, 5 * 262_176 * 4_096 + 25 * 1_936 * 8_192), ring.kv_bytes);
+    // Charged at the widest pair for every layer with growth by halves, the
+    // same request is 30 x 393,216 x 16,384 bytes and 4,300 tokens pass 3 GiB.
+    const full = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 262_080, 64, 896, .full_history);
+    try std.testing.expectEqual(@as(usize, 30 * 393_216 * 16_384), full.kv_bytes);
+    const refused = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 64, 896, .full_history);
+    try std.testing.expect(refused.kv_bytes > gib(3));
+    const served = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 64, 896, .split_swa_ring);
+    try std.testing.expectEqual(@as(usize, 5 * 4_400 * 4_096 + 25 * 1_936 * 8_192), served.kv_bytes);
+    // A format whose planes are not sized once keeps growth by halves.
+    const int4 = try estimateGptGenerationForKvPolicy(.metal, .int4, cfg, 4_300, 64, 896, .split_swa_ring);
+    const f16_grown = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 4_000, 896, .split_swa_ring);
+    try std.testing.expect(int4.kv_bytes != 0 and f16_grown.kv_bytes > served.kv_bytes);
+    // CUDA has no ring: a request this short keeps every row it writes, each
+    // layer at its own geometry at the request's page-aligned length (4,364
+    // tokens are 4,368 rows), and full history is the pool's widest row.
+    const cuda_ring = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .split_swa_ring);
+    const cuda_full = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .full_history);
+    try std.testing.expectEqual(@as(usize, 5 * 4_368 * 4_096 + 25 * 4_368 * 8_192), cuda_ring.kv_bytes);
+    try std.testing.expectEqual(@as(usize, 30 * 4_368 * 16_384), cuda_full.kv_bytes);
+}
+
+test "the KV cap on unified memory follows the pool" {
+    const small = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(8), .available_bytes = gib(8) });
+    const host = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(36), .available_bytes = gib(36) });
+    const large = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(128), .available_bytes = gib(128) });
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(gib(1), small.kv_limit_bytes);
+        try std.testing.expectEqual(gib(27) / 4, host.kv_limit_bytes);
+        try std.testing.expectEqual(gib(104) / 4, large.kv_limit_bytes);
+        // 262,144 tokens of the routed-expert layout fit beside the 512 MiB a
+        // loaded model already holds.
+        try std.testing.expect(@as(usize, 5 * 262_176 * 4_096 + 25 * 1_936 * 8_192) + mib(512) < host.kv_limit_bytes);
+    } else {
+        try std.testing.expectEqual(gib(3), host.kv_limit_bytes);
+        try std.testing.expectEqual(gib(3), large.kv_limit_bytes);
+    }
+    try std.testing.expect(small.kv_limit_bytes <= small.combined_limit_bytes);
+}
+
+test "the scratch cap on unified memory follows the pool" {
+    const small = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(8), .available_bytes = gib(8) });
+    const host = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(36), .available_bytes = gib(36) });
+    const large = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(128), .available_bytes = gib(128) });
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(small.combined_limit_bytes / 4, small.scratch_limit_bytes);
+        try std.testing.expectEqual(gib(27) / 4, host.scratch_limit_bytes);
+        try std.testing.expectEqual(gib(104) / 4, large.scratch_limit_bytes);
+        // A page at the 4,096 vision row cap asked for 2,263,277,044 bytes
+        // and an extraction window of 4,096 body words for more than the
+        // 2,424,000,000 its predecessor still held.
+        try std.testing.expect(@as(usize, 2_263_277_044) < host.scratch_limit_bytes);
+        try std.testing.expect(@as(usize, 2 * 2_424_000_000) < host.scratch_limit_bytes);
+    } else {
+        // Elsewhere the combined limit tops out at 12 GiB and scratch keeps
+        // an eighth of it.
+        try std.testing.expectEqual(gib(12) / 8, host.scratch_limit_bytes);
+        try std.testing.expectEqual(gib(12) / 8, large.scratch_limit_bytes);
+    }
+    try std.testing.expect(small.scratch_limit_bytes >= mib(384));
+    try std.testing.expect(small.scratch_limit_bytes <= small.combined_limit_bytes);
+}
+
+test "a CUDA window estimate budgets each layer's own rows and fits a 262,144-token request in 8 GiB" {
+    const cfg = gpt_mod.Config{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 2816,
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .num_global_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .vocab_size = 1,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .position_encoding = .rope,
+    };
+    // Full history at the packed pool's widest row: 30 x 16,384 B a token.
+    const full = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 262_080, 64, 2048, .full_history);
+    try std.testing.expectEqual(@as(usize, 30 * 16_384 * 262_144), full.kv_bytes);
+    try std.testing.expect(full.kv_bytes > gib(8));
+    // Five global layers of 2 x 512 for the whole request, and 25 sliding
+    // layers of 8 x 256 for a 1,024-token window, one 2,048-row write and
+    // 1,024 rows of decode headroom.
+    const windowed = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 262_080, 64, 2048, .split_swa_ring);
+    try std.testing.expectEqual(@as(usize, 5 * 4096 * 262_144 + 25 * 8192 * (1040 + 2048 + 1024)), windowed.kv_bytes);
+    try std.testing.expect(windowed.kv_bytes < gib(8));
+    // A request shorter than the store keeps every row it writes.
+    const short = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 31, 64, 2048, .split_swa_ring);
+    try std.testing.expectEqual(@as(usize, (5 * 4096 + 25 * 8192) * 96), short.kv_bytes);
+    // The policy is CUDA's F16 device layout only.
+    const int8 = try estimateGptGenerationForKvPolicy(.cuda, .int8, cfg, 262_080, 64, 2048, .split_swa_ring);
+    const int8_full = try estimateGptGenerationForKvPolicy(.cuda, .int8, cfg, 262_080, 64, 2048, .full_history);
+    try std.testing.expectEqual(int8_full.kv_bytes, int8.kv_bytes);
 }
 
 test "generation budget downshifts target and draft together" {
@@ -6001,7 +6544,7 @@ test "physical memory clamping bounds unspecified unlimited domains" {
 test "LightOnOCR3 automatic CUDA recurrent state has serial admission and rollback" {
     var cfg = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../../models/testdata/lightonocr3/config-4b.json"));
     const host_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
-    cfg.qwen35_device_only_state = true;
+    cfg.recurrent_device_only_state = true;
     const device_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
     const retained = try gptRecurrentBackendStateBytes(.cuda, cfg);
     try std.testing.expect(retained > 0);
@@ -6246,7 +6789,7 @@ test "admission partition external promotion unwinds every allocation failure" {
             try std.testing.expectEqual(@as(usize, 80), controller.snapshot().host_scratch_bytes);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "external partition metadata uses stable controller allocator and raw controllers preserve requested OOM" {

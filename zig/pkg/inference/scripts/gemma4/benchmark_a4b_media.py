@@ -68,9 +68,15 @@ LONG_VIDEO_CUDA_ENV = {
     "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
     "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0",
     "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
-    "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
     "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
 }
+
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
 
 
 def token_digest(ids):
@@ -302,11 +308,12 @@ def verify_long_video_input(args, env):
     cmd = command(args, "antfly", "video", 1, prefix.with_suffix(".json"))
     log = prefix.with_suffix(".log")
     with log.open("w") as target:
+        cmd, stage_env = a4b_env.split(cmd, {**env, "ANTFLY_GEN_STAGE_DEBUG": "1"})
         subprocess.run(
             cmd,
             stdout=target,
             stderr=subprocess.STDOUT,
-            env={**env, "ANTFLY_GEN_STAGE_DEBUG": "1"},
+            env=stage_env,
             check=True,
         )
     trace = log.read_text()
@@ -341,6 +348,7 @@ def run_visible(cmd, logfile, diagnostic, env, kind):
     ):
         files = [out, err]
         start = time.monotonic_ns()
+        cmd, env = a4b_env.split(cmd, env)
         with subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0
         ) as proc:
@@ -647,6 +655,7 @@ def main():
                         else:
                             with logfile.open("w") as out, diagnostic.open("w") as err:
                                 start = time.monotonic()
+                                cmd, process_env = a4b_env.split(cmd, process_env)
                                 run = subprocess.run(
                                     cmd,
                                     stdout=out,

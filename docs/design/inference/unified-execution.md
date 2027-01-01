@@ -38,7 +38,7 @@ audit](#issue-closure-audit) records earlier partial implementations.
 | Requirement | Production owner and evidence | Limit of the claim |
 | --- | --- | --- |
 | Authoritative storage | The [physical frame](../../../zig/pkg/inference/src/execution/physical_buffers.zig) binds outputs, transfers and workspace. [Device coverage](../../../zig/pkg/inference/src/execution/device_owned_coverage.zig) checks the actual backend, representation, live operands, output publication and workspace. Physical tests hold an output across reuse and reject foreign or unfunded storage. | Opaque MPS scratch stays in compatibility admission. A stateful Metal callback owns its K/V pages and cursor even when the frame supplies the final output range. |
-| Stable CUDA capture | The [bounded decoder](../../../zig/pkg/inference/src/ops/cuda/bounded_decode_graph.zig) and [audio plan](../../../zig/pkg/inference/src/ops/cuda/audio_execution_plan.zig) retain banks through replay. Released T5-small replayed prefixes 1, 8, 32 and 64. Grouped EG2 audio matched eager execution on changed inputs with F32 and source BF16 weights. | A dynamic recording without a declared recipe retains address learning and invalidation. An ordinary scratch address without a stable lease cannot publish a reusable graph. |
+| Stable CUDA capture | The [audio plan](../../../zig/pkg/inference/src/ops/cuda/audio_execution_plan.zig) retain banks through replay. Released T5-small replayed prefixes 1, 8, 32 and 64. Grouped EG2 audio matched eager execution on changed inputs with F32 and source BF16 weights. | A dynamic recording without a declared recipe retains address learning and invalidation. An ordinary scratch address without a stable lease cannot publish a reusable graph. |
 | Runtime state | [Decoder storage](../../../zig/pkg/inference/src/execution/decoder_storage.zig) sets request replay capacity. [Decoder prefill](../../../zig/pkg/inference/src/execution/decoder_prefill.zig) chooses physical chunk geometry. Tests cancel after prefix attachment and retain actual K/V across cache eviction. | A provider that mutates cache pages keeps the mutation and publication authority. |
 | Resident handoffs | [Stage transfer](../../../zig/pkg/inference/src/execution/stage_transfer.zig) chooses peer, upload, download or staged transfer from both providers' capabilities. [Encoder/decoder execution](../../../zig/pkg/inference/src/execution/encoder_decoder_runtime.zig) publishes a requested row or token. T5 gathers all 24 self/cross slots after encoder retirement. | A host-only encoder or decoder ABI requires a host boundary. Explicit final embedding vectors, scores and tokens remain public outputs. |
 | Task orchestration | [Decoder work](../../../zig/pkg/inference/src/execution/decoder_work.zig) and [seq2seq execution](../../../zig/pkg/inference/src/execution/seq2seq_runtime.zig) own submitted work and cache advancement. Tasks supply token, grammar, sampling, stopping and publication semantics. The released fixtures exercise those owners through HTTP. | Capability declines happen before submission. An error after state mutation propagates to the caller. |
@@ -135,11 +135,13 @@ and qualified geometry selectors live in `backends/structured_encoder_cuda.zig`.
 The reusable CUDA operation bindings are `resident_structured.zig`; numerical
 programs, deterministic profiles and F32/BF16 gates remain unchanged.
 
-LightOnOCR and Qwen hybrid execution use operation-named retained native owners:
-`bounded_decode_graph.zig`, `recurrent_prefill.zig`,
-`paged_prefill_attention.zig` and `recurrent_device_policy.zig`. These own their
-existing graph/SDK/storage lifetimes and admitted schedules. Historical device
-exports, optional-library ABI names and telemetry remain compatibility names.
+LightOnOCR and Qwen hybrid execution use the operation-named retained native
+owner `recurrent_device_policy.zig`. It owns its existing SDK/storage
+lifetimes and admitted schedules. (The LightOn bounded decode graph,
+`bounded_decode_graph.zig`, was deleted on 2026-12-31.) Historical device
+exports and telemetry remain compatibility names. (The optional FlashInfer
+prefill DSO owners `recurrent_prefill.zig` and `paged_prefill_attention.zig`
+were removed on 2026-12-29.)
 The migration does not apply Gemma4's shared-KV policy to other architectures.
 Whisper keeps encoder-decoder/cross-attention state; Qwen keeps its own dense or
 recurrent state, rotary geometry and cache contracts.
@@ -219,7 +221,7 @@ including `execution/executable.zig`, `execution/model_candidate.zig`,
 scopes from the inference package with the pinned Zig compiler, for example:
 
 ```sh
-zig build test-embeddinggemma2 -Dmetal=false -Dcuda=false \
+zig build test-inference -Dmetal=false -Dcuda=false \
   -Dtest-filter='ModelProgram' -Dtest-filter='prepared physical'
 zig build check-kernel-ownership test-tile-kernels
 ```
@@ -1076,8 +1078,7 @@ The 64-token prefill took 1,312.42 ms versus 2,089.60 ms for four ungrouped
 vectors. All 84 tests passed with grouping enabled. The final two warm
 decode steps took about 62 ms wall time and 59–60 ms of GPU time, so most
 decode latency is on the device. The exact grouped path is enabled inside
-the opt-in Metal backend and can be disabled with
-`ANTFLY_METAL_GROUPED_ROUTED_PREFILL=0`. Text and device-resident image rows
+the opt-in Metal backend. Text and device-resident image rows
 now share the same prefill batch. The combined exact path passed all 84
 tests and took 1.18 s for the 64-token prefill, with identical logits to
 the four ungrouped chunks. Grouped-query attention also shares one K/V load
@@ -1698,7 +1699,7 @@ Subsequent scoped qualification covers these production paths:
 | `defbd61b8f` | Spark GB10 CUDA, page-capacity bounds and assigned attention output | All 27 focused checks passed with zero skips. The 1,025-token batch matched independent paged attention and verified direct destination parity and alias rejection before KV writes. The released 0.8B HTTP fixture replayed two rows with a 44-byte pinned receipt. Direct driver validation of the checked-in PTX captured 64 rows and a three-row tail with reused scratch, then matched all outputs on two replays with changed inputs. | The direct driver result covers the CUDA packets. Actual serving replay above 64 rows, comparative performance and the complete composite declaration remain open. |
 | `21c14d7bf4` | Spark GB10 CUDA, stable paged-attention backing and released LightOnOCR 0.8B | All 26 focused checks passed with zero skips. The HTTP fixture replayed two rows with 297,216 bytes of admitted attention scratch and a 44-byte pinned receipt. A separate prefill-first run admitted a 128-page window across two requests, completed all 128 pages with exact serial parity, and replayed at most three rows. | The wide replay gate failed. Physical replay above 64 rows, comparative performance and the complete composite declaration remain open. |
 | `7b3f44fccc` | Spark GB10 CUDA, predeclared paged-attention geometry | All 24 checks passed with zero skips. The layout test checked full and tail packets; the released LightOnOCR HTTP fixture replayed two rows with a 44-byte admitted pinned receipt. Grouped audio and paged KV mutation checks passed in the same run. | Physical wide-cohort replay and a complete composite workspace declaration. |
-| `c35ca1e482` | Spark GB10 CUDA, assigned FFN and merged ONNX token readback | All 60 checks passed with zero skips. The full and compact FFN precision schedules recorded one declared scratch interval and preserved numerical parity. GLiDE passed the tiled FFN checks. The merged decoder downloaded exactly four bytes after stage submission, preserved cache position when readback was denied, and matched the next reference row after retry. | The paired public CUDA HTTP benchmark uses this same revision. Later split audio attention publication has a separate qualification gate. |
+| `c35ca1e482` | Spark GB10 CUDA, assigned FFN and merged ONNX token readback | All 60 checks passed with zero skips. The full and compact FFN precision schedules recorded one declared scratch interval and preserved numerical parity. The merged decoder downloaded exactly four bytes after stage submission, preserved cache position when readback was denied, and matched the next reference row after retry. | The paired public CUDA HTTP benchmark uses this same revision. Later split audio attention publication has a separate qualification gate. |
 | `58b3917a89` | M4 Max Native CPU and Metal, released Whisper Small against issue baseline `9e4af7f847` | All ABBA task outputs matched exactly and reached EOS on the selected backend. Each backend had 32 measured requests per side, with three warmups per arm. CPU task-lifecycle median/p95 was 654.25/658.25 → 654.47/656.11 ms. Metal was 461.86/462.96 → 345.08/345.92 ms. Both same-binary controls passed, with less than 0.25% drift across measured percentiles. | One fixed audio fixture and the complete task lifecycle. Updated public HTTP and Spark performance comparisons remain separate gates. |
 | `29393629e3` | Spark GB10 CUDA, bounded decoder workspace and released T5-small | All 56 checks passed with zero skips. The imported CUDA decoder passed resident cache handoff. Released T5-small matched its full-prefix reference, held 12 independent self-cache and 12 cross-cache slots starting at prefill for prefixes 1, 8, 32 and 64, and fused serving suffixes after encoder retirement. Released LightOnOCR replayed a two-row decode with 44 bytes of admitted pinned readback and 2,017,280 bytes of shared layer storage. | The last warm T5 samples were 1.85, 1.88, 1.94 and 1.69 ms by prefix. These are single-cohort measurements without a paired baseline. The later exact FFN binding and scoped allocator changes are in a separate build. |
 | `78da7dbf0c` | M4 Max Metal, shared audio frame ownership and merged ONNX handoff with released T5-small | All seven checks passed with zero skips. The cohort covered shared submission cancellation and foreign-frame ownership, audio scratch reuse and recovery after admission pressure, and merged decoder token selection with a denied-transfer retry. Released T5-small retained 12 independent self-cache and 12 cross-cache slots at each tested step and matched cached decoding against its full-prefix reference. The separate serving fixture fused suffixes after encoder retirement. | This cohort verified correctness and custody. Current-head comparison against the issue baseline remains open. |
@@ -2175,8 +2176,8 @@ starts differed by 10 and 20 ms, and the last phrase end differed by
 matched one another exactly on this fixture.
 
 Whisper Small's owned encoder frames now prefer the existing Metal MPS
-dense matrix-multiply path. The preference is scoped to encoder execution
-and respects `ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR`. With packed decoder
+dense matrix-multiply path. The preference is scoped to encoder execution.
+With packed decoder
 prefill enabled on both arms and the same five-phase schedule, the
 disabled/default warm p50 was 1378.75/1132.22 ms. All 30 publications
 matched the previous route exactly, including phrase boundaries.
@@ -2573,9 +2574,8 @@ fell from 89.64 to 83.83 s and median command-buffer GPU time fell from
 full-vocabulary continuation logits and all eight greedy tokens matched
 exactly across the four runs.
 
-`ANTFLY_METAL_NVFP4_GROUPED_GATE_UP=1` opts into the specialization for
-2,016 to 2,048 routes with a 2,304-wide NVFP4 projection, 128 experts and
-eight routes per token. The flag defaults to off.
+The specialization for 2,016 to 2,048 routes with a 2,304-wide NVFP4
+projection, 128 experts and eight routes per token stays off.
 
 The follow-up compared the exact same 6,396 input token IDs on the same
 M4 Max. llama.cpp b12776 (`e38ea719b`) with the NVFP4 GGUF and a 512-token
@@ -2685,9 +2685,8 @@ weights to decode with one E4M3 scale. The isolated eight-route
 projection took 0.251 ms versus 0.837 ms for the scalar kernel.
 The trial at 32K returned the same three greedy token IDs. Its next
 two decode steps took 100.65 ms versus 168.06 ms for the earlier
-Antfly run and 93.78 ms for llama.cpp. The vector schedule is
-available for small aligned NVFP4 projections through
-`ANTFLY_METAL_NVFP4_VECTOR_DECODE=1`.
+Antfly run and 93.78 ms for llama.cpp. The vector schedule for small
+aligned NVFP4 projections stays off.
 
 In a same-process 256-token repeat with sparse routing, three scalar
 and three vector samples were interleaved. Median two-step decode time

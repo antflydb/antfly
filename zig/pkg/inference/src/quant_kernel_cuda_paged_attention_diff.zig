@@ -27,7 +27,7 @@ const cuda_buffer = @import("ops/cuda/buffer.zig");
 const cuda_context = @import("ops/cuda/context.zig");
 const cuda_driver = @import("ops/cuda/driver.zig");
 const cuda_kernels = @import("ops/cuda/kernels.zig");
-const cuda_renderer = @import("graph/quant_kernel_cuda_renderer.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 const kv_pool = @import("runtime/kv/pool.zig");
 
 const Pattern = enum {

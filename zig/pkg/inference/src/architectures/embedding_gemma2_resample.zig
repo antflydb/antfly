@@ -87,6 +87,7 @@ fn besselI0(value: f64) f64 {
 }
 
 test "embeddinggemma2 resampling matches independent scipy polyphase fixtures" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const input = [_]f32{ 0, 0.25, -0.5, 0.75, -1, 0.125, 0.5, -0.25, 0.75, 0, -0.125, 0.25, 0.875, -0.75, 0.5, 0.125, -0.25 };
     // Generated with scipy.signal.resample_poly(float32(input), 16000, rate).
     const cases = .{
@@ -103,6 +104,7 @@ test "embeddinggemma2 resampling matches independent scipy polyphase fixtures" {
 }
 
 test "embeddinggemma2 resampling rejects invalid inputs and preserves native samples" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectError(error.InvalidAudioInput, resample(std.testing.allocator, &.{}, 16000, 16000));
     try std.testing.expectError(error.InvalidAudioInput, resample(std.testing.allocator, &.{1}, 0, 16000));
     try std.testing.expectError(error.InvalidAudioSamples, resample(std.testing.allocator, &.{std.math.nan(f32)}, 16000, 16000));
@@ -113,6 +115,7 @@ test "embeddinggemma2 resampling rejects invalid inputs and preserves native sam
 }
 
 test "embeddinggemma2 downsampling rejects energy above destination Nyquist" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var input: [4800]f32 = undefined;
     for (&input, 0..) |*value, index| value.* = @floatCast(@sin(2.0 * std.math.pi * 12000.0 * @as(f64, @floatFromInt(index)) / 48000.0));
     const output = try resample(std.testing.allocator, &input, 48000, 16000);
@@ -121,3 +124,5 @@ test "embeddinggemma2 downsampling rejects energy above destination Nyquist" {
     for (output[20 .. output.len - 20]) |value| energy += value * value;
     try std.testing.expect(@sqrt(energy / @as(f64, @floatFromInt(output.len - 40))) < 0.001);
 }
+
+const built_architectures = @import("built.zig");

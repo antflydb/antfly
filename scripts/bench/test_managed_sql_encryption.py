@@ -246,6 +246,9 @@ def test_union_measurements_require_both_arms_even_when_totals_match(fault):
     "field,value",
     [
         ("nodes_omitted", True),
+        ("nodes_omitted", 0),
+        ("result_rows", True),
+        ("result_rows", 1.0),
         ("result_rows", 2),
         ("spill_written_bytes", None),
         ("retained_peak_bytes", -1),
@@ -255,6 +258,61 @@ def test_counter_evidence_is_required(field, value):
     case = next(bench.cases(129, 512))
     with pytest.raises(ValueError):
         bench.counters(json.dumps({"runtime": {**profile(), field: value}}), case)
+
+
+@pytest.mark.parametrize(
+    "name,inputs",
+    [
+        ("public_join", [("sparse", 0), ("scan", 5)]),
+        ("private_join", [("scan", 257), ("scan", 257)]),
+    ],
+)
+def test_join_binds_opened_cells_to_each_input_independent_of_build_order(name, inputs):
+    case = next(case for case in bench.cases(257, 512) if case.name == name)
+    runtime = profile()
+    runtime["result_rows"] = len(case.expected)
+    runtime["nodes"] = []
+    for path, count in inputs:
+        node = profile()["nodes"][-1]
+        node["managed_access"]["path"] = path
+        node["managed_work"].update(records_examined=257, decrypted_cells=count)
+        runtime["nodes"].append(node)
+
+    def measured():
+        return bench.counters(json.dumps({"runtime": runtime}), case)
+
+    for _ in range(2):
+        result = measured()
+        assert result["decrypted_cells"] == case.opened
+        assert sorted(
+            zip(result["paths"], result["decrypted_cells_per_scan"], strict=True)
+        ) == sorted(inputs)
+        runtime["nodes"].reverse()
+    left, right = (n["managed_work"] for n in runtime["nodes"])
+    left["decrypted_cells"] += 1
+    right["decrypted_cells"] -= 1
+    with pytest.raises(ValueError, match="join input"):
+        measured()
+    left["decrypted_cells"] += right["decrypted_cells"]
+    runtime["nodes"].pop()
+    with pytest.raises(ValueError, match="join input"):
+        measured()
+
+
+def test_work_cannot_be_detached_from_its_access_path():
+    case = next(bench.cases(129, 512))
+    runtime = profile()
+    node = runtime["nodes"][0]
+    node["managed_work"] = profile()["nodes"][-1]["managed_work"]
+    with pytest.raises(ValueError, match="unpaired"):
+        bench.counters(json.dumps({"runtime": runtime}), case)
+    node["managed_access"] = {"path": "unexpected"}
+    with pytest.raises(ValueError, match="unknown managed access"):
+        bench.counters(json.dumps({"runtime": runtime}), case)
+    node["managed_access"] = {"path": "range"}
+    node["managed_work"]["decrypted_cells"] = 0
+    with pytest.raises(ValueError, match="scan count"):
+        bench.counters(json.dumps({"runtime": runtime}), case)
 
 
 def test_checks_actual_paths_and_opened_cells():

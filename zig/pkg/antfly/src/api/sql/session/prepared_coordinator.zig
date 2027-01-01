@@ -1374,14 +1374,21 @@ test "SQL prepared native retirement bounds release work to one confirmed unadmi
 
     const Driver = struct {
         probe: Probe,
+        expire_on_failure: bool = false,
+        pauses: usize = 0,
         pub fn check(self: *@This()) !void {
             try self.probe.context.ensureActive();
         }
         pub fn step(self: *@This()) !bool {
-            return drainUnadmitted(&self.probe, t.allocator, 7, .foreground);
+            return drainUnadmitted(&self.probe, t.allocator, 7, .foreground) catch |err| {
+                if (self.expire_on_failure) self.probe.context.deadline_ns = 0;
+                return err;
+            };
         }
-        pub fn pause(_: *@This()) !void {
-            return error.TestUnexpectedResult;
+        pub fn pause(self: *@This()) !void {
+            self.pauses += 1;
+            if (self.pauses > 1) return error.TestUnexpectedResult;
+            try self.check();
         }
     };
     for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown }) |err| {
@@ -1391,8 +1398,29 @@ test "SQL prepared native retirement bounds release work to one confirmed unadmi
         try session_completion.drainSealedSession(&driver);
         try t.expectEqual(2, driver.probe.calls);
         try t.expectEqual(2, driver.probe.steps);
+        try t.expectEqual(0, driver.pauses);
     }
-    for ([_]anyerror{ error.LockOwnerChanged, error.ExternalTransactionDecisionChanged, error.Canceled, error.DeadlineExceeded }) |err| {
+    // A bounded release pass can time out while the original command
+    // still has time. Pause, then reacquire the proof for that same seal.
+    // Expiry of the caller itself must prevent both the pause and retry.
+    for ([_]bool{ false, true }) |expire| {
+        var driver: Driver = .{
+            .probe = .{ .native_failure = error.DeadlineExceeded, .complete_at = 2 },
+            .expire_on_failure = expire,
+        };
+        if (expire) {
+            try t.expectError(error.DeadlineExceeded, session_completion.drainSealedSession(&driver));
+            try t.expectEqual(0, driver.pauses);
+            try t.expectEqual(1, driver.probe.calls);
+            try t.expectEqual(1, driver.probe.steps);
+        } else {
+            try session_completion.drainSealedSession(&driver);
+            try t.expectEqual(1, driver.pauses);
+            try t.expectEqual(2, driver.probe.calls);
+            try t.expectEqual(2, driver.probe.steps);
+        }
+    }
+    for ([_]anyerror{ error.LockOwnerChanged, error.ExternalTransactionDecisionChanged, error.Canceled }) |err| {
         var driver: Driver = .{ .probe = .{ .native_failure = err } };
         try t.expectError(err, session_completion.drainSealedSession(&driver));
         try t.expectEqual(1, driver.probe.calls);
@@ -2223,11 +2251,11 @@ pub fn commitScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdenti
 /// Canonical cancellation fences the original sealed purpose permanently;
 /// release_unadmitted drains its native locks with decision=null and therefore
 /// retains the enclosing command fence until the owner finishes.
-pub fn retireReadLocks(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, guard: transactions.Mutation) !sql_session.CommitResult {
+pub fn retireReadLocks(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, lease: *const transactions.SessionRegistry.CommitExecution, context: local.api_operation.RequestContext, guard: transactions.Mutation) !sql_session.CommitResult {
     const id = guard.id;
     try context.ensureActive();
-    const lease = server.txn_sessions.tryAcquireCommitExecution(id) orelse return error.SqlWriteCapacityUnavailable;
-    defer lease.release();
+    // The command retains this loan through its terminal connection update.
+    if (!lease.matches(&server.txn_sessions, id)) return error.InvalidSqlBackendResponse;
     const durable = server.txn_sessions.durable orelse return error.SqlPreparedDurabilityUnavailable;
     var state = (try durable.loadIntoControlled(server.alloc, id, context)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);

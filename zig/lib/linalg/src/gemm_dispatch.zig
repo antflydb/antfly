@@ -23,12 +23,13 @@ pub const sgemm_tile = core.sgemm_tile;
 pub const applyBeta = core.applyBeta;
 /// Identity is chosen at the actual authored terminal dispatch branch. The
 /// shim/core's inner vector tiles and CPU instructions are not enumerated.
-pub const SelectedBody = enum { portable_sgemm, x86_avx2_sgemm_shim, portable_transb_f32, x86_avx2_transb_f32_shim, portable_transb_f16, x86_avx2_transb_f16_shim, portable_transb_panels, x86_avx2_transb_panels, x86_avx512_transb_panels, portable_sgemm_few_rows, x86_avx2_sgemm_few_rows, x86_avx512_sgemm_few_rows };
+pub const SelectedBody = enum { portable_sgemm, x86_avx2_sgemm_shim, portable_transb_f32, x86_avx2_transb_f32_shim, portable_transb_f16, x86_avx2_transb_f16_shim, portable_transb_bf16, portable_transb_panels, x86_avx2_transb_panels, x86_avx512_transb_panels, portable_sgemm_few_rows, x86_avx2_sgemm_few_rows, x86_avx512_sgemm_few_rows };
 pub const selected_body_count = @typeInfo(SelectedBody).@"enum".field_names.len;
 const panels = @import("packed_gemm.zig");
 pub const PanelEncoding = panels.Encoding;
 pub const PanelLayout = panels.Layout;
 pub const sgemmTransA = core.sgemmTransA;
+pub const Bf16 = core.Bf16;
 
 extern fn antfly_x86_sgemm(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const f32, c: [*]f32) callconv(.c) void;
 
@@ -92,7 +93,7 @@ extern fn antfly_x86_sgemm_transb_f16_few_rows(m: usize, n_start: usize, n_end: 
 /// A, B[n, k] in `BT`; see `gemm.sgemmTransBFewRowsColumns`.
 pub fn sgemmTransBFewRowsSelected(comptime BT: type, m: usize, n_start: usize, n_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const BT, c: []f32) SelectedBody {
     if (comptime x86.enabled) {
-        if (x86.selected().hasAvx2()) {
+        if (BT != core.Bf16 and x86.selected().hasAvx2()) {
             if (BT == f32) {
                 antfly_x86_sgemm_transb_few_rows(m, n_start, n_end, n, k, alpha, a.ptr, b.ptr, c.ptr);
                 return .x86_avx2_transb_f32_shim;
@@ -102,7 +103,7 @@ pub fn sgemmTransBFewRowsSelected(comptime BT: type, m: usize, n_start: usize, n
         }
     }
     core.sgemmTransBFewRowsColumns(BT, m, n_start, n_end, n, k, alpha, a, b, c);
-    return if (BT == f32) .portable_transb_f32 else .portable_transb_f16;
+    return if (BT == f32) .portable_transb_f32 else if (BT == core.Bf16) .portable_transb_bf16 else .portable_transb_f16;
 }
 
 extern fn antfly_x86_sgemm_transb_f16(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const f16, c: [*]f32) callconv(.c) void;
@@ -119,6 +120,14 @@ pub fn sgemmTransBF16AddSliceSelected(m_start: usize, m_end: usize, n: usize, k:
     }
     core.sgemmTransBF16AddSlice(m_start, m_end, n, k, alpha, a, b, c);
     return .portable_transb_f16;
+}
+
+pub fn sgemmTransBBf16AddSlice(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const core.Bf16, c: []f32) void {
+    _ = sgemmTransBBf16AddSliceSelected(m_start, m_end, n, k, alpha, a, b, c);
+}
+pub fn sgemmTransBBf16AddSliceSelected(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const core.Bf16, c: []f32) SelectedBody {
+    core.sgemmTransBBf16AddSlice(m_start, m_end, n, k, alpha, a, b, c);
+    return .portable_transb_bf16;
 }
 
 // Native hot entries keep their alignment as linked backend code changes.

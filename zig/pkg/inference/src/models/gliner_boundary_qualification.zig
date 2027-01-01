@@ -1059,6 +1059,7 @@ fn testEntry() Entry {
 }
 
 test "boundary qualification production table denies every unreviewed variant precision and backend" {
+    try built_architectures.skipUnless(.gliner);
     // The family runtime is reviewed and published (see the reviewed
     // fastino_gliner25_base_v1 row above), but this synthetic identity uses
     // hashes that never collide with a real reviewed digest, on purpose: it
@@ -1083,6 +1084,7 @@ test "boundary qualification production table denies every unreviewed variant pr
 }
 
 test "boundary qualification serves the reviewed fastino gliner2.5 base checkpoint and still denies any mismatch" {
+    try built_architectures.skipUnless(.gliner);
     const identity = fastino_gliner25_base_v1;
     try std.testing.expect(hasQualifiedIdentity(identity));
     try require(identity, .native, fastino_gliner25_base_v1_features, fastino_gliner25_base_v1_lengths);
@@ -1138,6 +1140,7 @@ test "boundary qualification serves the reviewed fastino gliner2.5 base checkpoi
 }
 
 test "GLiNER multilingual production qualification binds exact artifacts and independent task rows" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]bundle.Identity{ fastino_gliner25_multi_v1, fastino_gliner25_multi_decide }) |identity| {
         try std.testing.expect(hasQualifiedIdentity(identity));
         for ([_]Backend{ .native, .metal }) |backend| {
@@ -1169,6 +1172,7 @@ test "GLiNER multilingual production qualification binds exact artifacts and ind
 }
 
 test "boundary qualification matches all five consumed file sizes and hashes" {
+    try built_architectures.skipUnless(.gliner);
     const row = testEntry();
     try matchEntries(&.{row}, row.identity, row.backend, row.features, row.lengths);
     for (0..5) |file| {
@@ -1188,6 +1192,7 @@ test "boundary qualification matches all five consumed file sizes and hashes" {
 }
 
 test "boundary qualification does not inherit variant precision or backend support" {
+    try built_architectures.skipUnless(.gliner);
     const row = testEntry();
     var actual = row.identity;
     actual.backbone = .base;
@@ -1199,6 +1204,7 @@ test "boundary qualification does not inherit variant precision or backend suppo
 }
 
 test "boundary qualification requires one row for a mixed feature contract" {
+    try built_architectures.skipUnless(.gliner);
     const entity = testEntry();
     var classification = entity;
     classification.features = Features.initOne(.classification_multi);
@@ -1218,6 +1224,7 @@ test "boundary qualification requires one row for a mixed feature contract" {
 }
 
 test "boundary qualification keeps source and native JointIE contracts in one row" {
+    try built_architectures.skipUnless(.gliner);
     var source = testEntry();
     source.features = Features.initOne(.joint_ie);
     source.features.insert(.joint_fastino_v1);
@@ -1235,6 +1242,7 @@ test "boundary qualification keeps source and native JointIE contracts in one ro
 }
 
 test "boundary qualification checks every inclusive geometry endpoint and unit" {
+    try built_architectures.skipUnless(.gliner);
     const row = testEntry();
     inline for (comptime std.meta.fieldNames(LengthContract)) |reflected_name| {
         var observed = row.lengths;
@@ -1265,6 +1273,7 @@ test "boundary qualification checks every inclusive geometry endpoint and unit" 
 }
 
 test "boundary qualification does not merge geometry or feature grants across rows" {
+    try built_architectures.skipUnless(.gliner);
     var short = testEntry();
     var long = short;
     short.lengths.padded_sequence_tokens = .{ .min = 16, .max = 255 };
@@ -1279,6 +1288,7 @@ test "boundary qualification does not merge geometry or feature grants across ro
 }
 
 test "boundary qualification intersects every window and cannot revive a failed request" {
+    try built_architectures.skipUnless(.gliner);
     var short = testEntry();
     var long = short;
     short.lengths.padded_sequence_tokens = .{ .min = 16, .max = 255 };
@@ -1310,6 +1320,7 @@ test "boundary qualification intersects every window and cannot revive a failed 
 }
 
 test "boundary qualification feature preflight never grants unchecked geometry" {
+    try built_architectures.skipUnless(.gliner);
     const row = testEntry();
     try matchEntries(&.{row}, row.identity, .native, row.features, null);
     var observed = row.lengths;
@@ -1322,6 +1333,7 @@ test "boundary qualification feature preflight never grants unchecked geometry" 
 }
 
 test "boundary qualification rejects malformed or oversized tables before matching" {
+    try built_architectures.skipUnless(.gliner);
     const row = testEntry();
     var malformed = row;
     malformed.identity.sidecars[3].sha256[63] = 'G';
@@ -1344,6 +1356,7 @@ test "boundary qualification rejects malformed or oversized tables before matchi
 }
 
 test "boundary qualification range matching has no saturating or overflow acceptance" {
+    try built_architectures.skipUnless(.gliner);
     var row = testEntry();
     row.lengths.document_bytes = .{ .min = 0, .max = std.math.maxInt(u64) };
     var observed = row.lengths;
@@ -1354,6 +1367,7 @@ test "boundary qualification range matching has no saturating or overflow accept
 }
 
 test "boundary qualification Transformers wrapper preserves original fp32 profiles without base-only grants" {
+    try built_architectures.skipUnless(.gliner);
     const identity = fastino_gliner25_base_v1_transformers;
     const bytes = try @import("../architectures/gliner/fixture_bytes.zig").fixtureBytes(std.testing.allocator, "models/base/config_transformers.json");
     defer std.testing.allocator.free(bytes);
@@ -1423,6 +1437,7 @@ test "boundary qualification Transformers wrapper preserves original fp32 profil
 }
 
 test "CUDA boundary base profiles keep exact identity context and precision gates" {
+    try built_architectures.skipUnless(.gliner);
     for (cuda_base_entries) |entry| {
         try require(entry.identity, entry.backend, entry.features, entry.lengths);
         var mismatch = entry.identity;
@@ -1438,6 +1453,7 @@ test "CUDA boundary base profiles keep exact identity context and precision gate
 }
 
 test "CUDA boundary window preparation derives context from exact qualified profiles" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.expectEqual(@as(?usize, 1024), maxQualifiedWindowTokens(fastino_gliner25_base_v1_transformers, .cuda));
     try std.testing.expectEqual(@as(?usize, 1024), maxQualifiedWindowTokens(fastino_gliner25_base_v1, .cuda));
     var changed = fastino_gliner25_base_v1;
@@ -1447,6 +1463,7 @@ test "CUDA boundary window preparation derives context from exact qualified prof
 }
 
 test "CUDA boundary multi profiles retain exact artifacts independent tasks and measured geometry" {
+    try built_architectures.skipUnless(.gliner);
     for (cudaMultilingualEntries()) |entry| {
         try require(entry.identity, .cuda, entry.features, entry.lengths);
         var mismatch = entry.identity;
@@ -1467,6 +1484,7 @@ test "CUDA boundary multi profiles retain exact artifacts independent tasks and 
 }
 
 test "CUDA boundary batch rows preserve per-item limits and exclude long documents and other backends" {
+    try built_architectures.skipUnless(.gliner);
     for (cudaBatchEntries()) |entry| {
         for ([_]u32{ 2, 4, 8 }) |n| {
             var lengths = entry.lengths;
@@ -1487,6 +1505,7 @@ test "CUDA boundary batch rows preserve per-item limits and exclude long documen
 }
 
 test "Metal boundary FP32 batch rows retain per-item geometry and reject unqualified profiles" {
+    try built_architectures.skipUnless(.gliner);
     for (metalBatchEntries()) |entry| {
         for ([_]u32{ 2, 4, 8 }) |n| {
             var lengths = entry.lengths;
@@ -1509,6 +1528,7 @@ test "Metal boundary FP32 batch rows retain per-item geometry and reject unquali
 }
 
 test "CUDA allow overlap retains exact FP32 base identity features and singleton geometry" {
+    try built_architectures.skipUnless(.gliner);
     const identity = fastino_gliner25_base_v1;
     const features = base_overlap_allow_features;
     const lengths = fastino_gliner25_base_v1_lengths;
@@ -1539,6 +1559,7 @@ test "CUDA allow overlap retains exact FP32 base identity features and singleton
 }
 
 test "boundary broker ceilings do not promote singleton overlap to batches or other identities" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]Backend{ .native, .metal, .cuda }) |backend| {
         try std.testing.expectEqual(@as(?usize, 1), maxQualifiedRequestItems(fastino_gliner25_base_v1, backend, base_overlap_allow_features));
     }
@@ -1577,3 +1598,5 @@ pub fn checkOverlapQualificationForTest(required: Features) !void {
         try std.testing.expectError(error.UnsupportedGlinerBoundaryRuntime, supportsFeatures(changed, backend, required));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

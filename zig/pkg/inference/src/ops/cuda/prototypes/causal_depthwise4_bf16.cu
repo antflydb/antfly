@@ -17,25 +17,61 @@
 #include <stdint.h>
 #include "../kernels/row_program.cuh"
 
-namespace {
-
-// Right-aligned history stores the last three original input rows. Old and
-// candidate history are disjoint so an aborted append retains its source.
-__device__ __nv_bfloat16 sample(
-    const __nv_bfloat16* input,
-    const __nv_bfloat16* history,
-    int row,
-    unsigned c,
-    unsigned channels,
-    unsigned valid_history
-) {
-    if (row >= 0) return input[(size_t)row * channels + c];
-    if ((unsigned)-row > valid_history) return __float2bfloat16_rn(0);
-    return history[(size_t)(row + 3) * channels + c];
+__device__ __forceinline__ float antfly_head_norm_factor(float square, unsigned dim, float clip, float eps) {
+    square = __shfl_sync(0xffffffffu, antfly_row_warp_sum(square), 0);
+    return clip > 0 ? fminf(1.0f, clip / (sqrtf(square) + eps))
+                    : rsqrtf(square / (float)dim + eps);
 }
 
-__device__ __forceinline__ float tap_weight(
-    const __nv_bfloat16* weight, const __nv_bfloat16* dynamic_taps,
+// Step 1: lane `lane` loads dims `32 i + lane`, weighted by `gamma`
+// when it is present, and returns its partial sum of squares.
+__device__ __forceinline__ float antfly_head_norm_load(
+    float * values, const __nv_bfloat16 * input, const __nv_bfloat16 * gamma, size_t base, size_t gamma_base, unsigned dim, unsigned lane
+) {
+    float square = 0.0f;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned d = i * 32 + lane;
+        values[i] = 0.0f;
+        if (d < dim) {
+            const float value = __bfloat162float(input[base + d]);
+            values[i] = gamma ? value * __bfloat162float(gamma[gamma_base + d]) : value;
+            square = __fmaf_rn(values[i], values[i], square);
+        }
+    }
+    return square;
+}
+
+// The length scale of absolute position `absolute` (step 3).
+__device__ __forceinline__ float antfly_head_norm_tau(unsigned absolute, unsigned log_floor, float log_alpha) {
+    return log_floor != 0 && absolute > log_floor
+        ? 1.0f + log_alpha * logf((float)absolute / (float)log_floor) : 1.0f;
+}
+
+// Step 3 over dims `32 i + lane` (or `4 lane + i` when `contiguous`).
+__device__ __forceinline__ void antfly_head_norm_store(
+    __nv_bfloat16 * output, size_t base, float * values, float factor, float tau, unsigned dim, unsigned lane, bool contiguous
+) {
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned d = contiguous ? lane * 4 + i : i * 32 + lane;
+        if (d < dim) {
+            const __nv_bfloat16 rounded = __float2bfloat16_rn(values[i] * factor);
+            output[base + d] = tau == 1.0f ? rounded : __float2bfloat16_rn(__bfloat162float(rounded) * tau);
+        }
+    }
+}
+
+// Row `row` of the input, or of the history when negative; zero before
+// the history's `valid_history` rows.
+__device__ __forceinline__ __nv_bfloat16 antfly_causal_sample(const __nv_bfloat16 * input, const __nv_bfloat16 * history, int row, unsigned channel, unsigned channels, unsigned valid_history) {
+    if (row >= 0) return input[(size_t)row * channels + channel];
+    if ((unsigned)-row > valid_history) return __float2bfloat16_rn(0.0f);
+    return history[(size_t)(row + 3) * channels + channel];
+}
+
+__device__ __forceinline__ float antfly_causal_tap_weight(
+    const __nv_bfloat16 * weight, const __nv_bfloat16 * dynamic_taps,
     unsigned row, unsigned channel, unsigned channels, unsigned head_size, unsigned tap
 ) {
     if (!dynamic_taps) return __bfloat162float(weight[(size_t)channel * 4 + tap]);
@@ -44,32 +80,42 @@ __device__ __forceinline__ float tap_weight(
            __bfloat162float(dynamic_taps[head * 4 + tap]);
 }
 
+// The four products, oldest input first, with fused multiply-adds.
+__device__ __forceinline__ float antfly_causal_taps4(
+    const __nv_bfloat16 * input, const __nv_bfloat16 * history, const __nv_bfloat16 * weight, const __nv_bfloat16 * dynamic_taps,
+    int row, unsigned channel, unsigned channels, unsigned head_size, unsigned valid_history
+) {
+    const bool dynamic = dynamic_taps != nullptr;
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned tap = 0; tap < 4; ++tap) {
+        const unsigned lag = dynamic ? tap : 3 - tap;
+        const float next = __bfloat162float(antfly_causal_sample(input, history, row - (int)lag, channel, channels, valid_history));
+        sum = __fmaf_rn(next, antfly_causal_tap_weight(weight, dynamic_taps, row, channel, channels, head_size, tap), sum);
+    }
+    return sum;
+}
+
+namespace {
+
 template<bool reference = false>
 __device__ __nv_bfloat16 convolve(
     const __nv_bfloat16* input, const __nv_bfloat16* history, const __nv_bfloat16* weight,
     const __nv_bfloat16* dynamic_taps, int row, unsigned c, unsigned channels,
     unsigned head_size, unsigned valid_history, float output_scale
 ) {
-    const bool dynamic = dynamic_taps != nullptr;
-    // Static checkpoint tensors are channel-major and oldest-to-current.
-    // Dynamic checkpoint tensors are tap-major and current-to-oldest.
-    float sum = 0;
-    if (reference && dynamic) {
+    float sum;
+    if (reference && dynamic_taps != nullptr) {
+        // Training order: the four products round separately and add in pairs.
         float product[4];
         #pragma unroll
         for (unsigned tap=0;tap<4;++tap) {
-            const float x=__bfloat162float(sample(input,history,row-static_cast<int>(tap),c,channels,valid_history));
-            product[tap]=x*tap_weight(weight,dynamic_taps,row,c,channels,head_size,tap);
+            const float x=__bfloat162float(antfly_causal_sample(input,history,row-static_cast<int>(tap),c,channels,valid_history));
+            product[tap]=x*antfly_causal_tap_weight(weight,dynamic_taps,row,c,channels,head_size,tap);
         }
         sum=(product[0]+product[2])+(product[1]+product[3]);
     } else {
-        #pragma unroll
-        for (unsigned tap = 0; tap < 4; ++tap) {
-            const unsigned lag = dynamic ? tap : 3 - tap;
-            const float next = __bfloat162float(sample(input, history, row - (int)lag, c, channels, valid_history));
-            const float w = tap_weight(weight, dynamic_taps, row, c, channels, head_size, tap);
-            sum = __fmaf_rn(next, w, sum);
-        }
+        sum = antfly_causal_taps4(input, history, weight, dynamic_taps, row, c, channels, head_size, valid_history);
     }
     const size_t index = (size_t)row * channels + c;
     return __float2bfloat16_rn((sum + __bfloat162float(input[index])) * output_scale);
@@ -80,7 +126,7 @@ __device__ void stage_history(__nv_bfloat16* next_history, const __nv_bfloat16* 
                               unsigned rows, unsigned valid_history) {
     #pragma unroll
     for (unsigned i = 0; i < 3; ++i)
-        next_history[(size_t)i * channels + c] = sample(input, history, (int)rows - 3 + (int)i, c, channels, valid_history);
+        next_history[(size_t)i * channels + c] = antfly_causal_sample(input, history, (int)rows - 3 + (int)i, c, channels, valid_history);
 }
 
 } // namespace
@@ -179,7 +225,7 @@ extern "C" __global__ void antfly_causal_depthwise4_input_vjp_bf16_f32(
         const unsigned out_row = row + lag;
         if (out_row < rows) {
             const unsigned tap = dynamic_taps ? lag : 3 - lag;
-            const float w = tap_weight(weight, dynamic_taps, out_row, c, channels, head_size, tap);
+            const float w = antfly_causal_tap_weight(weight, dynamic_taps, out_row, c, channels, head_size, tap);
             sum = __fmaf_rn(upstream[(size_t)out_row * channels + c], w, sum);
         }
     }
@@ -203,7 +249,7 @@ extern "C" __global__ void antfly_causal_depthwise4_static_published_input_vjp_b
     #pragma unroll
     for (unsigned lag = 0; lag < 4; ++lag) {
         if (row + lag < rows) {
-            const float tap = tap_weight(weight, nullptr, 0, channel, channels, channels, 3 - lag);
+            const float tap = antfly_causal_tap_weight(weight, nullptr, 0, channel, channels, channels, 3 - lag);
             convolution = __fmaf_rn(gradient(index + size_t(lag) * channels), tap, convolution);
         }
     }
@@ -227,7 +273,7 @@ extern "C" __global__ void antfly_causal_depthwise4_dynamic_published_input_vjp_
         if (row + lag < rows) {
             const unsigned current = row + lag;
             const float grad = upstream[size_t(current) * channels + channel] * scale;
-            const float tap = tap_weight(weight, dynamic_taps, current, channel, channels, head_size, lag);
+            const float tap = antfly_causal_tap_weight(weight, dynamic_taps, current, channel, channels, head_size, lag);
             sum += grad * tap;
         }
     }

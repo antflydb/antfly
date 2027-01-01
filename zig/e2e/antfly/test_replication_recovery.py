@@ -18,6 +18,7 @@
 import hashlib
 import json
 import os
+import secrets
 import socket
 import subprocess
 import time
@@ -28,6 +29,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 from helpers import execute_distributed_sql, wait_until
+from recovery_files import embedded_markers
 from replication_matrix import CATALOG_CAPABILITY_FIELDS, supports_hosted_catalog
 from replication_recovery_workload import (
     DELETED_KEYS,
@@ -954,9 +956,27 @@ def test_rolling_restarts_replay_index_backlog(
     _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=8)
 
 
-def _rolling_restarts(cluster, record_property, *, backlog):
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",
+    reason="requires a disposable encrypted owner volume",
+)
+@backups._protected_replication_backends(owner_volume=True, transfer_key_id="transfer")
+def test_rolling_restarts_protect_index_backlog(
+    three_by_three_backup_cluster, record_property
+):
+    _rolling_restarts(
+        three_by_three_backup_cluster, record_property, backlog=8, protected=True
+    )
+
+
+def _rolling_restarts(cluster, record_property, *, backlog, protected=False):
     table = "rolling_recovery"
     rows = dict(INITIAL_ROWS)
+    if protected:
+        canary = secrets.token_hex(24)
+        rows["doc:retained"] = {"title": f"checkpoint {canary}"}
+        markers = tuple(embedded_markers(canary.encode()))
+        original_stores = {}
     deleted = DELETED_KEYS
     catalog_receipts = {}
 
@@ -965,10 +985,11 @@ def _rolling_restarts(cluster, record_property, *, backlog):
             cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
         )
         table_id = int(definition["table_id"])
-        assert wait_until(
+        topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
-        ), cluster.debug_logs()
+        )
+        assert topology and topology[0] == table_id, cluster.debug_logs()
         receipt = backups._batch_cluster_docs_when_writable(
             cluster, session, table, inserts=rows
         )
@@ -1100,6 +1121,15 @@ def _rolling_restarts(cluster, record_property, *, backlog):
                     deleted_keys=deleted,
                 )
 
+                if protected and not metadata:
+                    # The target has never opened this voter's disk. Read
+                    # the source inventory while its process is still down.
+                    node = cluster.data_node_ids[index]
+                    stores = backups._assert_table_protection(
+                        cluster, topology[1], markers, selected_nodes=(node,)
+                    )
+                    assert stores and not original_stores.keys() & stores.keys()
+                    original_stores.update(stores)
                 cluster.restart_crashed_node(metadata=metadata, index=index)
                 assert wait_until(
                     lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -1125,8 +1155,35 @@ def _rolling_restarts(cluster, record_property, *, backlog):
         data_survivors = tuple(
             voter for voter in range(len(cluster.data_procs)) if voter != writer
         )
+
+        def verify_reopened_stores():
+            inventory = []
+            observed = backups._assert_table_protection(
+                cluster,
+                topology[1],
+                (*markers, *embedded_markers(b"checkpoint superseded")),
+                inventory=inventory,
+            )
+            assert observed == original_stores
+            primaries = [entry for entry in inventory if entry[0].name == "table-db"]
+            assert len(primaries) == len(cluster.data_node_ids)
+            for primary, owner, ring, _ in primaries:
+                backups.verify_text_segments(
+                    cluster.cli_binary, primary, owner, ring, name=RECOVERY_INDEX
+                )
+            record_property("rolling_protected_stores", len(observed))
+            record_property("rolling_protected_text_indexes", len(primaries))
+
+        if protected:
+            backups._wait_for_index_publication(
+                cluster, topology[1], f"indexes/{RECOVERY_INDEX}/segments/*.seg"
+            )
         cluster.restart_cold_majority(metadata=True, voters=metadata_survivors)
-        cluster.restart_cold_majority(metadata=False, voters=data_survivors)
+        cluster.restart_cold_majority(
+            metadata=False,
+            voters=data_survivors,
+            inspect_stopped=verify_reopened_stores if protected else None,
+        )
         if configured:
             assert digest(target) == target_hash, (
                 "rolling target changed during restart"

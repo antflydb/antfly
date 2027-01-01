@@ -29,21 +29,34 @@ pub const Request = struct {
     has_token_observer: bool,
     exact_hybrid: bool,
 };
+/// Donor-layer count for a KV-only (no final-row output) prefill chunk,
+/// covering both E4B's and E2B's dense donor-layer shapes.
+pub fn metalKvOnlyDonorLayers(config: gpt_mod.Config) ?usize {
+    return config.metalE2bSharedKvPrefillDonorLayers() orelse config.sharedKvPrefillDonorLayers();
+}
+
+/// Metal's default prompt chunk for E4B's and E2B's dense donor-layer shapes.
 pub fn metalPreparedEmbeddingChunkRows(config: gpt_mod.Config, admitted_rows: usize) ?usize {
-    _ = config.sharedKvPrefillDonorLayers() orelse return null;
+    if (metalKvOnlyDonorLayers(config) == null) return null;
     return @min(@as(usize, 512), if (admitted_rows == 0) 512 else admitted_rows);
 }
 
-/// Prepared media can use the same resident decoder and KV policy as tokens.
-/// Keep qualification scoped until every additional geometry is measured.
-pub fn supportsPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
-    return dtype == .f16 and (config.sharedKvPrefillDonorLayers() != null or
+/// Whether a Metal pool keeps its KV on the device only: the planned steps
+/// of the dense shared-KV layouts and of 26B-A4B's routed-expert decoder own
+/// the device KV and never read a host mirror.
+pub fn metalDeviceOnlyKv(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
+    return dtype == .f16 and (metalKvOnlyDonorLayers(config) != null or
         (config.ple_hidden_size == 0 and gemma4_runtime.hasQualifiedA4bDecoder(config)));
 }
 
-/// Profitability/promotion is separate from the provider's legal input forms.
-pub fn prefersPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
-    return supportsPreparedMediaRuntime(config, dtype) and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME", true);
+/// Whether a request is asked to decode through planned steps
+/// (`ANTFLY_GPT_PLAIN_KV=1` for a model `gpt.plainKvServes`). Such a
+/// request reads its KV only through device views of the paged storage: on
+/// Metal a host mirror would make each attention gather the history instead
+/// of reading the device pages (A4B at 3,017 tokens: 0.3 against 93 tok/s),
+/// so its pool keeps the device copy only, as the prepared runtime's does.
+pub fn plannedDecodeRequested(config: gpt_mod.Config) bool {
+    return gpt_arch.plainKvServes(&config) and std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
 }
 
 pub fn retainsPreparedPromptInputs(backend: runtime.kv.pool.BackendKind, config: gpt_mod.Config) bool {
@@ -74,8 +87,102 @@ pub fn supportsSpeculativeTargetVerification(
         !gemma4_runtime.isQualifiedA4bArchitecture(target_config);
 }
 
+/// Multi-query verification changed later greedy choices on Gemma 4.
+/// Never route an unrecognized Gemma 4 layout through that verifier.
+pub const PromptLookupVerification = enum { unavailable, multi_query, decode_rows };
+
+pub fn promptLookupVerification(backend: ops.BackendKind, config: gpt_mod.Config) PromptLookupVerification {
+    if (!supportsSpeculativeTargetVerification(backend, config)) return .unavailable;
+    const e2b = config.family == .gemma and config.hidden_size == 1536 and
+        config.num_hidden_layers == 35 and config.num_kv_shared_layers == 20;
+    const gemma4_12b = config.family == .gemma and config.hidden_size == 3840 and config.num_hidden_layers == 48;
+    const e4b = gemma4E4bLayout(config);
+    if (!config.usesGemma4Channels() and !e2b and !e4b and !gemma4_12b) return .multi_query;
+    if (backend != .cuda and backend != .native) return .unavailable;
+    if (config.usesMoe() or config.gemma4_mtp_assistant or config.num_attention_heads == 0 or config.vocab_size != 262144 or
+        config.headDim() != 256 or config.global_head_dim != 512) return .unavailable;
+    if (config.isGemma4E2bDenseLayout() or e4b) return .decode_rows;
+    if (backend == .cuda and gemma4_12b and config.num_attention_heads == 16 and config.effectiveKVHeads() == 8 and
+        config.num_kv_shared_layers == 0) return .decode_rows;
+    return .unavailable;
+}
+
+pub fn supportsPromptLookupTarget(backend: ops.BackendKind, config: gpt_mod.Config) bool {
+    return promptLookupVerification(backend, config) != .unavailable;
+}
+
+/// Upper bound for eligible shared-pipeline targets. The resident
+/// decoders and model drafts have their own verification limits.
+pub fn promptLookupLimit(backend: ops.BackendKind) usize {
+    return switch (backend) {
+        .cuda => @min(8, runtime.tier.memory.generation_max_speculative_k),
+        .native => runtime.tier.memory.generation_max_speculative_k,
+        else => 0,
+    };
+}
+
+test "prompt lookup uses decode rows on E2B independently of model speculation" {
+    const config: gpt_mod.Config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 1536,
+        .num_hidden_layers = 35,
+        .vocab_size = 262144,
+        .ple_hidden_size = 256,
+        .num_kv_shared_layers = 20,
+        .intermediate_size = 6144,
+        .shared_layer_intermediate_size = 12288,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 1,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .position_encoding = .rope,
+        .sliding_window = 512,
+        .sliding_window_pattern = 5,
+    };
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.cuda, config));
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.native, config));
+    try std.testing.expect(!supportsPromptLookupTarget(.metal, config));
+    try std.testing.expect(supportsSpeculativeTargetVerification(.native, config));
+    try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, config));
+}
+
+test "prompt lookup excludes unqualified Gemma 4 layouts independently of model speculation" {
+    const gemma4: gpt_mod.Config = .{ .family = .gemma, .gemma4_channel_protocol = true };
+    try std.testing.expect(!supportsPromptLookupTarget(.cuda, gemma4));
+    try std.testing.expect(!supportsPromptLookupTarget(.native, gemma4));
+    try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, gemma4));
+    try std.testing.expect(supportsPromptLookupTarget(.native, .{ .family = .gemma }));
+}
+
+test "prompt lookup admits dense Gemma 4 12B CUDA decode rows only" {
+    var model: gpt_mod.Config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 3840,
+        .num_hidden_layers = 48,
+        .vocab_size = 262144,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+    };
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.cuda, model));
+    try std.testing.expectEqual(.unavailable, promptLookupVerification(.native, model));
+    try std.testing.expectEqual(.unavailable, promptLookupVerification(.metal, model));
+    model.num_local_experts = 128;
+    model.num_experts_per_tok = 8;
+    try std.testing.expectEqual(.unavailable, promptLookupVerification(.cuda, model));
+}
+
+test "prompt lookup verification width follows backend qualification" {
+    try std.testing.expectEqual(@as(usize, 8), promptLookupLimit(.cuda));
+    try std.testing.expectEqual(@as(usize, 0), promptLookupLimit(.metal));
+    try std.testing.expectEqual(@as(usize, runtime.tier.memory.generation_max_speculative_k), promptLookupLimit(.native));
+}
+
 pub fn supportsCudaVerifiedGreedyPair(config: *const gpt_mod.Config) bool {
-    return config.hasQwen35VisionArchitectureContract() and config.qwen35_device_only_state and
+    return config.hasQwen35VisionArchitectureContract() and config.recurrent_device_only_state and
         config.hidden_size == 1024 and config.vocab_size == 248320 and config.num_attention_heads == 8 and
         config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.sliding_window == 0 and
         @import("../ops/cuda/gated_delta.zig").packetGeometrySupported(config.qwen35_linear_num_key_heads, config.qwen35_linear_num_value_heads, config.qwen35_linear_key_head_dim, config.qwen35_linear_value_head_dim, config.qwen35_linear_conv_kernel_dim);
@@ -83,7 +190,7 @@ pub fn supportsCudaVerifiedGreedyPair(config: *const gpt_mod.Config) bool {
 
 test "verified pair route checks the released decoder geometry and resident state" {
     var small = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
-    small.qwen35_device_only_state = true;
+    small.recurrent_device_only_state = true;
     try std.testing.expect(supportsCudaVerifiedGreedyPair(&small));
     const storage = @import("decoder_storage.zig");
     var pool = storage.requestMetadataPool(storage.poolPlan(.cuda, .f16, &small, .{}));
@@ -93,10 +200,10 @@ test "verified pair route checks the released decoder geometry and resident stat
     try std.testing.expect(!pool.retainsFullPrefix(@as(usize, small.max_position_embeddings) + 1));
     pool.sliding_window_size = null;
     try std.testing.expect(pool.retainsFullPrefix(std.math.maxInt(usize)));
-    small.qwen35_device_only_state = false;
+    small.recurrent_device_only_state = false;
     try std.testing.expect(!supportsCudaVerifiedGreedyPair(&small));
     var large = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
-    large.qwen35_device_only_state = true;
+    large.recurrent_device_only_state = true;
     try std.testing.expect(!supportsCudaVerifiedGreedyPair(&large));
 }
 
@@ -232,21 +339,25 @@ pub fn wholeModelExecutionPrefillChunkSize(
     return wholeModelPrefillChunkSize(configured_chunk, scheduler_chunk, prompt_tokens);
 }
 
+fn gemma4E4bLayout(config: gpt_mod.Config) bool {
+    return config.family == .gemma and config.hidden_size == 2560 and config.num_hidden_layers == 42 and
+        config.num_kv_shared_layers == 18 and config.num_attention_heads == 8 and
+        config.num_key_value_heads == 2 and config.attention_head_dim == 256 and config.global_head_dim == 512 and
+        !config.gemma4_mtp_assistant and !config.usesMoe();
+}
+
 pub fn cudaE4bPrefillKvCapacity(config: gpt_mod.Config, prompt_tokens: usize, output_tokens: i32, context_limit: usize) ?usize {
-    if (config.family != .gemma or config.hidden_size != 2560 or config.num_hidden_layers != 42 or
-        config.num_kv_shared_layers != 18 or config.num_attention_heads != 8 or
-        config.num_key_value_heads != 2 or config.attention_head_dim != 256 or config.global_head_dim != 512 or
-        config.gemma4_mtp_assistant or config.usesMoe() or
-        prompt_tokens <= 2048 or output_tokens <= 0) return null;
+    if (!gemma4E4bLayout(config) or prompt_tokens <= 2048 or output_tokens <= 0) return null;
     const tokens = std.math.add(usize, prompt_tokens, @intCast(output_tokens)) catch return null;
     if (tokens > @min(context_limit, config.max_position_embeddings)) return null;
     const reserved_tokens = prompt_tokens + @min(@as(usize, @intCast(output_tokens)), 256);
     return std.mem.alignForward(usize, reserved_tokens, 16);
 }
 
-test "native prefill KV reservation honors qualified and model context limits" {
+test "native prefill KV reservation and prompt lookup honor qualified E4B limits" {
     var config = gpt_mod.Config{
         .family = .gemma,
+        .vocab_size = 262144,
         .hidden_size = 2560,
         .num_hidden_layers = 42,
         .num_kv_shared_layers = 18,
@@ -258,6 +369,10 @@ test "native prefill KV reservation honors qualified and model context limits" {
         .image_token_index = 255,
         .vision_patch_size = 14,
     };
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.cuda, config));
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.native, config));
+    try std.testing.expect(supportsSpeculativeTargetVerification(.native, config));
+    try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, config));
     try std.testing.expect(config.isMultimodal());
     try std.testing.expectEqual(@as(?usize, 131072), cudaE4bPrefillKvCapacity(config, 131040, 32, 131072));
     try std.testing.expect(cudaE4bPrefillKvCapacity(config, 131041, 32, 131072) == null);
@@ -357,13 +472,57 @@ pub fn positionedPrefillHostScratchCapacity(items: usize, seq: usize, vocab: usi
     return std.math.add(usize, arrays, 32 * 1024) catch error.ResourceLimitExceeded;
 }
 
-pub fn cudaCapturedPrefillGreedyEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_PREPARED_TAIL_GREEDY", true);
-}
-
 pub fn metalPreparedPrefillHiddenCaptureEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_ENABLE_METAL_PREFILL_HIDDEN_CAPTURE", false) and
         !platform.env.getenvBool("ANTFLY_GEMMA4_MTP_DISABLE_METAL_PREFILL_HIDDEN_CAPTURE");
+}
+
+test "Metal E2B dense layout qualifies for the prepared media runtime" {
+    // E2B's dense shape has its own donor-layer lookup; the E4B one
+    // rejects it.
+    const e2b_config = gpt_mod.Config{
+        .family = .gemma,
+        .position_encoding = .rope,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 1536,
+        .num_hidden_layers = 35,
+        .vocab_size = 262144,
+        .ple_hidden_size = 256,
+        .num_kv_shared_layers = 20,
+        .intermediate_size = 6144,
+        .shared_layer_intermediate_size = 12288,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 1,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .sliding_window = 512,
+    };
+    try std.testing.expect(e2b_config.isGemma4E2bDenseLayout());
+    try std.testing.expect(e2b_config.sharedKvPrefillDonorLayers() == null);
+    try std.testing.expect(e2b_config.metalE2bSharedKvPrefillDonorLayers() != null);
+    // E2B media takes planned prefill; its KV stays on the device only.
+    try std.testing.expect(metalDeviceOnlyKv(e2b_config, .f16));
+    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!metalDeviceOnlyKv(e2b_config, dtype));
+    var e2b_unsupported = e2b_config;
+    e2b_unsupported.hidden_size = 1537;
+    try std.testing.expect(!metalDeviceOnlyKv(e2b_unsupported, .f16));
+
+    // The prepared-embedding prefill chunks E2B at the same 512 rows as E4B.
+    try std.testing.expectEqual(@as(?usize, 512), metalPreparedEmbeddingChunkRows(e2b_config, 0));
+    try std.testing.expectEqual(@as(?usize, 1), metalPreparedEmbeddingChunkRows(e2b_config, 1));
+    try std.testing.expectEqual(@as(?usize, 128), metalPreparedEmbeddingChunkRows(e2b_config, 128));
+    try std.testing.expect(metalPreparedEmbeddingChunkRows(e2b_unsupported, 512) == null);
+
+    // A non-final chunk of a media prompt over 512 rows updates KV without a
+    // final row, which needs the donor-layer count.
+    try std.testing.expectEqual(@as(?usize, 15), metalKvOnlyDonorLayers(e2b_config));
+    try std.testing.expect(metalKvOnlyDonorLayers(e2b_unsupported) == null);
+}
+
+test "26B-A4B's planned route keeps its KV on the device only" {
+    const a4b = gpt_mod.Config{ .family = .gemma, .hidden_size = 2816, .num_hidden_layers = 30, .num_local_experts = 128, .num_experts_per_tok = 8, .num_shared_experts = 1, .expert_intermediate_size = 704 };
+    try std.testing.expect(metalDeviceOnlyKv(a4b, .f16));
+    try std.testing.expect(!metalDeviceOnlyKv(a4b, .f32));
 }
 
 test "Metal shared KV prefill keeps admitted chunks and isolates unsupported adapters" {
@@ -375,11 +534,11 @@ test "Metal shared KV prefill keeps admitted chunks and isolates unsupported ada
     try std.testing.expect(retainsPreparedPromptInputs(.metal, config));
     try std.testing.expect(retainsPreparedPromptInputs(.cuda, config));
     try std.testing.expect(!retainsPreparedPromptInputs(.native, config));
-    try std.testing.expect(supportsPreparedMediaRuntime(config, .f16));
-    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!supportsPreparedMediaRuntime(config, dtype));
+    try std.testing.expect(metalDeviceOnlyKv(config, .f16));
+    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!metalDeviceOnlyKv(config, dtype));
     var unsupported = config;
     unsupported.position_encoding = .absolute;
-    try std.testing.expect(!supportsPreparedMediaRuntime(unsupported, .f16));
+    try std.testing.expect(!metalDeviceOnlyKv(unsupported, .f16));
     unsupported = config;
     unsupported.gemma4_mtp_assistant = true;
     try std.testing.expect(metalPreparedEmbeddingChunkRows(unsupported, 512) == null);

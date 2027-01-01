@@ -21,11 +21,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 )
 
 func TestViewerRankedCandidates(t *testing.T) {
@@ -107,6 +111,210 @@ func TestViewerGoogleDriveCooldownAtEveryCheck(t *testing.T) {
 				require.Equal(t, denyAt, calls.Load())
 			})
 		}
+	}
+}
+
+func TestViewerDriveTransientResponses(t *testing.T) {
+	for _, target := range []struct {
+		name, provider string
+		requests       int
+	}{
+		{"google", ProviderGoogleWorkspace, 1},
+		{"graph-content", ProviderMicrosoft365, 1},
+		{"graph-metadata", ProviderMicrosoft365, 2},
+	} {
+		for _, tc := range []struct {
+			status int
+			code   string
+		}{
+			{429, "throttled"},
+			{503, "unavailable"},
+		} {
+			for _, stalled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%d/stalled=%t", target.name, tc.status, stalled), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+						defer cancel()
+						calls := 0
+						client := &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+							calls++
+							if calls < target.requests {
+								resp := microsoftTestResponse(http.StatusFound, "")
+								resp.Header.Set("Location", "https://contoso.sharepoint.com/report.txt")
+								return resp, nil
+							}
+							resp := microsoftTestResponse(tc.status, "private provider diagnostics")
+							resp.Header.Set("Retry-After", "60")
+							if stalled {
+								resp.Body = stalledPublisherBody{r.Context()}
+							}
+							return resp, nil
+						})}
+						var c *CollaborationConnector
+						cfg := CollaborationConfig{Resource: "drive"}
+						item := ViewerItem{Provider: target.provider, FileID: "file", Revision: "v1"}
+						if target.provider == ProviderGoogleWorkspace {
+							c = &CollaborationConnector{ProviderName: target.provider, DriveBase: "https://fixture.test", HTTPClient: withDriveScopes(client, "https://www.googleapis.com/auth/drive.readonly"), Services: []string{"drive"}}
+						} else {
+							c = newMicrosoftConnectorFixture(t).connector
+							c.HTTPClient = client
+							cfg.DriveID, item.DriveID = "drive", "drive"
+							item.ETag, item.ContentRevision = "etag1", "revision"
+						}
+						allowed, failure := checkViewers(ctx, "viewer_recheck", c.DriveViewer(cfg), []ViewerItem{item})
+						require.NoError(t, ctx.Err())
+						require.Nil(t, allowed)
+						require.Equal(t, &SearchFailure{Code: tc.code, RetryAfter: 60}, failure)
+						require.Equal(t, target.requests, calls)
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestViewerGoogleDriveGrantPerPass(t *testing.T) {
+	var tokens, reads atomic.Int32
+	source := googleTestTokenSource(func() (*oauth2.Token, error) {
+		pass := tokens.Add(1)
+		scope := "drive.metadata.readonly"
+		switch pass {
+		case 1:
+			scope = "drive.readonly"
+		case 2:
+			scope = "drive.file"
+		}
+		token := &oauth2.Token{AccessToken: fmt.Sprint(pass)}
+		return token.WithExtra(map[string]any{"scope": "https://www.googleapis.com/auth/" + scope}), nil
+	})
+	client := fixtureClient(t, func(r *http.Request) (int, any) {
+		reads.Add(1)
+		if r.Header.Get("Authorization") != fmt.Sprint("Bearer ", tokens.Load()) {
+			return 401, nil
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/files/")
+		return 200, map[string]any{"id": id, "version": "v1", "isAppAuthorized": id != "file0", "capabilities": map[string]any{"canDownload": true}}
+	})
+	client.Transport = &oauth2.Transport{Base: client.Transport, Source: source}
+	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, DriveBase: "https://fixture.test", HTTPClient: client, Services: []string{"drive"}}
+	check := c.DriveViewer(CollaborationConfig{Resource: "drive", SharedDriveID: "team"})
+	items := make([]ViewerItem, 8)
+	for i := range items {
+		items[i] = ViewerItem{Provider: c.ProviderName, FileID: fmt.Sprint("file", i), DriveID: "team", Revision: "v1"}
+	}
+	for _, skipped := range [][]ViewerItem{nil, {
+		{Provider: c.ProviderName, FileID: "file", DriveID: "other", Revision: "v1"},
+		{Provider: c.ProviderName, FileID: "invalid/id", DriveID: "team", Revision: "v1"},
+		{Provider: c.ProviderName, FileID: "file", DriveID: "team"},
+	}} {
+		allowed, err := check(t.Context(), skipped)
+		require.NoError(t, err)
+		require.Equal(t, make([]bool, len(skipped)), allowed)
+	}
+	require.Zero(t, tokens.Load())
+	require.Zero(t, reads.Load())
+
+	allowed, err := check(t.Context(), items)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, true, true, true, true, true, true, true}, allowed)
+	require.Equal(t, int32(1), tokens.Load())
+	require.Equal(t, int32(len(items)), reads.Load())
+
+	// A fresh drive.file grant denies file0 despite its download capability.
+	page := RankedPage{proofs: []viewerProof{{check: check, items: items}}}
+	require.Equal(t, &SearchFailure{Code: "access_changed"}, page.verifyViewers(t.Context()))
+	require.Equal(t, int32(2), tokens.Load())
+	require.Equal(t, int32(2*len(items)), reads.Load())
+
+	// Metadata-only scope cannot authorize even an app-approved file.
+	allowed, err = check(t.Context(), items)
+	require.NoError(t, err)
+	require.Equal(t, make([]bool, len(items)), allowed)
+	require.Equal(t, int32(3), tokens.Load())
+	require.Equal(t, int32(2*len(items)), reads.Load())
+}
+
+func TestViewerDeadlineWhileGoogleCredentialsRefresh(t *testing.T) {
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pooled=%t", pooled), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				source := googleTestTokenSource(func() (*oauth2.Token, error) {
+					if calls.Add(1) == 1 {
+						time.Sleep(10 * time.Second) // OAuth keeps a longer-lived credential context.
+					}
+					return nil, &GoogleHTTPError{Status: 503}
+				})
+				client := &http.Client{Transport: &oauth2.Transport{Source: source}}
+				if pooled {
+					client = GoogleHTTPClient(t.Context(), &google.Credentials{TokenSource: source})
+				}
+				c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, HTTPClient: client, Services: []string{"drive"}}
+				cfg := CollaborationConfig{Resource: "drive"}
+				check := c.DriveViewer(cfg)
+				items := []ViewerItem{{Provider: c.ProviderName, FileID: "file", Revision: "v1"}}
+				start := time.Now()
+				for i := 0; i < 3; i++ {
+					if pooled {
+						check = c.DriveViewer(cfg)
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+					got, err := check(ctx, items)
+					cancel()
+					require.Nil(t, got)
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, time.Duration(i+1)*time.Second, time.Since(start))
+					require.Equal(t, int32(1), calls.Load(), "cancelled waiters must not pile up refreshes")
+				}
+				time.Sleep(8 * time.Second)
+				_, err := check(t.Context(), items)
+				require.Error(t, err)
+				require.Equal(t, int32(2), calls.Load(), "the next pass must try a fresh grant")
+			})
+		})
+	}
+}
+
+func TestViewerGoogleDriveRefreshFailure(t *testing.T) {
+	for _, code := range []int{200, 429, 503} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var tokens, reads atomic.Int32
+			source := googleTestTokenSource(func() (*oauth2.Token, error) {
+				tokens.Add(1)
+				if code == 200 {
+					cancel()
+					return (&oauth2.Token{AccessToken: "fixture"}).WithExtra(map[string]any{"scope": "https://www.googleapis.com/auth/drive.readonly"}), nil
+				}
+				return nil, &oauth2.RetrieveError{Response: &http.Response{StatusCode: code, Header: http.Header{"Retry-After": {"60"}}}}
+			})
+			client := fixtureClient(t, func(*http.Request) (int, any) {
+				reads.Add(1)
+				return 500, nil
+			})
+			client.Transport = &oauth2.Transport{Base: client.Transport, Source: source}
+			c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, DriveBase: "https://fixture.test", HTTPClient: client, Services: []string{"drive"}}
+			check := c.DriveViewer(CollaborationConfig{Resource: "drive"})
+			items := make([]ViewerItem, maxWindow)
+			for i := range items {
+				items[i] = ViewerItem{Provider: c.ProviderName, FileID: fmt.Sprint("file", i), Revision: "v1"}
+			}
+			allowed, failure := checkViewers(ctx, "viewer_check", check, items)
+			require.Nil(t, allowed)
+			switch code {
+			case 200:
+				require.Equal(t, &SearchFailure{Code: "timeout"}, failure)
+				_, err := check(ctx, items)
+				require.ErrorIs(t, err, context.Canceled)
+			case 429:
+				require.Equal(t, &SearchFailure{Code: "throttled", RetryAfter: 60}, failure)
+			case 503:
+				require.Equal(t, &SearchFailure{Code: "unavailable", RetryAfter: 60}, failure)
+			}
+			require.Equal(t, int32(1), tokens.Load())
+			require.Zero(t, reads.Load())
+		})
 	}
 }
 

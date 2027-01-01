@@ -33,7 +33,7 @@ fn now() u64 {
     _ = std.posix.system.clock_gettime(.MONOTONIC, &t);
     return @intCast(@as(i128, t.sec) * std.time.ns_per_s + t.nsec);
 }
-fn boundaryForward(cb: *const inference.ops.ComputeBackend, cfg: inference.models.gliner_boundary.Config, prepared: *const processor.PreparedBatch, entities: bool, bf16_encoder: bool) !Forward {
+fn boundaryForward(cb: *const inference.ops.ComputeBackend, cfg: inference.models.gliner_boundary.Config, prepared: *const processor.PreparedBatch, entities: bool) !Forward {
     const b = prepared.samples.len;
     if (cb.kind() == .native) {
         if (entities) return error.UnsupportedNativeEntityComparison;
@@ -49,7 +49,7 @@ fn boundaryForward(cb: *const inference.ops.ComputeBackend, cfg: inference.model
     }
     const words = prepared.word_width;
     const queries = prepared.query_width;
-    var encoded = try inference.architectures.gliner_boundary_engine_device.encodeDevice(cb, A, &cfg, prepared, .{ .experimental_bf16_encoder = bf16_encoder });
+    var encoded = try inference.architectures.gliner_boundary_engine_device.encodeDevice(cb, A, &cfg, prepared, .{});
     defer encoded.deinit();
     if (!entities) {
         var classified = try inference.architectures.gliner_boundary_tasks_device.classify(encoded.math, &cfg, .{
@@ -191,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
             var ended: ?u64 = null;
             if (boundary_config != null) {
                 const config = boundary_config.?;
-                const result = try boundaryForward(&cb, config, &prepared.?, case.kind == .entities, (precision == .bf16 or precision == .bf16_full));
+                const result = try boundaryForward(&cb, config, &prepared.?, case.kind == .entities);
                 forward_count += 1;
                 values = result.values;
                 ended = result.ended;

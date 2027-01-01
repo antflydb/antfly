@@ -66,7 +66,57 @@ const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     .rotated_f16 = "attention_match_rotated_f16",
     .rotated_f32 = "attention_match_rotated_f32",
     .rotate_queries = "attention_match_rotate_queries",
+    .partial_word_f16 = "attention_match_partial_word_f16",
+    .partial_word_f32 = "attention_match_partial_word_f32",
+    .rotated_word_f16 = "attention_match_rotated_word_f16",
+    .rotated_word_f32 = "attention_match_rotated_word_f32",
+    .append_word_f16 = "attention_match_append_word_f16",
+    .append_word_f32 = "attention_match_append_word_f32",
 });
+
+/// One donor layer's planned slot in the runner's device table
+/// (`Runner.settle`): its descriptors before and after the settled append,
+/// and the device word holding the append's first position.
+pub const Slot = struct {
+    layer: u32,
+    /// Byte offset of the layer's region in `Runner.table`.
+    offset: usize,
+    heads: usize,
+    dim: usize,
+    window: u32,
+    /// The append this slot was last settled for: first position and rows.
+    first: u64 = 0,
+    rows: usize = 0,
+    settled: bool = false,
+    /// Partial launches per query row: one per 256 kept rows after the
+    /// append. A launch argument, so a change records the frame again.
+    splits: usize = 0,
+    /// The most splits the slot's attention can take, which sizes its
+    /// scratch: a planned forward's arena layout then holds at every split
+    /// count, so a step past 256 more rows records its frame again without
+    /// missing an arena place.
+    max_splits: usize = 0,
+    compressed: bool = false,
+};
+
+/// Where a planned attention's scratch goes and how it is chunked.
+pub const AttendScratch = struct { chunk_rows: usize, partial_bytes: usize, rotated_bytes: usize };
+
+pub const PlannedAttend = struct {
+    queries: Buffer,
+    output: Buffer,
+    log_mass: ?Buffer = null,
+    query_rows: usize,
+    query_heads: usize,
+    /// Query position minus the slot's settled first position: fixed for a
+    /// chunk shape, so a recording that takes it serves every step.
+    position_offset: u64,
+    scale: f32,
+    softcap: f32 = 0,
+    partials: Buffer,
+    rotated: Buffer = .{},
+    chunk_rows: usize,
+};
 
 pub const Runner = struct {
     context: *Context,
@@ -77,6 +127,17 @@ pub const Runner = struct {
     status: Buffer = .{},
     max_device_bytes: usize,
     max_scratch_bytes: usize = 64 * 1024 * 1024,
+    /// Planned dispatch (`settle`): every donor layer's descriptors before
+    /// and after its settled append and its position word, in persistent
+    /// device memory a recorded frame reads; the slots that place them; and
+    /// a sticky non-finite status that frames never read back.
+    table: Buffer = .{},
+    slots: []Slot = &.{},
+    slots_allocator: ?std.mem.Allocator = null,
+    planned_status: Buffer = .{},
+    /// Pinned copy of `planned_status`, refreshed asynchronously at each
+    /// settle of the first slot and read at the next one.
+    status_host: ?*anyopaque = null,
 
     pub fn init(context: *Context, max_device_bytes: usize) !Runner {
         try context.makeCurrent();
@@ -93,6 +154,12 @@ pub const Runner = struct {
         self.partials.free(self.context);
         self.status.free(self.context);
         self.rotated_queries.free(self.context);
+        self.table.free(self.context);
+        self.planned_status.free(self.context);
+        if (self.status_host) |host| if (self.context.driver.fns.cuMemFreeHost) |free_host| {
+            _ = free_host(host);
+        };
+        if (self.slots_allocator) |allocator| allocator.free(self.slots);
         self.program.deinitCurrent(&self.context.driver) catch return;
         self.* = undefined;
     }
@@ -238,6 +305,278 @@ pub const Runner = struct {
             offset += rows;
         }
         try control.check();
+    }
+
+    /// Lay out the planned table for `state`'s donor layers once.
+    fn preparePlanned(self: *Runner, state: *storage.DeviceState) !void {
+        if (self.slots_allocator != null) return;
+        var layers: usize = 0;
+        var max_heads: usize = 0;
+        var index: usize = 0;
+        while (index < state.heads.len) {
+            const first = state.heads[index].layer;
+            var end = index + 1;
+            while (end < state.heads.len and state.heads[end].layer == first) : (end += 1) {}
+            layers += 1;
+            max_heads = @max(max_heads, end - index);
+            index = end;
+        }
+        if (layers == 0 or layers > 256 or max_heads == 0 or max_heads > 64) return error.InvalidAttentionShape;
+        const stride = std.mem.alignForward(usize, 2 * max_heads * @sizeOf(Descriptor) + @sizeOf(u64), 256);
+        const slots = try state.allocator.alloc(Slot, layers);
+        errdefer state.allocator.free(slots);
+        index = 0;
+        for (slots, 0..) |*slot, at| {
+            const head = state.heads[index];
+            var end = index + 1;
+            while (end < state.heads.len and state.heads[end].layer == head.layer) : (end += 1) {}
+            // A local window keeps at most its window plus one append; a
+            // full-history layer at most the admitted context.
+            var kept: usize = if (head.window != 0) @as(usize, head.window) + 512 else checkpoint.max_context_tokens;
+            for (state.heads[index..end]) |member| kept = @max(kept, member.capacity);
+            slot.* = .{ .layer = head.layer, .offset = at * stride, .heads = end - index, .dim = head.dim, .window = head.window, .max_splits = (kept + 255) / 256 };
+            index = end;
+        }
+        try self.reserve(&self.table, layers * stride);
+        try self.reserve(&self.planned_status, @sizeOf(c_int));
+        const zero: c_int = 0;
+        try self.planned_status.copyFromHost(self.context, std.mem.asBytes(&zero));
+        const alloc_host = self.context.driver.fns.cuMemAllocHost orelse return error.CudaSymbolMissing;
+        var host: ?*anyopaque = null;
+        if (alloc_host(&host, @sizeOf(c_int)) != driver.CUDA_SUCCESS or host == null) return error.CudaHostAllocationFailed;
+        @as(*c_int, @ptrCast(@alignCast(host.?))).* = 0;
+        self.status_host = host;
+        self.slots = slots;
+        self.slots_allocator = state.allocator;
+    }
+
+    fn slotFor(self: *Runner, layer: u32) !*Slot {
+        for (self.slots) |*slot| if (slot.layer == layer) return slot;
+        return error.UnsupportedKvSnapshotLayout;
+    }
+
+    /// The layer's slot when it is settled for the append of `rows` rows at
+    /// `first_position` and its heads still stand there, else null.
+    pub fn settledSlot(self: *Runner, state: *storage.DeviceState, layer: u32, first_position: u64, rows: usize) ?*const Slot {
+        if (self.slots_allocator == null) return null;
+        const slot = self.slotFor(layer) catch return null;
+        if (!slot.settled or slot.first != first_position or slot.rows != rows) return null;
+        const heads = state.layer(layer) catch return null;
+        for (heads) |head| if (head.logical_length != first_position + rows) return null;
+        return slot;
+    }
+
+    /// The layer's slot when its settled append ends at `end` and its heads
+    /// stand there: what a layer reading this donor's rows attends.
+    pub fn settledThrough(self: *Runner, state: *storage.DeviceState, layer: u32, end: u64) ?*const Slot {
+        if (self.slots_allocator == null) return null;
+        const slot = self.slotFor(layer) catch return null;
+        if (!slot.settled or slot.first + slot.rows != end) return null;
+        return self.settledSlot(state, layer, slot.first, slot.rows);
+    }
+
+    /// Do the host side of one donor layer's append of `rows` rows at
+    /// `first_position` before any kernel runs: trim the local window of the
+    /// preceding completed append, grow, write the descriptors before and
+    /// after the append and the position word into the layer's table
+    /// region (stream-ordered after every earlier launch), and advance the
+    /// rows and logical lengths. The append and attention kernels then take
+    /// only device addresses and fixed shapes, so a recorded frame repeats
+    /// them at any step. Settling again for the same append is a no-op: a
+    /// frame that is refused or declined after it runs unframed with the
+    /// same table. Nothing changes on failure.
+    pub fn settle(self: *Runner, state: *storage.DeviceState, layer: u32, first_position: u64, rows: usize, control: Control) !*const Slot {
+        try control.check();
+        if (state.context != self.context) return error.InvalidCudaState;
+        try self.context.makeCurrent();
+        if (try self.context.streamCaptureActive()) return error.CompactionDuringGraphCapture;
+        try self.preparePlanned(state);
+        if (self.settledSlot(state, layer, first_position, rows)) |slot| return slot;
+        const slot = try self.slotFor(layer);
+        // Once per pass: the first donor layer settles first in every pass.
+        if (slot == &self.slots[0]) try self.pollPlannedStatus();
+        if (rows == 0 or rows > 512 or first_position < state.initial_logical_length) return error.InvalidAttentionShape;
+        const end = std.math.add(u64, first_position, rows) catch return error.InvalidAttentionShape;
+        if (end > checkpoint.max_context_tokens) return error.CompactionAppendLimit;
+        const heads = try state.layer(layer);
+        if (heads.len != slot.heads or heads[0].dim != slot.dim) return error.InvalidAttentionShape;
+        for (heads, 0..) |head, i| {
+            try storage.validateCompressed(head);
+            if (head.head != i or head.dim != slot.dim or head.logical_length != first_position or head.rows > head.capacity or
+                head.capacity == 0 or head.capacity > 262144 or head.start >= head.capacity or head.window > 131072)
+                return error.InvalidAttentionShape;
+        }
+        // The trim and growth change no logical row; the append's
+        // bookkeeping is committed only once the table is written.
+        for (heads) |*head| if (head.window != 0 and head.rows > head.window) {
+            const drop = head.rows - head.window;
+            head.start = (head.start + drop) % head.capacity;
+            head.rows -= drop;
+            head.rollback_floor = head.logical_length;
+        };
+        for (heads) |*head| {
+            const required = head.rows + rows;
+            const capacity = if (head.window == 0) ((required + 255) / 256) * 256 else @max(required, @as(usize, head.window) + 512);
+            try state.grow(head, capacity, self.max_device_bytes, control);
+        }
+        var region: [2 * 64 * @sizeOf(Descriptor) + @sizeOf(u64)]u8 align(8) = undefined;
+        const before: []Descriptor = @as([*]Descriptor, @ptrCast(&region))[0..heads.len];
+        const after: []Descriptor = @as([*]Descriptor, @ptrCast(&region))[heads.len .. 2 * heads.len];
+        var max_rows: usize = 0;
+        var compressed = false;
+        for (heads, before, after) |head, *pre, *post| {
+            pre.* = descriptor(head);
+            post.* = pre.*;
+            post.rows = head.rows + rows;
+            max_rows = @max(max_rows, head.rows + rows);
+            compressed = compressed or head.compressed_rows != 0;
+        }
+        const position_at = 2 * heads.len * @sizeOf(Descriptor);
+        std.mem.writeInt(u64, region[position_at..][0..8], first_position, .little);
+        const target = try self.table.borrowRange(slot.offset, position_at + @sizeOf(u64));
+        try target.copyFromHost(self.context, region[0 .. position_at + @sizeOf(u64)]);
+        for (heads) |*head| {
+            head.rollback_floor = first_position;
+            head.rows += rows;
+            head.logical_length = end;
+        }
+        var all = true;
+        for (state.heads) |head| all = all and head.logical_length == end;
+        if (all) state.logical_length = end;
+        slot.first = first_position;
+        slot.rows = rows;
+        slot.splits = (max_rows + 255) / 256;
+        slot.compressed = compressed;
+        slot.settled = true;
+        return slot;
+    }
+
+    /// The layer's descriptors as they stand now, as its slot's "after"
+    /// table, for an attention with no append of its own at `position` (a
+    /// shared layer reading a donor that was not settled this pass).
+    pub fn settleCurrent(self: *Runner, state: *storage.DeviceState, layer: u32, position: u64, control: Control) !*const Slot {
+        try control.check();
+        try self.context.makeCurrent();
+        if (try self.context.streamCaptureActive()) return error.CompactionDuringGraphCapture;
+        try self.preparePlanned(state);
+        const slot = try self.slotFor(layer);
+        const heads = try state.layer(layer);
+        if (heads.len != slot.heads) return error.InvalidAttentionShape;
+        var region: [2 * 64 * @sizeOf(Descriptor) + @sizeOf(u64)]u8 align(8) = undefined;
+        const after: []Descriptor = @as([*]Descriptor, @ptrCast(&region))[heads.len .. 2 * heads.len];
+        var max_rows: usize = 0;
+        var compressed = false;
+        for (heads, after) |head, *post| {
+            try storage.validateCompressed(head);
+            post.* = descriptor(head);
+            max_rows = @max(max_rows, head.rows);
+            compressed = compressed or head.compressed_rows != 0;
+        }
+        const position_at = 2 * heads.len * @sizeOf(Descriptor);
+        std.mem.writeInt(u64, region[position_at..][0..8], position, .little);
+        const from = heads.len * @sizeOf(Descriptor);
+        const target = try self.table.borrowRange(slot.offset + from, position_at + @sizeOf(u64) - from);
+        try target.copyFromHost(self.context, region[from .. position_at + @sizeOf(u64)]);
+        // Not an append: a later settle of this layer writes both tables.
+        slot.settled = false;
+        slot.first = position;
+        slot.splits = (max_rows + 255) / 256;
+        slot.compressed = compressed;
+        return slot;
+    }
+
+    fn descriptor(head: storage.Head) Descriptor {
+        return .{ .keys = head.keys.ptr, .values = head.values.ptr, .bias = head.bias.ptr, .positions = head.positions.ptr, .coverage_ends = head.coverage_ends.ptr, .rows = head.rows, .capacity = head.capacity, .start = head.start, .encoded_keys = head.encoded_keys.ptr, .encoded_values = head.encoded_values.ptr, .spans = head.spans.ptr, .compressed_rows = head.compressed_rows, .span_count = head.span_count };
+    }
+
+    fn beforeTable(self: *const Runner, slot: *const Slot) u64 {
+        return self.table.ptr + slot.offset;
+    }
+    fn afterTable(self: *const Runner, slot: *const Slot) u64 {
+        return self.table.ptr + slot.offset + slot.heads * @sizeOf(Descriptor);
+    }
+    fn positionWord(self: *const Runner, slot: *const Slot) u64 {
+        return self.table.ptr + slot.offset + 2 * slot.heads * @sizeOf(Descriptor);
+    }
+
+    /// What a recorded frame bakes in from the slot: a change records it
+    /// again (`settlePlanStepKv`).
+    pub fn slotFacts(self: *const Runner, slot: *const Slot) [6]u64 {
+        return .{ self.table.ptr + slot.offset, self.planned_status.ptr, slot.splits, slot.heads, slot.dim, @intFromBool(slot.compressed) };
+    }
+
+    /// Launch the settled append of `rows` rows. No synchronization; its
+    /// non-finite status is sticky (`checkPlannedStatus`).
+    pub fn launchAppend(self: *Runner, precision: storage.Precision, slot: *const Slot, keys: Buffer, values: Buffer, rows: usize) !void {
+        if (!slot.settled or rows != slot.rows) return error.InvalidAttentionMatchCache;
+        const count = rows * slot.heads * slot.dim;
+        if (keys.ptr == 0 or values.ptr == 0 or keys.len < count * 4 or values.len < count * 4) return error.InvalidAttentionShape;
+        try self.launch(if (precision == .f16) self.program.function(.append_word_f16) else self.program.function(.append_word_f32), (count + 255) / 256, 1, .{ keys.ptr, values.ptr, self.beforeTable(slot), int(slot.heads), int(slot.dim), int(rows), self.positionWord(slot), self.planned_status.ptr });
+    }
+
+    /// Scratch a planned attention of `query_rows` rows takes from the slot.
+    pub fn attendScratch(self: *const Runner, slot: *const Slot, query_rows: usize, query_heads: usize) !AttendScratch {
+        if (query_rows == 0 or query_heads == 0 or query_heads > 256 or query_heads % slot.heads != 0 or slot.splits == 0) return error.InvalidAttentionShape;
+        const per_row = query_heads * @max(slot.splits, slot.max_splits) * (slot.dim + 2) * 4;
+        const rotation_per_row = if (slot.compressed) query_heads * slot.dim * 4 else 0;
+        const chunk_rows = @min(@as(usize, 16), self.max_scratch_bytes / (per_row + rotation_per_row));
+        if (chunk_rows == 0) return error.CompactionWorkspaceLimit;
+        const rows = @min(query_rows, chunk_rows);
+        return .{ .chunk_rows = chunk_rows, .partial_bytes = rows * per_row, .rotated_bytes = rows * rotation_per_row };
+    }
+
+    /// Launch the attention over the slot's settled "after" table. Chunks
+    /// of query rows reuse the scratch in stream order; nothing synchronizes.
+    pub fn launchAttend(self: *Runner, precision: storage.Precision, slot: *const Slot, request: PlannedAttend) !void {
+        const dim = slot.dim;
+        const count = request.query_rows * request.query_heads * dim;
+        if (request.queries.ptr == 0 or request.output.ptr == 0 or request.queries.len < count * 4 or request.output.len < count * 4 or
+            !std.math.isFinite(request.scale) or request.scale <= 0 or !std.math.isFinite(request.softcap) or request.softcap < 0)
+            return error.InvalidAttentionShape;
+        if (overlaps(request.queries, request.output)) return error.InvalidAttentionShape;
+        const per_row = request.query_heads * slot.splits * (dim + 2) * 4;
+        if (request.chunk_rows == 0 or request.partials.len < @min(request.query_rows, request.chunk_rows) * per_row) return error.CompactionWorkspaceLimit;
+        if (slot.compressed and request.rotated.len < @min(request.query_rows, request.chunk_rows) * request.query_heads * dim * 4) return error.CompactionWorkspaceLimit;
+        const table = self.afterTable(slot);
+        const word = self.positionWord(slot);
+        var offset: usize = 0;
+        while (offset < request.query_rows) {
+            const rows = @min(request.chunk_rows, request.query_rows - offset);
+            const q = request.queries.ptr + offset * request.query_heads * dim * 4;
+            const out = request.output.ptr + offset * request.query_heads * dim * 4;
+            const mass = if (request.log_mass) |buffer| buffer.ptr + offset * request.query_heads * 4 else @as(usize, 0);
+            const position_offset = request.position_offset + offset;
+            if (slot.compressed) {
+                try self.launch(self.program.function(.rotate_queries), rows * request.query_heads, 1, .{ q, request.rotated.ptr, int(dim) });
+                try self.launch(if (precision == .f16) self.program.function(.rotated_word_f16) else self.program.function(.rotated_word_f32), slot.splits, rows * request.query_heads, .{ q, request.rotated.ptr, table, request.partials.ptr, int(request.query_heads), int(slot.heads), int(dim), int(slot.splits), word, @as(u64, position_offset), request.scale, request.softcap, @as(u64, slot.window) });
+            } else {
+                try self.launch(if (precision == .f16) self.program.function(.partial_word_f16) else self.program.function(.partial_word_f32), slot.splits, rows * request.query_heads, .{ q, @as(u64, 0), table, request.partials.ptr, int(request.query_heads), int(slot.heads), int(dim), int(slot.splits), word, @as(u64, position_offset), request.scale, request.softcap, @as(u64, slot.window) });
+            }
+            try self.launch(self.program.function(.merge), rows * request.query_heads, 1, .{ request.partials.ptr, out, mass, int(dim), int(slot.splits) });
+            offset += rows;
+        }
+    }
+
+    /// Read the sticky planned status, fenced: after every planned launch so
+    /// far. Use where the host waits anyway (eager calls, export).
+    pub fn checkPlannedStatus(self: *Runner) !void {
+        if (self.planned_status.ptr == 0) return;
+        try self.context.makeCurrent();
+        if (try self.context.streamCaptureActive()) return error.CompactionDuringGraphCapture;
+        var status: c_int = 0;
+        try self.planned_status.copyToHost(self.context, std.mem.asBytes(&status));
+        try self.context.synchronize();
+        if (status != 0) return error.NonFiniteAttention;
+    }
+
+    /// Read the pinned status copy the last settle queued and queue a new
+    /// one: a frame's non-finite append is reported a step or two later,
+    /// with no wait.
+    fn pollPlannedStatus(self: *Runner) !void {
+        const host = self.status_host orelse return;
+        if (@as(*volatile c_int, @ptrCast(@alignCast(host))).* != 0) return error.NonFiniteAttention;
+        const copy = self.context.driver.fns.cuMemcpyDtoHAsync;
+        if (copy(host, self.planned_status.ptr, @sizeOf(c_int), self.context.stream) != driver.CUDA_SUCCESS) return error.CudaDriverError;
     }
 
     fn launch(self: *Runner, function: driver.CUfunction, x: usize, y: usize, args: anytype) !void {

@@ -411,6 +411,19 @@ test "QuePaxa rejects wrong WAL path types without falling back to initial enrol
     try std.testing.expectError(error.InvalidVoterWalGeneration, selected.openDir(io, tmp.dir));
 }
 
+// This selector fixture uses an opaque payload and a plaintext test WAL.
+fn publishFixture(generation: @import("wal").voter_wal.Generation, io: std.Io, root: std.Io.Dir) !void {
+    const voter_wal = @import("wal").voter_wal;
+    const dir = try generation.openDir(io, root);
+    defer dir.close(io);
+    const journal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+    defer journal.close(io);
+    try generation.publish(io, root, &.{
+        .journal = try voter_wal.JournalPin.capture(io, journal, false),
+        .snapshot = try dir.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }),
+    });
+}
+
 test "QuePaxa voter WAL publication selects a complete generation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -446,7 +459,7 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         var candidate = try WAL.open(path, .{ .backend = .lsm });
         defer candidate.close();
         try std.testing.expectEqual(cut, try source.writeCompactedVoter(a, &candidate, .{ .snapshot = cut, .key = key }));
-        try std.testing.expectError(error.FileNotFound, selected.publish(io, tmp.dir));
+        try std.testing.expectError(error.FileNotFound, publishFixture(selected, io, tmp.dir));
         try std.testing.expectEqual(@as(?Generation, null), try Generation.read(io, tmp.dir));
     }
     {
@@ -455,11 +468,11 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         // The data host separately authenticates the native snapshot package.
         const snapshot = try generation_dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
         defer snapshot.close(io);
-        try std.testing.expectError(error.InvalidVoterWalGeneration, selected.publish(io, tmp.dir));
+        try std.testing.expectError(error.InvalidVoterWalGeneration, publishFixture(selected, io, tmp.dir));
         try std.testing.expectEqual(@as(?Generation, null), try Generation.read(io, tmp.dir));
         try snapshot.writeStreamingAll(io, "test snapshot");
         try snapshot.sync(io);
-        try selected.publish(io, tmp.dir);
+        try publishFixture(selected, io, tmp.dir);
     }
     try std.Io.Dir.rename(tmp.dir, voter_wal.selected_name, tmp.dir, "pointer", io);
     try std.Io.Dir.rename(tmp.dir, voter_wal.wal_name, tmp.dir, "original", io);
@@ -483,7 +496,7 @@ test "QuePaxa voter WAL publication selects a complete generation" {
     }
     const successor = published: {
         const replacement = try Generation.stage(io, tmp.dir, reopened.cut, reopened.snapshot);
-        try std.testing.expectError(error.FileNotFound, replacement.publish(io, tmp.dir));
+        try std.testing.expectError(error.FileNotFound, publishFixture(replacement, io, tmp.dir));
         try std.testing.expectEqualDeep(reopened, (try Generation.read(io, tmp.dir)).?);
         var candidate = try WAL.open(path, .{ .backend = .lsm });
         defer candidate.close();
@@ -506,6 +519,12 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         defer snapshot.close(io);
         try snapshot.writeStreamingAll(io, "later test snapshot");
         try snapshot.sync(io);
+        const journal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+        defer journal.close(io);
+        const files: voter_wal.StagedFiles = .{
+            .journal = try voter_wal.JournalPin.capture(io, journal, false),
+            .snapshot = try snapshot.stat(io),
+        };
         var vtable = io.vtable.*;
         vtable.fileSync = PublicationFault.sync;
         var faulty = io;
@@ -515,7 +534,7 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         for (0..4) |barrier| {
             PublicationFault.remaining = barrier;
             var attempted = false;
-            try std.testing.expectError(error.NoSpaceLeft, later.publishTracked(faulty, tmp.dir, &attempted));
+            try std.testing.expectError(error.NoSpaceLeft, later.publishTracked(faulty, tmp.dir, &files, &attempted));
             try std.testing.expect(!attempted);
             try std.testing.expectEqualDeep(reopened, (try Generation.read(io, tmp.dir)).?);
             try tmp.dir.access(io, &later.name(), .{});
@@ -525,7 +544,7 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         // observe the new selector, but cleanup must first settle it.
         PublicationFault.remaining = 4;
         var replaced = false;
-        try std.testing.expectError(error.NoSpaceLeft, later.publishTracked(faulty, tmp.dir, &replaced));
+        try std.testing.expectError(error.NoSpaceLeft, later.publishTracked(faulty, tmp.dir, &files, &replaced));
         try std.testing.expect(replaced);
         const visible = (try Generation.read(io, tmp.dir)).?;
         try std.testing.expectEqualDeep(later, visible);
@@ -581,6 +600,98 @@ test "QuePaxa voter WAL publication selects a complete generation" {
     try std.testing.expectError(error.FileNotFound, unavailable.openDir(io, tmp.dir));
     try tmp.dir.writeFile(io, .{ .sub_path = voter_wal.selected_name, .data = "incomplete pointer" });
     try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.read(io, tmp.dir));
+}
+
+test "QuePaxa voter WAL publication pins protected enrollment and the verified snapshot until selection" {
+    const voter_wal = @import("wal").voter_wal;
+    const Generation = voter_wal.Generation;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const ring = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(ring);
+    const root = std.fs.path.dirname(ring).?;
+    const cut: qp.membership.Anchor = .{ .index = 5, .hash = @splat(7) };
+    const prior = try Generation.stage(io, tmp.dir, cut, cut);
+    {
+        const dir = try prior.openDir(io, tmp.dir);
+        defer dir.close(io);
+        try dir.createDir(io, voter_wal.wal_name, .default_dir);
+        try dir.writeFile(io, .{ .sub_path = voter_wal.snapshot_name, .data = "previous" });
+        try publishFixture(prior, io, tmp.dir);
+    }
+    const Change = enum { key, marker, both_missing, half_missing, journal, snapshot, unchanged };
+    for (std.enums.values(Change)) |change| {
+        const next = try Generation.stageSnapshotInstall(io, tmp.dir, cut);
+        const dir = try next.openDir(io, tmp.dir);
+        defer dir.close(io);
+        const path = try next.walPath(a, root);
+        defer a.free(path);
+        var files: voter_wal.StagedFiles = undefined;
+        {
+            var writer = try WAL.open(path, .{
+                .backend = .lsm,
+                .disable_compression = true,
+                .directory_keyring = .{ .keyring_path = ring, .owner = "quepaxa-wal/qualification" },
+            });
+            defer writer.close();
+            const journal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+            defer journal.close(io);
+            files.journal = try voter_wal.JournalPin.capture(io, journal, true);
+            try std.testing.expectError(error.InvalidReplicaEnrollment, voter_wal.JournalPin.capture(io, journal, false));
+            const snapshot = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+            defer snapshot.close(io);
+            try snapshot.writeStreamingAll(io, "checkpoint");
+            try snapshot.sync(io);
+            files.snapshot = try snapshot.stat(io);
+            // A final suffix and a physical flush do not change enrollment.
+            _ = try writer.appendSynced("final voter suffix");
+            try writer.checkpointLsmWalAfterDurableBoundary();
+            try files.requireCurrent(io, dir);
+        }
+        try files.requireCurrent(io, dir);
+        switch (change) {
+            .key, .marker, .snapshot => {
+                // An atomic replacement with identical bytes is still a
+                // different file from the one opened during verification.
+                const name: []const u8 = switch (change) {
+                    .key => "wal/directory.key",
+                    .marker => "wal/wal.protection",
+                    else => voter_wal.snapshot_name,
+                };
+                try dir.rename(name, dir, "previous-file", io);
+                try std.Io.Dir.copyFile(dir, "previous-file", dir, name, io, .{ .replace = false });
+            },
+            .both_missing, .half_missing => {
+                try dir.deleteFile(io, "wal/directory.key");
+                if (change == .both_missing) try dir.deleteFile(io, "wal/wal.protection");
+            },
+            .journal => {
+                try dir.rename(voter_wal.wal_name, dir, "previous-wal", io);
+                try dir.createDir(io, voter_wal.wal_name, .default_dir);
+            },
+            .unchanged => {},
+        }
+        var attempted = false;
+        if (change == .unchanged) {
+            try next.publishTracked(io, tmp.dir, &files, &attempted);
+            try std.testing.expect(attempted);
+            try std.testing.expectEqualDeep(next, (try Generation.read(io, tmp.dir)).?);
+        } else {
+            const expected = switch (change) {
+                .snapshot => error.InvalidApplicationSnapshot,
+                .half_missing => error.InvalidReplicaEnrollment,
+                else => error.SourceFileChanged,
+            };
+            try std.testing.expectError(expected, next.publishTracked(io, tmp.dir, &files, &attempted));
+            try std.testing.expect(!attempted);
+            try std.testing.expectEqualDeep(prior, (try Generation.read(io, tmp.dir)).?);
+        }
+    }
 }
 
 test "QuePaxa persists payload and initial consensus transition together" {
@@ -919,6 +1030,19 @@ fn ReplicaFiles(comptime n: usize) type {
             }
         }
 
+        fn repairFrom(self: *Self, source: usize) !void {
+            const log = &self.logs[source].?;
+            for (&self.logs) |*maybe| {
+                const dest = if (maybe.*) |*live| live else continue;
+                var after: u64 = 0;
+                while (try log.next(a, after)) |entry| {
+                    defer entry.content.deinit(a);
+                    try dest.catchUp(self.members[source], entry.slot, entry.value, entry.content.request, entry.content.bytes());
+                    after = entry.slot.index;
+                }
+            }
+        }
+
         fn copyPayload(self: *Self, to: usize, value: u256) !void {
             for (&self.logs) |*maybe| {
                 const log = if (maybe.*) |*l| l else continue;
@@ -999,15 +1123,7 @@ test "QuePaxa ordered command bytes survive lost announcements and minority loss
         // Rejoin all previously unavailable nodes and repair their missing
         // decisions using only the recovered backup's contiguous prefix.
         for (0..n / 2) |i| try cluster.open(i, false);
-        for (&cluster.logs) |*maybe| {
-            const dest = &maybe.*.?;
-            var after: u64 = 0;
-            while (try cluster.logs[backup].?.next(std.testing.allocator, after)) |entry| {
-                defer entry.content.deinit(std.testing.allocator);
-                try dest.catchUp(cluster.members[backup], entry.slot, entry.value, entry.content.request, entry.content.bytes());
-                after = entry.slot.index;
-            }
-        }
+        try cluster.repairFrom(backup);
         for (0..n) |i| {
             cluster.crash(i);
             try cluster.open(i, false);
@@ -1034,13 +1150,18 @@ test "QuePaxa every cold majority preserves the acknowledged prefix and an uncon
         for ([_]bool{ false, true }) |no_sync| {
             for (1..1 << n) |mask| {
                 if (@popCount(mask) != n / 2 + 1) continue;
-                try checkColdMajority(n, @intCast(mask), no_sync);
+                // The highest voter proposes after recovery. Rotate every
+                // other member through the sole intersection of two quorums.
+                var followers = mask;
+                while (@popCount(followers) > 1) : (followers &= followers - 1) {
+                    try checkColdMajority(n, @intCast(mask), @ctz(followers), no_sync);
+                }
             }
         }
     }
 }
 
-fn checkColdMajority(comptime n: usize, survivors: u8, no_sync: bool) !void {
+fn checkColdMajority(comptime n: usize, survivors: u8, witness: usize, no_sync: bool) !void {
     const t = std.testing;
     const Device = @import("wal").storage_sim.ModeledDevice;
     const Cluster = ReplicaFiles(n);
@@ -1117,6 +1238,56 @@ fn checkColdMajority(comptime n: usize, survivors: u8, no_sync: bool) !void {
             try t.expectEqual(.execute, entry.disposition);
             try t.expectEqualStrings(cmd.bytes, entry.content.bytes());
         }
+    }
+
+    // Accept another client write on just the recovered majority. Lose
+    // every decision announcement and the proposer itself. Only one
+    // follower with a vote and the payload rejoins the returning voters.
+    const third = voteContent(Log, false, 8, "after recovery");
+    const writer = &cluster.logs[backup].?;
+    try writer.retain(third.value, third.request, third.bytes);
+    try t.expectEqual(third.value, try cluster.decide(backup, 3, third.value, rng.random()));
+    try t.expectEqual(@as(?u64, 3), try writer.receipt(third.request, third.value));
+    const acknowledged = try writer.prefixHash(3);
+    const outsiders = @as(u8, (1 << n) - 1) ^ survivors;
+    const returning = outsiders | (@as(u8, 1) << @intCast(witness));
+    try cluster.powerCycle(returning);
+    try t.expect(cluster.logs[backup] == null);
+    try t.expectEqual(2, cluster.logs[witness].?.committed);
+    try cluster.repairFrom(witness);
+    for (&cluster.logs, 0..) |*maybe, i| {
+        const log = if (maybe.*) |*live| live else continue;
+        try t.expectEqual(prefix, try log.prefixHash(2));
+        try t.expectEqual(null, try log.receipt(third.request, third.value));
+        if (i == witness) {
+            const payload = try log.fetch(t.allocator, third.value);
+            defer payload.deinit(t.allocator);
+            try t.expectEqual(third.request, payload.request);
+            try t.expectEqualStrings(third.bytes, payload.bytes());
+        } else {
+            try t.expectError(error.MissingPayload, log.fetch(t.allocator, third.value));
+        }
+    }
+
+    // The new proposer never saw slot three. It has to recover the
+    // chosen bytes through a recorder, even when it prefers another value.
+    const next: usize = @ctz(outsiders);
+    const alternate = voteContent(Log, false, 9, "competing after recovery");
+    try cluster.logs[next].?.retain(alternate.value, alternate.request, alternate.bytes);
+    try t.expectEqual(third.value, try cluster.decide(next, 3, alternate.value, rng.random()));
+    try cluster.repairFrom(next);
+    try cluster.powerCycle(returning);
+    for (&cluster.logs) |*maybe| {
+        const log = if (maybe.*) |*live| live else continue;
+        try t.expectEqual(acknowledged, try log.prefixHash(3));
+        try t.expectEqual(@as(?u64, 1), try log.receipt(first.request, first.value));
+        try t.expectEqual(@as(u64, 2), (try log.proposeWindowedAfter(3, key, second.bytes)).committed);
+        try t.expectEqual(@as(?u64, 3), try log.receipt(third.request, third.value));
+        try t.expectEqual(null, try log.receipt(alternate.request, alternate.value));
+        const entry = (try log.next(t.allocator, 2)).?;
+        defer entry.content.deinit(t.allocator);
+        try t.expectEqual(.execute, entry.disposition);
+        try t.expectEqualStrings(third.bytes, entry.content.bytes());
     }
 }
 

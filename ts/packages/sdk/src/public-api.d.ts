@@ -5642,7 +5642,7 @@ export interface paths {
         put?: never;
         /**
          * Generate text using LLM (OpenAI-compatible)
-         * @description Generates text using local LLM models (e.g., Gemma 3).
+         * @description Generates text using local LLM models (e.g., Gemma 4).
          *     Fully compatible with the OpenAI Chat Completions API.
          *
          *     ## Models
@@ -6102,7 +6102,7 @@ export interface paths {
         put?: never;
         /**
          * Answer named decision questions
-         * @description Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Native trained and embedding deciders require text. Embedding similarity supports choice and multi_choice; trained decision models support choice, score and predicate. Answer variants distinguish trained probabilities from raw cosine similarities.
+         * @description Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Native trained and embedding deciders require text strings. Embedding similarity supports choice and multi_choice; trained decision models support choice, score and predicate. Answer variants distinguish trained probabilities from raw cosine similarities.
          */
         post: operations["decide"];
         delete?: never;
@@ -8862,10 +8862,12 @@ export interface components {
         /** @description A transient query dependency or read-availability failure that is safe to retry. */
         QueryTemporarilyUnavailableError: {
             /**
-             * @description Stable machine-readable retry classification.
+             * @description Stable machine-readable retry classification. `generator_outbound_overloaded`
+             *     means that local outbound workers were busy before the agent submitted
+             *     any model request. Retry after the delay in `Retry-After`.
              * @enum {string}
              */
-            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "decision_provider_unavailable";
+            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "generator_outbound_overloaded" | "decision_provider_unavailable";
             /** @description Human-readable error summary. */
             message: string;
             /**
@@ -8874,10 +8876,10 @@ export interface components {
              */
             retryable: true;
         };
-        /** @description A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies. */
+        /** @description A stable error for query policy, embeddings, reranking, generation, or decisions. */
         QueryDependencyError: {
             /** @enum {string} */
-            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
+            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "generator_transport_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
             message: string;
             /** @description The index the request named that the table does not declare (`index_not_found` only). */
             index?: string;
@@ -10688,9 +10690,9 @@ export interface components {
             role?: "reader" | "recovery" | "detector" | "captioner" | "generator" | "extractor" | "classifier" | "reviewer" | "transcriber";
             /** @description Existing provider for this role. */
             provider: string;
-            /** @description Provider model ID. An Antfly registry model requires a revision or an inline @ pin. */
+            /** @description Provider model ID. An Antfly registry model accepts an optional inline @ pin. */
             model: string;
-            /** @description Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision. */
+            /** @description Optional registry or hosted caption deployment revision. Omit when the ID includes a version. */
             revision?: string;
             reprocess?: components["schemas"]["ModelReprocessOptions"];
         };
@@ -14270,6 +14272,14 @@ export interface components {
              */
             document_renderer?: string;
         };
+        MemoryModuleCitation: {
+            /** @description Zero-based index into hits. */
+            hit_index: number;
+            field: string;
+            start_byte: number;
+            end_byte: number;
+            text: string;
+        };
         /** @description Result from the retrieval agent */
         RetrievalAgentResult: {
             /** @description Per-model-call preparation diagnostics, also emitted as context_management SSE events. */
@@ -14295,6 +14305,8 @@ export interface components {
             incomplete_details?: components["schemas"]["IncompleteDetails"];
             /** @description Token usage and resource statistics from this execution */
             usage?: components["schemas"]["RetrievalAgentUsage"];
+            /** @description Supporting UTF-8 spans in the returned source fields, with exclusive end offsets. */
+            memory_citations?: components["schemas"]["MemoryModuleCitation"][];
             /** @description Retrieved query hits */
             hits: components["schemas"]["QueryHit"][];
             /** @description Shared bounded-agent execution trace for this retrieval run. */
@@ -14430,6 +14442,8 @@ export interface components {
          *     top-level tools policy and cannot widen it.
          */
         ResearchRetrievalStepConfig: {
+            /** @description Generate each finding from ranked passages. Unsupported findings remain evidence gaps. */
+            memory_module?: components["schemas"]["MemoryModuleConfig"];
             /** @description Generator for researchers. Defaults to the top-level generator. */
             generator?: components["schemas"]["GeneratorConfig"];
             /** @description Chain of generators for researchers. */
@@ -19315,7 +19329,7 @@ export interface components {
              */
             allow_partial?: boolean;
         };
-        /** @description Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true. */
+        /** @description Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels, speakers_saturated=true and, once a voice without a slot is heard, speakers_dropped=true. */
         DiarizationConfig: {
             /** @description Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer. */
             model?: string;
@@ -19323,6 +19337,8 @@ export interface components {
             model_identity?: string;
             /** @description Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers. */
             max_speakers?: number;
+            /** @description Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only. */
+            min_silence_ms?: number;
         };
         ChunkOutputTarget: {
             name: string;
@@ -19402,6 +19418,11 @@ export interface components {
              * @default false
              */
             audio_speaker_turns?: boolean;
+            /**
+             * @description Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+             * @default false
+             */
+            video_shot_cuts?: boolean;
             /**
              * Format: int64
              * @description Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
@@ -19725,7 +19746,7 @@ export interface components {
              * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
              */
             max_encoded_bytes_per_attachment?: number;
-            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
+            /** @description Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
             max_ocr_recovery_regions?: number;
         };
         /** @description Independent generated visual evidence for PDF pages. Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each artifact independently after creation. */
@@ -19770,22 +19791,22 @@ export interface components {
              * @enum {string}
              */
             caption_format?: "grounding" | "regions" | "page";
-            /** @description Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead. */
+            /** @description Optional external deployment revision. Antfly selectors accept an optional inline revision. */
             caption_revision?: string;
             /** @description Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts. */
             prompt?: string;
             render?: components["schemas"]["DocumentExtractionRenderConfig"];
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
-            /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
+            /** @description Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
-            /** @description Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
+            /** @description Optional Antfly vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
             recovery_generator?: components["schemas"]["AntflyGeneratorConfig"];
             detector?: components["schemas"]["DocumentExtractionReaderConfig"];
             /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
             content_aware?: boolean;
-            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review. */
+            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires an Antfly reader. Disagreements require review. */
             preserve_from?: string;
-            /** @description Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
+            /** @description Frozen PDF producers used only to flag literal disagreements during grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
             compare_with?: string[];
             recovery_render?: components["schemas"]["DocumentExtractionRenderConfig"];
         };
@@ -20226,6 +20247,8 @@ export interface components {
             model_identity?: string;
             /** @description Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled. */
             max_speakers?: number;
+            /** @description Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only. */
+            min_silence_ms?: number;
         };
         /**
          * @description Speech-to-text provider for the `transcriber` enrichment shorthand.
@@ -24147,6 +24170,20 @@ export interface components {
             /** @description Override semantic query mode selection. */
             force_semantic_mode?: components["schemas"]["SemanticQueryMode"];
         };
+        /**
+         * @description Use a trained memory module for the final answer from ranked passages.
+         *     The step generator selects the Antfly decoder. The module and embedder
+         *     must be installed on the same inference worker.
+         *     The field must contain the original passage text on the authorized hits.
+         */
+        MemoryModuleConfig: {
+            model: string;
+            embedder: string;
+            field: string;
+            /** @enum {string} */
+            read_mode?: "none" | "narrow" | "wide" | "auto";
+            max_tokens?: number;
+        };
         /** @description Retry configuration for generator calls */
         RetryConfig: {
             /**
@@ -24194,6 +24231,8 @@ export interface components {
          *     response from retrieved documents using the reasoning as context.
          */
         GenerationStepConfig: {
+            /** @description Condition the Antfly generator on ranked passages. Incompatible with generator chains. */
+            memory_module?: components["schemas"]["MemoryModuleConfig"];
             /** @description Canonical generator configuration for this step. When omitted, the top-level request generator is used. */
             generator?: components["schemas"]["GeneratorConfig"];
             /** @description Chain of generators to try in order. Mutually exclusive with 'generator'. */
@@ -26846,6 +26885,8 @@ export interface components {
             speakers?: string[] | null;
             /** @description Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged. */
             speakers_saturated?: boolean | null;
+            /** @description Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels. */
+            speakers_dropped?: boolean | null;
         };
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
@@ -27185,14 +27226,14 @@ export interface components {
             start_ms: number;
             end_ms: number;
         };
-        /** @description One phrase bracketed by Whisper timestamp tokens (about 20 ms resolution). */
+        /** @description One phrase of the transcript. Whisper brackets phrases with its timestamp tokens (about 20 ms resolution); Parakeet ends a phrase at a sentence mark or a pause of 0.8 s. */
         InferenceDictationSegment: {
             text: string;
             /** @description Phrase start offset in the clip, in milliseconds. */
             start_ms: number;
             /** @description Phrase end offset in the clip, in milliseconds. */
             end_ms: number;
-            /** @description Word spans estimated inside the phrase by distributing its duration over word lengths. */
+            /** @description Word spans inside the phrase. Parakeet measures each word from the frames its first and last tokens were emitted at; Whisper estimates them by distributing the phrase's duration over word lengths. */
             words: components["schemas"]["InferenceDictationWord"][];
             /** @description Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio. */
             speaker?: string;
@@ -27525,6 +27566,10 @@ export interface components {
             rewriters: {
                 [key: string]: components["schemas"]["InferenceModelInfo"];
             };
+            /** @description Independently installed memory module checkpoints */
+            memory_modules?: {
+                [key: string]: components["schemas"]["InferenceModelInfo"];
+            };
             /** @description Available reader/OCR models from models_dir/readers/ */
             readers: {
                 [key: string]: components["schemas"]["InferenceModelInfo"];
@@ -27637,12 +27682,54 @@ export interface components {
              */
             enable_thinking?: boolean;
         };
+        InferenceMemoryModulePassage: {
+            /** @description Unique identifier for this passage and its revision within the request. */
+            id: string;
+            text?: string;
+            embedding?: number[];
+        };
+        /**
+         * @description Select a trained checkpoint and the installed embedder it was trained with.
+         *     The outer model selects the compatible generator. Supply exactly one user
+         *     message containing the question, with no tools, streaming, or sampling.
+         *     Supply text on every passage or none, and embeddings on every passage or
+         *     none. Stored vectors require their exact encoder execution identity.
+         *     Span reads require the original texts in the same order.
+         */
+        InferenceMemoryModuleOptions: {
+            model: string;
+            embedder: string;
+            passages: components["schemas"]["InferenceMemoryModulePassage"][];
+            /** @description Producer identity for all supplied embeddings. Omit for text alone. */
+            encoder_execution_identity?: string;
+            /**
+             * @description Optional span cascade policy on modules that support it.
+             * @enum {string}
+             */
+            read_mode?: "none" | "narrow" | "wide" | "auto";
+        };
+        InferenceMemoryModuleSpan: {
+            passage_id: string;
+            /** @description Inclusive UTF-8 byte offset. */
+            start_byte: number;
+            /** @description Exclusive UTF-8 byte offset. */
+            end_byte: number;
+            text: string;
+        };
+        InferenceMemoryModuleDiagnostics: {
+            model: string;
+            embedder: string;
+            abstained: boolean;
+            /** @description Whether the module used supplied documents, embeddings, or both. */
+            context_source: string;
+        };
         InferenceGenerateRequest: {
             /**
              * @description Name of the generator model from models_dir/generators/
-             * @example google/gemma-3-1b-it
+             * @example google/gemma-4-E2B-it-qat-q4_0-gguf
              */
             model: string;
+            memory_module?: components["schemas"]["InferenceMemoryModuleOptions"];
             /**
              * @description Conversation messages (OpenAI-compatible format). When
              *     `context_management.checkpoint` is supplied, this array is the active suffix;
@@ -27844,6 +27931,9 @@ export interface components {
             choices: components["schemas"]["InferenceGenerateChoice"][];
             /** @description Provider-reported token usage, or null when the provider does not supply it. */
             usage?: components["schemas"]["InferenceGenerateUsage"] | null;
+            /** @description Supporting spans in the original passages for memory-assisted generation. */
+            citations?: components["schemas"]["InferenceMemoryModuleSpan"][];
+            memory_diagnostics?: components["schemas"]["InferenceMemoryModuleDiagnostics"];
             speculation?: components["schemas"]["InferenceGenerateSpeculationStatus"] | null;
             context?: components["schemas"]["InferenceContextDiagnostics"];
             /**
@@ -28217,7 +28307,7 @@ export interface components {
          * @description Model registry kind.
          * @enum {string}
          */
-        InferenceModelKind: "generator" | "embedder" | "reranker" | "chunker" | "classifier" | "rewriter" | "reader" | "transcriber" | "extractor";
+        InferenceModelKind: "generator" | "embedder" | "reranker" | "chunker" | "classifier" | "rewriter" | "reader" | "memory_module" | "transcriber" | "extractor";
         /**
          * @description Optional backend preference for model loading or request execution.
          *     `auto` keeps the node default behavior.
@@ -33558,6 +33648,8 @@ export interface components {
             speaker_spans?: components["schemas"]["ChunkSpeakerSpan"][];
             /** @description Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate. */
             speakers_saturated?: boolean;
+            /** @description By the end of this window the diarizer has heard speech of a voice it had no slot left for (more voices than its 8 slots, or than max_speakers); that speech is reported under other labels. */
+            speakers_dropped?: boolean;
             name: string;
             /** @enum {string} */
             kind: "embedding" | "transcribe" | "classify" | "diarize";
@@ -33716,12 +33808,12 @@ export interface components {
             role: "user";
             content: string | (components["schemas"]["DecisionEvidenceText"] | components["schemas"]["DecisionEvidenceImage"] | components["schemas"]["DecisionEvidenceTableImage"])[];
         };
-        /** @description Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Native trained and embedding deciders require text. At most 128 images and 1 MiB of serialized evidence per call. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported. */
+        /** @description Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Native trained and embedding deciders require text strings. Evidence is limited to 1 MiB per item and 16 MiB across a batch. Hosted deciders accept at most 128 images per item. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported. */
         DecisionEvidence: string | components["schemas"]["DecisionEvidenceMessage"][];
         DecisionInput: {
             id?: string;
             input: components["schemas"]["DecisionEvidence"];
-            /** @description Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Native trained and embedding deciders require text. Generated deciders accept image evidence when the selected generator supports images and constrained output. */
+            /** @description Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Native trained and embedding deciders require text strings. Generated deciders accept image evidence when the selected generator supports images and constrained output. */
             context_index?: number;
         };
         /** @description Explicit windowing for qualified boundary decision models. Span and embedding decision models reject window mode. Omission preserves rejection of over-limit text. */
@@ -33861,6 +33953,8 @@ export interface components {
             model_identity?: string;
             /** @description Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled. */
             max_speakers?: number;
+            /** @description Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only. */
+            min_silence_ms?: number;
         };
         /** @description Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option. */
         AudioReadOptions: {
@@ -34415,6 +34509,22 @@ export interface components {
              * @example 32
              */
             max_concurrent_requests?: number;
+            /**
+             * @description Maximum active agent model calls per API server. Omitting this or
+             *     setting it to zero selects four calls per available CPU, bounded
+             *     by the outbound worker budget.
+             *     Set a lower value for a constrained upstream. Provider rate limits
+             *     and the overall query admission budget still apply.
+             */
+            max_concurrent_generations?: number;
+            /**
+             * @description Maximum additional agent model calls waiting for a generation slot.
+             *     Omit to cover the remaining query budget, with at least one wave
+             *     of active calls. Zero disables waiting. Queue time counts against
+             *     the original deadline. Unsent overflow returns retryable HTTP 503
+             *     with Retry-After before response streaming starts.
+             */
+            max_queued_generations?: number;
         };
         /** @description Operator-owned ceilings shared by all named graph operations in one admitted query. Public requests cannot raise these values. Explored work, scanned anchors, and exact-distinct capacity are request-consumptive; intermediate and retained-state ceilings bound simultaneously live state. */
         GraphExecutionConfig: {
@@ -35216,7 +35326,7 @@ export interface components {
                 "application/json": components["schemas"]["QueryDependencyError"];
             };
         };
-        /** @description A query embedding or reranking provider returned an unusable response */
+        /** @description A query provider returned an unusable response or the connection to the generator failed. A generator transport failure does not establish whether the provider processed the request. */
         QueryBadGateway: {
             headers: {
                 [name: string]: unknown;
@@ -38257,6 +38367,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The generator connection failed or the generator returned an unusable response. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryDependencyError"] | components["schemas"]["Error"];
                 };
             };
             503: components["responses"]["AgentTemporarilyUnavailable"];

@@ -216,6 +216,9 @@ pub const KvPoolConfig = struct {
     /// GPU requests can reserve large zero-filled host fallback pages without
     /// touching their contents until a host read or write actually needs them.
     demand_paged_host_blocks: bool = false,
+    /// Smallest key block that is mapped rather than allocated and cleared
+    /// when `demand_paged_host_blocks` is set.
+    demand_paged_min_key_bytes: usize = 1024 * 1024,
 
     pub fn defaultValuesPerToken(self: KvPoolConfig) usize {
         return @as(usize, self.num_kv_heads) * @as(usize, self.head_dim);
@@ -278,6 +281,7 @@ pub const KvPoolConfig = struct {
             self.value_values_per_token == other.value_values_per_token and
             self.store_cpu_bytes == other.store_cpu_bytes and
             self.demand_paged_host_blocks == other.demand_paged_host_blocks and
+            self.demand_paged_min_key_bytes == other.demand_paged_min_key_bytes and
             self.sliding_window_size == other.sliding_window_size;
     }
 };
@@ -309,6 +313,11 @@ pub const EncodedTokenRow = struct {
 pub const KvPool = struct {
     pool_id: block.KvPoolId = 0,
     config: KvPoolConfig,
+    /// Blocks ready for reuse, highest id first: `acquire` takes the lowest.
+    /// A sequence that has the pool to itself then holds ascending ids
+    /// whatever order the last one returned them in, so a backend that keeps
+    /// one device row range per block sees its pages as one contiguous span
+    /// and can read them without the page table.
     free_list: std.ArrayListUnmanaged(block.KvBlockId) = .empty,
     blocks: std.ArrayListUnmanaged(KvBlockStorage) = .empty,
     /// Soft cap on the total number of blocks the pool may hold. When set, the
@@ -395,7 +404,7 @@ pub const KvPool = struct {
             const k_bytes = self.bytesPerKeyBlock();
             const v_bytes = self.bytesPerValueBlock();
             if (k_bytes == 0 or v_bytes == 0) return error.UnsupportedKvHeadDim;
-            if (supports_mapped_host_blocks and self.config.demand_paged_host_blocks and k_bytes >= 1024 * 1024 and k_bytes % 4 == 0) {
+            if (supports_mapped_host_blocks and self.config.demand_paged_host_blocks and k_bytes >= self.config.demand_paged_min_key_bytes and k_bytes % 4 == 0) {
                 const len = try std.math.add(usize, k_bytes, v_bytes);
                 entry.mapping = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch null;
             }
@@ -434,7 +443,20 @@ pub const KvPool = struct {
         if (entry.meta.refcount == 0) return error.InvalidBlockRefcount;
         entry.meta.refcount = 0;
         entry.meta.tokens_written = 0;
-        self.free_list.appendAssumeCapacity(id);
+        self.retire(id);
+    }
+
+    /// Put a block back where `acquire` finds the lowest id first. Capacity
+    /// was reserved when the block was created.
+    fn retire(self: *KvPool, id: block.KvBlockId) void {
+        const free = self.free_list.items;
+        var low: usize = 0;
+        var high: usize = free.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (free[mid] > id) low = mid + 1 else high = mid;
+        }
+        self.free_list.insertAssumeCapacity(low, id);
     }
 
     pub fn retain(self: *KvPool, id: block.KvBlockId) !void {
@@ -448,7 +470,7 @@ pub const KvPool = struct {
         entry.meta.refcount -= 1;
         if (entry.meta.refcount > 0) return false;
         entry.meta.tokens_written = 0;
-        self.free_list.appendAssumeCapacity(id);
+        self.retire(id);
         return true;
     }
 
@@ -771,7 +793,10 @@ fn f32ToFp8E4M3(val: f32) u8 {
     return @as(u8, sign) << 7;
 }
 
-fn fp8E4M3ToF32(bits: u8) f32 {
+/// Public so other E4M3-encoded host data (the Qwen4 NVFP4 checkpoint's PLE
+/// n-gram table, decoded in `architectures/qwen4_ops.zig`) can share this
+/// exact bit decode instead of a second copy.
+pub fn fp8E4M3ToF32(bits: u8) f32 {
     const sign: u32 = @as(u32, (bits >> 7) & 1);
     const exp4: u32 = @as(u32, (bits >> 3) & 0xF);
     const mant3: u32 = @as(u32, bits & 0x7);
@@ -1045,6 +1070,27 @@ test "pool reuses released blocks" {
     try pool.release(allocator, first);
     const third = try pool.acquire(allocator);
     try std.testing.expectEqual(first, third);
+}
+
+test "pool reuses the lowest free block first" {
+    const allocator = std.testing.allocator;
+    var pool = KvPool.init(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_kv_heads = 8, .head_dim = 128 });
+    defer pool.deinit(allocator);
+
+    var ids: [6]block.KvBlockId = undefined;
+    for (&ids) |*id| id.* = try pool.acquire(allocator);
+    // Whatever order a sequence returns its blocks in, the next one gets
+    // ascending ids: its pages are one contiguous span.
+    for ([_]usize{ 0, 1, 2, 3, 4, 5 }) |index| try pool.release(allocator, ids[index]);
+    for (0..ids.len) |expected| try std.testing.expectEqual(@as(block.KvBlockId, @intCast(expected)), try pool.acquire(allocator));
+    for ([_]usize{ 3, 5, 0, 4, 1, 2 }) |index| try std.testing.expect(try pool.releaseRef(allocator, ids[index]));
+    for (0..ids.len) |expected| try std.testing.expectEqual(@as(block.KvBlockId, @intCast(expected)), try pool.acquire(allocator));
+    // A partial release refills the gap before the pool grows.
+    try pool.release(allocator, 4);
+    try pool.release(allocator, 1);
+    try std.testing.expectEqual(@as(block.KvBlockId, 1), try pool.acquire(allocator));
+    try std.testing.expectEqual(@as(block.KvBlockId, 4), try pool.acquire(allocator));
+    try std.testing.expectEqual(@as(block.KvBlockId, 6), try pool.acquire(allocator));
 }
 
 test "pool stores kv rows per layer and token" {

@@ -630,6 +630,10 @@ func (c *GoogleConnector) checkDriveContentAccess(ctx context.Context, client *h
 	if err != nil {
 		return err
 	}
+	return c.checkPinnedDriveContentAccess(ctx, pinned, grant, id, revision)
+}
+
+func (c *GoogleConnector) checkPinnedDriveContentAccess(ctx context.Context, pinned *http.Client, grant driveContentGrant, id, revision string) error {
 	var file struct {
 		ID            string `json:"id"`
 		Version       string `json:"version"`

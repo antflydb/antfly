@@ -34,6 +34,7 @@ pub fn resolve(comptime T: type, local: ?T, index: ?usize, table: []const T) !T 
 }
 
 test "boundary training fixture metadata rejects missing ambiguous and unbounded references" {
+    try built_architectures.skipUnless(.gliner);
     const a: []const u8 = "first";
     const b: []const u8 = "second";
     const table = [_][]const u8{ a, b };
@@ -48,3 +49,5 @@ test "boundary training fixture metadata rejects missing ambiguous and unbounded
     try std.testing.expectError(error.InvalidTrainingFixtureMetadata, validate(2, &.{0}));
     try std.testing.expectError(error.InvalidTrainingFixtureMetadata, validate(1, &.{max_entries + 1}));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

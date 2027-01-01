@@ -1571,8 +1571,7 @@ pub const HttpHandler = struct {
         }
         // The serving generation owns the producer configuration. A catalog
         // update can become visible before its replacement vectors do.
-        self.resolveSemanticQueryRequest(table_name, session.manifest.stats.indexes_json, &plan, cancellation, diagnostics) catch |err|
-            return internal_query_operations.normalizeQueryEmbeddingOperationalError(err) orelse err;
+        try self.resolveSemanticQueryRequest(table_name, session.manifest.stats.indexes_json, &plan, cancellation, diagnostics);
         session.setCancellation(cancellation);
         session.setDiagnostics(diagnostics);
         // Install the runtime before any query work. Graph-metric reranking
@@ -4528,7 +4527,7 @@ pub const HttpHandler = struct {
         else
             null;
         if (indexes_json) |indexes| {
-            var runtime = try managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(self.alloc, indexes, .{
+            var runtime = managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(self.alloc, indexes, .{
                 .admission_guard = if (options.admission) |grant| .{ .ptr = grant, .check = internal_query_operations.QueryAdmission.check } else null,
                 .io = self.io,
                 .remote_content = self.remote_content,
@@ -4537,7 +4536,7 @@ pub const HttpHandler = struct {
                 .inference_api_url = self.inference_api_url,
                 .inference_api_key = self.inference_api_key,
                 .secret_store = self.embedding_secret_store,
-            });
+            }) catch |err| return internal_query_operations.embeddingProviderError(err);
             defer runtime.deinit();
             if (runtime.hasDenseEntries()) {
                 // Object vector segments do not carry an accepted producer

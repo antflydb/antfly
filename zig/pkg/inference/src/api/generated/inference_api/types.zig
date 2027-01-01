@@ -119,6 +119,8 @@ pub const AudioReadMetadata = struct {
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
     /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
+    /// Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels.
+    speakers_dropped: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -128,6 +130,7 @@ pub const AudioReadMetadata = struct {
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
         .{ "speakers_saturated", "speakers_saturated", false },
+        .{ "speakers_dropped", "speakers_dropped", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -187,6 +190,17 @@ pub const AudioReadMetadata = struct {
             },
             .value => |value| {
                 try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers_dropped) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_dropped");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_dropped");
                 try jw.write(value);
             },
         }
@@ -1259,14 +1273,14 @@ pub const DictationEvent = struct {
     }
 };
 
-/// One phrase bracketed by Whisper timestamp tokens (about 20 ms resolution).
+/// One phrase of the transcript. Whisper brackets phrases with its timestamp tokens (about 20 ms resolution); Parakeet ends a phrase at a sentence mark or a pause of 0.8 s.
 pub const DictationSegment = struct {
     text: []const u8,
     /// Phrase start offset in the clip, in milliseconds.
     start_ms: i64,
     /// Phrase end offset in the clip, in milliseconds.
     end_ms: i64,
-    /// Word spans estimated inside the phrase by distributing its duration over word lengths.
+    /// Word spans inside the phrase. Parakeet measures each word from the frames its first and last tokens were emitted at; Whisper estimates them by distributing the phrase's duration over word lengths.
     words: []const DictationWord,
     /// Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
     speaker: ?[]const u8 = null,
@@ -2632,6 +2646,7 @@ pub const GenerateMessage = struct {
 pub const GenerateRequest = struct {
     /// Name of the generator model from models_dir/generators/
     model: []const u8,
+    memory_module: ?MemoryModuleOptions = null,
     /// Conversation messages (OpenAI-compatible format). When `context_management.checkpoint` is supplied, this array is the active suffix; the archived prefix represented by the checkpoint is not resent.
     messages: []const ChatMessage,
     /// Return actual token log-probabilities for non-streaming native grammar decoding. Incompatible routes reject the request.
@@ -2697,6 +2712,7 @@ pub const GenerateRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", false },
+        .{ "memory_module", "memory_module", true },
         .{ "messages", "messages", false },
         .{ "logprobs", "logprobs", true },
         .{ "top_logprobs", "top_logprobs", true },
@@ -2759,6 +2775,9 @@ pub const GenerateResponse = struct {
     choices: []const GenerateChoice,
     /// Provider-reported token usage, or null when the provider does not supply it.
     usage: ?GenerateUsage,
+    /// Supporting spans in the original passages for memory-assisted generation.
+    citations: ?[]const MemoryModuleSpan = null,
+    memory_diagnostics: ?MemoryModuleDiagnostics = null,
     speculation: OpenApiOptionalNullable(GenerateSpeculationStatus) = .absent,
     context: ?ContextDiagnostics = null,
     /// Validated structured memory for an archived prefix. `covered_messages` is provenance for that archive and does not index the current request's active `messages` suffix.
@@ -2772,6 +2791,8 @@ pub const GenerateResponse = struct {
         .{ "model", "model", false },
         .{ "choices", "choices", false },
         .{ "usage", "usage", false },
+        .{ "citations", "citations", true },
+        .{ "memory_diagnostics", "memory_diagnostics", true },
         .{ "speculation", "speculation", false },
         .{ "context", "context", true },
         .{ "checkpoint", "checkpoint", true },
@@ -2799,6 +2820,14 @@ pub const GenerateResponse = struct {
         try jw.write(self.choices);
         try jw.objectField("usage");
         try jw.write(self.usage);
+        if (self.citations) |value| {
+            try jw.objectField("citations");
+            try jw.write(value);
+        }
+        if (self.memory_diagnostics) |value| {
+            try jw.objectField("memory_diagnostics");
+            try jw.write(value);
+        }
         switch (self.speculation) {
             .absent => {},
             .null_value => {
@@ -3003,6 +3032,81 @@ pub const KvCachePolicy = struct {
 pub const MediaChunkPolicy = antfly_chunking_api_openapi.MediaChunkPolicy;
 
 pub const MediaContentPart = antfly_generating_openapi.MediaContentPart;
+
+pub const MemoryModuleDiagnostics = struct {
+    model: []const u8,
+    embedder: []const u8,
+    abstained: bool,
+    /// Whether the module used supplied documents, embeddings, or both.
+    context_source: []const u8,
+};
+
+/// Select a trained checkpoint and the installed embedder it was trained with. The outer model selects the compatible generator. Supply exactly one user message containing the question, with no tools, streaming, or sampling. Supply text on every passage or none, and embeddings on every passage or none. Stored vectors require their exact encoder execution identity. Span reads require the original texts in the same order.
+pub const MemoryModuleOptions = struct {
+    model: []const u8,
+    embedder: []const u8,
+    passages: []const MemoryModulePassage,
+    /// Producer identity for all supplied embeddings. Omit for text alone.
+    encoder_execution_identity: ?[]const u8 = null,
+    /// Optional span cascade policy on modules that support it.
+    read_mode: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", false },
+        .{ "embedder", "embedder", false },
+        .{ "passages", "passages", false },
+        .{ "encoder_execution_identity", "encoder_execution_identity", true },
+        .{ "read_mode", "read_mode", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
+pub const MemoryModulePassage = struct {
+    /// Unique identifier for this passage and its revision within the request.
+    id: []const u8,
+    text: ?[]const u8 = null,
+    embedding: ?[]const f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "id", "id", false },
+        .{ "text", "text", true },
+        .{ "embedding", "embedding", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
+pub const MemoryModuleSpan = struct {
+    passage_id: []const u8,
+    /// Inclusive UTF-8 byte offset.
+    start_byte: i64,
+    /// Exclusive UTF-8 byte offset.
+    end_byte: i64,
+    text: []const u8,
+};
 
 /// Optional backend preference for model loading or request execution. `auto` keeps the node default behavior. `xla` selects the PJRT/XLA backend and may require a PJRT plugin path via `ANTFLY_INFERENCE_XLA_PLUGIN`, `ANTFLY_INFERENCE_PJRT_PLUGIN`, `PJRT_PLUGIN_PATH`, or `PJRT_PLUGIN`. `webgpu` selects the Wasm/WebGPU backend in Wasm builds; pair it with `mode: "compiled"` on generation requests to request WebGPU graph partition execution.
 pub const ModelBackend = enum {
@@ -3211,6 +3315,7 @@ pub const ModelKind = enum {
     classifier,
     rewriter,
     reader,
+    memory_module,
     transcriber,
     extractor,
 
@@ -3223,6 +3328,7 @@ pub const ModelKind = enum {
             .classifier => "classifier",
             .rewriter => "rewriter",
             .reader => "reader",
+            .memory_module => "memory_module",
             .transcriber => "transcriber",
             .extractor => "extractor",
         };
@@ -3246,6 +3352,7 @@ pub const ModelKind = enum {
             .{ "classifier", .classifier },
             .{ "rewriter", .rewriter },
             .{ "reader", .reader },
+            .{ "memory_module", .memory_module },
             .{ "transcriber", .transcriber },
             .{ "extractor", .extractor },
         });
@@ -3350,6 +3457,8 @@ pub const ModelsResponse = struct {
     generators: std.json.ArrayHashMap(ModelInfo),
     /// Available Seq2Seq rewriter models from models_dir/rewriters/
     rewriters: std.json.ArrayHashMap(ModelInfo),
+    /// Independently installed memory module checkpoints
+    memory_modules: ?std.json.ArrayHashMap(ModelInfo) = null,
     /// Available reader/OCR models from models_dir/readers/
     readers: std.json.ArrayHashMap(ModelInfo),
     /// Available transcriber/speech-to-text models from models_dir/transcribers/
@@ -3369,6 +3478,7 @@ pub const ModelsResponse = struct {
         .{ "deciders", "deciders", false },
         .{ "generators", "generators", false },
         .{ "rewriters", "rewriters", false },
+        .{ "memory_modules", "memory_modules", true },
         .{ "readers", "readers", false },
         .{ "transcribers", "transcribers", false },
     };

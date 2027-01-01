@@ -546,6 +546,7 @@ pub fn globalJointOptions(options: joint.Options) joint.Options {
 }
 
 test "long document JointIE resolves the global default and preserves explicit native policy" {
+    try built_architectures.skipUnless(.gliner);
     const source = joint.Options{ .profile = .fastino_v1, .algorithm = .beam, .beam_width = 16, .beam_node_budget = 1234, .max_edges = 17 };
     const resolved = globalJointOptions(source);
     try std.testing.expectEqual(joint.Profile.native, resolved.profile);
@@ -1192,6 +1193,7 @@ fn testValue(text: []const u8, start: usize, end: usize, probability: f32) pipel
 }
 
 test "boundary preparation semantic rebinding preserves geometry and matches a fresh plan" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var options = testOptions();
     var original = try plan(a, "A B C D E F", @splat(1), options);
@@ -1211,6 +1213,7 @@ test "boundary preparation semantic rebinding preserves geometry and matches a f
 }
 
 test "gliner boundary long document planner is explicit source exact and accounts for synthetic words" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fingerprint = @as([32]u8, @splat(1));
     try std.testing.expectError(error.LongDocumentWindowingRequired, plan(a, "A B C D E", fingerprint, .{ .max_window_body_words = 4, .overlap_words = 1 }));
@@ -1257,6 +1260,7 @@ test "gliner boundary long document planner is explicit source exact and account
 }
 
 test "gliner boundary long document all declared owner caps preserve backing OOM and recovery" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fingerprint = @as([32]u8, @splat(7));
     var capped = testOptions();
@@ -1329,6 +1333,7 @@ test "gliner boundary long document all declared owner caps preserve backing OOM
 }
 
 test "gliner boundary long document classifications aggregate all logits and solve globally" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a,
         \\{"classifications":[{"name":"a","labels":["x","y"],"min_labels":1,"max_labels":1},{"name":"b","labels":["n","p"],"min_labels":1,"max_labels":1}],"classification_constraints":[{"type":"Iff","left":{"type":"LabelRef","task":"a","label":"x"},"right":{"type":"LabelRef","task":"b","label":"n"}}]}
@@ -1360,6 +1365,7 @@ test "gliner boundary long document classifications aggregate all logits and sol
 }
 
 test "gliner boundary long document best effort requires a valid global witness" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"classifications\":[{\"name\":\"a\",\"labels\":[\"x\",\"y\"],\"min_labels\":1,\"max_labels\":1}]}", .{});
     defer compiled.deinit();
@@ -1375,6 +1381,7 @@ test "gliner boundary long document best effort requires a valid global witness"
 }
 
 test "gliner boundary long document JointIE deduplicates endpoints then rejects cross window cycles globally" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a,
         \\{"joint_ie":{"entities":{"person":{}},"relations":{"knows":{"head":["person"],"tail":["person"]}},"constraints":[{"type":"AcyclicRelation","relation":"knows"}]}}
@@ -1417,6 +1424,7 @@ test "gliner boundary long document JointIE deduplicates endpoints then rejects 
 }
 
 test "gliner boundary long document entity overlap is global per type with whole attribute origins" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"entities\":[\"person\",\"name\"]}", .{});
     defer compiled.deinit();
@@ -1440,6 +1448,7 @@ test "gliner boundary long document entity overlap is global per type with whole
 }
 
 test "gliner boundary long document records preserve whole alternatives and solve global exclusivity" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a,
         \\{"structures":{"event":{"mode":"natural","anchor":"name","fields":{"name":{"type":"str","cardinality":"required_one"},"value":{"type":"str","cardinality":"required_one"}}}}}
@@ -1498,6 +1507,7 @@ test "gliner boundary long document records preserve whole alternatives and solv
 }
 
 test "gliner boundary long document latent semantic identity is explicit and retains value multiplicity" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"structures\":{\"event\":{\"mode\":\"latent\",\"fields\":{\"value\":\"list\"}}}}", .{});
     defer compiled.deinit();
@@ -1537,6 +1547,7 @@ test "gliner boundary long document latent semantic identity is explicit and ret
 }
 
 test "gliner boundary long document allocation failures cancellation and recovery are atomic" {
+    try built_architectures.skipUnless(.gliner);
     const Check = struct {
         fn run(a: Allocator) !void {
             var compiled = try schema_mod.compile(a, "{\"classifications\":[{\"name\":\"a\",\"labels\":[\"x\",\"y\"],\"min_labels\":1,\"max_labels\":1}]}", .{});
@@ -1560,6 +1571,7 @@ test "gliner boundary long document allocation failures cancellation and recover
 }
 
 test "gliner boundary long document legacy fields merge globally with Unicode and required enums" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const regex = @import("extraction_regex.zig");
     var validator = regex.Context.init(a, .{});
@@ -1620,6 +1632,7 @@ test "gliner boundary long document legacy fields merge globally with Unicode an
 }
 
 test "gliner boundary long document occurrence identity preserves local multiplicity and latent source seeds" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var anchorless = try schema_mod.compile(a, "{\"structures\":{\"event\":{\"mode\":\"anchorless\",\"fields\":{\"value\":\"list\"}}}}", .{});
     defer anchorless.deinit();
@@ -1659,6 +1672,7 @@ test "gliner boundary long document occurrence identity preserves local multipli
 // Uses the same heap-stable owner and arena as planning and task merges. The
 // allocator, rather than this test, produces the earlier resize denial.
 test "gliner boundary long document terminal allocation preserves backing failure after speculative resize" {
+    try built_architectures.skipUnless(.gliner);
     const owner = try Owner.init(std.testing.allocator, 2048);
     var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
     owner.budget.backing = fail.allocator();
@@ -1674,6 +1688,7 @@ test "gliner boundary long document terminal allocation preserves backing failur
 }
 
 test "gliner boundary long document terminal allocation retains declared memory limit" {
+    try built_architectures.skipUnless(.gliner);
     const owner = try Owner.init(std.testing.allocator, 64);
     defer owner.deinit();
     try std.testing.expectEqual(error.OutOfMemory, owner.allocationError(error.OutOfMemory));
@@ -1687,3 +1702,5 @@ fn windowCheckpoint(ptr: *const anyopaque) !void {
     const control: *const Control = @ptrCast(@alignCast(ptr));
     try control.check();
 }
+
+const built_architectures = @import("../architectures/built.zig");

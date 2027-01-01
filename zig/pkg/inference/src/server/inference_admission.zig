@@ -13,7 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Process-local, fail-fast inference admission. Requests are never queued.
+// Process-local, fail-fast inference admission. Requests are never queued
+// here; a route that serves its requests in turn polls `tryReserveUnits`
+// under its own deadline.
 //
 // The same Node can serve httpx requests and embedded/direct providers from
 // different server worker threads, so admission accounting is synchronized.
@@ -93,6 +95,23 @@ pub const InferenceAdmission = struct {
             return error.QueueFull;
         }
         self.active_units += requested;
+    }
+
+    /// `reserveUnits` for a caller that waits its turn: a refusal is not a
+    /// rejection until the caller gives up and says so (`noteRejection`).
+    pub fn tryReserveUnits(self: *InferenceAdmission, units: usize) bool {
+        spinLock(&self.mutex);
+        defer self.mutex.unlock();
+        const requested = self.capacityUnits(units);
+        if (requested > self.capacity - self.active_units) return false;
+        self.active_units += requested;
+        return true;
+    }
+
+    pub fn noteRejection(self: *InferenceAdmission) void {
+        spinLock(&self.mutex);
+        defer self.mutex.unlock();
+        self.rejected_requests_total +|= 1;
     }
 
     pub fn releaseReservedUnits(self: *InferenceAdmission, units: usize) void {
@@ -207,6 +226,20 @@ pub const InferenceAdmission = struct {
         };
     }
 };
+
+test "a waiting reservation is refused without a rejection until capacity returns" {
+    var q = InferenceAdmission.initWithLimits(4, 3);
+    try q.reserveUnits(2);
+    try std.testing.expect(!q.tryReserveUnits(2));
+    try std.testing.expect(!q.tryReserveUnits(2));
+    try std.testing.expectEqual(@as(u64, 0), q.stats().rejected_requests_total);
+    try std.testing.expectEqual(@as(usize, 2), q.inFlightUnits());
+    q.releaseReservedUnits(2);
+    try std.testing.expect(q.tryReserveUnits(2));
+    try std.testing.expectEqual(@as(usize, 2), q.inFlightUnits());
+    q.noteRejection();
+    try std.testing.expectEqual(@as(u64, 1), q.stats().rejected_requests_total);
+}
 
 test "inference admission basic" {
     var q = InferenceAdmission.init(2);

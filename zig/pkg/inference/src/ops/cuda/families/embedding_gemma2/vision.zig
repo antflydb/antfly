@@ -106,6 +106,7 @@ pub const Workspace = struct {
 };
 
 test "vision projection and attention share only disjoint stream phases" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     for ([_]usize{ 1024, 256 * 1024 }) |attention| {
         const plan = try Workspace.resolve(3, true, true, 1024, attention);
         const separate = try Workspace.resolve(3, true, true, 1024, 0);
@@ -128,6 +129,7 @@ test "vision projection and attention share only disjoint stream phases" {
 }
 
 test "embeddinggemma2 vision scratch admits four 480 square frames without increasing the arena cap" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const sizes = try scratchSizes(4 * 30 * 30, true, true);
     var bytes: usize = 0;
     for (sizes) |size| bytes += size;
@@ -182,12 +184,14 @@ fn name(buffer: []u8, prefix: []const u8, layer: usize, suffix: []const u8) ![]c
 }
 
 test "official vision plan rejects inconsistent and overflowing geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try (Plan{ .sequence = 2394, .grid_x = 57, .grid_y = 42 }).validate();
     try std.testing.expectError(error.InvalidEmbeddingGemma2VisionShape, (Plan{ .sequence = 2394, .grid_x = 42, .grid_y = 42 }).validate());
     try std.testing.expectError(error.InvalidEmbeddingGemma2VisionShape, (Plan{ .sequence = max_patches + 1, .grid_x = max_patches + 1, .grid_y = 1 }).validate());
 }
 
 test "official vision weights use exact immutable Hugging Face names" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var storage: WeightNameStorage = .{};
     const weights = try layerWeights(&storage, 15);
     try std.testing.expectEqualStrings("vision_tower.encoder.layers.15.self_attn.q_proj.linear.weight", weights.q);
@@ -196,6 +200,7 @@ test "official vision weights use exact immutable Hugging Face names" {
 }
 
 test "vision source phase keeps physical rows distinct from valid key geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const phase = Plan{ .sequence = 2340, .source_sequence = 2520, .grid_x = 60, .grid_y = 39 };
     try phase.validate();
     try std.testing.expectEqual(@as(usize, 2520), try phase.physicalSequence());
@@ -209,3 +214,5 @@ test "vision source phase keeps physical rows distinct from valid key geometry" 
     try std.testing.expectError(error.InvalidEmbeddingGemma2VisionShape, (Plan{ .sequence = 2340, .source_sequence = max_patches + 1, .grid_x = 60, .grid_y = 39 }).validate());
     try std.testing.expectError(error.InvalidEmbeddingGemma2VisionShape, (Plan{ .sequence = 2339, .source_sequence = 2520, .grid_x = 60, .grid_y = 39 }).validate());
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

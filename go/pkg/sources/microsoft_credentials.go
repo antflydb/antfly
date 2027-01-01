@@ -25,6 +25,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sources/internal/httpresponse"
 )
 
 // MicrosoftCredential is secret keystore state, never profile/catalog data.
@@ -222,17 +224,19 @@ func (c MicrosoftPublicClient) token(ctx context.Context, tenant string, form ur
 		case "access_denied", "authorization_declined":
 			code, status = "policy_or_consent_blocked", 403
 		}
-		if status == 429 {
-			retryAt := providerRetryAt(response.Header.Get("Retry-After"), time.Now())
-			if retryAt.IsZero() {
-				retryAt = time.Now().Add(time.Minute)
-			}
-			return result, &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 429, Code: "throttled", RetryAt: retryAt}
-		}
 		if status < 400 || status > 599 {
 			status = 502
 		}
-		return result, &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: status, Code: code}
+		failure := &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: status, Code: code}
+		if status == http.StatusTooManyRequests {
+			failure.Code = "throttled"
+		}
+		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+			// Forward only a provider deadline. Audit fallback waits belong
+			// to AuthorizeInventory and must not reach a viewer response.
+			failure.RetryAt = httpresponse.RetryAt(response.Header.Values("Retry-After"), time.Now())
+		}
+		return result, failure
 	}
 	if !strings.EqualFold(result.TokenType, "Bearer") || result.AccessToken == "" || len(result.AccessToken) > 64<<10 || len(result.RefreshToken) > 64<<10 || result.ExpiresIn < 1 || result.ExpiresIn > 86400 {
 		return microsoftPublicTokenResponse{}, fmt.Errorf("Microsoft returned an invalid token response")

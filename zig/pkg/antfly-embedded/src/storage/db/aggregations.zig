@@ -705,7 +705,7 @@ fn computeAlgebraicAggregation(
                     .value_json = try algebraicMetricValueJsonAlloc(alloc, op, owned_raw.raw),
                 };
             }
-            index.recordPlannerFallback("metric_no_materialization", plan_result.estimated_scan_rows, plan_result.estimated_result_buckets);
+            index.recordPlannerFallback("metric_no_materialization", plan_result.estimated_scan_rows, if (plan_result.estimated_result_buckets) |count| count else null);
             index.recordObservedQueryShapeWithStore(store, query, "metric_no_materialization");
             return null;
         };

@@ -762,12 +762,21 @@ pub const PrefillRequest = struct {
     /// Optional admitted token capacity for a fresh prefill's device backing.
     /// Does not publish future pages or change the logical KV length.
     kv_backing_capacity_hint: usize = 0,
+    /// Runs `[first, end)` of prompt positions whose rows see each other on
+    /// sliding-window layers (an image's soft tokens). A runtime that cannot
+    /// apply them refuses the request.
+    visible_spans: ?[]const [2]u32 = null,
     /// The caller discards this intermediate prefill output. A backend may
     /// omit logits and a suffix proven to have no independent KV effects.
     /// Unsupported backends can retain the ordinary complete computation.
     kv_only: bool = false,
     force_host_logits: bool = false,
     prefer_greedy_token: bool = false,
+    /// Measurement only: return the softcapped logits of every query row
+    /// (`query_seq_len * vocab`, row-major) instead of the last row's, for
+    /// teacher-forced KL divergence through the prefill kernels. Backends
+    /// that do not support it return error.UnsupportedAllRowLogits.
+    all_row_logits: bool = false,
 
     pub fn check(self: PrefillRequest) !void {
         if (self.prepared_rows) |rows| {
@@ -898,21 +907,6 @@ pub fn sampleTokenFromLogits(
     defer penalty_state.deinit(allocator);
     penalty_state.seedFromHistory(allocator, token_history) catch {};
     return sample(@constCast(logits), config, &penalty_state, allocator);
-}
-
-pub fn sampleTokenFromLogitsSuppressInPlace(
-    allocator: std.mem.Allocator,
-    logits: []f32,
-    config: SamplingConfig,
-    token_history: []const i64,
-    suppressed: []const i32,
-) !usize {
-    if (logits.len == 0) return error.InvalidModelOutput;
-    activations.applySuppressTokenMask(logits, suppressed);
-    const token = sampleTokenFromLogits(allocator, logits, config, token_history);
-    // The sampler's fallback index can have zero probability.
-    if (tokenIsSuppressed(@intCast(token), suppressed)) return argmaxUnsuppressed(logits, suppressed);
-    return token;
 }
 
 test "suppressed Metal-style greedy output honors f32 softcap ties" {

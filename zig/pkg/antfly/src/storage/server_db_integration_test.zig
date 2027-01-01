@@ -837,12 +837,14 @@ test "db repair activation adopts a historical leann baseline through a shadow g
 
 test "db repair activation adopts a replicated leann baseline only after graph commit" {
     try checkBoundedAdoption(.replicated, false);
+    try checkBoundedAdoption(.committed_graph, false);
 }
 
 test "db repair activation preserves encrypted text and leann baselines through replay and restart" {
     try checkBoundedAdoption(.text, true);
     try checkBoundedAdoption(.local, true);
     try checkBoundedAdoption(.replicated, true);
+    try checkBoundedAdoption(.committed_graph, true);
 }
 
 fn commitAdoptedGraph(db: *DB, sequence: u64) !void {
@@ -861,8 +863,15 @@ fn commitAdoptedGraph(db: *DB, sequence: u64) !void {
     if (!graph.graphCovers(target)) return error.TestExpectedGraphCoverage;
 }
 
-fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypted: bool) !void {
-    const replicated = mode == .replicated;
+fn adoptionDenseProjection(plan: anytype) !*const @import("antfly_local_sources").storage_db_artifact_completion_plan.Node {
+    for (plan.completion_plan.?.nodes) |*node| {
+        if (node.kind == .index_projection and node.index_kind == .dense_vector) return node;
+    }
+    return error.TestExpectedProjectionNode;
+}
+
+fn checkBoundedAdoption(comptime mode: enum { text, local, replicated, committed_graph }, encrypted: bool) !void {
+    const replicated = mode == .replicated or mode == .committed_graph;
     const alloc = std.testing.allocator;
     const publication = @import("antfly_local_sources").storage_db_artifact_publication;
     var directory = try TestDirectory.init("automatic-artifact-adoption");
@@ -887,13 +896,22 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
         .coverage_generation = 9,
     });
     const historical = if (mode == .text) "{\"title\":\"historical\"}" else "{\"title\":\"historical\",\"embedding\":[1,0,0]}";
-    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "historic", .value = historical }}, .sync_level = .full_index }, .{ .term = 1, .index = 1 });
-    try db.runUntilIdle();
+    {
+        // Model a copied graph with a real source-root seal. A pending
+        // record on this root is a different case and must first commit.
+        const manager = db.core.index_manager;
+        const root = manager.artifact_projection_root;
+        defer manager.artifact_projection_root = root;
+        if (mode == .replicated) manager.artifact_projection_root = if (root == 1) 2 else 1;
+        try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "historic", .value = historical }}, .sync_level = .full_index }, .{ .term = 1, .index = 1 });
+        try db.runUntilIdle();
+    }
     var catalog = try db.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
     // Simulate an imported physical generation retaining its source root's
     // valid seal. It is queryable, but that evidence cannot certify this owner.
-    // The second index has no seal, exercising both adoption admission paths.
+    // The second index lacks an activation baseline. Only the graph
+    // with a current root can reuse the original committed bindings.
     {
         const entry = db.core.index_manager.textIndexEntry("first").?;
         try entry.persistent.publishProjectionSeal(.{
@@ -946,6 +964,14 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
         defer db.setQueryVisibilityHook(null);
         try std.testing.expectEqual(@as(usize, 1), observer.replayed);
         try std.testing.expectEqual(@as(usize, 0), observer.created);
+        if (mode == .committed_graph) {
+            // The original graph still has a pending ordered record.
+            // A rebuild must never bypass that record.
+            try engine.test_support.refreshArtifactProjections(engine.test_support.dbPointer(&db), alloc, "historic", plan.plan(), .{ .time_budget_ns = null });
+            try std.testing.expectEqual(@as(usize, 0), observer.created);
+            try std.testing.expect(try engine.test_support.indexRepairIdForIndex(engine.test_support.dbPointer(&db), alloc, "second") == null);
+            try commitAdoptedGraph(&db, 5);
+        }
         try engine.test_support.refreshArtifactProjections(engine.test_support.dbPointer(&db), alloc, "historic", plan.plan(), .{ .time_budget_ns = null });
         try std.testing.expectEqual(@as(usize, 1), observer.created);
         var before = try db.loadIndexRepairState(alloc);
@@ -1000,9 +1026,24 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
             var read = try db.core.store.beginReadTxn();
             defer read.abort();
             const certs = @import("antfly_local_sources").storage_db_artifact_projection_certificate;
-            try std.testing.expect(try certs.load(&read, &certs.key("second")) == null);
+            const graph = db.core.index_manager.denseIndex("second").?.index.leann.?;
+            const node = try adoptionDenseProjection(snapshot.plan());
+            if (mode == .committed_graph) {
+                // Reusing an ordered record is safe only when it actually
+                // covers the installed bindings and attests this baseline.
+                try std.testing.expectEqual(@as(u64, 5), graph.appliedRaftIndex());
+                try std.testing.expect(graph.graphCovers(graph.coverageTarget().?));
+                var proof = try certs.prepareClosure(alloc, &read, db.root_incarnation, "historic", node);
+                defer proof.deinit();
+                try std.testing.expect(proof.baseline != null);
+                try proof.requireCurrent(&read, db.root_incarnation);
+            } else {
+                try std.testing.expect(!graph.graphCovers(graph.coverageTarget().?));
+                try std.testing.expect(try certs.load(&read, &certs.key("second")) == null);
+                try std.testing.expectError(error.ArtifactPublicationPending, certs.prepareClosure(alloc, &read, db.root_incarnation, "historic", node));
+            }
         }
-        try commitAdoptedGraph(&db, 5);
+        if (mode == .replicated) try commitAdoptedGraph(&db, 5);
     }
     if (mode != .text) {
         db.close();
@@ -1019,9 +1060,7 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
             defer pin.release();
             try engine.test_support.refreshArtifactProjections(engine.test_support.dbPointer(&db), alloc, "historic", pin.plan(), .{ .time_budget_ns = null });
             try std.testing.expectEqual(.pending, try local.storage_db_artifact_native_stream.advance(alloc, db.core.store, db.root_incarnation, "historic", pin.plan()));
-            const node = for (pin.plan().completion_plan.?.nodes) |*value| {
-                if (value.kind == .index_projection and value.index_kind == .dense_vector) break value;
-            } else return error.TestExpectedProjectionNode;
+            const node = try adoptionDenseProjection(pin.plan());
             var write = try db.core.store.beginWriteTxn();
             defer write.abort();
             var proof = try local.storage_db_artifact_projection_certificate.prepareClosure(alloc, &write, db.root_incarnation, "historic", node);
@@ -2525,6 +2564,16 @@ test "db scoped restore projects regenerated target vectors instead of archived 
 
 test "db scoped restore rejects unverified generated vectors without a producer runtime" {
     try testScopedNativeArtifactRestore(false, false, true);
+    try testScopedNativeArtifactRestore(true, false, true);
+}
+
+fn applyScopedRestoreCommand(target: *DB, standby: bool, batch: types.BatchRequest, index_number: u64) !void {
+    if (!standby) return server_test_adapter.applyOrdered(target, batch, .{ .term = 1, .index = index_number });
+    const alloc = std.testing.allocator;
+    const payload = try replication_effects_mod.encodeBatchMutationRequestAlloc(alloc, batch);
+    defer alloc.free(payload);
+    const record: replication_record_mod.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = index_number, .previous_lsn = index_number - 1, .payload = payload };
+    try @import("antfly_local_sources").storage_db_replication_ingress.applyRecord(target, record);
 }
 
 fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unverified_generated: bool) !void {
@@ -2657,17 +2706,9 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
         var page = try target.prepareRestoreStagingPage(alloc, scope, &source, if (standby) 1 else 128, .none);
         defer page.deinit();
         const batch = page.batch orelse break;
-        if (standby) {
-            const payload = try replication_effects_mod.encodeBatchMutationRequestAlloc(alloc, batch);
-            defer alloc.free(payload);
-            const record: replication_record_mod.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = index_number, .previous_lsn = index_number - 1, .payload = payload };
-            try @import("antfly_local_sources").storage_db_replication_ingress.applyRecord(&target, record);
-            try @import("antfly_local_sources").storage_db_replication_ingress.applyRecord(&target, record);
-        } else {
-            try server_test_adapter.applyOrdered(&target, batch, .{ .term = 1, .index = index_number });
-            // Lost acknowledgements replay without mutating the next page.
-            try server_test_adapter.applyOrdered(&target, batch, .{ .term = 1, .index = index_number });
-        }
+        try applyScopedRestoreCommand(&target, standby, batch, index_number);
+        // Lost acknowledgements replay without mutating the next page.
+        try applyScopedRestoreCommand(&target, standby, batch, index_number);
         if (batch.restore_staging.?.import_page.artifact_page) {
             artifact_pages += 1;
             try std.testing.expectEqual(@as(u64, 0), target.core.table_catalog.row_count);
@@ -2680,6 +2721,17 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
         try std.testing.expect(index_number < 100);
     }
     try std.testing.expect(artifact_pages >= 1);
+    // The ordered import receipt covers the primary page. Replay the
+    // hidden owner's projections through the same bounded steps that
+    // precede validation, including when no background workers run.
+    if (unverified_generated) {
+        try std.testing.expect(!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
+    } else {
+        var quanta: usize = 0;
+        while (!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest())) : (quanta += 1) {
+            try std.testing.expect(quanta < 1000);
+        }
+    }
     try std.testing.expectEqual(source_calls, counting.calls);
     try std.testing.expectEqual(@as(u64, 6), target.core.index_manager.denseIndex("semantic").?.index.stats().active_count);
     try std.testing.expectEqual(@as(u64, if (unverified_generated) 0 else 2), target.core.index_manager.denseIndex("whole_document").?.index.stats().active_count);
@@ -2716,7 +2768,22 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
         // The hidden pages and duplicate receipts can finish, but an ordinary
         // caller still cannot claim indexed visibility for this same cut.
         try std.testing.expectError(error.EnrichmentRetryInProgress, target.runDerivedUntil(target.core.nextDerivedSequence()));
-        try std.testing.expect(!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
+        // A failed validation must leave the owner hidden and the durable
+        // receipt on the last imported page, including after a restart.
+        for (0..8) |_| try std.testing.expect(!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
+        for ([_]bool{ false, true }) |cold| {
+            if (cold) {
+                target.close();
+                target = try DB.open(alloc, target_path, target_options);
+            }
+            try std.testing.expectError(error.EnrichmentRetryInProgress, target.runDerivedUntil(target.core.nextDerivedSequence()));
+            try std.testing.expect(!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
+            try std.testing.expectError(error.IndexRebuilding, target.finishRestoreStaging(alloc, scope.digest(), .validated));
+            try std.testing.expectError(error.RestoreProjectionCatchUpPending, applyScopedRestoreCommand(&target, standby, .{
+                .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .validated } },
+            }, index_number + 1));
+            try std.testing.expectEqual(index_number, if (standby) try target.replicationAppliedSequence() else (try target.orderedApplyReceipt()).?.index);
+        }
         var progress = (try target.restoreStagingStatus(alloc)).?;
         defer progress.deinit();
         try std.testing.expect(progress.value.phase == .imported);
@@ -2735,10 +2802,6 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
     }
     try std.testing.expect(target.core.artifact_cleanup_maybe.load(.acquire));
     try std.testing.expect(target.core.identity_namespace.eql(target_options.identity_namespace.?));
-    var quanta: usize = 0;
-    while (!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest())) : (quanta += 1) {
-        try std.testing.expect(quanta < 1000);
-    }
     _ = try target.finishRestoreStaging(alloc, scope.digest(), .validated);
     _ = try target.finishRestoreStaging(alloc, scope.digest(), .published);
     {

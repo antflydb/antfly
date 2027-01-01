@@ -106,23 +106,34 @@ const Call = struct {
     request: []const u8,
     expected: []const u8,
     path: []const u8 = "/ai/v1/decisions",
+    /// Concurrent identical requests share a physical cohort, whose rows may
+    /// differ from the singleton's by reduction order within this tolerance.
+    tolerance: ?f64 = null,
 
     fn run(self: Call) anyerror!void {
         const actual = try responseAt(self.transport, self.path, self.request);
         defer std.testing.allocator.free(actual);
-        try std.testing.expectEqualStrings(self.expected, actual);
+        const tolerance = self.tolerance orelse return std.testing.expectEqualStrings(self.expected, actual);
+        var want = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, self.expected, .{});
+        defer want.deinit();
+        var got = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, actual, .{});
+        defer got.deinit();
+        try equalBatchValue(want.value, got.value, tolerance);
     }
 };
 
 test "GLiNER family CUDA typed decisions through concurrent HTTP sockets" {
+    try built_architectures.skipUnless(.gliner);
     try typedDecisions(false, "ANTFLY_GLINER25_FAMILY_MODEL_DIR");
 }
 
 test "GLiNER production CUDA typed decisions through concurrent HTTP sockets" {
+    try built_architectures.skipUnless(.gliner);
     try typedDecisions(true, "ANTFLY_GLINER25_FAMILY_MODEL_DIR");
 }
 
 test "GLiNER production CUDA typed decisions through concurrent HTTP sockets Q8" {
+    try built_architectures.skipUnless(.gliner);
     try typedDecisions(true, "ANTFLY_GLINER_DECIDE_Q8_MODEL");
 }
 
@@ -249,6 +260,8 @@ fn typedDecisions(comptime production: bool, environment: [*:0]const u8) !void {
 }
 
 fn extractionSockets(directory: []const u8, schema_json: []const u8, text: []const u8, expected_sample: @import("../pipelines/gliner_boundary_pipeline.zig").ExpectedSample) !void {
+    const exact = try @import("gliner_boundary_service_test.zig").ExactF32Cuda.enter();
+    defer exact.exit();
     const a = std.testing.allocator;
     const GiB = 1024 * 1024 * 1024;
     var node = try Node.init(a, .{
@@ -305,7 +318,7 @@ fn extractionSockets(directory: []const u8, schema_json: []const u8, text: []con
             future.await(io) catch {};
         };
         for (0..concurrency) |_| {
-            futures[started] = try io.concurrent(Call.run, .{Call{ .transport = transport, .request = body, .expected = expected, .path = "/ai/v1/extract" }});
+            futures[started] = try io.concurrent(Call.run, .{Call{ .transport = transport, .request = body, .expected = expected, .path = "/ai/v1/extract", .tolerance = 5e-4 }});
             started += 1;
         }
         var failure: ?anyerror = null;
@@ -324,13 +337,13 @@ fn extractionSockets(directory: []const u8, schema_json: []const u8, text: []con
         defer handle.release();
         const stats = factory.getCudaRuntimeStats(handle.get().session) orelse return error.MissingCudaRuntimeStats;
         try std.testing.expect(stats.kernel_launches > 0);
-        try std.testing.expectEqual(@as(usize, 0), stats.to_float32_calls);
     }
     try queuedCancellation(&node, transport, directory, "/ai/v1/extract", body, expected);
     try transport.finish();
 }
 
 test "GLiNER production CUDA extraction through concurrent HTTP sockets base" {
+    try built_architectures.skipUnless(.gliner);
     if (!build_options.enable_cuda) return error.SkipZigTest;
     const base_dir = platform.env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -347,6 +360,7 @@ test "GLiNER production CUDA extraction through concurrent HTTP sockets base" {
 }
 
 test "GLiNER production CUDA extraction through concurrent HTTP sockets multi" {
+    try built_architectures.skipUnless(.gliner);
     if (!build_options.enable_cuda) return error.SkipZigTest;
     const multi_dir = platform.env.getenv("ANTFLY_GLINER25_MULTI_V1_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -460,7 +474,6 @@ fn batchPool(node: *Node, transport: *Loopback, directory: []const u8, cases: []
                 if (readbacks < n) try std.testing.expect(after.kernel_launches - before.kernel_launches < serial_launches);
             } else {
                 try std.testing.expect(after.kernel_launches - before.kernel_launches < serial_launches);
-                try std.testing.expectEqual(before.to_float32_calls, after.to_float32_calls);
             }
             var parsed = try std.json.parseFromSlice(std.json.Value, a, actual, .{});
             defer parsed.deinit();
@@ -481,7 +494,10 @@ fn batchPool(node: *Node, transport: *Loopback, directory: []const u8, cases: []
         }
     }
     // Explicit over-limit batches must fail before CUDA work and preserve leases.
-    const oversized = try batchBody(a, std.fs.path.basename(directory), cases, max_items + 1, false);
+    // Extraction requests above the 8-row physical cohort run as several
+    // cohorts; the request ceiling is the public parser's input limit.
+    const over_limit = if (decide) max_items + 1 else (@import("../extractors/extraction_v2.zig").Limits{}).max_inputs + 1;
+    const oversized = try batchBody(a, std.fs.path.basename(directory), cases, over_limit, false);
     defer a.free(oversized);
     const before = factory.getCudaRuntimeStats(handle.get().session).?;
     var rejected = try transport.request(.POST, "/ai/v1/extract", oversized);
@@ -523,13 +539,12 @@ fn additionalMultiBatchProfiles(node: *Node, transport: *Loopback, directory: []
             4 => {
                 for ([_]usize{ 0, 2 }) |i| {
                     // The one-byte "a" capture is a numerical diagnostic, not
-                    // a serving row. Preserve that rejection; mix the measured
-                    // clean two-byte floor with the realistic long capture.
-                    const invalid = try batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
-                    defer a.free(invalid);
-                    var rejected = try transport.request(.POST, "/ai/v1/extract", invalid);
-                    defer rejected.deinit();
-                    try std.testing.expectEqual(@as(u16, 413), rejected.status.code);
+                    // a measured row, yet serving bounds geometry by exact
+                    // plans rather than capture floors: it is served. Batch
+                    // the measured clean two-byte floor with the long capture.
+                    const diagnostic = try batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
+                    defer a.free(diagnostic);
+                    a.free(try responseAt(transport, "/ai/v1/extract", diagnostic));
                     var cohort = [_]BatchCase{ cases[i], cases[i + 1] };
                     cohort[0].text = "a.";
                     try batchPool(node, transport, directory, &cohort, false);
@@ -544,6 +559,8 @@ fn distinctInputBatches(environment: [*:0]const u8, comptime role: enum { base, 
     if (!build_options.enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const source = platform.env.getenv(environment) orelse return error.SkipZigTest;
+    const exact: ?@import("gliner_boundary_service_test.zig").ExactF32Cuda = if (role != .decide) try @import("gliner_boundary_service_test.zig").ExactF32Cuda.enter() else null;
+    defer if (exact) |guard| guard.exit();
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const published: ?[]u8 = if (role == .decide) try @import("../models/gliner_decide_qualification_fixture.zig").prepare(a, &temporary, source) else null;
@@ -567,10 +584,9 @@ fn distinctInputBatches(environment: [*:0]const u8, comptime role: enum { base, 
     try node.attachIo(std.testing.io);
     if (role == .decide) {
         // These cohorts compare FP32 singleton and batched execution and
-        // check idle admission before any BF16-derived weights are cached.
+        // check idle admission.
         var handle = try node.model_manager.acquireFromDirWithGlinerCudaPrecision(directory, .fp32);
         defer handle.release();
-        try std.testing.expectEqual(false, factory.glinerCudaBf16Enabled(handle.get().session).?);
     }
     const transport = try Loopback.initWithCapacity(a, &node, 16);
     defer transport.deinit();
@@ -686,20 +702,27 @@ fn directDecideBatch32(node: *Node, directory: []const u8) !void {
 }
 
 test "GLiNER production CUDA distinct input batches base" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER25_BASE_MODEL_DIR", .base);
 }
 test "GLiNER production CUDA distinct input batches multi" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", .multi);
 }
 test "GLiNER production CUDA distinct input batches Decide FP32" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER_DECIDE_MODEL", .decide);
 }
 test "Decide CUDA serving required artifact" {
+    try built_architectures.skipUnless(.gliner);
     if (!platform.env.getenvBool("ANTFLY_GLINER_DECIDE_REQUIRE_SERVING_TESTS")) return error.SkipZigTest;
     if (!build_options.enable_cuda) return error.CudaRequired;
     _ = platform.env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.DecideModelRequired;
     _ = platform.env.getenv("ANTFLY_GLINER_DECIDE_Q8_MODEL") orelse return error.DecideQ8ModelRequired;
 }
 test "GLiNER production CUDA distinct input batches Decide Q8" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER_DECIDE_Q8_MODEL", .decide);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -149,6 +149,7 @@ const Fixture = struct {
 };
 
 test "GLiNER decision head gathers batch-local markers and executes classifier.2" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = try Fixture.init(a);
     defer store.deinitOwned();
@@ -169,6 +170,7 @@ test "GLiNER decision head gathers batch-local markers and executes classifier.2
 }
 
 test "GLiNER decision head rejects active out-of-range markers" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = try Fixture.init(a);
     defer store.deinitOwned();
@@ -181,6 +183,7 @@ test "GLiNER decision head rejects active out-of-range markers" {
 }
 
 test "GLiNER decision head validates published classifier shapes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = try Fixture.init(a);
     defer store.deinitOwned();
@@ -194,3 +197,5 @@ test "GLiNER decision head validates published classifier shapes" {
     defer cb.free(hidden);
     try std.testing.expectError(error.InvalidGlinerDecisionWeightShape, forwardCt(&cb, a, hidden, &.{0}, &.{1}, 1, 1, 1, 2));
 }
+
+const built_architectures = @import("built.zig");

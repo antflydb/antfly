@@ -98,6 +98,7 @@ test {
     _ = @import("api/distributed_graph.zig");
     _ = @import("antfly_inference_query_embedding_cache");
     _ = @import("api/agent_tools.zig");
+    _ = @import("api/protocol_adapters.zig");
     _ = @import("antfly_local_sources").generating_mod;
     _ = @import("api/query_builder_agent.zig");
     _ = @import("api/retrieval_agent.zig");

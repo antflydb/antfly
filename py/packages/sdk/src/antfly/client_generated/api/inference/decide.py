@@ -95,8 +95,8 @@ def sync_detailed(
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
     Generated native models must support both images and constrained output. Native trained and
-    embedding deciders require text. Embedding similarity supports choice and multi_choice; trained
-    decision models support choice, score and predicate. Answer variants distinguish trained
+    embedding deciders require text strings. Embedding similarity supports choice and multi_choice;
+    trained decision models support choice, score and predicate. Answer variants distinguish trained
     probabilities from raw cosine similarities.
 
     Args:
@@ -132,8 +132,8 @@ def sync(
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
     Generated native models must support both images and constrained output. Native trained and
-    embedding deciders require text. Embedding similarity supports choice and multi_choice; trained
-    decision models support choice, score and predicate. Answer variants distinguish trained
+    embedding deciders require text strings. Embedding similarity supports choice and multi_choice;
+    trained decision models support choice, score and predicate. Answer variants distinguish trained
     probabilities from raw cosine similarities.
 
     Args:
@@ -164,8 +164,8 @@ async def asyncio_detailed(
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
     Generated native models must support both images and constrained output. Native trained and
-    embedding deciders require text. Embedding similarity supports choice and multi_choice; trained
-    decision models support choice, score and predicate. Answer variants distinguish trained
+    embedding deciders require text strings. Embedding similarity supports choice and multi_choice;
+    trained decision models support choice, score and predicate. Answer variants distinguish trained
     probabilities from raw cosine similarities.
 
     Args:
@@ -199,8 +199,8 @@ async def asyncio(
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
     Generated native models must support both images and constrained output. Native trained and
-    embedding deciders require text. Embedding similarity supports choice and multi_choice; trained
-    decision models support choice, score and predicate. Answer variants distinguish trained
+    embedding deciders require text strings. Embedding similarity supports choice and multi_choice;
+    trained decision models support choice, score and predicate. Answer variants distinguish trained
     probabilities from raw cosine similarities.
 
     Args:

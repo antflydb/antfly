@@ -17,7 +17,10 @@
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/../../../.." && pwd)
-nvcc=${NVCC:-/usr/local/cuda/bin/nvcc}
+# Toolkit policy (docs/design/inference/kernel-authoring.md): native images
+# take the newest toolkit, CUDA 13.5.79; this image ships no PTX.
+nvcc=${NVCC:-/usr/local/cuda-13.5/bin/nvcc}
+native_release="13.5.79"
 source_path="$root/zig/pkg/inference/src/ops/cuda/attention_match_decode_kernels.cuh"
 output_path="$root/zig/pkg/inference/src/ops/cuda/artifacts/attention_match_decode.fatbin"
 cache_path="$root/zig/.zig-cache/attention-match-decode-artifacts"
@@ -38,9 +41,13 @@ if [[ $# != 0 ]]; then
   printf 'usage: %s [--check]\n' "$0" >&2
   exit 2
 fi
+if ! "$nvcc" --version | grep -q "V$native_release"; then
+  printf 'native images require NVCC %s (set NVCC)\n' "$native_release" >&2
+  exit 1
+fi
 mkdir -p "$cache_path"
 flags=(-O3 -std=c++17 -x cu -include cuda_runtime.h --fatbin)
-for arch in 75 80 89 90 100 110 120; do
+for arch in 75 80 89 90 100 110 120 121; do
   flags+=("-gencode=arch=compute_$arch,code=sm_$arch")
 done
 "$nvcc" "${flags[@]}" "$source_path" -o "$cache_path/attention_match_decode.fatbin"
@@ -54,7 +61,7 @@ report = {
     'artifact_sha256': hashlib.sha256(output.read_bytes()).hexdigest(),
     'compiler': subprocess.check_output([str(compiler), '--version'], text=True).strip(),
     'flags': sys.argv[4:],
-    'architectures': [75, 80, 89, 90, 100, 110, 120],
+    'architectures': [75, 80, 89, 90, 100, 110, 120, 121],
     'purpose': 'native KV ragged attention; compilation is not serving qualification',
 }
 output.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')

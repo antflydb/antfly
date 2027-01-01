@@ -1,7 +1,7 @@
 {
   "source_sha256": "75220bc6ac4e58fa691fab6e46c086ca015c79773441368689112f99463a3166",
-  "artifact_sha256": "ddb1e877e7fdcfccb01a7fa442faf59adcab8b998f5a91ba1d5809cb109c6035",
-  "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Fri_May_08_10:53:34_AM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.86\nBuild cuda_13.2.r13.2/compiler.37953736_0",
+  "artifact_sha256": "2f1ebec25d8996f166d028228bae4bbfdae8557657ed8b76ab061b0eaa15ef4a",
+  "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Nov_26_13:06:16_PST_2026\nCuda compilation tools, release 13.5, V13.5.79\nBuild cuda_13.5.r13.5/compiler.39514324_0",
   "flags": [
     "-O3",
     "-std=c++17",
@@ -16,7 +16,8 @@
     "-gencode=arch=compute_90,code=sm_90",
     "-gencode=arch=compute_100,code=sm_100",
     "-gencode=arch=compute_110,code=sm_110",
-    "-gencode=arch=compute_120,code=sm_120"
+    "-gencode=arch=compute_120,code=sm_120",
+    "-gencode=arch=compute_121,code=sm_121"
   ],
   "architectures": [
     75,
@@ -25,7 +26,8 @@
     90,
     100,
     110,
-    120
+    120,
+    121
   ],
   "purpose": "native KV fitting; compilation is not serving qualification"
 }

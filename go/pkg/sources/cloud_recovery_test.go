@@ -23,10 +23,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -185,6 +188,20 @@ func TestPublisherQueryNamedResourcesKeepWriteSemantics(t *testing.T) {
 	require.NoError(t, p.CreateSearchIndex(t.Context(), "docs", "query", map[string]any{}))
 }
 
+func TestPublisherDirectMapQueryDoesNotReplay(t *testing.T) {
+	calls := 0
+	p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("Bad Gateway"))}, nil
+	})}}
+	query := map[string]any{"consistency": map[string]string{"mode": "published"}}
+	_, err := p.call(t.Context(), http.MethodPost, tablePath("docs")+"/query", query)
+	var status *PublishHTTPError
+	require.ErrorAs(t, err, &status)
+	require.Equal(t, 503, status.Status)
+	require.Equal(t, 1, calls)
+}
+
 func TestPublisherRequiresCompleteIndexObservation(t *testing.T) {
 	for _, status := range []int{http.StatusAccepted, http.StatusPartialContent} {
 		calls := 0
@@ -225,7 +242,12 @@ func TestPublisherCompatibilityReadRetryPolicy(t *testing.T) {
 		calls      int
 	}{
 		{"transient", `{"retryable":true}`, nil, 2},
+		{"plain_gateway", "Bad Gateway", nil, 2},
 		{"permanent", `{"retryable":false}`, []string{"60"}, 1},
+		{"conflicting", `{"retryable":false,"retryable":true}`, []string{"60"}, 1},
+		{"invalid_type", `{"retryable":"true"}`, []string{"60"}, 1},
+		{"malformed", `{"retryable":false`, []string{"60"}, 1},
+		{"oversized", `{"message":"` + strings.Repeat("x", 64<<10) + `","retryable":false}`, []string{"60"}, 1},
 		{"ambiguous_header", `{}`, []string{"60", "120"}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -248,6 +270,98 @@ func TestPublisherCompatibilityReadRetryPolicy(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestPublisherKeepsStatusWhenErrorBodyStalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+		status       int
+		hint         bool
+	}{
+		{"published", "", 429, true},
+		{"index", "", 503, true},
+		{"partial", `{"message":"private","retryable":`, 503, false},
+		{"missing_eof", `{"retryable":false}`, 429, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.prefix)
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+				case <-ctx.Done():
+				}
+			}))
+			defer server.Close()
+			defer cancel()
+
+			p := &Publisher{Endpoint: server.URL}
+			var err error
+			if tc.name == "index" {
+				_, err = p.InspectSearchIndex(ctx, "docs", "text")
+			} else {
+				_, err = p.Query(ctx, "docs", []byte(`{"consistency":{"mode":"published"}}`))
+			}
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(1), calls.Load())
+			var failure *PublishHTTPError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, tc.status, failure.Status)
+			require.NotContains(t, err.Error(), "private")
+			require.Equal(t, tc.hint, failure.RetryAt.After(time.Now()))
+			require.Equal(t, tc.hint, retryableSourceRead(err))
+		})
+	}
+}
+
+type stalledPublisherBody struct{ ctx context.Context }
+
+func (b stalledPublisherBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+func (stalledPublisherBody) Close() error { return nil }
+
+func TestPublisherErrorBodyCancellationIsPerAttempt(t *testing.T) {
+	for _, cancelCaller := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancelCaller=%t", cancelCaller), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				calls := 0
+				p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					deadline, ok := r.Context().Deadline()
+					require.True(t, ok)
+					require.Equal(t, start.Add(30*time.Second), deadline)
+					if calls == 1 {
+						if cancelCaller {
+							time.AfterFunc(10*time.Millisecond, cancel)
+						}
+						return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": {"1"}}, Body: stalledPublisherBody{r.Context()}}, nil
+					}
+					require.NoError(t, r.Context().Err())
+					return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+				})}}
+				_, err := p.Query(ctx, "docs", []byte(`{}`))
+				if cancelCaller {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, 1, calls)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, 2, calls)
+				require.Equal(t, time.Second, time.Since(start))
+			})
 		})
 	}
 }
@@ -395,7 +509,7 @@ func TestSecondUnchanged475RecordSyncPerformsNoMerges(t *testing.T) {
 	require.NoError(t, runner.Sync(t.Context()))
 	backend.mu.Lock()
 	content, cleanup := backend.contentMerges, backend.cleanupMerges
-	require.Equal(t, 475, content)
+	require.Equal(t, (475+projectedPageBatchCount-1)/projectedPageBatchCount, content)
 	require.Len(t, backend.records, 475)
 	backend.mu.Unlock()
 	require.NoError(t, runner.Sync(t.Context()))
@@ -439,10 +553,14 @@ func TestMixedPageMergesOnlyChangedProjection(t *testing.T) {
 	}
 	calls := 0
 	client := &interceptedSyncClient{SyncClient: runner.Publisher, merge: func(ctx context.Context, table string, body []byte) ([]byte, error) {
-		calls++
 		var page ScopedMergeRequest
 		require.NoError(t, json.Unmarshal(body, &page))
 		require.False(t, page.ScopedMerge.DeleteMissing)
+		if len(page.ScopedMerge.Records) == 0 {
+			require.Len(t, page.ScopedMerge.RetainIDs, len(expected))
+			return runner.Publisher.Merge(ctx, table, body)
+		}
+		calls++
 		require.Len(t, page.ScopedMerge.Records, 1)
 		require.Contains(t, page.ScopedMerge.Records, changed)
 		return runner.Publisher.Merge(ctx, table, body)
@@ -645,4 +763,93 @@ func TestInvalidUpsertCannotReuseEarlierVerificationForCleanup(t *testing.T) {
 			require.Contains(t, backend.records, obsolete)
 		})
 	}
+}
+
+func TestLinearMergeAcknowledgesBeforeVisibilityAndPinsLabel(t *testing.T) {
+	runner, connector, backend := runnerFixture(t)
+	item := connector.inventory.Objects[0]
+	key, err := RecordKey(testSourceID, item.ID)
+	require.NoError(t, err)
+	doc, err := Normalize(testSourceID, item, connector.data[item.ID], *runner.Profile.Sources[0].Permissions, time.Unix(17, 0))
+	require.NoError(t, err)
+	options := WriteOptions{PendingFor: "22222222-2222-4222-8222-222222222222"}
+	// The first query reads the previous primary row. The second query
+	// fails only after the non-destructive write has been acknowledged.
+	client := &failingSourceRead{SyncClient: runner.Publisher, at: 2, failure: context.DeadlineExceeded}
+	writer, err := NewSyncWriter(client, "sources", testSourceID, []string{item.ID}, true)
+	require.NoError(t, err)
+	writer.TrackPublicationProofs()
+	result, err := writer.Write(t.Context(), map[string]Document{key: doc}, options)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Upserted)
+	require.Equal(t, 1, client.calls)
+	require.Len(t, writer.PublicationProofs(), 1)
+	require.Empty(t, writer.verified)
+	_, err = writer.Finish(t.Context())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, writer.verified)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, writer.Verify(cancelled), context.Canceled)
+	require.Equal(t, 2, client.calls)
+	func() {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		require.Equal(t, 1, backend.contentMerges)
+		require.Zero(t, backend.cleanupMerges)
+		require.Equal(t, options.PendingFor, backend.records[key][PendingForField])
+		delete(backend.records[key], PendingForField)
+	}()
+
+	resumed, err := NewSyncWriter(runner.Publisher, "sources", testSourceID, []string{item.ID}, true)
+	require.NoError(t, err)
+	restored, err := resumed.RestorePublicationProofs(t.Context(), writer.PublicationProofs())
+	require.NoError(t, err)
+	require.False(t, restored, "matching contents alone cannot prove visibility policy")
+	backend.mu.Lock()
+	backend.records[key][PendingForField] = options.PendingFor
+	backend.mu.Unlock()
+	require.NoError(t, writer.Verify(t.Context()))
+	restored, err = resumed.RestorePublicationProofs(t.Context(), writer.PublicationProofs())
+	require.NoError(t, err)
+	require.True(t, restored)
+	_, err = writer.Finish(t.Context())
+	require.NoError(t, err)
+
+	// A later merge with a new predecessor leaves valid rows unchanged.
+	next, err := NewSyncWriter(runner.Publisher, "sources", testSourceID, []string{item.ID}, true)
+	require.NoError(t, err)
+	next.TrackPublicationProofs()
+	result, err = next.Write(t.Context(), map[string]Document{key: doc}, WriteOptions{PendingFor: testSourceID})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Skipped)
+	require.Equal(t, writer.PublicationProofs(), next.PublicationProofs())
+	_, err = next.Write(t.Context(), map[string]Document{key: doc}, options)
+	require.Error(t, err, "one writer cannot switch its publication halfway through")
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	require.Equal(t, 1, backend.contentMerges)
+	require.Zero(t, backend.cleanupMerges)
+}
+
+func TestLinearMergeDetectsSameKeyReplacementAfterPreflight(t *testing.T) {
+	runner, connector, backend := runnerFixture(t)
+	item := connector.inventory.Objects[0]
+	key, err := RecordKey(testSourceID, item.ID)
+	require.NoError(t, err)
+	doc, err := Normalize(testSourceID, item, connector.data[item.ID], *runner.Profile.Sources[0].Permissions, time.Unix(77, 0))
+	require.NoError(t, err)
+	writer, err := NewSyncWriter(runner.Publisher, "sources", testSourceID, []string{item.ID}, true)
+	require.NoError(t, err)
+	_, err = writer.Upsert(t.Context(), map[string]Document{key: doc})
+	require.NoError(t, err)
+	// Same count, ID and revision. An access policy change still invalidates
+	// the result even if the primary membership check is a no-op.
+	backend.mu.Lock()
+	backend.records[key]["permissions"] = map[string]any{"public": false, "readers": []string{"user:new"}}
+	backend.mu.Unlock()
+	_, err = writer.Finish(t.Context())
+	require.ErrorContains(t, err, "projection changed")
+	_, err = writer.Finish(t.Context())
+	require.Error(t, err)
 }

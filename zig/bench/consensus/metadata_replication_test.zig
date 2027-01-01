@@ -703,11 +703,29 @@ test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred
     const earlier: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "earlier", .schema_json = relational_row_schema } };
     const next: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 8, .name = "next", .schema_json = relational_row_schema } };
 
+    // Even a request which acquired a read cut in time can expire
+    // during encoding or while waiting for the mutation lock. Neither
+    // form may retain a payload or clear an earlier submission witness.
+    const before = first.peer.log.payloads.count();
+    for ([_]bool{ false, true }) |prior| {
+        var expired = prior;
+        try std.testing.expectError(error.ProposalNotStarted, first.proposeFreshAfterObserved(null, cut, 92, next, &expired, 0));
+        try std.testing.expectEqual(prior, expired);
+        try std.testing.expectError(error.ProposalNotStarted, first.proposeJournaledAfterUntil(cut, next, &expired, 0));
+        try std.testing.expectEqual(prior, expired);
+        try std.testing.expectEqual(before, first.peer.log.payloads.count());
+        try std.testing.expectEqual(cut.index, first.peer.log.committed);
+    }
+
     // Stop after binding, before any recorder receives a vote. A later
     // caller may help this slot, but can never replace the first choice.
     const bytes = try antfly.metadata.encodeTransitionCommand(tmp, earlier);
     const pending = try first.peer.start(91, bytes);
     try std.testing.expectEqual(cut.index + 1, pending.proposal.slot.index);
+    const value = fixture.Log.digest(91, bytes);
+    const different = fixture.Log.digest(92, bytes);
+    // A binding, or even a vote, is not a durable decision.
+    try std.testing.expectError(error.Canceled, first.peer.resolveInterruptedFreshDecision(cut.index + 1, different, error.Canceled));
     const count = first.peer.log.payloads.count();
     const rounds = first.max_rounds;
     first.max_rounds = 0;
@@ -731,6 +749,19 @@ test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred
     try std.testing.expectEqual(count, first.peer.log.payloads.count());
     const current = try first.readCut();
     try std.testing.expectEqual(cut.index + 1, current.index);
+    // Once a decision is durable, distinguish a lost response from a
+    // competing command in that exact slot. Never wait for a busy driver.
+    {
+        try first.peer.mutex.lock(first.peer.io);
+        defer first.peer.mutex.unlock(first.peer.io);
+        try std.testing.expectError(error.QuorumUnavailable, first.peer.resolveInterruptedFreshDecision(current.index, different, error.QuorumUnavailable));
+    }
+    for ([_]anyerror{ error.Canceled, error.QuorumUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted }) |failure| {
+        try std.testing.expectEqual(current.index, try first.peer.resolveInterruptedFreshDecision(current.index, value, failure));
+        try std.testing.expectError(error.PrefixChanged, first.peer.resolveInterruptedFreshDecision(current.index, different, failure));
+        try std.testing.expectError(failure, first.peer.resolveInterruptedFreshDecision(current.index + 1, value, failure));
+    }
+    try std.testing.expectError(error.RecoveryRequired, first.peer.resolveInterruptedFreshDecision(current.index, value, error.RecoveryRequired));
     try std.testing.expect((try store.getTable(tmp, group, 7)) != null);
     try std.testing.expect((try store.getTable(tmp, group, 8)) == null);
 
@@ -5040,7 +5071,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const key: [32]u8 = @splat(89);
     const profile: host_module.Profile = .{ .group = group, .incarnation = @splat('3'), .mode = .provision };
     var roots: [3][]const u8 = undefined;
-    var locks: [3]?std.Io.File = @splat(null);
+    var locks: [3]?runtime.MetadataRootLock = @splat(null);
     var hosts: [3]?*Server.Host = @splat(null);
     var servers: [3]?*Server = @splat(null);
     const shutdown = antfly.common.runtime_lifecycle.ShutdownDeadline;
@@ -7095,6 +7126,11 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expectEqual(grant.generation, row.lease_term);
     }
     try cluster.recover(0);
+    // Claims and CAS effects live in the job projection. Reopening the
+    // owner must not rebuild a permanent request index for those commands.
+    try std.testing.expectEqual(0, cluster.logs[0].indexedRequestCount());
+    const returned_owner = try cluster.logs[0].committedPosition(generation);
+    try std.testing.expect(try cluster.logs[0].matchesCommittedSlotBound(generation, returned_owner.value));
     {
         var store = try MetadataStore.init(a, .{ .root_dir = path_a });
         defer store.deinit();
@@ -7140,6 +7176,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         cluster.stop(2);
         try std.testing.expectError(error.QuorumUnavailable, b.claim(last.generation));
         try std.testing.expectError(error.ReadUnavailable, b.workAuthority().acquire());
+        try std.testing.expectEqual(0, cluster.logs[1].indexedRequestCount());
     }
 }
 
@@ -7175,6 +7212,7 @@ test "QuePaxa HTTP membership cut revokes inherited worker grants on a retained 
     defer fresh.deinit();
     var second = try Authority.init(&fresh.peers[0], &store);
     try std.testing.expectEqual(null, try second.owner());
+    try std.testing.expectEqual(0, fresh.logs[0].indexedRequestCount());
     const hash = antfly.metadata.job_state.digest(active);
     try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
     const current = try second.claim(0);
@@ -7183,6 +7221,7 @@ test "QuePaxa HTTP membership cut revokes inherited worker grants on a retained 
     try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
     try std.testing.expect(try second.persistence().compareExchange(key, &hash, done, current.generation));
     try std.testing.expectEqualStrings(done, (try second.persistence().get(work, key)) orelse return error.MissingJob);
+    try std.testing.expectEqual(0, fresh.logs[0].indexedRequestCount());
 }
 
 test "QuePaxa HTTP metadata equal generations in different incarnations reject a delayed worker" {

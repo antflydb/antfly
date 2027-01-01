@@ -207,7 +207,6 @@ class Server:
         )
         self.log = (self.output_dir / f"server-{self.mode}.log").open("wb")
         env = {**os.environ, **self.env_overrides}
-        env.setdefault("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE", "0")
         env.setdefault("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK", "0")
         env.pop("ANTFLY_INFERENCE_DISABLE_CONTINUOUS_BATCHING", None)
         command = [

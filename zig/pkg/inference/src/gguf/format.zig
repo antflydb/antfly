@@ -451,15 +451,39 @@ fn parseMetadataValue(allocator: std.mem.Allocator, cursor: *Cursor, value_type:
     };
 }
 
+/// A tensor's dimensions as llama.cpp's own writer stores them
+/// (`ggml_n_dims`): gguf-py 1.2 pads every tensor to four dimensions, so a
+/// `[2048, 2048]` matrix arrives as `[2048, 2048, 1, 1]` and a norm as
+/// `[2048, 1, 1, 1]`. Padded trailing unit dimensions are dropped (down to
+/// one), so shape checks and quantized-storage loaders see the matrix as two
+/// dimensions; ggml treats both layouts as the same tensor. Headers of two
+/// dimensions or fewer are kept as stored. Takes ownership of `stored`.
+fn logicalDimensions(allocator: std.mem.Allocator, stored: []u64) ![]u64 {
+    if (stored.len <= 2) return stored;
+    var len = stored.len;
+    while (len > 1 and stored[len - 1] == 1) len -= 1;
+    if (len == stored.len) return stored;
+    const trimmed = try allocator.dupe(u64, stored[0..len]);
+    allocator.free(stored);
+    return trimmed;
+}
+
 fn parseTensorInfo(allocator: std.mem.Allocator, cursor: *Cursor, alignment: u64, dialect: tensor_types.TensorType.Dialect) !TensorInfo {
     const name = try cursor.readOwnedString(allocator);
     errdefer allocator.free(name);
 
     const n_dimensions: usize = try countToUsize(try cursor.readInt(u32));
     if (n_dimensions > cursor.remainingBytes() / @sizeOf(u64)) return error.InvalidDimensionCount;
-    const dimensions = try allocator.alloc(u64, n_dimensions);
+    const stored = try allocator.alloc(u64, n_dimensions);
+    for (stored) |*dim| dim.* = cursor.readInt(u64) catch |err| {
+        allocator.free(stored);
+        return err;
+    };
+    const dimensions = logicalDimensions(allocator, stored) catch |err| {
+        allocator.free(stored);
+        return err;
+    };
     errdefer allocator.free(dimensions);
-    for (dimensions) |*dim| dim.* = try cursor.readInt(u64);
 
     const tensor_type = tensor_types.TensorType.fromRawForDialect(try cursor.readInt(u32), dialect);
     const offset = try cursor.readInt(u64);
@@ -930,4 +954,37 @@ fn appendLe(comptime T: type, allocator: std.mem.Allocator, data: *std.ArrayList
 fn appendString(allocator: std.mem.Allocator, data: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
     try appendLe(u64, allocator, data, value.len);
     try data.appendSlice(allocator, value);
+}
+
+test "tensor headers padded to four dimensions read as llama.cpp writes them" {
+    const allocator = std.testing.allocator;
+    var data = std.ArrayListUnmanaged(u8).empty;
+    defer data.deinit(allocator);
+
+    try data.appendSlice(allocator, magic);
+    try appendLe(u32, allocator, &data, 3);
+    try appendLe(u64, allocator, &data, 3);
+    try appendLe(u64, allocator, &data, 0);
+
+    // gguf-py 1.2: a matrix, a norm and a two-row head, each padded to 4-D.
+    const headers = [_]struct { name: []const u8, dims: [4]u64 }{
+        .{ .name = "blk.0.attn_q.weight", .dims = .{ 64, 32, 1, 1 } },
+        .{ .name = "blk.0.attn_norm.weight", .dims = .{ 64, 1, 1, 1 } },
+        .{ .name = "cls.output.weight", .dims = .{ 64, 2, 1, 1 } },
+    };
+    for (headers) |header| {
+        try appendString(allocator, &data, header.name);
+        try appendLe(u32, allocator, &data, 4);
+        for (header.dims) |dim| try appendLe(u64, allocator, &data, dim);
+        try appendLe(u32, allocator, &data, 0);
+        try appendLe(u64, allocator, &data, 0);
+    }
+    while (data.items.len % 32 != 0) try data.append(allocator, 0);
+    try data.appendNTimes(allocator, 0, 64 * 32 * 4);
+
+    var parsed = try parse(allocator, data.items);
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 64, 32 }, parsed.tensors[0].dimensions);
+    try std.testing.expectEqualSlices(u64, &.{64}, parsed.tensors[1].dimensions);
+    try std.testing.expectEqualSlices(u64, &.{ 64, 2 }, parsed.tensors[2].dimensions);
 }

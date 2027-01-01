@@ -151,8 +151,14 @@ pub const Discovery = struct {
     remote_urls: std.ArrayList([]const u8) = .empty,
     config_roots: std.ArrayList(struct { path: []const u8, base: []const u8 }) = .empty,
     fn readDependency(self: *Discovery, path: []const u8, limit: usize) ![]u8 {
-        if (self.journal) |journal| journal.dependency(path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(limit));
+        const journal = self.journal orelse return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(limit));
+        const file = try journal.openDependency(path);
+        defer file.close(self.io);
+        var reader = file.reader(self.io, &.{});
+        return reader.interface.allocRemaining(self.a, .limited(limit)) catch |err| switch (err) {
+            error.ReadFailed => return reader.err.?,
+            else => return err,
+        };
     }
     pub fn deinit(self: *Discovery) void {
         for (self.remote_urls.items) |url| self.a.free(url);

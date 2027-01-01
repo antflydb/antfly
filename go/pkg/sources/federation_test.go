@@ -29,8 +29,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/sources/internal/httpresponse"
 	"github.com/antflydb/antfly/go/pkg/sources/management"
 	"github.com/stretchr/testify/require"
 )
@@ -42,6 +44,62 @@ func (f liveFixture) Search(ctx context.Context, q RankedQuery) (RankedPage, err
 func fixtureTarget(id string, p RankedProvider) SearchTarget {
 	return SearchTarget{Source: management.RankedSource{Id: id, Name: id, Provider: "fixture", Mode: "live", Status: "connected", Methods: []string{"keyword"}}, Provider: p, Fence: "first"}
 }
+func TestFederationViewerDeadlinePreservesFinalGrantCheck(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revoke=%t", revoke), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				healthy := fixtureTarget("live", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+					return RankedPage{Hits: []management.RankedHit{{ItemId: "permitted"}}}, nil
+				}))
+				var completed bool
+				drive := fixtureTarget("drive", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+					return RankedPage{
+						Hits: []management.RankedHit{{ItemId: "unverified"}},
+						proofs: []viewerProof{{items: []ViewerItem{{}}, check: func(ctx context.Context, _ []ViewerItem) ([]bool, error) {
+							<-ctx.Done()
+							completed = true
+							if revoke {
+								healthy.Fence = "changed"
+							}
+							return nil, ctx.Err()
+						}}},
+					}, nil
+				}))
+				drive.Source.Mode, drive.Source.Status = "indexed", "searchable"
+				var checkedAfterTimeout bool
+				f := Federation{Scope: "alice", Resolve: func(ctx context.Context) ([]SearchTarget, error) {
+					if completed && ctx.Err() == nil {
+						checkedAfterTimeout = true
+					}
+					return []SearchTarget{drive, healthy}, nil
+				}}
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				catalog, err := f.RankedCatalog(ctx, 10, "")
+				require.NoError(t, err)
+				out, err := f.RankedSearch(ctx, management.RankedRequest{
+					Text: "test", Revision: catalog.Revision, Sources: []string{"drive", "live"}, AllowLive: true,
+				})
+				require.True(t, checkedAfterTimeout, "final authorization still needs time to run")
+				require.NoError(t, ctx.Err())
+				require.True(t, out.Partial)
+				require.Len(t, out.Outcomes, 2)
+				require.Equal(t, "timeout", out.Outcomes[0].Status)
+				if revoke {
+					require.Error(t, err)
+					require.Empty(t, out.Hits)
+					require.Equal(t, "access_changed", out.Outcomes[1].Status)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, out.Hits, 1)
+				require.Equal(t, "permitted", out.Hits[0].ItemId)
+				require.Equal(t, "ok", out.Outcomes[1].Status)
+			})
+		})
+	}
+}
+
 func TestFederationProfileCatalogLimit(t *testing.T) {
 	targets := make([]SearchTarget, MaxProfileSources)
 	for i := range targets {
@@ -712,6 +770,47 @@ func (b rankedHTTPFixture) Federation() management.RankedService { return b.rank
 // A published search must return a single storage outcome, including a
 // bounded server cooldown, without exposing the native failure or reissuing
 // a statement against a different revision.
+type refusedOperation struct {
+	testSearchIndexClient
+	queries int
+}
+
+func (c *refusedOperation) Query(context.Context, string, []byte) ([]byte, error) {
+	c.queries++
+	return []byte(`{"responses":[{"status":429}]}`), nil
+}
+
+func TestRankedFailureDoesNotWaitForSecondObservation(t *testing.T) {
+	stream := testMediaStream()
+	client := &refusedOperation{testSearchIndexClient: testSearchIndexClient{raw: map[string][]byte{"image_vectors": testNativeIndex(stream, true)}}}
+	until := time.Now().Add(time.Hour).Unix()
+	_, _, err := queryObservedIndex(t.Context(), client, Binding{ValidUntil: &until}, &stream, "image_vectors", true, nil)
+	require.Error(t, err)
+	require.Equal(t, 429, indexedStatus(err))
+	require.Equal(t, 1, client.queries)
+	require.Equal(t, 1, client.calls["image_vectors"])
+}
+
+func TestRankedNativeOperationStatus(t *testing.T) {
+	for _, tc := range []struct {
+		payload string
+		want    string
+	}{
+		{`{"status":429,"error":"private"}`, "throttled"},
+		{`{"responses":[{"status":429,"error":"private"}]}`, "throttled"},
+		{`{"responses":[{"status":503,"error":"private"}]}`, "unavailable"},
+		{`{"responses":[{"status":200,"error":"429 private"}]}`, "unavailable"},
+		{`{"responses":[{"status":429},{"status":200}]}`, "unavailable"},
+	} {
+		_, err := SearchConsistency([]byte(tc.payload))
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "private")
+		failure := indexedFailure(t.Context(), "published_read", err)
+		require.Equal(t, tc.want, failure.Code, tc.payload)
+		require.Zero(t, failure.RetryAfter)
+	}
+}
+
 func TestRankedPublishedCooldown(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
@@ -880,16 +979,16 @@ func TestRankedPublishedRetryAfterSyntax(t *testing.T) {
 		nil, {"1", "9"}, {"-1"}, {"+7"}, {"1_2"}, {"1e3"}, {"0.5"}, {"0"}, {"86401"}, {now.Add(25 * time.Hour).Format(http.TimeFormat)},
 		{"Thu, 01 Jan 2026 12:00:07.5 GMT"}, {"Thursday, 01-Jan-26 12:00:07 PST"}, {"Thu Jan  1 12:00:07,5 2026"},
 	} {
-		require.True(t, httpRetryAt(values, now).IsZero(), "%q", values)
+		require.True(t, httpresponse.RetryAt(values, now).IsZero(), "%q", values)
 	}
 	for _, hint := range []string{" 7 ", now.Add(7 * time.Second).Format(http.TimeFormat), "Thursday, 01-Jan-26 12:00:07 GMT", "Thu Jan  1 12:00:07 2026", "Thu Jan 01 12:00:07 2026"} {
-		require.True(t, now.Add(7*time.Second).Equal(httpRetryAt([]string{hint}, now)), "%q", hint)
+		require.True(t, now.Add(7*time.Second).Equal(httpresponse.RetryAt([]string{hint}, now)), "%q", hint)
 	}
 	// A long embargo matters to admission even if it is not a public hint.
 	latest := now.AddDate(50, 0, 0)
 	const layout = "Monday, 02-Jan-06 15:04:05 GMT"
-	require.Equal(t, latest, httpRetryDeadline([]string{latest.Format(layout)}, now))
-	require.True(t, httpRetryDeadline([]string{latest.Add(time.Second).Format(layout)}, now).IsZero())
+	require.Equal(t, latest, httpresponse.RetryDeadline([]string{latest.Format(layout)}, now))
+	require.True(t, httpresponse.RetryDeadline([]string{latest.Add(time.Second).Format(layout)}, now).IsZero())
 }
 
 type hostedStatus struct {

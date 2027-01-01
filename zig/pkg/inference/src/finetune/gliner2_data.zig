@@ -2423,6 +2423,7 @@ fn isFinalSigma(text: []const u8, sigma_start: usize) bool {
 }
 
 test "upstream Unicode lowercase applies CPython final sigma context" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const cases = [_]struct { text: []const u8, token_start: usize, token_end: usize, expected: []const u8 }{
         .{ .text = "ΟΣ", .token_start = 0, .token_end = "ΟΣ".len, .expected = "ος" },
@@ -4192,6 +4193,7 @@ fn lessThanString(_: void, a: []const u8, b: []const u8) bool {
 }
 
 test "load gliner2 examples and compute stats" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_data_stats_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
@@ -4216,6 +4218,7 @@ test "load gliner2 examples and compute stats" {
 }
 
 test "summarize gliner2 span targets" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var entities = [_]Entity{
         .{ .text = "world", .label = "location", .start = 6, .end = 11 },
@@ -4232,6 +4235,7 @@ test "summarize gliner2 span targets" {
 }
 
 test "build simple gliner2 batch" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var tokenizer = try Tokenizer.initDefault(allocator);
     defer tokenizer.deinit(allocator);
@@ -4255,6 +4259,7 @@ test "build simple gliner2 batch" {
 }
 
 test "GLiNER2 HF prompt encoding propagates entity-label normalizer failures" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var tokenizer = Tokenizer{
         .use_gliner2_hf_prompt = true,
@@ -4287,6 +4292,7 @@ test "GLiNER2 HF prompt encoding propagates entity-label normalizer failures" {
 }
 
 test "GLiNER2 HF prompt encoding propagates text normalizer failures" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var tokenizer = Tokenizer{
         .use_gliner2_hf_prompt = true,
@@ -4319,6 +4325,7 @@ test "GLiNER2 HF prompt encoding propagates text normalizer failures" {
 }
 
 test "decode gliner2 span predictions from score grid" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var tokenizer = try Tokenizer.initDefault(allocator);
     defer tokenizer.deinit(allocator);
@@ -4383,6 +4390,7 @@ test "decode gliner2 span predictions from score grid" {
 }
 
 test "decode gliner2 entity predictions from token logits" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var tokenizer = try Tokenizer.initDefault(allocator);
     defer tokenizer.deinit(allocator);
@@ -4432,3 +4440,5 @@ test "decode gliner2 entity predictions from token logits" {
     try std.testing.expectEqualStrings("organization", entity_predictions[1].label);
     try std.testing.expect(entity_predictions[1].score > 0.99);
 }
+
+const built_architectures = @import("../architectures/built.zig");

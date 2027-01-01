@@ -608,13 +608,15 @@ pub const H2Connection = struct {
 
     /// Accumulates received DATA bytes and sends WINDOW_UPDATE when the
     /// threshold is exceeded, reducing per-frame overhead on busy connections.
-    fn accumulateWindowUpdate(self: *Self, writer: anytype, stream_id: u31, len: u32) !void {
-        // Connection-level accumulator.
+    fn accumulateConnectionCredit(self: *Self, writer: anytype, len: u32) !void {
         self.pending_conn_window_update += len;
         if (self.pending_conn_window_update >= self.window_update_threshold) {
             try self.flushWindowAccumulator(writer, 0, &self.pending_conn_window_update);
         }
-        // Stream-level accumulator.
+    }
+
+    fn accumulateWindowUpdate(self: *Self, writer: anytype, stream_id: u31, len: u32) !void {
+        try self.accumulateConnectionCredit(writer, len);
         if (self.stream_manager.getStream(stream_id)) |s| {
             s.pending_window_update += len;
             if (s.pending_window_update >= self.window_update_threshold) {
@@ -824,6 +826,17 @@ pub const H2Connection = struct {
         return error.ClosedStream;
     }
 
+    fn responseStatus(headers: []const hpack.DecodedHeader) ?u16 {
+        var code: ?u16 = null;
+        for (headers) |h| {
+            if (!std.mem.eql(u8, h.name, ":status")) continue;
+            if (code != null or h.value.len != 3) return null;
+            for (h.value) |ch| if (!std.ascii.isDigit(ch)) return null;
+            code = std.fmt.parseInt(u16, h.value, 10) catch return null;
+        }
+        return code;
+    }
+
     /// Delivers a stream-level frame to the target stream's mailbox.
     /// Copies payload data so the original frame can be freed afterward.
     /// HPACK decoding happens here (in the receive loop) to avoid concurrent
@@ -831,6 +844,16 @@ pub const H2Connection = struct {
     pub fn deliverToMailbox(self: *Self, frame: *const Frame) !void {
         const sid = frame.header.stream_id;
         if (sid == 0) return;
+
+        // Validate framing even if a locally reset stream is discarding
+        // late frames. The full padded length still counts for flow control.
+        if (frame.header.frame_type == .rst_stream and frame.payload.len != 4) return error.FrameSizeError;
+        const data_payload = if (frame.header.frame_type == .data and frame.header.flags & FLAG_PADDED != 0) blk: {
+            if (frame.payload.len == 0) return error.ProtocolError;
+            const pad_len: usize = frame.payload[0];
+            if (pad_len + 1 > frame.payload.len) return error.ProtocolError;
+            break :blk frame.payload[1 .. frame.payload.len - pad_len];
+        } else frame.payload;
 
         // Track highest peer-initiated stream ID for GOAWAY (RFC 7540 §6.8).
         const is_peer_initiated = if (self.is_server) (sid % 2 == 1) else (sid % 2 == 0);
@@ -860,6 +883,11 @@ pub const H2Connection = struct {
             break :blk try self.stream_manager.getOrCreateStream(sid);
         };
 
+        // A late frame must still update connection state, but cannot
+        // overwrite the status already handed to the buffered client.
+        if (!self.is_server and stream.completed and stream.state == .closed and stream.stream_error != null)
+            return self.discardClosedStreamFrame(frame);
+
         switch (frame.header.frame_type) {
             .headers => {
                 // Decode HPACK immediately in the receive loop. This is the
@@ -886,29 +914,32 @@ pub const H2Connection = struct {
                     stream.trailer_headers = dec.headers;
                 } else {
                     // Initial HEADERS — store decoded headers.
-                    stream.headers_flags = frame.header.flags;
-
-                    stream_mod.freeDecodedHeaders(self.allocator, stream.request_headers);
-                    stream.request_headers = dec.headers;
-
                     if (!self.is_server) {
-                        if (stream.max_error_data_size) |limit| error_limit: {
-                            var status: ?u16 = null;
-                            for (dec.headers) |h| {
-                                if (!std.mem.eql(u8, h.name, ":status")) continue;
-                                if (status != null) break :error_limit;
-                                if (h.value.len != 3 or !std.ascii.isDigit(h.value[0]) or
-                                    !std.ascii.isDigit(h.value[1]) or !std.ascii.isDigit(h.value[2])) break :error_limit;
-                                status = std.fmt.parseInt(u16, h.value, 10) catch break :error_limit;
+                        if (responseStatus(dec.headers)) |code| {
+                            // A 103 before a 429 is not a final response
+                            // followed by trailers. Bound the wait as in HTTP/1.
+                            if (code >= 100 and code < 200) {
+                                stream_mod.freeDecodedHeaders(self.allocator, dec.headers);
+                                stream.informational_count +|= 1;
+                                if (code == 101 or frame.header.flags & FLAG_END_STREAM != 0 or stream.informational_count > 20) {
+                                    stream.stream_error = if (stream.informational_count > 20) error.TooManyInformationalResponses else error.ProtocolError;
+                                    stream.completed = true;
+                                    if (stream.data_event) |ev| ev.set(self.io);
+                                    stream.completion_event.set(self.io);
+                                }
+                                return;
                             }
-                            if (status) |code| {
-                                if (code >= 400 and code < 600) {
+                            if (code >= 400 and code < 600) {
+                                if (stream.max_error_data_size) |limit| {
                                     stream.max_data_size = limit;
                                     stream.error_limit_selected = true;
                                 }
                             }
                         }
                     }
+                    stream.headers_flags = frame.header.flags;
+                    stream_mod.freeDecodedHeaders(self.allocator, stream.request_headers);
+                    stream.request_headers = dec.headers;
 
                     // Transition idle → open (RFC 7540 §5.1).
                     if (stream.state == .idle) stream.state = .open;
@@ -943,16 +974,6 @@ pub const H2Connection = struct {
                 }
             },
             .data => {
-                // RFC 7540 §6.1: Strip padding from DATA frames.
-                const data_payload = blk: {
-                    if (frame.header.flags & FLAG_PADDED != 0) {
-                        if (frame.payload.len < 1) return error.ProtocolError;
-                        const pad_len: usize = frame.payload[0];
-                        if (pad_len + 1 > frame.payload.len) return error.ProtocolError;
-                        break :blk frame.payload[1 .. frame.payload.len - pad_len];
-                    }
-                    break :blk frame.payload;
-                };
                 // RFC 7540 §6.9: Decrement receive windows on incoming DATA.
                 // Flow control covers the entire frame payload including padding
                 // (RFC 7540 §6.9: "the entire DATA frame payload is included in
@@ -962,6 +983,10 @@ pub const H2Connection = struct {
                 // with recv window accounting regardless of early returns.
                 if (frame.payload.len > 0) {
                     const data_len: i32 = @intCast(@min(frame.payload.len, @as(usize, @intCast(std.math.maxInt(i32)))));
+                    // RFC 7540 §6.9.1: connection-level flow control violation
+                    // is a connection error. Return the error so the caller
+                    // can send GOAWAY(FLOW_CONTROL_ERROR).
+                    try self.stream_manager.updateConnectionRecvWindow(-data_len);
                     stream.updateRecvWindow(-data_len) catch {
                         stream.stream_error = error.FlowControlError;
                         stream.completed = true;
@@ -969,10 +994,6 @@ pub const H2Connection = struct {
                         stream.completion_event.set(self.io);
                         return;
                     };
-                    // RFC 7540 §6.9.1: connection-level flow control violation
-                    // is a connection error. Return the error so the caller
-                    // can send GOAWAY(FLOW_CONTROL_ERROR).
-                    try self.stream_manager.updateConnectionRecvWindow(-data_len);
                 }
                 // The frame still consumes flow-control credit after body admission failed.
                 // Discard subsequent DATA while the handler sends the terminal response.
@@ -982,8 +1003,12 @@ pub const H2Connection = struct {
                 }
                 // RFC 7540 §5.1: DATA on half-closed-remote or closed is a stream error.
                 // Checked after recv window decrement so flow control stays consistent.
-                if (!stream.canReceive()) {
-                    stream.stream_error = error.StreamClosed;
+                // An informational response does not start a response body.
+                // Charge DATA before rejecting it, but never buffer a prefix
+                // that could be mistaken for part of a later final response.
+                const premature = !self.is_server and !stream.got_headers;
+                if (premature or !stream.canReceive()) {
+                    stream.stream_error = if (premature) error.ProtocolError else error.StreamClosed;
                     stream.completed = true;
                     if (stream.data_event) |ev| ev.set(self.io);
                     stream.completion_event.set(self.io);
@@ -1070,8 +1095,6 @@ pub const H2Connection = struct {
                 }
             },
             .rst_stream => {
-                // RFC 7540 §6.4: RST_STREAM frames MUST be exactly 4 octets.
-                if (frame.payload.len != 4) return error.FrameSizeError;
                 // RFC 7540 §5.1: RST_STREAM on an idle stream is a
                 // connection error (PROTOCOL_ERROR).
                 if (stream.state == .idle) return error.ProtocolError;
@@ -1092,6 +1115,35 @@ pub const H2Connection = struct {
         }
     }
 
+    // Close the mailbox before waking the owner. If only part of the reset
+    // frame reaches the wire, the transport must never serve another request.
+    fn resetReceivedStream(self: *Self, writer: anytype, stream: *Stream, code: Http2ErrorCode) !void {
+        stream.reset();
+        defer if (!self.is_server) self.notifySendCredit(self.io);
+        self.sendRstStream(writer, stream.id, code) catch {
+            self.transport_closed = true;
+            return error.ConnectionClosed;
+        };
+    }
+
+    fn finishResponseHeaders(self: *Self, writer: anytype, header: Http2FrameHeader) !void {
+        if (self.is_server or header.frame_type != .headers) return;
+        const stream = self.stream_manager.getStream(header.stream_id) orelse return;
+        if (stream.stream_error != null) {
+            // No later response can supersede a terminal protocol error.
+            if (stream.state != .closed) try self.resetReceivedStream(writer, stream, .protocol_error);
+            return;
+        }
+        // A buffered client may explicitly decline the body of a 4xx/5xx.
+        // Match the existing oversized-body result without waiting for DATA.
+        if (!stream.error_limit_selected or stream.max_data_size != 0 or stream.data_event != null) return;
+        if (stream.completed and stream.end_stream_sent) return;
+        stream.stream_error = error.StreamDataOverflow;
+        stream.completed = true;
+        defer stream.completion_event.set(self.io);
+        try self.resetReceivedStream(writer, stream, .cancel);
+    }
+
     /// Reads one frame, handles connection-level frames internally, and
     /// delivers stream-level frames to the per-stream mailbox. Sends
     /// WINDOW_UPDATE for received DATA to keep flow control open.
@@ -1100,44 +1152,51 @@ pub const H2Connection = struct {
         var frame = try self.readFrame(reader);
         defer frame.deinit(self.allocator);
 
-        const maybe = try self.dispatchFrame(&frame, writer);
+        return self.processReceivedFrame(&frame, writer);
+    }
+
+    // Inline and pooled connections share all stream and flow-control
+    // semantics. Only the receive loop needs the write lock around dispatch.
+    fn processReceivedFrame(self: *Self, frame: *Frame, writer: anytype) !?u31 {
+        const maybe = try self.dispatchFrame(frame, writer);
         if (maybe) |sf| {
             self.deliverToMailbox(&Frame{ .header = sf.header, .payload = sf.payload }) catch |err| switch (err) {
-                // RFC 7540 §5.1: late frame for a closed stream — send
-                // RST_STREAM(STREAM_CLOSED) but keep the connection alive.
+                // Discarded DATA was only charged against the connection.
+                // Never credit a reset stream or answer a reset with a reset.
                 error.ClosedStream => {
                     if (sf.header.frame_type == .data and sf.payload.len > 0)
-                        try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
-                    self.sendRstStream(writer, sf.header.stream_id, .stream_closed) catch {};
+                        try self.accumulateConnectionCredit(writer, @intCast(sf.payload.len));
+                    if (sf.header.frame_type != .rst_stream and self.stream_manager.getStream(sf.header.stream_id) == null)
+                        try self.sendRstStream(writer, sf.header.stream_id, .stream_closed);
                     return sf.header.stream_id;
                 },
                 else => return err,
             };
-            // Accumulate WINDOW_UPDATE *after* successful delivery so the
-            // credit matches the actual recv window decrement in deliverToMailbox.
-            if (sf.header.frame_type == .data and sf.payload.len > 0) {
-                try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
-            }
-            // RFC 7540 §5.1: If deliverToMailbox flagged a stream error (e.g.
-            // DATA on half-closed-remote), send RST_STREAM so the peer stops.
-            // This runs after accumulateWindowUpdate so flow control stays balanced.
+            try self.finishResponseHeaders(writer, sf.header);
+            // A failed DATA frame consumes connection credit, but we must
+            // not send stream WINDOW_UPDATE after resetting that stream.
             if (sf.header.frame_type == .data) {
                 if (self.stream_manager.getStream(sf.header.stream_id)) |stream| {
-                    if (stream.stream_error != null) {
-                        // A server handler already waiting on this body can
-                        // translate aggregate ingress exhaustion into a 429
-                        // response, then reset the still-open remote half.
+                    if (stream.stream_error) |err| {
+                        // A server handler waiting on a body can still turn
+                        // aggregate ingress exhaustion into a 429 response.
                         const is_body_capacity = stream.bodyCapacityFailed();
                         if (!(is_body_capacity and stream.data_event != null)) {
                             const code: Http2ErrorCode = if (is_body_capacity)
                                 .enhance_your_calm
+                            else if (err == error.ProtocolError)
+                                .protocol_error
                             else
                                 .stream_closed;
-                            self.sendRstStream(writer, sf.header.stream_id, code) catch {};
-                            stream.reset();
+                            try self.resetReceivedStream(writer, stream, code);
+                            try self.accumulateConnectionCredit(writer, @intCast(sf.payload.len));
+                            try self.flushConnWindowUpdate(writer);
+                            return sf.header.stream_id;
                         }
                     }
                 }
+                if (sf.payload.len > 0)
+                    try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
             }
             // Flush window credit on stream completion or reset.
             if (sf.header.frame_type == .data and sf.header.flags & FLAG_END_STREAM != 0) {
@@ -1163,60 +1222,9 @@ pub const H2Connection = struct {
         var frame = try self.readFrame(reader);
         defer frame.deinit(self.allocator);
 
-        // Lock for writes: dispatchFrame may send SETTINGS ACK or PING echo,
-        // and we may send WINDOW_UPDATE for DATA frames.
-        {
-            self.write_mutex.lockUncancelable(self.io);
-            defer self.write_mutex.unlock(self.io);
-
-            const maybe = try self.dispatchFrame(&frame, writer);
-            if (maybe) |sf| {
-                // deliverToMailbox decodes HPACK + copies payload under lock,
-                // ensuring the shared hpack_decode_ctx is not accessed concurrently.
-                self.deliverToMailbox(&Frame{ .header = sf.header, .payload = sf.payload }) catch |err| switch (err) {
-                    error.ClosedStream => {
-                        if (sf.header.frame_type == .data and sf.payload.len > 0)
-                            try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
-                        self.sendRstStream(writer, sf.header.stream_id, .stream_closed) catch {};
-                        return sf.header.stream_id;
-                    },
-                    else => return err,
-                };
-                // Accumulate WINDOW_UPDATE *after* successful delivery.
-                if (sf.header.frame_type == .data and sf.payload.len > 0) {
-                    try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
-                }
-                // RFC 7540 §5.1: If deliverToMailbox flagged a stream error (e.g.
-                // DATA on half-closed-remote), send RST_STREAM so the peer stops.
-                // This runs after accumulateWindowUpdate so flow control stays balanced.
-                if (sf.header.frame_type == .data) {
-                    if (self.stream_manager.getStream(sf.header.stream_id)) |stream| {
-                        if (stream.stream_error != null) {
-                            const is_body_capacity = stream.bodyCapacityFailed();
-                            if (!(is_body_capacity and stream.data_event != null)) {
-                                const code: Http2ErrorCode = if (is_body_capacity)
-                                    .enhance_your_calm
-                                else
-                                    .stream_closed;
-                                self.sendRstStream(writer, sf.header.stream_id, code) catch {};
-                                stream.reset();
-                            }
-                        }
-                    }
-                }
-                // Flush window credit on stream completion or reset.
-                if (sf.header.frame_type == .data and sf.header.flags & FLAG_END_STREAM != 0) {
-                    try self.flushStreamWindowUpdate(writer, sf.header.stream_id);
-                    try self.flushConnWindowUpdate(writer);
-                } else if (sf.header.frame_type == .rst_stream) {
-                    // RFC 7540 §5.1: skip stream-level WINDOW_UPDATE for
-                    // closed streams; only flush connection-level credit.
-                    try self.flushConnWindowUpdate(writer);
-                }
-                return sf.header.stream_id;
-            }
-        }
-        return null;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        return self.processReceivedFrame(&frame, writer);
     }
 
     /// Pumps frames until the given stream has received its HEADERS.
@@ -2020,6 +2028,159 @@ test "deliverToMailbox incremental DATA without END_STREAM" {
 
     try std.testing.expectEqualStrings("chunk1chunk2chunk3", stream.data_buf.items);
     try std.testing.expect(stream.completed);
+}
+
+test "H2 interim headers leave the final response and body limit open" {
+    const a = std.testing.allocator;
+    var server = H2Connection.initServer(a, std.testing.io);
+    defer server.deinit();
+    var client = H2Connection.initClient(a, std.testing.io);
+    defer client.deinit();
+    var input = std.ArrayListUnmanaged(u8).empty;
+    defer input.deinit(a);
+    var output = std.ArrayListUnmanaged(u8).empty;
+    defer output.deinit(a);
+    const peer = testWriter(&input, a);
+    const local = testWriter(&output, a);
+    for ([_]usize{ 20, 21 }) |count| {
+        input.clearRetainingCapacity();
+        const stream = try client.stream_manager.createStream();
+        stream.max_error_data_size = 0;
+        stream.max_data_size = 8;
+        for (0..count) |_| try server.sendHeaders(peer, stream.id, &.{.{ .name = ":status", .value = "103" }}, false);
+        try server.writeFrame(peer, .headers, H2Connection.FLAG_END_HEADERS, stream.id, if (count == 21) &.{0x8d} else &.{0x88});
+        try server.writeFrame(peer, .data, H2Connection.FLAG_END_STREAM, stream.id, "ok");
+        var reader = TestReader{ .data = input.items };
+        for (0..count) |_| {
+            _ = try client.processOneFrame(&reader, local);
+            try std.testing.expect(!stream.got_headers);
+        }
+        if (count == 21) {
+            try std.testing.expect(stream.completed);
+            try std.testing.expectEqual(error.TooManyInformationalResponses, stream.stream_error.?);
+            _ = try client.processOneFrame(&reader, local);
+            _ = try client.processOneFrame(&reader, local);
+            try std.testing.expectEqual(error.TooManyInformationalResponses, stream.stream_error.?);
+            try std.testing.expect(!stream.error_limit_selected);
+            continue;
+        }
+        try client.awaitStreamComplete(&reader, local, stream.id);
+        try std.testing.expect(!stream.error_limit_selected);
+        try std.testing.expectEqualStrings("ok", stream.data_buf.items);
+    }
+}
+
+test "H2 DATA before final response headers cannot prefix a later response" {
+    const a = std.testing.allocator;
+    var server = H2Connection.initServer(a, std.testing.io);
+    defer server.deinit();
+    var client = H2Connection.initClient(a, std.testing.io);
+    defer client.deinit();
+    var input = std.ArrayListUnmanaged(u8).empty;
+    defer input.deinit(a);
+    var output = std.ArrayListUnmanaged(u8).empty;
+    defer output.deinit(a);
+    const peer = testWriter(&input, a);
+    const local = testWriter(&output, a);
+    for ([_]bool{ false, true }) |interim| {
+        input.clearRetainingCapacity();
+        const stream = try client.stream_manager.createStream();
+        if (interim) try server.sendHeaders(peer, stream.id, &.{.{ .name = ":status", .value = "103" }}, false);
+        try server.writeFrame(peer, .data, 0, stream.id, "prefix");
+        try server.writeFrame(peer, .headers, H2Connection.FLAG_END_HEADERS, stream.id, &.{0x88});
+        try server.writeFrame(peer, .data, H2Connection.FLAG_END_STREAM, stream.id, "ok");
+        const window = client.stream_manager.connection_recv_window;
+        const generation = client.send_window_generation.load(.acquire);
+        var reader = TestReader{ .data = input.items };
+        if (interim) _ = try client.processOneFrame(&reader, local);
+        _ = try client.processOneFrame(&reader, local);
+        try std.testing.expect(stream.completed);
+        try std.testing.expectEqual(error.ProtocolError, stream.stream_error.?);
+        try std.testing.expect(client.send_window_generation.load(.acquire) != generation);
+        _ = try client.processOneFrame(&reader, local);
+        _ = try client.processOneFrame(&reader, local);
+        try client.flushConnWindowUpdate(local);
+        try std.testing.expectEqual(window, client.stream_manager.connection_recv_window);
+        try std.testing.expectEqual(error.ProtocolError, stream.stream_error.?);
+        try std.testing.expect(!stream.got_headers);
+        try std.testing.expectEqual(0, stream.data_buf.items.len);
+    }
+}
+
+test "partial reset writes retire the transport and retain an early HTTP error" {
+    const FailingReset = struct {
+        bytes: usize = 0,
+        pub fn writeAll(self: *@This(), bytes: []const u8) !void {
+            if (self.bytes != 0) return error.BrokenPipe;
+            self.bytes += bytes.len;
+        }
+    };
+    const a = std.testing.allocator;
+    var client = H2Connection.initClient(a, std.testing.io);
+    defer client.deinit();
+    const stream = try client.stream_manager.createStream();
+    stream.max_error_data_size = 0;
+    const generation = client.send_window_generation.load(.acquire);
+    // Final 404 (static table entry 13), body expected, upload still pending.
+    var reader = TestReader{ .data = &.{ 0, 0, 1, 1, 4, 0, 0, 0, 1, 0x8d } };
+    var writer: FailingReset = .{};
+    try std.testing.expectError(error.ConnectionClosed, client.processOneFrameLocked(&reader, &writer));
+    try std.testing.expectEqual(9, writer.bytes);
+    try std.testing.expect(client.transport_closed);
+    try std.testing.expect(client.send_window_generation.load(.acquire) != generation);
+    client.signalAllStreams(error.ConnectionClosed);
+    try std.testing.expect(stream.completed and stream.error_limit_selected);
+    try std.testing.expectEqual(error.StreamDataOverflow, stream.stream_error.?);
+    try std.testing.expectEqual(@as(u16, 404), H2Connection.responseStatus(stream.request_headers.?).?);
+}
+
+test "buffered H2 error preserves connection credit before stream removal" {
+    const a = std.testing.allocator;
+    var server = H2Connection.initServer(a, std.testing.io);
+    defer server.deinit();
+    var client = H2Connection.initClient(a, std.testing.io);
+    defer client.deinit();
+    var input = std.ArrayListUnmanaged(u8).empty;
+    defer input.deinit(a);
+    var output = std.ArrayListUnmanaged(u8).empty;
+    defer output.deinit(a);
+    const peer = testWriter(&input, a);
+    const local = testWriter(&output, a);
+    const stream = try client.stream_manager.createStream();
+    stream.max_error_data_size = 0;
+    client.window_update_threshold = 1;
+    const generation = client.send_window_generation.load(.acquire);
+    try server.writeFrame(peer, .headers, H2Connection.FLAG_END_HEADERS, stream.id, &.{0x8d});
+    try server.writeFrame(peer, .data, 0, stream.id, "late");
+    try server.sendRstStream(peer, stream.id, .cancel);
+    var reader = TestReader{ .data = input.items };
+    _ = try client.processOneFrameLocked(&reader, local);
+    try std.testing.expect(stream.completed and stream.error_limit_selected);
+    try std.testing.expect(client.send_window_generation.load(.acquire) != generation);
+    const start = output.items.len;
+    const window = client.stream_manager.connection_recv_window;
+    const stream_window = stream.recv_window;
+    _ = try client.processOneFrameLocked(&reader, local);
+    try std.testing.expectEqual(window, client.stream_manager.connection_recv_window);
+    try std.testing.expectEqual(stream_window, stream.recv_window);
+    var frames = TestReader{ .data = output.items[start..] };
+    var credit = try server.readFrame(&frames);
+    defer credit.deinit(a);
+    try std.testing.expectEqual(.window_update, credit.header.frame_type);
+    try std.testing.expectEqual(@as(u31, 0), credit.header.stream_id);
+    try std.testing.expectEqual(start + 13, output.items.len);
+    _ = try client.processOneFrameLocked(&reader, local);
+    try std.testing.expectEqual(start + 13, output.items.len);
+    try std.testing.expectEqual(error.StreamDataOverflow, stream.stream_error.?);
+    var invalid = [_]u8{ 3, 0, 0 };
+    try std.testing.expectError(error.FrameSizeError, client.deliverToMailbox(&.{
+        .header = .{ .length = 3, .frame_type = .rst_stream, .flags = 0, .stream_id = stream.id },
+        .payload = &invalid,
+    }));
+    try std.testing.expectError(error.ProtocolError, client.deliverToMailbox(&.{
+        .header = .{ .length = 3, .frame_type = .data, .flags = H2Connection.FLAG_PADDED, .stream_id = stream.id },
+        .payload = &invalid,
+    }));
 }
 
 test "h2 streaming: server sends incremental DATA, client reads chunks" {
