@@ -39480,8 +39480,14 @@ fn pagedDecodeSplitAdmits(pool: *runtime.kv.storage.KvStorage, attention: Attent
     if (attention.query_sequence_len != 1 or attention.total_sequence_len == 0 or bias != null or sink_scores != null or attention.attn_or_mask != null) return false;
     if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or num_heads / num_kv_heads > paged_decode_max_group or head_dim == 0 or head_dim % 4 != 0 or head_dim > paged_decode_max_head_dim) return false;
     if (num_heads * (head_dim + 2) > paged_decode_record_floats) return false;
-    return (pool.config.dtype == .f16 or pool.config.dtype == .f32) and pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
-        pool.config.usesDefaultValueWidths() and pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership() and pool.hostPool() != null;
+    // A pool whose rows are wider than this layer's heads (Gemma 4's local
+    // layers in a pool sized for its global ones) keeps the layer's heads at
+    // the front of each row: the split reads them with the row's stride.
+    const layer_width = num_kv_heads * head_dim;
+    return (pool.config.dtype == .f16 or pool.config.dtype == .f32) and pool.config.num_kv_heads == num_kv_heads and
+        layer_width <= pool.config.keyValuesPerToken() and layer_width <= pool.config.valueValuesPerToken() and
+        (pool.config.usesDefaultValueWidths() or pool.config.head_dim == head_dim or pool.config.num_kv_heads == 1) and
+        pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership() and pool.hostPool() != null;
 }
 
 const PagedDecodeSplit = struct {
@@ -39491,6 +39497,9 @@ const PagedDecodeSplit = struct {
     query: []const f32,
     kv_heads: usize,
     head_dim: usize,
+    /// Values per token row of the key and value planes.
+    key_stride: usize,
+    value_stride: usize,
     group: usize,
     scale: f32,
     first: usize,
@@ -39623,7 +39632,7 @@ const PagedDecodeSplit = struct {
                 kv_head: usize,
                 fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
-                    const stride = split.kv_heads * split.head_dim;
+                    const stride = split.key_stride;
                     const base = context.kv_head * split.head_dim;
                     const keys = rows[base..];
                     var h: usize = 0;
@@ -39677,7 +39686,7 @@ const PagedDecodeSplit = struct {
                 chunk: usize,
                 fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
-                    const stride = split.kv_heads * split.head_dim;
+                    const stride = split.value_stride;
                     const values = rows[context.kv_head * split.head_dim ..];
                     var h: usize = 0;
                     while (h < split.group) {
@@ -39744,6 +39753,8 @@ fn gqaPagedDecodeSplit(io: ?std.Io, pool: *const runtime.kv.pool.KvPool, blocks:
         .query = query,
         .kv_heads = num_kv_heads,
         .head_dim = head_dim,
+        .key_stride = pool.config.keyValuesPerToken(),
+        .value_stride = pool.config.valueValuesPerToken(),
         .group = num_heads / num_kv_heads,
         .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         .first = span.begin,
