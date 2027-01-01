@@ -21,7 +21,7 @@ const Transfer = @import("antfly_local_sources").common_config.primary_key_polic
 
 pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: Transfer, destination: []const u8, target_path: []const u8, disk_keyring: []const u8) !void {
     const image = try checkpoint(scratch, donor, donor_context, source_projection, transfer, null);
-    try installCheckpoint(scratch, image, transfer, destination, target_path, disk_keyring, .{});
+    try installCheckpoint(scratch, image, transfer, destination, target_path, disk_keyring, .{}, null);
 }
 
 // Return only the wire image and witness in the caller's arena. The learner
@@ -70,7 +70,13 @@ fn materialize(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: 
     return .{ .bytes = bytes, .witness = try scratch.dupe(u8, artifact.application_manifest), .encrypted = source_keyring != null };
 }
 
-pub fn installCheckpoint(scratch: std.mem.Allocator, image: Image, transfer: Transfer, destination: []const u8, target_path: []const u8, disk_keyring: []const u8, schema_json: abi.BorrowedBytes) !void {
+pub const Interruption = struct {
+    pub const Stage = enum { short_read, abandoned_prepare };
+    context: *anyopaque,
+    observe: *const fn (*anyopaque, Stage) anyerror!void,
+};
+
+pub fn installCheckpoint(scratch: std.mem.Allocator, image: Image, transfer: Transfer, destination: []const u8, target_path: []const u8, disk_keyring: []const u8, schema_json: abi.BorrowedBytes, interruption: ?Interruption) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const bytes = image.bytes;
@@ -104,6 +110,7 @@ pub fn installCheckpoint(scratch: std.mem.Allocator, image: Image, transfer: Tra
     // when the caller leaves the ordinary snapshot flag at its default.
     request.snapshot.replicated_leann = 0;
     if (image.encrypted) {
+        const probe = interruption orelse return error.MissingInterruptedReader;
         // Drop the last byte of the authenticated terminator. Even a valid
         // inner footer must not publish either generation on a short read.
         request.snapshot.encoded_snapshot = .fromSlice(bytes[0 .. bytes.len - 1]);
@@ -111,6 +118,7 @@ pub fn installCheckpoint(scratch: std.mem.Allocator, image: Image, transfer: Tra
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
+        try probe.observe(probe.context, .short_read);
         request.snapshot.encoded_snapshot = .fromSlice(bytes);
 
         // A fully verified prepare publishes its projection separately.
@@ -121,6 +129,7 @@ pub fn installCheckpoint(scratch: std.mem.Allocator, image: Image, transfer: Tra
         }
         try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
+        try probe.observe(probe.context, .abandoned_prepare);
     }
     {
         var snapshot = try client.Snapshot.prepareQuePaxaEnrollment(request);
