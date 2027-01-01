@@ -259,6 +259,7 @@ if [[ "$stage" == release ]]; then
         "hot-standby public non-GET route matrix has an explicit durability disposition"
         "hot-standby mutation inventory JSON exactly covers runtime surfaces and dispositions"
         "retained read client search cohort requires a bound ordered statement envelope"
+        "retained read client search cohort keeps graph model inputs on the pinned text page"
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
         "httpx SQL read release fences encoded pages and materialized results after regrant"
         "SQL relation access authorizes each alias before projecting live managed fields"

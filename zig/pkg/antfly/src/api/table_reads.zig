@@ -7862,7 +7862,7 @@ pub const ProvisionedTableReadSource = struct {
                 };
                 match_anchor_source = .{ .paged = .{ .ctx = &match_anchor_pager, .fetch_fn = ProvisionedMatchAnchorPager.fetch } };
             }
-            const graph_req = requestWithResultIdentityGeneration(if (fused_base or fused_selection or req.relation_aggregation_sources.fused) distributed_graph_retrievers.postFusionRequest(req) else req, merged);
+            var graph_req = requestWithResultIdentityGeneration(if (fused_base or fused_selection or req.relation_aggregation_sources.fused) distributed_graph_retrievers.postFusionRequest(req) else req, merged);
 
             meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
             // Distributed graph execution can cross table boundaries. Do not
@@ -7881,6 +7881,7 @@ pub const ProvisionedTableReadSource = struct {
                 &meta,
                 routed.managedReadRuntimeConfig().forTable(table_name),
             );
+            try finishGraphModelPage(prepared.statement_timeline != null, &graph_req, &merged);
 
             var worker_ctx = ProvisionedGraphWorkerContext.init(routed);
             const worker = worker_ctx.worker();
@@ -10940,11 +10941,12 @@ pub const HostedProvisionedTableReadSource = struct {
                 };
                 match_anchor_source = .{ .paged = .{ .ctx = &match_anchor_pager, .fetch_fn = HostedMatchAnchorPager.fetch } };
             }
-            const graph_req = requestWithResultIdentityGeneration(if (fused_base or fused_selection or req.relation_aggregation_sources.fused) distributed_graph_retrievers.postFusionRequest(req) else req, merged);
+            var graph_req = requestWithResultIdentityGeneration(if (fused_base or fused_selection or req.relation_aggregation_sources.fused) distributed_graph_retrievers.postFusionRequest(req) else req, merged);
 
             meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
             // Resolve $query_results from the final ranked and pruned page.
             try query_post_processing.applyHitPostProcessing(alloc, graph_req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table_name));
+            try finishGraphModelPage(route_snapshot.statement_timeline != null, &graph_req, &merged);
 
             const worker = hostedGraphWorker(&graph_source);
             const graph_results = distributed_graph.executeCrossRangeWithMatchAnchors(
@@ -12566,6 +12568,62 @@ fn graphStatementRows(active: bool, req: db_mod.types.SearchRequest) ?db_mod.typ
     return rows;
 }
 
+// Model scoring consumes a wider window than the graph. Restrict this
+// path to one text list and a named field on each returned document.
+// Templates, generated sidecars and fusion have different input contracts.
+fn retainedGraphModelPage(active: bool, req: db_mod.types.SearchRequest) bool {
+    const model = req.reranker orelse return false;
+    var rows = req;
+    rows.clearGraphQueries();
+    if (!tables_api.liveDocumentStatement(active, rows) or req.recorded_context_audience == null or req.graph_queries.len == 0 or
+        req.fusion_union or req.hasHitEvaluation() or req.evaluation_graph or
+        req.count_only or req.limit == 0 or !req.include_stored or req.return_mode != .member or
+        req.hierarchy_grouped_matches or req.hierarchy_include_source or req.hierarchy_include_unit or
+        req.field_projection_json.len != 0 or req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
+        req.aggregations_json.len != 0 or req.relation_aggregations_json.len != 0 or req.doc_value_aggregations_json.len != 0 or
+        req.dense != null or req.sparse != null or req.dense_queries.len != 0 or req.sparse_queries.len != 0 or
+        (if (req.full_text != null) req.full_text_queries.len != 0 else req.full_text_queries.len != 1) or
+        distributed_graph_retrievers.statementRankedPage(rows) == null or model.template.len != 0 or !graphModelField(model.field)) return false;
+    for (req.fields) |field| if (!graphModelField(field)) return false;
+    return req.include_all_fields or (req.fields.len > 0 and db_mod.document_query.spanProjectionSupported(req.fields));
+}
+
+fn graphModelField(field: []const u8) bool {
+    return field.len != 0 and field[0] != '-' and field[0] != '_' and std.mem.indexOfAny(u8, field, ".*[]/") == null;
+}
+
+fn graphStatementOwnerRows(a: std.mem.Allocator, active: bool, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+    if (!retainedGraphModelPage(active, req)) return graphStatementRows(active, req);
+    try query_authorization.checkCoordinator(&req);
+    // Keep the model and its credentials on the coordinator. Statistics
+    // and candidates now share the same authorized retained readers.
+    var window = statementRetrievalInput(req);
+    if (!req.include_all_fields) {
+        const input = req.reranker.?.field;
+        window.include_all_fields = false;
+        window.fields = req.fields;
+        for (req.fields) |field| {
+            if (std.mem.eql(u8, field, input)) break;
+        } else window.fields = try std.mem.concat(a, []const u8, &.{ req.fields, &.{input} });
+    }
+    return graphStatementRows(true, window) orelse error.UnsupportedQueryRequest;
+}
+
+fn finishGraphModelPage(active: bool, req: *db_mod.types.SearchRequest, page: *db_mod.types.SearchResult) !void {
+    if (!retainedGraphModelPage(active, req.*)) return;
+    try query_authorization.checkCoordinator(req);
+    // A receipt for a scoring input cannot attest the public projection.
+    // Remove model-only fields before traversal, not just at HTTP encoding.
+    restoreFinalizationProjection(req.*, page);
+    if (!req.include_all_fields) {
+        for (page.hits) |hit| if (hit.stored_data == null or hit.source_value != null or hit.column_source != null)
+            return error.InvalidRemoteResponse;
+        try projectRankedPage(page.stored_data_allocator orelse page.alloc, req.*, page);
+        req.defer_stored_projection = false;
+    }
+    try query_authorization.checkCoordinator(req);
+}
+
 fn graphStatementBase(
     source: anytype,
     alloc: std.mem.Allocator,
@@ -12576,7 +12634,9 @@ fn graphStatementBase(
     consistency: raft_mod.ReadConsistency,
     meta: *query_api.QueryResponseMeta,
 ) !?db_mod.types.SearchResult {
-    const rows = graphStatementRows(span.statement_timeline != null, req) orelse return null;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const rows = (try graphStatementOwnerRows(arena.allocator(), span.statement_timeline != null, req)) orelse return null;
     // A planner refusal on an active timeline is not permission to fall
     // back to independent owner reads. Validate the complete route, then
     // release every row pin before a traversal can enter another table.
@@ -13832,6 +13892,78 @@ test "retained read client search cohort keeps scoped member count authority on 
     try std.testing.expectError(error.UnsupportedQueryRequest, textCountShardRequest(scratch, parent));
     req.filter_query_json = "";
     try std.testing.expectError(error.Forbidden, directRankedShardRequest(scratch, true, req));
+}
+
+test "retained read client search cohort keeps graph model inputs on the pinned text page" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"brief_search","full_text_search":{"field":"statement","match":"comet"},
+        \\ "fields":["body"],"highlight":{"fields":["statement"]},"limit":1,
+        \\ "graph_queries":{"walk":{"index":"manual","traverse":{"start":{"keys":["origin"]},"max_depth":1}}}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.reranker = .{ .provider = .antfly, .field = "statement", .candidate_count = 7 };
+    req.reranker_query_text = "comet";
+    req.index_alias_fences = &.{ .{ .name = "manual", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 } };
+    req.recorded_context_audience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{"t:1"} };
+    req.execution_deadline_ns = std.math.maxInt(u64);
+    const Gate = struct {
+        revoked: bool = false,
+
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.revoked) return error.Forbidden;
+        }
+    };
+    var gate = Gate{};
+    req.derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.check);
+    try t.expect(try graphStatementOwnerRows(a, false, req) == null);
+    var unsupported = req;
+    unsupported.reranker.?.template = "{{json this}}";
+    try t.expect(try graphStatementOwnerRows(a, true, unsupported) == null);
+    var duplicate = req;
+    duplicate.fields = &.{"statement"};
+    try t.expectEqual(1, (try graphStatementOwnerRows(a, true, duplicate)).?.fields.len);
+
+    const rows = (try graphStatementOwnerRows(a, true, req)) orelse return error.MissingRankedPage;
+    try t.expect(rows.derived_release != null and rows.reranker == null and rows.graph_queries.len == 0);
+    try t.expectEqual(req.execution_deadline_ns, rows.execution_deadline_ns);
+    try t.expect(rows.limit > req.limit and rows.limit == distributedSearchShardLimit(req) and rows.offset == 0);
+    const owner = (try scopedRankedShardRequest(a, rows, true)) orelse return error.MissingRankedPage;
+    try t.expect(owner.derived_release == null and !owner.defer_stored_projection);
+    const wire = try local_query_contract.encodeQueryRequestWithOptions(a, owner, true, true);
+    var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+    defer remote.deinit(a);
+    try t.expect(remote.req.reranker == null and !remote.req.include_all_fields);
+    try t.expectEqualDeep(req.recorded_context_audience, remote.req.recorded_context_audience);
+    try t.expectEqualDeep(req.index_alias_fences, remote.req.index_alias_fences);
+    try t.expectEqualStrings("brief_search", remote.req.full_text_queries[0].index_name);
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "body", "statement" }), remote.req.fields);
+    try t.expectEqualDeep(req.highlight, remote.req.highlight);
+    try t.expectEqual(1, req.fields.len);
+
+    const input = try a.dupe(u8, "{\"statement\":\"classified comet\"}");
+    var hits = [_]db_mod.types.SearchHit{
+        .{ .id = @constCast("asset"), .stored_data = input, .finalized_source = .{ .bytes = input } },
+        .{ .id = @constCast("doc"), .stored_data = try a.dupe(u8, "{\"body\":\"public\",\"statement\":\"private\"}") },
+    };
+    var page = db_mod.types.SearchResult{ .alloc = a, .hits = &hits, .total_hits = 2, .identity_read_generation = 71 };
+    gate.revoked = true;
+    try t.expectError(error.Forbidden, finishGraphModelPage(true, &req, &page));
+    try t.expectError(error.Forbidden, graphStatementOwnerRows(a, true, req));
+    gate.revoked = false;
+    var expired = req;
+    expired.execution_deadline_ns = 1;
+    try t.expectError(error.Timeout, finishGraphModelPage(true, &expired, &page));
+    try finishGraphModelPage(true, &req, &page);
+    try t.expect(!req.defer_stored_projection and hits[0].finalized_source == null);
+    try t.expectEqual(71, page.identity_read_generation.?);
+    try t.expectEqualStrings("{}", hits[0].stored_data.?);
+    try t.expectEqualStrings("{\"body\":\"public\"}", hits[1].stored_data.?);
 }
 
 test "retained read client search cohort preserves filtered sparse graph seed grants on the owner wire" {
