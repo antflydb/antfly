@@ -110,6 +110,9 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const antfly_client_pkg_mod = options.antfly_client_pkg_mod;
     const capi_mod = options.capi_mod;
     const local_inference = production_antfly_imports.local_inference;
+    const stage_remote = b.option(bool, "stage-remote-debug", "Split stripped remote Debug API and storage compilation at LLVM bitcode") orelse false;
+    if (stage_remote and production_antfly_imports.stripped_remote != .darwin_debug and production_antfly_imports.stripped_remote != .linux_debug)
+        std.process.fatal("-Dstage-remote-debug requires the native stripped remote Debug profile", .{});
     const main_module_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("pkg/antfly/src/main.zig"),
         .target = target,
@@ -283,7 +286,13 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         if (unit == .api_kernel and strip and optimize == .debug and
             target.result.cpu.arch == .aarch64 and target.result.os.tag == .linux)
             role_artifact.link_function_sections = true;
-        if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
+        if (stage_remote and (unit == .api_kernel or unit == .storage_kernel)) {
+            // Release Zig's frontend before LLVM emits the two largest adapters.
+            // Keep both steps inside the existing owner and link contract.
+            const name = b.fmt("{s}-bc", .{role_artifact.name});
+            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, name, compile_max_rss);
+            role_artifact.root_module.strip = true;
+        } else if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
             runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-api-bitcode", runtime_memory.api_bitcode_max_rss);
         } else if (unit == .storage_kernel and production_antfly_imports.linux_cpu_debug_archives and !strip) {
             runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-storage-kernel-bitcode", shared_library.linux_storage_bitcode_rss);

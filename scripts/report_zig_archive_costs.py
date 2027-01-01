@@ -25,6 +25,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from report_zig_archive_work import category, family
+from summarize_zig_compile_memory import reservation
 from zig_archive_sections import code_ranges
 
 COMPILE = re.compile(
@@ -63,11 +64,6 @@ def add_samples(stats, memory):
         observed[name] = step["peak_rss_bytes"]
         stats[name]["sampled_peak_bytes"] = step["peak_rss_bytes"]
         stats[name]["sampled_span_seconds"] = step["observed_span_s"]
-
-
-def reservation(peak):
-    # 20% headroom, rounded up to 256 bytes like the Zig scheduler.
-    return ((peak * 6 + 1279) // 1280) * 256
 
 
 def measure(paths, stats):

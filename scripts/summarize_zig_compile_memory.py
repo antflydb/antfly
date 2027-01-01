@@ -18,13 +18,17 @@
 
 import argparse
 import json
-import math
 from pathlib import Path
 import re
 import shlex
 import shutil
 
 GIB = 1024**3
+
+
+def reservation(peak):
+    # 20% headroom, rounded up to 256 bytes like the Zig scheduler.
+    return ((peak * 6 + 1279) // 1280) * 256
 
 
 def expand_response_files(command, response_dir=None, cache=None, capture_dir=None):
@@ -100,7 +104,7 @@ def summarize(text, response_dir=None, capture_dir=None):
             (
                 a
                 for a in arguments
-                if a in ("test", "test-obj", "build-exe", "build-lib", "build-obj")
+                if a in ("test", "test-obj", "build-exe", "build-lib", "build-obj", "clang")
             ),
             None,
         )
@@ -118,7 +122,7 @@ def summarize(text, response_dir=None, capture_dir=None):
                 pid,
                 {
                     "pid": int(pid),
-                    "name": names[0] if names else "test",
+                    "name": names[0] if names else ("clang" if kind == "clang" else "test"),
                     "kind": kind,
                     "command": expanded,
                     "roots": [a for a in arguments if a.startswith("-M")],
@@ -130,7 +134,9 @@ def summarize(text, response_dir=None, capture_dir=None):
                 },
             )
             row["last_observed_s"] = float(elapsed)
-            row["peak_rss_bytes"] = max(row["peak_rss_bytes"], size)
+            if size > row["peak_rss_bytes"] or "peak_observed_s" not in row:
+                row["peak_rss_bytes"] = size
+                row["peak_observed_s"] = float(elapsed)
             row["observed_span_s"] = row["last_observed_s"] - row["first_observed_s"]
         match = re.search(
             r"(?:^|\s)--name\s+(antfly(?:-[\w-]+)?|libantfly)(?:\s|$)",
@@ -151,9 +157,9 @@ def summarize(text, response_dir=None, capture_dir=None):
         if size > row["peak_rss_bytes"]:
             row.update(peak_rss_bytes=size, command=command)
     for row in units.values():
-        row["minimum_reservation_gib"] = math.ceil(
-            row["peak_rss_bytes"] * 5 / (4 * GIB)
-        )
+        claim = reservation(row["peak_rss_bytes"])
+        row["minimum_reservation_bytes"] = claim
+        row["minimum_reservation_gib"] = (claim + GIB - 1) // GIB
     return {
         "format_version": 1,
         "units": units,

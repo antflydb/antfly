@@ -852,8 +852,10 @@ python3 scripts/summarize_zig_compile_memory.py /tmp/build.rss.tsv \
   --output /tmp/build.units.json
 ```
 
-The report retains per-unit peak commands, recommends whole-GiB reservations
-with 25% headroom, and reports the sampled aggregate compiler RSS. Legacy
+The report retains per-unit peak commands and the first observed peak time for
+each compiler. It recommends 20% above sampled RSS rounded up to 256 bytes
+and includes the whole-GiB ceiling for display. It also reports the sampled
+aggregate compiler RSS. Legacy
 six-column traces produce an explicitly approximate aggregate upper envelope.
 Sampling can miss short-lived peaks; retain raw traces and build provenance.
 Final reservation qualification still requires fresh cold-build evidence.

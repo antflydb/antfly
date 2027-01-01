@@ -58,11 +58,19 @@ class SummaryTests(unittest.TestCase):
         report = summarize(trace)
         self.assertEqual(report["sampled_compiler_aggregate_peak_bytes"], 12 * GIB)
         self.assertEqual(
-            report["units"]["storage_kernel"]["minimum_reservation_gib"], 12
+            report["units"]["storage_kernel"]["minimum_reservation_gib"], 11
         )
         self.assertEqual(report["units"]["inference"]["minimum_reservation_gib"], 5)
         self.assertTrue(report["aggregate_is_same_poll"])
         self.assertFalse(report["qualification"])
+
+    def test_first_peak_and_aligned_claim(self):
+        report = summarize("header\n" + "".join(
+            f"now\t{sec}\t10\t{rss}\t1\tzig build-lib --name antfly-runtime-cli\t{sec}\n"
+            for sec, rss in [(3, 1), (4, 2), (5, 2), (6, 1)]
+        ))
+        self.assertEqual(report["compilations"][0]["peak_observed_s"], 4)
+        self.assertEqual(report["units"]["cli"]["minimum_reservation_bytes"], 2560)
 
     def test_legacy_trace_marks_aggregate_as_approximate(self):
         report = summarize(
