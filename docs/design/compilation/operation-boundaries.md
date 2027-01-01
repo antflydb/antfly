@@ -220,9 +220,10 @@ allocator, checked request context, validation session and original errors
 for the synchronous call. It selects local or routed owners, including
 distributed import windows. Each receipt, checkpoint and catalog transition
 still goes through the existing authority. Only a verified prefix can
-advance the cursor. A new phase starts at owner zero. A lost publication
-reply stops the slice. The worker reloads authoritative state before retry,
-and a published decision survives cancellation. After target publication,
+advance the cursor. A new phase starts at owner zero. A lost catalog publication
+reply stops the slice for an authoritative reload. Once publication is
+durable, a lost owner delivery reply preserves the earlier verified prefix.
+Cancellation cannot reverse publication. After target publication,
 parent acknowledgements precede durable resolution. The API encodes the
 response from the resulting plan.
 
@@ -237,22 +238,77 @@ post-publication parent fence. Its rename and directory sync stay local.
 
 From `zig/`, compare the parent of the extraction with the candidate using
 `python3 tools/measure_restore_units.py --baseline f468048e69 --optimize debug --report .zig-cache/restore-debug.json`
-and repeat with `--optimize fast` and a different report path. The
-`restore-costs` workflow compares a commit with its first parent using the
-pinned x86_64 Linux compiler. It records individual archive and code sizes,
-wall and CPU time, process and build tree peaks, and compiler cache hits.
+and repeat with `--optimize fast` and a different report path.
+The [Debug](https://github.com/antflydb/antfly/actions/runs/53116618792)
+and [ReleaseFast](https://github.com/antflydb/antfly/actions/runs/53116616796)
+Linux profiles used `restore_baseline=f468048e69`. The default comparison
+uses the first parent. Both platforms used Zig 0.17.0, one worker, stripped
+code and local inference disabled. The candidate was `3a5df98bd5`. The
+cold measurements include all work to build the API unit in a fresh local
+cache. Code and archive sizes sum the API and its new coordinator.
 
-| Darwin arm64, stripped Debug, one job | Wall seconds | Child CPU seconds | Process / tree peak GiB |
-|---|---:|---:|---:|
-| Initial, before | 124.0 | 131.9 | 10.14 / 10.22 |
-| Initial, after | 119.4 | 127.8 | 10.11 / 10.19 |
-| Private edit, before | 96.0 | 96.0 | 9.15 / 9.23 |
-| Private edit, after | 23.2 | 23.2 | 1.16 / 1.17 |
+| Cold unit build | Wall s | Child CPU s | Process / tree peak GiB | Code bytes | Archive bytes |
+|---|---:|---:|---:|---:|---:|
+| Darwin Debug, before | 113.93 | 122.77 | 10.13 / 10.20 | 135,923,988 | 245,109,720 |
+| Darwin Debug, after | 116.08 | 124.82 | 10.13 / 10.20 | 135,907,656 | 245,097,064 |
+| Linux Debug, before | 426.21 | 441.77 | 9.12 / 9.19 | 153,733,114 | 223,594,686 |
+| Linux Debug, after | 421.24 | 434.74 | 9.11 / 9.19 | 153,708,642 | 223,574,586 |
+| Darwin ReleaseFast, before | 1104.88 | 1112.28 | 18.97 / 18.97 | 77,068,476 | 116,288,008 |
+| Darwin ReleaseFast, after | 999.08 | 1006.52 | 22.45 / 22.53 | 77,056,272 | 116,277,152 |
+| Linux ReleaseFast, before | 3495.07 | 3501.80 | 10.51 / 10.59 | 91,242,717 | 127,123,822 |
+| Linux ReleaseFast, after | 3605.01 | 3608.87 | 10.50 / 10.57 | 91,234,916 | 127,117,842 |
 
-The edit moved from the HTTP worker to the new owner. The latter compiled
-in 87 ms with the API cached. The command includes build graph setup. The
-new archive occupied 8,280 bytes and API shrank by 20,968 bytes. Cold runs
-are single observations on a shared machine.
+Reversing the Darwin ReleaseFast run order gave 991.74 → 946.46 s wall
+and 1,000.47 → 955.48 s child CPU. Process / tree peaks went from
+23.49 / 23.56 to 22.99 / 23.06 GiB. The two orders disagree on peak
+direction. Linux ReleaseFast took 3.1% longer in its single cold pair.
+The scheduler reserves 20% above the largest observed compiler peaks
+across both revisions. See [compiler reservations](../../../zig/COMPILATION.md).
+
+The Debug probe touched the HTTP worker on the baseline and the private
+coordinator on the candidate. Darwin wall time fell from 97.47 to 22.27 s
+and child CPU from 97.80 to 22.10 s. Process / build tree peaks fell from
+9.15 / 9.22 to 1.13 / 1.13 GiB. Linux wall time fell from 377.14 to 0.51 s
+and CPU from 371.83 to 0.51 s. Linux sampled 8.29 / 8.36 GiB before the
+split. Sampling missed the brief compiler peak after the split. Zig reported
+124 MB for that compiler. Graph setup is included in command times.
+
+The new owner took 74 ms on Darwin and 102 ms on Linux for the Debug edit.
+ReleaseFast edits also left API cached at 22.08 s on Darwin and 0.51 s
+on Linux. Only the candidate was timed for ReleaseFast edits.
+Cold builds vary on shared hosts. Two earlier Linux Debug comparisons
+took 437 → 483 s and 470 → 483 s. Use the change in private rebuilds
+as the benefit. The [Linux cache probe](https://github.com/antflydb/antfly/actions/runs/53111074715)
+and the matching Darwin run passed all seven phases at `6e32f320f1`.
+Only API rebuilt after HTTP or restore-plan edits. Raft and coordinator
+edits each rebuilt just their respective unit. After the initial build,
+only private Lite staging recompiled storage and embedded and relinked
+the embedded library.
+
+### Restore workload checks
+
+On Darwin, the stripped Debug restore fixture ran 21 alternating pairs
+per path with 768 rows, three validations and six integrity transactions.
+Native imports required 16 owner calls and portable imports required 22.
+The distributed and standalone runs used the same staged worker with
+different catalog adapters. Lite ran 25 alternating pairs restoring its
+three-document portable backup with schema, indexes and enrichments.
+
+| Path | Median ms before → after | Rows/s before → after | Paired ms change [95% interval] | Paired allocation calls change | Paired requested bytes change |
+|---|---:|---:|---:|---:|---:|
+| Distributed native | 778 → 767 | 987 → 1,001 | −9 [−35, 5] | −63 | +25,373 |
+| Distributed portable | 877 → 884 | 876 → 869 | +10 [−23, 29] | +2 | −15,777 |
+| Standalone native | 809 → 811 | 949 → 947 | −4 [−19, 21] | −32 | −8,603 |
+| Standalone portable | 907 → 898 | 847 → 855 | −5 [−20, 13] | −4 | +2,554 |
+| Lite portable | 102.78 → 101.59 | 29.2 → 29.5 | −0.82 [−2.13, 0.23] | +7 | +2,576 |
+
+Temporary test instrumentation counted successful allocations and
+requested bytes through the fixture allocator during restore, excluding
+resize and remap. Throughput divides rows by median latency. Paired
+changes are medians of per-pair differences. All 95% sign intervals for
+time, calls and bytes included zero. The instrumented staged test
+executable shrank from 661,078,360 to 661,061,496 bytes. Both Lite test
+executables were 113,979,432 bytes. No production server link was needed.
 
 ## Measuring additional boundaries
 

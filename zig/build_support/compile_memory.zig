@@ -56,10 +56,11 @@ pub const StrippedRemote = enum {
     const MB = 1_000_000;
     const GB = 1_000_000_000;
     const measurements = [_]Measurement{
-        // Native arm64 macOS API peak from a4179b8098. Linux Fast API,
-        // storage kernel and serverless from isolated jobs in 53072200036.
+        // API Fast and restore from the f468048e69 / 3a5df98bd5 comparison.
+        // Linux Fast storage kernel and serverless from jobs in 53072200036.
         // Use the larger of sampled RSS and the single-job process high water mark.
-        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_020_006_400, .linux_fast = 11_285_479_424 },
+        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_219_956_736, .linux_fast = 11_289_653_248 },
+        .{ .name = "antfly-restore-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 111 * MB, .linux_fast = 133 * MB },
         .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040, .linux_fast = 11_237_855_232 },
         // Opt-in staging. Backend peaks include the concurrent Clang child.
         .{ .name = "antfly-runtime-api_kernel-bc", .linux_debug = 6_038_634_496, .linux_debug_timed = 8_516_177_920, .darwin_debug = 6_318_620_672, .darwin_debug_timed = 10 * GB },

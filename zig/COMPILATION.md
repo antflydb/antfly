@@ -409,7 +409,8 @@ should leave storage and serverless cached.
 
 | Unit | Owns | Must not own |
 |---|---|---|
-| Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |
+| Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, physical restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |
+| Staged restore coordinator | Bounded work, retry and cancellation decisions, verified progress, publication and reconciliation order | HTTP, Raft, durable records, admission, physical owners or commit authority |
 | Server storage adapter | Server/Raft adaptation over the physical owner, live DB ownership and admission | Complete local-query code generation |
 | Local query dispatcher | Checked whole-operation dispatch through the opaque query ABI | Physical query implementations, storage layouts, DB lifetime or per-record cross-owner callbacks |
 | Distributed/standalone | Table routing, topology, leadership, fanout, merge, distributed transactions, HA control, standalone startup/shutdown | Physical DB, index-manager, LSM, enrichment implementation or a second inference implementation |
@@ -531,7 +532,8 @@ measurement leaves the existing reservation in place.
 
 | Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
 | --- | ---: | ---: | ---: | ---: |
-| API kernel | 13.29 | 16.76 | 27.96 | 12.61 |
+| API kernel | 13.29 | 16.76 | 28.19 | 12.62 |
+| Staged restore coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
 | Storage adapter | 11.59 | 14.53 | 26.63 | 12.56 |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
 | Distributed | 9.21 | 11.18 | 17.99 | — |
@@ -588,9 +590,15 @@ at c05aa09e80. This run used `--release=fast -Dstrip=true -j1`,
 `-Dlocal-inference=false` and `-Dstatement-terminal-trace=false` with
 the default link. Both compilers exceeded their reservations even though
 the build reported 83 successful steps. The updated values use the same
-20% headroom. The wrapper still enforces its host budget. The API kernel's
-25,020,006,400-byte peak at `a4179b8098` now sets the largest claim for
-this profile at 27.96 GiB.
+20% headroom. The wrapper still enforces its host budget.
+
+The [staged restore measurements](../docs/design/compilation/operation-boundaries.md#staged-restore-coordinator)
+compared `f468048e69` with `3a5df98bd5`. The largest sampled ReleaseFast
+API process peaks across both revisions were 25,219,956,736 bytes on
+Darwin and 11,289,653,248 bytes on Linux. Debug retained its higher
+historical peaks. The new coordinator compiled too quickly for periodic
+sampling. Its reservations use the next decimal MB above Zig's largest
+reported peak in each profile, followed by the same 20% headroom.
 
 The stripped Apple Silicon ReleaseFast link on the encryption follow-up
 (CLI SHA-256 prefix `ce6f01ba6d78`, `-Dlocal-inference=false -j1`) peaked

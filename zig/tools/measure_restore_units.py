@@ -59,7 +59,7 @@ def snapshot(root, ref):
     if ref:
         changes = git("diff", "--relative", "--name-only", "-z", ref, "--", ".")
         for name in changes.decode().split("\0"):
-            if not name or name.startswith("tools/"):
+            if not name or name.startswith("tools/") or name == "COMPILATION.md":
                 continue
             path = root / name
             if (
