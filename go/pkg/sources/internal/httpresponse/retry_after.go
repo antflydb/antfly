@@ -48,12 +48,13 @@ func RetryDeadline(values []string, now time.Time) time.Time {
 				return time.Time{}
 			}
 		}
-		// ParseUint saturates on overflow. Avoid wrapping the duration.
-		seconds, _ := strconv.ParseUint(value, 10, 64)
+		// Only digits reach this point. ParseInt saturates on overflow.
+		// Clamp whole seconds before converting to nanoseconds.
+		seconds, _ := strconv.ParseInt(value, 10, 64)
 		if seconds == 0 {
 			return time.Time{}
 		}
-		const maxSeconds = uint64(math.MaxInt64 / time.Second)
+		const maxSeconds = int64(math.MaxInt64 / time.Second)
 		return now.Add(time.Duration(min(seconds, maxSeconds)) * time.Second)
 	}
 	return httpRetryDate(value, now)
