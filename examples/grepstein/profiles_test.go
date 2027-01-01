@@ -410,7 +410,7 @@ func TestCandidateEvidence(t *testing.T) {
 func TestCaptionQualification(t *testing.T) {
 	digest := strings.Repeat("b", 64)
 	source := "gs://originals/" + digest + ".pdf?generation=1"
-	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "selector", "bad-revision", "attempt", "missing", "count", "null", "digest", "no-digest"} {
+	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "selector", "null-revision", "empty-revision", "bad-revision", "attempt", "missing", "count", "null", "digest", "no-digest"} {
 		t.Run(problem, func(t *testing.T) {
 			page := func(n int, method, state, text string) map[string]any {
 				return map[string]any{"_id": method, "_source": map[string]any{"text": text, "provenance": map[string]any{"source_sha256": digest, "source_url": source, "page_number": n, "method": method, "ocr_attempted": method != "visual_skipped", "extraction_status": state}}}
@@ -447,6 +447,10 @@ func TestCaptionQualification(t *testing.T) {
 				delete(prov, "reader_model")
 			case "bad-revision":
 				prov["reader_revision"] = "latest"
+			case "null-revision":
+				prov["reader_revision"] = nil
+			case "empty-revision":
+				prov["reader_revision"] = ""
 			case "selector":
 				delete(prov, "reader_revision")
 			}
@@ -456,9 +460,28 @@ func TestCaptionQualification(t *testing.T) {
 			}))
 			defer server.Close()
 			count, err := walkQualifiedUnits(context.Background(), server.Client(), server.URL, "test", source, 3, captionProfile(), "document_units_captions_v1", attempts, true)
-			if (err == nil) != (problem == "" || problem == "selector") || err == nil && count != 1 {
+			if (err == nil) != (problem == "" || problem == "selector" || problem == "null-revision") || err == nil && count != 1 {
 				t.Fatalf("count=%d err=%v", count, err)
 			}
 		})
+	}
+}
+
+func TestCaptionIdentityBudget(t *testing.T) {
+	for _, n := range []int{0, 40, 64} {
+		rev := strings.Repeat("b", n)
+		size := 512
+		if n > 0 {
+			size -= n + 1
+		}
+		model := strings.Repeat("m", size)
+		if !validCaptionIdentity(model, rev) || validCaptionIdentity(model+"x", rev) {
+			t.Fatalf("wrong boundary for %d-byte revision", n)
+		}
+	}
+	for _, model := range []string{"", "org/m\x00", "a\vb", "a\x7fb", "a@b"} {
+		if validCaptionIdentity(model, "") {
+			t.Errorf("accepted invalid model %q", model)
+		}
 	}
 }

@@ -727,7 +727,19 @@ func pipelineTextIndex(raw []byte, artifact string) bool {
 }
 
 func validCaptionIdentity(model, revision string) bool {
-	if len(model)+len(revision)+1 > 512 || model == "" || strings.ContainsAny(model, "@ \t\n\r") || revision != "" && len(revision) != 40 && len(revision) != 64 {
+	if model == "" || len(model) > 512 {
+		return false
+	}
+	for i := range len(model) {
+		if model[i] <= ' ' || model[i] == 0x7f || model[i] == '@' {
+			return false
+		}
+	}
+	if revision == "" {
+		return true
+	}
+	// Only a pinned identity includes the separator in the byte budget.
+	if (len(revision) != 40 && len(revision) != 64) || len(model)+1+len(revision) > 512 {
 		return false
 	}
 	for _, c := range revision {
