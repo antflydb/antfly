@@ -7408,7 +7408,7 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedLayer0Device(
     );
 }
 
-pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize, streamed_request: bool) c_int;
+pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize) c_int;
 pub extern fn antfly_metal_supports_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime) c_int;
 
 extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, rows: usize, slots: *const [3]usize, dims: *const [3]usize, offsets: *const [3]usize, activation: u32, input: ?*anyopaque, input_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
@@ -15482,6 +15482,7 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
 pub extern fn antfly_metal_decode_runtime_set_resident_experts(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
+pub extern fn antfly_metal_decode_runtime_set_routed_experts_shared_ffn(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
 /// Apple MPS picks its internal contraction per GPU. Callers that reproduce
 /// MPS arithmetic exactly use this; schedule selection must not.
 pub fn isM4Max() bool {
@@ -26411,7 +26412,7 @@ fn runtimeZeroBiasElisionEnabled() bool {
     // Skipping an all-zero bias add is numerically an identity, and models
     // without native biases (e.g. qwen3 GGUF) get zero-filled bias buffers
     // synthesized at slot prepare, so default the elision on.
-    return !@import("../util/resident_experts.zig").scheduleOff("zero_bias_elision");
+    return true;
 }
 
 fn applyRuntimeLinearBiasHost(self: anytype, slot: usize, output: []f32, rows: usize, out_dim: usize) bool {
@@ -27329,13 +27330,11 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     if (reuse_published_mapping and prepared and self.raw_linear_slot_model_buffer_bound[slot])
         return descriptor;
 
-    // The resident A4B qualification lane can publish the complete GGUF mmap
+    // A model with every expert resident publishes the complete GGUF mmap
     // as one Metal allocation. Every packed expert slot then binds an offset
     // into that allocation, preserving the mmap as the only source of truth.
-    const model_buffer_requested = resident_experts.featureFor(
-        experts_resident,
-        "model_buffer",
-    );
+    // Only residency follows from it: the kernels are the same either way.
+    const model_buffer_requested = experts_resident or resident_experts.resident_decode_request;
     if (model_buffer_requested and !self.raw_model_mapped_buffer_prepared) {
         const source = storage.raw_mmap_source_bytes orelse return null;
         if (source.len == 0 or antfly_metal_decode_runtime_prepare_model_mapped_buffer(
