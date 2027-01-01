@@ -285,13 +285,19 @@ static __attribute__((always_inline)) inline void antfly_metal_observe_dispatch(
         threads.width, threads.height, threads.depth, antfly_metal_binding_overflow);
 }
 
+// Orders a dispatch on a concurrent planned encoder that its operation did
+// not declare accesses for; defined with the planned range tracker.
+static void antfly_metal_planned_dispatch_fence(id<MTLComputeCommandEncoder> encoder);
+
 static __attribute__((always_inline)) inline void antfly_metal_dispatch_threads(id<MTLComputeCommandEncoder> encoder, MTLSize grid, MTLSize threads) {
     antfly_metal_observe(0);
+    antfly_metal_planned_dispatch_fence(encoder);
     [encoder dispatchThreads:grid threadsPerThreadgroup:threads];
     antfly_metal_observe_dispatch(encoder, grid, threads, 0);
 }
 static __attribute__((always_inline)) inline void antfly_metal_dispatch_threadgroups(id<MTLComputeCommandEncoder> encoder, MTLSize groups, MTLSize threads) {
     antfly_metal_observe(0);
+    antfly_metal_planned_dispatch_fence(encoder);
     [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
     antfly_metal_observe_dispatch(encoder, groups, threads, 1);
 }
@@ -2204,6 +2210,11 @@ typedef struct antfly_metal_decode_runtime {
     // without changing another model loaded in the same process.
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
+    // On a concurrent planned encoder: the operation that just declared its
+    // accesses may issue its first dispatch unfenced, and a dispatch issued
+    // without declared accesses leaves the next dispatch to wait for it.
+    BOOL planned_dispatch_declared;
+    BOOL planned_dispatch_fence_pending;
     BOOL grouped_flash_prefill;
     /// A loaded model whose release evidence covers the chunked flash
     /// prefill (`antfly_metal_configure_prefill_sg`) takes it without the
@@ -2697,6 +2708,8 @@ typedef struct antfly_metal_decode_runtime {
     uint64_t active_frame_planned_compute_scope_count;
     uint64_t active_frame_planned_barrier_count;
     uint64_t active_frame_planned_global_barrier_count;
+    uint64_t active_frame_planned_declared_dispatches;
+    uint64_t active_frame_planned_undeclared_dispatches;
     uint64_t active_frame_planned_resource_barrier_count;
     uint64_t active_frame_planned_barrier_resource_count;
     uint64_t active_frame_planned_access_prepare_calls;
@@ -4669,6 +4682,19 @@ static void antfly_metal_apply_resident_experts_policy(antfly_metal_decode_runti
     }
     runtime->a4b_concurrent_hazard_requested =
         ANTFLY_METAL_A4B_SCHEDULE(runtime, "concurrent_hazard");
+    // A runtime whose routed experts are resident encodes planned frames on
+    // the concurrent encoder: the shared FFN and the routed experts branch
+    // from the same input, so its frames have independent work to overlap
+    // (A4B, served, M4 Max, 2026-12-31, the same tokens: the 194-token first
+    // token 204.4 to 201.3 ms, decode after it 10.05 to 9.88 ms a token).
+    // Dense frames are a dependency chain, and there the encoder's barriers
+    // cost 5 to 7% of a decode token (E2B, E4B), so other runtimes stay
+    // serial. Dispatches that declare no accesses are fenced
+    // (`antfly_metal_planned_dispatch_fence`). The dispatch type changes
+    // only at a frame boundary.
+    if (runtime->active_frame_cb == nil && runtime->submitted_frame_cb == nil)
+        runtime->concurrent_planned_dispatch_force_enabled =
+            runtime->resident_experts && !antfly_metal_a4b_schedule_off("concurrent_hazard");
     antfly_metal_refresh_concurrent_planned_dispatch_policy(runtime);
 }
 
@@ -28449,6 +28475,8 @@ static void antfly_metal_decode_runtime_reset_planned_access_profile(antfly_meta
     runtime->active_frame_planned_access_barriers = 0;
     runtime->active_frame_planned_access_nanos = 0;
     runtime->active_frame_planned_global_barrier_count = 0;
+    runtime->active_frame_planned_declared_dispatches = 0;
+    runtime->active_frame_planned_undeclared_dispatches = 0;
     runtime->active_frame_planned_resource_barrier_count = 0;
     runtime->active_frame_planned_barrier_resource_count = 0;
 }
@@ -28461,7 +28489,7 @@ static void antfly_metal_decode_runtime_print_planned_access_profile(antfly_meta
     const double avg_us = (double)runtime->active_frame_planned_access_nanos / (double)calls / 1000.0;
     fprintf(
         stderr,
-        "metal_planned_access_profile: calls=%llu:accesses=%llu:range_scans=%llu:conflicts=%llu:raw=%llu:war=%llu:waw=%llu:capacity_flushes=%llu:barriers=%llu:global_barriers=%llu:resource_barriers=%llu:barrier_resources=%llu:total_ms=%.3f:avg_us=%.3f\n",
+        "metal_planned_access_profile: calls=%llu:accesses=%llu:range_scans=%llu:conflicts=%llu:raw=%llu:war=%llu:waw=%llu:capacity_flushes=%llu:barriers=%llu:global_barriers=%llu:resource_barriers=%llu:barrier_resources=%llu:declared_dispatches=%llu:undeclared_dispatches=%llu:total_ms=%.3f:avg_us=%.3f\n",
         (unsigned long long)runtime->active_frame_planned_access_prepare_calls,
         (unsigned long long)runtime->active_frame_planned_access_ranges,
         (unsigned long long)runtime->active_frame_planned_access_range_scans,
@@ -28474,6 +28502,8 @@ static void antfly_metal_decode_runtime_print_planned_access_profile(antfly_meta
         (unsigned long long)runtime->active_frame_planned_global_barrier_count,
         (unsigned long long)runtime->active_frame_planned_resource_barrier_count,
         (unsigned long long)runtime->active_frame_planned_barrier_resource_count,
+        (unsigned long long)runtime->active_frame_planned_declared_dispatches,
+        (unsigned long long)runtime->active_frame_planned_undeclared_dispatches,
         total_ms,
         avg_us
     );
@@ -28609,9 +28639,34 @@ static void antfly_metal_record_global_planned_barrier(
     if (runtime == NULL) return;
     runtime->active_frame_planned_barrier_count += 1;
     runtime->active_frame_planned_global_barrier_count += 1;
+    runtime->planned_dispatch_fence_pending = NO;
     if (antfly_metal_planned_access_profile_enabled(runtime)) {
         runtime->active_frame_planned_access_barriers += 1;
     }
+}
+
+// A concurrent planned encoder overlaps dispatches the range tracker finds
+// independent, so it is only as safe as the declarations it is given. The
+// first dispatch after an operation declares its accesses
+// (`prepare_planned_compute_accesses`) runs where the tracker placed it.
+// Any other dispatch (an operation that declares nothing, or a later
+// dispatch of a multi-dispatch operation) waits for all earlier work, and
+// the next dispatch waits for it: undeclared work runs as it would on a
+// serial encoder.
+static void antfly_metal_planned_dispatch_fence(id<MTLComputeCommandEncoder> encoder) {
+    antfly_metal_decode_runtime *runtime = antfly_metal_active_encoder_runtime;
+    if (__builtin_expect(runtime == NULL || !runtime->concurrent_planned_dispatch_enabled, 1)) return;
+    if (encoder != runtime->active_planned_compute_encoder) return;
+    if (runtime->planned_dispatch_declared) {
+        runtime->planned_dispatch_declared = NO;
+        runtime->active_frame_planned_declared_dispatches += 1;
+        return;
+    }
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    antfly_metal_record_global_planned_barrier(runtime);
+    antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
+    runtime->planned_dispatch_fence_pending = YES;
+    runtime->active_frame_planned_undeclared_dispatches += 1;
 }
 
 static bool antfly_metal_encode_resource_barrier(
@@ -28659,6 +28714,13 @@ static int antfly_metal_decode_runtime_prepare_planned_compute_accesses(
 ) {
     if (runtime == NULL || accesses == NULL || access_count == 0) return 0;
     if (runtime->active_frame_cb == nil || runtime->active_planned_compute_encoder == nil) return 0;
+    runtime->planned_dispatch_declared = NO;
+    if (runtime->planned_dispatch_fence_pending && antfly_metal_concurrent_planned_dispatch_enabled(runtime)) {
+        // The previous dispatch declared nothing: order this operation after it.
+        [runtime->active_planned_compute_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        antfly_metal_record_global_planned_barrier(runtime);
+        antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
+    }
 
     const bool collect_profile = antfly_metal_planned_access_profile_enabled(runtime);
     const uint64_t profile_start_ns = collect_profile ? antfly_metal_clock_monotonic_nanos() : 0;
@@ -28770,6 +28832,7 @@ static int antfly_metal_decode_runtime_prepare_planned_compute_accesses(
         runtime->active_planned_compute_ranges[runtime->active_planned_compute_range_count] = access;
         runtime->active_planned_compute_range_count += 1;
     }
+    runtime->planned_dispatch_declared = YES;
     if (collect_profile) {
         const uint64_t profile_end_ns = antfly_metal_clock_monotonic_nanos();
         if (profile_end_ns >= profile_start_ns) {
@@ -28793,6 +28856,26 @@ int antfly_metal_decode_runtime_force_planned_compute_barrier(antfly_metal_decod
     }
     antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
     return 0;
+}
+
+// Test entries. The probe runs the dispatch fence on the active planned
+// encoder as a dispatch would, after declaring one read of a runtime buffer
+// when `declare` is set, and returns the planned barriers placed.
+int antfly_metal_decode_runtime_concurrent_planned_dispatch_active(antfly_metal_decode_runtime *runtime) {
+    return antfly_metal_concurrent_planned_dispatch_enabled(runtime) ? 1 : 0;
+}
+
+int antfly_metal_planned_dispatch_fence_probe(antfly_metal_decode_runtime *runtime, int declare) {
+    if (runtime == NULL || runtime->active_planned_compute_encoder == nil) return -1;
+    const uint64_t before = runtime->active_frame_planned_barrier_count;
+    if (declare) {
+        antfly_metal_planned_encoder_range range;
+        if (antfly_metal_planned_range_make(runtime->optional_dummy_buffer, 0, sizeof(float),
+                ANTFLY_METAL_PLANNED_RANGE_READ, &range, -2) != 0 ||
+            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, &range, 1, -3) != 0) return -3;
+    }
+    antfly_metal_planned_dispatch_fence(runtime->active_planned_compute_encoder);
+    return (int)(runtime->active_frame_planned_barrier_count - before);
 }
 
 // A shared planned encoder can use MTLDispatchTypeConcurrent. Range tracking
@@ -29466,6 +29549,8 @@ int antfly_metal_decode_runtime_begin_planned_compute_scope(antfly_metal_decode_
         runtime->active_planned_compute_source = source;
         runtime->active_planned_compute_region = region;
         antfly_metal_decode_runtime_reset_planned_compute_ranges(runtime);
+        runtime->planned_dispatch_declared = NO;
+        runtime->planned_dispatch_fence_pending = NO;
         runtime->compute_encoder_count += 1;
         runtime->active_frame_compute_encoder_count += 1;
         runtime->active_frame_planned_compute_scope_count += 1;
