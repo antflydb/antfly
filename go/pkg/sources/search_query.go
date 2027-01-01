@@ -465,9 +465,14 @@ type publishedObservation struct {
 	} `json:"freshness"`
 }
 
-func (o publishedObservation) validate(stream SearchStream, index string, semantic bool) error {
+func (o publishedObservation) validRevisions() bool {
 	p, f := o.Proof, o.Freshness
-	if p.Mode != "published" || p.Index != index || p.Read == nil || f.Target == nil || f.CaughtUp == nil || *p.Read > *f.Target || *f.CaughtUp != (*p.Read == *f.Target) {
+	return p.Read != nil && f.Target != nil && f.CaughtUp != nil && *p.Read <= *f.Target && *f.CaughtUp == (*p.Read == *f.Target)
+}
+
+func (o publishedObservation) validate(stream SearchStream, index string, semantic bool) error {
+	p := o.Proof
+	if p.Mode != "published" || p.Index != index || !o.validRevisions() {
 		return fmt.Errorf("missing or incompatible published read evidence")
 	}
 	if semantic {

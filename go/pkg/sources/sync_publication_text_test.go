@@ -259,5 +259,5 @@ func TestNativePublicationTextProjection(t *testing.T) {
 	restored, err := reader.RestorePublicationProofs(ctx, writer.PublicationProofs())
 	require.NoError(t, err)
 	require.True(t, restored)
-	require.True(t, reader.verified[id])
+	require.Contains(t, reader.verified, id)
 }
