@@ -3583,7 +3583,10 @@ fn admitRoutedStatementGroupWithRequest(
     try fence.validate();
     if (fence.route.group_id != group_id) return error.TopologyChanged;
     try fence.admission_cancellation.check();
+    var trace = read_admission_mod.AdmissionTrace.start("route_before");
+    defer trace.finish();
     try table_catalog.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, catalog.routeFenceDeadline(fence));
+    trace.enter("prove");
     if (fence.route.execution == .native_local) {
         // A native owner has no Raft leader/read-index. Rejoin the current
         // metadata Boot + signed initialized image; the following native
@@ -3602,6 +3605,7 @@ fn admitRoutedStatementGroupWithRequest(
     } else {
         try prepareProvisionedGroupConsistency(barrier, group_id, request, .read_index, false);
     }
+    trace.enter("route_after");
     try table_catalog.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, catalog.routeFenceDeadline(fence));
     try fence.admission_cancellation.check();
 }
@@ -3959,8 +3963,11 @@ pub const ProvisionedTableReadSource = struct {
                     // Published pins admit their own prefix. For a stronger
                     // request, reject a stale route before allocating a remote
                     // preparation or sending the query body to that owner.
+                    var trace = read_admission_mod.AdmissionTrace.start("remote_admit");
+                    defer trace.finish();
                     if (mode != .published and self.consistency != .stale)
                         Client.admitInPhase(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id, .ranked_admission) catch |err| return self.remoteAdmissionFailure(err);
+                    trace.enter("remote_prepare");
                     self.prepared_remote = Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, mode, self.telemetry_statement_id) catch |err| return self.remoteAdmissionFailure(err);
                 },
             }

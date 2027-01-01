@@ -2848,10 +2848,11 @@ pub const RaftTableApplyStateMachine = struct {
         // Keep the failed check distinguishable without logging commands,
         // placement identities, or signed statement contents.
         var stage: enum { projection, replay, predecessor, route, placement, configuration, install, decode, apply } = .projection;
+        var apply_failure: ?anyerror = null;
         errdefer {
             if (driver == .quepaxa) {
-                if (driver.quepaxa) |mounted| std.log.debug("QuePaxa statement apply interrupted group={} slot={}/{} mounted={} inherited={} stage={s} route_change={}", .{
-                    group_id, entry.term, entry.index, mounted.configuration, mounted.inherited != null, @tagName(stage), @import("statement_route.zig").changesRoute(entry.data),
+                if (driver.quepaxa) |mounted| std.log.debug("QuePaxa statement apply interrupted group={} slot={}/{} mounted={} inherited={} stage={s} route_change={} apply_err={?}", .{
+                    group_id, entry.term, entry.index, mounted.configuration, mounted.inherited != null, @tagName(stage), @import("statement_route.zig").changesRoute(entry.data), apply_failure,
                 });
             }
         }
@@ -2901,7 +2902,10 @@ pub const RaftTableApplyStateMachine = struct {
         var decoded = try @import("statement_entry.zig").decode(self.alloc, target, entry.data);
         defer decoded.deinit(self.alloc);
         stage = .apply;
-        try self.applyInlineStatement(owner, group_id, entry, target, &decoded);
+        self.applyInlineStatement(owner, group_id, entry, target, &decoded) catch |err| {
+            apply_failure = err;
+            return err;
+        };
         return .exact;
     }
 

@@ -4019,6 +4019,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn proveRead(self: *@This(), group: u64, catalog_deadline: ?u64, done: ?*std.Io.Event) anyerror!void {
             defer if (done) |event| event.set(self.peer.io);
+            var trace = @import("../replication/read_admission.zig").AdmissionTrace.start("quepaxa_barrier");
+            defer trace.finish();
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             _ = self.peer.readBarrier(self.sink, entropy.interface(), self.max_entries, self.max_rounds) catch |err| switch (err) {
                 error.NotLeader, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.ReadUnavailable,
@@ -4031,6 +4033,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 error.ConfigurationSealed => return error.ReadUnavailable,
                 else => return replicaStorageAvailabilityError(err),
             };
+            trace.enter("quepaxa_route");
             var routing = (catalog.authoritativeTableRoutingSnapshot(self.peer.alloc, self.apply.write_source.catalog, self.binding.table, catalog_deadline) catch |err| switch (err) {
                 // A metadata leadership change cannot authorize stale shard reads.
                 error.NotLeader => return error.CatalogRoutingUnavailable,
@@ -4038,6 +4041,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 else => return err,
             }) orelse return error.TopologyChanged;
             defer routing.deinit(self.peer.alloc);
+            trace.enter("quepaxa_projection");
             const snapshot = routing.snapshot.value;
             if (routing.table_id != self.binding.table_id or snapshot.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(snapshot.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation))) return error.TopologyChanged;
