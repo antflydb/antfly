@@ -1171,6 +1171,48 @@ def rotating(tmp_path, monkeypatch):
     return turn
 
 
+@pytest.mark.parametrize(
+    "phase,receipt",
+    [
+        ("validate", "prepare"),
+        ("prepare", "execute"),
+        ("execute", "execute"),
+        ("execute", "verify"),
+        ("publish", "publish"),
+    ],
+)
+def test_rotation_rechecks_progress_at_receipt_sync(
+    rotating, monkeypatch, phase, receipt
+):
+    turn = rotating
+    left, right = turn.stores
+    if phase != "validate":
+        advance_to(turn, phase)
+    if receipt == "verify":
+        assert turn()["phase"] == "execute"
+        path = right.candidate
+    else:
+        path = left.source if phase in ("validate", "prepare") else left.candidate
+    parked = path.with_name("parked")
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, receipt, lambda: path.rename(parked))
+        with pytest.raises(operations.OperationFailed) as failure:
+            turn()
+    pending = turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == phase and pending["claimed"]
+    assert "publish" not in pending["evidence"]
+    parked.rename(path)
+    assert turn()["phase"] == receipt
+    if phase == "publish":
+        assert [
+            s
+            for s in turn.stores
+            for c in s.table.rekey_field.call_args_list
+            if not c.kwargs["stage_only"]
+        ] == [left]
+
+
 @pytest.mark.parametrize("phase", ["execute", "verify", "publish"])
 def test_rotation_rechecks_pending_bytes_before_reopening_writer(
     rotating, monkeypatch, phase
@@ -1255,6 +1297,54 @@ def test_cancel_rechecks_signed_rotation_and_absence(rotating):
     assert turn("cancel")["phase"] == "cancelled"
     assert not right.candidate.exists()
     assert left.table.rekey_field.call_count == count
+
+
+def test_rotation_cancel_rechecks_missing_sibling_at_receipt_sync(
+    rotating, monkeypatch
+):
+    turn = rotating
+    left, right = turn.stores
+    advance_to(turn, "verify")
+    assert turn("cancel")["phase"] == "cancel"
+    assert not left.candidate.exists() and right.candidate.is_file()
+    with monkeypatch.context() as patch:
+        after_receipt_sync(
+            patch, "cancelled", lambda: left.candidate.write_bytes(b"reappeared")
+        )
+        with pytest.raises(operations.OperationFailed) as failure:
+            turn("cancel")
+    pending = turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == "cancel" and pending["claimed"]
+    assert not pending["evidence"] and not right.candidate.exists()
+    calls = [s.table.rekey_field.call_count for s in turn.stores]
+    # A retry must reconcile the earlier cancellation before revisiting the
+    # unacknowledged member. It cannot remove the unexpected generation.
+    with pytest.raises(operations.OperationFailed):
+        turn("cancel")
+    assert left.candidate.read_bytes() == b"reappeared"
+    assert calls == [s.table.rekey_field.call_count for s in turn.stores]
+
+    # The unacknowledged SDK cancellation can confirm its own prior cleanup.
+    # The acknowledged member must never receive a second dispatch.
+    left.candidate.unlink()
+
+    def confirm_absence(**request):
+        assert request["cancel"] and request["operation_id"] == turn.keys[1]
+        assert not right.candidate.exists()
+        return dict(
+            cancelled=True,
+            complete=False,
+            cleanup="absent",
+            rows_copied=0,
+            file_id=turn.members[1]["spec"]["plan"]["expected_file_id"],
+        )
+
+    right.table.rekey_field.side_effect = confirm_absence
+    done = turn("cancel")
+    assert done["phase"] == "cancelled" and turn("cancel") == done
+    assert left.table.rekey_field.call_count == calls[0]
+    assert right.table.rekey_field.call_count == calls[1] + 1
 
 
 rewrap_table = rewrap_fixture
@@ -1358,10 +1448,44 @@ def test_rewrap_fleet_reserves_both_sources_and_copies_before_writing(rewrapping
     assert all(not c.calls and not c.candidate.exists() for c in turn.copies)
 
 
+@pytest.mark.parametrize("final", [False, True])
+def test_rewrap_cancel_rechecks_retained_sibling_at_receipt_sync(
+    rewrapping, monkeypatch, final
+):
+    turn = rewrapping
+    left, right = turn.copies
+    advance_to(turn, "verify")
+    for _ in range(3 if final else 2):
+        assert turn("cancel")["phase"] == "cancel"
+    parked = left.root / "parked"
+    with monkeypatch.context() as patch:
+        after_receipt_sync(
+            patch,
+            "cancelled" if final else "cancel",
+            lambda: left.candidate.rename(parked),
+        )
+        with pytest.raises(operations.OperationFailed) as failure:
+            turn("cancel")
+    pending = turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == "cancel" and pending["claimed"]
+    assert not pending["evidence"]
+    assert left.calls == ["stage", "cancel"]
+    assert right.calls == (left.calls if final else ["stage"])
+    parked.rename(left.candidate)
+    if not final:
+        assert turn("cancel")["phase"] == "cancel"
+    done = turn("cancel")
+    assert done["phase"] == "cancelled" and turn("cancel") == done
+    for copy in turn.copies:
+        assert done["evidence"]["cancel"]["receipts"][copy.key]["cleanup_required"]
+        assert copy.calls == ["stage", "cancel"] and copy.candidate.is_file()
+
+
 @pytest.fixture
 def historical(tmp_path, monkeypatch):
     """Exercise the real historical adapter without the native library."""
-    verified, reclaimed, windows = [], [], []
+    verified, reclaimed, removed, windows = [], [], [], []
     stores = [_store(tmp_path / label) for label in ("a", "b")]
     sources = []
     paths = []
@@ -1416,7 +1540,9 @@ def historical(tmp_path, monkeypatch):
                 and operator_secret == secret
             )
             existed = old.exists()
-            old.unlink(missing_ok=True)
+            if existed:
+                old.unlink()
+                removed.append(old)
             return existed
 
         policy = dict(
@@ -1444,6 +1570,7 @@ def historical(tmp_path, monkeypatch):
         paths=paths,
         verified=verified,
         reclaimed=reclaimed,
+        removed=removed,
         windows=windows,
     )
 
@@ -1621,6 +1748,76 @@ def test_only_dispatched_unlink_may_reconcile_absence(
         assert done["progress"]["bytes"] == 12
     assert done["phase"] == "complete"
     assert not h.paths[0].exists() and h.paths[1].exists() is not cohort
+
+
+@pytest.mark.parametrize(
+    "operation,phase,receipt",
+    [
+        ("retire", "verify", "publish"),
+        ("retire", "publish", "retire"),
+        ("retire", "retire", "retire"),
+        ("recover", "retire", "complete"),
+    ],
+)
+def test_historical_fleet_rechecks_predecessor_at_receipt_sync(
+    tmp_path, historical, monkeypatch, operation, phase, receipt
+):
+    h = historical
+    plans = [dict(source, operation=operation, table="reports") for source in h.sources]
+    turn = Fleet(tmp_path, h.stores, plans)
+    prior = advance_to(turn, phase)
+    if phase == "publish":
+        # Only the last member's publication can request retirement approval.
+        prior = turn()
+        assert prior["phase"] == phase
+    approval = prior.get("required_approval")
+    args = ("--retirement-approval", approval) if approval else ()
+    parked = tmp_path / "parked"
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, receipt, lambda: h.paths[0].rename(parked))
+        with pytest.raises(operations.OperationFailed) as failure:
+            turn("advance", *args)
+    pending = turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == phase and pending["claimed"]
+    assert pending["evidence"] == prior["evidence"]
+    assert pending.get("required_approval") == approval
+    assert not h.reclaimed
+    parked.rename(h.paths[0])
+    result = turn("advance", *args)
+    assert result["phase"] == receipt and not h.reclaimed
+
+
+def test_retirement_rechecks_unlinked_sibling_at_receipt_sync(
+    tmp_path, historical, monkeypatch
+):
+    h = historical
+    plans = [dict(source, operation="retire", table="reports") for source in h.sources]
+    turn = Fleet(tmp_path, h.stores, plans)
+    approved = advance_to(turn, "retire")["required_approval"]
+    args = ("--retirement-approval", approved)
+    assert turn("advance", *args)["phase"] == "retire"  # Arm the approved cut.
+    assert turn("advance", *args)["phase"] == "retire"  # First unlink.
+    left, right = h.paths
+    assert not left.exists() and right.is_file()
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "complete", lambda: left.write_bytes(b"reappeared"))
+        with pytest.raises(operations.OperationFailed) as failure:
+            turn("advance", *args)
+    pending = turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == "retire" and pending["claimed"]
+    assert "retire" not in pending["evidence"] and not right.exists()
+    with pytest.raises(operations.OperationFailed):
+        turn("advance", *args)
+    assert left.read_bytes() == b"reappeared" and h.reclaimed == h.paths
+    left.unlink()
+    done = turn("advance", *args)
+    assert done["phase"] == "complete" and turn("status") == done
+    # Only the unresolved member can confirm its already missing generation.
+    assert h.reclaimed == [left, right, right]
+    assert h.removed == [left, right]
+    assert not any(path.exists() for path in h.paths)
 
 
 def test_retirement_reconciles_each_missing_generation(
@@ -2049,6 +2246,103 @@ def test_restore_requires_every_source_and_candidate_before_rename(restoring):
     assert cancelled["evidence"]["cancel"]["receipts"][turn.keys[0]][
         "private_staging_retained"
     ]
+
+
+@pytest.mark.parametrize(
+    "phase,receipt,changed",
+    [
+        ("validate", "prepare", "destination"),
+        ("prepare", "prepare", "destination"),
+        ("execute", "execute", "destination"),
+        ("execute", "execute", "staged-wal"),
+    ],
+)
+def test_restore_fleet_checks_unpublished_member_before_accepting_progress(
+    restoring, monkeypatch, phase, receipt, changed
+):
+    turn = restoring
+    if phase != "validate":
+        advance_to(turn, phase)
+    target = turn.targets[1 if phase == "validate" else 0]
+    sibling = target.with_name(target.name + restore._CLEANUP_SUFFIX)
+
+    def change():
+        if changed == "destination":
+            sibling.mkdir()
+        else:
+            wal = turn.worker.attempts[-1] / "database/wal"
+            assert wal.read_bytes() == b"active"
+            wal.write_bytes(b"edited")
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, receipt, change)
+        with pytest.raises(operations.OperationFailed) as failure:
+            turn()
+    pending = turn("status")
+    assert pending == failure.value.report
+    assert pending["phase"] == phase and pending["claimed"]
+    assert not any(p.exists() for p in turn.targets)
+    if changed == "destination":
+        sibling.rmdir()
+    assert turn()["phase"] == receipt
+    if changed == "staged-wal":
+        # Retry in a fresh attempt. Never certify the interrupted worker's WAL.
+        assert len(turn.worker.attempts) == 2
+        assert (turn.worker.attempts[0] / "database/wal").read_bytes() == b"edited"
+        assert (turn.worker.attempts[1] / "database/wal").read_bytes() == b"active"
+
+
+@pytest.mark.parametrize(
+    "phase,receipt,changed",
+    [
+        ("verify", "publish", "stage"),
+        ("verify", "publish", "grant"),
+        ("publish", "publish", "stage"),
+        ("publish", "publish", "installed"),
+        ("retire", "retire", "installed"),
+    ],
+)
+def test_fleet_restore_revalidates_closed_roots_during_receipt_sync(
+    restoring, monkeypatch, phase, receipt, changed
+):
+    turn = restoring
+    advance_to(turn, phase)
+    first, second = turn.targets
+    if changed == "grant":
+        path = second.parent / "grant"
+    elif changed == "stage":
+        path = turn.worker.attempts[1] / "database/wal"
+    else:
+        path = (second if phase == "retire" else first) / "wal"
+    events = []
+
+    def change():
+        assert path.is_file()
+        events.append(path.read_bytes())
+        path.write_bytes(b"changed")
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, receipt, change)
+        with pytest.raises(operations.OperationFailed):
+            turn()
+    assert len(events) == 1
+    pending = turn("status")
+    assert pending["phase"] == phase and pending["claimed"]
+    assert phase not in pending["evidence"]
+    assert first.exists() == (phase != "verify")
+    assert second.exists() == (phase == "retire")
+    if changed == "grant":
+        # A fresh turn may verify under a renewed grant. It cannot import
+        # the earlier cold proof from the interrupted turn.
+        path.write_bytes(events[0])
+        assert turn()["phase"] == "publish"
+        assert not first.exists() and not second.exists()
+        return
+    # Leave installed data where it is. A retry has to authenticate the
+    # changed copy before advancing a sibling or accepting cleanup.
+    with pytest.raises(operations.OperationFailed):
+        turn()
+    assert second.exists() == (phase == "retire")
 
 
 @pytest.mark.parametrize(
