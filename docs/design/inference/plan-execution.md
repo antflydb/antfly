@@ -10956,6 +10956,127 @@ and without `-Dcuda=true` (stinkbug). `scripts/check_pruned_builds.sh --jobs
   below. The cause has not been attributed.
 - Image accuracy: unchanged (the Q8_0 decoder weights, above).
 
+**Round 3 (branch `plan-2106-encvllm`, on plan-2106 b86171c128).**
+
+*What was slow.* After round 2 a layer still ran the Q and K head norms,
+both rotations and the two F16 K/V copies as separate passes over F32 rows
+(about 126 MB a layer at 8 x 128), added the attention residual in its own
+pass, normalized each sublayer's input to F32 only to narrow it to BF16 for
+the GEMMs, projected every padded row (32 x 256: 14,752 rows for 9,979
+tokens) and wrote the F32 gate, up and Q/K/V rows to DRAM between a GEMM and
+the pass that reads them, although a chunk of them fits the GB10's 24 MiB L2
+beside the layer's weights.
+
+*What changed.*
+- **One attention sublayer entry** (`ComputeBackend.preNormCausalAttention`,
+  one plan node a layer, CUDA BF16-projection sessions; Qwen3 and Qwen3-VL
+  several-row prefill). It runs the input norm, the Q/K/V GEMMs (F32, as
+  before), one pass over every query and key head (`lib/tile` `compact_rows`
+  `antfly_qkv_rms_rope_rows_f16kv_sg32`: the warp-row norm's four-wide
+  squares and butterfly, `antfly_rope_f32`'s angle, `sinf`/`cosf`, F16 keys
+  and values; M-RoPE sections for Qwen3-VL), the causal tiles and the O
+  projection with the input added in its epilogue. The scores are bit for
+  bit those of the separate steps (same `scores_hash` at every set).
+- **BF16-only input norms** (`compact_rows` `antfly_rms_norm_warp_rows_bf16`):
+  rows of up to 1,024 values normalize with the F32 warp-row norm's
+  arithmetic and write the BF16 rows the GEMMs read (round to nearest even as
+  `antfly_f32_to_bf16`), bit-identical to the F32 norm followed by the
+  conversion, in both sublayers (0.6B only; Qwen3-VL's 2,048-wide rows keep
+  the F32 norm and its conversion).
+- **Packed prompts.** A CUDA reranker request puts each prompt's real rows
+  back to back (`gpt.PackedCausalRows`, session and Qwen3-VL image pipeline);
+  the sublayer takes the row offsets and per-row positions, and the causal
+  tiles gained packed entries (`prefill_attention.PagedCausal.varlen`: prompt
+  `z` is rows `[starts[z], starts[z+1])`, grid x over the longest prompt).
+  The packed entry reads F16 queries and writes BF16 attention rows (the F32
+  entry's values rounded as it and the O projection's staging round them),
+  so the Q and attention rows are two bytes. The existing tile entries'
+  instructions are unchanged (shared declarations hoisted, labels
+  renumbered). A packed forward has no separate route: a backend that
+  declines it fails the request instead of attending across prompts.
+- **L2 row chunks** (`cuda_compute.l2RowChunk`, from the device's L2 size):
+  forwards of at least 4,096 rows run the Q/K/V GEMMs and the head pass, and
+  the gate/up GEMMs and the SiLU product, a chunk of a quarter of L2 at a
+  time, when the layer's weights and a chunk fit in three quarters of it
+  (the 0.6B model; Qwen3-VL's weights do not fit and run whole). Every chunk
+  projects the same row count from padded BF16 rows, so a layer's GEMMs take
+  one schedule; an uneven last chunk had picked another cuBLASLt schedule and
+  changed the 32 x 256 scores. At 1,549 rows the chunks cost more launches
+  than they saved (8 x 128: 42.0 against 38.6 ms), hence the row floor.
+
+*Timing* (glowworm GB10, ReleaseFast pruned dev CLI `gpt rerank`, exclusive
+priority lane, quiet GPU and idle gate, 13 requests per input, warm median
+of twelve, ms, one session: base = plan-2106 b86171c128 planned, head = this
+branch planned (plan) and `--eager` (the same forward without a plan,
+non-plan). vLLM 0.35 offline in the same session: `LLM.classify` over token
+ids tokenized once (no tokenization in the timed call), BF16,
+`TRITON_ATTN`, prefix caching off; the last column is the previous
+section's vLLM figures, measured 2026-12-31.
+
+Qwen3-Reranker-0.6B (Q8_0):
+
+| Set | base | head planned | head eager | vLLM | vLLM (12-31) |
+|---|---|---|---|---|---|
+| 1 x 128 | 8.98 | **7.53** | 8.27 | 11.25 | 9.1 |
+| 8 x 128 | 58.2 | **35.8** | 35.8 | 37.4 | 31.3 |
+| 32 x 256 | 401 | **247** | 246 | 209 | 214 |
+| 8 x 1k | 347 | **170** | 174 | 175 | 178 |
+| 8 x 4k | 1,325 | **741** | 755 | 901 | 901 |
+| 8 x 8k | 2,848 | **1,942** | 3,617 | 2,619 | 2,508 |
+| 1 x 8k | 353 | **235** | 239 | 323 | 314.5 |
+
+Qwen3-VL-Reranker-2B (Q8_0 GGUF; vLLM's Qwen3-VL engine failed to start
+in this session, `cudaErrorUnsupportedPtxVersion`, so only the 12-31
+figures are shown):
+
+| Set | base | head planned | head eager | vLLM (12-31) |
+|---|---|---|---|---|
+| 1 x 128 text | 20.3 | **20.6** | 20.4 | 19.6 |
+| 8 x 128 text | 114 | **83.7** | 89.2 | 69.1 |
+| 8 x 1k text | 627 | **472** | 477 | 377 |
+| 8 x 4k text | 2,365 | **1,741** | 4,834 | 1,645 |
+| 1 image | 105 | **102** | 101 | 91.7 |
+| 8 images | 858 | **813** | 813 | 501 |
+
+The 0.6B model is ahead of vLLM at every set but 32 x 256 (1.18x) in this
+session; against the 12-31 vLLM figures 8 x 128 is still 1.14x behind.
+Qwen3-VL gains 1.3-1.4x on text but stays 1.06-1.6x behind: its 2,048-wide
+rows take neither the BF16-only norm nor the L2 chunks (its weights do not
+fit L2), and images are dominated by the unchanged vision tower.
+
+*Scores.* Unchanged: every set's `scores_hash` equals base's on both models
+(0.6B 1 x 128 3a6c99d4fbbe71c8, 8 x 128 b0e4d0797cc38548, 32 x 256
+338ddc11baae32aa, 8 x 1k 4c392bca8d691533, 8 x 4k 81f2fbc31d8ac214, 8 x 8k
+5b581f648fccb9fb, 1 x 8k 3c2fe771f003b5; VL 1 x 128 4cb1b9de8f46d8c4,
+8 x 128 cca426a85895e578, 8 x 1k 4ff1550fffdb8e28, 8 x 4k f8530c3d55c4dc71),
+so the distance to the FP32 oracles in `~/qr3/res` is the previous head's.
+
+*Memory* (peak device memory of the process, sampled every 0.5 s, and peak
+RSS): 0.6B 8 x 8k base 4.88 GB, head 3.68 GB (RSS 0.58 / 0.73 GB); 8 x 4k
+3.26 / 2.13 GB. VL 8 x 4k 7.41 / 7.10 GB, 8 images 4.97 / 4.75 GB. The
+head's process peak (first forward included) is within 1% of base's at the
+short sets and 5-25% below it from 8 x 1k up (packed rows, chunk-sized
+intermediates); the head still holds BF16 copies of the Q8_0
+weights (0.4 / 1.3 GB), as round 2 did.
+
+*Not done (round 3).*
+- 0.6B 32 x 256 (247 against 209 ms) and the short batched sets against the
+  12-31 vLLM figures. What remains a layer at 1,549 rows: F32 gate/up and
+  Q/K/V GEMM outputs (about 126 MB a layer written and read; BF16 outputs
+  would change the scores, not measured here), three separate Q/K/V GEMMs
+  and two gate/up GEMMs (packed weights need a second copy or packing at
+  load).
+- Qwen3-VL: its 2,048-wide norms (the F32 block kernel and its conversion),
+  its weights beyond L2, and the vision tower (LayerNorm and tanh-GELU
+  mirrors, BF16 staging, the Q/K/V split) were not changed.
+- Planned against eager: planned is at or below eager at every 0.6B set
+  except 32 x 256 (+0.5%), and at VL 1 x 128 (+1.2%) and 1 image (+1.0%),
+  all inside the session's noise; not investigated.
+- The first-forward peak (round 2) is now below base; its cause was not
+  attributed separately.
+- No kernel-level profile: `nsys` records no CUDA kernel activity for this
+  process on the GB10.
+
 ## Not done
 
 - Inkling 2 decode: CUDA is level with llama.cpp at 136 and 3,859 tokens
@@ -20932,6 +21053,70 @@ PyTorch's at 7.8 GB with both dtypes loaded.
   attention entry still reads the F32 sum and writes its own BF16 norm),
   and the per-layer input's F32 projection output.
 - Metal image, audio and video still use the eager forward.
+
+### Round 2: L2 row chunks (branch `plan-2106-encvllm`)
+
+*Profile.* The per-entry profile queued above did not give kernels: `nsys`
+(2026.5.2) on the GB10 records no CUDA kernel activity for this process
+("does not contain CUDA kernel data"), so the candidates were measured as
+A/B arms of one binary instead.
+
+*What was slow, by the byte counts.* At 6,176 to 8,192 active rows each
+layer wrote about 160 MB of two-byte intermediates between a GEMM and the
+pass that reads them (the packed Q/K/V rows, 32 MB; the packed gate/up rows,
+64 MB; the per-layer input's F32 projection and BF16 gate, 24 MB) and read
+them back, at the GB10's ~273 GB/s. A chunk of those rows fits the 24 MiB L2
+beside the layer's weights (2 to 4 MiB).
+
+*Fix.* The three entries run their GEMM and the pass after it a row chunk at
+a time when the forward has at least 4,096 rows (`cuda_compute.l2RowChunk`,
+from the device's L2 size: a quarter of L2 of intermediates a chunk, weights
+and a chunk within three quarters): the Q/K/V GEMM and the packed head pass
+(`antfly_packed_qkv_rms_rope_rows_f16_sg32` gained `first_row` and
+`plane_rows`, so a launch over rows `[first_row, first_row + rows)` writes
+and positions the request's rows; unchanged arithmetic), the gate/up GEMM
+and the packed GELU product, and the per-layer input's projection, gate GEMM
+and gated norm. Every chunk projects the same row count from padded rows
+(the attention and FFN normalized rows, the embeddings' BF16 copy and the
+FFN output's BF16 mirror carry the padding), so a layer's GEMMs share one
+cuBLASLt schedule: an uneven last chunk (32 or 128 rows) had picked another
+schedule and changed the 64 x 128 and 1 x 8,192 vectors.
+
+*Time* (GB10, median ms of passes 1 to 8, `--repeat 9`, exclusive priority
+lane, quiet GPU; base = plan-2106 b86171c128 planned, head = this branch
+planned, interleaved per cohort; vLLM 0.35 offline `LLM.embed` over the same
+token ids, BF16, median of 10, same session):
+
+| cohort | base | head | vLLM | head / vLLM |
+|---|---|---|---|---|
+| 1 x 32 | 2.89 | 2.89 | 5.03 | 0.57 |
+| 1 x 512 | 6.73 | 7.05 | 9.62 | 0.73 |
+| 8 x 128 | 8.29 | 8.61 | 13.2 | 0.65 |
+| 32 x 128 | 29.4 | 29.9 | 37.3 | 0.80 |
+| 64 x 32 | 14.3 | 14.4 | 31.1 | 0.46 |
+| 64 x 128 | 70.0 | 63.6 | 75.6 | 0.84 |
+| 32 x 256 | 68.1 | 63.9 | 69.8 | 0.92 |
+| 4 x 2,048 | 89.5 | 84.3 | 86.2 | 0.98 |
+| 1 x 8,192 | 172 | 151 | 185 | 0.82 |
+
+Cohorts under 4,096 rows run the same code as base (their differences are
+the session's noise, about 4 percent). This session's vLLM is slower than
+the previous section's (61.7 / 63.5 / 81.1 ms at 64 x 128 / 32 x 256 /
+4 x 2,048); against those the head is 1.03x, 1.01x and 1.04x, and in an
+earlier session of this branch (uneven chunks, same binary otherwise) it was
+59.5, 60.6 and 76.8 against vLLM's 67.4, 65.1 and 80.4 measured alongside.
+
+*Accuracy.* Every cohort's vector hash equals base's, so the distances to
+PyTorch F32 in the table above hold; vLLM's vectors are within cosine
+0.99994 of the head's at every cohort.
+
+*Memory.* Peak RSS 708 to 735 MiB, device peak 1.4 to 2.2 GB in both arms
+(the padded rows are at most one chunk); vLLM's process 3.1 GB.
+
+*Not done.*
+- The 4 x 2,048 margin is within noise of vLLM in this session; the
+  width-512 flash on the global layers, the fused layer-end norm and the
+  per-layer input's F32 projection output were not changed.
 
 ## Standalone CUDA producers move into lib/tile, 2026-12-29
 
