@@ -138604,6 +138604,9 @@ test "db cached chunk cleanup survives another failed shared batch request" {
         .blocked_error = error.UnsupportedEmbeddingProvider,
     };
     var db = try DB.open(alloc, std.mem.span(path), .{
+        // Let the foreground drain cover the source batch. An asynchronous
+        // cleanup can already have advanced replay to a later sequence.
+        .start_optional_runtime_workers = false,
         .enrichment = .{
             .owner_id = "worker-a",
             .dense_embedder = gated.interface(),
@@ -138631,7 +138634,10 @@ test "db cached chunk cleanup survives another failed shared batch request" {
         },
         .sync_level = .write,
     });
+    const source_sequence = db.core.nextEnrichmentSequence();
     try std.testing.expectError(error.EnrichmentWorkerFailed, db.runUntilIdle());
+    // Cleanup of B must leave A's original failure observable by sequence.
+    try std.testing.expectError(error.EnrichmentWorkerFailed, db.enrichment_runtime.?.catchUpUntilForDrain(source_sequence));
     try std.testing.expect(gated.snapshot().blocked_requests > 0);
 
     const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:b", "chunk", "body_chunks_v1");
