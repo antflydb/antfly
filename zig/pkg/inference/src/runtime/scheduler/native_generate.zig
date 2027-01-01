@@ -2249,7 +2249,7 @@ test "idle cancellation removes pending work but never a claimed pointer" {
     try std.testing.expectEqual(@as(usize, 0), coordinator.pending_decode.items.len);
 }
 
-test "claimStep packs decode leader with extra decode and prefill work" {
+test "claimStep packs a decode leader with decode peers and leaves prefill work out" {
     const allocator = std.testing.allocator;
     var coordinator = NativeGenerateCoordinator.init(allocator);
     defer coordinator.deinit();
@@ -2289,17 +2289,11 @@ test "claimStep packs decode leader with extra decode and prefill work" {
         &step,
     );
     try std.testing.expect(claimed);
-    try std.testing.expectEqual(@as(usize, 3), step.items.len);
+    // A step never mixes phases: decode rows run as the planned batch.
+    try std.testing.expectEqual(@as(usize, 2), step.items.len);
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&decode_a)), step.items[0].work_ptr);
-
-    var saw_other_decode = false;
-    var saw_prefill = false;
-    for (step.items[1..]) |item| {
-        if (item.phase == .decode and item.work_ptr == @as(*anyopaque, @ptrCast(&decode_b))) saw_other_decode = true;
-        if (item.phase == .prefill and item.work_ptr == @as(*anyopaque, @ptrCast(&prefill_w))) saw_prefill = true;
-    }
-    try std.testing.expect(saw_other_decode);
-    try std.testing.expect(saw_prefill);
+    try std.testing.expectEqual(Phase.decode, step.items[1].phase);
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&decode_b)), step.items[1].work_ptr);
 }
 
 test "claimStep keeps exclusive leader as singleton" {
@@ -2494,24 +2488,24 @@ test "claimStep respects max_query_tokens budget for prefill chunks" {
     var big_w: u8 = 2;
     var small_w: u8 = 3;
 
-    coordinator.beginDecode(&leader_lease, 4);
+    coordinator.notePrefillProgress(&leader_lease, 0, 4);
     coordinator.notePrefillProgress(&big_lease, 0, 256);
     coordinator.notePrefillProgress(&small_lease, 0, 16);
-    try coordinator.enqueueDecodeWork(leader_lease, @ptrCast(&leader_w), 5, 5, 0, .{});
+    try coordinator.enqueuePrefillWork(leader_lease, @ptrCast(&leader_w), 4, 4, 0, 0, .{});
     try coordinator.enqueuePrefillWork(big_lease, @ptrCast(&big_w), 256, 256, 0, 0, .{});
     try coordinator.enqueuePrefillWork(small_lease, @ptrCast(&small_w), 16, 16, 0, 0, .{});
 
     var step = std.ArrayListUnmanaged(StepItem).empty;
     defer step.deinit(allocator);
 
-    // Budget allows 32 query tokens: leader (1) + small prefill (16) fits;
+    // Budget allows 32 query tokens: leader (4) + small prefill (16) fits;
     // the 256-chunk prefill must be skipped, but the smaller chunk still admits.
     const budget = StepBudget{ .max_items = 8, .max_query_tokens = 32 };
     try std.testing.expect(try coordinator.claimStep(
         allocator,
         &leader_lease,
         @ptrCast(&leader_w),
-        .decode,
+        .prefill,
         budget,
         &step,
     ));
@@ -2703,9 +2697,9 @@ test "completeStep updates step stats and removes pending work" {
     var dec_w: u8 = 1;
     var pre_w: u8 = 2;
     coordinator.beginDecode(&decode_lease, 4);
-    coordinator.notePrefillProgress(&prefill_lease, 0, 8);
+    coordinator.beginDecode(&prefill_lease, 4);
     try coordinator.enqueueDecodeWork(decode_lease, @ptrCast(&dec_w), 5, 5, 0, .{});
-    try coordinator.enqueuePrefillWork(prefill_lease, @ptrCast(&pre_w), 8, 4, 4, 0, .{});
+    try coordinator.enqueueDecodeWork(prefill_lease, @ptrCast(&pre_w), 5, 5, 0, .{});
 
     var step = std.ArrayListUnmanaged(StepItem).empty;
     defer step.deinit(allocator);
@@ -2722,16 +2716,16 @@ test "completeStep updates step stats and removes pending work" {
     coordinator.completeStep(&decode_lease, step.items);
 
     try std.testing.expectEqual(@as(u64, 1), coordinator.stats.step_batches_total);
-    try std.testing.expectEqual(@as(u64, 1), coordinator.stats.step_decode_items_total);
-    try std.testing.expectEqual(@as(u64, 1), coordinator.stats.step_prefill_items_total);
-    try std.testing.expectEqual(@as(u64, 5), coordinator.stats.step_query_tokens_total);
+    try std.testing.expectEqual(@as(u64, 2), coordinator.stats.step_decode_items_total);
+    try std.testing.expectEqual(@as(u64, 0), coordinator.stats.step_prefill_items_total);
+    try std.testing.expectEqual(@as(u64, 2), coordinator.stats.step_query_tokens_total);
     try std.testing.expectEqual(@as(u64, 0), coordinator.stats.step_singleton_batches_total);
     try std.testing.expectEqual(@as(?usize, null), coordinator.findPendingDecode(@ptrCast(&dec_w)));
-    try std.testing.expectEqual(@as(?usize, null), coordinator.findPendingPrefill(@ptrCast(&pre_w)));
+    try std.testing.expectEqual(@as(?usize, null), coordinator.findPendingDecode(@ptrCast(&pre_w)));
     try std.testing.expectEqual(@as(?RequestId, null), coordinator.in_turn);
 }
 
-test "prefill leader packs compatible decode peers by default" {
+test "a prefill leader takes no decode peers" {
     const allocator = std.testing.allocator;
     var coordinator = NativeGenerateCoordinator.init(allocator);
     defer coordinator.deinit();
@@ -2766,13 +2760,11 @@ test "prefill leader packs compatible decode peers by default" {
         coordinator.defaultStepBudget(),
         &step,
     ));
-    try std.testing.expectEqual(@as(usize, 3), step.items.len);
+    try std.testing.expectEqual(@as(usize, 1), step.items.len);
     try std.testing.expectEqual(Phase.prefill, step.items[0].phase);
-    try std.testing.expectEqual(Phase.decode, step.items[1].phase);
-    try std.testing.expectEqual(Phase.decode, step.items[2].phase);
 }
 
-test "mixed step fairness follows the prefill leader" {
+test "packed prefill step fairness follows the prefill leader" {
     const allocator = std.testing.allocator;
     var coordinator = NativeGenerateCoordinator.init(allocator);
     defer coordinator.deinit();
@@ -2810,12 +2802,12 @@ test "mixed step fairness follows the prefill leader" {
     ));
     try std.testing.expectEqual(@as(usize, 2), step.items.len);
     try std.testing.expectEqual(Phase.prefill, step.items[0].phase);
-    try std.testing.expectEqual(Phase.decode, step.items[1].phase);
+    try std.testing.expectEqual(Phase.prefill, step.items[1].phase);
 
     coordinator.completeStep(&first_prefill, step.items);
     try std.testing.expectEqual(first_prefill.request_id, coordinator.last_prefill_granted.?);
     try std.testing.expectEqual(@as(usize, 0), coordinator.consecutive_decode_turns);
-    try std.testing.expectEqual(second_prefill.request_id, coordinator.pickNextTurn().?);
+    try std.testing.expectEqual(decode.request_id, coordinator.pickNextTurn().?);
 }
 
 test "completeStep records singleton steps" {
@@ -3910,7 +3902,7 @@ test "LightOnOCR3 collecting prefill groups leave ready decode runnable until se
     coordinator.completeStep(&resumed, step.items);
 }
 
-test "LightOnOCR3 packed step admits one prefill and decode peers within its working set" {
+test "LightOnOCR3 packed step admits one prefill and no decode peers" {
     const a = std.testing.allocator;
     var coordinator = NativeGenerateCoordinator.init(a);
     defer coordinator.deinit();
@@ -3932,17 +3924,18 @@ test "LightOnOCR3 packed step admits one prefill and decode peers within its wor
     var step = std.ArrayListUnmanaged(StepItem).empty;
     defer step.deinit(a);
     try std.testing.expect(try coordinator.claimStep(a, &prefill, &works[0], .prefill, coordinator.defaultStepBudget(), &step));
-    try std.testing.expectEqual(@as(usize, 2), step.items.len);
+    try std.testing.expectEqual(@as(usize, 1), step.items.len);
     try std.testing.expectEqual(Phase.prefill, step.items[0].phase);
-    try std.testing.expectEqual(Phase.decode, step.items[1].phase);
     coordinator.completeStep(&prefill, step.items);
+    try std.testing.expect(coordinator.findPendingDecode(&works[2]) != null);
+    coordinator.cancelDecodeWork(&works[2]);
     try std.testing.expect(coordinator.findPendingPrefill(&works[1]) != null);
     try std.testing.expect(try coordinator.claimStep(a, &other, &works[1], .prefill, coordinator.defaultStepBudget(), &step));
     try std.testing.expectEqual(@as(usize, 1), step.items.len);
     coordinator.completeStep(&other, step.items);
 }
 
-test "LightOnOCR3 packed step caps multiple unequal prefills while retaining decode peers" {
+test "LightOnOCR3 packed step caps multiple unequal prefills and leaves decode peers out" {
     const a = std.testing.allocator;
     var coordinator = NativeGenerateCoordinator.init(a);
     defer coordinator.deinit();
@@ -3962,14 +3955,14 @@ test "LightOnOCR3 packed step caps multiple unequal prefills while retaining dec
     var step = std.ArrayListUnmanaged(StepItem).empty;
     defer step.deinit(a);
     try std.testing.expect(try coordinator.claimStep(a, &leases[0], &works[0], .prefill, coordinator.defaultStepBudget(), &step));
-    try std.testing.expectEqual(@as(usize, 3), step.items.len);
+    try std.testing.expectEqual(@as(usize, 2), step.items.len);
     try std.testing.expectEqual(Phase.prefill, step.items[0].phase);
-    try std.testing.expectEqual(Phase.decode, step.items[1].phase);
-    try std.testing.expectEqual(Phase.prefill, step.items[2].phase);
-    try std.testing.expectEqual(@as(usize, 987), step.items[0].query_sequence_len + step.items[1].query_sequence_len + step.items[2].query_sequence_len);
+    try std.testing.expectEqual(Phase.prefill, step.items[1].phase);
+    try std.testing.expectEqual(@as(usize, 986), step.items[0].query_sequence_len + step.items[1].query_sequence_len);
     coordinator.completeStep(&leases[0], step.items);
     try std.testing.expect(coordinator.findPendingPrefill(&works[2]) != null);
     coordinator.cancelPrefillWork(&works[2]);
+    coordinator.cancelDecodeWork(&works[3]);
 }
 
 test "LightOnOCR3 CUDA native generate coordinator turn coalescing reunites work aged behind a GPU turn" {

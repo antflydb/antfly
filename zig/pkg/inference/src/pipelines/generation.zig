@@ -2830,7 +2830,7 @@ const RequestPagedKv = struct {
             .cuda => .cuda,
             else => return error.PlannedDecodeUnavailable,
         };
-        const dtype = pipeline.kv_dtype orelse return error.PlannedDecodeUnavailable;
+        const dtype = pipeline.kv_dtype orelse if (backend == .native) runtime.kv.pool.KvDType.f32 else .f16;
         const pool_config = decoder_storage.generationPoolPlan(backend, dtype, &pipeline.gpt_config);
         const self = try allocator.create(RequestPagedKv);
         errdefer allocator.destroy(self);
@@ -16803,7 +16803,9 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
                     try std.testing.expectEqual(@as(usize, 3), result.token_ids.?.len);
                 },
                 .cancel => unreachable,
-                .unsupported => try std.testing.expectEqualStrings("unsupported_cache", stats.fallback_reason.?),
+                // A caller without a KV manager decodes over a request-local
+                // paged pool, which prompt lookup verifies like any other.
+                .unsupported => try std.testing.expect(stats.fallback_reason == null),
                 .disabled => try std.testing.expectEqualStrings("speculation_policy_off", stats.fallback_reason.?),
                 .sampled => try std.testing.expectEqualStrings("non_greedy", stats.fallback_reason.?),
             }
