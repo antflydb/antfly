@@ -60,6 +60,7 @@ MANAGED_SQL_CHECKS = {
         "bounded-filtered-point",
         f"wide-sparse-{MANAGED_SQL_ROWS}",
         "leader-failover",
+        "hidden-group-grants",
         "mixed-mapping-grants",
         "composite-mapping-grants",
         "set-projection-grants",

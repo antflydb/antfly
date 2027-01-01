@@ -11076,6 +11076,31 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def hidden_group_counts(minimum):
+            # The outer consumer sees only counts. Resolving GROUP BY 1 must
+            # retain the decrypt grant even when the public filter finds no rows.
+            return reads.execute(
+                "SELECT q.n FROM (SELECT octet_length(notes) AS bucket, "
+                "count(*) AS n FROM range_records WHERE visits >= %s GROUP BY 1) q "
+                "ORDER BY q.n",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def check_hidden_group_granted():
+            groups = Counter(len(notes) for _, _, notes in rows)
+            assert read_mixed(hidden_group_counts, 3) == sorted(
+                (size,) for size in groups.values()
+            )
+            assert read_mixed(hidden_group_counts, 100) == []
+
+        def check_hidden_group_revoked():
+            for minimum in (3, 100):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege) as denied:
+                    hidden_group_counts(minimum)
+                assert denied.value.sqlstate == "42501"
+            assert read_mixed(public_rows) == [("z-upper", 5)]
+
         def nested_rank(minimum=5):
             return reads.execute(
                 "SELECT visits, row_number() OVER (PARTITION BY notes ORDER BY visits) "
@@ -13849,6 +13874,9 @@ def test_clustered_managed_relational_range_reads(
             assert not more and not examined and not payload
             return token
 
+        # Warm the same parameterized statement just before the revision
+        # changes so the other SQL probes cannot evict its prepared plan.
+        check_hidden_group_granted()
         # Revoke between capture and the first page. The direct voter has
         # no SQL principal and must derive the same new revision as pgwire.
         stale = open_lease()
@@ -13867,6 +13895,7 @@ def test_clustered_managed_relational_range_reads(
             denied.status_code == 409 and "CatalogGenerationChanged" in denied.text
         ), denied.text
         retained({"close": stale}).raise_for_status()
+        check_hidden_group_revoked()
         change_grant(2, grant=True)
         routes = [point_route(lookup) for lookup in lookups]
         upper_route = routes[1]
@@ -13874,6 +13903,7 @@ def test_clustered_managed_relational_range_reads(
             upper_route["publication"]["grant_revision"]
             > revoked["publication"]["grant_revision"]
         )
+        check_hidden_group_granted()
         denied = retained({"open": {}})
         assert (
             denied.status_code == 409 and "CatalogGenerationChanged" in denied.text
@@ -14338,7 +14368,10 @@ def test_clustered_managed_relational_range_reads(
             assert read_mixed(wide_partition) == expected_partition
             assert read_mixed(wide_conditional) == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
+        check_hidden_group_granted()
         change_grant(2, grant=False)
+        check_hidden_group_revoked()
+        _managed_sql_check(record_property, "hidden-group-grants")
         check_link_denied()
         check_composite_denied()
         assert read_mixed(public_links) == expected_links

@@ -78,6 +78,7 @@ MANAGED_SQL_GRANTS = {
         "bounded-filtered-point",
         "wide-sparse-256",
         "leader-failover",
+        "hidden-group-grants",
         "mixed-mapping-grants",
         "composite-mapping-grants",
         "set-projection-grants",
@@ -4346,6 +4347,17 @@ def test_managed_rotation_rejects_reused_cluster(tmp_path):
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="invalid local managed rotation"):
         local.verify_results(path, matrix)
+
+
+def test_managed_sql_rejects_range_evidence_without_hidden_group_grants(tmp_path):
+    path = tmp_path / "results.xml"
+    suite = results(path, MANAGED_SQL_GRANTS, volume=True)
+    case = suite.find(f"./testcase[@name='{local.MANAGED_RANGE_CASE}']")
+    props = case.find("properties")
+    props.remove(props.find("property[@value='hidden-group-grants']"))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="managed SQL grant"):
+        local.verify_results(path, local.FOCUSED[local.MANAGED_SQL_FOCUS])
 
 
 @pytest.mark.parametrize("node_id", MANAGED_SQL_GRANTS)
