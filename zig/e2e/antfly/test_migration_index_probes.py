@@ -1853,6 +1853,115 @@ def test_replacement_requires_clear_matching_metadata_in_one_poll(
     ]
 
 
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+@pytest.mark.parametrize(
+    "fault, reason",
+    [
+        ("cleartext", "cleartext found"),
+        ("drain", "voter drain failed"),
+        ("quorum", "lost surviving quorum"),
+        ("drained-cleartext", "cleartext found"),
+        (None, "reached stopped plan"),
+    ],
+)
+def test_relational_rewrap_recovers_and_drains_before_planning(
+    tmp_path, monkeypatch, backend, fault, reason
+):
+    import signal
+    from unittest.mock import Mock
+
+    import voter_qualification as voter
+
+    workload = migration.Workload("relational")
+    case = voter.Migration(
+        workload, migration.Evidence(backend, "relational"), tmp_path
+    )
+    case.cancelled_groups = {}
+    root = tmp_path / "cluster"
+    replica = root / "data-4-replicas"
+    staged = replica / "group-42/table-db/indexes/by_body/wal/index.tmp-7"
+    staged.parent.mkdir(parents=True)
+    marker = b"private relational value"
+    staged.write_bytes(marker if fault == "cleartext" else b"staged")
+    published = staged.with_name("index")
+    published.write_bytes(b"published")
+    original, writer = Mock(), Mock()
+    original.poll.return_value = writer.poll.return_value = None
+    controller = Mock()
+    target = SimpleNamespace(
+        backend=backend,
+        root=root,
+        _data_volume=lambda node: root,
+        process_env={f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING": root / "before"},
+        data_node_ids=(4, 5, 6),
+        data_procs=[original, Mock(), Mock()],
+        data_api_urls=("owner", "survivor", "other"),
+        data_log_paths=(),
+    )
+    calls = []
+    fresh = object()
+
+    def observe():
+        owner = target.data_procs[0]
+        calls.append("original" if owner is original else "recovered")
+        return fresh if owner is writer else object()
+
+    def restart(*, metadata, index):
+        assert not metadata and index == 0
+        original.kill.assert_called_once()
+        original.wait.assert_called_once()
+        calls.append("restart")
+        # Only the native owner may reconcile unpublished state.
+        assert staged.read_bytes() == b"staged"
+        staged.unlink()
+        target.data_procs[index] = writer
+
+    def drain(*, timeout):
+        assert timeout > 0 and controller.before is fresh
+        writer.send_signal.assert_called_once_with(signal.SIGTERM)
+        writer.kill.assert_not_called()
+        calls.append("drain")
+        if fault == "drained-cleartext":
+            published.write_bytes(marker)
+        return 1 if fault == "drain" else 0
+
+    def read(cluster, topology, rows, *, voters=None, consistency):
+        assert cluster is target and topology == (1, {42}) and rows == workload.rows
+        assert consistency == "read_index"
+        if voters is None:
+            assert target.data_procs[0] is writer
+            calls.append("all")
+        else:
+            assert voters == (1, 2)
+            calls.append("quorum")
+            if fault == "quorum" and writer.wait.called:
+                raise AssertionError("lost surviving quorum")
+
+    def plan(cluster, stopped, *args, **kwargs):
+        assert cluster is target and stopped == replica and controller.before is fresh
+        calls.append("plan")
+        raise AssertionError("reached stopped plan")
+
+    target.restart_crashed_node = restart
+    writer.wait.side_effect = drain
+    controller.observe.side_effect = observe
+    monkeypatch.setattr(voter, "_RollingRewrap", lambda *args: controller)
+    monkeypatch.setattr(voter, "keyring", lambda path, key_id: path)
+    monkeypatch.setattr(voter, "voter_statement", lambda *args, **kw: nullcontext())
+    monkeypatch.setattr(voter.backup, "_assert_group_local_rows", read)
+    monkeypatch.setattr(voter.backup, "_rewrap_stopped_groups", plan)
+    with pytest.raises(AssertionError, match=reason):
+        case._roll(target, None, (1, {42}), workload.rows, [marker], None, set(), {})
+    expected = ["original", "quorum"]
+    if fault != "cleartext":
+        expected.extend(["restart", "all", "recovered", "drain"])
+        if fault != "drain":
+            expected.append("quorum")
+    if fault is None:
+        expected.append("plan")
+    assert calls == expected
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize("backend", ("raft", "quepaxa"))
 @pytest.mark.parametrize("fault", ("capture", "rewrap"))

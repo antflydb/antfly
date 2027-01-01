@@ -2052,11 +2052,11 @@ A fresh quorum read applies the command. The reader can then certify
 slot one and still rejects the old proof.
 
 The [shared statement reader](../../pkg/antfly/src/api/search_cohort.zig)
-keeps the other shards pinned. After four failed prefix checks it
-repeats admission once for that shard outside the storage fence. The
-original retry count and deadline still apply. Only a prefix failure
-counts toward the four misses. A capture reporting backpressure does
-not count.
+keeps the other shards pinned. After two failed prefix checks on a
+local owner, it repeats admission once for that shard outside the
+storage fence. A busy capture between the two misses consumes a retry
+without advancing or resetting the prefix check. The original floor,
+retry budget and deadline still apply.
 
 The [encrypted merge test](../../e2e/antfly/test_encrypted_mixed_merge.py)
 previously returned HTTP 504 during setup. The case passed on both

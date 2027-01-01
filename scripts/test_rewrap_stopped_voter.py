@@ -1371,6 +1371,107 @@ def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter):
         wal.unlink()
 
 
+@pytest.mark.parametrize(
+    "relative, reason",
+    [
+        ("indexes/body.tmp", "unfinished secondary index"),
+        ("indexes/body/wal/index.tmp-171", "unfinished secondary index"),
+        ("indexes/body/segments/3.seg.tmp", "unfinished secondary index"),
+        (
+            ".repair-shadow-12-0/indexes/terms/runs/4.tbl.tmp-7",
+            "unfinished secondary index",
+        ),
+        ("change_journal/manifest.bin.tmp-1", "unfinished secondary index"),
+        (
+            "index_repair.checkpoint.tmp-index-repair",
+            "unfinished or invalid index repair",
+        ),
+        (".shadow-1/source-vectors/CURRENT.tmp-1", "unfinished vector publication"),
+        ("vector-blocks/spool-2.tmp", "unfinished vector publication"),
+        (
+            "indexes/dense/posting-segments/AUTHORITY.tmp-0",
+            "unfinished vector publication",
+        ),
+    ],
+)
+def test_rotation_rejects_unpublished_last_group_before_any_write(
+    voter, relative, reason
+):
+    pending = voter.paths[-2] / relative
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    pending.write_bytes(b"unfinished")
+    # The first envelope is the session store, outside either table group.
+    # Both planning and an already-approved first batch must inspect group 57.
+    for command in (
+        voter.command[: voter.command.index("--plan")],
+        [*voter.command, "--max-envelopes", "1"],
+    ):
+        with pytest.raises(ValueError, match=reason):
+            rotate.run(command)
+        assert not voter.writes
+        assert pending.read_bytes() == b"unfinished"
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_account_rotation_rechecks_index_publication_between_batches(
+    voter, monkeypatch, independent
+):
+    common, extra, auth = data_auth_command(voter, monkeypatch, independent)
+    command = approve_data_auth(voter, [*common, *extra])
+    first = rotate.run([*command, "--max-envelopes", "1"])
+    assert first["phase"] == "rewrapping"
+    account = auth / "directory.key"
+    original = account.read_bytes()
+    pending = voter.paths[-2] / "indexes/body/wal/index.tmp-171"
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"unfinished")
+    with pytest.raises(ValueError, match="unfinished secondary index publication"):
+        rotate.run([*command, "--max-envelopes", "10"])
+    assert voter.writes == voter.paths[:1]
+    assert account.read_bytes() == original
+    assert pending.read_bytes() == b"unfinished"
+    assert not pending.with_name("index").exists()
+    # Simulate cleanup by the native writer and retry the exact approved plan.
+    pending.unlink()
+    final = rotate.run([*command, "--max-envelopes", "10"])
+    assert final["phase"] == "rewrapped"
+    assert voter.writes == voter.paths + ([] if independent else [auth])
+    assert (account.read_bytes() == original) == independent
+
+
+@pytest.mark.parametrize("generation", [0, 1, 2], ids=["frozen", "image", "archive"])
+def test_rotation_rechecks_retained_index_publication_before_resume(
+    frozen_voter, generation
+):
+    voter = frozen_voter
+    approve_history(voter)
+    rotate.run([*voter.command, "--max-envelopes", "1"])
+    pending = voter.history[generation] / "indexes/words/segments/2.seg.tmp-9"
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"unfinished")
+    with pytest.raises(ValueError, match="unfinished secondary index publication"):
+        rotate.run([*voter.command, "--max-envelopes", "4"])
+    assert voter.writes == voter.paths[:1]
+    assert pending.read_bytes() == b"unfinished"
+
+
+def test_rotation_preserves_index_names_that_resemble_publications(voter):
+    primary = voter.paths[-2]
+    segments = {
+        primary / "indexes/body.tmp/segments/1.seg",
+        primary / ".repair-shadow-12-0/indexes/body.tmp-7/segments/2.seg",
+    }
+    for segment in segments:
+        segment.parent.mkdir(parents=True)
+        segment.write_bytes(b"published")
+    command = approve_data_auth(voter, voter.command[: voter.command.index("--plan")])
+    assert rotate.run([*command, "--max-envelopes", "5"])["phase"] == "rewrapped"
+    copies = rotate.run([*command, "--inventory-profile", "new"])["copies"]
+    assert {
+        Path(row["path"]) for row in copies if row.get("kind") == "text_segment"
+    } == segments
+
+
 def test_stopped_inventory_waits_for_secondary_writer_recovery(voter):
     import sys
 

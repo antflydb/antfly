@@ -102,6 +102,7 @@ CATALOG_RECOVERY_TESTS = (
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
     "retained read client search cohort preserves idle close slices across lookup timeouts",
+    "retained read client search cohort reuses local admission only before pinning",
     "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
     "standalone shared public HA table backup and restore stage a pinned portable copy before publication",
     "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation",

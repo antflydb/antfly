@@ -85,6 +85,10 @@ def repair_candidate(name):
     return name == REPAIR or name.startswith(REPAIR + ".tmp-")
 
 
+def _staged_name(name):
+    return ".tmp-" in name or name.endswith(".tmp")
+
+
 def secondary_candidate(name):
     return (
         name in LEANN_FILES
@@ -95,9 +99,30 @@ def secondary_candidate(name):
         or name in ("manifest.bin", "wal.protection")
         or name.startswith("manifest-")
         or name.endswith(SECONDARY_SUFFIXES)
-        or ".tmp-" in name
-        or name.endswith(".tmp")
+        or _staged_name(name)
     )
+
+
+def require_settled_index_publication(path, primaries):
+    """Reject writer-owned staging without opening any encrypted payloads."""
+    if not _staged_name(path.name):
+        return
+    primary = next((p for p in path.parents if p in primaries), None)
+    if primary is None:
+        return
+    if path.parent == primary and repair_candidate(path.name):
+        raise ValueError("unfinished or invalid index repair checkpoint")
+    if path.parent.name in INDEX_DIRECTORIES:
+        # Source vectors can live outside indexes/, including in repair shadows.
+        native_member(path)
+    relative = path.relative_to(primary).parts
+    if "indexes" in relative:
+        parts = relative[relative.index("indexes") + 1 :]
+        if len(parts) == 1 and path.is_dir():
+            return  # A user index name can itself end in .tmp or contain .tmp-.
+    elif relative[0] != "change_journal":
+        return
+    raise ValueError(f"unfinished secondary index publication: {path}")
 
 
 def secondary_envelopes(path):
@@ -425,6 +450,7 @@ def secondary_members(generations, primaries, independent=()):
         return _lsm_identity(store, parts, generations)
 
     for path in generations:
+        require_settled_index_publication(path, primaries)
         if unlogged_roots:
             if path.parent in unlogged_roots and path.name == "wal.protection":
                 continue
@@ -512,8 +538,6 @@ def secondary_members(generations, primaries, independent=()):
             raise ValueError(f"unrecognized secondary index file: {path}")
         if (len(parts) == 1 or path.name in WAL_CONTROLS) and path.is_dir():
             continue  # A text catalog directory is also called index.
-        if ".tmp-" in path.name or path.name.endswith(".tmp"):
-            raise ValueError(f"unfinished secondary index publication: {path}")
         if path.name.startswith(REBUILD) and len(parts) > 1:
             if path.is_dir():
                 raise ValueError("invalid index rebuild cursor file")

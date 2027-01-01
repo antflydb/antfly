@@ -18348,6 +18348,7 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comp
         inner: owner.Port,
         held: std.atomic.Value(bool) = .init(true),
         entered: std.atomic.Value(bool) = .init(false),
+        resumed: std.atomic.Value(bool) = .init(false),
 
         fn execute(ptr: *anyopaque, scratch: std.mem.Allocator, name: []const u8, group: u64, request: owner.Request, context: @import("antfly_local_sources").api_operation.RequestContext) anyerror!owner.Response {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -18355,7 +18356,9 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comp
                 self.entered.store(true, .release);
                 return error.RestoreStagingWait;
             }
-            return self.inner.execute(scratch, name, group, request, context);
+            const result = try self.inner.execute(scratch, name, group, request, context);
+            if (request.action == .import_page) self.resumed.store(true, .release);
+            return result;
         }
     };
     var gate: ImportGate = undefined;
@@ -18467,6 +18470,7 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
     const body = try std.fmt.allocPrint(a, "{{\"backup_id\":\"daily\",\"location\":\"file://{s}\",\"connection\":\"test-backups\",\"table_manifest_sha256\":\"{s}\"}}", .{ destination, pin });
     for ([_]bool{ true, false }) |cancel| {
         gate.entered.store(false, .release);
+        gate.resumed.store(false, .release);
         var restore = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs_copy/restore", .content_type = "application/json", .body = body });
         defer restore.deinit(server.alloc);
         if (replicating) {
@@ -18525,7 +18529,12 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         if (finished.phase != (if (cancel) jobs.Phase.cancelled else jobs.Phase.succeeded))
             std.debug.print("bootstrap import terminal phase={s} error={s}\n", .{ @tagName(finished.phase), finished.last_error orelse "none" });
         try std.testing.expectEqualStrings(&pin, finished.table_manifest_sha256.?);
+        // A cooperative RestoreStagingWait keeps the current owner permit.
+        // The import must run again without minting a new attempt. A process
+        // restart instead needs a fresh owner, checked by the cold fixture.
         try std.testing.expectEqual(current.staging_attempt_id, finished.staging_attempt_id);
+        try std.testing.expectEqual(current.attempt_id, finished.attempt_id);
+        try std.testing.expectEqual(!cancel, gate.resumed.load(.acquire));
         if (cancel) {
             try std.testing.expectEqual(jobs.Phase.cancelled, finished.phase);
             try std.testing.expectEqual(jobs.StagingResolution.canceled, finished.staging_resolution);
@@ -18533,8 +18542,6 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         } else {
             try std.testing.expectEqual(jobs.Phase.succeeded, finished.phase);
             try std.testing.expectEqual(jobs.StagingResolution.published, finished.staging_resolution);
-            if (finished.attempt_id <= current.staging_attempt_id)
-                return error.ImportWaitDidNotAdvanceExecutionAttempt;
             const published = (try resolvePortableCopy(a, metadata)) orelse return error.MissingPublishedCopy;
             try std.testing.expectEqual(target.table.table_id, published.table_id);
             try std.testing.expectEqualStrings(binding.storage_name, published.storage_name);

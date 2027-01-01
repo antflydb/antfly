@@ -241,6 +241,9 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     )[0]
     checks = _engine_results()
     close = "retained read client search cohort preserves idle close slices across lookup timeouts"
+    admission = (
+        "retained read client search cohort reuses local admission only before pinning"
+    )
     embedding = "semantic query planning reuses equivalent embeddings across tables and isolates principals"
     providers = (
         "retrieval agent revocation while a sink blocks stops further events",
@@ -251,6 +254,8 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         "research job store survives reopen and recovers interrupted attempts",
     )
     assert close in migration.STORAGE_TESTS
+    assert admission in migration.STORAGE_TESTS
+    assert f'"{admission}"' in ladder
     assert embedding in migration.AUTHORIZATION_TESTS
     prefixes = tuple(
         arg.removeprefix("-Dtest-filter=")
@@ -260,7 +265,7 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     for name in providers:
         assert name in migration.AUTHORIZATION_TESTS
         assert name.startswith(prefixes), name
-    for name in (close, embedding, *providers):
+    for name in (close, admission, embedding, *providers):
         incomplete = "".join(row for key, row in checks.items() if key != name)
         with pytest.raises(ValueError, match=name):
             gate.engine_checks(
