@@ -7473,7 +7473,7 @@ pub const ProvisionedTableReadSource = struct {
             const supported = if (primary)
                 local_query_contract.primaryMembershipPage(req)
             else
-                distributed_graph_retrievers.statementRankedPage(req) != null;
+                distributed_graph_retrievers.statementRankedPage(req) != null or distributed_graph_retrievers.statementModelVector(req);
             if (!supported or statementNeedsSource(req)) return error.UnsupportedQueryRequest;
             req.fusion_union = requested.fusion_union;
             var page_result = try executeRankedCohort(alloc, span.group_ids, req, &statement.pins, delivery);
@@ -7813,7 +7813,7 @@ pub const ProvisionedTableReadSource = struct {
             defer meta.deinit(alloc);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
-            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(prepared.statement_timeline != null, group_ids.len, base_req);
+            const fused_base = graphNeedsOuterFusion(prepared.statement_timeline != null, group_ids.len, req, base_req);
             const fused_selection = distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, base_req);
             var merged = if (fused_base) fused: {
                 // Traversal retrievers can cross tables, as in the fusion
@@ -10899,7 +10899,7 @@ pub const HostedProvisionedTableReadSource = struct {
             defer meta.deinit(alloc);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
-            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(route_snapshot.statement_timeline != null, group_ids.len, base_req);
+            const fused_base = graphNeedsOuterFusion(route_snapshot.statement_timeline != null, group_ids.len, req, base_req);
             const fused_selection = distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, base_req);
             var merged = if (fused_base)
                 executeGraphFusion(
@@ -12557,7 +12557,11 @@ fn graphStatementRows(active: bool, req: db_mod.types.SearchRequest) ?db_mod.typ
     if (!active or (!req.fusion_union and req.graph_queries.len == 0)) return null;
     var rows = req;
     rows.clearGraphQueries();
-    rows = distributed_graph_retrievers.statementRankedPage(rows) orelse return null;
+    return graphStatementScan(distributed_graph_retrievers.statementRankedPage(rows) orelse return null);
+}
+
+fn graphStatementScan(input: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    var rows = input;
     if (!tables_api.liveDocumentStatement(true, rows) or rows.aggregations_json.len != 0 or
         rows.relation_aggregations_json.len != 0 or statementNeedsSource(rows) or coordinatorScoresHits(rows)) return null;
     // The coordinator retains the edge clock and foreign-table permission
@@ -12568,9 +12572,15 @@ fn graphStatementRows(active: bool, req: db_mod.types.SearchRequest) ?db_mod.typ
     return rows;
 }
 
-// Model scoring consumes a wider window than the graph. Restrict this
-// path to one text list and a named field on each returned document.
-// Templates, generated sidecars and fusion have different input contracts.
+// The retained reducer already fuses the primary text and vector windows
+// globally. The graph only consumes the model's final page. Running an
+// outer union would acquire another reader for the scoring inputs.
+fn graphNeedsOuterFusion(active: bool, groups: usize, req: db_mod.types.SearchRequest, base: db_mod.types.SearchRequest) bool {
+    return distributed_graph_retrievers.requiresCoordinatorFusion(active, groups, base) and !retainedGraphModelPage(active, req);
+}
+
+// Model scoring consumes a wider window than the graph. Keep the
+// template, generated sidecar and graph retriever contracts separate.
 fn retainedGraphModelPage(active: bool, req: db_mod.types.SearchRequest) bool {
     const model = req.reranker orelse return false;
     var rows = req;
@@ -12581,9 +12591,15 @@ fn retainedGraphModelPage(active: bool, req: db_mod.types.SearchRequest) bool {
         req.hierarchy_grouped_matches or req.hierarchy_include_source or req.hierarchy_include_unit or
         req.field_projection_json.len != 0 or req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0 or
         req.aggregations_json.len != 0 or req.relation_aggregations_json.len != 0 or req.doc_value_aggregations_json.len != 0 or
-        req.dense != null or req.sparse != null or req.dense_queries.len != 0 or req.sparse_queries.len != 0 or
+        req.dense != null or req.sparse != null or
         (if (req.full_text != null) req.full_text_queries.len != 0 else req.full_text_queries.len != 1) or
-        distributed_graph_retrievers.statementRankedPage(rows) == null or model.template.len != 0 or !graphModelField(model.field)) return false;
+        model.template.len != 0 or !graphModelField(model.field)) return false;
+    if (req.dense_queries.len != 0 or req.sparse_queries.len != 0) {
+        if (req.graph_queries.len != 1 or !distributed_graph_retrievers.statementModelVector(rows)) return false;
+        const walk = req.graph_queries[0].query;
+        if (walk.query_type != .traverse or walk.start_nodes != .result_ref or walk.target_nodes != null or
+            walk.start_nodes.result_ref.binding != null or !std.mem.eql(u8, walk.start_nodes.result_ref.ref, "$query_results")) return false;
+    } else if (distributed_graph_retrievers.statementRankedPage(rows) == null) return false;
     for (req.fields) |field| if (!graphModelField(field)) return false;
     return req.include_all_fields or (req.fields.len > 0 and db_mod.document_query.spanProjectionSupported(req.fields));
 }
@@ -12605,6 +12621,12 @@ fn graphStatementOwnerRows(a: std.mem.Allocator, active: bool, req: db_mod.types
         for (req.fields) |field| {
             if (std.mem.eql(u8, field, input)) break;
         } else window.fields = try std.mem.concat(a, []const u8, &.{ req.fields, &.{input} });
+    }
+    if (window.dense_queries.len != 0 or window.sparse_queries.len != 0) {
+        // The traversal was admitted on the complete request. Only the
+        // coordinator owns it, never the individual text or vector readers.
+        window.clearGraphQueries();
+        return graphStatementScan(window) orelse error.UnsupportedQueryRequest;
     }
     return graphStatementRows(true, window) orelse error.UnsupportedQueryRequest;
 }
@@ -14015,6 +14037,80 @@ test "retained read client search cohort keeps graph model inputs across a physi
     try finishGraphModelPage(true, &req, &page);
     try t.expectEqualStrings("origin", page.hits[0].id);
     try t.expectEqualStrings("{\"title\":\"before\"}", page.hits[0].stored_data.?);
+}
+
+test "retained read client search cohort keeps graph model inputs on one primary and one named vector" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const table = metadata_table_manager.TableRecord{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = tables_api.default_schema_json,
+        .indexes_json =
+        \\{"full_text_index_v0":{"type":"full_text","_index_incarnation":11},
+        \\ "dense_seed":{"type":"embeddings","_index_incarnation":12},
+        \\ "sparse_seed":{"type":"embeddings","sparse":true,"_index_incarnation":13},
+        \\ "relations":{"type":"graph","_index_incarnation":42,"source":{"artifact":"edges"}}}
+        ,
+        .statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 1 },
+    };
+    for ([_][]const u8{
+        \\{"embeddings":{"dense_seed":[1.0,0.0,0.0]},"indexes":["dense_seed"],
+        ,
+        \\{"embeddings":{"sparse_seed":{"indices":[7,42],"values":[1.0,0.5]}},"indexes":["sparse_seed"],
+    }) |vector| {
+        const body = try std.mem.concat(a, u8, &.{
+            vector,
+            \\ "full_text_search":{"field":"body","match":"unmatched"},"filter_query":{"query":"body:public"},
+            \\ "graph_queries":{"walk":{"index":"relations","traverse":{"start":{"result_ref":"$query_results","limit":1},"max_depth":1}}},
+            \\ "reranker":{"provider":"antfly","field":"body"},"profile":true,"limit":10}
+        });
+        var parsed = try query_api.parsePublicQueryRequest(a, null, "docs", body);
+        defer parsed.deinit(a);
+        var req = parsed.req;
+        try tables_api.routeQueryRequestToActiveReadIndex(a, &table, &req);
+        const selected = try @import("context_index_access.zig").selectForStatementAlloc(a, table.indexes_json, req, true);
+        req.index_alias_fences = selected.index_fences;
+        req.recorded_context_audience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{"t:1"} };
+        req.authorization_filter_query_json = req.filter_query_json;
+        try distributed_graph.requireArtifactTraversal(a, req);
+        const base = graphCoordinatorBaseRequest(req);
+        try t.expect(graphNeedsOuterFusion(false, 3, req, base));
+        for ([_]usize{ 1, 3 }) |groups| try t.expect(!graphNeedsOuterFusion(true, groups, req, base));
+        const rows = (try graphStatementOwnerRows(a, true, req)) orelse return error.MissingRankedPage;
+        try t.expect(rows.reranker == null and rows.graph_queries.len == 0 and !rows.fusion_union);
+        try t.expect(statement_fusion.enabled(rows) and queryNeedsDistributedTextStats(rows));
+        try t.expect(distributed_graph_retrievers.statementModelVector(rows));
+        var owner = (try scopedRankedShardRequest(a, rows, true)) orelse return error.MissingRankedPage;
+        try prepareInlineAuthority(a, &owner);
+        const wire = try local_query_contract.encodeQueryRequestWithOptions(a, owner, true, true);
+        var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+        defer remote.deinit(a);
+        try t.expectEqualDeep(req.index_alias_fences, remote.req.index_alias_fences);
+        try t.expectEqualDeep(req.recorded_context_audience, remote.req.recorded_context_audience);
+        try t.expectEqualStrings("full_text_index_v0", remote.req.primary_text_index_name.?);
+        try t.expectEqualStrings(req.filter_query_json, remote.req.filter_query_json);
+        try t.expectEqualDeep(req.dense_queries, remote.req.dense_queries);
+        try t.expectEqualDeep(req.sparse_queries, remote.req.sparse_queries);
+        var bad = req;
+        bad.index_alias_fences = &.{};
+        try t.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(a, bad));
+        bad = req;
+        bad.primary_text_index_name = null;
+        try t.expect(!retainedGraphModelPage(true, bad));
+        bad = req;
+        if (req.sparse_queries.len == 1) {
+            bad.sparse_queries = &.{ req.sparse_queries[0], req.sparse_queries[0] };
+        } else {
+            bad.dense_queries = &.{ req.dense_queries[0], req.dense_queries[0] };
+        }
+        try t.expect(!retainedGraphModelPage(true, bad));
+        bad = req;
+        bad.full_text = .{ .match_all = {} };
+        try t.expect(!retainedGraphModelPage(true, bad));
+    }
 }
 
 test "retained read client search cohort preserves filtered sparse graph seed grants on the owner wire" {

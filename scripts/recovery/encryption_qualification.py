@@ -233,6 +233,7 @@ AUTHORIZATION_TESTS = (
     "retained read client search cohort requires a bound ordered statement envelope",
     "retained read client search cohort keeps graph model inputs on the pinned text page",
     "retained read client search cohort keeps graph model inputs across a physical replacement",
+    "retained read client search cohort keeps graph model inputs on one primary and one named vector",
     "retained read client search cohort only certifies exhausted single vector windows",
     "retained read client search cohort reserves one unambiguous text source beside a sparse list",
     "storage.db snapshot admission binds dense members and aggregation inputs to source grants",

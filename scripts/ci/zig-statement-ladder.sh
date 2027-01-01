@@ -261,6 +261,7 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort requires a bound ordered statement envelope"
         "retained read client search cohort keeps graph model inputs on the pinned text page"
         "retained read client search cohort keeps graph model inputs across a physical replacement"
+        "retained read client search cohort keeps graph model inputs on one primary and one named vector"
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
         "httpx SQL read release fences encoded pages and materialized results after regrant"
         "SQL relation access authorizes each alias before projecting live managed fields"
