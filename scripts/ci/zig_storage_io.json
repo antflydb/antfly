@@ -898,7 +898,7 @@
   ],
   "antfly/src/api/standby_reader_test.zig": [
     ["prepare", "writeFile"],
-    ["runMode", "writeFile", "writeFile"]
+    ["runMode", "writeFile", "writeFile", "copyNativeDirectoryWithIntegrityUsingIo"]
   ],
   "antfly/src/api/table_writes.zig": [
     ["writeReplicaRetirementBatch", "createFilePortable", "writer", "rename"],
