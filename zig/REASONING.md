@@ -730,14 +730,45 @@ What it showed:
   reranker. Those sessions were rerun. The cause was the stand-in generator
   dropping connections, which the server misreports (see below).
 
-Changes made after the pilot, not yet measured by a rerun: statements carry an
-`explore` or `answer` purpose and only `answer` statements can establish a
-proof; labels list their declared properties; the `search` grounding prompt
-steers multi-hop questions to `reason`; requests without a table scope no
-longer get a prompt naming table tools; the harness default is 16 iterations.
-The misreported 503 is tracked in antflydb/antfly#2345: the server labels a
-failed generator connection as an embedding or reranker outage, and the
-pilot's stand-in generator dropped connections under load.
+Changes made after the pilot: statements carry an `explore` or `answer`
+purpose and only `answer` statements can establish a proof; labels list their
+declared properties; the `search` grounding prompt steers multi-hop questions
+to `reason`; requests without a table scope no longer get a prompt naming
+table tools; the harness default is 16 iterations.
+
+### Rerun with those changes, 2027-01-01
+
+Same 20 questions, corpus, arms and stand-in model as the pilot.
+
+| Arm | Correct | Strict F1 | Abstained | Wrong | Used `reason` | Proven | Proven but wrong | Model calls |
+|---|---|---|---|---|---|---|---|---|
+| retrieval | 16 | 0.57 | 2 | 2 | 0 | n/a | n/a | 8.2 |
+| reason, catalog grounding | 17 | 0.57 | 1 | 2 | 20 | 19 | 2 | 4.3 |
+| reason, search grounding | 17 | 0.72 | 1 | 2 | 20 | 20 | 3 | 8.4 |
+
+- The combined arm now uses `reason` in 20 of 20 sessions, up from 2 of 20.
+  That was the pilot's main defect and the prompt change fixed it.
+- Correct answers are 16 to 17 of 20 in every arm in both runs. At this size
+  the arms cannot be told apart on accuracy, and the retrieval arm moved from
+  18 to 16 with no change to its code path, which shows the run-to-run noise.
+- Catalog grounding still takes about half the model calls of the other arms.
+- Sessions averaged 1.8 explore and 1.6 answer statements with catalog
+  grounding, and 0.7 and 1.4 with search grounding.
+- `proven` is not a correctness signal. Two questions were answered wrongly by
+  every arm with a `proven` proof: the facts were retrieved and the model then
+  computed the wrong value from them. One session abstained while its proof
+  was `proven`. The proof records that an answer statement bound rows, as
+  designed, and says nothing about the arithmetic done afterwards.
+
+The first attempt at this rerun ran 20 sessions at once and 38 of 60 restarted
+mid-conversation, so those 38 were repeated at eight at a time and the table
+uses only clean sessions. The cause is in the server: above about 11
+concurrent agent requests it answers 503 `reranker_temporarily_unavailable`
+although no reranker is configured. With a generator that takes 8 seconds per
+call, 8 concurrent requests all succeed, 16 give 11 successes and 5 such 503s,
+and 32 give 11 and 21. This is a real capacity limit on outbound model calls
+reported under the wrong code, and it extends antflydb/antfly#2345, which
+covered only the mislabelled connection failure.
 
 Limits: 20 questions; a stand-in model reached through subagents instead of a
 pinned API model, with no control over sampling; gold paragraphs are 39% of the
