@@ -2097,6 +2097,15 @@ fn parseGenerateBackendSelection(
         if (compiled_mode_requested and explicit_partition_backend == .metal) break :blk graph_mod.compiled_backend.AttachmentTarget.whole_model;
         break :blk graph_mod.compiled_backend.AttachmentTarget.partitioned;
     };
+    // Metal's whole-model target is the planned route: the eager pipeline's
+    // planned prefill and decode steps.
+    if (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model) return .{
+        .native_choice = choice,
+        .compiled_partition_backend = null,
+        .compiled_attachment_target = .partitioned,
+        .graph_mode_requested = false,
+        .eager_mode_requested = eager_mode_requested,
+    };
 
     return .{
         .native_choice = choice,
@@ -2105,36 +2114,6 @@ fn parseGenerateBackendSelection(
         .graph_mode_requested = compiled_mode_requested,
         .eager_mode_requested = eager_mode_requested,
     };
-}
-
-fn shouldAutoUseMetalWholeModelGenerate(
-    loaded_backend: backends_mod.BackendType,
-    metal_executor_supported: bool,
-    deepseek_compressed_cache: bool,
-    prompt_cache_requested: bool,
-    speculation_requested: bool,
-    has_multimodal_input: bool,
-    prepared_media_supported: bool,
-    selection: GenerateBackendSelection,
-) bool {
-    if (!build_options.enable_metal) return false;
-    if (has_multimodal_input and !prepared_media_supported) return false;
-    // An eligible cache request must stay on the eager paged-KV route. Silently
-    // auto-selecting whole-model compiled execution would ignore an explicit
-    // prompt_cache_key and make the opt-in cache appear enabled but inert.
-    if (prompt_cache_requested) return false;
-    // Gemma4 MTP and ordinary speculative decoding both need model-specific
-    // draft state, while MTP additionally taps the target's final hidden rows.
-    // The whole-model compiled contract currently exposes logits/tokens only;
-    // selecting it here turns an otherwise supported eager request into a
-    // late MissingGraphCacheForCompiledPartitionBackend failure. Keep draft
-    // requests on the qualified eager decoder-runtime route until compiled
-    // speculation has an explicit two-model graph and hidden-output contract.
-    if (speculation_requested) return false;
-    if (selection.eager_mode_requested) return false;
-    if (selection.compiled_partition_backend != null) return false;
-    if (selection.native_choice == .native) return false;
-    return loaded_backend == .metal and metal_executor_supported and !deepseek_compressed_cache;
 }
 
 fn generateMessagesHaveMedia(messages: []const generation.Message) bool {
@@ -7327,12 +7306,6 @@ pub const Node = struct {
             self.config.prompt_cache.enabled and
             model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
-        const use_metal_whole_model = build_options.enable_metal and
-            model.session.backend() == .metal and
-            graph_mod.metal_executor.liveExecutorServes(model.session) and
-            !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config) and
-            !prompt_cache_requested and
-            !generateMessagesHaveMedia(messages);
         var generation_config = generation.GenerationConfig{
             .max_tokens = max_tokens,
             .grammar = preflight.grammar,
@@ -7341,7 +7314,7 @@ pub const Node = struct {
             .prompt_cache_key = if (prompt_cache_requested) prompt_cache_key else null,
         };
         const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-            if (use_metal_whole_model) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else generation.generationPagedKvRoute(backend_kind),
+            if (backend_kind == .cuda) .cuda_device else generation.generationPagedKvRoute(backend_kind),
             gpt_config,
             generation_config,
             kv_dtype,
@@ -7620,20 +7593,7 @@ pub const Node = struct {
             .prompt_cache = prompt_cache,
             .native_prefix_binding = @import("../execution/decoder_storage.zig").NativePrefixBinding.init(&cb, prompt_cache, &decode_state, if (kv_storage) |*local| local else null),
             .execution_lock = if (model_lock) |*lock| lock.pipelineExecutionLock() else null,
-            .graph_cache = if (use_metal_whole_model) &model.native_generation_graph_cache else null,
-            .compiled_partition_backend = if (use_metal_whole_model) .metal else null,
-            .compiled_attachment_target = if (use_metal_whole_model) .whole_model else .partitioned,
             .execution_control = execution_control,
-        };
-        const debug_metal_timing = timing != null and use_metal_whole_model and platform.env.getenvBool("ANTFLY_DEBUG_METAL_TIMING");
-        if (debug_metal_timing) graph_mod.metal_executor.resetTimingStats();
-        // SSE returns through streamGenerate before the ordinary response
-        // path. Keep diagnostics at this common exit so streaming benchmarks
-        // observe the same completed-frame counters as non-streaming calls.
-        defer if (debug_metal_timing) {
-            if (model.native_generation_graph_cache.getSessionCompiledModelRuntime(.metal, .whole_model)) |runtime_model| {
-                runtime_model.printDebugTiming();
-            }
         };
         const setup_at_ns = embedTimingNowNs();
         if (timing != null) {
@@ -19486,40 +19446,14 @@ pub const Node = struct {
                 return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "invalid cache_dtype value" })
         else
             session_factory.recommendedKvDTypeForSession(model.session, backend_kind);
-        const request_media = generateMessagesHaveMedia(effective_messages);
-        // Gemma 4 E2B, E4B and 26B-A4B text and media take the pipeline's
-        // planned prefill and decode; no model takes the prepared media runtime.
-        const auto_metal_whole_model = !selected_kv and shouldAutoUseMetalWholeModelGenerate(
-            model.session.backend(),
-            graph_mod.metal_executor.liveExecutorServes(model.session),
-            generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config),
-            config.prompt_cache_enabled,
-            config.speculation_requested,
-            request_media,
-            false,
-            backend_selection,
-        );
-        const effective_compiled_partition_backend: ?ops.BackendKind = if (auto_metal_whole_model)
-            .metal
-        else
-            backend_selection.compiled_partition_backend;
+        const effective_compiled_partition_backend = backend_selection.compiled_partition_backend;
         native_backend_choice.validateRequiredCompiledBackend(
             &self.session_manager,
             effective_compiled_partition_backend,
         ) catch |err| return modelLoadFailureResponse(ctx, err);
-        const effective_compiled_attachment_target: graph_mod.compiled_backend.AttachmentTarget = if (auto_metal_whole_model)
-            .whole_model
-        else
-            backend_selection.compiled_attachment_target;
+        const effective_compiled_attachment_target = backend_selection.compiled_attachment_target;
         const target_kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-            if (build_options.enable_metal and
-                model.session.backend() == .metal and
-                effective_compiled_partition_backend == .metal and
-                effective_compiled_attachment_target == .whole_model and
-                graph_mod.metal_executor.supportsSession(model.session) and
-                !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config))
-                .metal_whole_model
-            else if (model.session.backend() == .cuda)
+            if (model.session.backend() == .cuda)
                 .cuda_device
             else if (model.session.backend() == .metal)
                 .metal_device
@@ -20385,9 +20319,6 @@ pub const Node = struct {
         else
             decoder_storage.generationPoolPlan(backend_kind, kv_dtype, &gpt_config);
 
-        // The compiled runtime owns numerical KV. Outer request storage only
-        // coordinates logical positions and must not allocate a second mirror.
-        if (effective_compiled_partition_backend == .metal and effective_compiled_attachment_target == .whole_model) pool_config.store_cpu_bytes = false;
         // Planned steps read the paged storage through device views only.
         if (backend_kind == .metal and @import("../execution/decoder_routes.zig").plannedDecodeRequested(gpt_config)) pool_config.store_cpu_bytes = false;
 
@@ -20536,40 +20467,16 @@ pub const Node = struct {
             effective_compiled_partition_backend != null or
             graphModeEnabled();
         const use_scheduler = native_transfer == null and !selected_kv and !graph_mode and (backend_kind != .native or isolated_generation);
-        const use_model_graph_cache = graph_mode and
-            build_options.enable_metal and
-            model.session.backend() == .metal and
-            effective_compiled_partition_backend == .metal and
-            effective_compiled_attachment_target == .whole_model and
-            graph_mod.metal_executor.supportsSession(model.session) and
-            !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config);
-        var request_graph_cache: ?graph_mod.cache.GraphCache = if (graph_mode and !use_model_graph_cache)
+        var request_graph_cache: ?graph_mod.cache.GraphCache = if (graph_mode)
             graph_mod.cache.GraphCache.init(ctx.allocator)
         else
             null;
         defer if (request_graph_cache) |*cache| cache.deinit();
-        const graph_cache = if (!graph_mode)
-            null
-        else if (use_model_graph_cache)
-            &model.native_generation_graph_cache
-        else
-            &request_graph_cache.?;
+        const graph_cache = if (!graph_mode) null else &request_graph_cache.?;
         if (admission_started) |started| {
             std.debug.print("native_request_timing_ms: before_pipeline={d}\n", .{@divTrunc(std.Io.Clock.awake.now(ctx.io).nanoseconds - started, std.time.ns_per_ms)});
         }
         const request_generate_timing = serverGenerateTimingEnabled();
-        const debug_metal_timing = request_generate_timing and
-            use_model_graph_cache and
-            platform.env.getenvBool("ANTFLY_DEBUG_METAL_TIMING");
-        if (debug_metal_timing) graph_mod.metal_executor.resetTimingStats();
-        // Streaming returns through streamGenerate below, before the ordinary
-        // response path. Emit diagnostics from this common scope so both
-        // streaming and buffered OpenAI requests report completed counters.
-        defer if (debug_metal_timing) {
-            if (model.native_generation_graph_cache.getSessionCompiledModelRuntime(.metal, .whole_model)) |runtime_model| {
-                runtime_model.printDebugTiming();
-            }
-        };
 
         var projector_store_error: ?anyerror = null;
         const projector_store = model.ensureProjectorStoreWithControl(execution_control) catch |err| blk: {
@@ -43427,15 +43334,6 @@ test "generate backend selection keeps compiled mode explicit" {
     try std.testing.expect(auto_compiled.graph_mode_requested);
 
     const auto_default = try parseGenerateBackendSelection(null, null, null);
-    try std.testing.expectEqual(build_options.enable_metal, shouldAutoUseMetalWholeModelGenerate(.metal, true, false, false, false, false, false, auto_default));
-    try std.testing.expect(!shouldAutoUseMetalWholeModelGenerate(.native, true, false, false, false, false, false, auto_default));
-    try std.testing.expect(!shouldAutoUseMetalWholeModelGenerate(.metal, false, false, false, false, false, false, auto_default));
-    try std.testing.expect(!shouldAutoUseMetalWholeModelGenerate(.metal, true, true, false, false, false, false, auto_default));
-    try std.testing.expect(!shouldAutoUseMetalWholeModelGenerate(.metal, true, false, true, false, false, false, auto_default));
-    try std.testing.expect(!shouldAutoUseMetalWholeModelGenerate(.metal, true, false, false, true, false, false, auto_default));
-    try std.testing.expectEqual(build_options.enable_metal, shouldAutoUseMetalWholeModelGenerate(.metal, true, false, false, false, true, true, auto_default));
-    // Unqualified media still requires its existing route.
-    try std.testing.expect(!shouldAutoUseMetalWholeModelGenerate(.metal, true, false, false, false, true, false, auto_default));
     try validatePromptCacheExecutionMode(true, auto_default);
 
     const explicit_compiled = try parseGenerateBackendSelection(null, "compiled", null);
@@ -43448,7 +43346,13 @@ test "generate backend selection keeps compiled mode explicit" {
     if (build_options.enable_metal) {
         const metal_eager = try parseGenerateBackendSelection(.metal, "eager", null);
         try std.testing.expect(metal_eager.eager_mode_requested);
-        try std.testing.expect(!shouldAutoUseMetalWholeModelGenerate(.metal, true, false, false, false, false, false, metal_eager));
+        // Metal's whole-model target runs the planned (eager) route.
+        const metal_whole_model = try parseGenerateBackendSelection(.metal, "compiled", "whole-model");
+        try std.testing.expectEqual(@as(?ops.BackendKind, null), metal_whole_model.compiled_partition_backend);
+        try std.testing.expectEqual(graph_mod.compiled_backend.AttachmentTarget.partitioned, metal_whole_model.compiled_attachment_target);
+        try std.testing.expect(!metal_whole_model.graph_mode_requested);
+        const metal_compiled = try parseGenerateBackendSelection(.metal, "compiled", null);
+        try std.testing.expectEqual(@as(?ops.BackendKind, null), metal_compiled.compiled_partition_backend);
     } else {
         try std.testing.expectError(
             error.BackendUnavailable,

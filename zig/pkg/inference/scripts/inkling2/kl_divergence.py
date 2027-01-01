@@ -18,8 +18,8 @@
 
 Reads files written by `antfly-inference-inkling2-logits` (`INK2LGT1`: per
 chunk, the full-vocabulary logits after each of the first context-1 tokens)
-or `antfly-inference-gemma4-logits` (`G4LOGIT1`: the same from a first row
-on, by default llama.cpp's second half) and compares a base against a test
+or the Gemma 4 dumps of earlier runs (`G4LOGIT1`: the same from a first row
+on, by default llama.cpp's second half; the tool that wrote them is gone) and compares a base against a test
 the way llama.cpp's `llama-perplexity --kl-divergence` does, but with exact
 full-vocabulary log-probabilities in float64:
 
@@ -33,8 +33,7 @@ full-vocabulary log-probabilities in float64:
   llama-base LLAMA.kld TEST    a llama.cpp base-logits file (for example a
                                BF16 GGUF's) as the base against a dump
   tokens LLAMA.kld OUT.i32     llama.cpp's token ids (BOS at each chunk's
-                               start included) as little-endian i32, the
-                               input of antfly-inference-gemma4-logits
+                               start included) as little-endian i32
 
 Two position sets are reported: "half" (positions context/2 .. context-2 of
 each chunk, predicting the second half; llama.cpp's set, 255 a chunk at 512)

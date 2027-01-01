@@ -153,20 +153,6 @@ pub const PrepareLinearNoBiasSlotOptions = struct {
     prefer_q8_over_dense_bf16: bool = false,
 };
 
-pub fn prepareLinearNoBiasDenseSlot(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    slot: usize,
-    weight: ops.CT,
-    in_dim: usize,
-    out_dim: usize,
-    retain_dense_fallback: bool,
-) !bool {
-    return prepareLinearNoBiasSlotWithOptions(cb, allocator, slot, weight, in_dim, out_dim, .{
-        .retain_dense_fallback = retain_dense_fallback,
-    });
-}
-
 pub fn prepareLinearNoBiasSlotWithFallback(
     cb: *const ops.ComputeBackend,
     allocator: std.mem.Allocator,
@@ -257,25 +243,6 @@ pub fn embedToken(
     defer cb.free(embed_w);
     started_at = monotonicNowNs();
     const scaled = try gpt_arch.lookupScaledTokenEmbeddings(cb, allocator, gpt_config, embed_w, input_ids[0..], 1, gpt_config.hidden_size);
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.embed_gather_nanos += finished_at - started_at;
-    return scaled;
-}
-
-pub fn embedTokenTensor(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    token_tensor: ops.CT,
-) !?ops.CT {
-    timing_stats.embed_calls += 1;
-    var started_at = monotonicNowNs();
-    const embed_w = try gpt_arch.getEmbeddingWeight(cb, gpt_config);
-    var finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.embed_lookup_nanos += finished_at - started_at;
-    defer cb.free(embed_w);
-    started_at = monotonicNowNs();
-    const scaled = (try gpt_arch.lookupScaledTokenEmbeddingsTensor(cb, allocator, gpt_config, embed_w, token_tensor, 1, gpt_config.hidden_size)) orelse return null;
     finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.embed_gather_nanos += finished_at - started_at;
     return scaled;

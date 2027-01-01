@@ -379,6 +379,13 @@ pub const GenerationRoute = struct {
             if (explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
             break :blk .partitioned;
         };
+        // Metal's whole-model target is the planned route: the eager
+        // pipeline's planned prefill and decode steps.
+        if (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model) return .{
+            .explicit_partition_backend = null,
+            .compiled_attachment_target = .partitioned,
+            .graph_mode = native_backend_choice.forcesGraphMode(request.backend) or graphModeEnabled(),
+        };
         return .{
             .explicit_partition_backend = explicit_partition_backend,
             .compiled_attachment_target = compiled_attachment_target,
@@ -387,27 +394,11 @@ pub const GenerationRoute = struct {
         };
     }
 
-    /// Prepares the shared Metal decoder runtime (its weight slots) for a
-    /// whole-model text route; a failure leaves the first request to do it.
-    pub fn prewarm(self: GenerationRoute, allocator: std.mem.Allocator, session: backends.Session, gpt_config: gpt_mod.Config, model_dir: []const u8, request: struct { has_draft: bool = false, media: bool = false }) void {
-        if (build_options.enable_metal and
-            self.graph_mode and
-            self.explicit_partition_backend == .metal and
-            self.compiled_attachment_target == .whole_model and
-            !request.has_draft and !request.media and
-            graph_mod.metal_executor.supportsSession(session))
-        {
-            _ = graph_mod.metal_executor.prewarmSharedDecoderRuntime(allocator, session, gpt_config) catch |err| {
-                std.log.warn("metal decoder-runtime prewarm failed for {s}: {s}", .{ model_dir, @errorName(err) });
-            };
-        }
-    }
-
-    /// The KV pool this route decodes with: a backend-owned (PJRT) or
-    /// whole-model Metal route keeps no host copy.
+    /// The KV pool this route decodes with: a backend-owned (PJRT) route
+    /// keeps no host copy.
     pub fn poolPlan(self: GenerationRoute, backend: runtime.kv.pool.BackendKind, dtype: runtime.kv.pool.KvDType, gpt_config: *const gpt_mod.Config) runtime.kv.pool.KvPoolConfig {
         var plan = decoder_storage.generationPoolPlan(backend, dtype, gpt_config);
-        if (self.explicit_partition_backend == .pjrt or (self.explicit_partition_backend == .metal and self.compiled_attachment_target == .whole_model)) plan.store_cpu_bytes = false;
+        if (self.explicit_partition_backend == .pjrt) plan.store_cpu_bytes = false;
         return plan;
     }
 };
@@ -790,10 +781,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (graph_mode and generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) {
         return error.DeepSeekV4CompressedGraphModeNotSupported;
     }
-    route.prewarm(allocator, model.session, gpt_config, opts.model_dir, .{
-        .has_draft = effective_draft_model != null,
-        .media = opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
-    });
 
     const backend_kind: runtime.kv.pool.BackendKind = switch (model.session.backend()) {
         .native => .native,
@@ -890,24 +877,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .host_scratch_bytes = media_host_bytes,
         .backend_scratch_bytes = media_backend_bytes,
     };
-    const preparation_budget = run_budget;
     print("budget: host={d}MiB backend={d}MiB combined={d}MiB\n", .{
         budget_limits.host_limit_bytes / (1024 * 1024),
         budget_limits.backend_limit_bytes / (1024 * 1024),
         budget_limits.combined_limit_bytes / (1024 * 1024),
     });
-    const compiled_whole_model_route = graph_mode and
-        explicit_partition_backend == .metal and
-        compiled_attachment_target == .whole_model and
-        backend_kind == .metal and
-        graph_mod.metal_executor.supportsSession(model.session);
-    const live_whole_model_route = liveWholeModelExecutorRequested(&opts, gpt_config) and
-        backend_kind == .metal and
-        !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config) and
-        config.draft_model == null and
-        !config.speculation_requested and
-        opts.video_path == null and opts.image_count == 0 and
-        opts.audio_count == 0;
     config.planned_speculation = generation.plannedSpeculationRequested(switch (backend_kind) {
         .cuda => .cuda,
         .metal => .metal,
@@ -919,7 +893,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // same prompt without one.
     const planned_rounds_ring = backend_kind == .metal and generation.plannedRoundsRequested(config);
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route or live_whole_model_route or planned_rounds_ring)
+        if (planned_rounds_ring)
             .metal_whole_model
         else if (backend_kind == .cuda)
             .cuda_device
@@ -1018,78 +992,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         media_amounts,
     );
     defer generation_resources.release();
-
-    // The live executor is an alternate implementation of this admitted
-    // route, not an admission bypass. Reuse the effective KV dtype, capacity
-    // policy, scheduler lease, and selected prefill geometry above.
-    debugGenerateSetup("live whole-model executor probe begin", .{});
-    const live_whole_model_executed = tryRunLiveWholeModelExecutorGenerate(
-        allocator,
-        io,
-        &opts,
-        model,
-        gpt_config,
-        tokenizer,
-        config,
-        kv_dtype,
-        kv_capacity_policy,
-        prompt_encoded.ids[0..countPromptTokens(prompt_encoded.attention_mask)],
-        prompt_tokens,
-        started_at,
-        loaded_model_at,
-        encoded_prompt_at,
-    ) catch |err| {
-        print("error: live whole-model generate failed for {s} with backend {s}: {s}\n", .{
-            opts.model_dir,
-            @tagName(opts.backend),
-            @errorName(err),
-        });
-        return err;
-    };
-    if (live_whole_model_executed) {
-        debugGenerateSetup("live whole-model executor handled request", .{});
-        return;
-    }
-    debugGenerateSetup("live whole-model executor skipped", .{});
-
-    // A requested live route can decline when the installed executor lacks an
-    // operation. Re-admit the actual fallback route before it allocates a cache;
-    // a split-ring estimate must never leak into a full-history execution.
-    const fallback_kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route or planned_rounds_ring) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else generation.generationPagedKvRoute(backend_kind),
-        gpt_config,
-        config,
-        kv_dtype,
-    );
-    if (fallback_kv_capacity_policy != kv_capacity_policy) {
-        generation_resources.release();
-        budget_components[0].kv_capacity_policy = fallback_kv_capacity_policy;
-        run_budget = preparation_budget;
-        config.prefill_chunk_size = runtime.tier.memory.reserveGptGenerationAtLargestChunk(
-            &run_budget,
-            budget_components[0..budget_component_count],
-            prompt_tokens,
-            budget_max_tokens,
-            admission_prefill_ceiling,
-        ) catch |err| {
-            if (err == error.MemoryBudgetExceeded) {
-                printBudgetExceeded(model.session, &run_budget);
-            }
-            return err;
-        };
-        generation_resources = try acquireCliGenerationResources(
-            &model_manager,
-            model.session,
-            if (draft_model) |draft| draft.session else null,
-            budget_components[0..budget_component_count],
-            budget_limits,
-            prompt_tokens,
-            budget_max_tokens,
-            &config.prefill_chunk_size,
-            &run_budget,
-            media_amounts,
-        );
-    }
 
     if (!graph_mode) {
         graph_mod.executor_stats.printBypass("inference.generate", "native_generation_direct_decoder_runtime");
@@ -1487,9 +1389,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 
     printGenerationResult(opts, &result);
     if (opts.print_timing) {
-        if (build_options.enable_metal and explicit_partition_backend == .metal and compiled_attachment_target == .whole_model) {
-            printLiveWholeModelExecutorDetails(graph_cache.getSessionCompiledModelRuntime(.metal, .whole_model));
-        }
         print(
             "timing_ms: load_model={d} prompt_prep={d} scheduler={d} backend_setup={d} decode_setup={d} generate={d} total={d}\n",
             .{
@@ -4319,7 +4218,6 @@ fn writeJsonTiming(
     draft_cuda_generate_stats_opt: ?session_factory.CudaRuntimeStats,
 ) !void {
     const inner_timing = result.timing_ms orelse generation.GenerationTimingMs{};
-    const runtime_stats = graph_mod.metal_executor.getTimingStats();
     const decoder_debug_stats = generation.getDecoderRuntimeDebugStats();
     const decode_ms = if (inner_timing.decode != 0) inner_timing.decode else generate_ms;
     const speculative_json = if (result.speculative) |stats| blk: {
@@ -5756,26 +5654,6 @@ fn writeJsonTiming(
         try allocator.dupe(u8, "null");
     defer allocator.free(draft_cuda_generate_json);
 
-    const runtime_json = try std.fmt.allocPrint(
-        allocator,
-        \\{{
-        \\"decode_greedy_calls":{d},
-        \\"decode_greedy_device_token_handoff_attempts":{d},
-        \\"decode_greedy_device_token_handoff_hits":{d},
-        \\"decode_greedy_device_token_handoff_fallbacks":{d},
-        \\"decode_greedy_device_token_seeds":{d}
-        \\}}
-    ,
-        .{
-            runtime_stats.decode_greedy_calls,
-            runtime_stats.decode_greedy_device_token_handoff_attempts,
-            runtime_stats.decode_greedy_device_token_handoff_hits,
-            runtime_stats.decode_greedy_device_token_handoff_fallbacks,
-            runtime_stats.decode_greedy_device_token_seeds,
-        },
-    );
-    defer allocator.free(runtime_json);
-
     const generation_decoder_runtime_json = try std.fmt.allocPrint(
         allocator,
         \\{{
@@ -5836,7 +5714,6 @@ fn writeJsonTiming(
         \\"first_delta_inner":{f},
         \\"total_inner":{d}
         \\}},
-        \\"runtime":{s},
         \\"generation_decoder_runtime":{s},
         \\"speculative":{s},
         \\"metal":{s},
@@ -5870,7 +5747,6 @@ fn writeJsonTiming(
             inner_timing.text_decode,
             std.json.fmt(inner_timing.first_delta, .{}),
             inner_timing.total,
-            runtime_json,
             generation_decoder_runtime_json,
             speculative_json,
             metal_json,
@@ -6191,68 +6067,9 @@ fn detailedGpuTimingEnabled() bool {
     return envFlagEnabled("ANTFLY_DEBUG_METAL_TIMING") or envFlagEnabled("ANTFLY_DEBUG_GPT_STATS");
 }
 
-fn metalExecutorReuseProbeEnabled() bool {
-    return envFlagEnabled("ANTFLY_METAL_EXECUTOR_REUSE_PROBE");
-}
-
-fn gemmaPrefillPrewarmEnabled() bool {
-    if (envFlagEnabled("ANTFLY_METAL_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    return envFlagEnabled("ANTFLY_METAL_ENABLE_GEMMA_PREFILL_PREWARM");
-}
-
-fn prefillGreedyTokenEnabled() bool {
-    return !envFlagEnabled("ANTFLY_METAL_DISABLE_PREFILL_GREEDY_TOKEN");
-}
-
-fn runtimeTokenDecodeEnabled() bool {
-    return !envFlagEnabled("ANTFLY_METAL_DISABLE_RUNTIME_TOKEN_DECODE");
-}
-
-fn forcePrefillHostLogits() bool {
-    return envFlagEnabled("ANTFLY_METAL_FORCE_PREFILL_HOST_LOGITS");
-}
-
-fn traceGenerateTopLogitsEnabled() bool {
-    return envFlagEnabled("ANTFLY_METAL_TRACE_GENERATE_TOP_LOGITS");
-}
-
 fn dumpGenerateLogitsPath() ?[]const u8 {
     const path = platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") orelse return null;
     return if (path.len == 0) null else path;
-}
-
-fn parseTeacherForceTokenIdsValue(allocator: std.mem.Allocator, raw: []const u8) ![]i32 {
-    var ids = std.ArrayListUnmanaged(i32).empty;
-    errdefer ids.deinit(allocator);
-    var tokens = std.mem.tokenizeAny(u8, raw, ", \t\r\n");
-    while (tokens.next()) |token| {
-        const id = std.fmt.parseInt(i32, token, 10) catch return error.InvalidTeacherForceTokenIds;
-        try ids.append(allocator, id);
-    }
-    if (ids.items.len == 0) return error.InvalidTeacherForceTokenIds;
-    return ids.toOwnedSlice(allocator);
-}
-
-fn teacherForceTokenIds(allocator: std.mem.Allocator) !?[]i32 {
-    const raw = platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") orelse return null;
-    return try parseTeacherForceTokenIdsValue(allocator, raw);
-}
-
-fn diagnosticGenerateTokenLimit(
-    configured_max_tokens: usize,
-    teacher_force_token_ids: ?[]const i32,
-    dump_logits_path: ?[]const u8,
-) !usize {
-    const ids = teacher_force_token_ids orelse return configured_max_tokens;
-    // Teacher forcing changes model output, so require the paired raw-logit
-    // evidence path instead of allowing a stray environment variable to alter
-    // an ordinary CLI or server request silently.
-    if (dump_logits_path == null) return error.TeacherForceRequiresLogitDump;
-    // Never truncate a requested teacher sequence: a partial quality record can
-    // otherwise look complete while comparing fewer tokens than the fixture.
-    if (configured_max_tokens == 0 or ids.len > configured_max_tokens)
-        return error.TeacherForceTokenCountExceedsMaxTokens;
-    return ids.len;
 }
 
 /// Write the exact host logits produced by the live generation runtime. The
@@ -6275,35 +6092,6 @@ fn dumpGenerateLogits(
         "generate_logits_dump step={d} label={s} count={d} bytes={d} format=f32-native path={s}\n",
         .{ step, label, logits.len, bytes.len, path },
     );
-}
-
-fn traceGenerateTopLogits(label: []const u8, step: usize, logits: []const f32) void {
-    if (!traceGenerateTopLogitsEnabled()) return;
-    var top_ids = @as([20]usize, @splat(0));
-    var top_vals = @as([20]f32, @splat(-std.math.inf(f32)));
-    for (logits, 0..) |logit, idx| {
-        var insert_at: ?usize = null;
-        for (top_vals, 0..) |current, slot| {
-            if (logit > current) {
-                insert_at = slot;
-                break;
-            }
-        }
-        if (insert_at) |slot| {
-            var i: usize = top_vals.len - 1;
-            while (i > slot) : (i -= 1) {
-                top_vals[i] = top_vals[i - 1];
-                top_ids[i] = top_ids[i - 1];
-            }
-            top_vals[slot] = logit;
-            top_ids[slot] = idx;
-        }
-    }
-    std.debug.print("generate_top_logits step={d} label={s}:", .{ step, label });
-    for (top_ids, top_vals) |id, value| {
-        std.debug.print(" {d}:{d:.6}", .{ id, value });
-    }
-    std.debug.print("\n", .{});
 }
 
 fn generationKvBackendKind(backend: backends.BackendType) ?runtime.kv.pool.BackendKind {
@@ -6342,732 +6130,6 @@ fn prewarmCudaGemmaPrefillResidency(
 
     const lm_head = try gpt_arch.getLmHeadWeight(cb, gpt_config);
     defer cb.free(lm_head);
-    return true;
-}
-
-fn printLiveWholeModelExecutorDetails(runtime_opt: ?*const graph_mod.model_runtime.ModelRuntime) void {
-    if (runtime_opt) |runtime_model| {
-        runtime_model.printDebugTiming();
-    }
-}
-
-fn isPureGreedyConfig(config: generation.GenerationConfig) bool {
-    return config.temperature <= 0 and
-        config.repetition_penalty == 1.0 and
-        config.frequency_penalty == 0 and
-        config.presence_penalty == 0;
-}
-
-fn liveWholeModelDeclineError(err: anyerror) bool {
-    return switch (err) {
-        error.UnsupportedOperation,
-        error.UnsupportedTensorType,
-        error.UnsupportedShape,
-        error.UnsupportedPrimitiveOp,
-        error.UnsupportedBackend,
-        error.UnsupportedCompileBackend,
-        => true,
-        else => false,
-    };
-}
-
-/// The live executor serves a Metal text request of a model it is tuned for
-/// (`metal_executor.servesConfig`); an explicit compiled whole-model mode,
-/// a pipeline stage or `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1`
-/// keeps a request off it.
-fn liveWholeModelExecutorRequested(
-    opts: *const Options,
-    gpt_config: gpt_mod.Config,
-) bool {
-    if (!graph_mod.metal_executor.servesConfig(gpt_config)) return false;
-    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
-    if (opts.mode != null and opts.mode.? == .compiled and opts.compiled_target != null and opts.compiled_target.? == .whole_model) return false;
-    return opts.backend == .metal;
-}
-
-fn liveWholeModelFirstGreedyToken(
-    output: *graph_mod.model_runtime.ModelOutput,
-    allocator: std.mem.Allocator,
-    config: *const gpt_mod.Config,
-) !i32 {
-    return @intCast(try output.greedyTokenSuppress(allocator, config.vocab_size, config.suppressTokenIds()));
-}
-
-fn liveWholeModelShouldStopOnEos(gpt_config: gpt_mod.Config, ignore_eos: bool, token_id: i32) bool {
-    return !ignore_eos and token_id >= 0 and gpt_config.isEosToken(@intCast(token_id));
-}
-
-fn liveWholeModelPrefillChunkSize(config: generation.GenerationConfig, prompt_tokens: usize) usize {
-    const admitted = if (config.prefill_chunk_size > 0)
-        config.prefill_chunk_size
-    else
-        runtime.tier.memory.generation_default_prefill_chunk_tokens;
-    return @max(@min(admitted, prompt_tokens), 1);
-}
-
-fn runLiveWholeModelExecutorReuseProbe(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    model: *model_manager_mod.LoadedModel,
-    gpt_config: @import("models/gpt.zig").Config,
-    prompt_ids: []const i64,
-    prefill_chunk_size: usize,
-    kv_dtype: runtime.kv.pool.KvDType,
-) !void {
-    if (!model.session.backend().usesGpuHostedSession()) return;
-
-    gpt_arch.resetDebugTimingStats();
-
-    const started_at = std.Io.Timestamp.now(io, .awake);
-    var executor = (try model.wholeModelExecutor(allocator, kv_dtype)) orelse return;
-    defer executor.deinit();
-    var runtime_model = try executor.createRuntime(allocator);
-    defer runtime_model.deinit();
-    runtime_model.resetDebugTimingStats();
-    const created_runtime_at = std.Io.Timestamp.now(io, .awake);
-
-    var processed: usize = 0;
-    var output_accum: ?graph_mod.model_runtime.ModelOutput = null;
-    errdefer if (output_accum) |*owned| owned.deinit(allocator);
-    const allow_swa_ring = generation.generationKvCapacityPolicyForRoute(
-        .metal_whole_model,
-        gpt_config,
-        .{},
-        kv_dtype,
-    ) == .split_swa_ring;
-    while (processed < prompt_ids.len) {
-        const chunk_end = @min(prompt_ids.len, processed + @max(prefill_chunk_size, 1));
-        if (output_accum) |*owned| owned.deinit(allocator);
-        output_accum = null;
-        output_accum = try runtime_model.prefill(allocator, .{
-            .input_ids = prompt_ids[processed..chunk_end],
-            .seq_len = chunk_end,
-            .query_seq_len = chunk_end - processed,
-            .attention_mode = .paged_prefill,
-            .max_inflight_tokens = if (allow_swa_ring) runtime.tier.memory.generationMaxInflightTokens(prefill_chunk_size) else 0,
-            .allow_swa_ring = allow_swa_ring,
-            .kv_only = chunk_end < prompt_ids.len,
-            .force_host_logits = forcePrefillHostLogits(),
-            .prefer_greedy_token = prefillGreedyTokenEnabled() and chunk_end == prompt_ids.len,
-        });
-        processed = chunk_end;
-    }
-    const finished_prefill_at = std.Io.Timestamp.now(io, .awake);
-    var first_token_at = finished_prefill_at;
-    if (runtime_model.capabilities().supports_greedy_decode) {
-        _ = try liveWholeModelFirstGreedyToken(&output_accum.?, allocator, &gpt_config);
-        first_token_at = std.Io.Timestamp.now(io, .awake);
-    }
-    if (output_accum) |*owned| owned.deinit(allocator);
-    const finished_at = first_token_at;
-
-    print(
-        "metal_executor_reuse_ms: backend_setup={d} prefill={d} first_token={d} total={d}\n",
-        .{
-            durationMillis(started_at, created_runtime_at),
-            durationMillis(created_runtime_at, finished_prefill_at),
-            durationMillis(finished_prefill_at, first_token_at),
-            durationMillis(started_at, finished_at),
-        },
-    );
-    print(
-        "metal_executor_reuse_first_token_ms: service={d} prefill={d} sample={d}\n",
-        .{
-            durationMillis(created_runtime_at, first_token_at),
-            durationMillis(created_runtime_at, finished_prefill_at),
-            durationMillis(finished_prefill_at, first_token_at),
-        },
-    );
-    printLiveWholeModelExecutorDetails(&runtime_model);
-}
-
-fn tryRunLiveWholeModelExecutorGenerate(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    opts: *const Options,
-    model: *model_manager_mod.LoadedModel,
-    gpt_config: @import("models/gpt.zig").Config,
-    tokenizer: tokenizer_mod.Tokenizer,
-    config: generation.GenerationConfig,
-    kv_dtype: runtime.kv.pool.KvDType,
-    kv_capacity_policy: runtime.tier.memory.GenerationKvCapacityPolicy,
-    prompt_token_ids: []const i32,
-    prompt_tokens: usize,
-    started_at: std.Io.Timestamp,
-    loaded_model_at: std.Io.Timestamp,
-    encoded_prompt_at: std.Io.Timestamp,
-) !bool {
-    if (!liveWholeModelExecutorRequested(opts, gpt_config)) return false;
-    // Formatted streaming uses the generation pipeline's public-channel projection.
-    if (opts.stream and !opts.raw_prompt) return false;
-    if (generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) return false;
-    if (config.draft_model != null or config.speculation_requested) return false;
-    if (opts.image_count > 0 or opts.audio_count > 0 or opts.video_path != null) return false;
-
-    gpt_arch.resetDebugTimingStats();
-
-    var executor = (model.wholeModelExecutor(allocator, kv_dtype) catch |err| {
-        debugGenerateSetup("live whole-model executor unavailable err={s}", .{@errorName(err)});
-        if (liveWholeModelDeclineError(err)) return false;
-        return err;
-    }) orelse return false;
-    defer executor.deinit();
-
-    var runtime_model = executor.createRuntime(allocator) catch |err| {
-        debugGenerateSetup("live whole-model runtime unavailable err={s}", .{@errorName(err)});
-        if (liveWholeModelDeclineError(err)) return false;
-        return err;
-    };
-    defer runtime_model.deinit();
-    if ((opts.print_timing or opts.json_timing_path != null) and model.session.backend().usesGpuHostedSession()) {
-        runtime_model.resetDebugTimingStats();
-    }
-    const created_runtime_at = std.Io.Timestamp.now(io, .awake);
-
-    const prompt_ids = try allocator.alloc(i64, prompt_tokens);
-    defer allocator.free(prompt_ids);
-    for (prompt_token_ids, 0..) |token_id, idx| prompt_ids[idx] = token_id;
-    if (prompt_ids.len == 0) return error.EmptyPrompt;
-    // Prewarming and execution must use the same admitted row geometry.
-    // Passing the complete long-context prompt to prepare() would preplan and
-    // reserve full-prompt Metal scratch before chunked execution begins.
-    const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
-    const prefill_chunk_size = admitted_chunk;
-
-    var warmed_runtime_at = created_runtime_at;
-    var runtime_prewarm_ms: u64 = 0;
-    if (build_options.enable_metal and
-        gpt_config.family == .gemma and
-        model.session.backend().usesGpuHostedSession() and
-        gemmaPrefillPrewarmEnabled())
-    {
-        const prewarm_started_at = std.Io.Timestamp.now(io, .awake);
-        const prewarm_ok = runtime_model.prepare(allocator, .{
-            .kv_tokens_hint = prefill_chunk_size,
-        }) catch |err| blk: {
-            std.log.warn("Gemma4 Metal runtime prewarm failed for {s}: {s}", .{ opts.model_dir, @errorName(err) });
-            break :blk false;
-        };
-        warmed_runtime_at = std.Io.Timestamp.now(io, .awake);
-        runtime_prewarm_ms = durationMillis(prewarm_started_at, warmed_runtime_at);
-        if (!prewarm_ok) {
-            std.log.warn("Gemma4 Metal runtime prewarm declined for {s}", .{opts.model_dir});
-        }
-        if (opts.print_timing or opts.json_timing_path != null) {
-            runtime_model.resetDebugTimingStats();
-        }
-    }
-    const runtime_caps = runtime_model.capabilities();
-
-    var all_token_ids = std.ArrayListUnmanaged(i64).empty;
-    defer all_token_ids.deinit(allocator);
-    try all_token_ids.appendSlice(allocator, prompt_ids);
-
-    var generated_token_ids = std.ArrayListUnmanaged(i32).empty;
-    defer generated_token_ids.deinit(allocator);
-
-    var finish_reason: []const u8 = "length";
-    const configured_max_tokens: usize = if (opts.max_tokens > 0) @intCast(opts.max_tokens) else 0;
-    const dump_generate_logits_path = dumpGenerateLogitsPath();
-    const teacher_force_token_ids = try teacherForceTokenIds(allocator);
-    defer if (teacher_force_token_ids) |ids| allocator.free(ids);
-    if (teacher_force_token_ids) |ids| {
-        for (ids) |id| {
-            if (id < 0 or @as(usize, @intCast(id)) >= gpt_config.vocab_size) return error.InvalidTeacherForceTokenIds;
-        }
-    }
-    const max_tokens = try diagnosticGenerateTokenLimit(
-        configured_max_tokens,
-        teacher_force_token_ids,
-        dump_generate_logits_path,
-    );
-    const sampling_config: graph_mod.model_runtime.SamplingConfig = .{
-        .temperature = config.temperature,
-        .top_p = config.top_p,
-        .top_k = config.top_k,
-        .min_p = config.min_p,
-        .repetition_penalty = config.repetition_penalty,
-        .frequency_penalty = config.frequency_penalty,
-        .presence_penalty = config.presence_penalty,
-    };
-    // A raw-logit evidence run must consume the same ModelOutput tensors as
-    // sampling instead of the device-only greedy/sample shortcut.
-    const diagnostic_host_logits = dump_generate_logits_path != null or teacher_force_token_ids != null;
-    if (dump_generate_logits_path != null) {
-        std.debug.print("generate_logits_suppress_token_ids:", .{});
-        for (gpt_config.suppressTokenIds()) |token_id| std.debug.print(" {d}", .{token_id});
-        std.debug.print("\n", .{});
-    }
-    const use_runtime_token_decode = runtimeTokenDecodeEnabled() and !diagnostic_host_logits;
-    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config) and !traceGenerateTopLogitsEnabled();
-    const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
-    const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
-    const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
-    const graph_stats_before_generate = graph_mod.executor_stats.snapshot();
-    debugGenerateSetup("live prefill prompt_token_count={d}", .{prompt_ids.len});
-    const prefill_started_at = std.Io.Timestamp.now(io, .awake);
-    var output = blk: {
-        var processed: usize = 0;
-        var output_accum: ?graph_mod.model_runtime.ModelOutput = null;
-        errdefer if (output_accum) |*owned| owned.deinit(allocator);
-
-        while (processed < prompt_ids.len) {
-            const chunk_end = @min(prompt_ids.len, processed + prefill_chunk_size);
-            if (output_accum) |*owned| owned.deinit(allocator);
-            output_accum = null;
-            output_accum = runtime_model.prefill(allocator, .{
-                .input_ids = prompt_ids[processed..chunk_end],
-                .seq_len = chunk_end,
-                .query_seq_len = chunk_end - processed,
-                .attention_mode = .paged_prefill,
-                .max_inflight_tokens = if (allow_swa_ring) runtime.tier.memory.generationMaxInflightTokens(prefill_chunk_size) else 0,
-                .allow_swa_ring = allow_swa_ring,
-                .kv_only = chunk_end < prompt_ids.len,
-                .force_host_logits = forcePrefillHostLogits(),
-                .prefer_greedy_token = prefer_prefill_greedy_token and chunk_end == prompt_ids.len,
-            }) catch |err| {
-                debugGenerateSetup("live whole-model prefill unavailable err={s}", .{@errorName(err)});
-                if (liveWholeModelDeclineError(err)) return false;
-                return err;
-            };
-            processed = chunk_end;
-        }
-        break :blk output_accum.?;
-    };
-    const finished_prefill_at = std.Io.Timestamp.now(io, .awake);
-    defer output.deinit(allocator);
-
-    var streamed_bytes: usize = 0;
-    var generated: usize = 0;
-    var first_token_at: ?std.Io.Timestamp = null;
-    while (generated < max_tokens) {
-        const sampled_token_i32: i32 = if (use_greedy_decode) blk: {
-            if (generated == 0) break :blk try liveWholeModelFirstGreedyToken(&output, allocator, &gpt_config);
-            const greedy = try runtime_model.decodeGreedy(allocator, .{
-                .token_id = all_token_ids.items[all_token_ids.items.len - 1],
-                .position = all_token_ids.items.len - 1,
-                .attention_mode = .paged_decode,
-                .continuation = .{ .remaining_tokens = max_tokens - generated },
-            });
-            break :blk @intCast(greedy.token_id);
-        } else if (generated != 0 and use_sample_decode) blk: {
-            const sampled = try runtime_model.decodeSample(allocator, .{
-                .decode = .{
-                    .token_id = all_token_ids.items[all_token_ids.items.len - 1],
-                    .position = all_token_ids.items.len - 1,
-                    .attention_mode = .paged_decode,
-                    .continuation = .{ .remaining_tokens = max_tokens - generated },
-                },
-                .sampling = sampling_config,
-                .token_history = all_token_ids.items,
-            });
-            break :blk @intCast(sampled.token_id);
-        } else blk: {
-            const output_logits = try output.takeHostLogits(allocator);
-            defer allocator.free(output_logits);
-            const stage = if (generated == 0) "prefill" else "decode";
-            traceGenerateTopLogits(stage, generated, output_logits);
-            try dumpGenerateLogits(allocator, io, dump_generate_logits_path, stage, generated, output_logits);
-            break :blk @intCast(try graph_mod.model_runtime.sampleTokenFromLogitsSuppressInPlace(
-                allocator,
-                output_logits,
-                sampling_config,
-                all_token_ids.items,
-                gpt_config.suppressTokenIds(),
-            ));
-        };
-        const next_token_i32 = if (teacher_force_token_ids) |ids| ids[generated] else sampled_token_i32;
-        const next_token_i64: i64 = next_token_i32;
-        if (liveWholeModelShouldStopOnEos(gpt_config, config.ignore_eos, next_token_i32)) {
-            finish_reason = "stop";
-            break;
-        }
-        try generated_token_ids.append(allocator, next_token_i32);
-        try all_token_ids.append(allocator, next_token_i64);
-        generated += 1;
-        if (generated == 1) first_token_at = std.Io.Timestamp.now(io, .awake);
-        if (opts.stream) {
-            const decoded = try tokenizer.decode(allocator, generated_token_ids.items);
-            defer allocator.free(decoded);
-            // Byte-fallback tokens can complete a UTF-8 character on the next
-            // step. Keep the undecided suffix until the tokenizer resolves it.
-            const end = stableRawStreamEnd(decoded, streamed_bytes);
-            if (end > streamed_bytes) {
-                try std.Io.File.stdout().writeStreamingAll(io, decoded[streamed_bytes..end]);
-                streamed_bytes = end;
-            }
-        }
-
-        if (liveWholeModelShouldStopOnEos(gpt_config, config.ignore_eos, next_token_i32)) {
-            finish_reason = "stop";
-            break;
-        }
-        if (generated >= max_tokens) break;
-        if (use_greedy_decode or use_sample_decode) continue;
-
-        const next_output = try runtime_model.decode(allocator, .{
-            .token_id = next_token_i64,
-            .position = all_token_ids.items.len - 1,
-            .attention_mode = .paged_decode,
-        });
-        output.deinit(allocator);
-        output = next_output;
-    }
-
-    const result_token_ids = try allocator.dupe(i32, generated_token_ids.items);
-    defer allocator.free(result_token_ids);
-    const result_text = if (result_token_ids.len > 0)
-        try tokenizer.decode(allocator, result_token_ids)
-    else
-        try allocator.dupe(u8, "");
-    defer allocator.free(result_text);
-
-    const finished_generate_at = std.Io.Timestamp.now(io, .awake);
-    const graph_generate_stats = graph_mod.executor_stats.delta(graph_mod.executor_stats.snapshot(), graph_stats_before_generate);
-    const load_model_ms = durationMillis(started_at, loaded_model_at);
-    const prompt_prep_ms = durationMillis(loaded_model_at, encoded_prompt_at);
-    const backend_setup_ms = durationMillis(encoded_prompt_at, created_runtime_at);
-    const generate_ms = durationMillis(warmed_runtime_at, finished_generate_at);
-    const total_ms = durationMillis(started_at, finished_generate_at);
-    const decode_ms = durationMillis(finished_prefill_at, finished_generate_at);
-    const first_token_value_at = first_token_at orelse finished_generate_at;
-    if (opts.stream) {
-        try std.Io.File.stdout().writeStreamingAll(io, result_text[@min(streamed_bytes, result_text.len)..]);
-        try std.Io.File.stdout().writeStreamingAll(io, "\n");
-    } else {
-        print("{s}\n", .{result_text});
-    }
-    if (opts.print_token_ids) {
-        print("token_ids:", .{});
-        for (result_token_ids) |id| print(" {d}", .{id});
-        print("\n", .{});
-    }
-    if (opts.print_finish_reason or opts.print_token_count) {
-        if (opts.print_finish_reason and opts.print_token_count) {
-            print("finish_reason={s} tokens={d}\n", .{ finish_reason, result_token_ids.len });
-        } else if (opts.print_finish_reason) {
-            print("finish_reason={s}\n", .{finish_reason});
-        } else {
-            print("tokens={d}\n", .{result_token_ids.len});
-        }
-    }
-    if (opts.print_timing) {
-        print(
-            "timing_ms: load_model={d} prompt_prep={d} scheduler=0 backend_setup={d} runtime_prewarm={d} decode_setup=0 generate={d} total={d}\n",
-            .{
-                load_model_ms,
-                prompt_prep_ms,
-                backend_setup_ms,
-                runtime_prewarm_ms,
-                generate_ms,
-                total_ms,
-            },
-        );
-        print(
-            "first_token_ms: request={d} service={d} prefill={d} sample={d}\n",
-            .{
-                durationMillis(started_at, first_token_value_at),
-                durationMillis(warmed_runtime_at, first_token_value_at),
-                durationMillis(prefill_started_at, finished_prefill_at),
-                durationMillis(finished_prefill_at, first_token_value_at),
-            },
-        );
-        print("decode_tok_per_s={d:.3}\n", .{tokensPerSecond(result_token_ids.len, decode_ms)});
-        if (model.session.backend().usesGpuHostedSession()) {
-            printLiveWholeModelExecutorDetails(&runtime_model);
-            if (metalExecutorReuseProbeEnabled()) {
-                try runLiveWholeModelExecutorReuseProbe(
-                    allocator,
-                    io,
-                    model,
-                    gpt_config,
-                    prompt_ids,
-                    prefill_chunk_size,
-                    kv_dtype,
-                );
-            }
-        }
-        if (build_options.enable_metal and opts.backend == .metal) {
-            const metal_snapshot = runtime_model.debugTimingStats().backend;
-            const gated_stats = decoder_gated_runtime.getTimingStats();
-            print(
-                "metal_direct_paths: gated_direct_ok={d} gated_direct_fail={d} gated_direct_fail_replace={d} gated_direct_fail_attn={d} gated_direct_fail_prefix={d} gated_direct_fail_ffn={d} dense_fast_attempts={d} gated_fast_attempts={d}\n",
-                .{
-                    metal_snapshot.provider.compressed_block_gated_direct_successes,
-                    metal_snapshot.provider.compressed_block_gated_direct_runtime_failures,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_replace_span,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_attention_span,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_attention_prefix,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_gated_ffn,
-                    metal_snapshot.quant.dense_block_fast_attempts,
-                    metal_snapshot.quant.gated_block_fast_attempts,
-                },
-            );
-            printMetalQuantDispatchSummary(
-                metal_snapshot,
-                metalStatsWithRuntimePlanCounters(graph_generate_stats, metal_snapshot.provider),
-            );
-            print(
-                "metal_gated_quantized_block: calls={d} quantized_branch={d} attn_calls={d} attn_nulls={d} attn_prefill_nulls={d} attn_decode_nulls={d} norm_nulls={d} f32_kv_calls={d} f32_kv_ok={d} f32_kv_nulls={d} f32_quant_direct_ok={d} f32_quant_direct_fail={d} compressed_f32_reroutes={d} active_bootstrap_misses={d}\n",
-                .{
-                    metal_snapshot.provider.compressed_block_gated_calls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_branch_calls,
-                    metal_snapshot.provider.compressed_block_quantized_attention_calls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_attention_nulls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_attention_prefill_nulls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_attention_decode_nulls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_norm_nulls,
-                    metal_snapshot.provider.f32_kv_gated_block_calls,
-                    metal_snapshot.provider.f32_kv_gated_block_successes,
-                    metal_snapshot.provider.f32_kv_gated_block_nulls,
-                    metal_snapshot.provider.f32_kv_quant_direct_block_successes,
-                    metal_snapshot.provider.f32_kv_quant_direct_block_failures,
-                    metal_snapshot.provider.compressed_block_active_frame_f32_reroutes,
-                    metal_snapshot.provider.compressed_block_active_frame_bootstrap_misses,
-                },
-            );
-            print(
-                "metal_decoder_frame: begins={d} submits={d} wait_ms={d} gpu_ms={d} last_compute_encoders={d} last_blit_encoders={d} total_compute_encoders={d} total_blit_encoders={d}\n",
-                .{
-                    metal_snapshot.provider.decoder_runtime_frame_begins,
-                    metal_snapshot.provider.decoder_runtime_frame_submits,
-                    @divTrunc(metal_snapshot.provider.decoder_runtime_frame_wait_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.decoder_runtime_frame_gpu_nanos, std.time.ns_per_ms),
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_encoder_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_encoder_count,
-                    metal_snapshot.provider.metal_runtime_compute_encoder_count,
-                    metal_snapshot.provider.metal_runtime_blit_encoder_count,
-                },
-            );
-            printMetalStageTiming(metal_snapshot.provider);
-            print(
-                "metal_decoder_frame_blits: upload={d} copy={d} slice={d} attention_span={d} ffn_copy={d} embedding={d} other={d}\n",
-                .{
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_buffer_upload_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_buffer_copy_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_buffer_slice_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_attention_span_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_ffn_copy_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_embedding_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_other_count,
-                },
-            );
-            print(
-                "metal_decoder_frame_compute_sources: quant_linear={d} quant_qkv={d} quant_pair_act={d} attention={d} rms_norm={d} head_rope={d} ffn={d} ple={d} tail={d} embedding={d} dense_linear={d} layer={d} other={d}\n",
-                .{
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_quant_linear_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_quant_qkv_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_quant_pair_act_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_attention_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_rms_norm_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_head_rope_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_ffn_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_ple_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_tail_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_embedding_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_dense_linear_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_layer_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_other_count,
-                },
-            );
-            print(
-                "metal_decoder_frame_compute_regions: attention={d} attention_project={d} ffn_norm={d} ffn={d} ple={d} tail={d} embedding={d} layer={d} other={d}\n",
-                .{
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_attention_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_attention_project_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_ffn_norm_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_ffn_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_ple_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_tail_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_embedding_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_layer_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_other_count,
-                },
-            );
-            print(
-                "metal_active_decode_kernels: attention_f32={d} quant_linear={d} quant_attn_linear={d} quant_ffn_down={d} quant_ple={d} quant_gate_up_pair={d} rms_norm={d} rms_norm_add={d} layer_norm={d} add={d} head_norm_rope_fused={d} blit={d}\n",
-                .{
-                    metal_snapshot.provider.active_decode_attention_f32_kernels,
-                    metal_snapshot.provider.active_decode_quant_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_attention_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_ffn_down_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_ple_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_gate_up_pair_kernels,
-                    metal_snapshot.provider.active_decode_rms_norm_kernels,
-                    metal_snapshot.provider.active_decode_rms_norm_add_kernels,
-                    metal_snapshot.provider.active_decode_layer_norm_kernels,
-                    metal_snapshot.provider.active_decode_add_kernels,
-                    metal_snapshot.provider.active_decode_head_norm_rope_fused_kernels,
-                    metal_snapshot.provider.active_decode_blit_copies,
-                },
-            );
-            print(
-                "metal_active_decode_ops: layers={d} layer_input_direct={d}/{d} attn_norm={d} q_linear={d} qkv={d} head_norm={d} rope={d} head_norm_rope_fused={d} ple={d} final_fused_argmax={d} final_split_argmax={d}\n",
-                .{
-                    metal_snapshot.provider.active_decode_layers,
-                    metal_snapshot.provider.active_decode_layer_input_direct_hits,
-                    metal_snapshot.provider.active_decode_layer_input_direct_attempts,
-                    metal_snapshot.provider.active_decode_attn_norm_ops,
-                    metal_snapshot.provider.active_decode_q_linear_ops,
-                    metal_snapshot.provider.active_decode_qkv_ops,
-                    metal_snapshot.provider.active_decode_head_norm_ops,
-                    metal_snapshot.provider.active_decode_rope_ops,
-                    metal_snapshot.provider.active_decode_head_norm_rope_fused_ops,
-                    metal_snapshot.provider.active_decode_ple_ops,
-                    metal_snapshot.provider.active_decode_final_fused_argmax_ops,
-                    metal_snapshot.provider.active_decode_final_split_argmax_ops,
-                },
-            );
-            print(
-                "metal_frame_fallbacks: decode_attempts={d} decode_success={d} decode_disabled={d} decode_scratch_fail={d} decode_fallback={d} decode_batch={d} decode_initial={d} decode_layer={d} decode_tail={d} prefill_plan={d}/{d} prefill_plan_fail={d} prefill_execute={d}/{d} prefill_execute_fail={d} prefill_missing_ple={d}\n",
-                .{
-                    metal_snapshot.provider.active_decode_frame_attempts,
-                    metal_snapshot.provider.active_decode_frame_successes,
-                    metal_snapshot.provider.active_decode_frame_disabled,
-                    metal_snapshot.provider.active_decode_frame_scratch_failures,
-                    metal_snapshot.provider.active_decode_frame_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_batch_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_initial_tensor_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_layer_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_tail_fallbacks,
-                    metal_snapshot.provider.prefill_frame_plan_successes,
-                    metal_snapshot.provider.prefill_frame_plan_attempts,
-                    metal_snapshot.provider.prefill_frame_plan_failures,
-                    metal_snapshot.provider.prefill_frame_execute_successes,
-                    metal_snapshot.provider.prefill_frame_execute_attempts,
-                    metal_snapshot.provider.prefill_frame_execute_failures,
-                    metal_snapshot.provider.prefill_frame_execute_missing_ple,
-                },
-            );
-            print(
-                "metal_frame_contract: ops={d} scopes={d} barriers={d} windows={d} full_frames={d} layer_contracts={d} tail_contracts={d} local_plan_bypass={d} scope_links={d} layer_runtime={d}/{d} layer_runtime_fail={d} layer_staged_path={d} tail_hits={d} tail_misses={d} no_runtime={d} no_active={d} invalid_contract={d} invalid_shape={d} missing_plan={d} plan_mismatch={d} output_hidden_set={d}\n",
-                .{
-                    metal_snapshot.provider.prefill_frame_contract_ops,
-                    metal_snapshot.provider.prefill_frame_contract_scopes,
-                    metal_snapshot.provider.prefill_frame_contract_barriers,
-                    metal_snapshot.provider.prefill_frame_contract_windows,
-                    metal_snapshot.provider.prefill_frame_contract_full_frames,
-                    metal_snapshot.provider.prefill_frame_executor_layer_contracts,
-                    metal_snapshot.provider.prefill_frame_executor_tail_contracts,
-                    metal_snapshot.provider.prefill_frame_executor_local_plan_bypasses,
-                    metal_snapshot.provider.prefill_frame_executor_scope_links,
-                    metal_snapshot.provider.prefill_frame_executor_layer_runtime_successes,
-                    metal_snapshot.provider.prefill_frame_executor_layer_runtime_calls,
-                    metal_snapshot.provider.prefill_frame_executor_layer_runtime_failures,
-                    metal_snapshot.provider.prefill_frame_executor_layer_staged_paths,
-                    metal_snapshot.provider.prefill_frame_tail_contract_hits,
-                    metal_snapshot.provider.prefill_frame_tail_contract_misses,
-                    metal_snapshot.provider.prefill_frame_execute_no_runtime,
-                    metal_snapshot.provider.prefill_frame_execute_no_active_frame,
-                    metal_snapshot.provider.prefill_frame_execute_invalid_contract,
-                    metal_snapshot.provider.prefill_frame_execute_invalid_shape,
-                    metal_snapshot.provider.prefill_frame_execute_missing_plan,
-                    metal_snapshot.provider.prefill_frame_execute_plan_mismatch,
-                    metal_snapshot.provider.prefill_frame_execute_output_hidden_set,
-                },
-            );
-            print(
-                "metal_quant_block_apply_ms: total={d} replace_span={d} attention_span={d} attention_prefix={d} gated_ffn={d} command_wait={d} gpu={d}\n",
-                .{
-                    @divTrunc(metal_snapshot.provider.compressed_block_apply_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_replace_span_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_attention_span_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_attention_prefix_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_gated_ffn_residual_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_command_wait_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_gpu_nanos, std.time.ns_per_ms),
-                },
-            );
-            print(
-                "metal_gated_quantized_failures: span_update={d} span_attn={d} post_linear_fail={d} ffn_direct_ok={d} ffn_direct_fallback={d} ffn_backend_fallback={d} ffn_runtime_fail={d}\n",
-                .{
-                    metal_snapshot.provider.compressed_attention_residual_update_span_failures,
-                    metal_snapshot.provider.compressed_attention_residual_attention_span_failures,
-                    metal_snapshot.provider.compressed_attention_residual_post_linear_failures,
-                    metal_snapshot.provider.quantized_gated_ffn_direct_successes,
-                    metal_snapshot.provider.quantized_gated_ffn_direct_fallbacks,
-                    metal_snapshot.provider.quantized_gated_ffn_backend_fallbacks,
-                    metal_snapshot.provider.quantized_gated_ffn_runtime_failures,
-                },
-            );
-            print(
-                "metal_gemma_family: qkv_hits={d} qkv_fallbacks={d} attn_hits={d} attn_fallbacks={d} ffn_hits={d} ffn_fallbacks={d}\n",
-                .{
-                    gated_stats.gemma_fused_qkv_hits,
-                    gated_stats.gemma_fused_qkv_fallbacks,
-                    gated_stats.gemma_fused_attn_residual_hits,
-                    gated_stats.gemma_fused_attn_residual_fallbacks,
-                    gated_stats.gemma_fused_ffn_hits,
-                    gated_stats.gemma_fused_ffn_fallbacks,
-                },
-            );
-            print(
-                "metal_gemma_runtime_residency: qkv_hits={d} qkv_fallbacks={d} o_proj_hits={d} o_proj_fallbacks={d} mlp_proj_hits={d} mlp_proj_fallbacks={d} attention_matmul_hits={d} attention_matmul_fallbacks={d} rms_norm_hits={d} rms_norm_fallbacks={d} softmax_hits={d} softmax_fallbacks={d} residual_add_hits={d} residual_add_fallbacks={d} elementwise_mul_hits={d} elementwise_mul_fallbacks={d}\n",
-                .{
-                    gated_stats.gemma_qkv_hits,
-                    gated_stats.gemma_qkv_fallbacks,
-                    gated_stats.gemma_o_proj_hits,
-                    gated_stats.gemma_o_proj_fallbacks,
-                    gated_stats.gemma_mlp_proj_hits,
-                    gated_stats.gemma_mlp_proj_fallbacks,
-                    gated_stats.gemma_attention_matmul_hits,
-                    gated_stats.gemma_attention_matmul_fallbacks,
-                    gated_stats.gemma_rms_norm_hits,
-                    gated_stats.gemma_rms_norm_fallbacks,
-                    gated_stats.gemma_softmax_hits,
-                    gated_stats.gemma_softmax_fallbacks,
-                    gated_stats.gemma_residual_add_hits,
-                    gated_stats.gemma_residual_add_fallbacks,
-                    gated_stats.gemma_elementwise_mul_hits,
-                    gated_stats.gemma_elementwise_mul_fallbacks,
-                },
-            );
-        }
-    }
-    if (opts.json_timing_path) |path| {
-        const live_timing = generation.GenerationTimingMs{
-            .prompt_format = 0,
-            .tokenize = durationMillis(loaded_model_at, encoded_prompt_at),
-            .runtime_prepare = durationMillis(encoded_prompt_at, warmed_runtime_at),
-            .prefill = durationMillis(prefill_started_at, finished_prefill_at),
-            .decode = durationMillis(finished_prefill_at, finished_generate_at),
-            .total = durationMillis(started_at, finished_generate_at),
-        };
-        const live_result = generation.GenerationResult{
-            .text = result_text,
-            .token_ids = result_token_ids,
-            .prompt_tokens = prompt_tokens,
-            .tokens_used = result_token_ids.len,
-            .finish_reason = finish_reason,
-            .timing_ms = live_timing,
-            .allocator = allocator,
-        };
-        const metal_stats: ?ops.BackendDebugTimingSnapshot = if (comptime build_options.enable_metal) blk: {
-            if (model.session.backend() == .metal) break :blk runtime_model.debugTimingStats().backend;
-            break :blk null;
-        } else null;
-        try writeJsonTiming(
-            allocator,
-            io,
-            path,
-            opts.model_dir,
-            @tagName(model.session.backend()),
-            &live_result,
-            durationMillis(started_at, loaded_model_at),
-            durationMillis(loaded_model_at, encoded_prompt_at),
-            0,
-            durationMillis(encoded_prompt_at, created_runtime_at),
-            0,
-            durationMillis(warmed_runtime_at, finished_generate_at),
-            durationMillis(started_at, finished_generate_at),
-            metal_stats,
-            graph_generate_stats,
-            null,
-            null,
-            null,
-            null,
-        );
-    }
     return true;
 }
 
@@ -9944,18 +9006,7 @@ test "server model name strips local models dir prefix" {
     ) == null);
 }
 
-test "an explicit compiled whole-model mode keeps a request off the live executor" {
-    const opts = Options{
-        .model_dir = "/tmp/model",
-        .prompt = "hello",
-        .backend = .metal,
-        .mode = .compiled,
-        .compiled_target = .whole_model,
-    };
-    try std.testing.expect(!liveWholeModelExecutorRequested(&opts, .{ .family = .gemma }));
-}
-
-test "live whole-model route uses the shared KV capacity policy" {
+test "Metal whole-model KV route uses the shared KV capacity policy" {
     const gpt_config = gpt_mod.Config{
         .family = .gemma,
         .num_hidden_layers = 6,
@@ -9979,82 +9030,6 @@ test "live whole-model route uses the shared KV capacity policy" {
         generation.generationKvCapacityPolicyForRoute(.metal_whole_model, gpt_config, .{
             .cache_compaction_ratio = 0.5,
         }, .f16),
-    );
-}
-
-test "live whole-model prewarm stays within admitted prefill geometry" {
-    try std.testing.expectEqual(
-        @as(usize, 128),
-        liveWholeModelPrefillChunkSize(.{ .prefill_chunk_size = 128 }, 65_536),
-    );
-    try std.testing.expectEqual(
-        @as(usize, 64),
-        liveWholeModelPrefillChunkSize(.{ .prefill_chunk_size = 128 }, 64),
-    );
-    try std.testing.expectEqual(
-        runtime.tier.memory.generation_default_prefill_chunk_tokens,
-        liveWholeModelPrefillChunkSize(.{}, 65_536),
-    );
-}
-
-test "live whole-model first greedy token honors configured suppression" {
-    const allocator = std.testing.allocator;
-    var config = gpt_mod.Config{ .vocab_size = 3, .suppress_token_ids_len = 1 };
-    config.suppress_token_ids[0] = 1;
-    var output = graph_mod.model_runtime.ModelOutput{ .logits = try allocator.dupe(f32, &.{ 0, 9, 8 }) };
-    defer output.deinit(allocator);
-    try std.testing.expectEqual(@as(i32, 2), try liveWholeModelFirstGreedyToken(&output, allocator, &config));
-    try std.testing.expectEqualSlices(f32, &.{ 0, 9, 8 }, try output.hostLogits(allocator));
-}
-
-test "live whole-model generation excludes all EOS tokens unless ignored" {
-    var gpt_config = gpt_mod.Config{
-        .eos_token_id = 7,
-        .extra_eos_token_ids_len = 1,
-    };
-    gpt_config.extra_eos_token_ids[0] = 9;
-
-    try std.testing.expect(liveWholeModelShouldStopOnEos(gpt_config, false, 7));
-    try std.testing.expect(liveWholeModelShouldStopOnEos(gpt_config, false, 9));
-    try std.testing.expect(!liveWholeModelShouldStopOnEos(gpt_config, false, 4));
-    try std.testing.expect(!liveWholeModelShouldStopOnEos(gpt_config, true, 7));
-    try std.testing.expect(!liveWholeModelShouldStopOnEos(gpt_config, false, -1));
-}
-
-test "teacher-force token IDs accept delimiters and reject malformed input" {
-    const allocator = std.testing.allocator;
-    const ids = try parseTeacherForceTokenIdsValue(allocator, "1, 2\t3\n4");
-    defer allocator.free(ids);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4 }, ids);
-
-    try std.testing.expectError(
-        error.InvalidTeacherForceTokenIds,
-        parseTeacherForceTokenIdsValue(allocator, ""),
-    );
-    try std.testing.expectError(
-        error.InvalidTeacherForceTokenIds,
-        parseTeacherForceTokenIdsValue(allocator, "1,nope,3"),
-    );
-}
-
-test "teacher forcing requires a dump path and never truncates its token contract" {
-    const ids = [_]i32{ 1, 2, 3 };
-    try std.testing.expectEqual(@as(usize, 7), try diagnosticGenerateTokenLimit(7, null, null));
-    try std.testing.expectError(
-        error.TeacherForceRequiresLogitDump,
-        diagnosticGenerateTokenLimit(3, &ids, null),
-    );
-    try std.testing.expectError(
-        error.TeacherForceTokenCountExceedsMaxTokens,
-        diagnosticGenerateTokenLimit(2, &ids, "/tmp/logits"),
-    );
-    try std.testing.expectError(
-        error.TeacherForceTokenCountExceedsMaxTokens,
-        diagnosticGenerateTokenLimit(0, &ids, "/tmp/logits"),
-    );
-    try std.testing.expectEqual(
-        @as(usize, ids.len),
-        try diagnosticGenerateTokenLimit(8, &ids, "/tmp/logits"),
     );
 }
 

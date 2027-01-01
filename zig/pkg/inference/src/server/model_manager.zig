@@ -3951,12 +3951,6 @@ pub const ModelManager = struct {
         self.load_lock.unlock();
     }
 
-    fn canPrewarmBeforeModelPublication(self: *ModelManager) bool {
-        self.lockLoadedModels();
-        defer self.unlockLoadedModels();
-        return modelCacheHasPublicationCapacity(self.loaded.count(), self.max_loaded_models);
-    }
-
     pub fn publicationForRequest(self: *ModelManager, model_dir: []const u8, control: ?InferenceExecutionControl) !?[32]u8 {
         if (control) |active| try active.check();
         const current = try managed_receipt.publicationGeneration(self.allocator, if (control) |active| active.io orelse self.session_manager.io orelse std.Options.debug_io else self.session_manager.io orelse std.Options.debug_io, model_dir);
@@ -5935,14 +5929,6 @@ pub const ModelManager = struct {
         // without exposing a transient loaded generation to other requests.
         if (control) |active| try active.update(.loading_model, 4, 4);
 
-        // Publication performs max-loaded eviction. When the cache is already
-        // full, prewarming first makes the incoming runtime compete with the
-        // still-resident eviction victim and emits a predictable resource
-        // warning. Skip that speculative work; generation prepares the runtime
-        // lazily after publication has reclaimed the victim.
-        if (self.canPrewarmBeforeModelPublication())
-            try model.prewarmWithControl(control);
-
         if (control) |active| try active.check();
         if (!std.meta.eql(model.managed_publication, try managed_receipt.publicationGeneration(self.allocator, sm.io orelse std.Options.debug_io, model_dir))) return error.ModelArtifactsChanging;
         try model.finishPrimaryConstruction();
@@ -6071,10 +6057,6 @@ pub const ModelManager = struct {
         self.allocator.destroy(model);
     }
 };
-
-fn modelCacheHasPublicationCapacity(loaded_count: usize, max_loaded_models: usize) bool {
-    return max_loaded_models == 0 or loaded_count < max_loaded_models;
-}
 
 const ModelLoadCachePolicy = struct {
     managed_publication: ?[32]u8 = null,
@@ -6323,13 +6305,6 @@ fn backendVariantCacheKey(
         );
     }
     return std.fmt.allocPrint(allocator, "{s}\nbackend={s}", .{ model_dir, @tagName(backend) });
-}
-
-test "model prewarm defers while max-loaded eviction is pending" {
-    try std.testing.expect(modelCacheHasPublicationCapacity(10, 0));
-    try std.testing.expect(modelCacheHasPublicationCapacity(0, 1));
-    try std.testing.expect(!modelCacheHasPublicationCapacity(1, 1));
-    try std.testing.expect(!modelCacheHasPublicationCapacity(2, 1));
 }
 
 test "A4B model and load-flight cache keys isolate every load policy field" {

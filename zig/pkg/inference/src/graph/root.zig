@@ -58,74 +58,6 @@ pub const decoder_work = @import("../execution/decoder_work.zig");
 pub const decoder_step_executor = @import("../execution/decoder_step_executor.zig");
 pub const live_model_executor = @import("../execution/live_model_executor.zig");
 pub const metal_command_planner = if (build_options.enable_metal) @import("metal_command_planner.zig") else struct {};
-pub const metal_executor = if (build_options.enable_metal) @import("metal_executor.zig") else struct {
-    const std = @import("std");
-    const backends = @import("../backends/backends.zig");
-    const gpt_mod = @import("../models/gpt.zig");
-    const runtime_root = @import("../runtime/root.zig");
-    const model_runtime_mod = @import("../execution/model_runtime.zig");
-
-    pub const TimingStats = struct {
-        prefill_calls: u64 = 0,
-        prefill_prepare_nanos: u128 = 0,
-        prefill_direct_last_logits_nanos: u128 = 0,
-        prefill_direct_family_nanos: u128 = 0,
-        prefill_direct_family_project_nanos: u128 = 0,
-        prefill_direct_family_span_prep_nanos: u128 = 0,
-        prefill_direct_family_quant_attn_nanos: u128 = 0,
-        prefill_direct_family_block_apply_nanos: u128 = 0,
-        prefill_fallback_logits_nanos: u128 = 0,
-        decode_begin_step_nanos: u128 = 0,
-        decode_sample_calls: u64 = 0,
-        decode_sample_direct_nanos: u128 = 0,
-        decode_sample_fallback_nanos: u128 = 0,
-        decode_greedy_calls: u64 = 0,
-        decode_greedy_direct_nanos: u128 = 0,
-        decode_greedy_fallback_nanos: u128 = 0,
-        decode_greedy_device_token_handoff_attempts: u64 = 0,
-        decode_greedy_device_token_handoff_hits: u64 = 0,
-        decode_greedy_device_token_handoff_fallbacks: u64 = 0,
-        decode_greedy_device_token_seeds: u64 = 0,
-        ensure_prepared_calls: u64 = 0,
-        ensure_prepared_nanos: u128 = 0,
-        ensure_prepared_sync_nanos: u128 = 0,
-        ensure_prepared_family_nanos: u128 = 0,
-        ensure_prepared_greedy_nanos: u128 = 0,
-        ensure_prepared_fast_hits: u64 = 0,
-    };
-
-    pub fn resetTimingStats() void {}
-    pub fn getTimingStats() TimingStats {
-        return .{};
-    }
-    pub fn supportsSession(_: backends.Session) bool {
-        return false;
-    }
-
-    pub fn servesConfig(_: gpt_mod.Config) bool {
-        return false;
-    }
-
-    pub fn liveExecutorServes(_: backends.Session) bool {
-        return false;
-    }
-    pub fn prewarmSharedDecoderRuntime(
-        _: std.mem.Allocator,
-        _: backends.Session,
-        _: gpt_mod.Config,
-    ) !bool {
-        return false;
-    }
-    pub fn createModelExecutor(
-        _: std.mem.Allocator,
-        _: backends.Session,
-        _: gpt_mod.Config,
-        _: ?runtime_root.kv.pool.KvDType,
-        _: ?*runtime_root.moe.shared.SharedExpertCache,
-    ) !model_runtime_mod.ModelExecutor {
-        return error.MetalNotEnabled;
-    }
-};
 pub const execution = @import("execution.zig");
 pub const onnx_kv_cache = @import("../execution/onnx_kv_cache.zig");
 pub const compiled_pjrt = if (build_options.enable_pjrt) @import("compiled_pjrt.zig") else struct {};
@@ -186,7 +118,6 @@ test {
         _ = metal_command_planner;
     }
     if (build_options.enable_metal) {
-        _ = metal_executor;
         // compiled_registry uses lazy backend declarations; import the Metal
         // implementation directly so its file-local dispatch tests belong to
         // the inference test binary.

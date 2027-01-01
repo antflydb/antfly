@@ -33,10 +33,6 @@ pub fn getenvBool(comptime name: [*:0]const u8) bool {
         std.ascii.eqlIgnoreCase(slice, "on");
 }
 
-pub fn shouldSkipSharedDecoderPrewarm(config: gpt_mod.Config) bool {
-    return config.gemma4_mtp_assistant;
-}
-
 pub fn isQualifiedA4bArchitecture(config: gpt_mod.Config) bool {
     return !config.isMultimodal() and hasQualifiedA4bDecoder(config);
 }
