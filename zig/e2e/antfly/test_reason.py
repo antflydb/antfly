@@ -40,9 +40,13 @@ pytestmark = pytest.mark.e2e_resource("antfly_process")
 WRITE = "CREATE (n:Node {id: 'intruder'})"
 UNKNOWN_LABEL = "MATCH (p:Missing) RETURN p.name LIMIT 5"
 PEOPLE = "MATCH (p:Node) RETURN p.name LIMIT 10"
-LEADER = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'payments' RETURN p.name LIMIT 5"
+LEADER = (
+    "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'payments' RETURN p.name LIMIT 5"
+)
 COMPUTED = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'payments' RETURN p.name, size(p.name) AS letters LIMIT 5"
-NO_MATCH = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'absent' RETURN p.name LIMIT 5"
+NO_MATCH = (
+    "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'absent' RETURN p.name LIMIT 5"
+)
 
 
 @pytest.fixture
@@ -158,11 +162,16 @@ def reason_runtime(tmp_path):
                 return response.json()
 
             def sql(statement):
-                return accepted(
-                    requests.post(
+                # A server that has just started answers DDL with a retryable
+                # 503 until its relation catalog is published.
+                deadline = time.monotonic() + 30
+                while True:
+                    response = requests.post(
                         url + "/sql", json={"statement": statement}, timeout=30
                     )
-                )
+                    if response.status_code != 503 or time.monotonic() > deadline:
+                        return accepted(response)
+                    time.sleep(0.1)
 
             sql("CREATE TABLE nodes (id TEXT, name TEXT, leads TEXT)")
             accepted(
@@ -269,9 +278,7 @@ def test_reason_repairs_rejected_queries_and_reports_a_proof(reason_runtime, str
     # The model was offered only the opted-in tool, with the graph definition.
     first = state["generations"][0]
     assert [t["function"]["name"] for t in first["tools"]] == ["reason"]
-    system = " ".join(
-        m["content"] for m in first["messages"] if m["role"] == "system"
-    )
+    system = " ".join(m["content"] for m in first["messages"] if m["role"] == "system")
     assert '"type":"LEADS"' in system and '"label":"Node"' in system
     # The label lists the columns its table declares, so the model does not
     # need a query to discover them.

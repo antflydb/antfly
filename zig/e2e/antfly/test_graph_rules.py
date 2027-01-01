@@ -90,11 +90,16 @@ def preview(tmp_path_factory):
                 return response.json()
 
             def sql(statement):
-                return accepted(
-                    requests.post(
+                # A server that has just started answers DDL with a retryable
+                # 503 until its relation catalog is published.
+                deadline = time.monotonic() + 30
+                while True:
+                    response = requests.post(
                         url + "/sql", json={"statement": statement}, timeout=30
                     )
-                )
+                    if response.status_code != 503 or time.monotonic() > deadline:
+                        return accepted(response)
+                    time.sleep(0.1)
 
             sql(
                 "CREATE TABLE nodes (id TEXT, status TEXT, leads TEXT, "
