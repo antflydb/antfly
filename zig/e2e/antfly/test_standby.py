@@ -3140,7 +3140,7 @@ def test_released_plaintext_standby_verifier_upgrade(
     from dataclasses import replace
 
     import test_replication_conformance as replication
-    from encryption_qualification import Workload
+    from encryption_qualification import VOTER_TEXT_INDEX, Workload, assert_index_rows
     from standby_migration import _assert_index, _assert_rows
     from standby_qualification import _standby_rows
 
@@ -3221,18 +3221,30 @@ def test_released_plaintext_standby_verifier_upgrade(
     finally:
         historical.close()
 
-    if storage_mode == "relational":
-        # v0.3 HA rejects POST /rows/query. Prove the released writer built
-        # the physical by_body index on a cold standalone maintenance open.
-        primary.start(standalone_setup=True)
-        _assert_index(primary, workload)
-        primary.stop()
+    def check_index(node, image, *, hot_standby=False):
+        if image.mode == "relational":
+            _assert_index(node, image, hot_standby=hot_standby)
+            return
+        # This seed carries the released table's default full-text index.
+        # Only the current-writer migration fixture creates recovery_text.
+        assert_index_rows(
+            requests.post,
+            f"{node.url}{DB_API_ROOT}/tables/{image.table}",
+            image.rows,
+            schema_version=None,
+            text_index=VOTER_TEXT_INDEX,
+        )
+
+    # v0.3.12 HA rejects POST /rows/query. Verify both released indexes
+    # through a cold standalone maintenance open before upgrading the writer.
+    primary.start(standalone_setup=True)
+    check_index(primary, workload)
+    primary.stop()
 
     primary.binary = current
     primary.start(standalone_setup=True)
     _assert_rows(primary, workload)
-    if storage_mode == "relational":
-        _assert_index(primary, workload)
+    check_index(primary, workload)
     primary.stop()
     identity = _standby_verifier(primary)
     assert identity["pq_key_id"]
@@ -3308,8 +3320,7 @@ def test_released_plaintext_standby_verifier_upgrade(
             assert replication._public_group(session, backend.api_url, table) == group
             _assert_rows(cluster.standby, promoted)
             assert backend.lookup("later") == committed
-            if storage_mode == "relational":
-                _assert_index(cluster.standby, promoted, hot_standby=True)
+            check_index(cluster.standby, promoted, hot_standby=True)
 
         check_promoted()
         # Reopen both fences, replay this exact receipt and refuse a fresh
