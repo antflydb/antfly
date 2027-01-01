@@ -78,6 +78,50 @@ func (h *rankedRetryHint) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// Zero is a real revision. Keep field presence until we have checked the
+// observation, including the difference between scalar and shard counters.
+type rankedObservation struct {
+	Group    *uint64 `json:"group_id"`
+	Read     *uint64 `json:"read_revision"`
+	Target   *uint64 `json:"target_revision"`
+	CaughtUp *bool   `json:"caught_up"`
+}
+
+func (o rankedObservation) valid() bool {
+	return o.Read != nil && o.Target != nil && o.CaughtUp != nil && *o.Read <= *o.Target && *o.CaughtUp == (*o.Read == *o.Target)
+}
+
+type rankedWireOutcome struct {
+	RankedOutcome
+	Hint   rankedRetryHint     `json:"retry_after"`
+	Scalar *rankedObservation  `json:"freshness"`
+	Shards []rankedObservation `json:"shard_freshness"`
+}
+
+func (o *rankedWireOutcome) decodeFreshness() bool {
+	if f := o.Scalar; f != nil {
+		if f.Group != nil || len(o.Shards) != 0 || !f.valid() {
+			return false
+		}
+		o.Freshness = &ReadFreshness{ReadRevision: *f.Read, TargetRevision: *f.Target, CaughtUp: *f.CaughtUp}
+		return true
+	}
+	if len(o.Shards) == 0 {
+		// Live, legacy and unsuccessful outcomes may lack a database read.
+		return o.Status != "ok" || o.Consistency != "published"
+	}
+	seen := make(map[uint64]bool, len(o.Shards))
+	o.ShardFreshness = make([]ShardFreshness, len(o.Shards))
+	for i, f := range o.Shards {
+		if f.Group == nil || *f.Group == 0 || seen[*f.Group] || !f.valid() {
+			return false
+		}
+		seen[*f.Group] = true
+		o.ShardFreshness[i] = ShardFreshness{GroupId: *f.Group, ReadRevision: *f.Read, TargetRevision: *f.Target, CaughtUp: *f.CaughtUp}
+	}
+	return true
+}
+
 // Decode hits once. Treat retry hints as advisory while requiring a complete
 // response and an explicit successful outcome for every returned hit.
 func decodeRankedResponse(raw []byte, req RankedRequest, out *RankedResponse) error {
@@ -89,10 +133,7 @@ func decodeRankedResponse(raw []byte, req RankedRequest, out *RankedResponse) er
 			RankedHit
 			Title *string `json:"title"`
 		} `json:"hits"`
-		Outcomes []struct {
-			RankedOutcome
-			Hint rankedRetryHint `json:"retry_after"`
-		} `json:"outcomes"`
+		Outcomes []rankedWireOutcome `json:"outcomes"`
 	}{RankedResponse: out}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return err
@@ -117,7 +158,7 @@ func decodeRankedResponse(raw []byte, req RankedRequest, out *RankedResponse) er
 	successes := 0
 	for _, o := range wire.Outcomes {
 		i, selected := positions[o.SourceId]
-		if !selected || o.SourceId == "" || out.Outcomes[i].SourceId != "" || o.Status == "" || o.ObservedAt <= 0 {
+		if !selected || o.SourceId == "" || out.Outcomes[i].SourceId != "" || o.Status == "" || o.ObservedAt <= 0 || !o.decodeFreshness() {
 			return invalid()
 		}
 		if o.Status == "ok" {

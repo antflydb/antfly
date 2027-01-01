@@ -219,6 +219,47 @@ func TestRankedClientDiscardsMalformedResults(t *testing.T) {
 	}
 }
 
+func TestRankedClientRequiresConsistentPublishedObservations(t *testing.T) {
+	const current = `"read_revision":0,"target_revision":0,"caught_up":true`
+	const behind = `"read_revision":3,"target_revision":4,"caught_up":false`
+	const group = `{"group_id":1,` + behind + `}`
+	for _, tc := range []struct {
+		observed string
+		valid    bool
+	}{
+		{``, false},
+		{`,"freshness":{` + current + `}`, true},
+		{`,"freshness":{` + behind + `}`, true},
+		{`,"shard_freshness":[` + group + `,{"group_id":2,` + current + `}]`, true},
+		{`,"freshness":{"read_revision":3,"target_revision":4}`, false},
+		{`,"freshness":{"read_revision":3,"target_revision":4,"caught_up":true}`, false},
+		{`,"freshness":{"read_revision":4,"target_revision":3,"caught_up":false}`, false},
+		{`,"freshness":` + group, false},
+		{`,"shard_freshness":[{"group_id":0,` + current + `}]`, false},
+		{`,"shard_freshness":[` + group + `,` + group + `]`, false},
+		{`,"freshness":{` + current + `},"shard_freshness":[` + group + `]`, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"hits":[{"source_id":"s","item_id":"a","title":"hit"}],"outcomes":[{"source_id":"s","status":"ok","observed_at":1,"consistency":"published"%s}],"partial":false,"truncated":false}`, tc.observed)
+		}))
+		c, err := NewClient(server.URL, "token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := c.RankedSearch(t.Context(), RankedRequest{Sources: []string{"s"}})
+		server.Close()
+		if (err == nil) != tc.valid || !tc.valid && out.Hits != nil {
+			t.Errorf("observation %q valid=%t got err=%v", tc.observed, tc.valid, err)
+		}
+		if tc.valid {
+			o := out.Outcomes[0]
+			if o.Freshness == nil && (len(o.ShardFreshness) != 2 || o.ShardFreshness[0].GroupId != 1 || o.ShardFreshness[0].CaughtUp || !o.ShardFreshness[1].CaughtUp) {
+				t.Errorf("lost observations %+v", o)
+			}
+		}
+	}
+}
+
 func TestRankedClientValidatesDecisionAndAnswerBoundaries(t *testing.T) {
 	const hit = `[{"source_id":"a","item_id":"1","title":"hit","probability":0.8}]`
 	const unscored = `[{"source_id":"a","item_id":"1","title":"hit"}]`

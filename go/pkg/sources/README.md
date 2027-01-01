@@ -481,6 +481,10 @@ The Go management client exposes a validated delay and request ID through
 produce a zero delay. A successful search needs a complete HTTP 200 response
 with one outcome per selected source and at least one successful source. The
 client matches outcomes by source ID and returns them in selection order.
+Both grepaf and the Go client require a successful `published` observation
+to include either one freshness record or a list of distinct shard records.
+A reader may lag its target. The `caught_up` flag must agree with the two
+revisions. Inconsistent evidence invalidates the response before delivery.
 
 Each Google Drive viewer check resolves the credential once per pass and
 verifies every candidate file independently. Delivery checks the credential
@@ -673,6 +677,13 @@ standalone state lock or Colony's job admission). Distinct sources can sync
 independently. `grepaf` continues to use the catalog and ordinary queries;
 it does not schedule ingestion.
 
+
+An expired Gmail history or Calendar sync token triggers a fresh inventory.
+A missing Gmail message during a history refresh requires a separate check
+of that message against the same mailbox and selection. An interrupted check
+resumes before the next inventory. Label filters are checked before reading
+a body. With no label filter, one full read checks a new message and a live
+metadata read checks a reused checkpoint.
 
 Workspace consent expansion preserves standalone acquisition checkpoints and the
 published Gmail/Calendar incremental baseline. Only the connection's service list
