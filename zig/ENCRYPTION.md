@@ -5144,6 +5144,26 @@ zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
   --binary zig/zig-out/bin/antfly --focus lake-kms
 ```
 
+Use `--focus embedded-kms` to run the 19 embedded cases independently.
+It uses the same CLI, shared library, TLS proxy and test list as the
+combined run. Set `ANTFLY_LIBRARY` to the absolute path of the matching
+`libantfly.dylib` or `libantfly.so`. No server cluster, object store or
+cloud credentials are needed.
+
+```sh
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus embedded-kms --binary zig/zig-out/bin/antfly \
+  --embedded-library "$ANTFLY_LIBRARY" --proxy zig/zig-out/s3-tls-proxy
+```
+
+The `embedded_kms` receipt identifies the Python SDK sources, driver
+files and both v0.3.12 migration exports. The combined run checks these
+files from before the server suite through the last embedded test, since
+the lake and embedded tests share the KMS fixture. Use `--list-cases` to
+find a case ID and repeat `--case` for a focused retry. The scope
+`local-loopback/selected-cases/embedded-kms` only covers those IDs.
+A focused receipt cannot satisfy the full transport gate.
+
 These checks use disposable loopback identities and a local HTTP upstream.
 They do not exercise a cloud workload identity, retention lock, hosted
 endpoint or provider-side conditional delete. Qualify those separately

@@ -1714,11 +1714,9 @@ def test_server_and_focused_selectors_match_pytest_collection(monkeypatch):
     monkeypatch.delenv("ANTFLY_QUALIFY_MIXED_FORWARDING", raising=False)
     matrices = {"server": local.SERVER}
     for focus, matrix in local.FOCUSED.items():
-        # These have separate whole-module or backend-filtered checks.
-        if (
-            focus not in local.DERIVED_BACKENDS
-            and focus != local.EMBEDDED_UPGRADE_FOCUS
-        ):
+        # The SDK suites collect in another project. The backend-filtered
+        # selectors have independent whole-module checks below.
+        if focus not in local.DERIVED_BACKENDS and focus not in local.EMBEDDED_SUITES:
             matrices[focus] = matrix
     selectors = {
         scope: {
@@ -2770,6 +2768,7 @@ def test_sdk_kms_inventory_matches_pytest_collection(monkeypatch):
         "strict_pq or test_sdk_default_kms_hybrid_transport "
         "or test_kms_requires_hybrid_before_sending_keys",
     )
+    assert local.FOCUSED[local.EMBEDDED_KMS_FOCUS] is local.SDK_RECOVERY
     assert cases == sorted(local.expected_cases(local.SDK_RECOVERY))
 
 
@@ -3736,13 +3735,22 @@ def test_retirement_quorum_rejects_incomplete_retry(tmp_path, change):
     )
 
 
-@pytest.mark.parametrize("replace", [False, True])
-def test_sdk_recovery_requires_stable_library(
+@pytest.mark.parametrize("replace", [None, "library", "server-fixture"])
+def test_sdk_recovery_requires_stable_library_and_shared_fixture(
     tools, monkeypatch, tmp_path, replace, libcrypto
 ):
     library = tmp_path / "libantfly"
     library.write_bytes(b"embedded")
     monkeypatch.setenv("ANTFLY_LIBRARY", "ambient")
+
+    shared = tmp_path / "kms_fixture.py"
+    shared.write_bytes(b"fixture")
+    fingerprint = local.fingerprint
+
+    def pin(path):
+        return fingerprint(shared if path == local.EMBEDDED / shared.name else path)
+
+    monkeypatch.setattr(local, "fingerprint", pin)
 
     def run(directory, matrix, env):
         if directory == local.EMBEDDED:
@@ -3750,10 +3758,14 @@ def test_sdk_recovery_requires_stable_library(
             assert env["ANTFLY_LIBRARY"] == str(library.resolve())
             assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
             assert env["PYTHONPATH"] == str(local.EMBEDDED.parent / "src")
-            if replace:
+            if replace == "library":
                 library.write_bytes(b"changed")
         else:
             assert "ANTFLY_LIBRARY" not in env
+            if replace == "server-fixture":
+                other = tmp_path / "replacement.py"
+                other.write_bytes(shared.read_bytes())
+                other.replace(shared)
         return sorted(
             local.expected_cases(matrix)
         ), TIMINGS if matrix is local.SERVER else {}
@@ -3766,6 +3778,8 @@ def test_sdk_recovery_requires_stable_library(
     report = local.qualify(*tools, embedded_library=library, openssl_library=libcrypto)
     assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
     assert set(local.expected_cases(local.SDK_RECOVERY)) <= set(report["passed"])
+    assert report["embedded_kms"]["released_exports"] == local.KMS_EXPORTS
+    assert "embedded_kms" not in TIMINGS
 
 
 @pytest.mark.parametrize(
@@ -8668,3 +8682,146 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
     monkeypatch.setattr(local, "qualify_focused", focused)
     monkeypatch.setattr(gate.rolling, "qualify", enroll)
     return binary, log
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "complete",
+        "selected",
+        "missing-library",
+        "wrong-export",
+        "missing-case",
+        "skipped",
+        "substitute-export",
+        "substitute-sdk",
+        "substitute-driver",
+        "substitute-proxy",
+        "substitute-library",
+    ],
+)
+def test_embedded_kms_receipt(tools, tmp_path, monkeypatch, capsys, change):
+    binary, _, proxy, _ = tools
+    focus = local.EMBEDDED_KMS_FOCUS
+    assert local.FOCUSED[focus] is local.SDK_RECOVERY
+    cases = sorted(local.expected_cases(local.SDK_RECOVERY))
+    assert len(cases) == 19
+    subset = change in ("selected", "skipped")
+    expected = cases[:1] if subset else cases
+    tests = tmp_path / "tests"
+    sdk = tmp_path / "src/antfly_embedded/__init__.py"
+    library = tmp_path / "libantfly"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_bytes(b"sdk")
+    library.write_bytes(b"library")
+    (tests / "data").mkdir(parents=True)
+    for name in local.KMS_EXPORTS:
+        export = tests / "data" / name
+        export.write_bytes((local.EMBEDDED / "data" / name).read_bytes())
+    if change == "wrong-export":
+        export.write_bytes(b"wrong version")
+    drivers = (
+        "conftest.py",
+        "kms_fixture.py",
+        "test_file_encryption.py",
+        "test_kms_encryption.py",
+        "test_protected_tables.py",
+    )
+    for name in drivers:
+        (tests / name).write_bytes(b"driver")
+    monkeypatch.setattr(local, "EMBEDDED", tests)
+    for key in ("ANTFLY_LIBRARY", "ANTFLY_KMS_TEST_TLS_PROXY", "AWS_PROFILE"):
+        monkeypatch.setenv(key, "ambient")
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == tests
+        assert env["ANTFLY_BINARY"] == str(binary)
+        assert env["ANTFLY_LIBRARY"] == str(library)
+        assert env["ANTFLY_KMS_TEST_TLS_PROXY"] == str(proxy)
+        assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["PYTHONPATH"] == str(sdk.parents[1])
+        assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+        assert "AWS_PROFILE" not in env
+        if subset:
+            assert command[-1] == cases[0]
+        calls.append(command)
+        path = next(
+            Path(arg.split("=", 1)[1])
+            for arg in command
+            if arg.startswith("--junitxml=")
+        )
+        suite = results(path, expected[1:] if change == "missing-case" else expected)
+        if change == "skipped":
+            ET.SubElement(suite.find("testcase"), "skipped")
+            ET.ElementTree(suite).write(path)
+        if change.startswith("substitute-"):
+            target = {
+                "substitute-proxy": proxy,
+                "substitute-library": library,
+                "substitute-export": export,
+                "substitute-sdk": sdk,
+                "substitute-driver": tests / "kms_fixture.py",
+            }[change]
+            # Same contents and a different file generation.
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = [
+        "local_transport",
+        "--focus",
+        focus,
+        "--binary",
+        str(binary),
+        "--proxy",
+        str(proxy),
+    ]
+    if change != "missing-library":
+        args.extend(["--embedded-library", str(library)])
+    if subset:
+        args.extend(["--case", cases[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    if change not in ("complete", "selected"):
+        with pytest.raises(SystemExit) as exc:
+            local.main()
+        assert exc.value.code == 1
+        output = capsys.readouterr()
+        assert output.out == ""
+        reason = {
+            "missing-library": "requires --embedded-library",
+            "wrong-export": "released KMS migration export does not match",
+            "missing-case": "missing required tests",
+            "skipped": "required test did not pass",
+        }.get(change, "changed during qualification")
+        assert reason in output.err
+        assert len(calls) == int(change not in ("missing-library", "wrong-export"))
+        return
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1
+    assert report["passed"] == expected
+    assert (
+        report["scope"]
+        == "local-loopback/" + ("selected-cases/" if subset else "") + focus
+    )
+    assert set(report["sha256"]) == {"antfly", "embedded", "proxy", "openssl"}
+    assert "released_cli_version" not in report
+    assert report["embedded_kms"] == {
+        "released_exports": local.KMS_EXPORTS,
+        "python_sdk_source": canonical_json_sha256(
+            {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
+        ),
+        "driver": canonical_json_sha256(
+            {name: hashlib.sha256(b"driver").hexdigest() for name in drivers}
+        ),
+    }
+    if subset:
+        assert report["selection"] == {
+            "focus": focus,
+            "focus_case_count": 19,
+            "requested": expected,
+        }
+    else:
+        assert "selection" not in report

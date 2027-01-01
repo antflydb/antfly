@@ -352,7 +352,17 @@ RELEASED_PROOFS_SHA256 = (
 )
 # The embedded upgrade consumes a frozen export, not a separate writer binary.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
-EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
+EMBEDDED_KMS_FOCUS = "embedded-kms"
+# Reclamation loads the native library from the server test project.
+# Only the SDK suites use the embedded project's fixtures and conftest.
+EMBEDDED_SUITES = (EMBEDDED_UPGRADE_FOCUS, EMBEDDED_KMS_FOCUS)
+EMBEDDED_FOCUSES = (RECLAIM_FOCUS, *EMBEDDED_SUITES)
+# These are the files as stored. The column test also checks the
+# decompressed v0.3.12 export before opening it.
+KMS_EXPORTS = {
+    "field-v0.3.12.afb": "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718",
+    "columns-v0.3.12.afb.gz": "70963d152aa3f7e018b843b4319b7d9c416c08f5d3095e716728240aef8eede2",
+}
 EMBEDDED_FIXTURE = "plaintext-v0.3.12.zip"
 EMBEDDED_FIXTURE_SHA256 = (
     "b3cb70d8cafa1a1fb6fc6898864ca3bd69d6db668fa77930d8f6427f59527ce6"
@@ -406,6 +416,7 @@ PROXY_ENV = {
     S3_FOCUS: "ANTFLY_S3_TEST_TLS_PROXY",
     GCS_FOCUS: "ANTFLY_GCS_TEST_TLS_PROXY",
     LAKE_KMS_FOCUS: "ANTFLY_KMS_TEST_TLS_PROXY",
+    EMBEDDED_KMS_FOCUS: "ANTFLY_KMS_TEST_TLS_PROXY",
 }
 RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
@@ -784,7 +795,48 @@ TENANT_STORAGE_ROUTES = {
     "raft-protected": ("raft", "raft"),
     "quepaxa-protected": ("quepaxa", "quepaxa"),
 }
+ARCHIVE = {
+    "test_kms_encryption": {
+        "test_packaged_kms_strict_pq_archive_cold_recovery": ("strict_pq",),
+    }
+}
+
+SDK_RECOVERY = {
+    "test_kms_encryption": {
+        **ARCHIVE["test_kms_encryption"],
+        "test_sdk_default_kms_hybrid_transport": (
+            "default_mlkem768",
+            "default_mlkem1024",
+        ),
+        "test_kms_requires_hybrid_before_sending_keys": ("tls12",),
+        "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),
+        "test_sdk_strict_pq_retained_field_rotation": ("strict_pq",),
+        "test_sdk_strict_pq_field_rewrap_revocation": (
+            "document-strict_pq",
+            "relational-strict_pq",
+        ),
+        "test_sdk_strict_pq_resume_plaintext_migration": (
+            "staged-strict_pq",
+            "installed-strict_pq",
+        ),
+        "test_sdk_strict_pq_resume_released_migration": (
+            "document-strict_pq",
+            "relational-strict_pq",
+        ),
+        "test_sdk_strict_pq_managed_rewrap": (
+            "before-copy-strict_pq",
+            "staged-strict_pq",
+            "cancel-staged-strict_pq",
+            "verify-staged-strict_pq",
+            "published-strict_pq",
+        ),
+    },
+}
+
 FOCUSED = {
+    EMBEDDED_KMS_FOCUS: SDK_RECOVERY,
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
     LITE_UPGRADE_FOCUS: {
@@ -1205,45 +1257,6 @@ SERVER = {
             "quepaxa",
             "plaintext-upgrade",
             "released-upgrade",
-        ),
-    },
-}
-ARCHIVE = {
-    "test_kms_encryption": {
-        "test_packaged_kms_strict_pq_archive_cold_recovery": ("strict_pq",),
-    }
-}
-
-SDK_RECOVERY = {
-    "test_kms_encryption": {
-        **ARCHIVE["test_kms_encryption"],
-        "test_sdk_default_kms_hybrid_transport": (
-            "default_mlkem768",
-            "default_mlkem1024",
-        ),
-        "test_kms_requires_hybrid_before_sending_keys": ("tls12",),
-        "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
-        "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
-        "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),
-        "test_sdk_strict_pq_retained_field_rotation": ("strict_pq",),
-        "test_sdk_strict_pq_field_rewrap_revocation": (
-            "document-strict_pq",
-            "relational-strict_pq",
-        ),
-        "test_sdk_strict_pq_resume_plaintext_migration": (
-            "staged-strict_pq",
-            "installed-strict_pq",
-        ),
-        "test_sdk_strict_pq_resume_released_migration": (
-            "document-strict_pq",
-            "relational-strict_pq",
-        ),
-        "test_sdk_strict_pq_managed_rewrap": (
-            "before-copy-strict_pq",
-            "staged-strict_pq",
-            "cancel-staged-strict_pq",
-            "verify-staged-strict_pq",
-            "published-strict_pq",
         ),
     },
 }
@@ -3525,18 +3538,65 @@ def released_proof_receipt():
     return {"version": RELEASED_CLI_VERSION, "sha256": RELEASED_PROOFS_SHA256}
 
 
-def embedded_upgrade_inputs():
-    """Identify the actual export, local Python binding and restore driver."""
+def _embedded_sources():
     package = EMBEDDED.parent / "src/antfly_embedded"
-    fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
-    if fixture[1] != EMBEDDED_FIXTURE_SHA256:
-        raise ValueError("released plaintext fixture does not match its pinned SHA-256")
     if not (package / "__init__.py").is_file():
         raise ValueError("missing embedded Python source binding")
-    sources = {
+    return {
         path.relative_to(package).as_posix(): fingerprint(path)
         for path in package.rglob("*.py")
     }
+
+
+def _source_digest(files):
+    return canonical_json_sha256({name: pin[1] for name, pin in files.items()})
+
+
+def embedded_kms_inputs():
+    exports = {name: fingerprint(EMBEDDED / "data" / name) for name in KMS_EXPORTS}
+    if {name: pin[1] for name, pin in exports.items()} != KMS_EXPORTS:
+        raise ValueError(
+            "released KMS migration export does not match its pinned SHA-256"
+        )
+    driver = {
+        name: fingerprint(EMBEDDED / name)
+        for name in (
+            "conftest.py",
+            "kms_fixture.py",
+            "test_file_encryption.py",
+            "test_kms_encryption.py",
+            "test_protected_tables.py",
+        )
+    }
+    return exports, _embedded_sources(), driver
+
+
+def _embedded_kms_receipt(inputs):
+    if embedded_kms_inputs() != inputs:
+        raise ValueError("embedded KMS inputs changed during qualification")
+    exports, sources, driver = inputs
+    return {
+        "released_exports": {name: pin[1] for name, pin in exports.items()},
+        "python_sdk_source": _source_digest(sources),
+        "driver": _source_digest(driver),
+    }
+
+
+def _embedded_environment(env, library):
+    env.update(
+        ANTFLY_LIBRARY=str(library),
+        ANTFLY_LITE_REQUIRE_LIBRARY="1",
+        PYTHONPATH=str(EMBEDDED.parent / "src"),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTHONNOUSERSITE="1",
+    )
+
+
+def embedded_upgrade_inputs():
+    """Identify the actual export, local Python binding and restore driver."""
+    fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
+    if fixture[1] != EMBEDDED_FIXTURE_SHA256:
+        raise ValueError("released plaintext fixture does not match its pinned SHA-256")
     driver = {
         name: fingerprint(EMBEDDED / name)
         for name in (
@@ -3545,7 +3605,7 @@ def embedded_upgrade_inputs():
             "test_released_plaintext_upgrade.py",
         )
     }
-    return fixture, sources, driver
+    return fixture, _embedded_sources(), driver
 
 
 def run_suite(directory, matrix, env, *, selection=None):
@@ -3782,6 +3842,7 @@ def qualify_focused(
             ),
             **STORAGE_TOOLS,
             LAKE_KMS_FOCUS: (("openssl", "ANTFLY_PQ_OPENSSL"),),
+            EMBEDDED_KMS_FOCUS: (("openssl", "ANTFLY_PQ_OPENSSL"),),
         }[focus]
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
@@ -3827,11 +3888,7 @@ def qualify_focused(
     if focus == PAGE_FOCUS:
         env["ANTFLY_QUALIFY_STATEMENT_PAGES"] = "1"
     if focus in EMBEDDED_FOCUSES:
-        env.update(
-            ANTFLY_LIBRARY=str(tools["embedded"]),
-            ANTFLY_LITE_REQUIRE_LIBRARY="1",
-            PYTHONPATH=str(EMBEDDED.parent / "src"),
-        )
+        _embedded_environment(env, tools["embedded"])
     if focus == MANAGED_SQL_FOCUS:
         env.update(
             ANTFLY_MANAGED_WIDE_JOIN="1",
@@ -3851,10 +3908,11 @@ def qualify_focused(
         env[f"{prefix}_SHA256"] = released_sha256
     directory = E2E
     inputs = None
-    if focus == EMBEDDED_UPGRADE_FOCUS:
+    if focus in EMBEDDED_SUITES:
         directory = EMBEDDED
-        env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONNOUSERSITE="1")
+    if focus == EMBEDDED_UPGRADE_FOCUS:
         inputs = embedded_upgrade_inputs()
+    kms_inputs = embedded_kms_inputs() if matrix is SDK_RECOVERY else None
     started = datetime.now(UTC)
     if selection is None:
         cases, timings = run_suite(directory, matrix, env)
@@ -3868,17 +3926,15 @@ def qualify_focused(
         raise ValueError(
             "released embedded upgrade inputs changed during qualification"
         )
+    if kms_inputs is not None:
+        timings = {**timings, "embedded_kms": _embedded_kms_receipt(kms_inputs)}
     report = report_run(scope, tools, builds, started, cases, timings)
     if inputs is not None:
         fixture, sources, driver = inputs
         report["sha256"].update(
             plaintext_fixture=fixture[1],
-            python_sdk_source=canonical_json_sha256(
-                {name: pin[1] for name, pin in sources.items()}
-            ),
-            upgrade_driver=canonical_json_sha256(
-                {name: pin[1] for name, pin in driver.items()}
-            ),
+            python_sdk_source=_source_digest(sources),
+            upgrade_driver=_source_digest(driver),
         )
         report["embedded_upgrade"] = {
             "fixture": EMBEDDED_FIXTURE,
@@ -3962,17 +4018,18 @@ def qualify(
         ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
         ANTFLY_RELEASED_LAKE_SHA256=released_sha256,
     )
+    # The server's lake KMS cases also import kms_fixture.py. Pin it
+    # before either suite starts so a combined receipt covers one generation.
+    kms_inputs = embedded_kms_inputs() if embedded_matrix is SDK_RECOVERY else None
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
     cases, timings = run_suite(E2E, SERVER, env)
     embedded_env = env.copy()
     if embedded_library is not None:
-        embedded_env.update(
-            ANTFLY_LIBRARY=str(tools["embedded"]),
-            ANTFLY_LITE_REQUIRE_LIBRARY="1",
-            PYTHONPATH=str(EMBEDDED.parent / "src"),
-        )
+        _embedded_environment(embedded_env, tools["embedded"])
     embedded_cases, _ = run_suite(EMBEDDED, embedded_matrix, embedded_env)
+    if kms_inputs is not None:
+        timings = {**timings, "embedded_kms": _embedded_kms_receipt(kms_inputs)}
     return report_run(
         "local-loopback", tools, builds, started, cases + embedded_cases, timings
     )
@@ -4022,7 +4079,7 @@ def main():
     parser.add_argument(
         "--embedded-library",
         type=Path,
-        help="Native Python SDK library for full KMS recovery, encrypted-retirement-quorum or released-embedded-upgrade",
+        help="Native Python SDK library for full KMS recovery, embedded-kms, encrypted-retirement-quorum or released-embedded-upgrade",
     )
     args = parser.parse_args()
     if (args.case or args.list_cases) and not args.focus:
