@@ -26649,3 +26649,120 @@ own options (Metal frames, CUDA segments), and asserts 0 declined frames.
 | `metal_compute: training AdamW updates device-resident weights`, `... batched training AdamW applies per-item bias correction` | pass |
 | `zig build check -Dstrip=true`, with and without `-Dcuda=true`, macOS | pass |
 
+
+## Training on plans, S1: the frozen-head LoRA step on plans, 2027-01-01
+
+The first trainer moved onto `PlanCompute` is the frozen vocabulary-head
+LoRA (`finetune/frozen_head_lora_cuda.zig`): Qwen4 trains it over an
+uncapped F32 head, Gemma 4 over cached logits or the softcapped BF16 head.
+
+### What the direct step did
+
+`Trainer.train` interpreted the `.weights` readout program on raw CUDA
+buffers (cuBLASLt GEMMs, the softcapped cross-entropy VJP, the low-rank
+contractions), then read the per-row losses to the host and checked them,
+ran the two gradient norms and read them to the host, and launched AdamW
+with the step number and the bias corrections it implies as kernel
+arguments. Three host reads per step, and a step number that changes every
+step, meant nothing of it could be recorded once and relaunched.
+
+### Change
+
+- Four `ComputeBackend` entries (`ops.zig`), all plan `.write` effects:
+  - `trainingGemmF32`: one vendor GEMM of the readout (`weight_f32` is
+    `matmulF32WeightF32OutWithWorkspace`, `weight_bf16` is
+    `matmulBf16WeightF32Out`, `contract` is the `linear_lora_f32` adjoint
+    product, `zero` the merged-QAT branch). The workspace is an operand, so
+    the planned and direct steps pick the same cuBLASLt algorithm.
+  - `trainingVocabularyLossF32`: `softcapped_cross_entropy.lossAndVjp`
+    (uncapped, fused, wide log-softmax schedules) writing per-row losses to
+    a device tensor.
+  - `trainingNormsF32`: the two norm launches of `training_math.NormPlan`
+    per gradient, writing the norms to a device tensor.
+  - `trainingAdamWStepF32`: AdamW whose step lives on the device. A new
+    one-block kernel `antfly_adamw_f32_step_gate` checks that every norm
+    and loss is finite and then advances the step (state word 0), or marks
+    the step skipped (word 1) and counts it (word 2). A new
+    `antfly_adamw_f32_fused_moments_device_step` is the existing fused
+    kernel reading the step from that state and returning early on a
+    skipped step; its arithmetic is unchanged, so the bias corrections are
+    derived on the device exactly as before. Both live in
+    `lib/tile/src/adamw_f32.zig`; the PTX of the existing entry is
+    unchanged.
+- CUDA implements the entries by launching the trainer's own module
+  instances (`bindTrainingReadout`: its cuBLASLt handle, loss, norm and
+  AdamW modules), so the planned step runs the same kernels with the same
+  arguments.
+- `Trainer.enablePlan(allocator, compute)` (the trainer's context must be
+  the backend's) builds a `PlanCompute` with `optionsFor`. Parameters,
+  gradients, moments, GEMM workspace, logits, rank activations and the
+  status tensor are adopted once and stay plan-pinned across steps, updated
+  in place. Batch buffers are wrapped once per device range. The plan key
+  is the row count, the batch addresses and the learning rate.
+- One step: the readout program's GEMMs and loss VJP, the norms, the gated
+  AdamW, then one host read of `[norm a, norm b, losses...]` at the end. A
+  non-finite value skipped the update on the device (the slots are
+  unchanged and the step did not advance) and `train` returns the same
+  `NonFiniteTrainingLoss` / `NonFiniteTrainingGradient` as before. A resumed
+  run whose step is not the next one rewrites the device step count before
+  the step.
+- `qwen4_train.zig` now runs on a `CudaCompute` and both it and
+  `gemma4_head_cuda.zig` call `enablePlan`.
+
+### Verification
+
+`CUDA frozen vocabulary LoRA planned step matches the direct step for 100
+steps` trains the same adapter twice from the same start, once with the
+direct step and once planned, over two alternating batches of 8 and 5 rows
+(hidden 64, vocabulary 512, rank 4): every step's loss and gradient norm and
+the final A, B and both moments of each must match bit for bit, with 0
+declined frames and some relaunched.
+
+| Projection | Backend | Path | 100-step losses, norms, adapter, moments | Frames / relaunched / declined |
+|---|---|---|---|---|
+| softcapped BF16 head (Gemma 4 with QAT) | CUDA (glowworm GB10) | plan vs direct | bit-identical | 96 / 92 / 0 |
+| uncapped F32 head (Qwen4) | CUDA | plan vs direct | bit-identical | 96 / 92 / 0 |
+| cached logits (Gemma 4 without QAT) | CUDA | plan vs direct | bit-identical | 96 / 92 / 0 |
+
+Of the 100 steps, 96 ran as frames and 92 relaunched a recorded frame: the
+first steps of each of the two batch shapes record, every later step
+relaunches with no host data mid-step.
+
+| Check | Result |
+|---|---|
+| `frozen-head-training-tests` (all `CUDA frozen vocabulary LoRA` tests incl. finite differences, fused-AdamW torch bits, checkpoint, window, QAT merge, Qwen4 batches) | 27 passed, 1 skipped (the opt-in timing test), peak RSS 0.95 GB |
+| `plan compute represents the training optimizer entries` (the four new entries are plan `.write` entries, none unsupported) | pass (comptime) |
+| PTX of `antfly_adamw_f32_fused_moments` after regeneration (NVCC 13.0.88) | unchanged; two entries added |
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true`, Linux and macOS; `tile-kernel-codegen` check | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | 68 builds, 0 failed |
+
+Step time, glowworm GB10, Debug test binary, exclusive GPU lane, one
+process, the two arms back to back from the same start; median of steps
+11–100 (after recording). Both arms are the same kernels with the same
+arguments, so this measures the host side of a step; each row is also
+100-step bit-identical with 96 frames, 92 relaunched, 0 declined.
+
+| Shape | Direct (non-plan) | Planned (plan) |
+|---|---|---|
+| Gemma 4 E2B head, cached logits, 1 row, vocab 262144, hidden 1536, rank 16 | 1579 µs | 1576 µs |
+| Gemma 4 E2B head, softcapped BF16 head, 64 rows, same widths | 8219 µs | 8198 µs |
+| Qwen4-sized uncapped F32 head, 64 rows, vocab 151936, hidden 2048, rank 16 | 15525 µs | 15517 µs |
+
+Peak RSS of the timing run 1.6 GB (device memory is the trainer's own:
+the plan adds one status buffer of `(2 + max_rows) × 4 + 16` bytes).
+
+### Not done
+
+- The direct `.weights` step (`HeadUpdate`) stays for two callers: a
+  data-parallel group (the gradient all-reduce between the contractions and
+  the norms is not a backend entry) and trainers that never call
+  `enablePlan` (`inkling2_train.zig`'s readout head, the QAT and checkpoint
+  tests). It can be deleted once the all-reduce is an entry and those
+  callers move.
+- The features and joint readouts (Inkling 2 decoder seeding) still run on
+  raw buffers; they are S2/M3 work.
+- The Qwen4 and Gemma 4 head trainers were switched to the planned step but
+  were not rerun end to end on real checkpoints here; the 100-step parity
+  above is on synthetic heads at their widths.
+- A gradient scale read from a device tensor (clipping) is not in the
+  device-stepped AdamW yet: the frozen head does not clip.
