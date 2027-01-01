@@ -187,6 +187,9 @@ pub fn plannedEncoder(cb: *ComputeBackend, cache: *plan_mod.Cache, allocator: st
     // planned encoder is 52 against 189 ms on small without them), and the
     // eager forward's row kernels.
     var options = plan_mod.convertedOptionsFor(cb);
+    // Every encoder weight is dense, so the bias-free K projection takes
+    // the resident slots too instead of a request copy per window.
+    options.rewrites = plan_mod.rewrites.forConvertedDense(cb);
     // The features are a new tensor each request: named by first use.
     options.adopt_foreign = true;
     options.foreign_by_order = true;
