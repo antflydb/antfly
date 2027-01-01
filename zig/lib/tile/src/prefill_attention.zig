@@ -36,10 +36,12 @@
 //! memory (two barriers a chunk); every simdgroup runs the same online
 //! softmax on the sum and accumulates P*V over its slice.
 //!
-//! Launch contract: a one-dimensional grid of `ceil(q_len / rows) *
-//! num_heads` threadgroups, query tile fastest (`rowsPerGroup`: 32 rows
-//! row-owned, 8 split head dim); threadgroup memory `memoryBytes(head_dim)`
-//! row-owned, `dsplitMemoryBytes(head_dim)` split head dim. 128 threads. Buffers as the paged
+//! Launch contract: `rowsPerGroup` query rows a threadgroup (32 row-owned,
+//! 8 split head dim), threadgroup memory `memoryBytes(head_dim)` row-owned,
+//! `dsplitMemoryBytes(head_dim)` split head dim, 128 threads. The grid is
+//! either `(tiles, num_heads)` or one dimension of `tiles * num_heads`
+//! groups, query tile fastest (`linearGridFrom`); the entry maps both to
+//! the same tile and head. Buffers as the paged
 //! attention ABI (`antfly_metal_paged_attention_params`).
 
 const std = @import("std");
@@ -1256,18 +1258,27 @@ pub fn rowsPerGroup(head_dim: usize) usize {
     return if (head_dim > 128) 8 else 32;
 }
 
-/// The entry takes a one-dimensional grid, query tile fastest then head, so
-/// the threadgroups in flight at once are consecutive tiles of one head and
-/// read one KV head's rows. A two-dimensional grid of the same tiles is not
-/// scheduled row by row: with two KV heads (A4B's global layers) the
-/// threadgroups in flight read both KV heads' rows, and the head_dim-512
-/// kernel ran 6.7% slower than over one KV head (7.06 against 7.57 TFLOPS on
-/// an M4 Max, 896 rows over 32,768 keys); over the linear grid both run at
-/// 7.57. Each threadgroup's arithmetic is unchanged.
+/// Keys from which the launch takes the one-dimensional grid. Over a
+/// one-dimensional grid the threadgroups in flight at once are consecutive
+/// tiles of one head and read one KV head's rows; a two-dimensional grid of
+/// the same tiles is not scheduled row by row, so with two KV heads (A4B's
+/// global layers) its threadgroups in flight read both KV heads' rows. At
+/// 32,768 keys the head_dim-512 kernel ran 6.7% slower over the
+/// two-dimensional grid (7.06 against 7.57 TFLOPS on an M4 Max, 896 rows);
+/// over short histories the one-dimensional grid lost 0.7 to 5 ms a prompt
+/// up to 3,477 tokens. Each threadgroup's arithmetic is the same either way.
+pub const linear_grid_min_keys: usize = 8192;
+
+/// Whether a launch over `kv_tokens` keys takes the one-dimensional grid.
+pub fn linearGridFrom(kv_tokens: usize) bool {
+    return kv_tokens >= linear_grid_min_keys;
+}
+
 pub fn renderEntry(comptime desc: Prefill) []const u8 {
     return fmt(
-        \\kernel void {0s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {{
+        \\kernel void {0s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 grid_group [[threadgroup_position_in_grid]]) {{
         \\    const uint tiles = (p.q_len + {3d}u) / {4d}u;
+        \\    const uint group = grid_group.x + grid_group.y * tiles;
         \\    antfly_prefill_attention_{2s}<{1d}u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));
         \\}}
         \\
@@ -1298,9 +1309,9 @@ test "prefill attention renders the row-owned entries" {
     const source = comptime renderFamily(&instances);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_prefill_attention_sg8<96u>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "p.sliding_window == 0u ||") != null);
-    // One-dimensional grids, query tile fastest: 32 rows a row-owned group, 8 split.
-    try std.testing.expect(std.mem.indexOf(u8, source, "const uint tiles = (p.q_len + 31u) / 32u;\n    antfly_prefill_attention_sg8<96u>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "const uint tiles = (p.q_len + 7u) / 8u;\n    antfly_prefill_attention_dsplit<512u>") != null);
+    // Either grid maps to a tile and head, query tile fastest: 32 rows a row-owned group, 8 split.
+    try std.testing.expect(std.mem.indexOf(u8, source, "const uint tiles = (p.q_len + 31u) / 32u;\n    const uint group = grid_group.x + grid_group.y * tiles;\n    antfly_prefill_attention_sg8<96u>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "const uint tiles = (p.q_len + 7u) / 8u;\n    const uint group = grid_group.x + grid_group.y * tiles;\n    antfly_prefill_attention_dsplit<512u>") != null);
     try std.testing.expectEqual(@as(usize, (4 * 1024 + 32) * 4), memoryBytes(128));
 }
 
