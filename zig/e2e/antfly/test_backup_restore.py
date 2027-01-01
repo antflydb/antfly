@@ -10503,7 +10503,7 @@ def _restored_split_statement(
         exact_hourly_total,
         failure_category,
         hourly_query_result,
-        print_admission_failure,
+        query_failure_diagnostics,
         statement_read_time,
     )
 
@@ -10542,40 +10542,18 @@ def _restored_split_statement(
             assert instant > minimum
         return instant, result["revision_token"]
 
-    def diagnose(start):
-        # Restrict diagnostics to the responding node's new output. A missing
-        # or rotated log must never mask the original error.
-        if start is None:
-            return
-        try:
-            with admission_log.open("rb") as stream:
-                end = os.fstat(stream.fileno())
-                if os.path.samestat(start, end) and end.st_size > start.st_size:
-                    size = min(end.st_size - start.st_size, 65536)
-                    stream.seek(end.st_size - size)
-                    print_admission_failure(stream.read(size).decode(errors="replace"))
-        except OSError:
-            pass
-
     # Carry the same sender budget across complete, lagging publications.
     # wait_until can retry HTTP errors, which must fail the first read here.
     deadline_ns = time.monotonic_ns() + 30_000_000_000
     expired = "restored split did not expose the cross-range write within 30s"
     while True:
-        try:
-            start = admission_log.stat() if admission_log is not None else None
-        except OSError:
-            start = None
-        remaining_ms = (deadline_ns - time.monotonic_ns()) // 1_000_000
-        assert remaining_ms > 0, expired
-        try:
+        with query_failure_diagnostics(admission_log, table):
+            remaining_ms = (deadline_ns - time.monotonic_ns()) // 1_000_000
+            assert remaining_ms > 0, expired
             observed = read(remaining_ms)
             # requests limits socket inactivity. Reject a late complete body too.
             remaining_ns = deadline_ns - time.monotonic_ns()
             assert remaining_ns > 0, expired
-        except Exception:
-            diagnose(start)
-            raise
         if observed is not None:
             return observed
         time.sleep(min(0.25, remaining_ns / 1_000_000_000))

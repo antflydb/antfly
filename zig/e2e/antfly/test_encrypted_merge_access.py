@@ -26,6 +26,7 @@ from e2e_scheduler import e2e_resource
 from test_auth import AuthApi
 from test_context_sources_auth import _as, _create_user
 from test_encrypted_mixed_merge import _run_mixed_merge
+from test_hourly_statement import query_failure_diagnostics
 from test_index_lifecycle import _leann_vector
 
 _DONOR = "0:small"
@@ -66,7 +67,7 @@ def _ranking_failure_code(body):
     return "unclassified"
 
 
-def _check_reader(api, table, documents, allowed):
+def _check_reader(api, table, documents, allowed, *, listener_log=None):
     # The same query scores all three source documents, including the
     # transferred donor as its strongest candidate. No caller-side filter.
     expected = [_DONOR, _RECEIVER, "z:untouched"] if not allowed else [allowed]
@@ -74,6 +75,7 @@ def _check_reader(api, table, documents, allowed):
         reader.auth = (_READER, _READER)
         base = f"{api}/tables/{table}"
 
+        @query_failure_diagnostics(listener_log, table)
         def rank(index, vector, visible):
             response = reader.post(
                 f"{base}/query",
@@ -130,7 +132,7 @@ def test_encrypted_guarded_merge_row_grants(
         # every listener while all are online. Never re-enroll after restart.
         if len(stages) < 2:
             assert voters == (0, 1, 2)
-            for url in cluster.data_api_urls:
+            for voter, url in enumerate(cluster.data_api_urls):
                 api = AuthApi(url, cluster)
                 with api.s:
                     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -139,7 +141,13 @@ def test_encrypted_guarded_merge_row_grants(
                     # Warm the unrestricted grant before cutover. After
                     # cutover prove the donor is still the only visible row,
                     # then withdraw it before interrupting voter 6.
-                    _check_reader(url, table, documents, _DONOR if stages else None)
+                    _check_reader(
+                        url,
+                        table,
+                        documents,
+                        _DONOR if stages else None,
+                        listener_log=cluster.data_log_paths[voter],
+                    )
                     allowed = _RECEIVER if stages else _DONOR
                     predicate = {"term": {"tier": documents[allowed]["tier"]}}
                     stored = api.put(
@@ -152,6 +160,7 @@ def test_encrypted_guarded_merge_row_grants(
                 table,
                 documents,
                 _RECEIVER if stages else _DONOR,
+                listener_log=cluster.data_log_paths[voter],
             )
         stages.append(voters)
 
