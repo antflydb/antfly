@@ -241,12 +241,23 @@ def test_grouped_sources_drive_downstream_graph(
                 if completion == "idle":
                     table.run_until_idle()
                 deadline = background_progress_deadline()
-                edges = table.edges("turn_graph", "thread/t1", "about", 0)
-                while completion != "idle" and len(edges) != 2:
-                    if deadline.expired(table.pending_work_stats(), completed=len(edges)):
-                        break
+                while True:
+                    try:
+                        edges = table.edges("turn_graph", "thread/t1", "about", 0)
+                    except af.BusyError as exc:
+                        # A background producer may still own the apply lock
+                        # or be proving the source coverage for this graph.
+                        # After an explicit drain the very first read must work.
+                        if completion == "idle" or not str(exc).endswith(("ReadUnavailable", "IndexRebuilding")):
+                            raise
+                        if deadline.expired(table.pending_work_stats(), completed=0):
+                            raise
+                    else:
+                        if completion == "idle" or len(edges) == 2:
+                            break
+                        if deadline.expired(table.pending_work_stats(), completed=len(edges)):
+                            break
                     time.sleep(0.1)
-                    edges = table.edges("turn_graph", "thread/t1", "about", 0)
                 assert not errors, errors
                 assert len(edges) == 2, (edges, inputs, table.pending_work_stats())
                 assert {base64.b64decode(edge["target_b64"]).decode() for edge in edges} == {
