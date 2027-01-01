@@ -671,7 +671,9 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
         [approval(1, 7), approval(1, 7), intent(1)],
         [(approval(1, 7)[0], approval(1, 9)[1]), intent(1)],
         [(approval(1, 7)[0], b"short"), intent(1)],
+        [(approval(1, 7)[0], approval(1, 7)[1][:56]), intent(1)],
         [(approval(1, 7)[0], approval(1, 7)[1][:-1]), intent(1)],
+        [(approval(1, 7)[0], approval(1, 7)[1] + b"x"), intent(1)],
         [(prefix + b"floor:garbage", b"x"), floor(2)],
         [(prefix + b"rollout:bad", b"x"), intent(2)],
     )

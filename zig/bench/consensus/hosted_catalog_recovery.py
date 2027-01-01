@@ -471,7 +471,8 @@ def read_mixed_document(
     counter=None,
     timeout=8,
 ):
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     retries = Counter()
     uri = reader + (
         f"/db/v1/tables/placed/documents/{key}?consistency={MIXED_READ_CONSISTENCY}"
@@ -488,6 +489,13 @@ def read_mixed_document(
                 remaining = deadline - time.monotonic()
                 assert remaining > 0, (key, count, retries)
                 status, body, headers = json_response(uri, "GET", timeout=remaining)
+            except TimeoutError as err:
+                err.add_note(
+                    f"ReadIndex GET key={key} count={count} reader={reader} "
+                    f"start_ns={int(started * 1e9)} timeout_s={timeout} "
+                    f"attempt_budget_s={remaining:.3f} prior_retries={dict(retries)}"
+                )
+                raise
             finally:
                 if admission is not None:
                     admission.release()
@@ -1578,6 +1586,8 @@ def write_failure_evidence(path):
     # they cannot crowd out the smaller number of uncertain outcomes.
     refused = deque(maxlen=8)
     unknown = deque(maxlen=16)
+    interrupted = deque(maxlen=8)
+    raft_apply = deque(maxlen=24)
     reads = deque(maxlen=12)
     try:
         with path.open(errors="replace") as stream:
@@ -1587,6 +1597,20 @@ def write_failure_evidence(path):
                     or "data read-index wait failed" in line
                 ):
                     reads.append(line.strip()[:512])
+                elif "QuePaxa write wait interrupted " in line:
+                    # A matching local receipt can still resolve this wait.
+                    interrupted.append(line.strip()[:512])
+                elif any(
+                    marker in line
+                    for marker in (
+                        "data apply backlog group_id=",
+                        "data raft local apply group_id=",
+                        "data raft apply wait timed out group_id=",
+                    )
+                ):
+                    # Capture the apply budget, queue and watermark together.
+                    # An advanced watermark cannot confirm the proposal.
+                    raft_apply.append(line.strip()[:512])
                 elif "data raft pre-admission failed" in line:
                     refused.append(line.strip()[:512])
                 elif any(
@@ -1603,15 +1627,31 @@ def write_failure_evidence(path):
     except OSError as err:
         return {"error": str(err)}
     evidence = {"refusals": list(refused), "unconfirmed": list(unknown)}
+    if interrupted:
+        evidence["interrupted_waits"] = list(interrupted)
+    if raft_apply:
+        evidence["raft_apply"] = list(raft_apply)
     if reads:
         evidence["reads"] = list(reads)
     return evidence
+
+
+class UnconfirmedWriteResponse(AssertionError):
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body[:256].decode(errors="replace")
+        super().__init__(status, self.body)
 
 
 class UnconfirmedIncrement(AssertionError):
     def __init__(self, client, count, reason):
         self.client = client
         self.count = count
+        self.failure = (
+            {"status": reason.status, "body": reason.body}
+            if isinstance(reason, UnconfirmedWriteResponse)
+            else {"error": type(reason).__name__}
+        )
         super().__init__(f"writer_{client} increment {count} unconfirmed: {reason}")
 
 
@@ -1673,12 +1713,17 @@ def read_cold_receipt(uri, deadline, *, reader):
     )
 
 
-def report_unconfirmed_increments(readers, key, expected, deadline):
+def report_unconfirmed_increments(readers, key, expected, failures, deadline):
     # Each writer has at most one outstanding increment. Observing its new
     # count proves visibility. An older count cannot rule out a later commit.
     for reader in readers:
         uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
-        evidence = {"reader": reader, "key": key, "attempted": expected}
+        evidence = {
+            "reader": reader,
+            "key": key,
+            "attempted": expected,
+            "write_failures": failures,
+        }
         try:
             # The same local port exhaustion can affect the diagnostic GET.
             for attempt in range(31):
@@ -1797,7 +1842,8 @@ def measure_public_mixed_rows(
                 retries[reason] += 1
                 time.sleep(min(delay, max(0, deadline - time.monotonic())))
                 continue
-            assert status == 201, (status, body)
+            if status != 201:
+                raise UnconfirmedWriteResponse(status, body)
             result = json.loads(body)
             assert result["status"] == "committed", result
             return result, retries
@@ -1990,16 +2036,20 @@ def measure_public_mixed_rows(
         except Exception:
             wait(futures)
             attempts = {}
+            failures = {}
             for future in futures:
                 if isinstance(err := future.exception(), UnconfirmedIncrement):
                     key, _ = assignments[err.client]
                     field = f"writer_{err.client}" if contended else "count"
                     attempts.setdefault(key, {})[field] = err.count
+                    failures.setdefault(key, {})[field] = err.failure
             # Bound diagnostics across all independent keys as well as all
             # readers. They cannot turn the original failure into a success.
             deadline = time.monotonic() + 60
             for key, expected in attempts.items():
-                report_unconfirmed_increments(readers, key, expected, deadline)
+                report_unconfirmed_increments(
+                    readers, key, expected, failures[key], deadline
+                )
             raise
         data_finished = time.monotonic_ns()
         catalog_results = [future.result() for future in catalog_futures]
@@ -13833,6 +13883,37 @@ class SqlCatalogFixture:
             ),
         )
 
+    @staticmethod
+    def outcome(headers):
+        values = headers.get_all("X-Antfly-Raft-Mutation-Outcome", ())
+        return values[0] if len(values) == 1 else None
+
+    def created(self, response):
+        # A committed journal entry can record a semantic rejection.
+        status, body, headers = response
+        outcome = self.outcome(headers)
+        assert (status, outcome) == (200, "committed-v1"), (status, outcome, body[:300])
+        receipt = json.loads(body)
+        assert isinstance(receipt, dict) and receipt.keys() == {"success"}, receipt
+        return receipt
+
+    def rejoin_create_decoder(self, command, leader, writer, survivors):
+        # A fresh Raft table reserves a statement timeline. A numeric floor or
+        # even the previous split activation cannot replace live decoder votes.
+        status, body, headers = self.submit(leader, command)
+        assert (
+            status == 426
+            and body == b"TableTopologyProtocolUpgradeRequired"
+            and self.outcome(headers) == "not-proposed-v1"
+        ), (status, body)
+        for voter in survivors:
+            assert self.observe(voter, command) is None
+        start_catalog_voter(
+            self.cluster, writer, "raft", "recover", "raft", initial_placement=False
+        )
+        await_ready(self.cluster, (writer, *survivors))
+        return await_raft_metadata_leader(self.cluster)
+
     def exercise_query_source(self, voter):
         history = []
         for mutation in (
@@ -13918,6 +13999,10 @@ class SqlCatalogFixture:
         # and deadline, and never extend this retry to mutation submission.
         assert query.keys() in ({"sql_catalog_prepare"}, {"sql_catalog_outcome"})
         retry_errors = (*retry_errors, b"MetadataSnapshotUnavailable")
+        if "sql_catalog_prepare" in query:
+            # The decoder activation may have committed. Preparation cannot
+            # submit the user's DDL, so re-read with exactly the same nonce.
+            retry_errors += (b"MetadataMutationOutcomeUnknown",)
         deadline = time.monotonic() + 15
         while True:
             status, body, headers = self.sql_catalog(voter, query)
@@ -13925,10 +14010,7 @@ class SqlCatalogFixture:
                 return json.loads(body)
             assert (
                 status == 503
-                and (
-                    body in retry_errors
-                    or headers.get("X-Antfly-Raft-Mutation-Outcome") == "not-applied-v1"
-                )
+                and (body in retry_errors or self.outcome(headers) == "not-applied-v1")
                 and time.monotonic() < deadline
             ), (voter, status, body[:300])
             time.sleep(0.1)
@@ -13939,9 +14021,9 @@ class SqlCatalogFixture:
             status, body, headers = self.sql_catalog(
                 voter, {"sql_catalog_mutate": command}
             )
-            if (status, headers.get("X-Antfly-Raft-Mutation-Outcome")) != (
-                503,
+            if status != 503 or self.outcome(headers) not in (
                 "not-applied-v1",
+                "not-proposed-v1",
             ):
                 return status, body, headers
             assert time.monotonic() < deadline, (voter, status, body)
@@ -13982,15 +14064,14 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
         release = Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             try:
-                task, (status, body, _) = start_dropped_http_reply(
+                task, upstream = start_dropped_http_reply(
                     pool,
                     resources,
                     release,
                     committed,
                     lambda command: catalog.submit(writer, command),
                 )
-                assert status == 200 and json.loads(body) is not None, (status, body)
-                receipt = json.loads(body)
+                receipt = catalog.created(upstream)
                 pending_description = (
                     "submitted while only one metadata voter was reachable"
                 )
@@ -14021,7 +14102,7 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
             solo, {"sql_catalog_mutate": pending}
         )
         assert status in (503, 504), (status, body[:300])
-        isolated_outcome = headers.get("X-Antfly-Raft-Mutation-Outcome")
+        isolated_outcome = catalog.outcome(headers)
 
         restart_catalog_majority(
             cluster,
@@ -14034,15 +14115,23 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
             await_raft_metadata_leader(cluster) if metadata_backend == "raft" else solo
         )
         assert catalog.observe(current, committed) == receipt
-        status, body, _ = catalog.submit(current, committed)
-        assert status == 200 and json.loads(body) == receipt, (status, body)
+        replay = catalog.submit(current, committed)
+        assert catalog.created(replay) == receipt
         pending_receipt = catalog.observe(current, pending)
         if isolated_outcome in ("not-proposed-v1", "not-applied-v1"):
             assert pending_receipt is None, pending_receipt
-        status, body, _ = catalog.submit(current, pending)
-        assert status == 200 and json.loads(body) is not None, (status, body)
-        retried = json.loads(body)
+        # The original receipt must be available with the writer still down.
+        # Only a *new* Raft reservation needs all the statement decoders online.
+        rejoined = metadata_backend == "raft" and pending_receipt is None
+        if rejoined:
+            current = catalog.rejoin_create_decoder(pending, current, writer, survivors)
+        retried = catalog.created(catalog.submit(current, pending))
         assert pending_receipt is None or pending_receipt == retried
+        if rejoined:
+            # Keep the query-source changes and second cold recovery on the
+            # original survivors, even if the returning process won an election.
+            cluster.stop(writer)
+            current = await_raft_metadata_leader(cluster)
         assert catalog.observe(current, pending) == retried
 
         def verify_tables(voter):
@@ -14054,7 +14143,8 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
                 (pending, pending_description),
             ):
                 target = command["mutation"]
-                row = tables[target["storage_name"]]
+                row = tables.get(target["storage_name"])
+                assert row is not None, (voter, target["storage_name"], sorted(tables))
                 assert (
                     row["table_id"] == target["table_id"]
                     and row["description"] == description
@@ -14081,6 +14171,7 @@ def exercise_catalog_lost_reply(binary, root, metadata_backend):
                 {
                     "phase": "metadata_catalog_lost_reply",
                     "query_source_receipts": len(source_history),
+                    "create_decoder_rejoined": rejoined,
                     "backend": metadata_backend,
                     "stopped_writer": writer,
                     "cold_voters": survivors,
@@ -14249,8 +14340,12 @@ def exercise_catalog_disk_full(
             for voter in (writer, full):
                 status, body = request(cluster, voter, "POST", snapshot_path, {})
                 assert status == 503, (voter, status, body[:300])
-            status, body, headers = submit(full, pending)
-            rejected = headers.get(outcome_header)
+            # Capture the refusal from the failed voter itself. Retrying a
+            # proven refusal would poll a full disk until the test times out.
+            status, body, headers = catalog.sql_catalog(
+                full, {"sql_catalog_mutate": pending}
+            )
+            rejected = catalog.outcome(headers)
             assert (status, rejected) == (503, "not-proposed-v1"), (
                 status,
                 rejected,
@@ -14641,6 +14736,40 @@ def verify_cold_catalog_objects(
     )
 
 
+def stop_catalog_writer(cluster, writer, pause_ms):
+    """Optionally hold the surviving quorum across a mixed-workload crash."""
+    if not pause_ms:
+        cluster.stop(writer)
+        return
+    assert len(cluster.processes) == 3 and writer in cluster.processes
+    survivors = []
+    with ExitStack() as resume:
+        for node, process in cluster.processes.items():
+            if node == writer:
+                continue
+            assert process.poll() is None, f"metadata voter {node} already exited"
+            process.send_signal(signal.SIGSTOP)
+            resume.callback(process.send_signal, signal.SIGCONT)
+            survivors.append(node)
+        cluster.stop(writer)
+        start = time.monotonic_ns()
+        time.sleep(pause_ms / 1000)
+        elapsed = time.monotonic_ns() - start
+    print(
+        json.dumps(
+            {
+                "phase": "metadata_survivor_pause",
+                "writer": writer,
+                "survivors": survivors,
+                "requested_ms": pause_ms,
+                "start_ns": start,
+                "elapsed_ms": elapsed / 1e6,
+            }
+        ),
+        flush=True,
+    )
+
+
 def exercise_placed(
     binary,
     root,
@@ -14660,6 +14789,7 @@ def exercise_placed(
     snapshot_repair_interrupt=False,
     previous_replacement_metadata_binary=None,
     mixed_metadata_crash=False,
+    mixed_metadata_pause_ms=0,
     **workload,
 ):
     ranked = metadata_backend == "quepaxa" and bool(workload.get("journaled_ddl"))
@@ -14713,7 +14843,7 @@ def exercise_placed(
             if before_stop is not None:
                 before_stop()
             crash_ns = time.monotonic_ns()
-            cluster.stop(writer)
+            stop_catalog_writer(cluster, writer, mixed_metadata_pause_ms)
             return writer, crash_ns
 
         assert_initial_placement(
@@ -15680,6 +15810,13 @@ if __name__ == "__main__":
         action="store_true",
         help="Kill the metadata leader or worker between catalog creates while the data workload runs",
     )
+    parser.add_argument(
+        "--mixed-metadata-pause-ms",
+        type=int,
+        default=0,
+        metavar="MS",
+        help="Pause both metadata survivors during --mixed-metadata-crash for a routing outage",
+    )
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument(
         "--mixed-default-schema",
@@ -16030,6 +16167,12 @@ if __name__ == "__main__":
             "--mixed-voter-crash requires matching backends and --mixed-rows with at least two clients and four iterations. "
             "It reads through both survivors and does not use catalog creates or row lifecycle options."
         )
+    if args.mixed_metadata_pause_ms < 0 or (
+        args.mixed_metadata_pause_ms and not args.mixed_metadata_crash
+    ):
+        parser.error(
+            "--mixed-metadata-pause-ms requires --mixed-metadata-crash and a nonnegative duration"
+        )
     if args.mixed_metadata_crash and (
         args.mixed_catalog_creates < 2 * args.mixed_catalog_concurrency
         or (args.metadata_backend == "quepaxa") != args.quepaxa_data
@@ -16175,6 +16318,7 @@ if __name__ == "__main__":
                 mixed_catalog_concurrency=args.mixed_catalog_concurrency,
                 mixed_catalog_kind=args.mixed_catalog_kind,
                 mixed_metadata_crash=args.mixed_metadata_crash,
+                mixed_metadata_pause_ms=args.mixed_metadata_pause_ms,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary
                 else None,

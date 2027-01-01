@@ -8296,6 +8296,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         behind,
         snapshot,
         quepaxa,
+        missing_decoder,
         earlier_decoder,
         later_decoder,
         votes,
@@ -8322,7 +8323,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
         defer store.active_resolver_apply_position = .{};
         switch (cut) {
-            .bound_session => {},
+            .bound_session, .missing_decoder => {},
             .standalone => store.active_resolver_apply_position = .{},
             .no_term => store.active_resolver_apply_position.term = 0,
             .behind => cp.commit_index = 1,
@@ -8349,7 +8350,12 @@ test "initial child root receipt requires enrollment current reporter and exact 
         } else {
             try tx.put(cp_key, &encodeMetadataCheckpoint(cp));
         }
-        try tx.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id), try std.json.Stringify.valueAlloc(a, decoder, .{}));
+        const decoder_key = try ApplyStore.topologyActivationKeyForGroup(&buf, group_id);
+        if (cut == .missing_decoder) {
+            try tx.delete(decoder_key);
+        } else {
+            try tx.put(decoder_key, try std.json.Stringify.valueAlloc(a, decoder, .{}));
+        }
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .submission));
         const admission = store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .ordered);
         switch (cut) {
@@ -8502,6 +8508,7 @@ test "initial child root receipt requires enrollment across released Raft provis
             .{ .index = 3, .term = 1, .data = place },
         });
         defer outcome.deinit();
+        if (outcome.failure) |err| return err;
     }
     const reservation = (try store.initialGroupReservation(group, range.group_id)) orelse return error.MissingInitialGroupReservation;
     try std.testing.expect(proof.activeMatches(reservation));
@@ -23698,7 +23705,7 @@ fn testReleasedRestorePublication(source: enum { retained, replayed }) !void {
         const cp_key = try a.dupe(u8, try ApplyStore.keyForGroup(&buf, group));
         const decoder_key = try a.dupe(u8, try ApplyStore.topologyActivationKeyForGroup(&buf, group));
         // A syntactically valid reservation alone cannot bypass the marker.
-        for (0..10) |fault| {
+        for (0..11) |fault| {
             var tx = try store.store.beginWriteTxn();
             defer tx.abort();
             store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
@@ -23728,6 +23735,7 @@ fn testReleasedRestorePublication(source: enum { retained, replayed }) !void {
                     try std.testing.expectError(error.NotFound, tx.get(try restore_staging.jobKey(&buf, group, other.id)));
                     continue;
                 },
+                10 => try tx.delete(decoder_key),
                 else => unreachable,
             }
             try applyRestoreStagingForTest(&store, &tx, group, reserve);

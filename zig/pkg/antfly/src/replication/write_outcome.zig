@@ -28,6 +28,34 @@ pub const Outcome = enum {
     }
 };
 
+// Local to one fresh, anonymous row batch. Only an explicit refusal or
+// proven non-delivery can return a forwarded attempt to preparation.
+pub const RowDispatch = enum {
+    preparing,
+    submitted,
+
+    pub fn forwardedFailure(self: RowDispatch, err: anyerror) anyerror {
+        // Only a leader refusal before dispatch permits another hop.
+        if (self == .preparing and (err == error.LeaderUnavailable or err == error.GroupLeaderUnavailable)) return err;
+        const classified = self.failure(err);
+        return if (classified == error.PreDispatchDecisionAdmissionUnavailable) error.StorageReadTemporarilyUnavailable else classified;
+    }
+
+    pub fn failure(self: RowDispatch, err: anyerror) anyerror {
+        const refusal = switch (err) {
+            error.StorageBusy, error.GenerationTransitionActive, error.ReadIndexTimeout => error.PreDispatchDecisionAdmissionUnavailable,
+            else => preDispatchRoutingError(err, true),
+        };
+        if (self == .preparing) return refusal;
+        if (err == error.Timeout or err == error.DeadlineExceeded or err == error.Canceled or err == error.Cancelled)
+            return error.RaftBatchWriteOutcomeUnknown;
+        if (refusal == err) return err;
+        if (refusal == error.PreDispatchDecisionAdmissionUnavailable or refusal == error.PreDispatchCatalogGenerationChanged)
+            return error.RaftBatchWriteOutcomeUnknown;
+        return err;
+    }
+};
+
 /// Losing a peer connection can interrupt the request or its reply. This
 /// identifies a transport failure without establishing a delivery state.
 pub fn isPeerConnectionFailure(err: anyerror) bool {

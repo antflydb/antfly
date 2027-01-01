@@ -2031,6 +2031,8 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
         lose_probe: bool = false,
         lose_cleanup_authority: bool = false,
         cleanup_deadline: ?u64 = null,
+        lost_attempt_deadline: ?u64 = null,
+        observed_deadline: ?u64 = null,
         trace: ?*Trace = null,
         monitor: ?*transactions.DurableSessionStore = null,
         drop_controls: []const producer.Phase = &.{},
@@ -2041,6 +2043,7 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
             if (self.lose_probe) {
                 self.lose_probe = false;
                 if (self.lose_cleanup_authority) self.cleanup_deadline = context.deadline_ns;
+                if (self.lost_attempt_deadline != null) self.observed_deadline = context.deadline_ns;
                 return error.ReadUnavailable;
             }
             if (self.reads_blocked) return error.ReadUnavailable;
@@ -2048,7 +2051,11 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
         }
         fn term(ptr: *anyopaque, context: local.api_operation.RequestContext) !?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.cleanup_deadline) |expected| try std.testing.expectEqual(@as(?u64, expected), context.deadline_ns);
+            if (self.cleanup_deadline) |expected| {
+                // A compare may reserve time for its receipt, never renew the cap.
+                const deadline = context.deadline_ns orelse return error.MissingCleanupDeadline;
+                try std.testing.expect(deadline <= expected and expected - deadline <= 2 * std.time.ns_per_s);
+            }
             if (self.lose_cleanup_authority) {
                 self.lose_cleanup_authority = false;
                 return error.MetadataSnapshotUnavailable;
@@ -2071,6 +2078,7 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
             };
             self.reads_blocked = fault == .read_unavailable;
             self.lose_probe = fault == .lost_probe;
+            if (self.lose_probe) self.lost_attempt_deadline = context.deadline_ns;
             if (applied) if (self.trace) |trace| {
                 if (context.sql_completion_submission) |witness| witness.* = true;
                 switch (try phase(self.monitor.?)) {
@@ -2260,10 +2268,17 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     // A committed FINISH can lose both the reply and the first read of
     // its receipt. Recover only by observing the exact indexed record.
     const before_receipt = host.proposals;
+    host.lost_attempt_deadline = null;
+    host.observed_deadline = null;
     host.fault = .lost_probe;
     try admitted.finish(a);
     try std.testing.expect(!host.lose_probe);
     try std.testing.expectEqual(before_receipt + 1, host.proposals);
+    // Even if the submitted FINISH uses all of its RPC budget, its
+    // receipt must still be observable under the original cleanup cap.
+    try std.testing.expect(host.lost_attempt_deadline != null);
+    try std.testing.expect(host.observed_deadline != null);
+    try std.testing.expect(host.lost_attempt_deadline.? < host.observed_deadline.?);
     try std.testing.expectEqual(.finishing, try phase(&source));
     try native.until(&source, .idle, 2);
     native.rejected_controls = 2;

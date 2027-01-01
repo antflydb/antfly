@@ -25,6 +25,7 @@ import requests
 from helpers import assert_created_index, read_committed_document, wait_until
 from test_backup_restore import both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+from test_hourly_statement import statement_read_time
 
 three_by_three_backup_cluster = _cluster_fixture
 
@@ -204,10 +205,28 @@ def _assert_retrieval_pipeline(backup_api, cluster=None):
     )
     assert batch["inserted"] == 2
 
+    minimum = None
+    read_options = {}
     if cluster is not None:
+        # A different gateway can serve an earlier published cut. Bind both
+        # reads to the writer's complete batch, including the nonmatching row.
+        published = backup_api.post(
+            f"/tables/{table_name}/query",
+            {"profile": True, "limit": 3, "order_by": [{"field": "_id"}]},
+        )
+        assert _query_hit_ids(published) == ["doc:a", "doc:b"], published
+        cut = published["responses"][0]
+        minimum = statement_read_time(cut, 1, "published")
+        read_options = {
+            "consistency": {
+                "mode": "at_least",
+                "minimum_revision_token": cut["revision_token"],
+            }
+        }
         backup_api = type(backup_api)(backup_api.s, cluster.data_api_urls[1], None)
-    result = wait_until(
-        lambda: backup_api.post(
+
+    def retrieve(**options):
+        return backup_api.post(
             "/agents/retrieval",
             {
                 "query": "find retrieval docs",
@@ -217,10 +236,14 @@ def _assert_retrieval_pipeline(backup_api, cluster=None):
                         "table": table_name,
                         "full_text_search": {"query": "body:retrieval"},
                         "limit": 5,
+                        **options,
                     }
                 ],
             },
-        ),
+        )
+
+    result = wait_until(
+        lambda: retrieve(**read_options),
         timeout_s=30.0,
         interval_s=0.5,
     )
@@ -249,8 +272,18 @@ def _assert_retrieval_pipeline(backup_api, cluster=None):
         },
     )
     assert built["query_request"]["full_text_search"] == built["query"], built
-    response = backup_api.post(f"/tables/{table_name}/query", built["query_request"])
-    assert [hit["_id"] for hit in response["responses"][0]["hits"]["hits"]] == ["doc:a"]
+    query = built["query_request"]
+    if minimum is not None:
+        query = {**query, **read_options, "profile": True}
+    response = backup_api.post(f"/tables/{table_name}/query", query)
+    assert _query_hit_ids(response) == ["doc:a"]
+    if minimum is not None:
+        statement_read_time(response["responses"][0], 1, "at_least", minimum=minimum)
+        # A caught-up gateway could return the expected hit while silently
+        # dropping the nested query's consistency requirement.
+        with pytest.raises(requests.HTTPError) as exc:
+            retrieve(consistency={"mode": "at_least", "minimum_revision_token": "bad"})
+        assert exc.value.response.status_code == 400
 
 
 @both_replication_backends

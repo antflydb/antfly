@@ -1714,7 +1714,6 @@ def test_partition_birth_fault_targets_only_new_child_receipts():
 class OcrPublicationFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
-        self.block_decoder = threading.Event()
         self.hold_extraction = threading.Event()
         self.extraction_append = None
         self.extraction_publisher = None
@@ -1729,6 +1728,20 @@ class OcrPublicationFault(OwnerLinkFault):
         offset = 123 + (32 if body[122] & 2 else 0) + 48
         entry = parse_owner_control(body[offset:-32], "")
         batch = entry.get("batch")
+        # An activated shard wraps the batch in statement_entry.Wire.
+        # Only decode its declared row field, never arbitrary document text.
+        if "statement_v1" in entry:
+            stamp = entry["statement_v1"]
+            rows = entry.get("statement_rows")
+            if (
+                batch is not None
+                or not isinstance(stamp, list)
+                or len(stamp) != 128
+                or stamp[:4] != list(b"ATS1")
+                or not isinstance(rows, str)
+            ):
+                return None
+            batch = parse_owner_control(rows, "")
         if not isinstance(batch, dict):
             return None
         publication = batch.get("_artifact_publication")
@@ -1744,11 +1757,6 @@ class OcrPublicationFault(OwnerLinkFault):
         if path != "/quepaxa/v1/peer" or len(body) < 45:
             return False
         sender = int.from_bytes(body[5:13], "little")
-        receiver = int.from_bytes(body[13:21], "little")
-        if self.block_decoder.is_set():
-            # Only voter 6's capability checks fail. Ordinary replication
-            # and maintenance stay live.
-            return body[:5] == b"QPN1\x13" and 6 in (sender, receiver)
         if not self.hold_extraction.is_set():
             return False
         mode = self.extraction_mode(body)
@@ -1765,6 +1773,40 @@ class OcrPublicationFault(OwnerLinkFault):
             if self.extraction_publisher is None:
                 self.extraction_publisher = sender
             return sender == self.extraction_publisher
+
+
+def test_ocr_fault_only_matches_an_extraction_publication_in_the_command():
+    publication = {
+        "_artifact_publication": {
+            "producer_kind": "enrichment",
+            "producer_name": "document_units_v1",
+            "mode": "publish",
+        }
+    }
+
+    def record(payload, predecessor=False):
+        frame = bytearray(123)
+        frame[:5] = b"QPN1\x01"
+        frame[122] = 3 if predecessor else 1
+        frame.extend(bytes((32 if predecessor else 0) + 48))
+        frame.extend(json.dumps(payload).encode())
+        return bytes(frame) + bytes(32)
+
+    extract = OcrPublicationFault.extraction_mode
+    assert extract(record({"batch": publication})) == "publish"
+    entry = {
+        "statement_v1": list(b"ATS1" + bytes(124)),
+        "batch": None,
+        "statement_rows": json.dumps(publication),
+    }
+    assert extract(record(entry, True)) == "publish"
+    for invalid in (
+        {"batch": publication},
+        {"statement_v1": [0] * 128},
+        {"statement_rows": "{"},
+        {"statement_rows": json.dumps({"inserts": {"decoy": publication}})},
+    ):
+        assert extract(record({**entry, **invalid})) is None
 
 
 class CdcUploadFault(OwnerLinkFault):
@@ -2756,7 +2798,7 @@ def inject_owner_link_fault(window, params, monkeypatch):
         fault_type = BackupReplyFault
     elif window == "partition_child_receipt":
         fault_type = PartitionBirthFault
-    elif window in ("ocr_decoder", "ocr_stage"):
+    elif window == "ocr_stage":
         fault_type = OcrPublicationFault
     elif window.startswith("cdc_"):
         fault_type = CdcUploadFault
@@ -2828,7 +2870,7 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     proxy_raft = (
         peers_only
         or params.get("crash") == "raft_quorum"
-        or window in ("initial_fk_child_provision", "ocr_decoder", "ocr_stage")
+        or window in ("initial_fk_child_provision", "ocr_stage")
     )
     proxy_catalog = (
         window

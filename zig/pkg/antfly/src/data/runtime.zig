@@ -541,40 +541,14 @@ const IndexOwnerPermission = struct {
     audited_installation: ?@import("antfly_local_sources").storage_db_relational_index_validation.InstallCommand = null,
 };
 
-// Local to one fresh, anonymous row batch. Only an explicit refusal or
-// proven non-delivery can return a forwarded attempt to preparation.
-const RowDispatch = enum {
-    preparing,
-    submitted,
+const RowDispatch = @import("../replication/write_outcome.zig").RowDispatch;
 
-    fn ordinary(req: antfly.db.types.BatchRequest) bool {
-        // Public HTTP installs this local result sink even for a plain counter.
-        var rows = req;
-        rows.seed_report = null;
-        return rows.hasOnlyOrdinaryDocumentEffects();
-    }
-
-    fn forwardedFailure(self: RowDispatch, err: anyerror) anyerror {
-        // Only a leader refusal before dispatch permits another hop.
-        if (self == .preparing and (err == error.LeaderUnavailable or err == error.GroupLeaderUnavailable)) return err;
-        const classified = self.failure(err);
-        return if (classified == error.PreDispatchDecisionAdmissionUnavailable) error.StorageReadTemporarilyUnavailable else classified;
-    }
-
-    fn failure(self: RowDispatch, err: anyerror) anyerror {
-        const refusal = switch (err) {
-            error.StorageBusy, error.GenerationTransitionActive, error.ReadIndexTimeout => error.PreDispatchDecisionAdmissionUnavailable,
-            else => @import("../replication/write_outcome.zig").preDispatchRoutingError(err, true),
-        };
-        if (self == .preparing) return refusal;
-        if (err == error.Timeout or err == error.DeadlineExceeded or err == error.Canceled or err == error.Cancelled)
-            return error.RaftBatchWriteOutcomeUnknown;
-        if (refusal == err) return err;
-        if (refusal == error.PreDispatchDecisionAdmissionUnavailable or refusal == error.PreDispatchCatalogGenerationChanged)
-            return error.RaftBatchWriteOutcomeUnknown;
-        return err;
-    }
-};
+fn ordinaryRows(req: antfly.db.types.BatchRequest) bool {
+    // Public HTTP installs this local result sink even for a plain counter.
+    var rows = req;
+    rows.seed_report = null;
+    return rows.hasOnlyOrdinaryDocumentEffects();
+}
 
 /// Request-local proof for the legacy Raft wire format. Never serialized,
 /// cached across requests, or used as a decoder activation barrier.
@@ -2939,7 +2913,7 @@ pub const RaftTableApplyStateMachine = struct {
                 error.TimelineVersionConflict => .version_conflict,
                 else => return err,
             };
-            self.recordApplyFailure(group_id, entry.index, entry.term, outcome);
+            self.recordApplyRejection(group_id, entry.index, entry.term, outcome, outcome == .intent_conflict and decoded.ordered_intent_rejection);
             return;
         };
         if (DataServer.trace_statement_rounds) current_apply.owner = platform_time.monotonicNs() -| owner_start;
@@ -8778,13 +8752,27 @@ pub const ManagedRaftRanges = struct {
         };
     }
 
-    fn pollPointWrite(self: *ManagedRaftRanges, pending: PendingWrite) !?@import("managed_row_log.zig").Outcome {
+    const PointWriteObservation = union(enum) {
+        waiting,
+        superseded,
+        applied: @import("managed_row_log.zig").Outcome,
+    };
+
+    fn pollPointWrite(self: *ManagedRaftRanges, pending: PendingWrite) !PointWriteObservation {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(pending.group) orelse return error.ManagedWriteOutcomeUnknown;
         if (mount.owner_epoch != pending.serial) return error.ManagedWriteOutcomeUnknown;
-        if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return null;
-        return try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional);
+        if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return .waiting;
+        const outcome = mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional) catch |err| {
+            // A projection conflict by itself can also be a damaged receipt.
+            // Check the log before releasing the mount's incarnation lock.
+            if (err == error.ConflictingDataApplyBatch and
+                mount.host.replica.wal.confirmsProposalSuperseded(pending.index, pending.term))
+                return .superseded;
+            return err;
+        };
+        return .{ .applied = outcome };
     }
 
     var observation_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
@@ -8937,13 +8925,21 @@ pub const ManagedRaftRanges = struct {
         while (std.Io.Clock.awake.now(self.io).nanoseconds < observation_deadline) {
             control.observation.ensureActive() catch |err| return self.observationFailed(pending, observation_ms, err);
             const observed = self.pollPointWrite(pending) catch |err| return self.observationFailed(pending, observation_ms, err);
-            if (observed) |outcome| return ops.WriteReceipt.fromApplied(
-                pending.term,
-                pending.index,
-                outcome,
-                if (operation != null) .identified else .batch,
-            );
-            self.io.sleep(.fromMilliseconds(2), .awake) catch |err| return self.observationFailed(pending, observation_ms, err);
+            switch (observed) {
+                .applied => |outcome| return ops.WriteReceipt.fromApplied(
+                    pending.term,
+                    pending.index,
+                    outcome,
+                    if (operation != null) .identified else .batch,
+                ),
+                .superseded => {
+                    // Excluding this position says nothing about earlier attempts
+                    // under an operation ID. Keep those on receipt reconciliation.
+                    if (operation != null) return self.observationFailed(pending, observation_ms, error.ManagedWriteSuperseded);
+                    return error.ManagedWriteSuperseded;
+                },
+                .waiting => self.io.sleep(.fromMilliseconds(2), .awake) catch |err| return self.observationFailed(pending, observation_ms, err),
+            }
         }
         return self.observationFailed(pending, observation_ms, error.DeadlineExceeded);
     }
@@ -23061,6 +23057,16 @@ pub const DataServer = struct {
     fn submitArtifactCatalog(job: *ArtifactPublicationJob, catalog: @import("antfly_local_sources").storage_db_artifact_inventory.Command, control_route: DataRaftBatchRoute) !void {
         const publication = @import("antfly_local_sources").storage_db_artifact_publication;
         if (!std.mem.eql(u8, &catalog.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
+        if (comptime statement_test_faults) {
+            // An installed statement barrier already covers the OCR decoder.
+            // Refuse the reader upgrade before either engine admits the catalog.
+            if (catalog.binding.effect_protocol == @import("antfly_local_sources").storage_db_artifact_inventory.ocr_recovery_protocol) {
+                job.server.requireTestDelivery("ANTFLY_TEST_UNAVAILABLE_OCR_DECODER") catch |err| {
+                    job.failure_phase = .submit;
+                    return if (err == error.ReadUnavailable) error.ApplicationDecoderUnavailable else err;
+                };
+            }
+        }
         try submitArtifactPublicationBatch(job, .{ .artifact_catalog = catalog, .sync_level = .write }, control_route);
         // Protocol 16 and later install the authority, obligations and
         // validation in stageOrdered. A second proposal can arrive after
@@ -36113,7 +36119,11 @@ pub const DataServer = struct {
                     // Combined rows use the earliest translated deadline.
                     route.admission_deadline_ns = queued.deadline;
                     route.admission_deadline_io = queued.quorum.clock.io;
-                    return ctx.server.submitMountedStatementOnce(ctx.host, a, route, name, queued.req, queued.quorum.cancellation, null, .ordinary, effects);
+                    // A selected follower can also be retried individually after
+                    // a refused batch. Give each such attempt its own proof.
+                    var attempt: @import("quepaxa_table.zig").TableHost.RowAttempt = .{ .shared_effects = effects };
+                    ctx.server.submitMountedStatementOnce(ctx.host, a, route, name, queued.req, queued.quorum.cancellation, null, .ordinary, &attempt) catch |err|
+                        return attempt.failure(err);
                 }
             };
             return mounted.queueStatementRows(alloc, table, rows, admitted_fence, clock, cancellation, Runner{ .server = self, .host = mounted }, Runner.submit);
@@ -36131,7 +36141,7 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
         key: ?@import("quepaxa_table.zig").RequestKey,
         authority: MountedAdmission,
-        batch_effects: ?*bool,
+        row_attempt: ?*@import("quepaxa_table.zig").TableHost.RowAttempt,
     ) !void {
         // An inbox must first acquire destination work. All other context
         // commands stay on the mount that planned them.
@@ -36262,7 +36272,7 @@ pub const DataServer = struct {
             const routes = if (direct and !refreshed_peers) shards.endpoints.observe() else null;
             const proposal_time = self.dataRaftRealtimeNs();
             const root = mounted.submitMutation(.{
-                .batch_effects = batch_effects,
+                .row_attempt = row_attempt,
                 .owner = owner,
                 .table = table,
                 .descriptor = desc,
@@ -36353,7 +36363,7 @@ pub const DataServer = struct {
             fence.admission_trigger_minter != null or fence.admission_trigger_grant.len != 0 or
             fence.admission_body_digest != null or fence.admission_command_digest != null) return false;
         if (req.source_producer != .ordinary or req.sync_level != .write or req.timestamp_ns != 0 or
-            req.document_version_scheme != .admit_current or req.transforms.len != 0 or !RowDispatch.ordinary(req)) return false;
+            req.document_version_scheme != .admit_current or req.transforms.len != 0 or !ordinaryRows(req)) return false;
         for (req.writes) |row| if (row.prepared_domain != null or row.json_null_fields.len != 0) return false;
         return true;
     }
@@ -36515,7 +36525,7 @@ pub const DataServer = struct {
         const deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
         try cancellation.check();
         var dispatch: RowDispatch = .preparing;
-        const fresh_rows = local_work == null and RowDispatch.ordinary(req);
+        const fresh_rows = local_work == null and ordinaryRows(req);
         // Negotiate once, before any possible submission. A failed or
         // ambiguous labelled write can never initiate a legacy retry.
         const cancel = if (fence.admission_cancellation.ptr != null) &signal else null;
@@ -37455,7 +37465,7 @@ pub const DataServer = struct {
         // A local SQL gateway can originate a lock for a group it does not
         // host. Only the receiver of a forwarded request must avoid blind hops.
         const origin_lock = authority == .transaction and req.sql_lock != null and forwarding.locally_originated;
-        const fresh_rows = write_route_fence != null and RowDispatch.ordinary(req);
+        const fresh_rows = write_route_fence != null and ordinaryRows(req);
         var dispatch: RowDispatch = .preparing;
         self.proposeRaftBatchGroupWithLeaderWait(
             alloc,
@@ -42678,7 +42688,7 @@ pub const DataServer = struct {
             .clock = clock,
             .cancellation = if (route.cancellation) |signal| signal.token() else cancellation,
         };
-        const fresh_rows = identity == null and RowDispatch.ordinary(req);
+        const fresh_rows = identity == null and ordinaryRows(req);
         const classify = antfly.public_api.distributed_txn.preDispatchRoutingError;
         var peers = remote.acquireControlReadGeneration(budget) catch |err|
             return if (fresh_rows) classify(err, .{}) else err;
@@ -53532,11 +53542,15 @@ pub const DataServer = struct {
         const reference = remote_metadata.supports_runtime_reference.load(.acquire);
         var placements: QuepaxaReportPlacements = .empty;
         defer placements.deinit(self.alloc);
-        var report = (try self.cloneHeartbeatStoreStatusReport(registration.store_id, reference, &placements)) orelse return error.StoreReportBaseMismatch;
+        // A local placement change can invalidate the heartbeat between
+        // scheduling and publication. Metadata still owns the acknowledged
+        // cursor. Recollect immediately and diff against it, letting metadata
+        // reject the base if its own copy changed.
+        var report = (try self.cloneHeartbeatStoreStatusReport(registration.store_id, reference, &placements)) orelse return error.StaleLocalGroupStatusGeneration;
         defer freeStoreStatusReportOwned(self.alloc, &report);
         for (report.group_statuses) |*group_status| {
             if (placements.get(group_status.group_id)) |placement| {
-                const host = self.quepaxa_shards orelse return error.StoreReportBaseMismatch;
+                const host = self.quepaxa_shards orelse return error.StaleLocalGroupStatusGeneration;
                 const voters = if (placement.public) host.publicVoters(group_status.group_id, placement.version) else null;
                 try validateQuepaxaHeartbeat(group_status.*, voters);
                 continue;
@@ -53550,7 +53564,7 @@ pub const DataServer = struct {
             if (self.managed_raft_ranges) |ranges|
                 try ranges.refreshCheckpointRaftReports(self.alloc, &report.group_statuses, self.backgroundRealtimeMs());
         }
-        if (self.local_group_status_generation.load(.acquire) != ownership_generation) return error.StoreReportBaseMismatch;
+        if (self.local_group_status_generation.load(.acquire) != ownership_generation) return error.StaleLocalGroupStatusGeneration;
         if (try self.publishStoreReportUpdateWithBudget(report, reference, budget)) {
             self.last_store_status_report_at_ms.store(self.backgroundMonotonicMs(), .release);
             self.clearMetadataBootstrapRetry();
@@ -53571,14 +53585,14 @@ pub const DataServer = struct {
         // placement or its voters changed, require a complete collection.
         if (status.raft_term != 0 or status.raft_membership_index != 0 or status.raft_applied_index != 0 or
             status.local_leader or status.joint_consensus or status.local_voter != (voters != null) or
-            status.voter_set_known != (voters != null)) return error.StoreReportBaseMismatch;
+            status.voter_set_known != (voters != null)) return error.StaleLocalGroupStatusGeneration;
         const count = if (voters) |set| set.count else 0;
         const fingerprint: antfly.metadata.table_manager.VoterSetFingerprint = if (voters) |set|
             antfly.metadata.table_manager.voterSetFingerprint(set.nodes(), null)
         else
             @splat(0);
         if (status.voter_count != count or !std.mem.eql(u8, &status.voter_set_fingerprint, &fingerprint))
-            return error.StoreReportBaseMismatch;
+            return error.StaleLocalGroupStatusGeneration;
     }
 
     fn cloneHeartbeatStoreStatusReport(
@@ -70665,6 +70679,7 @@ fn consumerTests() type {
                 observations: std.atomic.Value(usize) = .init(0),
                 reject_next: std.atomic.Value(bool) = .init(false),
                 cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation = null,
+                last_base: ?store_report_update.Cursor = null,
                 accepted_basis: ?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis = null,
 
                 fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
@@ -70714,6 +70729,7 @@ fn consumerTests() type {
                     if (self.reject_next.swap(false, .acq_rel)) return error.StoreReportBaseMismatch;
                     var update = try std.json.parseFromSlice(store_report_update.Update, alloc, request.body, .{});
                     defer update.deinit();
+                    self.last_base = update.value.base;
                     var digest: [32]u8 = undefined;
                     std.crypto.hash.sha2.Sha256.hash(request.body, &digest, .{});
                     const cursor: store_report_update.Cursor = .{
@@ -70824,10 +70840,12 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
             // A rejected retained base is handled by the worker and consumed
             // by the exact dispatch/error path used by the control loop.
+            const rejected_at = server.backgroundMonotonicMs();
             fake.reject_next.store(true, .release);
             try Fake.dispatch(&server, .heartbeat);
             server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
             try std.testing.expect(server.store_report_publisher.cursor == null);
+            try std.testing.expect(server.store_report_update_retry_at_ms >= rejected_at + std.time.ms_per_s);
             try std.testing.expectEqual(@intFromError(error.StoreReportRepairRequired), server.store_report_failure.load(.acquire));
             try server.reportStoreStatusForControl(.full);
             try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
@@ -70846,14 +70864,23 @@ fn consumerTests() type {
             server.store_report_update_retry_at_ms = 0;
             try Fake.fullRound(&server);
             try std.testing.expect(server.store_report_publisher.cursor != null);
-            // Ownership invalidation before a queued heartbeat requires repair,
-            // never publication of the cached generation or a fatal control error.
+            // Retirement can invalidate a queued heartbeat before it reaches
+            // the worker. No update reached metadata, so the next collection
+            // can use the last acknowledged cursor immediately.
+            const prior = server.store_report_publisher.cursor;
+            const writes_before_retirement = fake.writes.load(.acquire);
             server.invalidateLocalGroupStatusCache();
             try Fake.dispatch(&server, .heartbeat);
             server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
-            try server.reportStoreStatusForControl(.full);
-            server.store_report_update_retry_at_ms = 0;
+            try std.testing.expectEqual(writes_before_retirement, fake.writes.load(.acquire));
+            try std.testing.expectEqualDeep(prior, server.store_report_publisher.cursor);
+            try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.store_report_update_retry_at_ms);
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
             try Fake.fullRound(&server);
+            try std.testing.expectEqual(writes_before_retirement + 1, fake.writes.load(.acquire));
+            try std.testing.expectEqualDeep(prior, fake.last_base);
+            try std.testing.expect(server.store_report_publisher.cursor.?.sequence > prior.?.sequence);
             const writes_before_cancel = fake.writes.load(.acquire);
             // Cancellation also joins a first collection, before a baseline exists.
             fake.entered.store(false, .release);
@@ -73029,13 +73056,13 @@ fn consumerTests() type {
             try std.testing.expect(cached.get(100).?.public);
             const row = report.group_statuses[0];
             try DataServer.validateQuepaxaHeartbeat(row, voters);
-            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(row, null));
+            try std.testing.expectError(error.StaleLocalGroupStatusGeneration, DataServer.validateQuepaxaHeartbeat(row, null));
             var changed = voters;
             changed.members[1] = 5;
-            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(row, changed));
+            try std.testing.expectError(error.StaleLocalGroupStatusGeneration, DataServer.validateQuepaxaHeartbeat(row, changed));
             var mixed = row;
             mixed.raft_applied_index = 12;
-            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(mixed, voters));
+            try std.testing.expectError(error.StaleLocalGroupStatusGeneration, DataServer.validateQuepaxaHeartbeat(mixed, voters));
         }
 
         test "data runtime heartbeat cache cannot regress to an older full report" {
@@ -91779,6 +91806,59 @@ fn consumerTests() type {
             try std.testing.expectEqual(before + 1, source.snapshot_fence_generation);
         }
 
+        test "remote metadata source backs off between complete catalog passes while polling cancellation" {
+            const Fixture = struct {
+                ns: u64 = 0,
+                cancel: bool,
+                stopped: std.atomic.Value(bool) = .init(false),
+                calls: [2]usize = .{ 0, 0 },
+                first_timeouts: [2]u32 = .{ 0, 0 },
+
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.ns };
+                }
+
+                fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    self.ns += @intCast(timeout.duration.raw.toNanoseconds());
+                    if (self.cancel and self.ns >= 320 * std.time.ns_per_ms) self.stopped.store(true, .release);
+                }
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    const voter = @intFromBool(std.mem.startsWith(u8, request.uri, "http://second.invalid/"));
+                    if (self.calls[voter] == 0) self.first_timeouts[voter] = request.timeout_ms.?;
+                    self.calls[voter] += 1;
+                    return error.RemoteUnavailable;
+                }
+            };
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Fixture.now;
+            vtable.sleep = Fixture.sleep;
+            for ([_]bool{ false, true }) |cancel| {
+                var fixture = Fixture{ .cancel = cancel };
+                const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+                const a = std.testing.allocator;
+                var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://first.invalid", "http://second.invalid" }, &.{.{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } }}, io);
+                defer source.deinit();
+                source.setting_authority_secret = "catalog-outage-test-secret";
+                source.setting_authority_issuer = "catalog-outage-test";
+                const request: antfly.public_api.operation.RequestContext = .{
+                    .deadline_ns = 600 * std.time.ns_per_ms,
+                    .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+                    .cancellation = .fromAtomic(&fixture.stopped),
+                };
+                try std.testing.expectError(if (cancel) error.Canceled else error.DeadlineExceeded, source.readSystemCatalog(a, request, .{ .backup_cohort_read = 9 }));
+                // Both voters are tried at 0, 10, 30, 70, 150, 310 and
+                // 560 ms unless canceled inside the first capped pause.
+                const passes: usize = if (cancel) 6 else 7;
+                try std.testing.expectEqual([_]usize{ passes, passes }, fixture.calls);
+                try std.testing.expectEqual([_]u32{ 500, 500 }, fixture.first_timeouts);
+                try std.testing.expectEqual(@as(u64, if (cancel) 320 else 600) * std.time.ns_per_ms, fixture.ns);
+            }
+        }
+
         test "remote metadata source pins read affinity for a whole pass" {
             const a = std.testing.allocator;
             const Stub = struct {
@@ -93366,9 +93446,9 @@ fn consumerTests() type {
             var rows: antfly.db.types.BatchRequest = .{ .deletes = &.{"row"}, .seed_report = .{ .ptr = &sink, .report = struct {
                 fn report(_: *anyopaque, _: []const u8) void {}
             }.report } };
-            try std.testing.expect(RowDispatch.ordinary(rows));
+            try std.testing.expect(ordinaryRows(rows));
             rows.activate_range_tracking = true;
-            try std.testing.expect(!RowDispatch.ordinary(rows));
+            try std.testing.expect(!ordinaryRows(rows));
             for ([_]anyerror{ error.DeadlineExceeded, error.Timeout }) |timeout| {
                 try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, RowDispatch.preparing.failure(timeout));
                 try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, RowDispatch.preparing.forwardedFailure(timeout));
