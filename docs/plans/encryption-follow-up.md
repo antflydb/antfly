@@ -336,7 +336,7 @@ and library `9afff8fcd115` in 248.87 seconds.
 
 The broader offline run passed 8,503 tests and 327 subtests in 671.83
 seconds. It began before the final staging changes. The two separate
-schema suites passed 19 tests. These runs overlap. The 236-case engine
+schema suites passed 19 tests. These runs overlap. The 237-case engine
 contract and ladder passed 416 focused Python tests. The latter check
 validates the contract independently of the native build.
 
@@ -364,7 +364,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-236 engine regressions. They include separate 4,096-range proof recovery
+237 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -375,7 +375,10 @@ transfers, graph filters with row grants, primary graph membership without
 an unrelated text producer and active table replacement
 fences. Grouped passage scoring and expansion must exclude deleted
 parents. A named embedding read must pin the selected producer and
-recheck its dependencies and incarnation. The gates also cover voter journal and checkpoint publication,
+recheck its dependencies and incarnation. Graph model inputs must come
+from the pinned text page even after document replacement. A field
+needed only for scoring must be removed before traversal. The gates
+also cover voter journal and checkpoint publication,
 rewrap cleanup, graph denials at cutover, canceled point reads and
 native restore evidence across cold reopen. Five promotion checks
 require the promoted primary to preserve its log through two restarts and
