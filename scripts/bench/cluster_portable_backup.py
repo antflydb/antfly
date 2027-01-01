@@ -35,6 +35,8 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Event
 
+import pytest
+
 from lite_backup_encryption import (
     archive_operation_costs,
     archive_sha256,
@@ -48,15 +50,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "zig/e2e/antfly"))
 
 import requests  # noqa: E402
+from conftest import _isolate_owner_workspace  # noqa: E402
+from encryption_qualification import VoterAdapter  # noqa: E402
 from helpers import wait_until  # noqa: E402
 from recovery.evidence import unique_fields  # noqa: E402
+from recovery.key_dependency import validate_wal_owner  # noqa: E402
+from recovery.quepaxa import parse_consensus_owner  # noqa: E402
 from test_auth import AUTH_BOOTSTRAP_PASSWORD  # noqa: E402
 from test_backup_restore import (  # noqa: E402
     BACKUP_CONNECTION,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
-    _assert_quepaxa_table_protection,
+    _assert_owner_device,
+    _assert_table_protection,
+    _assert_workspace_paths,
     _create_cluster_table_when_admitted,
+    _is_metadata_not_leader_response,
+    _owner_paths,
     _seed_cluster_docs_when_writable,
 )
 from test_encrypted_volume_recovery import keyring  # noqa: E402
@@ -71,36 +81,90 @@ VERIFY_BATCH_BYTES = 4 * 1024 * 1024
 
 @contextmanager
 def running_cluster(args, root, *, protect_replicas):
-    cluster = ThreeByThreeBackupCluster(
-        str(args.binary),
-        root_parent=root,
-        backend=args.backend,
-        protect_quepaxa_replica=protect_replicas,
+    # Keep each keyring and all temporary files on the supplied device.
+    # A protected Raft voter checks the mount itself as its owner workspace.
+    workspace = args.work_dir if protect_replicas else root
+    if protect_replicas and args.backend == "raft" and not workspace.is_mount():
+        raise ValueError("protected Raft requires the mounted volume as --work-dir")
+    options = (
+        VoterAdapter(args.backend).protected_options()
+        if protect_replicas
+        else {"backend": args.backend}
     )
-    try:
-        yield cluster
-    except BaseException as exc:
-        exc.add_note(cluster.debug_logs())
-        raise
-    finally:
-        cluster.stop()
+    with pytest.MonkeyPatch.context() as patch:
+        _isolate_owner_workspace(patch, workspace)
+        for setting in (
+            "ANTFLY_RAFT_CHECKPOINT_ENTRIES",
+            "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE",
+            "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE",
+        ):
+            patch.delenv(setting, raising=False)
+        cluster = ThreeByThreeBackupCluster(
+            str(args.binary), root_parent=workspace, **options
+        )
+        try:
+            if cluster.backend != args.backend or cluster.data_backend != args.backend:
+                raise ValueError("cluster changed replication backend")
+            if protect_replicas:
+                if workspace.is_mount():
+                    _assert_owner_device(workspace, cluster)
+                else:
+                    # QuePaxa also supports a private subdirectory of a volume.
+                    _assert_workspace_paths(workspace, *_owner_paths(cluster))
+            yield cluster
+        except BaseException as exc:
+            exc.add_note(cluster.debug_logs())
+            raise
+        finally:
+            cluster.stop()
 
 
-def verified_store_counts(stores, groups, voters):
+def verified_store_counts(stores, groups, voters, *, backend):
     """Count authenticated owners without exporting any key or store material."""
-    if len(set(groups)) != 3 or len(set(voters)) != 3:
+    if backend not in ("raft", "quepaxa"):
+        raise ValueError("unsupported voter backend")
+    if (
+        len(groups) != 3
+        or len(voters) != 3
+        or len(set(groups)) != 3
+        or len(set(voters)) != 3
+    ):
         raise ValueError("expected three protected shards and three voters")
-    expected = {(str(group), str(voter)) for group in groups for voter in voters}
+    expected = {(group, voter) for group in groups for voter in voters}
     remaining = expected.copy()
+    roots = {}
+    applications = {}
+    catalog = None
     for owner in stores:
-        if not owner.startswith("quepaxa-wal/"):
+        if owner.startswith("quepaxa-wal/"):
+            incarnation, application, group, epoch, voter, _ = parse_consensus_owner(
+                owner
+            )
+            if catalog is None:
+                catalog = incarnation
+            if (
+                backend != "quepaxa"
+                or catalog != incarnation
+                or applications.setdefault(group, application) != application
+                or epoch != 1
+            ):
+                raise ValueError("unexpected or duplicate consensus WAL owner")
+        elif owner.startswith("antfly/data-raft/wal/"):
+            match = validate_wal_owner(owner)
+            if backend != "raft" or match is None:
+                raise ValueError("unexpected or duplicate consensus WAL owner")
+            root, group, voter = match[1], int(match[2]), int(match[3])
+            if roots.setdefault(voter, root) != root:
+                raise ValueError("changed Raft voter root")
+        else:
             continue
-        _, _, _, group, epoch, voter = owner.split("/")
-        if epoch != "1" or (group, voter) not in remaining:
+        if (group, voter) not in remaining:
             raise ValueError("unexpected or duplicate consensus WAL owner")
         remaining.remove((group, voter))
     if remaining:
         raise ValueError("missing consensus WAL owner")
+    if len(set(roots.values())) != len(roots):
+        raise ValueError("reused Raft voter root")
     # One session store and one root projection per voter. Each shard replica
     # adds a group projection, a primary, a change journal and a consensus WAL.
     if len(stores) != 2 * len(voters) + 4 * len(expected):
@@ -113,36 +177,50 @@ def verified_store_counts(stores, groups, voters):
     }
 
 
+def audit_stopped_voters(cluster, groups, markers):
+    stores = _assert_table_protection(cluster, groups, markers)
+    counts = verified_store_counts(
+        stores, groups, cluster.data_node_ids, backend=cluster.backend
+    )
+    return stores, counts
+
+
 def coordinator_url(cluster, *, restore=False, non_owner=False):
-    if cluster.backend == "quepaxa":
-        if not restore:
+    if not restore:
+        if cluster.backend == "quepaxa":
             return cluster.data_urls[0]
+        leader = cluster.metadata_stable_leader_id(timeout_s=60)
+        assert leader is not None, "No stable metadata leader"
+        return cluster.metadata_admin_urls[leader - 1]
 
-        def restore_endpoint():
-            for public, admin in zip(
-                cluster.metadata_public_urls, cluster.metadata_admin_urls, strict=True
-            ):
-                try:
-                    response = requests.get(f"{public}/restore/jobs", timeout=2)
-                except (requests.ConnectionError, requests.Timeout):
-                    continue
-                if non_owner:
-                    if (
-                        response.status_code == 503
-                        and response.headers.get("X-Antfly-Metadata-Not-Leader")
-                        == "true"
-                    ):
-                        return admin
-                elif response.status_code == 200:
+    # Discover the current restore owner before submitting the mutation.
+    # A Raft leader can still be warming up its public catalog.
+    def restore_endpoint():
+        for public, admin in zip(
+            cluster.metadata_public_urls, cluster.metadata_admin_urls, strict=True
+        ):
+            try:
+                response = requests.get(
+                    f"{public}/restore/jobs", timeout=2, allow_redirects=False
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                continue
+            if response.status_code == 503:
+                if non_owner and _is_metadata_not_leader_response(response):
                     return admin
-            return None
+                continue
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("unexpected restore owner response")
+            if not non_owner and not _is_metadata_not_leader_response(response):
+                return admin
+        return None
 
-        url = wait_until(restore_endpoint, timeout_s=60)
-        assert url, f"No QuePaxa restore endpoint available (non_owner={non_owner})"
-        return url
-    leader = cluster.metadata_stable_leader_id(timeout_s=60)
-    assert leader is not None, "No stable metadata leader"
-    return cluster.metadata_admin_urls[leader - 1]
+    url = wait_until(restore_endpoint, timeout_s=60)
+    assert url, (
+        f"No {cluster.backend} restore endpoint available (non_owner={non_owner})"
+    )
+    return url
 
 
 def measure_cli(binary, *args, stdout=subprocess.DEVNULL, stderr=None, attempts=None):
@@ -525,8 +603,8 @@ def run(args, root, report):
     source = "source"
     restored = "restored"
     seen_store_ids = set()
-    protect_source = args.protect_quepaxa_replicas
-    protect_restore = protect_source or args.protect_quepaxa_restore_replicas
+    protect_source = args.protect_replicas
+    protect_restore = protect_source or args.protect_restore_replicas
     fixture = Fixture(args.rows, args.value_bytes)
     fixture_digest = hashlib.sha256()
     markers = [marker.encode() for marker in fixture.canaries.values()]
@@ -547,8 +625,11 @@ def run(args, root, report):
         raw_value_bytes=args.rows * args.value_bytes,
         server_rss_poll_interval_seconds=SERVER_RSS_INTERVAL_SECONDS,
         replicas_per_shard=3,
-        protected_quepaxa_replicas=protect_source,
-        protected_quepaxa_restore_replicas=protect_restore,
+        protected_replicas=protect_source,
+        protected_restore_replicas=protect_restore,
+        protected_quepaxa_replicas=args.backend == "quepaxa" and protect_source,
+        protected_quepaxa_restore_replicas=args.backend == "quepaxa"
+        and protect_restore,
         backup_deadline_seconds=args.backup_deadline_seconds,
         restore_wait_seconds=args.restore_wait_seconds,
         exercise_restore_owner_handoff=args.exercise_restore_owner_handoff,
@@ -692,11 +773,9 @@ def run(args, root, report):
         check_binary()
         if protect_source:
             stop_data_voters(cluster)
-            source_stores = _assert_quepaxa_table_protection(cluster, groups, markers)
+            source_stores, counts = audit_stopped_voters(cluster, groups, markers)
             seen_store_ids.update(source_stores.values())
-            report["source_verified_store_counts"] = verified_store_counts(
-                source_stores, groups, cluster.data_node_ids
-            )
+            report["source_verified_store_counts"] = counts
             report["source_verified_directory_stores"] = len(source_stores)
 
     expected_bundle = None
@@ -832,17 +911,19 @@ def run(args, root, report):
                     assert job["published_table_count"] == 1, job
                     assert job["completed_table_count"] == 1, job
                     assert job["durability_pending_table_count"] == 0, job
+                    if cluster.backend == "raft":
+                        assert wait_until(
+                            lambda: cluster.refresh_table_identity(restored),
+                            timeout_s=30,
+                        ), "restored table was not published"
                     topology = replicated(cluster, restored)
                     assert staging.read_bytes() == b"reserved"
                     assert scratch == staging or not any(scratch.iterdir()), scratch
                     assert archive_sha256(archive) == digest
                     stop_data_voters(cluster)
                     if protect_restore:
-                        restored_stores = _assert_quepaxa_table_protection(
+                        restored_stores, _ = audit_stopped_voters(
                             cluster, topology[1], markers
-                        )
-                        verified_store_counts(
-                            restored_stores, topology[1], cluster.data_node_ids
                         )
                         assert seen_store_ids.isdisjoint(restored_stores.values()), (
                             "portable restore reused a previous directory store ID"
@@ -863,7 +944,7 @@ def run(args, root, report):
                     verified_replica_rows = args.rows * len(cluster.data_procs)
                     if protect_restore:
                         stop_data_voters(cluster)
-                        cold_stores = _assert_quepaxa_table_protection(
+                        cold_stores, counts = audit_stopped_voters(
                             cluster, topology[1], markers
                         )
                         assert cold_stores == restored_stores, (
@@ -880,11 +961,7 @@ def run(args, root, report):
                     "verified_replica_rows": verified_replica_rows,
                 }
                 if protect_restore:
-                    sample["verified_store_counts_after_restart"] = (
-                        verified_store_counts(
-                            cold_stores, topology[1], cluster.data_node_ids
-                        )
-                    )
+                    sample["verified_store_counts_after_restart"] = counts
                     sample["verified_directory_stores_after_restart"] = len(cold_stores)
                 samples[mode].append(sample)
                 del report["incomplete_sample"]
@@ -911,7 +988,7 @@ def stop_data_voters(cluster):
         process.wait(timeout=30)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument(
@@ -938,21 +1015,30 @@ def main():
         help="Use durable single-shard write identities for QuePaxa fixture batches",
     )
     parser.add_argument(
-        "--protect-quepaxa-replicas",
+        "--protect-replicas",
         action="store_true",
         help="Enroll and audit engine-level encryption on source and restore voters",
     )
     parser.add_argument(
-        "--protect-quepaxa-restore-replicas",
+        "--protect-restore-replicas",
         action="store_true",
         help="Enroll and audit engine-level encryption on restore voters only",
+    )
+    # Keep previously published QuePaxa commands scoped to that backend.
+    parser.add_argument(
+        "--protect-quepaxa-replicas", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--protect-quepaxa-restore-replicas",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--scratchless-plaintext",
         action="store_true",
         help="Require the CLI to restore plaintext bundles without scratch as well",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (
         args.rows < 3
         or min(args.value_bytes, args.trials, args.restore_wait_seconds) < 1
@@ -973,11 +1059,28 @@ def main():
         and not 1 <= args.backup_deadline_seconds <= 1800
     ):
         parser.error("--backup-deadline-seconds must be between 1 and 1800")
+    args.protect_replicas |= args.protect_quepaxa_replicas
+    args.protect_restore_replicas |= args.protect_quepaxa_restore_replicas
     args.binary = args.binary.resolve(strict=True)
-    with tempfile.TemporaryDirectory(
-        dir=args.work_dir.resolve(strict=True)
-    ) as directory:
-        os.environ["TMPDIR"] = directory
+    args.work_dir = args.work_dir.resolve(strict=True)
+    if (
+        (args.protect_replicas or args.protect_restore_replicas)
+        and args.backend == "raft"
+        and (not args.work_dir.is_mount() or args.work_dir.parent == args.work_dir)
+    ):
+        parser.error(
+            "protected Raft requires the mounted encrypted volume as --work-dir"
+        )
+    return args
+
+
+def main():
+    args = parse_args()
+    with (
+        tempfile.TemporaryDirectory(dir=args.work_dir) as directory,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        _isolate_owner_workspace(patch, Path(directory))
         report = {}
         try:
             with redirect_stdout(sys.stderr):

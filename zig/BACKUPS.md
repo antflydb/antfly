@@ -890,14 +890,25 @@ standard error. A timed-out sample still fails qualification.
 When a wait fails, the diagnostic server RSS includes follow-up status
 requests. These samples are excluded from the paired performance report.
 
-With `--backend quepaxa`, pass `--protect-quepaxa-replicas` to also enroll
-engine-level storage encryption on the source and destination voters. The
-benchmark authenticates primary, change-journal, projection and consensus
-WAL envelopes and checks the stopped data roots for a plaintext value
-canary per shard. Each WAL owner binds the catalog incarnation, application,
-group, original membership epoch and voter. The benchmark verifies every
-restored row after cold reopen. It then stops the data voters and repeats
-the envelope and canary checks. For each authenticated owner, the store
+For Raft and QuePaxa, use `--protect-replicas` to enroll storage encryption
+on the source voters and every fresh restore cluster. To exercise a
+volume-only source and protected restore voters, use
+`--protect-restore-replicas` instead. Each run stays on its selected
+backend. The QuePaxa-specific flag names still require `--backend quepaxa`.
+
+Pass the encrypted volume's mount point as `--work-dir` for protected Raft.
+The runner puts each cluster in a new private directory, isolates scratch
+and keyrings from caller settings, and checks the owners' device.
+The mount check cannot establish the volume's encryption policy.
+Provision and verify the encrypted volume before running the benchmark.
+
+The benchmark authenticates primary, change-journal, projection and consensus
+WAL envelopes and checks stopped data roots for a plaintext canary per shard.
+Raft binds each WAL to the voter root, group and node. QuePaxa binds
+it to the catalog incarnation, application, group, original membership
+epoch and voter. After removing the archive, recovery key and restore
+repository, the benchmark reopens the data voters and verifies every row.
+It then stops the voters and repeats the envelope and canary checks. For each authenticated owner, the store
 ID must match the one observed before restart. Every portable restore must
 use distinct store IDs from the protected source and earlier restores.
 The JSON report counts verified directories without collecting key
@@ -925,13 +936,14 @@ python3 tools/run_bounded_zig_build.py -- build antfly libantfly \
 Each trial restores one AFB and one AFE archive and alternates the order.
 Source seeding and snapshot capture run once per invocation. For a
 volume-only comparison, run the same command with a separate output
-report and omit `--protect-quepaxa-replicas`.
+report and omit `--protect-replicas`. For a protected Raft comparison on
+the same workload, change only `--backend` to `raft` and use a new report.
 
 ```sh
 zig/e2e/antfly/.venv/bin/python scripts/bench/cluster_portable_backup.py \
-  --binary zig/zig-out/bin/antfly --work-dir /mnt/encrypted/bench \
+  --binary zig/zig-out/bin/antfly --work-dir /mnt/encrypted \
   --backend quepaxa --rows 768 --value-bytes 65536 --trials 2 \
-  --protect-quepaxa-replicas --backup-deadline-seconds 300 \
+  --protect-replicas --backup-deadline-seconds 300 \
   --restore-wait-seconds 600
 ```
 

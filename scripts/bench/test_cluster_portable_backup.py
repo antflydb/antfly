@@ -16,10 +16,12 @@
 import base64
 import hashlib
 import json
+import os
 import random
 import subprocess
 from contextlib import nullcontext
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -210,7 +212,7 @@ def test_report_preserves_trial_settings_on_interruption(tmp_path, monkeypatch):
     args = SimpleNamespace(
         binary=binary,
         backend="quepaxa",
-        protect_quepaxa_replicas=True,
+        protect_replicas=True,
         rows=12,
         value_bytes=1024,
         trials=3,
@@ -469,9 +471,10 @@ def test_restore_owner_handoff_is_bounded(
 
 
 @pytest.mark.parametrize("failure", [requests.ConnectionError(), requests.Timeout()])
-def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure):
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure, backend):
     cluster = SimpleNamespace(
-        backend="quepaxa",
+        backend=backend,
         metadata_public_urls=["http://a", "http://b"],
         metadata_admin_urls=["http://admin-a", "http://admin-b"],
     )
@@ -489,8 +492,8 @@ def paired_restore(tmp_path, monkeypatch):
     args = SimpleNamespace(
         binary=binary,
         backend="quepaxa",
-        protect_quepaxa_replicas=False,
-        protect_quepaxa_restore_replicas=False,
+        protect_replicas=False,
+        protect_restore_replicas=False,
         rows=64,
         value_bytes=7,
         trials=1,
@@ -543,7 +546,18 @@ def paired_restore(tmp_path, monkeypatch):
             backend=_args.backend,
             data_procs=[Mock() for _ in range(3)],
             metadata_admin_urls=hosts,
-            last_metadata_snapshots=[{"ranges": ranges}],
+            data_node_ids=range(4, 7),
+            data_api_urls=hosts,
+            protect_replicas=protect_replicas,
+            refresh_table_identity=Mock(return_value=True),
+            last_metadata_snapshots=[
+                {
+                    "ranges": ranges,
+                    "merged_group_statuses": [
+                        {"group_id": g, "leader_store_id": g + 3} for g in (1, 2, 3)
+                    ],
+                }
+            ],
             fully_replicated_topology=Mock(return_value=(1, {1, 2, 3})),
             debug_logs=Mock(return_value=""),
             restart_crashed_nodes=restart,
@@ -665,28 +679,196 @@ def test_incomplete_restore_receipt_never_reaches_cold_reopen(
     assert "archive_operation_costs" not in trial.report
 
 
-def test_verified_store_counts_cover_each_voter_and_group():
-    groups = {71, 72, 73}
-    voters = (4, 5, 6)
-    stores = {f"directory-{n}": n for n in range(33)}
+def wal(backend, group, voter):
+    if backend == "raft":
+        return f"antfly/data-raft/wal/v1/{voter:032x}/{group}/{voter}"
+    return f"quepaxa-wal/{'af' * 32}/12/{group}/1/{voter}"
+
+
+def inventory(backend, groups, voters, offset=0):
+    stores = {f"directory-{n}": offset + n for n in range(33)}
     for group in groups:
         for voter in voters:
-            stores[f"quepaxa-wal/abcd/12/{group}/1/{voter}"] = len(stores)
-    assert bench.verified_store_counts(stores, groups, voters) == {
-        "consensus_wal": 9,
-        "other_directories": 33,
-    }
+            stores[wal(backend, group, voter)] = offset + len(stores)
+    return stores
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_verified_store_counts_cover_each_voter_and_group(backend):
+    groups = (71, 72, 73)
+    voters = (4, 5, 6)
+    stores = inventory(backend, groups, voters)
+
+    def count(owners):
+        return bench.verified_store_counts(owners, groups, voters, backend=backend)
+
+    assert count(stores) == {"consensus_wal": 9, "other_directories": 33}
     with pytest.raises(ValueError, match="duplicate protected"):
-        bench.verified_store_counts(stores | {"directory-1": 0}, groups, voters)
+        count(stores | {"directory-1": 0})
     del stores["directory-1"]
     with pytest.raises(ValueError, match="incomplete"):
-        bench.verified_store_counts(stores, groups, voters)
+        count(stores)
     stores["directory-1"] = 1
-    del stores["quepaxa-wal/abcd/12/71/1/4"]
+    del stores[wal(backend, 71, 4)]
     with pytest.raises(ValueError, match="missing consensus"):
-        bench.verified_store_counts(stores | {"other": 33}, groups, voters)
-    for wrong in ("71/2/4", "71/1/5", "74/1/4", "71/1/7"):
-        with pytest.raises(ValueError, match="unexpected or duplicate"):
-            bench.verified_store_counts(
-                stores | {f"quepaxa-wal/abcd/13/{wrong}": 33}, groups, voters
-            )
+        count(stores | {"other": 33})
+    other = "raft" if backend == "quepaxa" else "quepaxa"
+    for wrong in (
+        wal(backend, 74, 4),
+        wal(backend, 71, 7),
+        wal(other, 71, 4),
+        wal("raft", 71, 4).replace(f"{4:032x}", "e" * 32),
+        wal("quepaxa", 71, 4).replace("/1/4", "/2/4"),
+        wal("quepaxa", 71, 4).replace("/12/", "/13/"),
+        wal("quepaxa", 71, 4).replace("af" * 32, "ae" * 32),
+        wal(backend, 71, 4) + "/extra",
+    ):
+        with pytest.raises(ValueError):
+            count(stores | {wrong: 33})
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("source", [True, False])
+def test_protected_pair_audits_every_stopped_voter_before_and_after_restart(
+    paired_restore, monkeypatch, backend, source
+):
+    trial = paired_restore
+    trial.args.backend = backend
+    trial.args.protect_replicas = source
+    trial.args.protect_restore_replicas = not source
+    audits = []
+
+    def audit(cluster, groups, markers):
+        assert cluster.protect_replicas and len(markers) == 3
+        assert all(p.wait.called for p in cluster.data_procs)
+        audits.append((trial.clusters.index(cluster), cluster.restarted))
+        return inventory(backend, groups, cluster.data_node_ids, audits[-1][0] * 42)
+
+    monkeypatch.setattr(bench, "_assert_table_protection", audit)
+    report = trial.report
+    bench.run(trial.args, trial.root, report)
+    assert audits == ([(0, False)] if source else []) + [
+        (1, False),
+        (1, True),
+        (2, False),
+        (2, True),
+    ]
+    assert report["protected_replicas"] is source
+    assert report["protected_restore_replicas"] is True
+    assert report["protected_quepaxa_replicas"] is (source and backend == "quepaxa")
+    assert report["protected_quepaxa_restore_replicas"] is (backend == "quepaxa")
+    assert ("source_verified_store_counts" in report) is source
+    for mode in ("afe", "afb"):
+        (sample,) = report["samples"][mode]
+        assert sample["verified_directory_stores_after_restart"] == 42
+        assert sample["verified_store_counts_after_restart"] == {
+            "consensus_wal": 9,
+            "other_directories": 33,
+        }
+    for restored in trial.clusters[1:]:
+        assert restored.refresh_table_identity.call_count == (
+            1 if backend == "raft" else 0
+        )
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("fault", ["source-reuse", "owner-swap", "prior-restore-reuse"])
+def test_portable_restore_rejects_reused_or_reassigned_stores(
+    paired_restore, monkeypatch, backend, fault
+):
+    trial = paired_restore
+    trial.args.backend = backend
+    trial.args.protect_replicas = True
+
+    def audit(cluster, groups, _markers):
+        index = trial.clusters.index(cluster)
+        offset = index * 42
+        if fault == "source-reuse" and index == 1:
+            offset = 0
+        if fault == "prior-restore-reuse" and index == 2:
+            offset = 42
+        stores = inventory(backend, groups, cluster.data_node_ids, offset)
+        if fault == "owner-swap" and cluster.restarted:
+            a, b = wal(backend, 1, 4), wal(backend, 1, 5)
+            stores[a], stores[b] = stores[b], stores[a]
+        return stores
+
+    monkeypatch.setattr(bench, "_assert_table_protection", audit)
+    with pytest.raises(AssertionError, match="reused a previous|changed a restored"):
+        bench.run(trial.args, trial.root, trial.report)
+    assert "archive_operation_costs" not in trial.report
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_protected_cluster_uses_shared_voter_profile_and_private_keyrings(
+    monkeypatch, tmp_path, backend
+):
+    root = tmp_path.resolve()
+    binary = root / "antfly"
+    binary.touch()
+    monkeypatch.setattr(Path, "is_mount", lambda p: p == root)
+    args = bench.parse_args(
+        [
+            "--work-dir",
+            str(root),
+            "--binary",
+            str(binary),
+            "--backend",
+            backend,
+            "--protect-replicas",
+        ]
+    )
+    assert args.protect_replicas
+    cluster = Mock(backend=backend, data_backend=backend)
+    start = Mock(return_value=cluster)
+    audit = Mock()
+    monkeypatch.setattr(bench, "ThreeByThreeBackupCluster", start)
+    monkeypatch.setattr(bench, "_assert_owner_device", audit)
+    monkeypatch.setenv("ANTFLY_RAFT_WAL_KEYRING", "previous")
+    monkeypatch.setenv("ANTFLY_QUEPAXA_PRIMARY_KEYRING", "previous")
+    monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "4242")
+    with bench.running_cluster(args, root / "trial", protect_replicas=True):
+        assert os.environ["TMPDIR"] == str(root)
+        assert "ANTFLY_RAFT_WAL_KEYRING" not in os.environ
+        assert "ANTFLY_QUEPAXA_PRIMARY_KEYRING" not in os.environ
+        assert "ANTFLY_RAFT_CHECKPOINT_ENTRIES" not in os.environ
+    assert os.environ["ANTFLY_RAFT_WAL_KEYRING"] == "previous"
+    start.assert_called_once_with(
+        str(binary), root_parent=root, **bench.VoterAdapter(backend).protected_options()
+    )
+    audit.assert_called_once_with(root, cluster)
+    cluster.stop.assert_called_once_with()
+
+
+@pytest.mark.parametrize("flag", ["--protect-replicas", "--protect-restore-replicas"])
+def test_protected_flags_preserve_backend_and_mount_requirements(tmp_path, flag):
+    binary = tmp_path / "antfly"
+    binary.touch()
+    options = ["--binary", str(binary), "--work-dir", str(tmp_path)]
+    legacy = flag.replace("--protect-", "--protect-quepaxa-")
+    for setting in (flag, legacy):
+        with pytest.raises(SystemExit):
+            bench.parse_args([*options, "--backend", "raft", setting])
+        args = bench.parse_args([*options, "--backend", "quepaxa", setting])
+        assert args.protect_replicas is (flag == "--protect-replicas")
+        assert args.protect_restore_replicas is (flag == "--protect-restore-replicas")
+    for invalid in ("--identified-seed", "--exercise-restore-owner-handoff"):
+        with pytest.raises(SystemExit):
+            bench.parse_args([*options, "--backend", "raft", invalid])
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("status", [302, 403])
+def test_restore_owner_does_not_redirect_or_skip_denial(monkeypatch, backend, status):
+    cluster = SimpleNamespace(
+        backend=backend,
+        metadata_public_urls=["http://a", "http://b"],
+        metadata_admin_urls=["http://admin-a", "http://admin-b"],
+    )
+    get = Mock(side_effect=[response(status, ""), response(200, "[]")])
+    monkeypatch.setattr(requests, "get", get)
+    with pytest.raises(requests.HTTPError if status == 403 else ValueError):
+        bench.coordinator_url(cluster, restore=True)
+    get.assert_called_once_with(
+        "http://a/restore/jobs", timeout=2, allow_redirects=False
+    )
