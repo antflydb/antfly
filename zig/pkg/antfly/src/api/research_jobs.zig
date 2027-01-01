@@ -1418,6 +1418,9 @@ pub fn advanceClaimed(
         current = (try store.checkpoint(arena, claimed, outcome, lease_ms)) orelse
             return store.finish(arena, claimed, try outcome.forRelease(query_runner));
         if (current.terminal()) return current;
+        // All researchers have joined and the next claim will resume from
+        // this checkpoint. Prior phases can no longer be replayed.
+        generator.checkpointSaved();
     }
 }
 

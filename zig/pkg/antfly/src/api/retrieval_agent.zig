@@ -434,6 +434,12 @@ pub const GenerationRunner = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     source: generating.ChainControl = .{},
+    /// Shared by every model call since the last durable checkpoint.
+    submitted_since_checkpoint: ?*std.atomic.Value(bool) = null,
+
+    pub fn checkpointSaved(self: GenerationRunner) void {
+        if (self.submitted_since_checkpoint) |flag| flag.store(false, .release);
+    }
 
     pub const VTable = struct {
         check: ?*const fn (*anyopaque) anyerror!void = null,

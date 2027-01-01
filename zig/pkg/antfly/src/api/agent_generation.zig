@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One delivery record per agent request. All model rounds, retries and
-//! fallback providers share it, including concurrent research workers.
+//! One delivery record per agent request or durable checkpoint. All rounds,
+//! retries and fallback providers share it, including parallel researchers.
 const std = @import("std");
 const httpx = @import("httpx");
 const local = @import("antfly_local_sources");
@@ -109,6 +109,15 @@ pub const Pool = struct {
             self.check() catch return true;
             return false;
         }
+
+        // Avoid waking every queued handler every 5 ms for multi-second
+        // generation calls. Grants and native cancellation wake immediately.
+        fn pollDelay(raw: *const anyopaque) std.Io.Duration {
+            const self: *const Wait = @ptrCast(@alignCast(raw));
+            const interval = 50 * std.time.ns_per_ms;
+            const deadline = self.context.deadline_ns orelse return .fromNanoseconds(interval);
+            return .fromNanoseconds(@min(interval, deadline -| platform.time.monotonicNs()));
+        }
     };
 
     const Lease = struct {
@@ -126,7 +135,11 @@ pub const Pool = struct {
         try wait.check();
         var ticket = self.outstanding.tryAcquireLease() orelse return error.ConcurrencyUnavailable;
         errdefer ticket.release();
-        var slot = self.active.acquire(context.io, .{ .ptr = &wait, .is_cancelled = Wait.cancelled }) catch |err| {
+        var slot = self.active.acquire(context.io, .{
+            .ptr = &wait,
+            .is_cancelled = Wait.cancelled,
+            .poll_delay = Wait.pollDelay,
+        }) catch |err| {
             // The queue has a boolean cancellation hook. Preserve a deadline
             // expiry as a timeout so the handler can distinguish it from overload.
             try wait.check();

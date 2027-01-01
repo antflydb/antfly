@@ -1285,6 +1285,7 @@ const AgentGenerationRunner = struct {
         return .{
             .ptr = runner,
             .vtable = &.{ .execute_chain = executeChain, .check = check },
+            .submitted_since_checkpoint = &runner.delivery.submitted,
         };
     }
 
@@ -30198,6 +30199,8 @@ test "httpx agent generation never offers replay after a previous model submissi
     var blocker = try pool.acquire(runner.request_context);
     defer blocker.release();
     try std.testing.expectError(error.GeneratorTransportFailure, runner.iface().executeChain(a, chain, messages));
+    runner.iface().checkpointSaved();
+    try std.testing.expectError(error.GeneratorOutboundOverloaded, runner.iface().executeChain(a, chain, messages));
     try std.testing.expectEqual(@as(usize, 1), count.load(.acquire));
 }
 

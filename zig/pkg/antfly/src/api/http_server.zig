@@ -12185,6 +12185,7 @@ pub const ApiHttpServer = struct {
             return .{
                 .ptr = runner,
                 .vtable = &.{ .execute_chain = executeChain, .check = check },
+                .submitted_since_checkpoint = &runner.delivery.submitted,
             };
         }
 
