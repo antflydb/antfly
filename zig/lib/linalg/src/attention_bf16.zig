@@ -439,9 +439,9 @@ test "BF16 causal grouped attention gives a row the same bits whichever chunk co
     const kv_heads = 2;
     const dim = 256;
     const n = 75;
-    const width = heads * dim;
+    const row_width = heads * dim;
     var rng = std.Random.DefaultPrng.init(0xb16);
-    const q = try a.alloc(f32, n * width);
+    const q = try a.alloc(f32, n * row_width);
     defer a.free(q);
     const k = try a.alloc(f32, n * kv_heads * dim);
     defer a.free(k);
@@ -463,11 +463,11 @@ test "BF16 causal grouped attention gives a row the same bits whichever chunk co
         for (sizes, 0..) |rows, index| {
             const end = start + rows;
             const io: ?std.Io = if (index % 2 == 0) std.testing.io else null;
-            try causalGrouped256Rows(a, io, q[start * width .. end * width], k[0 .. end * kv_heads * dim], v[0 .. end * kv_heads * dim], start, rows, heads, kv_heads, chunked[start * width .. end * width]);
+            try causalGrouped256Rows(a, io, q[start * row_width .. end * row_width], k[0 .. end * kv_heads * dim], v[0 .. end * kv_heads * dim], start, rows, heads, kv_heads, chunked[start * row_width .. end * row_width]);
             start = end;
         }
         try std.testing.expectEqual(@as(usize, n), start);
         try std.testing.expectEqualSlices(f32, whole, chunked);
     }
-    try std.testing.expectError(error.InvalidAttentionShape, causalGrouped256Rows(a, null, q[0..width], k, v, 3, 1, heads, kv_heads, chunked[0..width]));
+    try std.testing.expectError(error.InvalidAttentionShape, causalGrouped256Rows(a, null, q[0..row_width], k, v, 3, 1, heads, kv_heads, chunked[0..row_width]));
 }
