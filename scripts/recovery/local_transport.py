@@ -1892,6 +1892,14 @@ def query_revocation_steps(test):
                 # Old continuation denied, sibling captures and resumes,
                 # retired key denied on both sibling cut and a new query.
                 steps[f"{role}-retained-{mode}"] = ("401:200:200:401:401",)
+                # The still-authorized reader proves a different obligation
+                # from a denied credential. The old page survives replay,
+                # then both listeners fence it. Fresh pages must still work.
+                steps[f"{role}-authorized-page-{mode}"] = {
+                    "primary": ("200",),
+                    "promoted": ("503:409:200:200",),
+                    "cold-promoted": ("409:200:200",),
+                }[role]
                 steps[f"{role}-{mode}-projection"] = ("200:401",)
                 steps[f"{role}-sql-guard-{mode}"] = ("503:503",)
             steps[f"{role}-digest-index"] = ("200:200:403:403",)

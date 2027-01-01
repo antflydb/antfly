@@ -4845,21 +4845,27 @@ def _check_standby_statement_grants(
     def verify(client, *, role="promoted"):
         for case in cases:
             observed, fresh = pages[case.mode].assert_withdrawn(client, retired, reader)
+            _record_revocation(request, f"{role}-retained-{case.mode}", *observed)
+            authorized = []
             # A 401 for the withdrawn bearer alone cannot prove whether
             # replay preserved the original cut or promotion fenced it.
             original = authorized_pages[case.mode]
             with statements.bearer_reader(client, reader) as listener:
                 if role == "primary":
-                    original.resume(listener)
+                    original.resume(listener, responses=authorized)
                 elif role == "promoted":
-                    original.assert_fenced(listener, case)
+                    original.assert_fenced(listener, case, responses=authorized)
                 else:
                     assert role == "cold-promoted"
-                    original.assert_promoted_unavailable(listener, case)
+                    original.assert_promoted_unavailable(
+                        listener, case, responses=authorized
+                    )
             if role == "promoted":
                 assert case.mode not in promoted_pages
                 promoted_pages[case.mode] = fresh
-            _record_revocation(request, f"{role}-retained-{case.mode}", *observed)
+            _record_revocation(
+                request, f"{role}-authorized-page-{case.mode}", *authorized
+            )
             current = _standby_projection(client, case, reader)
             rejected = _standby_projection(client, case, retired, revoked=True)
             _record_revocation(

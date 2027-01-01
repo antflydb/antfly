@@ -751,7 +751,7 @@ class StandbyPage:
         ):
             raise AssertionError("denied standby reader disclosed retained data")
 
-    def assert_promoted_unavailable(self, backend, current):
+    def assert_promoted_unavailable(self, backend, current, *, responses=None):
         # The promoted host has the same data, but never owned this cut.
         assert backend.api_url != self.origin
         promoted = self._post(
@@ -760,7 +760,9 @@ class StandbyPage:
         self._assert_withheld(promoted, 409, current)
         assert promoted.json() == {"error": "retained_query_snapshot_unavailable"}
         # A listener rejecting every continuation cannot prove fencing.
-        self.assert_current(backend, current)
+        if responses is not None:
+            responses.append(promoted)
+        self.assert_current(backend, current, responses=responses)
         return promoted.status_code
 
     def _binding(self, credential, control):
@@ -831,15 +833,19 @@ class StandbyPage:
             deny()
         return responses
 
-    def assert_fenced(self, backend, current):
+    def assert_fenced(self, backend, current, *, responses=None):
         assert backend.api_url != self.origin
         former = self._post(backend.session, self.origin, self.case, self.continuation)
         self._assert_withheld(former, 503, current)
         assert former.json()["code"] == "read_requires_primary"
+        if responses is not None:
+            responses.append(former)
         return dict(
             page_sha256=canonical_json_sha256(self.continuation["remote_snapshot"]),
             former_status=former.status_code,
-            promoted_status=self.assert_promoted_unavailable(backend, current),
+            promoted_status=self.assert_promoted_unavailable(
+                backend, current, responses=responses
+            ),
         )
 
 

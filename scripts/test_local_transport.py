@@ -6529,6 +6529,20 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
                 (f"cold-promoted-sql-guard-{mode}", [503, 503]),
             )
         ),
+        *(
+            (
+                local.STANDBY_FOCUS,
+                "standby_promotion_preserves_statement_grants",
+                f"{role}-authorized-page-{mode}",
+                codes,
+            )
+            for mode in ("document", "relational")
+            for role, codes in (
+                ("primary", [200]),
+                ("promoted", [503, 409, 200, 200]),
+                ("cold-promoted", [409, 200, 200]),
+            )
+        ),
         (
             local.STANDBY_FOCUS,
             "standby_promotion_preserves_statement_grants",
@@ -7292,6 +7306,10 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "cold-warm-page-disclosed",
         "cold-denied-control",
         "cold-reused-credential",
+        "missing-authorized-page",
+        "former-served-stale",
+        "promotion-reused-page",
+        "cold-missing-control",
         "cold-missing-projection",
         "cold-sql-enabled",
         "cold-digest-restored",
@@ -7576,6 +7594,14 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
                 revocations[statement]["cold-promoted-retained-document"][2] = 401
             elif fault == "cold-reused-credential":
                 revocations[statement]["cold-promoted-retained-relational"][-1] = 200
+            elif fault == "missing-authorized-page":
+                del revocations[statement]["primary-authorized-page-document"]
+            elif fault == "former-served-stale":
+                revocations[statement]["promoted-authorized-page-document"][0] = 200
+            elif fault == "promotion-reused-page":
+                revocations[statement]["promoted-authorized-page-relational"][1] = 200
+            elif fault == "cold-missing-control":
+                revocations[statement]["cold-promoted-authorized-page-document"].pop()
             elif fault == "cold-missing-projection":
                 del revocations[statement]["cold-promoted-document-projection"]
             elif fault == "cold-sql-enabled":

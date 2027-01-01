@@ -306,6 +306,7 @@ def _standby_promotion(report, pins):
                 (
                     f"{role}-{mode}-projection",
                     f"{role}-retained-{mode}",
+                    f"{role}-authorized-page-{mode}",
                     f"{role}-sql-guard-{mode}",
                 )
             )
