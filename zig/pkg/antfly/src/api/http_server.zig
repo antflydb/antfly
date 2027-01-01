@@ -34727,7 +34727,14 @@ pub const ApiHttpServer = struct {
                         return;
                     };
                     defer independent.deinit(self.alloc);
-                    if (self.cfg.stage_independent_table_restores or independent.content_policy == .schema_only or
+                    // A direct create can leave a reserved name with no owner
+                    // after a crash. Stage pinned server exports under the job's
+                    // durable incarnation before exposing their destination.
+                    // Raw Lite imports have no source table identity to stage.
+                    const stage_pinned = self.cfg.deployment_mode.isStandalone() and state.canStagePinnedTable() and
+                        independent.format == .portable and independent.table_id != 0 and
+                        self.source.vtable.get_restore_staging != null and self.source.vtable.apply_restore_staging != null;
+                    if (self.cfg.stage_independent_table_restores or stage_pinned or independent.content_policy == .schema_only or
                         try @import("../metadata/restore_staging.zig").needsTriggerHandoff(self.alloc, independent.schema_json))
                     {
                         const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, restore, state.destination_authorization_principal) catch |failure| {
