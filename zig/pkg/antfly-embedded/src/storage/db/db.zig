@@ -3547,7 +3547,7 @@ const DocumentPrimaryReadWindow = @import("read_session_backend").DocumentPrimar
 
 const GraphReplacementProgress = struct { job: index_manager_mod.GraphReplacementBuild, checkpoint_ns: u64 };
 
-var next_query_schema_identity: std.atomic.Value(u64) = .init(1);
+var next_query_schema_identity: AtomicU64 = .init(1);
 
 const context_reader_mod = @import("context_source_db_reader.zig");
 
@@ -3562,7 +3562,7 @@ pub const DB = struct {
         schema_generation: u64,
         schema_version: ?u32,
     };
-    query_schema_identity: std.atomic.Value(u64) = .init(0),
+    query_schema_identity: AtomicU64 = .init(0),
     /// Endpoint cleanup jobs come from graph topology. False only while this
     /// runtime has never had a graph index nor found a cleanup job (checked
     /// at open): then a foreground write need not open a read to look for

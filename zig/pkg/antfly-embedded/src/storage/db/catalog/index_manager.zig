@@ -1772,7 +1772,7 @@ pub const IndexManager = struct {
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
     // An exemption is valid only for this exact catalog generation. It grants
     // no producer authority and never makes a failed index runnable.
-    vector_ingress_exempt_generation: std.atomic.Value(u64) = .init(0),
+    vector_ingress_exempt_generation: platform.atomic.Value(u64) = .init(0),
     cached_default_text_members: std.atomic.Value(bool) = .init(false),
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
@@ -2067,8 +2067,8 @@ pub const IndexManager = struct {
         cut_mutex: std.atomic.Mutex = .unlocked,
         cut: ?*TextCut = null,
         pending_cut: ?*PendingCut = null,
-        text_requested: std.atomic.Value(u64) = .init(0),
-        text_group: std.atomic.Value(u64) = .init(0),
+        text_requested: platform.atomic.Value(u64) = .init(0),
+        text_group: platform.atomic.Value(u64) = .init(0),
         cohort_cut: ?*TextCut = null,
         // Protected by cut_mutex. A replay reader can select a newer
         // primary while a candidate transaction is being opened.
@@ -3031,17 +3031,17 @@ pub const IndexManager = struct {
         hybrid_mutex: std.atomic.Mutex = .unlocked,
         // Coalesce demand without retaining a pre-replay primary. Vector
         // mappings become durable only when that worker finishes replay.
-        statement_requested: std.atomic.Value(u64) = .init(0),
+        statement_requested: platform.atomic.Value(u64) = .init(0),
         test_miss_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
         test_busy_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
         hybrid_cut: ?HybridCut = null,
         // Share the last common generation while independent replay moves
         // the current cuts forward. These references own no new snapshots.
         cohort_cut: ?HybridCut = null,
-        cohort_until: std.atomic.Value(u64) = .init(0),
-        vector_group: std.atomic.Value(u64) = .init(0),
-        text_cohort_revision: std.atomic.Value(u64) = .init(0),
-        text_group: std.atomic.Value(u64) = .init(0),
+        cohort_until: platform.atomic.Value(u64) = .init(0),
+        vector_group: platform.atomic.Value(u64) = .init(0),
+        text_cohort_revision: platform.atomic.Value(u64) = .init(0),
+        text_group: platform.atomic.Value(u64) = .init(0),
         append_snapshot_reported: std.atomic.Value(bool) = .init(false),
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -31799,7 +31799,7 @@ pub const IndexManager = struct {
     }
 
     /// Refreshes taken from changed records rather than the whole tip.
-    pub var text_change_refreshes: std.atomic.Value(u64) = .init(0);
+    pub var text_change_refreshes: platform.atomic.Value(u64) = .init(0);
 
     /// Runs between a refresh's preparation and its install.
     pub var test_after_tip_refresh_prepared: ?*const fn (entry: *TextIndex) void = null;
