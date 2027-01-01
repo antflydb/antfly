@@ -3293,8 +3293,8 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |response| return response;
-        const body = (try ctx.body()) orelse "";
         const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        const body = (try ctx.body()) orelse "";
         if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try protocol_adapters.executeA2aRequest(
             self.api_server,
@@ -12287,16 +12287,13 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const body_data = (try ctx.body()) orelse {
             return jsonErrorResponse(ctx, 400, "invalid query builder request");
         };
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try self.api_server.executeQueryBuilderAgentWithContext(body_data, authenticated_identity, self.agentRequestContext(ctx));
-        defer response.deinit(self.api_server.alloc);
-        _ = ctx.status(response.status);
-        try ctx.setHeader("content-type", response.content_type);
-        for (response.headers) |header| try ctx.setHeader(header.name, header.value);
-        _ = ctx.response.body(response.body);
-        return ctx.response.build();
+        return releaseBufferedRead(ctx, admission, &response, self.api_server.alloc, .query);
     }
 
     fn agentRequestContext(self: *AntflyApiHandler, ctx: *httpx.Context) managed_embedder.RequestContext {
@@ -29098,8 +29095,9 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
             var ctx = httpx.Context.init(a, std.testing.io, &request);
             defer ctx.deinit();
             var owned = contextual_operations.jsonWithStatus(status, try a.dupe(u8, private), true);
-            owned.headers = try a.alloc(contextual_operations.Header, 1);
+            owned.headers = try a.alloc(contextual_operations.Header, if (status == 503) 2 else 1);
             owned.headers[0] = .{ .name = try a.dupe(u8, "Location"), .value = try a.dupe(u8, "/jobs/private-id") };
+            if (status == 503) owned.headers[1] = .{ .name = try a.dupe(u8, "Retry-After"), .value = try a.dupe(u8, "1") };
             const job = status == 202 or status == 409;
             var response = if (job)
                 try AntflyApiHandler.releaseBufferedRead(&ctx, admission, &owned, a, .agent_job)
@@ -29110,11 +29108,13 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
                 try std.testing.expectEqual(@as(u16, if (job) 404 else 403), response.status.code);
                 try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
                 try std.testing.expect(response.headers.get("Location") == null);
+                try std.testing.expect(response.headers.get("Retry-After") == null);
                 try std.testing.expect(response.headers.get("Access-Control-Allow-Origin") == null);
             } else {
                 try std.testing.expectEqual(status, response.status.code);
                 try std.testing.expectEqualStrings(private, response.body.?);
                 try std.testing.expectEqualStrings("/jobs/private-id", response.headers.get("Location").?);
+                if (status == 503) try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
             }
         }
         var request = try httpx.Request.init(a, .POST, "/");
