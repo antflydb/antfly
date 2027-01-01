@@ -564,6 +564,9 @@ pub const SearchTextStatsExecutor = struct {
     owned_range: types.ByteRange = .{ .start = "", .end = "" },
     is_member_index: ?@FieldType(SearchTextQueryExecutor, "text_index_is_chunk_backed") = null,
 
+    // Additional authority only. collectRequestStats supplies request
+    // cancellation and its deadline for both pinned and live statistics.
+    request_control: QueryExecutionControl = .{},
     checkpoint: ?struct { ptr: *anyopaque, call: *const fn (*anyopaque) anyerror!void } = null,
     ctx: ?*anyopaque,
     text_index_entry: *const fn (
@@ -580,24 +583,18 @@ pub const SearchTextStatsExecutor = struct {
         return .{ .range = self.owned_range, .members = if (self.is_member_index) |check_member| try check_member(self.ctx, alloc, name) else false };
     }
 
-    fn check(self: @This()) !void {
+    pub fn check(self: *const @This()) !void {
+        try checkReaderControl(self.request_control);
         if (self.checkpoint) |control| try control.call(control.ptr);
     }
 
-    fn acquireAnalysis(self: @This(), entry: *AnalysisEntry, req: types.SearchRequest) !void {
-        const control: QueryExecutionControl = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
-        if (self.checkpoint == null) return acquireAnalysisEntry(entry, control);
-        const StatsCheck = struct {
-            executor: SearchTextStatsExecutor,
-            cancellation: ?types.CancellationToken,
-
-            pub fn check(value: @This()) !void {
-                if (value.cancellation) |token| try token.check();
-                try value.executor.check();
-            }
-        };
-        const checkpoint: ?StatsCheck = .{ .executor = self, .cancellation = req.cancellation };
-        try entry.analysis_mutex.lockSharedChecked(entry.io, checkpoint, req.execution_deadline_ns);
+    fn acquireAnalysis(self: @This(), entry: *AnalysisEntry) !void {
+        if (self.checkpoint == null) return acquireAnalysisEntry(entry, self.request_control);
+        // The lock owns the exact timeout. Poll the original request and
+        // the row grant together without duplicating the token checkpoint.
+        var wait = self;
+        wait.request_control.deadline_ns = null;
+        try entry.analysis_mutex.lockSharedChecked(entry.io, @as(?*const @This(), &wait), self.request_control.deadline_ns);
     }
 };
 
@@ -2712,6 +2709,10 @@ pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryE
 
 const AnalysisEntry = index_manager_mod.IndexManager.TextIndex;
 
+fn checkReaderControl(control: QueryExecutionControl) !void {
+    control.check() catch |err| return if (err == error.Canceled) error.Cancelled else err;
+}
+
 /// Prove every branch against exactly the analysis used for execution.
 pub fn proveTextQueryAccessPathsLocked(alloc: Allocator, entry: *const AnalysisEntry, text_query: types.TextQuery) !void {
     switch (text_query) {
@@ -2886,7 +2887,7 @@ pub const StructuredFilterResolverExecutor = struct {
         if (req.execution_deadline_ns) |end| control.deadline_ns = @min(control.deadline_ns orelse end, end);
         for (self.pinned_analysis) |pin| {
             if (pin == entry) {
-                try control.check();
+                try checkReaderControl(control);
                 return entry.analysis_mutex.retainShared();
             }
         }
@@ -19717,18 +19718,12 @@ pub fn collectPinnedSearchRequestTextStats(
             !try source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
     }
 
-    const Control = struct {
-        request: *const types.SearchRequest,
-        fn check(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try checkSearchRequestDeadline(self.request.*);
-        }
+    const Pinned = struct {
         fn noLookup(_: ?*anyopaque, _: ?[]const u8) anyerror!?*index_manager_mod.IndexManager.TextIndex {
             return error.UnsupportedQueryRequest;
         }
     };
-    var control = Control{ .request = &req };
-    return collectRequestStats(alloc, req, .{ .ctx = null, .text_index_entry = Control.noLookup, .checkpoint = .{ .ptr = &control, .call = Control.check } }, source);
+    return collectRequestStats(alloc, req, .{ .ctx = null, .text_index_entry = Pinned.noLookup }, source);
 }
 
 pub fn collectSearchRequestTextStats(
@@ -19742,9 +19737,11 @@ pub fn collectSearchRequestTextStats(
 fn collectRequestStats(
     alloc: Allocator,
     req: types.SearchRequest,
-    executor: SearchTextStatsExecutor,
+    base: SearchTextStatsExecutor,
     pinned: ?*const PinnedTextSource,
 ) ![]const distributed_stats_mod.TextFieldStats {
+    var executor = base;
+    executor.request_control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     var stats_map = std.StringHashMapUnmanaged(SearchRequestTextStatEntry){};
     defer {
         var it = stats_map.iterator();
@@ -19769,14 +19766,14 @@ fn collectRequestStats(
         if (req.full_text) |text_query| {
             const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return &.{};
             {
-                try executor.acquireAnalysis(text_entry, req);
+                try executor.acquireAnalysis(text_entry);
                 defer text_entry.unlockAnalysisShared();
                 try collectTextQueryTerms(alloc, &stats_map, req.index_name, text_query, text_entry.text_analysis, text_entry.runtime_schema);
             }
         } else if (isTextQuery(req.query) and !isDefaultMatchAll(req.query)) {
             const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return &.{};
             {
-                try executor.acquireAnalysis(text_entry, req);
+                try executor.acquireAnalysis(text_entry);
                 defer text_entry.unlockAnalysisShared();
                 try collectQueryTerms(alloc, &stats_map, req.index_name, req.query, text_entry.text_analysis, text_entry.runtime_schema);
             }
@@ -19785,7 +19782,7 @@ fn collectRequestStats(
         for (req.full_text_queries) |item| {
             const text_entry = (try executor.text_index_entry(executor.ctx, item.index_name)) orelse continue;
             {
-                try executor.acquireAnalysis(text_entry, req);
+                try executor.acquireAnalysis(text_entry);
                 defer text_entry.unlockAnalysisShared();
                 try collectTextQueryTerms(alloc, &stats_map, item.index_name, item.query, text_entry.text_analysis, text_entry.runtime_schema);
             }
@@ -19796,7 +19793,7 @@ fn collectRequestStats(
         const filter_index_name = req.primary_text_index_name orelse req.index_name;
         const text_entry = (try executor.text_index_entry(executor.ctx, filter_index_name)) orelse return &.{};
         {
-            try executor.acquireAnalysis(text_entry, req);
+            try executor.acquireAnalysis(text_entry);
             defer text_entry.unlockAnalysisShared();
             if (req.filter_query_json.len > 0) {
                 try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, req.parsed_filter, text_entry.text_analysis, text_entry.runtime_schema);
@@ -20327,6 +20324,31 @@ test "text stats use postings when segment source is omitted" {
         try std.testing.expectError(error.LeaseExpired, collectSearchRequestTextStats(alloc, request, scoped));
         try RevokeAtAnalyzer.expectReleased(&text_entry);
     }
+    const Authority = struct {
+        checks: usize = 0,
+
+        fn request(ptr: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.checks += 1;
+            if (self.checks != 1) return error.DuplicateCheckpoint;
+        }
+
+        fn grant(ptr: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.checks != 1) return error.MissingCheckpoint;
+            return error.LeaseExpired;
+        }
+    };
+    var authority = Authority{};
+    var guarded_stats = live;
+    guarded_stats.checkpoint = .{ .ptr = &authority, .call = Authority.grant };
+    try std.testing.expectError(error.LeaseExpired, collectSearchRequestTextStats(alloc, .{
+        .full_text = match,
+        .cancellation = .{ .ptr = &authority, .check_fn = Authority.request },
+    }, guarded_stats));
+    try std.testing.expectEqual(@as(usize, 1), authority.checks);
+    try RevokeAtAnalyzer.expectReleased(&text_entry);
+
     const resolver: StructuredFilterResolverExecutor = .{ .ctx = &harness, .text_index_entry = Harness.textIndexEntry };
     try std.testing.expectError(error.LeaseExpired, resolver.lockAnalysis(&text_entry, .{ .cancellation = RevokeAtAnalyzer.token(&text_entry) }));
     try std.testing.expectError(error.Timeout, resolver.lockAnalysis(&text_entry, .{ .execution_deadline_ns = 0 }));
@@ -20334,6 +20356,15 @@ test "text stats use postings when segment source is omitted" {
     var worker = resolver;
     worker.control.worker_stop = &stopped;
     try std.testing.expectError(error.Cancelled, worker.lockAnalysis(&text_entry, .{}));
+    {
+        try acquireAnalysisEntry(&text_entry, .{});
+        defer text_entry.unlockAnalysisShared();
+        var borrowed = resolver;
+        borrowed.pinned_analysis = &.{&text_entry};
+        try std.testing.expectError(error.Cancelled, borrowed.lockAnalysis(&text_entry, .{
+            .cancellation = types.CancellationToken.fromAtomic(&stopped),
+        }));
+    }
     try RevokeAtAnalyzer.expectReleased(&text_entry);
     // Reuse the same immutable segment across both sides of the split,
     // a warm lookup, a wholly excluded range and a later merge.

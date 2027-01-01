@@ -63648,16 +63648,21 @@ pub const DB = struct {
         const Control = struct {
             lease: *row_policy_gate_mod.Gate.Lease,
             request: types.SearchRequest,
+            fn checkGrant(raw: *anyopaque) !void {
+                const control: *@This() = @ptrCast(@alignCast(raw));
+                try control.lease.checkAt(@intCast(platform_time.realtimeNs() / std.time.ns_per_s));
+            }
+
             fn check(raw: *anyopaque) !void {
                 const control: *@This() = @ptrCast(@alignCast(raw));
-                if (control.request.cancellation) |signal| if (signal.isCancelled()) return error.Canceled;
+                if (control.request.cancellation) |signal| try signal.check();
                 if (control.request.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
-                try control.lease.checkAt(@intCast(platform_time.realtimeNs() / std.time.ns_per_s));
+                try checkGrant(raw);
             }
         };
         var control: Control = .{ .lease = &lease, .request = scoped };
         try Control.check(&control);
-        const corpus_stats = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.check } });
+        const corpus_stats = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.checkGrant } });
         defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, corpus_stats);
         scoped.distributed_text_stats = corpus_stats;
         try Control.check(&control);
@@ -216481,7 +216486,10 @@ fn testNamedContextCapture(revoke_while_queued: bool) !void {
         for ([_][]const u8{ "titles", "primary" }) |name| {
             const entry = db.core.textIndexEntry(name).?;
             var waiter = Waiter{ .database = &db, .request = req, .entry = entry };
-            {
+            if (comptime builtin.single_threaded or builtin.os.tag == .freestanding) {
+                // Registration precedes even an uncontended admission.
+                waiter.run();
+            } else {
                 entry.analysis_mutex.lockExclusive();
                 const reader = std.Thread.spawn(.{}, Waiter.run, .{&waiter}) catch |err| {
                     entry.analysis_mutex.unlockExclusive();

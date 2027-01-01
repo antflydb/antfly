@@ -250,7 +250,8 @@ pub const ApplyRwLock = struct {
             }
         }
         const io = self.io orelse fallback_io orelse std.Io.Threaded.global_single_threaded.io();
-        return self.lockSharedWithIo(io, cancellation, deadline_ns, .checked);
+        self.lockSharedWithIo(io, cancellation, deadline_ns, .checked) catch |err|
+            return if (err == error.Canceled) error.Cancelled else err;
     }
 
     fn lockSharedWithIo(self: *@This(), io: std.Io, cancellation: anytype, deadline_ns: anytype, comptime mode: ReaderMode) !void {
