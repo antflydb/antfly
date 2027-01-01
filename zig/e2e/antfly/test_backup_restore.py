@@ -10488,12 +10488,22 @@ def _prepare_oversized_split(
 
 
 def _restored_split_statement(
-    session, endpoint, table, groups, rows, *, floor=None, previous=None
+    session,
+    endpoint,
+    table,
+    groups,
+    rows,
+    *,
+    floor=None,
+    previous=None,
+    admission_log=None,
 ):
     """Require one complete, ordered read on the restored parent's timeline."""
     from test_hourly_statement import (
         exact_hourly_total,
+        failure_category,
         hourly_query_result,
+        print_admission_failure,
         statement_read_time,
     )
 
@@ -10507,11 +10517,18 @@ def _restored_split_statement(
     if token is not None:
         body["consistency"] = {"mode": mode, "minimum_revision_token": token}
 
-    def read():
-        reply = session.post(f"{endpoint}/tables/{table}/query", json=body, timeout=30)
-        assert reply.status_code == 200, reply.text[:256]
+    def read(timeout_ms):
+        reply = session.post(
+            f"{endpoint}/tables/{table}/query",
+            json={**body, "timeout_ms": timeout_ms},
+            timeout=timeout_ms / 1000,
+        )
+        assert reply.status_code == 200, failure_category(reply)
         result, issue = hourly_query_result(reply.json())
-        assert issue is None and result["status"] == 200, (issue, reply.text[:256])
+        assert issue is None and result["status"] == 200, (
+            issue or result["status"],
+            failure_category(reply),
+        )
         instant = statement_read_time(result, len(groups), mode, minimum=minimum)
         assert {item["group_id"] for item in result["shard_reads"]} == groups
         hits = [(hit["_id"], hit["_source"]) for hit in result["hits"]["hits"]]
@@ -10525,9 +10542,175 @@ def _restored_split_statement(
             assert instant > minimum
         return instant, result["revision_token"]
 
-    observed = wait_until(read, timeout_s=30, interval_s=0.25)
-    assert observed is not None, "restored split did not expose the cross-range write"
-    return observed
+    def diagnose(start):
+        # Restrict diagnostics to the responding node's new output. A missing
+        # or rotated log must never mask the original error.
+        if start is None:
+            return
+        try:
+            with admission_log.open("rb") as stream:
+                end = os.fstat(stream.fileno())
+                if os.path.samestat(start, end) and end.st_size > start.st_size:
+                    size = min(end.st_size - start.st_size, 65536)
+                    stream.seek(end.st_size - size)
+                    print_admission_failure(stream.read(size).decode(errors="replace"))
+        except OSError:
+            pass
+
+    # Carry the same sender budget across complete, lagging publications.
+    # wait_until can retry HTTP errors, which must fail the first read here.
+    deadline_ns = time.monotonic_ns() + 30_000_000_000
+    expired = "restored split did not expose the cross-range write within 30s"
+    while True:
+        try:
+            start = admission_log.stat() if admission_log is not None else None
+        except OSError:
+            start = None
+        remaining_ms = (deadline_ns - time.monotonic_ns()) // 1_000_000
+        assert remaining_ms > 0, expired
+        try:
+            observed = read(remaining_ms)
+            # requests limits socket inactivity. Reject a late complete body too.
+            remaining_ns = deadline_ns - time.monotonic_ns()
+            assert remaining_ns > 0, expired
+        except Exception:
+            diagnose(start)
+            raise
+        if observed is not None:
+            return observed
+        time.sleep(min(0.25, remaining_ns / 1_000_000_000))
+
+
+@pytest.mark.parametrize("case", ["lag", "expired", "late", "mixed", "stale"])
+def test_restored_split_statement_shares_one_deadline(monkeypatch, case):
+    previous = {"first": {"rank": 0}}
+    rows = {"first": {"rank": 1}, "last": {"rank": 2}}
+    calls = []
+
+    class Probe:
+        now = 0
+
+        def monotonic_ns(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += round(seconds * 1_000_000_000)
+
+        def post(self, url, *, timeout, **kwargs):
+            body = kwargs["json"]
+            calls.append((timeout, body["timeout_ms"], body["consistency"]))
+            lag = case in ("lag", "expired") and len(calls) == 1
+            self.now += {
+                "late": 30_000_000_001,
+                "expired": 29_999_500_000,
+            }.get(case, 1_500_500_000)
+            visible = previous if lag else rows
+            hits = [{"_id": k, "_source": v} for k, v in visible.items()]
+            if case == "mixed":
+                hits.pop()
+            result = {
+                "status": 200,
+                "profile": {
+                    "statement_read_time": "100" if lag or case == "stale" else "101"
+                },
+                "revision_token": "rev3_observed",
+                "shard_reads": [
+                    {
+                        "group_id": group,
+                        "consistency": {"mode": "at_least", "read_revision": 1},
+                        "freshness": {"target_revision": 1, "caught_up": True},
+                    }
+                    for group in (1, 2)
+                ],
+                "hits": {
+                    "total": {"relation": "exact", "value": len(hits)},
+                    "hits": hits,
+                },
+            }
+            response = requests.Response()
+            response.status_code = 200
+            response._content = json.dumps(result).encode()
+            return response
+
+    probe = Probe()
+    monkeypatch.setattr(sys.modules[__name__], "time", probe)
+    read = partial(
+        _restored_split_statement,
+        probe,
+        "api",
+        "table",
+        {1, 2},
+        rows,
+        floor=(100, "rev3_floor"),
+        previous=previous,
+    )
+    floor = {"mode": "at_least", "minimum_revision_token": "rev3_floor"}
+    if case == "lag":
+        assert read() == (101, "rev3_observed")
+        assert calls == [(30.0, 30000, floor), (28.249, 28249, floor)]
+    else:
+        match = "within 30s" if case in ("expired", "late") else None
+        with pytest.raises(AssertionError, match=match):
+            read()
+        assert calls == [(30.0, 30000, floor)]
+
+
+@pytest.mark.parametrize("failure", ["http", "child", "denied", "timeout", "busy"])
+def test_restored_split_statement_rejects_first_error(tmp_path, capsys, failure):
+    path = tmp_path / "data.log"
+    admission = (
+        "statement admission expired err=Timeout local=false shards=3 "
+        "attempts=2 busy_captures=0 elapsed_ms=5000 queued_polls=0 shared=false offers=0"
+    )
+    path.write_text(admission.replace("shards=3", "shards=9") + "\n")
+
+    class Probe:
+        calls = 0
+
+        def post(self, url, *, json, timeout):
+            self.calls += 1
+            assert self.calls == 1
+            assert 0 < json["timeout_ms"] <= 30000
+            assert timeout == json["timeout_ms"] / 1000
+            if failure == "timeout":
+                raise requests.Timeout
+            response = requests.Response()
+            if failure == "busy":
+                # A response hook can turn a retryable 503 into an HTTPError.
+                response.status_code = 503
+                response._content = b'{"retryable":true}'
+                response.raise_for_status()
+            if failure == "denied":
+                path.unlink()
+                response.status_code = 403
+                response._content = b'{"code":"forbidden","message":"excluded"}'
+                return response
+            with path.open("a") as stream:
+                stream.write(f"{admission} payload=excluded\n")
+            if failure == "child":
+                response.status_code = 200
+                response._content = (
+                    b'{"responses":[{"status":504,"code":"query_timeout",'
+                    b'"message":"excluded"}]}'
+                )
+            else:
+                response.status_code = 504
+                response._content = (
+                    b'{"code":"query_timeout","message":"excluded","retryable":true}'
+                )
+            return response
+
+    probe = Probe()
+    error = {"timeout": requests.Timeout, "busy": requests.HTTPError}
+    with pytest.raises(error.get(failure, AssertionError)) as exc:
+        _restored_split_statement(
+            probe, "api", "table", {1, 2, 3}, {}, previous={}, admission_log=path
+        )
+    assert probe.calls == 1
+    assert "excluded" not in str(exc.value)
+    assert capsys.readouterr().out.strip() == (
+        admission if failure in ("http", "child") else ""
+    )
 
 
 def _exercise_cold_split_writes(

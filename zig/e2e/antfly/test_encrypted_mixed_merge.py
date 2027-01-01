@@ -21,6 +21,7 @@ import os
 import secrets
 import struct
 import time
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
@@ -637,6 +638,7 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
             rows,
             floor=floor,
             previous=previous,
+            admission_log=cluster.data_log_paths[0],
         )
 
     backups._seed_online_merge_setup_docs(cluster, session, table, rows)
@@ -909,16 +911,19 @@ def _merge_and_rejoin(
     first = {large: documents[large]}
     backups._seed_cluster_docs_when_writable(cluster, session, table, first)
     endpoint = cluster.data_api_urls[0]
-    floor = backups._restored_split_statement(
-        session, endpoint, table, original[1], first, previous={}
+    read_statement = partial(
+        backups._restored_split_statement,
+        session,
+        endpoint,
+        table,
+        admission_log=cluster.data_log_paths[0],
     )
+    floor = read_statement(original[1], first, previous={})
     backups._seed_online_merge_setup_docs(
         cluster, session, table, {key: documents[key] for key in generated}
     )
     expected = dict(documents)
-    floor = backups._restored_split_statement(
-        session, endpoint, table, original[1], expected, floor=floor, previous=first
-    )
+    floor = read_statement(original[1], expected, floor=floor, previous=first)
     for key in profiles:
         profile = profile_doc(key)
         if sparse and key == old:
@@ -928,15 +933,7 @@ def _merge_and_rejoin(
         )
         previous = expected
         expected = {**previous, key: {"body": profile["body"]}}
-        floor = backups._restored_split_statement(
-            session,
-            endpoint,
-            table,
-            original[1],
-            expected,
-            floor=floor,
-            previous=previous,
-        )
+        floor = read_statement(original[1], expected, floor=floor, previous=previous)
     rankings(table, all_voters, before)
     if sparse:
         # Split the donor's three physical versions. Its original dense
@@ -950,15 +947,7 @@ def _merge_and_rejoin(
         backups._seed_cluster_docs_when_writable(
             cluster, session, table, {old: expected[old]}, sync_level="full_index"
         )
-        floor = backups._restored_split_statement(
-            session,
-            endpoint,
-            table,
-            original[1],
-            expected,
-            floor=floor,
-            previous=previous,
-        )
+        floor = read_statement(original[1], expected, floor=floor, previous=previous)
         rankings(table, all_voters, before)
         retired_terms.update(term_ids(old))
         term_seeds[old] = 53
@@ -970,9 +959,7 @@ def _merge_and_rejoin(
             {old: {"_embeddings": {"terms": replacement}}},
             sync_level="full_index",
         )
-        floor = backups._restored_split_statement(
-            session, endpoint, table, original[1], expected, floor=floor
-        )
+        floor = read_statement(original[1], expected, floor=floor)
         rankings(table, all_voters, before)
     # Carry a paginated read's actual token across the physical cover change.
     page, issue = hourly_read_response(
@@ -1057,15 +1044,7 @@ def _merge_and_rejoin(
         previous = expected
         expected = {**previous, old: {"body": changed["body"]}}
         del expected[discarded]
-        floor = backups._restored_split_statement(
-            session,
-            endpoint,
-            table,
-            original[1],
-            expected,
-            floor=floor,
-            previous=previous,
-        )
+        floor = read_statement(original[1], expected, floor=floor, previous=previous)
         cluster.restart_cold_majority(metadata=True, voters=all_voters)
         cluster.restart_cold_majority(
             metadata=False, voters=all_voters, inspect_stopped=inspect_stopped
@@ -1085,9 +1064,7 @@ def _merge_and_rejoin(
     )
     _, groups = topology
     ranges = _ranges(cluster, topology)
-    floor = backups._restored_split_statement(
-        session, endpoint, table, groups, expected, floor=floor
-    )
+    floor = read_statement(groups, expected, floor=floor)
     (profile_group,) = [
         group for group, bounds in ranges.items() if _owned([old], bounds)
     ]
@@ -1170,6 +1147,7 @@ def _merge_and_rejoin(
         {key: value for key, value in expected.items() if value is not None},
         floor=floor,
         previous=previous,
+        admission_log=cluster.data_log_paths[2],
     )
     assert all(not path.exists() for path in staged)
     recovery = _recover_placement_indexes(
