@@ -378,10 +378,15 @@ def test_release_requires_replica_retry_evidence_from_each_owner():
         "antfly-api-ranked-cohort-test",
         "antfly-catalog-contract-test",
         "antfly-data-runtime-test",
+        "antfly-api-transactions-test",
+        "source-admission-test",
+        "common-http-retained-io-test",
+        "antfly-storage-hot-standby-test",
     ):
         assert target in ladder
     checks = _engine_results()
-    assert len(set(migration.REPLICA_RETRY_TESTS)) == 9
+    assert len(set(migration.REPLICA_RETRY_TESTS)) == 15
+    assert set(migration.REPLICA_RETRY_TESTS).isdisjoint(migration.AUTHORIZATION_TESTS)
     for name in migration.REPLICA_RETRY_TESTS:
         assert name in migration.STORAGE_TESTS
         incomplete = "".join(row for key, row in checks.items() if key != name)
