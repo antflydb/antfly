@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/sources/internal/httpresponse"
 	"github.com/coreos/go-oidc/v3/oidc"
 )
 
@@ -36,14 +37,34 @@ func (t microsoftPublicTransport) RoundTrip(r *http.Request) (*http.Response, er
 	if r.URL.Scheme != "https" || r.URL.Hostname() != "login.microsoftonline.com" || r.URL.User != nil || (r.URL.Port() != "" && r.URL.Port() != "443") {
 		return nil, ErrInvalidInput
 	}
-	response, err := t.base.RoundTrip(r)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	response, err := t.base.RoundTrip(r.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("Microsoft identity endpoint unavailable")
 	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, 2<<20+1))
-	response.Body.Close()
-	if err != nil || len(raw) > 2<<20 {
-		return nil, fmt.Errorf("Microsoft identity response exceeds limit")
+	defer response.Body.Close()
+	const limit = 2 << 20
+	var raw []byte
+	if response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable {
+		// A complete token error can still signal revoked consent. Bound
+		// the optional read so a stalled endpoint cannot eat the search
+		// deadline, and never treat a partial token response as evidence.
+		var complete bool
+		raw, complete = httpresponse.ReadErrorBody(ctx, cancel, response, limit)
+		if !complete {
+			if len(raw) != 0 {
+				response.Header.Del("Retry-After")
+			}
+			response.Body = http.NoBody
+			response.ContentLength = 0
+			return response, nil
+		}
+	} else {
+		raw, err = io.ReadAll(io.LimitReader(response.Body, limit+1))
+		if err != nil || len(raw) > limit {
+			return nil, fmt.Errorf("Microsoft identity response exceeds limit")
+		}
 	}
 	response.Body = io.NopCloser(bytes.NewReader(raw))
 	return response, nil

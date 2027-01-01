@@ -89,7 +89,9 @@ pub const Stream = struct {
     data_buf: std.ArrayListUnmanaged(u8) = .empty,
     /// Error from RST_STREAM or connection error, set by the receive loop.
     stream_error: ?anyerror = null,
-    /// True once the receive loop has delivered HEADERS for this stream.
+    /// Informational responses do not supply the final status or body limit.
+    informational_count: u8 = 0,
+    /// True once the receive loop has delivered the final HEADERS.
     got_headers: bool = false,
     /// True once all frames for this stream have been received (END_STREAM or error).
     completed: bool = false,

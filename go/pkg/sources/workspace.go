@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"mime"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -252,27 +253,32 @@ func (c *CollaborationConnector) workspaceRefs(ctx context.Context, config Colla
 	}
 	return refs, nil
 }
+func gmailParentReadError(ref collaborationRef, err error) error {
+	if failure, ok := err.(*ProviderHTTPError); ok && failure.Provider == ProviderGoogleWorkspace && failure.Status == 404 {
+		return &ParentChangeError{cause: failure, account: ref.Container, parent: ref.ID}
+	}
+	return err
+}
+
+func matchesGmailLabels(actual, required []string) bool {
+	for _, label := range required {
+		if !slices.Contains(actual, label) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *CollaborationConnector) gmailLoad(ctx context.Context, config CollaborationConfig, ref collaborationRef) (collaborationMaterial, error) {
 	var message gmailMessage
 	if err := c.get(ctx, "gmail", "/messages/"+url.PathEscape(ref.ID)+"?format=full", &message); err != nil {
-		if failure, ok := err.(*ProviderHTTPError); ok && failure.Provider == ProviderGoogleWorkspace && failure.Status == 404 {
-			return collaborationMaterial{}, &ParentChangeError{cause: failure, account: ref.Container, parent: ref.ID}
-		}
-		return collaborationMaterial{}, err
+		return collaborationMaterial{}, gmailParentReadError(ref, err)
 	}
 	if message.ID != ref.ID {
 		return collaborationMaterial{}, fmt.Errorf("Gmail message identity changed")
 	}
-	for _, label := range config.LabelIDs {
-		found := false
-		for _, actual := range message.LabelIDs {
-			if label == actual {
-				found = true
-			}
-		}
-		if !found {
-			return collaborationMaterial{}, &ParentChangeError{cause: ErrInventoryIncomplete, account: ref.Container, parent: ref.ID}
-		}
+	if !matchesGmailLabels(message.LabelIDs, config.LabelIDs) {
+		return collaborationMaterial{}, &ParentChangeError{cause: ErrInventoryIncomplete, account: ref.Container, parent: ref.ID}
 	}
 	var text strings.Builder
 	meta := map[string]any{"mailbox": ref.Container, "thread_id": message.ThreadID, "history_id": message.HistoryID, "label_ids": message.LabelIDs, "internal_date": message.InternalDate}

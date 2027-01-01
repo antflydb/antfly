@@ -28,7 +28,10 @@ pub const Journal = struct {
     generation: ?*const @import("workspace_store.zig").Generation = null,
     directory_aliases: bool = false,
     allow_native_sources: bool = false,
-    dependencies: std.StringHashMapUnmanaged(bool) = .empty,
+    dependencies: std.StringHashMapUnmanaged(Dependency) = .empty,
+    // Only aliases need a per-refresh stat. Their intermediate links may
+    // change outside both the lexical and the resolved directory chains.
+    aliases: std.StringHashMapUnmanaged(void) = .empty,
     inventories: std.StringHashMapUnmanaged(?@import("directory_stamp.zig").Stamp) = .empty,
     native_active: bool = false,
     native_refresh: bool = false,
@@ -46,13 +49,16 @@ pub const Journal = struct {
     coverage: bool = true,
     sources_covered: bool = false,
     source_epoch: u64 = 0,
-    dependency_epoch: u64 = 0,
     sealed: bool = false,
+    const Dependency = struct { absolute: []const u8, parent_slot: usize, present: bool };
     const Routing = struct {
+        // Mark the inode, so an alias used as a discovery input also wins
+        // over a registration made only to watch an ancestor pathname.
+        capture_input: bool = false,
         sequence: u64 = std.math.maxInt(u64),
         generation: u64 = 0,
         paths: std.ArrayList([]const u8) = .empty,
-        dependencies: std.ArrayList([]const u8) = .empty,
+        dependencies: std.ArrayList(struct { path: []const u8, present: bool }) = .empty,
     };
     pub const Root = struct { path: []const u8, display: []const u8 };
     pub const Membership = struct { path: []const u8, display: []const u8, stamp: @import("directory_stamp.zig").Stamp, native_names: bool = false };
@@ -99,6 +105,8 @@ pub const Journal = struct {
         self.inventories = .empty;
         var dependencies = self.dependencies.keyIterator();
         while (dependencies.next()) |key| self.budget.allocator().free(key.*);
+        self.aliases.deinit(self.budget.allocator());
+        self.aliases = .empty;
         self.dependencies.deinit(self.budget.allocator());
         self.dependencies = .empty;
         var it = self.tokens.keyIterator();
@@ -142,9 +150,9 @@ pub const Journal = struct {
     }
     pub fn clean(self: *Journal) bool {
         self.watch.poll();
-        const intact = self.sealed and self.coverage and !self.watch.failed and self.watch.fd >= 0 and self.dependency_epoch == self.watch.epoch;
+        const intact = self.sealed and self.coverage and !self.watch.failed and self.watch.fd >= 0 and self.watch.event_count == 0;
         self.native_refresh = self.native_active or !intact;
-        if (!self.native_refresh and intact) return true;
+        if (!self.native_refresh and intact) return self.aliasesIntact();
         return self.namespaceClean();
     }
     fn failMetadata(self: *Journal) void {
@@ -200,7 +208,6 @@ pub const Journal = struct {
         for (self.watch.events.items[0..self.watch.event_count]) |slot| for (self.routing.items[slot].paths.items) |path| {
             if (!self.watch.intact(self.tokens.get(path).?)) return;
         };
-        self.dependency_epoch = self.watch.epoch;
         self.watch.clearEvents();
     }
     pub fn registerRoot(self: *Journal, path: []const u8, display: []const u8) void {
@@ -266,47 +273,74 @@ pub const Journal = struct {
         const entry = generation.find(display) orelse return null;
         return (@intFromPtr(entry) - @intFromPtr(generation.entries.items.ptr)) / @sizeOf(@TypeOf(entry.*));
     }
-    fn rememberDependency(self: *Journal, path: []const u8, known: ?bool) void {
-        const a = self.budget.allocator();
-        const cwd = std.Io.Dir.cwd().realPathFileAlloc(self.io, ".", a) catch {
-            self.failMetadata();
-            return;
-        };
-        defer a.free(cwd);
-        const absolute = std.fs.path.resolve(a, &.{ cwd, path }) catch {
-            self.failMetadata();
-            return;
-        };
-        if (self.dependencies.getPtr(absolute)) |existing| {
-            if (known) |present| existing.* = present;
-            a.free(absolute);
-            return;
+    fn rememberAlias(self: *Journal, path: []const u8) void {
+        const key = self.tokens.getKey(path) orelse return self.failMetadata();
+        self.aliases.put(self.budget.allocator(), key, {}) catch self.failMetadata();
+    }
+    fn aliasesIntact(self: *Journal) bool {
+        var it = self.aliases.keyIterator();
+        while (it.next()) |path| {
+            const token = self.tokens.get(path.*) orelse return self.reject("lost-alias");
+            self.path_checks += 1;
+            if (!self.watch.identityMatchesPath(token, path.*)) return self.reject("changed-alias");
         }
-        const present = known orelse if (std.Io.Dir.cwd().statFile(self.io, absolute, .{})) |_| true else |err| blk: {
-            if (err != error.FileNotFound and err != error.NotDir) self.failMetadata();
-            break :blk false;
-        };
-        self.dependencies.put(a, absolute, present) catch {
+        return true;
+    }
+    fn absolutePath(self: *Journal, path: []const u8) ![]const u8 {
+        const a = self.budget.allocator();
+        if (std.fs.path.isAbsolute(path)) return a.dupe(u8, path);
+        // Preserve "link/.." exactly as openFile will resolve it.
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(self.io, ".", a);
+        defer a.free(cwd);
+        return std.fs.path.join(a, &.{ cwd, path });
+    }
+    fn rememberDependency(self: *Journal, path: []const u8) !Dependency {
+        const a = self.budget.allocator();
+        const absolute = try self.absolutePath(path);
+        if (self.dependencies.get(absolute)) |prior| {
             a.free(absolute);
-            self.failMetadata();
-            return;
+            return prior;
+        }
+        errdefer a.free(absolute);
+        const present = if (std.Io.Dir.cwd().statFile(self.io, absolute, .{})) |_| true else |err| switch (err) {
+            error.FileNotFound, error.NotDir => false,
+            else => return err,
         };
         var parent = std.fs.path.dirname(absolute);
-        while (parent) |path_name| {
-            var dir = std.Io.Dir.cwd().openDir(self.io, path_name, .{}) catch {
-                const next = std.fs.path.dirname(path_name);
-                if (next != null and std.mem.eql(u8, next.?, path_name)) break;
-                parent = next;
+        var guard = absolute;
+        while (parent) |name| {
+            var dir = std.Io.Dir.cwd().openDir(self.io, name, .{}) catch |err| {
+                if (err != error.FileNotFound and err != error.NotDir) return err;
+                // Watch the first missing component. Rediscovery moves the
+                // witness into that directory before a deeper file appears.
+                guard = name;
+                parent = std.fs.path.dirname(name);
+                if (parent == null or std.mem.eql(u8, parent.?, name)) return err;
                 continue;
             };
-            dir.close(self.io);
-            self.directoryWitness(path_name);
-            if (self.tokens.get(path_name)) |token| {
-                self.routing.items[token.slot].dependencies.append(a, absolute) catch self.failMetadata();
-            } else self.failMetadata();
-            return;
+            defer dir.close(self.io);
+            self.armDirectoryChain(name);
+            const token = self.tokens.get(name) orelse return error.UnwatchedParent;
+            if (!present) {
+                // A dangling link can become readable without any event in
+                // its lexical parent. Fall back until it can be resolved.
+                if (!self.absent(guard)) return error.UnwatchedDependency;
+                const actual = try dir.realPathFileAlloc(self.io, ".", a);
+                defer a.free(actual);
+                if (!std.mem.eql(u8, actual, name)) self.rememberAlias(name);
+            }
+            const record: Dependency = .{ .absolute = absolute, .parent_slot = token.slot, .present = present };
+            try self.dependencies.ensureUnusedCapacity(a, 1);
+            try self.routing.items[token.slot].dependencies.append(a, .{ .path = guard, .present = present });
+            self.dependencies.putAssumeCapacity(absolute, record);
+            return record;
         }
-        self.failMetadata();
+        return error.UnwatchedParent;
+    }
+    fn absent(self: *Journal, path: []const u8) bool {
+        _ = std.Io.Dir.cwd().statFile(self.io, path, .{ .follow_symlinks = false }) catch |err|
+            return err == error.FileNotFound or err == error.NotDir;
+        return false;
     }
     fn reject(self: *Journal, reason: []const u8) bool {
         self.rejection = reason;
@@ -314,6 +348,7 @@ pub const Journal = struct {
     }
     pub fn namespaceClean(self: *Journal) bool {
         self.rejection = "none";
+        if (!self.aliasesIntact()) return false;
         self.native.poll();
         self.native.lock();
         defer self.native.unlock();
@@ -322,10 +357,7 @@ pub const Journal = struct {
         // Ancestor directory notifications also include unrelated siblings.
         // Revalidate every tracked pathname and absent configuration target,
         // while scanning names only in affected source directories.
-        const namespace_dirty = self.dependency_epoch != self.watch.epoch;
-        const count = self.watch.event_count;
-        for (self.watch.events.items[0..count]) |slot| {
-            if (!namespace_dirty) break;
+        for (self.watch.events.items[0..self.watch.event_count]) |slot| {
             for (self.routing.items[slot].paths.items) |path| {
                 const witness = self.tokens.get(path) orelse return self.reject("lost-path-route");
                 self.path_checks += 1;
@@ -381,13 +413,11 @@ pub const Journal = struct {
                 self.routing.items[checkpoint.slot].sequence = checkpoint.sequence;
                 self.routing.items[checkpoint.slot].generation = checkpoint.generation;
             }
-            for (self.routing.items[slot].dependencies.items) |path| {
+            for (self.routing.items[slot].dependencies.items) |guard| {
                 self.path_checks += 1;
-                const present = if (std.Io.Dir.cwd().statFile(self.io, path, .{})) |_| true else |err| blk: {
-                    if (err != error.FileNotFound and err != error.NotDir) return self.reject("unreadable-configuration");
-                    break :blk false;
-                };
-                if (present != self.dependencies.get(path).?) return self.reject("configuration-membership-changed");
+                if (guard.present) {
+                    _ = std.Io.Dir.cwd().statFile(self.io, guard.path, .{}) catch return self.reject("unreadable-configuration");
+                } else if (!self.absent(guard.path)) return self.reject("configuration-membership-changed");
             }
         }
         var it = self.native.paths.iterator();
@@ -463,13 +493,20 @@ pub const Journal = struct {
         self.directoryWitness(path);
     }
     fn directoryWitness(self: *Journal, path: []const u8) void {
+        self.armDirectoryChain(path);
+        self.markInput(path);
+    }
+    fn markInput(self: *Journal, path: []const u8) void {
+        if (self.tokens.get(path)) |token| self.routing.items[token.slot].capture_input = true;
+    }
+    fn armDirectoryChain(self: *Journal, path: []const u8) void {
         // Bind after the owning Journal reaches its stable address. Watch
         // arrays/maps and routing share this metadata allowance.
         self.watch.allocator = self.budget.allocator();
         if (!self.coverage or self.tokens.contains(path)) return;
         if (std.fs.path.dirname(path)) |parent| {
-            if (!std.mem.eql(u8, parent, path) and parent.len != 0) self.directoryWitness(parent);
-        } else if (!std.mem.eql(u8, path, ".")) self.directoryWitness(".");
+            if (!std.mem.eql(u8, parent, path) and parent.len != 0) self.armDirectoryChain(parent);
+        } else if (!std.mem.eql(u8, path, ".")) self.armDirectoryChain(".");
         if (!self.coverage) return;
         var dir = std.Io.Dir.cwd().openDir(self.io, path, .{}) catch {
             self.coverage = false;
@@ -479,52 +516,62 @@ pub const Journal = struct {
         self.insert(path, self.watch.armDirectory(dir));
     }
     pub fn dependency(self: *Journal, path: []const u8) void {
+        const file = self.observeDependency(path, .probe) catch return;
+        file.close(self.io);
+    }
+    /// Consume the same open result that supplied the witness. Reopening a
+    /// pathname could load different rules through a transient symlink.
+    pub fn openDependency(self: *Journal, path: []const u8) !std.Io.File {
+        return self.observeDependency(path, .read);
+    }
+    fn observeDependency(self: *Journal, path: []const u8, mode: enum { probe, read }) !std.Io.File {
         self.watch.allocator = self.budget.allocator();
-        self.rememberDependency(path, null);
-        // Native directory coverage is independent of the bounded inode set.
-        // Keep collecting it even when the latter has exhausted its quota.
-        // Watch the closest existing parent: creation of missing ancestors or
-        // replacement of this path then invalidates the discovery certificate.
-        var parent = std.fs.path.dirname(path) orelse ".";
-        while (true) {
-            var dir = std.Io.Dir.cwd().openDir(self.io, parent, .{}) catch |err| {
-                if (err == error.FileNotFound or err == error.NotDir) {
-                    parent = std.fs.path.dirname(parent) orelse {
-                        self.coverage = false;
-                        return;
-                    };
-                    continue;
-                }
-                self.coverage = false;
-                return;
-            };
-            dir.close(self.io);
-            self.directoryWitness(parent);
-            break;
-        }
-        if (self.tokens.contains(path)) return;
-        var file = std.Io.Dir.cwd().openFile(self.io, path, .{}) catch |err| {
-            if (err != error.FileNotFound and err != error.NotDir) self.coverage = false else self.rememberDependency(path, false);
-            return;
+        const dep = self.rememberDependency(path) catch {
+            self.failMetadata();
+            return std.Io.Dir.cwd().openFile(self.io, path, .{});
         };
-        defer file.close(self.io);
-        self.rememberDependency(path, true);
+        if (mode == .probe or dep.present) self.routing.items[dep.parent_slot].capture_input = true;
+        const file = std.Io.Dir.cwd().openFile(self.io, path, .{}) catch |err| {
+            if (dep.present or (err != error.FileNotFound and err != error.NotDir)) self.coverage = false;
+            return err;
+        };
+        if (self.tokens.get(path)) |token| {
+            self.markInput(path);
+            if (!self.watch.identityMatchesFile(token, file)) self.coverage = false;
+            return file;
+        }
+        // Conflicting observations cannot establish a reusable inventory.
+        if (!dep.present) {
+            self.coverage = false;
+            return file;
+        }
+        if (!std.fs.path.isAbsolute(path)) self.directoryWitness(std.fs.path.dirname(path) orelse ".");
         const canonical = std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.budget.allocator()) catch {
             self.coverage = false;
-            return;
+            return file;
         };
         defer self.budget.allocator().free(canonical);
-        self.rememberDependency(canonical, true);
-        if (std.fs.path.dirname(canonical)) |actual_parent| self.directoryWitness(actual_parent);
+        const alias = !std.mem.eql(u8, dep.absolute, canonical);
+        if (alias) {
+            const target = self.rememberDependency(canonical) catch {
+                self.failMetadata();
+                return file;
+            };
+            if (!target.present) self.coverage = false;
+            self.routing.items[target.parent_slot].capture_input = true;
+        }
         const stat = file.stat(self.io) catch {
             self.coverage = false;
-            return;
+            return file;
         };
         if (stat.kind == .directory) {
             self.directory(path);
-            return;
+        } else {
+            self.insert(path, self.watch.arm(file));
+            self.markInput(path);
         }
-        self.insert(path, self.watch.arm(file));
+        if (alias) self.rememberAlias(path);
+        return file;
     }
     pub fn sealGeneration(self: *Journal, sources: *Watch, generation: *const @import("workspace_store.zig").Generation) void {
         self.generation = generation;
@@ -536,7 +583,12 @@ pub const Journal = struct {
         self.watch.poll();
         it = self.tokens.valueIterator();
         while (it.next()) |token| if (!self.watch.intact(token.*)) {
-            self.coverage = false;
+            // A raced enumeration or config read needs a new discovery.
+            // For a pathname-only ancestor, retain the event. clean() must
+            // check the routed identities before rearmDirectories() can
+            // acknowledge the observed sequence.
+            if (!self.watch.pending(token.*) or self.routing.items[token.slot].capture_input)
+                self.coverage = false;
         };
         sources.poll();
         self.sources_covered = sources.fd >= 0 and !sources.failed;
@@ -563,9 +615,7 @@ pub const Journal = struct {
         // source reuse always requires strict inode witnesses.
         if (@import("builtin").os.tag == .linux and self.native_covered and self.allow_native_sources) self.sources_covered = true;
         self.source_epoch = sources.epoch;
-        self.dependency_epoch = self.watch.epoch;
         self.sealed = true;
-        if (self.coverage) self.watch.clearEvents();
     }
 };
 
@@ -597,6 +647,111 @@ test "journal covers missing optional files, directory membership and lost cover
     journal.seal(&sources, @as([]const Empty, &.{}));
     try std.testing.expect(journal.clean());
     journal.watch.failClosed();
+    try std.testing.expect(!journal.clean());
+}
+
+test "journal reads the watched file across a transient indirect link change" {
+    if (@import("builtin").os.tag != .macos and @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "aliases", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b", .data = "b" });
+    try tmp.dir.symLink(io, "../a", "aliases/current", .{});
+    try tmp.dir.symLink(io, "aliases/current", "rules", .{});
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const rules = try std.fs.path.join(a, &.{ path, "rules" });
+    defer a.free(rules);
+    var journal = Journal.init(a, io);
+    defer journal.deinit();
+    if (journal.watch.fd < 0) return error.SkipZigTest;
+
+    const first = try journal.openDependency(rules);
+    defer first.close(io);
+    try std.testing.expect(journal.coverage);
+    try tmp.dir.deleteFile(io, "aliases/current");
+    try tmp.dir.symLink(io, "../b", "aliases/current", .{});
+    var buffer: [1]u8 = undefined;
+    var reader = first.reader(io, &buffer);
+    try std.testing.expectEqual(@as(u8, 'a'), try reader.interface.takeByte());
+    // Another read in the same capture saw B. Restoring A cannot certify it.
+    const second = try journal.openDependency(rules);
+    defer second.close(io);
+    try tmp.dir.deleteFile(io, "aliases/current");
+    try tmp.dir.symLink(io, "../a", "aliases/current", .{});
+    try std.testing.expect(!journal.coverage);
+}
+
+test "journal seal preserves ancestor invalidations without certifying racing discovery inputs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "src", .default_dir);
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/src", .{tmp.sub_path});
+    defer a.free(path);
+    const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
+    defer a.free(canonical);
+    var journal = Journal.init(a, io);
+    defer journal.deinit();
+    var sources = Watch.init();
+    defer sources.deinit();
+    if (journal.watch.fd < 0 or sources.fd < 0) return error.SkipZigTest;
+    const Empty = struct { path: []const u8, blob: struct { watcher: ?*Watch, token: ?Token } };
+    const empty: []const Empty = &.{};
+    const Stamp = @import("directory_stamp.zig").Stamp;
+    journal.directory(canonical);
+    if (!journal.coverage) return error.SkipZigTest;
+    journal.inventory(canonical, try Stamp.capture(io, canonical));
+    const ignore = try std.fs.path.join(a, &.{ std.fs.path.dirname(canonical).?, ".ignore" });
+    defer a.free(ignore);
+    try std.testing.expectError(error.FileNotFound, journal.openDependency(ignore));
+    try tmp.dir.writeFile(io, .{ .sub_path = "sibling", .data = "outside src" });
+    journal.seal(&sources, empty);
+    try std.testing.expect(journal.coverage);
+    try std.testing.expect(journal.watch.event_count > 0);
+    try std.testing.expect(journal.clean());
+    try std.testing.expect(journal.path_checks > 0);
+    try std.testing.expectEqual(0, journal.directory_checks);
+    journal.rearmDirectories();
+    try std.testing.expect(journal.clean());
+
+    // A new entry can appear between enumeration and the post-walk stamp.
+    // A matching stamp alone must never validate that incomplete inventory.
+    journal.reset();
+    journal.directory(canonical);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/new", .data = "absent from walk" });
+    journal.inventory(canonical, try Stamp.capture(io, canonical));
+    journal.seal(&sources, empty);
+    try std.testing.expect(!journal.clean());
+
+    // An absent rule must still be absent after a racing ancestor event.
+    journal.reset();
+    journal.directory(canonical);
+    try std.testing.expectError(error.FileNotFound, journal.openDependency(ignore));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ignore", .data = "src" });
+    journal.seal(&sources, empty);
+    try std.testing.expect(!journal.clean());
+    try tmp.dir.deleteFile(io, ".ignore");
+
+    // A caller that will do its own lookup needs an unchanged parent.
+    journal.reset();
+    journal.directory(canonical);
+    journal.dependency(ignore);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ignore", .data = "src" });
+    try tmp.dir.deleteFile(io, ".ignore");
+    journal.seal(&sources, empty);
+    try std.testing.expect(!journal.clean());
+
+    // Events involving the ancestor itself require the original identities.
+    journal.reset();
+    journal.directory(canonical);
+    try tmp.dir.rename("src", tmp.dir, "old", io);
+    try tmp.dir.createDir(io, "src", .default_dir);
+    journal.seal(&sources, empty);
     try std.testing.expect(!journal.clean());
 }
 

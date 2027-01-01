@@ -2688,6 +2688,50 @@ pub const PrimaryResidualPopulation = struct {
 };
 pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl, ?u64) anyerror!?PrimaryResidualPopulation;
 
+const AnalysisEntry = index_manager_mod.IndexManager.TextIndex;
+
+/// The catalog's structural read keeps entries in a stable array. Acquire
+/// distinct entries in catalog order, as dynamic field observation does.
+/// Request order can be opposite for ranking, filtering and highlighting.
+pub fn acquireAnalysisEntries(entries: []*AnalysisEntry, control: QueryExecutionControl) ![]*AnalysisEntry {
+    const Order = struct {
+        fn before(_: void, a: *AnalysisEntry, b: *AnalysisEntry) bool {
+            return @intFromPtr(a) < @intFromPtr(b);
+        }
+    };
+    if (entries.len > 1) std.mem.sortUnstable(*AnalysisEntry, entries, {}, Order.before);
+    var count: usize = 0;
+    errdefer releaseAnalysisEntries(entries[0..count]);
+    for (entries) |entry| {
+        if (count > 0 and entries[count - 1] == entry) continue;
+        if (control.cancellation != null or control.deadline_ns != null or control.worker_stop != null) {
+            // The lock accepts a boolean probe. Keep the checkpoint's cause
+            // (including a lost lease) without probing a second time.
+            const Stop = struct {
+                control: QueryExecutionControl,
+                failure: ?anyerror = null,
+
+                pub fn isCancelled(self: *@This()) bool {
+                    self.control.check() catch |err| {
+                        self.failure = if (err == error.Canceled) error.Cancelled else err;
+                        return true;
+                    };
+                    return false;
+                }
+            };
+            var stop = Stop{ .control = control };
+            entry.analysis_mutex.lockSharedIo(entry.io, @as(?*Stop, &stop)) catch return stop.failure orelse error.Cancelled;
+        } else entry.lockAnalysisShared();
+        entries[count] = entry;
+        count += 1;
+    }
+    return entries[0..count];
+}
+
+pub fn releaseAnalysisEntries(entries: []const *AnalysisEntry) void {
+    for (entries) |entry| entry.unlockAnalysisShared();
+}
+
 pub const StructuredFilterResolverExecutor = struct {
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
@@ -2756,17 +2800,15 @@ pub const StructuredFilterResolverExecutor = struct {
     control: query_mod.ExecutionControl = .{},
     apply_live_all_docs: bool = false,
     identity_read_generation: ?u64 = null,
-    /// A local text search pins this entry's analysis for its entire snapshot.
-    /// Re-entering reader admission after a mapper writer queues would wait
-    /// for that writer while still holding the lease it needs to proceed.
-    pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null,
+    /// Borrowed only for the synchronous filter pass. Re-entering admission
+    /// behind a queued mapper writer would wait for our own outstanding read.
+    pinned_analysis: []const *AnalysisEntry = &.{},
 
-    fn lockAnalysis(self: @This(), entry: *index_manager_mod.IndexManager.TextIndex) void {
-        if (self.pinned_analysis == entry) {
-            entry.analysis_mutex.retainShared();
-        } else {
-            entry.lockAnalysisShared();
+    fn lockAnalysis(self: @This(), entry: *AnalysisEntry) void {
+        for (self.pinned_analysis) |pin| {
+            if (pin == entry) return entry.analysis_mutex.retainShared();
         }
+        entry.lockAnalysisShared();
     }
 };
 
@@ -17957,6 +17999,59 @@ const PinnedSourceCount = struct {
     }
 };
 
+// Resolve a second analyzer only for constraints the native filter pass
+// can visit. JSON predicates on chunk members run against stored parents.
+fn needsSeparateFilterAnalysis(req: types.SearchRequest, executor: SearchTextQueryExecutor, alloc: Allocator, name: []const u8, known_chunk_backing: *?bool) !bool {
+    if (req.filter_doc_ids_positive and req.filter_doc_ids.len == 0) return false;
+    const has_text = req.filter_text != null or req.exclusion_text != null;
+    if (!has_text and req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return false;
+    if (req.return_mode == .member or req.return_mode == .chunk) {
+        const chunk_backed = try executor.text_index_is_chunk_backed(executor.ctx, alloc, name);
+        known_chunk_backing.* = chunk_backed;
+        if (chunk_backed) return has_text;
+    }
+    // Only a shared legacy filter survives into constraint_req. When it
+    // excludes all documents, native derivation stops before text analysis.
+    if (resolvedDocFilterFromRequest(req)) |filter| {
+        if (filter.hasLegacy() and filter.exclude == .all) return false;
+    }
+    return true;
+}
+
+test "text search pins no secondary analyzer for empty or stored parent predicates" {
+    const Backing = struct {
+        fn chunk(_: ?*anyopaque, _: Allocator, _: ?[]const u8) !bool {
+            return true;
+        }
+    };
+    const executor = SearchTextQueryExecutor{
+        .ctx = null,
+        .text_index_entry = undefined,
+        .text_index_is_chunk_backed = Backing.chunk,
+        .search_match_all = undefined,
+        .project_stored_search = undefined,
+        .load_stored = undefined,
+        .postprocess = undefined,
+    };
+    var req = types.SearchRequest{ .filter_query_json = "{\"doc_id\":{\"ids\":[\"f\"]}}", .return_mode = .member };
+    var known: ?bool = null;
+    try std.testing.expect(!try needsSeparateFilterAnalysis(req, executor, std.testing.allocator, "chunks", &known));
+    try std.testing.expectEqual(@as(?bool, true), known);
+    req.exclusion_text = .{ .match_all = {} };
+    try std.testing.expect(try needsSeparateFilterAnalysis(req, executor, std.testing.allocator, "chunks", &known));
+    req.filter_doc_ids_positive = true;
+    try std.testing.expect(!try needsSeparateFilterAnalysis(req, executor, std.testing.allocator, "chunks", &known));
+
+    var excluded = doc_set.ResolvedDocFilter{ .exclude = .all };
+    defer excluded.deinit(std.testing.allocator);
+    req = .{ .return_mode = .parent, .filter_text = .{ .match_all = {} }, .resolved_doc_filter = &excluded };
+    try std.testing.expect(try needsSeparateFilterAnalysis(req, executor, std.testing.allocator, "docs", &known));
+    excluded.legacy_include = try doc_set.cloneDocKeysAlloc(std.testing.allocator, &.{"legacy"});
+    try std.testing.expect(!try needsSeparateFilterAnalysis(req, executor, std.testing.allocator, "docs", &known));
+    req.return_mode = .chunk;
+    try std.testing.expect(try needsSeparateFilterAnalysis(req, executor, std.testing.allocator, "chunks", &known));
+}
+
 fn searchTextQueryScoped(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -17979,15 +18074,37 @@ fn searchTextQueryScoped(
     const collect_score_profile = collect_sort_profile and textQueryIsScoreBearing(text_query);
     const collect_score_timing = bench_query_profile or collect_score_profile;
     const total_start_ns = if (bench_query_profile or collect_score_profile) platform_time.monotonicNs() else 0;
-    var pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null;
+    var known_chunk_backing: ?bool = null;
+    var local_entries: [2]*AnalysisEntry = undefined;
+    var pinned_analysis: []const *AnalysisEntry = &.{};
+    var filter_lease: ?*AnalysisEntry = null;
+    defer if (filter_lease) |filter| filter.unlockAnalysisShared();
     const filter_source = if (resolvedTextDocNumFilterFromRequest(effective_req)) |filter| filter.source else null;
     var text_source = (if (executor.acquire_text_source) |acquire|
         try acquire(executor.ctx, effective_req.index_name)
     else local_source: {
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
         if (filter_source) |pin| if (pin.entry != entry) return error.InvalidQueryRequest;
-        entry.lockAnalysisShared();
-        pinned_analysis = entry;
+        local_entries[0] = entry;
+        var count: usize = 1;
+        if (effective_req.primary_text_index_name) |name| {
+            if (!std.mem.eql(u8, name, entry.config.name) and
+                try needsSeparateFilterAnalysis(effective_req, executor, alloc, entry.config.name, &known_chunk_backing))
+            {
+                if (try executor.text_index_entry(executor.ctx, name)) |other| {
+                    local_entries[1] = other;
+                    count += 1;
+                }
+            }
+        }
+        pinned_analysis = try acquireAnalysisEntries(local_entries[0..count], .{
+            .cancellation = effective_req.cancellation,
+            .deadline_ns = effective_req.execution_deadline_ns,
+            .worker_stop = executor.worker_stop,
+        });
+        for (pinned_analysis) |pin| {
+            if (pin != entry) filter_lease = pin;
+        }
         break :local_source @as(?PinnedTextSource, .{
             .snapshot = if (filter_source) |pin| pin.snapshot.retain() else entry.persistent.acquireQuerySnapshot(),
             .name = entry.config.name,
@@ -18008,7 +18125,7 @@ fn searchTextQueryScoped(
     defer text_source.deinit();
     if (filter_source) |pin| if (pin.snapshot != text_source.snapshot) return error.InvalidQueryRequest;
     if (effective_req.index_name == null) effective_req.index_name = text_source.name;
-    const chunk_backed = try executor.text_index_is_chunk_backed(executor.ctx, alloc, effective_req.index_name);
+    const chunk_backed = known_chunk_backing orelse try executor.text_index_is_chunk_backed(executor.ctx, alloc, effective_req.index_name);
     if (returnModeRequiresUnitGrouping(effective_req.return_mode)) {
         const supports_unit_grouping = if (executor.text_index_supports_unit_grouping) |supports|
             supports(executor.ctx, effective_req.index_name)
@@ -18255,6 +18372,12 @@ fn searchTextQueryScoped(
             .text_project_parent_keys = chunk_backed and keys.provider == null,
             .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         });
+    }
+    // Ranking owns its lease through text_source. A distinct predicate
+    // analyzer is no longer needed once the constraints have been derived.
+    if (filter_lease) |filter| {
+        filter.unlockAnalysisShared();
+        filter_lease = null;
     }
     const resolved_filter_ns = if (bench_query_profile) platform_time.monotonicNs() - resolved_filter_start_ns else 0;
     const convert_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
