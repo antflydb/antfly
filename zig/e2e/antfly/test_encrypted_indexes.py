@@ -49,6 +49,7 @@ def test_dense_audit_accounts_for_payloads_without_current(
     extra = retired / "wal-1.afpw"
     extra.touch()
     seen = []
+    at_eof = True
 
     def verify(binary, primary, owner, ring, name, command, path, *args):
         seen.append((command, path))
@@ -82,7 +83,7 @@ def test_dense_audit_accounts_for_payloads_without_current(
                 "kind": "hbc_posting",
                 "generation": 1,
                 "checkpoint_prefix": 1,
-                "checkpoint_at_eof": True,
+                "checkpoint_at_eof": at_eof,
                 "aes256_gcm_records": 1,
             }
         generation = 7 if path == segment else 0
@@ -100,7 +101,14 @@ def test_dense_audit_accounts_for_payloads_without_current(
     assert ("index-wal", extra) not in seen
     extra.write_bytes(b"no control")
     extra_fields = {}
-    encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+    at_eof = False
+    notes = {}
+    pending = encrypted_indexes.verify_dense_postings(
+        *probe_args, "dense", recovery_notes=notes
+    )
+    assert pending == {extra, active / "wal-1.afpw"}
+    assert notes[extra]["serving_postings"] is False
+    assert notes[active / "wal-1.afpw"]["serving_postings"] is True
     assert ("index-wal", extra) in seen
     extra_fields["committed_bytes"] = 1
     with pytest.raises(ValueError, match="wal-1.afpw"):

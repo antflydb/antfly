@@ -407,6 +407,7 @@ def _pending_wal_report(pending, notes):
                 voter=note.get("voter"),
                 group=note.get("group"),
                 file=INDEX_DIRECTORIES.get(wal.parent.name, "other"),
+                serving_postings=note.get("serving_postings"),
                 generation=note.get("generation"),
                 size=note.get("size"),
                 active=active.get("generation"),

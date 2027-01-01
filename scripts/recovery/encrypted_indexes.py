@@ -580,11 +580,13 @@ def verify_dense_postings(
             f"logs={len(committed.keys() - files.keys())})"
         )
 
+    serving = {}
     for index in sorted({name, *additional}):
         verify = partial(_verify_index_file, binary, primary, owner, ring, index)
         selected = _serving_index_root(
             verify, primary, index, "dense", postings[index], native_v2=True
         )
+        serving[index] = selected
         if selected != primary / "indexes" / index and path_absent(
             selected / "posting-segments" / "AUTHORITY"
         ):
@@ -661,6 +663,13 @@ def verify_dense_postings(
                     "size": stat.st_size,
                     "inode": stat.st_ino,
                     "generation": identity["generation"],
+                    # The published placement, not the pathname, selects the
+                    # serving generation. Unrequested roots remain unclassified.
+                    "serving_postings": (
+                        path.parent.parent == serving[index]
+                        if index in serving
+                        else None
+                    ),
                     "active_extent": current,
                     "sealed_extents": sealed,
                     "checkpoint_at_eof": report.get("checkpoint_at_eof"),
