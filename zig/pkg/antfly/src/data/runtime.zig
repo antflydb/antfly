@@ -72958,14 +72958,20 @@ fn consumerTests() type {
                 .incarnation = @splat(1),
                 .request = 1,
             } };
-            var rows: antfly.db.types.BatchRequest = .{ .deletes = &.{"row"} };
+            var rows: antfly.db.types.BatchRequest = .{
+                .source_producer = .ordinary,
+                .deletes = &.{"row"},
+            };
             for ([_]antfly.db.types.SyncLevel{ .write, .propose }) |level| {
                 rows.sync_level = level;
                 try std.testing.expect(ordinary.visibilityAttempt(rows, null, false) == null);
             }
             for ([_]antfly.db.types.SyncLevel{ .full_text, .enrichments, .full_index }) |level| {
                 rows.sync_level = level;
-                var attempt = ordinary.visibilityAttempt(rows, null, false).?;
+                var unlabelled = rows;
+                unlabelled.source_producer = .unlabelled;
+                try std.testing.expect(ordinary.visibilityAttempt(unlabelled, null, false) == null);
+                var attempt = ordinary.visibilityAttempt(rows, null, false) orelse return error.TestUnexpectedResult;
                 try std.testing.expect(attempt.shared_effects == null);
                 try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, attempt.failure(error.StorageReadTemporarilyUnavailable));
                 try std.testing.expectEqual(error.Canceled, attempt.failure(error.Canceled));
