@@ -990,7 +990,10 @@ jobs:
         working-directory: zig
         run: |
           flags=(-Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all)
-          zig build antfly-retrieval-test "${flags[@]}" \
+          # admission-api-test has fixed build filters, including the embedding isolation case.
+          zig build admission-api-test "${flags[@]}" -Dlocal-inference=false
+          zig build antfly-retrieval-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='retrieval agent sse reports generator disconnects in model-directed rounds' \
             -Dtest-filter='retrieval agent revocation' \
             -Dtest-filter='research agent revocation' \
             -Dtest-filter='research job store survives reopen'
