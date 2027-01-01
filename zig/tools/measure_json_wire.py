@@ -252,7 +252,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "internal": 28,
             "collections": 10,
             "structures": 22,
-            "cache-wire": 3,
+            "cache-wire": 5,
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),

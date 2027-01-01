@@ -280,15 +280,7 @@ pub const Owner = struct {
     fn prepareRows(self: *Owner, input: []const contract.TableCommitRequest) ![]const contract.TableCommitRequest {
         const a = self.arena.allocator();
         const output = try a.dupe(contract.TableCommitRequest, input);
-        const shared = local.storage_db_mutation_coalescing;
-        const CapturedReader = struct {
-            pub fn isRecoveryExecution(_: @This()) bool {
-                return true;
-            }
-            pub fn get(_: @This(), _: A, _: []const u8) !?[]u8 {
-                return error.PreparedReadSetChanged;
-            }
-        };
+        const mutation_plan = local.storage_db_mutation_plan;
         for (output, self.captured) |*table, maybe| {
             const binding = maybe orelse return error.TableNotFound;
             const definition = binding.query_definition orelse return error.InvalidSqlBackendResponse;
@@ -301,41 +293,43 @@ pub const Owner = struct {
                 continue;
             }
             const schema = try self.broker.?.captureTable(record);
-            var keys: std.StringHashMapUnmanaged(void) = .empty;
+            // The snapshot index also deduplicates keys and locates before images.
+            // Keep replacements and transform provenance separate.
+            var snapshot: mutation_plan.ReadSnapshot = .{};
             var replacements: std.StringHashMapUnmanaged(void) = .empty;
             var origins: std.StringHashMapUnmanaged(std.ArrayList(types.TransformOp)) = .empty;
             for (table.writes) |write| {
-                try keys.put(a, write.key, {});
+                try snapshot.positions.put(a, write.key, 0);
                 try replacements.put(a, write.key, {});
             }
-            for (table.deletes) |key| try keys.put(a, key, {});
+            for (table.deletes) |key| try snapshot.positions.put(a, key, 0);
             for (table.transforms) |transform| {
-                try keys.put(a, transform.key, {});
+                try snapshot.positions.put(a, transform.key, 0);
                 const origin = try origins.getOrPut(a, transform.key);
                 if (!origin.found_existing) origin.value_ptr.* = .empty;
                 try origin.value_ptr.appendSlice(a, transform.operations);
             }
-            var observed: std.StringHashMapUnmanaged(?local.api_table_read_source.LookupResponse) = .empty;
+            const observed = try a.alloc(?local.api_table_read_source.LookupResponse, snapshot.positions.count());
             var observed_values: std.StringHashMapUnmanaged(std.json.Value) = .empty;
-            var snapshot: shared.TransformReadSnapshot = .{};
             var json_columns: std.ArrayList([]const u8) = .empty;
             if (schema.storage_mode == .relational) for (schema.columns) |column| if (column.type == .json) try json_columns.append(a, column.path);
             snapshot.json_columns = json_columns.items;
-            snapshot.entries = try a.alloc(shared.TransformReadSnapshot.Entry, keys.count());
-            var iterator = keys.keyIterator();
-            var i: usize = 0;
-            while (iterator.next()) |key| : (i += 1) {
-                const old = try self.captureBefore(record, key.*);
-                try observed.put(a, key.*, old);
+            snapshot.entries = try a.alloc(mutation_plan.ReadSnapshot.Entry, observed.len);
+            var iterator = snapshot.positions.iterator();
+            for (snapshot.entries, 0..) |*entry, i| {
+                const slot = iterator.next().?;
+                slot.value_ptr.* = i;
+                const key = slot.key_ptr.*;
+                const old = try self.captureBefore(record, key);
+                observed[i] = old;
                 if (old) |value| {
                     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, value.json, .{ .parse_numbers = false });
                     try requireNullFieldReferences(parsed, value.json_null_fields);
-                    try observed_values.put(a, key.*, parsed);
+                    try observed_values.put(a, key, parsed);
                 }
-                snapshot.entries[i] = .{ .key = key.*, .value = if (old) |value| value.json else null, .expected_version = if (old) |value| value.version else 0, .json_null_fields = if (old) |value| value.json_null_fields else &.{} };
-                try snapshot.positions.put(a, key.*, i);
+                entry.* = .{ .key = key, .value = if (old) |value| value.json else null, .expected_version = if (old) |value| value.version else 0, .json_null_fields = if (old) |value| value.json_null_fields else &.{} };
             }
-            const effective = try shared.coalesceKeyValueRequest(CapturedReader{}, a, types.TransactionWrite, table.writes, table.deletes, table.transforms, &snapshot);
+            const effective = try mutation_plan.prepare(a, table.writes, table.deletes, table.transforms, &snapshot);
             // Parse every final candidate once before any statement callback;
             // row preparation later mutates this same owned DOM.
             var candidates: std.StringHashMapUnmanaged(std.json.Value) = .empty;
@@ -369,7 +363,7 @@ pub const Owner = struct {
             for (effective.writes) |write| {
                 const origin: ?types.DocumentTransform = if (!replacements.contains(write.key)) if (origins.get(write.key)) |ops| .{ .key = write.key, .operations = ops.items } else null else null;
                 try provenance.put(a, write.key, origin);
-                if (observed.get(write.key).? != null) {
+                if (observed[snapshot.positions.get(write.key).?] != null) {
                     update_event = true;
                     for (try self.updatedColumns(schema, origin)) |name| try updated.put(a, name, {});
                 } else insert_event = true;
@@ -388,9 +382,9 @@ pub const Owner = struct {
             if (update_event) try self.broker.?.begin(record, .update, statement_columns);
             if (delete_event) try self.broker.?.begin(record, .delete, &.{});
             for (effective.writes) |write| {
-                try self.row(record, schema, write.key, candidates.getPtr(write.key).?, write.json_null_fields, false, provenance.get(write.key).?, observed.get(write.key).?, observed_values.get(write.key), &writes, &deletes, &predicates);
+                try self.row(record, schema, write.key, candidates.getPtr(write.key).?, write.json_null_fields, false, provenance.get(write.key).?, observed[snapshot.positions.get(write.key).?], observed_values.get(write.key), &writes, &deletes, &predicates);
             }
-            for (effective.deletes) |key| try self.row(record, schema, key, null, &.{}, true, null, observed.get(key).?, observed_values.get(key), &writes, &deletes, &predicates);
+            for (effective.deletes) |key| try self.row(record, schema, key, null, &.{}, true, null, observed[snapshot.positions.get(key).?], observed_values.get(key), &writes, &deletes, &predicates);
             const provider = self.broker.?.attach(self.context).table_triggers.?;
             if (insert_event) try provider.end_statement.?(provider.ptr, record, .insert, &.{});
             if (update_event) try provider.end_statement.?(provider.ptr, record, .update, statement_columns);

@@ -32,14 +32,7 @@ const A = std.mem.Allocator;
 const Table = local.common_topology_records.TableRecord;
 const Context = local.api_operation.RequestContext;
 const max_bytes = 16 * 1024 * 1024;
-const CapturedReader = struct {
-    pub fn isRecoveryExecution(_: @This()) bool {
-        return true;
-    }
-    pub fn get(_: @This(), _: A, _: []const u8) !?[]u8 {
-        return error.PreparedReadSetChanged;
-    }
-};
+const mutation_plan = local.storage_db_mutation_plan;
 pub const Owner = struct {
     a: A,
     server: *http.ApiHttpServer,
@@ -120,31 +113,33 @@ pub const Owner = struct {
     pub fn prepare(self: *Owner, input: contract.TableCommitRequest, reads: anytype) !contract.TableCommitRequest {
         if (self.prepared != null or input.relational_schema_version != null or input.schema_version != null) return error.CatalogGenerationChanged;
         try self.context.ensureActive();
-        var keys: std.StringHashMapUnmanaged(void) = .empty;
+        // Assign each distinct key one slot for the before image and planner.
+        // Capture in the original hash iteration order, irrespective of duplicates.
+        var read: mutation_plan.ReadSnapshot = .{};
         for (input.writes) |write| {
             if (write.json_null_fields.len != 0 or write.prepared_domain != null) return error.InvalidBatchRequest;
-            try keys.put(self.a, write.key, {});
+            try read.positions.put(self.a, write.key, 0);
         }
-        for (input.deletes) |key| try keys.put(self.a, key, {});
-        for (input.transforms) |transform| try keys.put(self.a, transform.key, {});
-        var read: local.storage_db_mutation_coalescing.TransformReadSnapshot = .{};
-        read.entries = try self.a.alloc(local.storage_db_mutation_coalescing.TransformReadSnapshot.Entry, keys.count());
-        var before: std.StringHashMapUnmanaged(?local.api_table_read_source.LookupResponse) = .empty;
-        var iterator = keys.keyIterator();
+        for (input.deletes) |key| try read.positions.put(self.a, key, 0);
+        for (input.transforms) |transform| try read.positions.put(self.a, transform.key, 0);
+        read.entries = try self.a.alloc(mutation_plan.ReadSnapshot.Entry, read.positions.count());
+        const before = try self.a.alloc(?local.api_table_read_source.LookupResponse, read.entries.len);
+        var iterator = read.positions.iterator();
         const reader = self.server.table_reads orelse return error.IntegrityCatalogUnavailable;
         for (read.entries, 0..) |*entry, index| {
-            const key = iterator.next().?.*;
+            const slot = iterator.next().?;
+            slot.value_ptr.* = index;
+            const key = slot.key_ptr.*;
             const old = try reads.lookup(false, self.context, self.server.embedding_provider_runtime.io, reader, self.a, input.table_name, key, .{ .include_primary_digest = true, .execution_deadline_ns = self.context.deadline_ns, .execution_io = self.context.deadline_io, .cancellation = self.context.cancellation });
             if (old) |value| {
                 if (value.version == 0 or value.expected_content_digest == null) return error.MissingPrimaryObservation;
                 try self.charge(value.json.len);
                 try self.permits(key, value.json);
             }
-            try before.put(self.a, key, old);
+            before[index] = old;
             entry.* = .{ .key = key, .value = if (old) |value| value.json else null, .expected_version = if (old) |value| value.version else 0 };
-            try read.positions.put(self.a, key, index);
         }
-        const effective = try local.storage_db_mutation_coalescing.coalesceKeyValueRequest(CapturedReader{}, self.a, types.TransactionWrite, input.writes, input.deletes, input.transforms, &read);
+        const effective = try mutation_plan.prepare(self.a, input.writes, input.deletes, input.transforms, &read);
         var predicates: std.ArrayList(types.TransactionVersionPredicate) = .empty;
         try predicates.appendSlice(self.a, input.predicates);
         var rows: std.ArrayList(handoff.Row) = .empty;
@@ -154,7 +149,7 @@ pub const Owner = struct {
         inline for (.{ effective.writes, effective.deletes }) |items| for (items) |item| {
             const writing = comptime @TypeOf(item) == types.TransactionWrite;
             const key = if (writing) item.key else item;
-            const old = before.get(key).?;
+            const old = before[read.positions.get(key).?];
             if (!writing and old == null) continue;
             const version = if (old) |value| value.version else 0;
             const digest = if (old) |value| value.expected_content_digest else null;

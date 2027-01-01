@@ -431,16 +431,16 @@ test "SQL JSON array allocator references survive program and codec owner moves"
     defer compiled.deinit();
     var program = try scalar.bindTyped(a, compiled.expression, &.{}, &.{}, .{});
     defer program.deinit();
-    var constants = program.constant_arrays.valueIterator();
-    const cached = constants.next().?.*;
+    var indices = program.constant_arrays.keyIterator();
+    const index = indices.next().?.*;
+    const cached = program.constant_arrays.get(index).?;
     const allocator_ptr = cached.flatCell(0).value.array.allocator.ptr;
     const pinned_owner = for (program.constant_pool.?.regions.items) |region| {
         if (@intFromPtr(region) == @intFromPtr(allocator_ptr)) break region;
     } else return error.UnpinnedConstantAllocator;
     try std.testing.expectEqual(@intFromPtr(pinned_owner), @intFromPtr(allocator_ptr));
-    var moved_program = program;
-    var moved_constants = moved_program.constant_arrays.valueIterator();
-    const moved_cached = moved_constants.next().?.*;
+    const moved_program = program;
+    const moved_cached = moved_program.constant_arrays.get(index).?;
     const moved_allocator = moved_cached.flatCell(0).value.array.allocator;
     const probe = try moved_allocator.alloc(u8, 256);
     defer moved_allocator.free(probe);

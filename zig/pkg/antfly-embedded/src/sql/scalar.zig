@@ -1581,6 +1581,7 @@ fn requireInstructionKind(descriptor: Type, expected: ast.ColumnType) !void {
     if (descriptor.kind != null and descriptor.kind != expected) return error.InvalidSqlProgram;
 }
 
+const ConstantMap = @import("constant_map.zig").ConstantMap;
 const TextTranslation = std.AutoHashMapUnmanaged(u21, []const u8);
 
 const ConstantPool = struct {
@@ -1642,9 +1643,9 @@ pub const Program = struct {
     /// registered slices before publishing its immutable execution frame.
     invocation: ?*@import("parameter_binding.zig").Invocation = null,
     /// Derived execution caches are never part of serialized instructions.
-    translations: std.AutoHashMapUnmanaged(u32, *const TextTranslation) = .empty,
-    constant_arrays: std.AutoHashMapUnmanaged(u32, *const arrays.Value) = .empty,
-    constant_numerics: std.AutoHashMapUnmanaged(u32, *const @import("numeric/value.zig").Value) = .empty,
+    translations: ConstantMap(TextTranslation) = .empty,
+    constant_arrays: ConstantMap(arrays.Value) = .empty,
+    constant_numerics: ConstantMap(@import("numeric/value.zig").Value) = .empty,
     constant_memberships: std.AutoHashMapUnmanaged(u32, *arrays.Membership) = .empty,
     constant_pool: ?*ConstantPool = null,
     constant_inputs: std.AutoHashMapUnmanaged(u32, Datum) = .empty,
@@ -4521,7 +4522,7 @@ const Binder = struct {
     uses_nested_effects: bool = false,
     uses_nested_ordered_effects: bool = false,
     sequence_references: std.AutoHashMapUnmanaged(u32, @import("sequence_effects.zig").Reference) = .empty,
-    translations: std.AutoHashMapUnmanaged(u32, *const TextTranslation) = .empty,
+    translations: ConstantMap(TextTranslation) = .empty,
     dependencies: std.ArrayList(u32) = .empty,
     parameters: [1024]Type = @splat(.{}),
     enum_inputs: bool = false,

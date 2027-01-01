@@ -26,6 +26,7 @@ on:
       - 'zig/lib/json/bench/*.zig'
       - 'zig/pkg/antfly-embedded/src/common/stable_sort.zig'
       - 'zig/pkg/antfly-embedded/src/common/string_pointer_map.zig'
+      - 'zig/pkg/antfly-embedded/src/sql/constant_map.zig'
       - 'zig/lib/json/src/record_layout.zig'
       - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/*.zig'
       - 'zig/pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi/*.zig'

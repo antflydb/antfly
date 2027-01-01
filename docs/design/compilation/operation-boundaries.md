@@ -205,3 +205,88 @@ The edit rebuilt all three units before the change and only API afterward.
 The peak is the maximum reported by Darwin time for the serial command.
 The small cold and peak differences are single observations on a shared
 machine. No scheduler budget changes are based on them.
+
+## Measuring additional boundaries
+
+Darwin arm64, Zig 0.17.0, stripped Debug, one job and local inference
+disabled. The screen below removed a group of API entry point bodies at a
+time and compiled the archive with unresolved calls. Compare the Mach-O
+`__text` section to 135,943,672 bytes at `5e0d0ed96a`. These numbers include
+helpers made unreachable by each cut. They overlap and exclude the cost of
+implementing a provider and moving data across the boundary.
+
+| API code omitted in the experiment | Reduction in caller code | What would have to cross |
+|---|---:|---|
+| SQL compiler entry points and binder inference | 0.80 MiB | Catalog, AST ownership, allocations, cancellation and diagnostics |
+| Batch request encoding and parsing | 1.45 MiB | Nested transaction ownership and validation |
+| Storage search methods used by lake queries | 2.95 MiB | A live DB and its pinned read |
+| Entire pinned lake text query | 8.58 MiB | Includes the search methods above, plus planning, policy and result handling |
+
+The SQL compiler appeared in API and storage. Serverless also binds and
+evaluates expressions but had no corresponding compiler text. Leave those
+operations local. Replacing two inline batch comparisons with a shared
+whole-request comparison saved code but cost 16% in Debug. Passing borrowed
+pointers instead cost 8% in ReleaseFast. Both measurements used 31 alternating
+pairs of round-trip comparisons with occasional timestamp mismatches. Keep the original comparisons.
+
+With `-Dshared-lake-execution=true`, API emitted 4,985,964 fewer code bytes,
+serverless emitted 16,180,952 more and distributed had identical code.
+The three units grew by 10.68 MiB in total. The runtime probe used 1,024
+rows per file, automatic headroom, two hard quotas, linear I/O and eight
+paired rounds per phase. The table shows median paired elapsed time ratios
+(shared divided by source). Both paths produced the same results.
+
+| Build / configuration | Cold | Checkpoint resume | Incremental append |
+|---|---:|---:|---:|
+| Debug | 1.085 | 1.112 | 1.041 |
+| ReleaseFast | 1.205 | 1.284 | 1.114 |
+| ReleaseFast, switch I/O dispatch | 1.198 | 1.271 | 1.099 |
+| ReleaseFast, single quota diagnostic | 1.135 | 1.205 | 1.056 |
+| ReleaseFast, original settings repeated | 1.253 | 1.283 | 1.093 |
+
+The three diagnostics replayed the same ReleaseFast executable. The
+shared path took longer in every pair. The median peak working set for
+the ReleaseFast cold phase grew from 27.3 to 36.7 MB. Keep the default
+execution path and both quota layers. To reproduce the primary measurements,
+run this from `zig/` with `--optimize fast` and again with `--optimize debug`
+and a separate report path.
+
+```sh
+python3 tools/check_lake_execution_runtime.py --no-local-inference \
+  --optimize fast --rows 1024 --rounds 8 --headroom auto \
+  --report .zig-cache/lake-fast.json
+```
+
+## Reusing captured mutation reads and SQL constant maps
+
+Graph and trigger preparation use the existing mutation planner. The
+snapshot's key index deduplicates reads and addresses a dense array of
+before images. Each operation still owns its policy checks, provenance,
+version predicates and callbacks. Debug SQL programs share map storage
+code for borrowed immutable constants indexed by instruction number.
+Optimized builds keep the original typed maps. A separate attempt to share
+array list growth cost 3.6% in the Debug probe and was dropped.
+
+| Stripped Debug unit, Darwin arm64 | Archive bytes saved | Machine code bytes saved |
+|---|---:|---:|
+| API | 86,912 | 49,268 |
+| Storage | 38,960 | 17,460 |
+| Serverless | 39,000 | 17,460 |
+
+The API change alone saved 31,808 code bytes before changing the constant
+maps. These are archive measurements. No full server link or compile time
+improvement is assumed.
+
+A focused probe fed synthetic reads (one in four missing) into the real
+mutation planner. With 31 alternating pairs and matching checksums, the
+median time reductions for 1, 8 and 128 writes were 28%, 36% and 37% in
+Debug and 41%, 32% and 30% in ReleaseFast. The 128 writes had 101 unique
+keys. Fixed buffer usage after freeing the plan fell from 62,616 to
+41,008 bytes. A single transform took 10% less time in Debug and 11% less
+in ReleaseFast.
+
+Run `python3 tools/measure_json_wire.py HEAD --operation cache-wire --rounds 31`
+from `zig/` to compare the index layouts and exercise the production
+constant map independently of storage I/O. The captured row case models
+the index, with duplicate and missing keys. The constant case includes
+growth, hits and misses across three types.
