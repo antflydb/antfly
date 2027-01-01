@@ -1813,14 +1813,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 try collectPendingDocumentUnitSparseChunkEmbeddings(alloc, db, &entry, &sparse_pending);
                 const runtime = S.ownerField(db, "enrichment_runtime").*;
-                const dense_embedder = if (runtime) |rt| rt.config.dense_embedder else null;
-                const sparse_embedder = if (runtime) |rt| rt.config.sparse_embedder else null;
+                var dense_embedder = if (runtime) |rt| rt.config.dense_embedder else null;
+                var sparse_embedder = if (runtime) |rt| rt.config.sparse_embedder else null;
 
-                if (dense_embedder) |provider| {
-                    for (dense_pending.items) |*pending| pending.generation = try preparation_memo.generation(provider, pending.embedding_name);
+                if (dense_embedder) |*provider| {
+                    provider.* = provider.withRequestContext(preparation_memo.context);
+                    for (dense_pending.items) |*pending| pending.generation = try preparation_memo.generation(provider.*, pending.embedding_name);
                 }
-                if (sparse_embedder) |provider| {
-                    for (sparse_pending.items) |*pending| pending.revision = @as(?[32]u8, try preparation_memo.sparseRevision(provider, pending.embedding_name));
+                if (sparse_embedder) |*provider| {
+                    provider.* = provider.withRequestContext(preparation_memo.context);
+                    for (sparse_pending.items) |*pending| pending.generation = try preparation_memo.sparseGeneration(provider.*, pending.embedding_name);
                 }
 
                 var ordinal = first;
@@ -7635,7 +7637,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
-            const memo_key = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(alloc, db.core.*.store, request, source_text.?, !skip_unchanged_artifacts), generation.revision);
+            const memo_key = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(alloc, db.core.*.store, request, source_text.?, !skip_unchanged_artifacts), generation.cacheRevision());
             // Document tables build their generated plan under apply rather than in
             // relational prewarm. Use the same persisted-cache admission in either
             // path before falling back to the external provider.
@@ -7785,7 +7787,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const embedding_name = requestEmbeddingName(request);
             const generation = if (memo) |cache_memo| try cache_memo.sparseGeneration(sparse_embedder, embedding_name) else try sparse_embedder.captureGeneration(alloc, embedding_name);
             sparse_embedder = sparse_embedder.withGeneration(generation);
-            const revision = if (memo) |cache_memo| try cache_memo.sparseRevision(sparse_embedder, embedding_name) else try sparse_embedder.captureRevision(alloc, embedding_name);
+            const revision = generation.revision;
             const consumer_indexes: []const []const u8 = request.consumer_indexes;
             if (consumer_indexes.len == 0) return error.ArtifactSeedNotAccepted;
             const sparse = try artifact_seeds.decodeSparseVectorAlloc(alloc, seed_value);
@@ -7922,7 +7924,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const embedding_name = requestEmbeddingName(request);
             const generation = if (memo) |cache_memo| try cache_memo.sparseGeneration(sparse_embedder, embedding_name) else try sparse_embedder.captureGeneration(alloc, embedding_name);
             sparse_embedder = sparse_embedder.withGeneration(generation);
-            const revision = if (memo) |cache_memo| try cache_memo.sparseRevision(sparse_embedder, embedding_name) else try sparse_embedder.captureRevision(alloc, embedding_name);
+            const revision = generation.revision;
             const consumer_indexes: []const []const u8 = request.consumer_indexes;
             if (consumer_indexes.len == 0) return error.ArtifactSeedNotAccepted;
             const seeds = try artifact_seeds.decodeSparseChunkVectorsAlloc(alloc, seed_value, .plain);
@@ -8493,9 +8495,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (artifact_seeds.vectorIndexForChunk(T, group, chunk_id)) |index| break :found group[index].sparse;
             } else return false;
             const rt = runtime orelse return error.ArtifactSeedNotAccepted;
-            const revision = pending.revision orelse return error.ArtifactSeedNotAccepted;
+            const generation = pending.generation orelse return error.ArtifactSeedNotAccepted;
             if (pending.reprocess_generation == null) pending.reprocess_generation = try enrichment_runtime_mod.embeddingReprocessGeneration(rt, doc_key, pending.embedding_name);
-            const source_hash = enrichment_runtime_mod.hashEmbeddingSourceAtRevision(chunk_text, pending.producer_json, pending.reprocess_generation.?, revision);
+            const source_hash = enrichment_runtime_mod.hashEmbeddingSourceAtRevision(chunk_text, pending.producer_json, pending.reprocess_generation.?, generation.revision);
             const decision = try applySeededSparseChunkVector(alloc, db, chunk_key, pending.embedding_name, source_hash, sparse, policy, pending.consumer_indexes, artifact_writes, sparse_embeddings);
             try recordUnitVectorResult(alloc, vector_results, pending.embedding_name, decision);
             return true;
@@ -9514,7 +9516,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             sparse_embedder = sparse_embedder.withGeneration(generation);
 
             const embedding_name = requestEmbeddingName(request);
-            const revision = if (memo) |cache_memo| try cache_memo.sparseRevision(sparse_embedder, embedding_name) else try sparse_embedder.captureRevision(alloc, embedding_name);
+            const revision = generation.revision;
             const consumer_indexes: []const []const u8 = request.consumer_indexes;
             if (consumer_indexes.len == 0) return;
 
@@ -9599,7 +9601,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
-            const memo_key = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(alloc, db.core.*.store, request, source_text.?, !reuse_unchanged), revision);
+            const memo_key = GeneratedEmbeddingMemo.keyAtRevision(try GeneratedEmbeddingMemo.keyForRequest(alloc, db.core.*.store, request, source_text.?, !reuse_unchanged), generation.cacheRevision());
             if (memo) |cache_memo| if (!cache_memo.sparse.contains(memo_key)) {
                 _ = try prewarmGeneratedMemoFromArtifact(db, cache_memo, request, source_text.?, memo_key, reuse_unchanged);
             };
@@ -11104,15 +11106,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer alloc.free(doc_key);
                 pending.reprocess_generation = try enrichment_runtime_mod.embeddingReprocessGeneration(runtime, doc_key, pending.embedding_name);
             }
-            if (pending.revision == null) pending.revision = @as(?[32]u8, try sparse_embedder.captureRevision(alloc, pending.embedding_name));
+            if (pending.generation == null) pending.generation = try sparse_embedder.captureGeneration(alloc, pending.embedding_name);
             try flushGeneratedSparseChunkBatch(
                 alloc,
                 runtime,
-                sparse_embedder,
+                sparse_embedder.withGeneration(pending.generation.?),
                 pending.embedding_name,
                 pending.producer_json,
                 pending.reprocess_generation.?,
-                pending.revision.?,
+                pending.generation.?.revision,
                 artifact_writes,
                 sparse_embeddings,
                 pending.sources.items,
