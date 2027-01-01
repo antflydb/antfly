@@ -20,10 +20,11 @@ Passing subsets on different binaries cannot qualify a release.
 | [Migration](../../zig/ENCRYPTION.md#verify-a-cold-migration) | Keep the original backend through restart. Use v0.3.12 for released-writer runs. Verify the old Lite executable and the selected export separately. |
 | [Replication](../../zig/ENCRYPTION.md#local-encrypted-replica-recovery) | Require original acknowledgements and fencing for standby. Distinguish a cold voter restart from a detached and remounted volume. |
 | [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
-| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Check all four kind reports against one installed binary and one cluster UID. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
+| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Check all four kind reports against one installed binary, cluster UID and node roster. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
 
 The [pre-merge package](#direct-visibility-and-retained-postings-after-2356)
-passed 749 native tests and 16,309 architecture and recovery checks.
+passed [all 367 required engine checks](#final-component-results-before-2361)
+and 16,309 architecture and recovery checks.
 The [v0.3.12 upgrades](#receipt-checks-and-voter-recovery-after-2358)
 and [signed backup rerun](#direct-visibility-and-retained-postings-after-2356)
 used earlier binaries. Only a complete release report can establish that
@@ -32,6 +33,56 @@ one candidate passed the entire release contract.
 ## Current follow-up checks
 
 Each result below identifies its scope and the build or inputs used.
+
+### Logical checkpoint verification and retained copies
+
+The [standby verifier](https://github.com/antflydb/antfly/commit/dc7c60d63c)
+hashes the logical policy header and ordered rows while it authenticates
+the encrypted seed. The [retirement plan](../operations/encryption-lifecycle.md)
+binds that digest to an independently verified checkpoint and archive.
+The encrypted file has its own digest. The controller checks capture and
+activation copies independently even when both use the same verifier.
+The credential seed contributes its encrypted digest, generation and
+topology without publishing a plaintext credential digest.
+
+One test in the first inventory run caught a collector that accepted the
+file digest in the logical field. It attached the inventory pin after
+classification. Checking the pin during classification fixed that case.
+All 33 focused standby checks passed (log `ff13667106c6`) and all 192
+recovery and retirement controller tests passed (log `1eed7890357b`).
+The latter include mismatched logical rows after materialization, a
+missing installation, and a changed generation at approval and status.
+The combined run then passed all 4,677 inventory, retirement, standby
+and kind tests in 173.34 s (log `d8445914a37c`). These were offline
+checks. The original controller and verifier tests are part of that set.
+
+Two-source managed SQL now checks prepared `UNION ALL`, `INTERSECT`,
+`EXCEPT` and `EXCEPT ALL` during separate grant withdrawals. The [focused
+contract run](../../scripts/test_local_transport.py) passed 137 tests
+(log `763b6ca298d8`). The kind suite requires a common node roster as
+well as the system namespace UID. Both changes require live runs.
+
+At `951fdc0ead` the build host matched 662 fixture files and eight
+public v0.3.12 inputs to the reviewed bundle `d5354be5da0d`. The portable
+fixture digest was `9f2225fb5ebd`. Test collection matched all 360 case
+IDs in the selected scopes. This is a collection check.
+
+### Final component results before #2361
+
+CLI `b5d192b94ec1` on macOS arm64 completed all four stripped Debug
+invocations (1,880, 45, 43 and 66 steps). Across the 166 executable
+summaries there were 10,272 passes, 12 skips and no failures or leaks.
+These totals include repeated tests. The skips were five opt-in Lite
+benchmarks and seven OCR replay cases. The verifier found all 367
+required outcomes from that revision in the CLI-bound log
+`c545fd6d0a35`. This build predates the two additional admission tests.
+
+Both Raft and QuePaxa exercised 4,096 ranges, three issuers and 64 pages.
+The largest wire page was 462,083 bytes and the final activation was
+1,278,074 bytes on both backends. Partial snapshots used 32,014,531 bytes
+for Raft and 37,908,579 bytes for QuePaxa. Both recovered from index 66
+and reached 75 after reopening. The measurements cover metadata state
+machines. Live statement checks use 65 ranges.
 
 ### Reader admission after #2341
 
