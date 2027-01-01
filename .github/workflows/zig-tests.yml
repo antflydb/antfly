@@ -1081,6 +1081,8 @@ jobs:
             test_sql_boot_enrollment.py::test_fk_publication_poll_respects_read_deadline
             test_sql_boot_enrollment.py::test_fk_owner_poll_requires_exact_live_boot_within_deadline
             test_backup_restore.py::test_online_merge_setup_batches_stop_on_ambiguous_failure
+            test_backup_restore.py::test_voter_account_read_retries_only_local_bind_failure
+            test_backup_restore.py::test_cold_catalog_account_requires_direct_authenticated_read
             test_backup_restore.py::test_setup_batch_retries_explicit_precommit_rejection
             test_backup_restore.py::test_setup_batch_does_not_retry_ambiguous_outcomes
             test_backup_restore.py::test_setup_batch_observes_unknown_outcomes_without_replaying

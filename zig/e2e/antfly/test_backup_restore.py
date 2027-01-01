@@ -86,6 +86,7 @@ from store_root_fixture import (
 from encrypted_volumes import record_volume_evidence
 from helpers import (
     assert_created_index,
+    local_address_unavailable,
     precommit_batch_retry_delay,
     retry_index_creation,
     wait_until,
@@ -18003,22 +18004,105 @@ def _session_auth_roots(cluster):
     }
 
 
+def _read_voter_account(client, endpoint, *, auth=None, timeout_s=5):
+    # Keep the same voter, credentials and deadline. Local source-port
+    # exhaustion can prevent connect on a busy loopback host. Never poll
+    # past an HTTP response, reset, refusal or a read timeout.
+    deadline = time.monotonic() + timeout_s
+    delay = 0.025
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout("voter account read deadline expired")
+        try:
+            return client.get(
+                endpoint + "/auth/v1/me",
+                auth=auth,
+                allow_redirects=False,
+                timeout=remaining,
+            )
+        except requests.ConnectionError as exc:
+            if not local_address_unavailable(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= delay:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.25)
+
+
 def _check_reopened_catalog_account(endpoint):
     # Read the local account from this voter, without a proxy, redirects or
     # the bootstrap password in the server's restart environment.
     with requests.Session() as client:
         client.trust_env = False
-        url = endpoint + "/auth/v1/me"
-        denied = client.get(url, allow_redirects=False, timeout=5)
+        denied = _read_voter_account(client, endpoint)
         assert denied.status_code in (401, 403), denied.status_code
-        response = client.get(
-            url,
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            allow_redirects=False,
-            timeout=5,
+        response = _read_voter_account(
+            client, endpoint, auth=("admin", AUTH_BOOTSTRAP_PASSWORD)
         )
         assert response.status_code == 200, response.status_code
         assert response.json()["username"] == "admin"
+
+
+@pytest.mark.parametrize(
+    "case", ["bind", "expired", "refused", "reset", "timeout", "denied", "response"]
+)
+def test_voter_account_read_retries_only_local_bind_failure(monkeypatch, case):
+    import errno
+    from types import SimpleNamespace
+
+    now = 0.0
+    calls = []
+    credentials = ("reader-4", "example")
+    endpoint = "http://unused.invalid"
+    denied = requests.Response()
+    denied.status_code = 403
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    def get(url, *, auth, allow_redirects, timeout):
+        assert url == endpoint + "/auth/v1/me"
+        assert auth == credentials and not allow_redirects
+        assert 0 < timeout <= 1 - now
+        calls.append(timeout)
+        if case == "denied" or len(calls) > 1:
+            return denied
+        if case == "timeout":
+            raise requests.ReadTimeout()
+        if case == "expired":
+            sleep(timeout)
+        code = {"reset": errno.ECONNRESET, "refused": errno.ECONNREFUSED}.get(
+            case, errno.EADDRNOTAVAIL
+        )
+        try:
+            raise OSError(code, "socket")
+        except OSError as cause:
+            raise requests.ConnectionError(
+                response=denied if case == "response" else None
+            ) from cause
+
+    monkeypatch.setitem(
+        globals(), "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    )
+    client = SimpleNamespace(get=get)
+    if case in ("bind", "denied"):
+        assert (
+            _read_voter_account(client, endpoint, auth=credentials, timeout_s=1)
+            is denied
+        )
+    else:
+        with pytest.raises(
+            requests.ReadTimeout if case == "timeout" else requests.ConnectionError
+        ):
+            _read_voter_account(client, endpoint, auth=credentials, timeout_s=1)
+    assert calls[0] == 1
+    if case == "bind":
+        assert len(calls) == 2 and calls[1] < calls[0]
+    else:
+        assert len(calls) == 1
 
 
 @pytest.mark.parametrize("change", ["anonymous", "redirect", "identity"])

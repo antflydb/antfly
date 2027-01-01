@@ -173,11 +173,8 @@ def _check_reader(endpoint, credentials, policy):
     backups._check_reopened_catalog_account(endpoint)
     with requests.Session() as reader:
         reader.trust_env = False
-        response = reader.get(
-            endpoint + "/auth/v1/me",
-            auth=credentials,
-            allow_redirects=False,
-            timeout=10,
+        response = backups._read_voter_account(
+            reader, endpoint, auth=credentials, timeout_s=10
         )
         assert response.status_code == 200
         me = response.json()
