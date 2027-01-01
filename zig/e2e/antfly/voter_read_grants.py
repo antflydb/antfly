@@ -163,10 +163,17 @@ class _Table:
         self.case = case
         self.key = min(case.rows)
         self.updated = replace(case, rows=case.rows | {self.key: case.later})
-        backup._create_cluster_table_when_admitted(
+        created = backup._create_cluster_table_when_admitted(
             cluster, session, case.table, statements.definition(case)
         )
+        # Bind the receipt to the actual table, independently of the case
+        # label. The public schema omits the default document storage mode.
+        self.backend = cluster.data_backend
+        self.table = created["name"]
+        self.storage_mode = created["schema"].get("storage_mode", "document")
+        assert (self.table, self.storage_mode) == (case.table, case.mode)
         self.topology = _ready(cluster, case, set(cluster.data_node_ids))
+        assert self.topology[0] == int(created["table_id"])
         (self.group,) = self.topology[1]
         backup._seed_cluster_docs_when_writable(
             cluster, session, case.table, case.rows, sync_level="full_index"
@@ -234,6 +241,9 @@ class _Table:
         recovered = self.receiver.restore(self.updated)
         assert restored == recovered == self.after
         return {
+            "backend": self.backend,
+            "table": self.table,
+            "storage_mode": self.storage_mode,
             "group": self.group,
             "held": _status(self.held),
             "gateway": _status(self.gateway.statuses),

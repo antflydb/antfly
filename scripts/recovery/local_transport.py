@@ -2175,6 +2175,9 @@ def voter_read_grants(case, name, unmatched, images):
                 raise ValueError(error)
             images.add(value)
         expected["modes"][mode] = dict(
+            backend=expected["backend"],
+            table=f"retained_{mode}",
+            storage_mode=mode,
             group=group,
             held="200:200:403:200",
             gateway="403:200:200",

@@ -980,14 +980,18 @@ def standby_tls_report():
 
 
 def voter_grant_evidence(name):
+    backend = name.rsplit("[", 1)[1].removesuffix("]")
     return dict(
-        backend=name.rsplit("[", 1)[1].removesuffix("]"),
+        backend=backend,
         gateway=4,
         departing=6,
         incoming=7,
         survivors=[4, 5, 7],
         modes={
             mode: dict(
+                backend=backend,
+                table=f"retained_{mode}",
+                storage_mode=mode,
                 group=index,
                 held="200:200:403:200",
                 gateway="403:200:200",
@@ -2502,6 +2506,10 @@ def test_statement_evidence_is_bound_to_the_mounted_backend(
         "survivors",
         "document",
         "relational",
+        "swap-modes",
+        "mode-backend",
+        "table",
+        "storage_mode",
         "group",
         "duplicate-group",
         "held",
@@ -2532,6 +2540,12 @@ def test_voter_grants_require_distinct_images_and_successful_control(
         row["survivors"] = [4, 5, 6]
     elif change in ("document", "relational"):
         del row["modes"][change]
+    elif change == "swap-modes":
+        row["modes"]["document"], row["modes"]["relational"] = sql, doc
+    elif change == "mode-backend":
+        doc["backend"] = "quepaxa" if row["backend"] == "raft" else "raft"
+    elif change in ("table", "storage_mode"):
+        sql[change] = doc[change]
     elif change == "group":
         doc["group"] = True
     elif change == "duplicate-group":
@@ -2564,7 +2578,10 @@ def test_voter_grants_reject_reused_images_across_backends(tmp_path):
     suite = results(path, sorted(local.VOTER_GRANT_CASES), volume=True)
     first, second = suite.findall(".//property[@name='voter_read_grants']")
     row = json.loads(second.get("value"))
-    row["modes"] = json.loads(first.get("value"))["modes"]
+    source = json.loads(first.get("value"))["modes"]
+    for mode, receipt in row["modes"].items():
+        for image in ("before_sha256", "after_sha256"):
+            receipt[image] = source[mode][image]
     second.set("value", json.dumps(row))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="voter read grant"):
