@@ -90,6 +90,7 @@ def postgres_binary_dir():
 @contextmanager
 def postgres(
     *,
+    data_parent=None,
     max_prepared_transactions=0,
     logical_replication=False,
     listen_port=None,
@@ -111,7 +112,17 @@ def postgres(
     connection_port = listen_port or 5432
     listen_addresses = "127.0.0.1,::1" if listen_port is not None else ""
     binary = postgres_binary_dir()
-    with TemporaryDirectory(prefix="antfly-sql-pg-", dir="/tmp") as directory:
+    # PostgreSQL limits Unix socket paths. Keep the socket short even when
+    # an encrypted fixture has a long or space-containing mount path. Only
+    # the socket and its lock may stay here when the caller selects a volume.
+    with (
+        TemporaryDirectory(prefix="antfly-sql-pg-", dir="/tmp") as sockets,
+        (
+            TemporaryDirectory(prefix="oracle-", dir=data_parent)
+            if data_parent is not None
+            else nullcontext(sockets)
+        ) as directory,
+    ):
         data = Path(directory) / "data"
         subprocess.run(
             [
@@ -136,7 +147,7 @@ def postgres(
                     "-l",
                     Path(directory) / "server.log",
                     "-o",
-                    f"-k {directory} -p {connection_port} -c listen_addresses='{listen_addresses}'"
+                    f"-k {sockets} -p {connection_port} -c listen_addresses='{listen_addresses}'"
                     + (
                         f" -c max_prepared_transactions={max_prepared_transactions}"
                         if max_prepared_transactions
@@ -153,7 +164,7 @@ def postgres(
             )
             started = True
             with psycopg.connect(
-                host=directory,
+                host=sockets,
                 port=connection_port,
                 user=getpass.getuser(),
                 dbname="postgres",

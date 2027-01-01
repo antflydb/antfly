@@ -12610,6 +12610,24 @@ without the `pg_catalog` prefix. The [wire tests](e2e/antfly/test_pgcrypto.py)
 compare overload selection, SQLSTATEs and binary results with PostgreSQL.
 These functions operate on SQL arguments and do not expose storage keys.
 
+To run the wire comparisons on disposable encrypted filesystems, use
+PostgreSQL 18 with pgcrypto, GnuPG and OpenSSL. From the worktree root,
+run the following with the E2E environment installed.
+
+```sh
+ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" \
+  zig/e2e/antfly/.venv/bin/python -B -m pytest -q -rs \
+  --junitxml="$REPORTS/pgcrypto.xml" zig/e2e/antfly/test_pgcrypto.py
+```
+
+Require all 16 tests to pass and check the `encrypted_checkpoint_volume`
+property on each case. The fixture stages the disposable recipient
+keys and both servers on the selected volume. PostgreSQL uses its own
+data and log directory. Its Unix socket and lock stay under `/tmp` to
+keep the path short. The reference checks `SHOW data_directory` before
+running SQL. These comparisons use loopback Pgwire and do not qualify
+transport security.
+
 Antfly decrypts full AES-CFB blocks in groups using the platform AES
 implementation. A macOS arm64 optimized codec benchmark decrypted and
 checked 96 values of 256 KiB in 33.3 ms median, down from 46.3 ms. For

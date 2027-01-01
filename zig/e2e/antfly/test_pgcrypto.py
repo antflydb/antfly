@@ -1065,6 +1065,20 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
     assert text not in str(failure.value)
 
 
+@pytest.fixture
+def pgcrypto_workspace(request):
+    """Keep both servers and the disposable recipient keys on one test volume."""
+    if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1":
+        return Path(tempfile.gettempdir())
+
+    from encrypted_volumes import record_volume_evidence
+
+    root = request.getfixturevalue("encrypted_owner_workspace")
+    assert root.is_mount() and Path(tempfile.gettempdir()).samefile(root)
+    record_volume_evidence(request)
+    return root
+
+
 def _postgres_reference(monkeypatch):
     if not (
         os.environ.get("ANTFLY_PG_BIN")
@@ -1080,7 +1094,7 @@ def _postgres_reference(monkeypatch):
 
 @pytest.mark.postgres_integration
 @pytest.mark.e2e_resource("antfly_process")
-def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
+def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch, pgcrypto_workspace):
     psycopg = pytest.importorskip("psycopg")
     postgres = _postgres_reference(monkeypatch)
 
@@ -1099,8 +1113,9 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
         "autocommit": True,
     }
     try:
+        assert server.root.parent.samefile(pgcrypto_workspace)
         with (
-            postgres() as reference,
+            postgres(data_parent=pgcrypto_workspace) as reference,
             psycopg.connect(**connection) as antfly,
         ):
             # The interoperability matrix runs more distinct prepared shapes
@@ -1759,7 +1774,9 @@ def _fragment_rsa_subkey(public, width):
         ("brainpoolP512r1", 3072),
     ],
 )
-def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
+def test_pgcrypto_public_recipient_through_pgwire(
+    monkeypatch, primary, width, pgcrypto_workspace
+):
     """Use a disposable recipient. Only PostgreSQL receives the private key."""
     psycopg = pytest.importorskip("psycopg")
     if width <= 4096 and (not shutil.which("gpg") or not shutil.which("gpgconf")):
@@ -1782,7 +1799,11 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
         "autocommit": True,
     }
     try:
-        with postgres() as reference, psycopg.connect(**connection) as antfly:
+        assert server.root.parent.samefile(pgcrypto_workspace)
+        with (
+            postgres(data_parent=pgcrypto_workspace) as reference,
+            psycopg.connect(**connection) as antfly,
+        ):
             reference.execute("CREATE EXTENSION pgcrypto")
             if certificate is None:
                 certificate = reference.execute(

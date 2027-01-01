@@ -712,8 +712,9 @@ The package passed 37 checks against v0.3.12 stores and fixtures.
 
 The embedded report also matched the fixture, SDK source and test driver
 digests. All 16 [pgcrypto tests](../../zig/e2e/antfly/test_pgcrypto.py)
-passed with PostgreSQL 18.7 on encrypted APFS (log `dbb3c98a8584`).
-These exercise symmetric values and public recipients over pgwire.
+passed with PostgreSQL 18.7 (log `dbb3c98a8584`). These exercise
+symmetric values and public recipients over pgwire. The Antfly fixture
+used encrypted APFS. The PostgreSQL reference still used `/tmp`.
 
 The combined offline run started at `289b412dcf` and passed 14,713 tests
 across 86 selections (log `e0f83130ae33`). The separate transport suite
@@ -1340,7 +1341,7 @@ identifies the local report or test log.
 | Architecture, promotion and offline recovery | 9,263 | 378.68 | `ceac20422d1f` |
 | v0.3.12 embedded upgrade | 28 | 15.82 | `f6dc028b49dd` |
 | Raft and QuePaxa retirement quorum | 2 | 21.55 | `39daa5b1fd1b` |
-| PostgreSQL 18 pgcrypto comparisons on encrypted APFS | 16 | 100.71 | `f16a4cc93119` |
+| PostgreSQL 18 pgcrypto comparisons with Antfly on encrypted APFS | 16 | 100.71 | `f16a4cc93119` |
 | Required Go source checks across restart | 9 | 12.57 | `d3f4652199ca` |
 
 The Go time covers both package runs. The retained checkpoint test
