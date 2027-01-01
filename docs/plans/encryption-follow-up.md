@@ -90,7 +90,54 @@ hashes (manifest `ec0fd82d4f62`). All 191 build steps and 355 focused
 tests passed without skips or leaks (log `b466ffc39b83`). The embedded
 library `ce2fd15a04cd` passed all 24 graph tests on encrypted APFS in
 40.06 seconds, including the sixteen grouped-source cases that failed
-on the preceding build (report `0d3be837f828`).
+on the preceding build (report `0d3be837f828`). The combined run passed
+all 344 selected cases in 361.11 seconds, including the 24 graph cases.
+The two previous-reader cases were deselected (report `aff30c021dda`).
+A separate run passed 110 cases across encrypted files, archives,
+patches and directory indexes, including all 18 local KMS fixtures
+(report `88b1ab62ebaa`). All 70 protected-table tests passed (report
+`716d5b7563c2`). Six volume checks also passed in 462.08 seconds,
+including three encrypted remount cases for archive recovery, rotated
+directory indexes and a retained predecessor (log `2a2a321361ee`).
+
+The follow-up at `a028eda071` passed all 356 focused tests without
+skips or leaks (log `e7b4bdf8d93b`, 191 steps, source manifest
+`71181f5cd4d6`). The new mixed-source case removed the receipt count
+for the graph's document input, repaired both document receipts and
+read both kinds of edges without replacing the generation.
+
+The [first grouped producer checks](https://github.com/antflydb/antfly/commit/d4d6a599a8)
+passed 174 tests and failed one standalone alias snapshot case (log
+`0b1488cd7734`). The receiver lacked standalone authority and the
+test used group 21. The [revised fixture](https://github.com/antflydb/antfly/commit/70c5608a04)
+expects a fresh receiver to refuse the image, initializes its own
+catalog and retries in the main metadata group. The linked API test
+runner also omitted two declarations placed in an imported package.
+They now live in its [consumer module](https://github.com/antflydb/antfly/commit/16c6046417).
+
+The release contract now requires nine more results for grouped inputs,
+reconciliation and standalone restore. The combined offline transport,
+release and callback suites passed 2,535 checks before the last fixture
+addition (log `ad89546d20bf`). All 545 selected release tests passed
+with the 331-case contract (log `9e06162b107b`). The packaged fixture
+bundle `f81af2fa6614` reproduced the 280-case selection on the second
+host.
+
+All 122 tests in the [focused rerun](https://github.com/antflydb/antfly/commit/82f5801200)
+passed without skips or leaks. The log verifier found all seven new
+non-standalone cases, including both API tests and a retained sibling
+refusing the change after a cold reopen (log `d4a7bf74817e`). The SDK
+and statement CI checks passed 63 tests (log `60109d368f47`).
+
+The stripped Debug CLI `e96cfb2468e1` and library `6da9d23d0315`
+at [`70c5608a04`](https://github.com/antflydb/antfly/commit/70c5608a04)
+matched across the two arm64 hosts. All 7,344 source digests matched
+(manifest `2dc75b55f58a`). The build passed all 262 steps with 445
+tests, no skips, failures or leaks (log `2ae86e529955`). The verifier
+found all 18 selected recovery cases, including the nine new cases
+and the corrected standalone install. After the initial refusal the
+receiver had no `docs` table. Once initialized, it recovered the latest
+alias target and earlier retry receipt and rejected a stale update.
 
 The branch now includes [#2358](https://github.com/antflydb/antfly/pull/2358)
 from main at `611d20a987`. The reader uses one analyzer lease for lexical
@@ -196,7 +243,7 @@ throughput benchmarks and seven OCR replay tests. The release verifier
 at [the corresponding revision](https://github.com/antflydb/antfly/commit/76e1c70835)
 accepted all 309 required results, including all three encrypted reader
 lifetimes and both 4,096-range activations. The largest wire page was
-462,083 bytes for both Raft and QuePaxa. Neither the thirteen newer
+462,083 bytes for both Raft and QuePaxa. Neither the twenty-two newer
 requirements nor the ten packaged drills are included in that result.
 
 ### Local evidence for CLI `39347131ab42`
@@ -1361,7 +1408,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-322 engine regressions and ten packaged drills. The query builder must
+331 engine regressions and ten packaged drills. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior
