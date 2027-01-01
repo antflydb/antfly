@@ -7386,11 +7386,24 @@ The page reader at `0a0ff083ad` reuses the last authenticated page
 when adjacent frames share that page. All 43 stripped Debug tests passed,
 including a split-frame read of 16,623 bytes that previously read 49,519.
 Reproduce the comparison from the repository root with Zig 0.17.0.
+Set `WORK` to a private directory on an encrypted volume. Set `REPORTS`
+to a fresh private directory outside that volume. The plain control
+also writes the synthetic graph to disk.
 
 ```sh
-(cd zig && zig build leann-storage-bench -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dcuda=false -j1)
-python3 scripts/bench/leann_storage_encryption.py
+set -eu
+umask 077
+(cd zig && zig build leann-storage-bench -Dcpu=baseline -Doptimize=ReleaseFast \
+  -Dstrip=true -Dlocal-inference=false -Dmetal=false -Dcuda=false -j1)
+TMPDIR="$WORK" python3 scripts/bench/leann_storage_encryption.py \
+  --work-dir "$WORK" --rows 100000 --dims 128 --queries 512 --pairs 4 \
+  > "$REPORTS/leann.json"
+shasum -a 256 zig/zig-out/bin/leann-storage-bench "$REPORTS/leann.json"
 ```
+
+Both storage roles run locally. Report the maximum process RSS in
+`max_peak_rss_bytes` separately from the per-trial medians. The harness
+compares rankings and vector reads within each role.
 
 Each row is the median of four processes on an Apple M4 running macOS
 27.0.1. Each built a graph of 100,000 synthetic 128-dimensional vectors,

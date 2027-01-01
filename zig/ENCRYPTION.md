@@ -2392,29 +2392,25 @@ indexes. A separate run with the earlier library `1a63d42074f0` peaked
 at 292 MiB and took 200.51 seconds. The builds used different CPU settings
 on a shared machine. The 1 GiB check is a fixture threshold.
 
-To reproduce the shared-budget run, use the ReleaseFast build command
-above with `-Dcpu=baseline` and a fresh directory on an encrypted
-volume with room for both the archive and the new generation. The
-local run used a 16 GiB sparse image.
-
-```sh
-export ANTFLY_BACKUP_WRITE_CIPHER=aes256-gcm ANTFLY_LITE_WRITE_CIPHER=aes256-gcm
-python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
-  --encrypted-source --rows 34816 --value-bytes 31744 --without-text
-python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE" \
-  --profile --max-peak-rss-bytes 1073741824
-```
-
 #### Check saved export and cold restore measurements
 
-For a new measurement, set `REPORTS` to a fresh private directory outside
-the test volume. Use the same ReleaseFast library for both commands.
-Point `TMPDIR` at the encrypted test volume. Allow room for a second
-copy of the restored file during the independent cold read.
+Use the stripped ReleaseFast build above with `-Dcpu=baseline`.
+Point `ANTFLY_LIBRARY` at that library for both commands. Use a new
+`FIXTURE` path and a private `TMPDIR` on an encrypted volume. Allow
+space for the archive, the new generation and the cold reader's copy.
+The local run used a 16 GiB sparse image. Set `REPORTS` to a fresh
+private directory outside the test volume.
+
+This unindexed example requires an archive of at least 2 GiB. The
+three 1 GiB limits cover restore through close, verification in that
+process and verification in a new process. RSS records the high-water
+mark of each process. A new reader can still use the OS file cache.
 
 ```sh
 set -eu
 umask 077
+export PYTHONPATH="$PWD/py/packages/embedded/src${PYTHONPATH:+:$PYTHONPATH}"
+export TMPDIR ANTFLY_LIBRARY ANTFLY_LITE_REQUIRE_LIBRARY=1
 export ANTFLY_BACKUP_WRITE_CIPHER=aes256-gcm ANTFLY_LITE_WRITE_CIPHER=aes256-gcm
 python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
   --encrypted-source --rows 34816 --value-bytes 31744 --without-text \
@@ -2826,17 +2822,34 @@ process that peaked at 293 MiB. Both processes verified all rows and
 ran the same 768 searches each. The trial recorded 28 completed merges,
 zero failed merges and no worker retries. Other tests shared the host.
 
-To bound the reader independently, run the [benchmark](../scripts/bench/embedded_archive_restore.py)
-with the following fixture thresholds. The first covers restore through
-close. The second covers the isolated reader through verification.
-Neither threshold predicts resource use for larger workloads.
-In `compare` mode both limits apply to every candidate trial.
+For an independently reviewable 32,768-row trial, use fresh paths and
+the same [encrypted volume and library setup](#check-saved-export-and-cold-restore-measurements).
+The example uses a 48 MiB minimum archive size for this fixture, 2 GiB
+through close and verification, and 1 GiB for the separate reader.
+Record the thresholds before running the trial.
 
 ```sh
+set -eu
+umask 077
+export PYTHONPATH="$PWD/py/packages/embedded/src${PYTHONPATH:+:$PYTHONPATH}"
+export TMPDIR ANTFLY_LIBRARY ANTFLY_LITE_REQUIRE_LIBRARY=1
+export ANTFLY_BACKUP_WRITE_CIPHER=aes256-gcm ANTFLY_LITE_WRITE_CIPHER=aes256-gcm
+python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
+  --encrypted-source --rows 32768 --value-bytes 512 \
+  --index-searches 128 --vector-dimensions 128 > "$REPORTS/prepare.json"
+archive_sha=$(jq -er .archive_sha256 "$REPORTS/prepare.json")
 python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE" \
-  --profile --cold-reopen --timeout-seconds 900 \
-  --max-peak-rss-bytes 2147483648 --max-cold-reopen-rss-bytes 1073741824
+  --source-sha256 "$archive_sha" --profile --cold-reopen --timeout-seconds 900 \
+  --min-archive-bytes 50331648 --max-peak-rss-bytes 2147483648 \
+  --max-verification-rss-bytes 2147483648 --max-cold-reopen-rss-bytes 1073741824 \
+  > "$REPORTS/restore.json"
+shasum -a 256 "$ANTFLY_LIBRARY" "$REPORTS/prepare.json" "$REPORTS/restore.json"
 ```
+
+Recheck the saved reports with the [offline verifier](../scripts/bench/verify_embedded_archive_restore.py).
+Use the same four size and memory limits and the independently saved
+digests for this trial. In `compare` mode the limits apply to every
+candidate trial.
 
 Two alternating pairs on a fresh archive (`52fd25d75505`) tested
 metadata-only page caching for the private writer and its snapshot reader.
