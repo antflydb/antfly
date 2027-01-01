@@ -308,7 +308,7 @@ pub fn definition(tag: Tag) Policy {
         .read => .{ .access = .read, .grant = .service },
         .graph_authority => .{ .access = .read, .grant = .service },
         .snapshot => .{ .access = .read, .grant = .service },
-        .resolve => .{ .access = .read, .grant = .service },
+        .resolve => .{ .read_strategy = .short_probe, .access = .read, .grant = .service },
         .resolve_many => .{ .read_strategy = .write_preparation, .access = .read, .grant = .principal, .authority = .resolution_policy },
         .sql_view_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .view },
         .sql_prepared_read => .{ .access = .read, .grant = .admin },
@@ -408,6 +408,10 @@ pub fn wireFor(call: Call) Wire {
 pub fn shortReadProbe(call: Call) bool {
     return switch (call.policy().read_strategy) {
         .short_probe => true,
+        // Reverse bindings for dependency authorization share the read
+        // budget with their caller. Keep the occupancy retry policy for
+        // resolve_many and the ordinary probe for SQL preparation.
+        .write_preparation => call == .resolve_many and call.resolve_many.storage_names.len != 0,
         .relation_boot => blk: {
             const query = call.sql_relation_boot_read;
             break :blk query.temporary_retirement != null or query.binding_table != null or query.temporary_namespaces != null;
@@ -760,5 +764,12 @@ test "catalog routing preserves admission certainty and capability floors" {
     try std.testing.expect(receipt.shortReadProbe());
     const cohort_receipt: Call = .{ .backup_cohort_read = 1 };
     try std.testing.expect(cohort_receipt.shortReadProbe());
+    const binding: Call = .{ .resolve = .{ .table = "people" } };
+    const reverse: Call = .{ .resolve_many = .{ .storage_names = &.{"table:7"}, .expected_revision = 9 } };
+    const prepare: Call = .{ .resolve_many = .{ .targets = &.{.{ .table = "people" }} } };
+    try std.testing.expect(binding.shortReadProbe());
+    try std.testing.expect(reverse.shortReadProbe());
+    try std.testing.expectEqual(.write_preparation, reverse.policy().read_strategy);
+    try std.testing.expect(!prepare.shortReadProbe());
     try std.testing.expect(!snapshot.shortReadProbe());
 }

@@ -1036,7 +1036,7 @@ pub const TableHost = struct {
         // Published-prefix validation permits a later suffix and cannot
         // establish this. Keep full quorum and catalog validation otherwise.
         if (evidence) |cert| if (cert.matches(group, root, proof)) {
-            if (barrier.vtable.capture_frozen) |capture| {
+            if (barrier.vtable.try_capture_frozen) |capture| {
                 const current: ?ReadSafetyBarrier.FrozenProof = capture(barrier.ptr, group) catch null;
                 if (current) |now| if (std.meta.eql(proof, now)) {
                     try cancellation.check();
@@ -1695,7 +1695,7 @@ pub const TableHost = struct {
             .wait_read_safe = wait,
             .wait_read_safe_controlled = waitControlled,
             .published_prefix = publishedPrefix,
-            .capture_frozen = captureFrozen,
+            .try_capture_frozen = tryCaptureFrozen,
             .validate_frozen = validateFrozen,
             .validate_retained = validateRetained,
         } };
@@ -1716,12 +1716,12 @@ pub const TableHost = struct {
         return proof;
     }
 
-    fn captureFrozen(ptr: *anyopaque, group: u64) !ReadSafetyBarrier.FrozenProof {
+    fn tryCaptureFrozen(ptr: *anyopaque, group: u64) !?ReadSafetyBarrier.FrozenProof {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
         const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
         defer self.release(entry);
-        const capture = entry.reads.vtable.capture_frozen orelse return error.ReadUnavailable;
-        var proof = try capture(entry.reads.ptr, group);
+        const capture = entry.reads.vtable.try_capture_frozen orelse return error.ReadUnavailable;
+        var proof = (try capture(entry.reads.ptr, group)) orelse return null;
         if (proof.quepaxa) |*cut| {
             cut.mount_generation = entry.generation;
             return proof;
@@ -3855,7 +3855,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .wait_read_safe = waitReadSafe,
                 .wait_read_safe_controlled = waitReadSafeControlled,
                 .published_prefix = publishedPrefix,
-                .capture_frozen = captureFrozen,
+                .try_capture_frozen = tryCaptureFrozen,
                 .validate_frozen = validateFrozen,
                 .validate_retained = validateRetained,
             } };
@@ -3889,13 +3889,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } };
         }
 
-        fn captureFrozen(ptr: *anyopaque, group: u64) !ReadSafetyBarrier.FrozenProof {
+        fn tryCaptureFrozen(ptr: *anyopaque, group: u64) !?ReadSafetyBarrier.FrozenProof {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (!self.publicServing()) return error.ReadUnavailable;
             const config = self.peer.log.config;
             if (group != config.group) return error.UnknownGroup;
             const replica_incarnation = config.incarnation orelse return error.ReadUnavailable;
-            const prefix = self.peer.captureFrozenPrefix(self.sink) catch |err| return replicaStorageAvailabilityError(err);
+            const prefix = (self.peer.tryCaptureFrozenPrefix(self.sink) catch |err| return replicaStorageAvailabilityError(err)) orelse return null;
             return .{ .applied_index = prefix.index, .quepaxa = .{
                 .incarnation = replica_incarnation,
                 .configuration = config.epoch,
@@ -4910,7 +4910,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .timeout_ms = @intCast(@min(5000, (remaining - 1) / std.time.ns_per_ms + 1)),
                 .cancellation = bounded.cancellation,
             });
-            const proof = try captureFrozen(ptr, config.group);
+            const proof = try self.readSafetyBarrier().captureFrozen(config.group);
             try bounded.ensureActive();
             var nonce: u64 = 0;
             while (nonce == 0) try self.peer.io.randomSecure(std.mem.asBytes(&nonce));
@@ -7384,7 +7384,7 @@ test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quo
         fn waitUnused(_: *anyopaque, _: u64, _: []const u8) !void {
             return error.UnexpectedRead;
         }
-        fn recapture(ptr: *anyopaque, _: u64) !Proof {
+        fn recapture(ptr: *anyopaque, _: u64) !?Proof {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.local_checks += 1;
             return self.current;
@@ -7398,7 +7398,7 @@ test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quo
     var fixture: Fixture = .{};
     const barrier: ReadSafetyBarrier = .{ .ptr = &fixture, .vtable = &.{
         .wait_read_safe = Fixture.waitUnused,
-        .capture_frozen = Fixture.recapture,
+        .try_capture_frozen = Fixture.recapture,
         .validate_frozen = Fixture.full,
     } };
     const a = std.testing.allocator;

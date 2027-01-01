@@ -63559,6 +63559,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         replace_after_evidence: bool = false,
         report_deadline: ?u64 = null,
         stop_during_evidence: bool = false,
+        evidence_fault: enum { none, transient, persistent, cancel, denied, stale, absent } = .none,
         poll: ?struct {
             pending: bool,
             outcome: enum { visible, moved, canceled } = .visible,
@@ -63671,6 +63672,21 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             if (std.mem.indexOf(u8, opts.relational_topology_json, "artifact_dependency_evidence") != null) {
                 try std.testing.expectEqual(self.report_deadline, opts.execution_deadline_ns);
                 if (self.stop_during_evidence) self.stopped = true;
+                switch (self.evidence_fault) {
+                    .none => {},
+                    .transient => {
+                        self.evidence_fault = .none;
+                        return error.StorageReadTemporarilyUnavailable;
+                    },
+                    .persistent => return error.StorageReadTemporarilyUnavailable,
+                    .cancel => {
+                        self.stopped = true;
+                        return error.StorageReadTemporarilyUnavailable;
+                    },
+                    .denied => return error.Forbidden,
+                    .stale => return error.TopologyChanged,
+                    .absent => return null,
+                }
                 return .{ .version = 1, .json = try a.dupe(u8,
                     \\{"inbox_pending":false,"report":{"detail":true}}
                 ) };
@@ -63901,6 +63917,25 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         limited.cancellation = point.cancellation;
         try std.testing.expectError(error.Canceled, server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", limited, document));
         try std.testing.expectEqual(8, fixture.evidence_reads);
+
+        // Only the failed private read may be repeated. Never replay the
+        // public report or replace the captured route or its deadline.
+        fixture.stopped = false;
+        fixture.stop_during_evidence = false;
+        fixture.evidence_fault = .transient;
+        const recovered = try server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true);
+        try std.testing.expect(recovered.report.object.get("detail").?.bool);
+        try std.testing.expectEqual(11, fixture.evidence_reads);
+        for ([_]@TypeOf(fixture.evidence_fault){ .persistent, .denied, .stale, .absent, .cancel }, [_]anyerror{
+            error.StorageReadTemporarilyUnavailable, error.Forbidden, error.TopologyChanged,
+            error.StorageReadTemporarilyUnavailable, error.Canceled,
+        }) |fault, expected| {
+            const before = fixture.evidence_reads;
+            fixture.evidence_fault = fault;
+            try std.testing.expectError(expected, server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true));
+            try std.testing.expectEqual(before + @as(usize, if (fault == .persistent) 3 else 2), fixture.evidence_reads);
+        }
+        fixture.evidence_fault = .none;
 
         // A freshness read authorizes its initial report and then polls.
         // Keep grants fixed and move the row out of scope during the poll.

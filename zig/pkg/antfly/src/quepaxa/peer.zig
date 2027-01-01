@@ -2274,7 +2274,11 @@ pub fn Peer(comptime Log: type) type {
         /// Called while storage publication is frozen. Never wait for an apply
         /// task that can in turn be waiting for that storage fence.
         pub fn captureFrozenPrefix(self: *Self, sink: anytype) !FrozenPrefix {
-            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            return (try self.tryCaptureFrozenPrefix(sink)) orelse error.ReadUnavailable;
+        }
+
+        pub fn tryCaptureFrozenPrefix(self: *Self, sink: anytype) !?FrozenPrefix {
+            if (!self.mutex.tryLock()) return null;
             defer self.mutex.unlock(self.io);
             const upper = try self.log.readUpperBound();
             const applied = try sink.appliedIndex(self.log.config.group);

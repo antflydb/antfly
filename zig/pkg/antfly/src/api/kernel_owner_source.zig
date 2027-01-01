@@ -2706,10 +2706,10 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
             if (self.frozen != null) return;
             return error.NotLeader;
         }
-        fn capture(ptr: *anyopaque, _: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+        fn capture(ptr: *anyopaque, _: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.captures += 1;
-            return self.frozen orelse error.UnexpectedCapture;
+            return self.frozen orelse return error.UnexpectedCapture;
         }
         fn validate(ptr: *anyopaque, group: u64, proof: read_gate.ReadSafetyBarrier.FrozenProof, _: ?u64, _: @import("antfly_cancellation").CancellationToken) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -2731,7 +2731,7 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
     std.mem.writeInt(u64, namespace[16..24], 7, .big);
     var request: history.history_page.Request = .{ .reference = .{ .namespace = namespace, .authority = @splat(1), .consumer = @splat(2), .epoch = 1, .grant = 1, .definition = @splat(3) }, .after = .{}, .now_seconds = 100 };
     try std.testing.expectError(error.ChangefeedCapabilityUnsupported, source.orderedHistoryPageRouted(a, fence, "docs", request));
-    source.read_safety_barrier = .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } };
+    source.read_safety_barrier = .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .try_capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } };
     request.reference.namespace[0] ^= 1;
     try std.testing.expectError(error.HistoryResynchronizationRequired, source.orderedHistoryPageRouted(a, fence, "docs", request));
     request.reference.namespace[0] ^= 1;
@@ -3954,7 +3954,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .strict_read_index_absence = true,
             .standalone_statement_owner = self.standalone_snapshot_owner,
             .remote_published_prefix = self.read_safety_barrier.vtable.published_prefix != null,
-            .remote_statement_fences_safe = self.read_safety_barrier.vtable.capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
+            .remote_statement_fences_safe = self.read_safety_barrier.vtable.try_capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
             .supports_sql_range_guards = true,
             .vtable = &.{
                 .lookup = unsupportedTopLevelLookup,
@@ -6018,11 +6018,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer descriptor.deinit(a);
         try @import("completion_owner_admission.zig").require(a, self.catalog, table, fence, descriptor.view(), expected, context);
         const barrier = self.read_safety_barrier;
-        const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
+        if (barrier.vtable.try_capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
         const validate = barrier.vtable.validate_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const opts: db_types.ScanOptions = .{ .execution_deadline_ns = context.deadline_ns, .cancellation = fence.admission_cancellation };
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
-        const proof = try capture(barrier.ptr, group);
+        const proof = try barrier.captureFrozen(group);
         if (proof.applied_index == 0) return error.ReadUnavailable;
         if (proof.quepaxa == null and (proof.incarnation == 0 or proof.term == 0)) return error.ReadUnavailable;
         const minimum = switch (kind) {
@@ -6185,7 +6185,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // In that case always qualify the owner authoritatively here. An
         // unsupported result is an input to the coordinator's grant policy.
         const proof = self.read_safety_barrier.vtable;
-        const observation_token = if (self.online_source_authority == .raft and proof.capture_frozen != null and proof.validate_frozen != null)
+        const observation_token = if (self.online_source_authority == .raft and proof.try_capture_frozen != null and proof.validate_frozen != null)
             descriptor.catalog_observation
         else
             null;
@@ -6250,7 +6250,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         timing: *@import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer,
     ) !read_gate.ReadSafetyBarrier.FrozenProof {
         const barrier = self.read_safety_barrier;
-        const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
+        if (barrier.vtable.try_capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
         if (minimum) |required| {
             if (barrier.vtable.try_capture_raft) |observe| {
                 timing.enter(.proof_ns);
@@ -6268,13 +6268,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
         if (minimum != null) timing.enter(.proof_ns);
-        return capture(barrier.ptr, group);
+        return barrier.captureFrozen(group);
     }
 
     fn historyReadRouted(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: HistoryReadKind, input: HistoryReadInput(kind)) !HistoryReadResult(kind) {
         if (self.online_source_authority != .raft) return error.ChangefeedCapabilityUnsupported;
         const barrier = self.read_safety_barrier;
-        if (barrier.vtable.capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
+        if (barrier.vtable.try_capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
         const validate = barrier.vtable.validate_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const group = fence.route.group_id;
         // Admission has validated the route and bound its probe to this
@@ -10223,8 +10223,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // The immutable captured cut remains valid while concurrent rows advance.
         const completed: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = if (cut.value.binding.authority == .raft) prefix: {
             const barrier = self.read_safety_barrier;
-            const capture = barrier.vtable.capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
-            const captured = try capture(barrier.ptr, group);
+            const captured = try barrier.captureFrozen(group);
             const actual_index = if (cut.value.position) |position| actual: {
                 if (position != .raft) return error.InvalidControlReceiptPosition;
                 break :actual position.raft.index;
@@ -10893,11 +10892,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             // non-data entries needs a separately quorum-validated prefix.
             if (!require_completed) if (observed.observation.applied) |applied| if (applied.index < expected.reported_applied_index) {
                 const barrier = source.read_safety_barrier;
-                const capture = barrier.vtable.capture_frozen;
+                const capture = barrier.vtable.try_capture_frozen;
                 const validate = barrier.vtable.validate_frozen;
                 if ((capture == null) != (validate == null)) return error.ReadSafetyBarrierUnavailable;
-                if (capture) |capture_fn| {
-                    const proof = try capture_fn(barrier.ptr, self.binding.fence.owner_group_id);
+                if (capture != null) {
+                    const proof = try barrier.captureFrozen(self.binding.fence.owner_group_id);
                     observed = try self.observe();
                     const normalized = try platformDeadlineContext(self.context);
                     try validate.?(barrier.ptr, self.binding.fence.owner_group_id, proof, normalized.deadline_ns, normalized.cancellation);
@@ -11078,8 +11077,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             break :snapshot session.initial;
         };
         const barrier = self.read_safety_barrier;
-        const capture = barrier.vtable.capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
-        const completed = try capture(barrier.ptr, group);
+        const completed = try barrier.captureFrozen(group);
         if (completed.quepaxa == null) return error.ReadUnavailable;
         const normalized = try platformDeadlineContext(context);
         try barrier.validateRetainedProof(group, completed, normalized.deadline_ns, normalized.cancellation);
@@ -16353,12 +16351,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                         candidate.deinit();
                         return initialPublishedPrefixError(err);
                     };
-                } else if (barrier.vtable.capture_frozen) |certify| {
+                } else if (barrier.vtable.try_capture_frozen) |certify| {
                     if (trace) |*t| t.enter(.proof);
-                    proof = certify(barrier.ptr, group) catch |err| {
+                    proof = (certify(barrier.ptr, group) catch |err| {
                         candidate.deinit();
-                        // The driver can be busy even for a fully applied
-                        // shard. Reuse only its admitted shared lease, once.
+                        // A reported apply gap may already have closed.
+                        // Reuse only its admitted shared lease, once.
                         // Drop all storage fences before rechecking identity.
                         if (recaptured or err != error.ReadUnavailable) return err;
                         const observe = progress orelse return err;
@@ -16376,6 +16374,14 @@ pub const ProvisionedKernelOwnerSource = struct {
                         }
                         if (trace) |*t| t.enter(.native);
                         continue :capture;
+                    }) orelse {
+                        // A busy driver has not examined the prefix. Drop both
+                        // leases before backing off, without asking the cohort
+                        // to repair a prefix that may already be current.
+                        candidate.deinit();
+                        owner.deinit();
+                        if (trace) |*t| t.outcome = .busy;
+                        return null;
                     };
                 }
             }

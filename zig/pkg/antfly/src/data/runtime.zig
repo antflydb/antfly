@@ -27359,7 +27359,7 @@ pub const DataServer = struct {
     fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .wait_published_progress = waitPublishedPrefixProgress, .ranked_progress = rankedReadProgress, .try_capture_raft = tryCaptureAppliedRaft, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .validate_retained_statement = validateRetainedStatement, .certify_completed_prefix = certifyCompletedPrefix },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .wait_published_progress = waitPublishedPrefixProgress, .ranked_progress = rankedReadProgress, .try_capture_raft = tryCaptureAppliedRaft, .try_capture_frozen = tryCaptureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .validate_retained_statement = validateRetainedStatement, .certify_completed_prefix = certifyCompletedPrefix },
         };
     }
 
@@ -29868,7 +29868,7 @@ pub const DataServer = struct {
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
             .mounted => |mounted| {
                 const barrier = mounted.readSafetyBarrier();
-                return barrier.vtable.capture_frozen.?(barrier.ptr, group);
+                return barrier.captureFrozen(group);
             },
             .unavailable => return error.ReadUnavailable,
             .raft => {},
@@ -29902,20 +29902,28 @@ pub const DataServer = struct {
         return captureStatementProof(@ptrCast(@alignCast(ptr)), group_id, .init(null));
     }
 
+    fn tryCaptureFrozenReadProof(ptr: *anyopaque, group_id: u64) !?antfly.raft.ReadSafetyBarrier.FrozenProof {
+        return tryCaptureStatementProof(@ptrCast(@alignCast(ptr)), group_id, .init(null));
+    }
+
     fn captureStatementProof(self: *DataServer, group_id: u64, budget: StatementBudget) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        return (try self.tryCaptureStatementProof(group_id, budget)) orelse error.ReadUnavailable;
+    }
+
+    fn tryCaptureStatementProof(self: *DataServer, group_id: u64, budget: StatementBudget) !?antfly.raft.ReadSafetyBarrier.FrozenProof {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
                 const barrier = mounted.readSafetyBarrier();
-                return barrier.vtable.capture_frozen.?(barrier.ptr, group_id);
+                return barrier.vtable.try_capture_frozen.?(barrier.ptr, group_id);
             },
             .unavailable => return error.ReadUnavailable,
             .raft => {},
         };
         // Never wait for a Raft owner which may itself be waiting for the
         // caller's frozen apply lock. Failure releases the capture immediately.
-        if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
+        if (!try statementLock(&self.data_raft_mutex, budget)) return null;
         defer self.data_raft_mutex.unlock();
-        return self.captureFrozenReadProofLocked(group_id);
+        return try self.captureFrozenReadProofLocked(group_id);
     }
 
     /// Caller holds data_raft_mutex. Both frozen reads and private index
@@ -59762,7 +59770,11 @@ const RemoteMetadataSource = struct {
     applied_points: [16]?*AppliedPoint = @splat(null),
     table_routing_slots: [16]TableRoutingSlot = @splat(.{}),
     snapshot_refresh_mutex: std.atomic.Mutex = .unlocked,
+    // The projections have separate publication slots under cache_mutex.
+    // A quorum wait for an authoritative cut must not hold up discovery
+    // of a positive route (or vice versa).
     routing_refresh_mutex: std.atomic.Mutex = .unlocked,
+    authoritative_routing_refresh_mutex: std.atomic.Mutex = .unlocked,
     // Incremented only by authoritative replacement or invalidation. An
     // ordinary snapshot request captures this before I/O and may not publish
     // across a generation change.
@@ -61784,22 +61796,29 @@ const RemoteMetadataSource = struct {
     fn confirmRoutingGeneration(self: *RemoteMetadataSource, generation: *antfly.public_api.table_catalog.RoutingGeneration, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !bool {
         // A failed compact barrier cannot authorize cached state. Fall back
         // to the coalesced authoritative read with the same deadline.
-        const token = (self.fetchAuthoritativeRoutingToken(routing_budget) catch |err| {
-            if (retryRoutingRead(err)) return false;
-            return err;
-        }) orelse return false;
-        return token.eql(generation.indexed.snapshot.value.change_token);
+        const probe = try routingTokenBudget(routing_budget);
+        const token = self.fetchAuthoritativeRoutingToken(probe) catch |err| switch (err) {
+            error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable => null,
+            else => if (retryRoutingRead(err)) null else return err,
+        };
+        try routing_budget.checkpoint();
+        return (token orelse return false).eql(generation.indexed.snapshot.value.change_token);
     }
 
     /// Optional proof for a retained route or a complete table definition.
     /// A failed probe grants no authority. Reserve most of the caller's
     /// budget for the full linearizable request, including on older nodes.
-    fn probeAuthoritativeRoutingToken(self: *RemoteMetadataSource, budget: antfly.public_api.table_catalog.RoutingBudget) !?antfly.metadata_api.CatalogRoutingChangeToken {
+    fn routingTokenBudget(budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.public_api.table_catalog.RoutingBudget {
         try budget.checkpoint();
         const now = budget.nowNs();
         const remaining = if (budget.deadline_ns) |until| until -| now else remote_metadata_snapshot_timeout_ns;
         var probe = budget;
         probe.deadline_ns = now +| @min(250 * std.time.ns_per_ms, remaining / 4);
+        return probe;
+    }
+
+    fn probeAuthoritativeRoutingToken(self: *RemoteMetadataSource, budget: antfly.public_api.table_catalog.RoutingBudget) !?antfly.metadata_api.CatalogRoutingChangeToken {
+        const probe = try routingTokenBudget(budget);
         const token = self.fetchAuthoritativeRoutingToken(probe) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => return err,
             else => null,
@@ -61850,23 +61869,29 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const routing_budget = self.routingRetryBudget(input_budget);
         try routing_budget.checkpoint();
+        var checked: ?antfly.metadata_api.CatalogRoutingChangeToken = null;
         if (authoritative) {
             if (try self.cachedAuthoritativeRoutingGeneration(routing_budget)) |generation| {
                 errdefer generation.release();
                 if (try self.confirmRoutingGeneration(generation, routing_budget)) return generation;
+                checked = generation.indexed.snapshot.value.change_token;
                 generation.release();
             }
         }
         // Coalesce expensive refreshes. Warm readers need only the compact
         // barrier above and never queue behind a catalog-sized download.
         var refresh_locked = false;
-        defer if (refresh_locked) self.routing_refresh_mutex.unlock();
+        defer if (refresh_locked) self.authoritative_routing_refresh_mutex.unlock();
         if (authoritative) {
-            try self.lockRoutingBudget(&self.routing_refresh_mutex, routing_budget);
+            try self.lockRoutingBudget(&self.authoritative_routing_refresh_mutex, routing_budget);
             refresh_locked = true;
             if (try self.cachedAuthoritativeRoutingGeneration(routing_budget)) |generation| {
                 errdefer generation.release();
-                if (try self.confirmRoutingGeneration(generation, routing_budget)) return generation;
+                // A concurrent refresh can install a different cut while
+                // we wait. Never spend another probe on the failed cut.
+                if (checked == null or !checked.?.eql(generation.indexed.snapshot.value.change_token)) {
+                    if (try self.confirmRoutingGeneration(generation, routing_budget)) return generation;
+                }
                 generation.release();
             }
         }
@@ -73600,7 +73625,7 @@ fn consumerTests() type {
                 fn lookup(raw: *anyopaque, allocator: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, group: u64, table: []const u8, key: []const u8, opts: antfly.db.types.LookupOptions, consistency: antfly.raft.ReadConsistency) !?antfly.public_api.table_reads.LookupResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.dispatches += 1;
-                    const own = self.dispatches == 1;
+                    const own = self.dispatches <= 2;
                     try std.testing.expectEqualStrings(if (own) "docs" else "profiles", table);
                     try std.testing.expectEqual(@as(u64, if (own) 7 else 9), fence.table_id);
                     try std.testing.expectEqual(@as(u64, if (own) 72 else 91), group);
@@ -73613,6 +73638,9 @@ fn consumerTests() type {
                     try std.testing.expect(self.deadline != null);
                     try std.testing.expectEqual(self.deadline, opts.execution_deadline_ns);
                     try std.testing.expectEqual(self.deadline, fence.admission_deadline_ns);
+                    // Discovery lost its first roster. The second pass
+                    // must still bind the original source and caller budget.
+                    if (self.dispatches == 1) return error.StorageReadTemporarilyUnavailable;
                     if (self.moved) return error.TopologyChanged;
                     if (self.replace_on_reply) self.replaced = true;
                     if (self.close_on_reply) {
@@ -73655,7 +73683,7 @@ fn consumerTests() type {
                 try std.testing.expectEqualStrings("{}", result);
             }
             try std.testing.expectEqual(4, probe.captures);
-            try std.testing.expectEqual(2, probe.dispatches);
+            try std.testing.expectEqual(3, probe.dispatches);
             // A dropped source and a reassigned worker must both fail
             // before dispatch, even when their table names still exist.
             probe.tables[1].table_id = 10;
@@ -73666,7 +73694,7 @@ fn consumerTests() type {
             request.owner_group_id = 91;
             try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
             request.owner_group_id = 71;
-            try std.testing.expectEqual(2, probe.dispatches);
+            try std.testing.expectEqual(3, probe.dispatches);
             // A moved destination is never retried as an unfenced lookup.
             probe.moved = true;
             try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
@@ -73680,7 +73708,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.Canceled, DataServer.readContextGroup(alloc, source, reads, request, budget));
             try std.testing.expectError(error.Canceled, DataServer.readContextGroup(alloc, source, reads, request, budget));
             try std.testing.expectEqual(10, probe.captures);
-            try std.testing.expectEqual(5, probe.dispatches);
+            try std.testing.expectEqual(6, probe.dispatches);
         }
 
         test "context maintenance catalog capture shares the sweep deadline and never blocks on legacy readers" {
@@ -75400,6 +75428,7 @@ fn consumerTests() type {
             try std.testing.expect(try DataServer.tryCaptureAppliedRaft(&server, 7) == null);
             try std.testing.expect(server.data_raft_mutex.tryLock());
             try std.testing.expect(try DataServer.tryCaptureAppliedRaft(&server, 7) == null);
+            try std.testing.expect(try DataServer.tryCaptureFrozenReadProof(&server, 7) == null);
             try std.testing.expectError(error.ReadUnavailable, DataServer.captureFrozenReadProof(&server, 7));
             server.data_raft_mutex.unlock();
             try std.testing.expectError(error.NotLeader, DataServer.validateFrozenReadProof(&server, 7, .{ .incarnation = 1, .term = 1, .applied_index = 1 }, null, .none));
@@ -82549,9 +82578,9 @@ fn consumerTests() type {
                     if (self.mode == .cancel) self.canceled.store(true, .release);
                     return proof;
                 }
-                fn capture(ptr: *anyopaque, group: u64) !Barrier.FrozenProof {
+                fn capture(ptr: *anyopaque, group: u64) !?Barrier.FrozenProof {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    return self.inner.vtable.capture_frozen.?(self.inner.ptr, group);
+                    return self.inner.vtable.try_capture_frozen.?(self.inner.ptr, group);
                 }
                 fn validate(ptr: *anyopaque, group: u64, proof: Barrier.FrozenProof, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -82561,7 +82590,7 @@ fn consumerTests() type {
                     if (self.validations == 2) return error.NotLeader;
                 }
                 fn barrier(self: *@This()) Barrier {
-                    return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = controlled, .try_capture_raft = candidate, .capture_frozen = capture, .validate_frozen = validate } };
+                    return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = controlled, .try_capture_raft = candidate, .try_capture_frozen = capture, .validate_frozen = validate } };
                 }
             };
             const route = try antfly.public_api.table_catalog.routedGroupIdSnapshotUntil(a, catalog, "docs", 601, null);
@@ -91810,6 +91839,7 @@ fn consumerTests() type {
             const Fixture = struct {
                 ns: u64 = 0,
                 cancel: bool,
+                stalled: bool = false,
                 stopped: std.atomic.Value(bool) = .init(false),
                 calls: [2]usize = .{ 0, 0 },
                 first_timeouts: [2]u32 = .{ 0, 0 },
@@ -91825,18 +91855,31 @@ fn consumerTests() type {
                     if (self.cancel and self.ns >= 320 * std.time.ns_per_ms) self.stopped.store(true, .release);
                 }
 
-                fn execute(raw: *anyopaque, _: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     const voter = @intFromBool(std.mem.startsWith(u8, request.uri, "http://second.invalid/"));
                     if (self.calls[voter] == 0) self.first_timeouts[voter] = request.timeout_ms.?;
                     self.calls[voter] += 1;
-                    return error.RemoteUnavailable;
+                    if (!self.stalled) return error.RemoteUnavailable;
+                    if (voter == 0) {
+                        self.ns += @as(u64, request.timeout_ms.?) * std.time.ns_per_ms;
+                        return error.Timeout;
+                    }
+                    const headers = try alloc.alloc(antfly.common.http.Header, 2);
+                    headers[0] = .{ .name = try alloc.dupe(u8, "x-antfly-catalog-metadata-group"), .value = try alloc.dupe(u8, "9") };
+                    headers[1] = .{ .name = try alloc.dupe(u8, "x-antfly-catalog-metadata-incarnation"), .value = try alloc.dupe(u8, "11111111111111111111111111111111") };
+                    return .{ .status = 200, .body = try alloc.dupe(u8, "null"), .headers = headers };
                 }
             };
             var vtable = std.testing.io.vtable.*;
             vtable.now = Fixture.now;
             vtable.sleep = Fixture.sleep;
-            for ([_]bool{ false, true }) |cancel| {
+            const probes = [_]@import("../system_catalog/server_call.zig").Call{
+                .{ .backup_cohort_read = 9 },
+                .{ .resolve = .{ .table = "people" } },
+                .{ .resolve_many = .{ .storage_names = &.{"table:7"}, .expected_revision = 9 } },
+            };
+            for (probes) |input| for ([_]bool{ false, true }) |cancel| {
                 var fixture = Fixture{ .cancel = cancel };
                 const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
                 const a = std.testing.allocator;
@@ -91849,7 +91892,7 @@ fn consumerTests() type {
                     .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
                     .cancellation = .fromAtomic(&fixture.stopped),
                 };
-                try std.testing.expectError(if (cancel) error.Canceled else error.DeadlineExceeded, source.readSystemCatalog(a, request, .{ .backup_cohort_read = 9 }));
+                try std.testing.expectError(if (cancel) error.Canceled else error.DeadlineExceeded, source.readSystemCatalog(a, request, input));
                 // Both voters are tried at 0, 10, 30, 70, 150, 310 and
                 // 560 ms unless canceled inside the first capped pause.
                 const passes: usize = if (cancel) 6 else 7;
@@ -91858,7 +91901,34 @@ fn consumerTests() type {
                 // against the probe. Only the outer pass clock is synthetic.
                 for (fixture.first_timeouts) |ms| try std.testing.expect(ms > 0 and ms <= 500);
                 try std.testing.expectEqual(@as(u64, if (cancel) 320 else 600) * std.time.ns_per_ms, fixture.ns);
-            }
+            };
+            // A slow first voter must leave a usable turn for the second.
+            // A different incarnation still cannot supply the table binding.
+            for ([_]u64{ 300, 5000 }) |budget_ms| for ([_]bool{ false, true }) |changed| {
+                var fixture: Fixture = .{ .cancel = false, .stalled = true };
+                const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+                const a = std.testing.allocator;
+                var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://first.invalid", "http://second.invalid" }, &.{.{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } }}, io);
+                defer source.deinit();
+                const request: antfly.public_api.operation.RequestContext = .{
+                    .deadline_ns = budget_ms * std.time.ns_per_ms,
+                    .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+                };
+                const result = source.readSystemCatalogAtIdentity(a, request, .{ .resolve = .{ .table = "people" } }, .{
+                    .metadata_group_id = 9,
+                    .metadata_incarnation = @splat(if (changed) '2' else '1'),
+                });
+                if (changed) {
+                    try std.testing.expectError(error.CatalogGenerationChanged, result);
+                } else {
+                    const body = try result;
+                    defer a.free(body);
+                    try std.testing.expectEqualStrings("null", body);
+                }
+                try std.testing.expectEqual([_]usize{ 1, 1 }, fixture.calls);
+                try std.testing.expect(fixture.first_timeouts[0] > 0 and fixture.first_timeouts[0] <= @min(500, budget_ms / 2));
+                try std.testing.expect(fixture.first_timeouts[1] > 0 and fixture.first_timeouts[1] <= 500);
+            };
         }
 
         test "remote metadata source pins read affinity for a whole pass" {
@@ -92918,7 +92988,13 @@ fn consumerTests() type {
                 snapshots: usize = 0,
                 unsupported: bool = false,
                 malformed: bool = false,
+                stalled_token: bool = false,
                 affinity: ?*RemoteMetadataSource = null,
+                elapsed_ns: u64 = 0,
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.elapsed_ns };
+                }
                 fn snapshot(self: *@This()) antfly.metadata_api.CatalogRoutingSnapshot {
                     return .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .catalog_revision = self.revision, .change_token = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .revision = self.revision }, .tables = &.{}, .ranges = &.{} };
                 }
@@ -92926,6 +93002,15 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     if (std.mem.endsWith(u8, request.uri, "/routing-token")) {
                         self.tokens += 1;
+                        if (self.stalled_token) {
+                            const ms = try std.fmt.parseUnsigned(u64, request.header("X-Antfly-Routing-Remaining-Ms").?, 10);
+                            // A timeout returned immediately can be retried by the
+                            // HTTP client within the same attempt. Actually consume
+                            // the token probe budget on the shared virtual clock.
+                            try std.testing.expect(ms > 0 and ms <= 250);
+                            self.elapsed_ns += ms * std.time.ns_per_ms;
+                            return error.Timeout;
+                        }
                         if (std.mem.indexOf(u8, request.uri, "stalled.test") != null) {
                             if (self.affinity) |source| {
                                 lockAtomic(&source.cache_mutex);
@@ -92945,7 +93030,10 @@ fn consumerTests() type {
                 }
             };
             var stub: Stub = .{};
-            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.test"}, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, std.testing.io);
+            var clock = std.testing.io.vtable.*;
+            clock.now = Stub.now;
+            const io: std.Io = .{ .userdata = &stub, .vtable = &clock };
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.test"}, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, io);
             defer source.deinit();
             const first = try RemoteMetadataSource.remoteAcquireRoutingGeneration(&source, .{}, true);
             defer first.release();
@@ -92972,6 +93060,29 @@ fn consumerTests() type {
             defer unproved.release();
             try std.testing.expectEqual(@as(usize, 4), stub.snapshots);
             stub.malformed = false;
+            // A stalled token cannot confirm revision 10. One compact
+            // attempt leaves time for a fresh, full authoritative cut.
+            const token_count = stub.tokens;
+            stub.revision = 11;
+            stub.stalled_token = true;
+            const recovered = try RemoteMetadataSource.remoteAcquireRoutingGeneration(&source, .{}, true);
+            defer recovered.release();
+            try std.testing.expectEqual(@as(u64, 11), recovered.indexed.snapshot.value.catalog_revision);
+            try std.testing.expectEqual(token_count + 1, stub.tokens);
+            try std.testing.expectEqual(@as(usize, 5), stub.snapshots);
+            try std.testing.expectEqual(250 * std.time.ns_per_ms, stub.elapsed_ns);
+
+            // A shorter enclosing deadline leaves three quarters for the
+            // authoritative snapshot. Never confirm the prior generation.
+            stub.revision = 12;
+            const short = source.catalogSource().budget(stub.elapsed_ns + 100 * std.time.ns_per_ms);
+            const urgent = try RemoteMetadataSource.remoteAcquireRoutingGeneration(&source, short, true);
+            defer urgent.release();
+            try std.testing.expectEqual(@as(u64, 12), urgent.indexed.snapshot.value.catalog_revision);
+            try std.testing.expectEqual(token_count + 2, stub.tokens);
+            try std.testing.expectEqual(@as(usize, 6), stub.snapshots);
+            try std.testing.expectEqual(275 * std.time.ns_per_ms, stub.elapsed_ns);
+            stub.stalled_token = false;
             var failover = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://stalled.test", "http://metadata.test" }, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, std.testing.io);
             defer failover.deinit();
             stub.affinity = &failover;
@@ -93097,7 +93208,7 @@ fn consumerTests() type {
             var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{"http://metadata.test"}, &.{.{ .ptr = &token, .vtable = &.{ .execute = Stub.execute } }}, std.testing.io);
             defer source.deinit();
             const budget: antfly.public_api.table_catalog.RoutingBudget = .{ .cancellation = .{ .ptr = &token, .is_cancelled_fn = Cancel.check } };
-            for ([_]*std.atomic.Mutex{ &source.routing_refresh_mutex, &source.cache_mutex }) |mutex| {
+            for ([_]*std.atomic.Mutex{ &source.authoritative_routing_refresh_mutex, &source.cache_mutex }) |mutex| {
                 token.calls = 0;
                 try std.testing.expect(mutex.tryLock());
                 defer mutex.unlock();
@@ -104976,7 +105087,8 @@ fn implementationTests() type {
                     const body = if (std.mem.endsWith(u8, request.uri, "/capabilities"))
                         try std.json.Stringify.valueAlloc(allocator, antfly.metadata_api.MetadataCapabilities{}, .{})
                     else blk: {
-                        try std.testing.expectEqualStrings("1000", request.header("X-Antfly-Routing-Remaining-Ms").?);
+                        const token = std.mem.endsWith(u8, request.uri, "/routing-token");
+                        try std.testing.expectEqualStrings(if (token) "250" else "1000", request.header("X-Antfly-Routing-Remaining-Ms").?);
                         break :blk try std.json.Stringify.valueAlloc(allocator, antfly.metadata_api.CatalogRoutingSnapshot{
                             .metadata_group_id = 1,
                             .metadata_incarnation = @splat('1'),
@@ -105003,7 +105115,12 @@ fn implementationTests() type {
             var source = try RemoteMetadataSource.initWithRequestExecutors(alloc, &.{"http://metadata.test"}, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, vopr_io.io());
             defer source.deinit();
             const deadline = std.time.ns_per_s;
-            var captured = try source.remoteRoutingSnapshotWithMode(deadline, false);
+            // Neither refresh should queue behind the other kind of read.
+            var captured = capture: {
+                try std.testing.expect(source.authoritative_routing_refresh_mutex.tryLock());
+                defer source.authoritative_routing_refresh_mutex.unlock();
+                break :capture try source.remoteRoutingSnapshotWithMode(deadline, false);
+            };
             defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &captured);
             try std.testing.expectEqual(@as(u64, 9), captured.catalog_revision);
             try std.testing.expectEqualStrings("", captured.ranges[0].restore_backup_id);
@@ -105011,7 +105128,11 @@ fn implementationTests() type {
             var cached = try source.remoteRoutingSnapshotWithMode(deadline, false);
             defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &cached);
             try std.testing.expectEqual(calls_after_capture, stub.calls);
-            var session = try antfly.public_api.table_catalog.RoutingSession.init(alloc, source.catalogSource(), deadline);
+            var session = capture: {
+                try std.testing.expect(source.routing_refresh_mutex.tryLock());
+                defer source.routing_refresh_mutex.unlock();
+                break :capture try antfly.public_api.table_catalog.RoutingSession.init(alloc, source.catalogSource(), deadline);
+            };
             defer session.deinit();
             const calls_before_authority = stub.calls;
             var same_generation = try antfly.public_api.table_catalog.RoutingSession.init(alloc, source.catalogSource(), deadline);

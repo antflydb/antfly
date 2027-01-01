@@ -1700,7 +1700,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 try std.testing.expectEqual(1, try old.submit(983, "", rng.random(), 32));
                 try old.applyThrough(1, &statement_sink, 1);
                 const original_reads = survivor.readSafetyBarrier();
-                retained_statement = try original_reads.vtable.capture_frozen.?(original_reads.ptr, successor_group);
+                retained_statement = try original_reads.captureFrozen(successor_group);
                 try original_reads.vtable.validate_frozen.?(original_reads.ptr, successor_group, retained_statement.?, null, .none);
                 const last = try old.reconfigurePlanned(&cfg.members, try plan.digest(), rng.random(), 32);
                 successor_cut = .{ .index = last, .hash = try old_log.prefixHash(last) };
@@ -6006,7 +6006,9 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.UnsupportedTableCommand, voters[0].table_host.batchOwned(a, fence, binding.table, request, .none, original));
         const read = voters[0].table_host.readSafetyBarrier();
         try std.testing.expectError(error.ReadUnavailable, read.waitReadSafe(group, "hidden-destination"));
-        try std.testing.expectError(error.ReadUnavailable, read.vtable.capture_frozen.?(read.ptr, group));
+        // A hidden destination cannot serve even with an uncontended driver.
+        try std.testing.expectError(error.ReadUnavailable, read.vtable.try_capture_frozen.?(read.ptr, group));
+        try std.testing.expectError(error.ReadUnavailable, read.captureFrozen(group));
         try std.testing.expectEqual(original.generation, try voters[0].replica.appliedIndex());
 
         const baseline: app.db.types.SplitReplicationContext = .{
@@ -7602,14 +7604,35 @@ const QuePaxaWorkHandoff = struct {
         forged.decision ^= 1;
         try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
         const read = successor.readSafetyBarrier();
-        const retained = try read.vtable.capture_frozen.?(read.ptr, group);
+        // An applier can hold the driver while waiting for the storage
+        // fence. A ranked capture must return busy immediately, while
+        // callers requiring a proof must still fail closed.
+        {
+            const driver = &voters[1].replica.peer;
+            try driver.mutex.lock(io);
+            defer driver.mutex.unlock(io);
+            try std.testing.expect(try read.vtable.try_capture_frozen.?(read.ptr, group) == null);
+            try std.testing.expectError(error.ReadUnavailable, read.captureFrozen(group));
+        }
+        const retained = try read.captureFrozen(group);
+        try std.testing.expectEqualDeep(retained, (try read.vtable.try_capture_frozen.?(read.ptr, group)).?);
+        const LaggingProjection = struct {
+            index: u64,
+
+            pub fn appliedIndex(self: @This(), _: u64) !u64 {
+                return self.index;
+            }
+        };
+        // With the lock released, a real apply gap still requires repair.
+        try std.testing.expect(retained.applied_index != 0);
+        try std.testing.expectError(error.ReadUnavailable, voters[1].replica.peer.tryCaptureFrozenPrefix(LaggingProjection{ .index = retained.applied_index - 1 }));
         const observe = read.vtable.published_prefix.?;
         try std.testing.expectEqualDeep(retained, try observe(read.ptr, group, null));
         try read.vtable.validate_frozen.?(read.ptr, group, retained, null, .none);
         try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
         try voters[2].expectRow(io, "{\"count\":2}");
 
-        const captured = try read.vtable.capture_frozen.?(read.ptr, group);
+        const captured = try read.captureFrozen(group);
         try std.testing.expectEqual(try voters[1].replica.appliedIndex(), captured.applied_index);
         try std.testing.expect(captured.applied_index > retained.applied_index);
         try read.validateRetainedProof(group, retained, null, .none);

@@ -163,8 +163,16 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                 var unsupported_peer = false;
                 for (0..self.base_uris.len) |attempt| {
                     try request.ensureActive();
-                    const remaining_ns = deadline -| self.awakeNs();
-                    if (remaining_ns == 0) return error.DeadlineExceeded;
+                    const now_ns = self.awakeNs();
+                    if (now_ns >= deadline) return error.DeadlineExceeded;
+                    // The caller may already have spent most of its budget.
+                    // Reserve a share for each untried voter on the initial
+                    // probe pass, even when less than 500 ms remains.
+                    const attempt_end = if (probe and attempts < self.base_uris.len)
+                        @import("remote_catalog_delivery.zig").attemptDeadline(now_ns, deadline, self.base_uris.len - attempt)
+                    else
+                        deadline;
+                    const remaining_ns = attempt_end - now_ns;
                     const index = endpoints.index(attempt);
                     var client = self.metadataClient(alloc);
                     var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);

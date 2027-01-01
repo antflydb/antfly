@@ -1559,7 +1559,20 @@ pub const TableReadSource = struct {
             local.route_fence = fence;
             request.route_captured_group = true;
         }
-        return local.lookupGroupLocal(alloc, group, table_name, key, request, consistency);
+        return local.lookupGroupLocal(alloc, group, table_name, key, request, consistency) catch |err| {
+            // Exhausting the current voter roster cannot prove absence.
+            // Permit one new discovery pass for a bounded, read-only
+            // control. Reuse the same fence, translated deadline and
+            // joined cancellation token. A receiver with an ingress
+            // fence already took the local path above.
+            if (err != error.StorageReadTemporarilyUnavailable or consistency != .read_index or
+                !request.retry_remote_read_index or local.route_fence == null or
+                fence.route.execution != .replicated or !PrivateLookup.isCapturedGroupRead(key, request)) return err;
+            const limit = request.execution_deadline_ns orelse return err;
+            try fence.admission_cancellation.check();
+            if (request.executionNowNs() >= limit) return error.Timeout;
+            return local.lookupGroupLocal(alloc, group, table_name, key, request, consistency);
+        };
     }
 
     pub fn lookupGroupLocal(
