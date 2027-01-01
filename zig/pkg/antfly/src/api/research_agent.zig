@@ -2175,25 +2175,39 @@ test "research job preserves unsent work on outbound overload but keeps partial 
     const arena = arena_impl.allocator();
     const Busy = struct {
         fake: TestFake = .{},
-        refusals: usize = 0,
+        submitted: std.atomic.Value(bool) = .init(false),
+        refusals: usize = 2,
 
         fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.refusals == 0) return TestFake.generate(&self.fake, a, chain, messages);
-            self.refusals -= 1;
-            return error.GeneratorOutboundOverloaded;
+            if (self.fake.planner_calls.load(.monotonic) != 0 and self.refusals != 0) {
+                self.refusals -= 1;
+                if (self.submitted.load(.acquire)) return error.GeneratorTransportFailure;
+                return error.GeneratorOutboundOverloaded;
+            }
+            self.submitted.store(true, .release);
+            return TestFake.generate(&self.fake, a, chain, messages);
         }
     };
     var busy = Busy{};
     const query = busy.fake.runners(null)[0];
-    const generator = GenerationRunner{ .ptr = &busy, .vtable = &.{ .execute_chain = Busy.generate } };
-    const plan = try jobs.advance(arena, query, generator, test_request, 1, null);
-    try std.testing.expectEqualStrings("research", plan.phase);
-    busy.refusals = 2;
-    const refused = try jobs.advance(arena, query, generator, plan.request, 1, null);
+    const generator = GenerationRunner{
+        .ptr = &busy,
+        .vtable = &.{ .execute_chain = Busy.generate },
+        .submitted_since_checkpoint = &busy.submitted,
+    };
+    const alloc = std.testing.allocator;
+    var store = jobs.Store.init(alloc, .{});
+    defer store.deinit();
+    alloc.free(try store.create(alloc, "rsj_overload", "alice", "synthetic", test_request));
+    const claim = (try store.begin(arena, "rsj_overload", "alice", 60_000)).?.started;
+    // Planning submits a model call. Both researchers are refused in the
+    // same pass, after the planning checkpoint has been persisted.
+    const refused = try jobs.advanceClaimed(&store, arena, query, generator, claim, 10, null, 60_000);
     try std.testing.expectEqual(jobs.JobState.queued, refused.state);
+    try std.testing.expectEqualStrings("research", refused.phase);
     try std.testing.expectEqualStrings("GeneratorOutboundOverloaded", refused.last_error.?);
-    try std.testing.expectEqualStrings(plan.request, refused.request);
+    try std.testing.expect(!busy.submitted.load(.acquire));
     busy.refusals = 1;
     const partial = try jobs.advance(arena, query, generator, refused.request, 1, null);
     try std.testing.expectEqualStrings("reflect", partial.phase);
