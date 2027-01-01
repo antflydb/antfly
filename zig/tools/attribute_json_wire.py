@@ -130,7 +130,10 @@ def unit_flags(sample, reader):
     if sample == "corpus":
         return ["-Dcorpus=true"]
     if sample in ("internal", "structures"):
-        return ["-Dinternal=true", f"-Dstructures={str(sample == 'structures').lower()}"]
+        return [
+            "-Dinternal=true",
+            f"-Dstructures={str(sample == 'structures').lower()}",
+        ]
     return [f"-Dreader={reader}", f"-Dsample={sample}"]
 
 
@@ -168,7 +171,9 @@ def rank_units(reader, top):
         }
     return {
         "by_wall_time": sorted(units, key=lambda k: units[k]["wall_s"], reverse=True),
-        "by_peak_rss": sorted(units, key=lambda k: units[k]["peak_bytes"], reverse=True),
+        "by_peak_rss": sorted(
+            units, key=lambda k: units[k]["peak_bytes"], reverse=True
+        ),
         "units": units,
     }
 
@@ -176,7 +181,9 @@ def rank_units(reader, top):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "sample", nargs="?", choices=["client", "server", "populated", "corpus", "internal", "structures"]
+        "sample",
+        nargs="?",
+        choices=["client", "server", "populated", "corpus", "internal", "structures"],
     )
     parser.add_argument(
         "--reader", choices=["descriptor", "standard", "handler"], default="descriptor"

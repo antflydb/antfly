@@ -126,7 +126,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=31)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--functions", dest="probe", action="store_const", const="functions")
+    group.add_argument(
+        "--functions", dest="probe", action="store_const", const="functions"
+    )
     group.add_argument("--aacplus", dest="probe", action="store_const", const="aacplus")
     group.add_argument("--mp3", dest="probe", action="store_const", const="mp3")
     parser.set_defaults(probe="table")

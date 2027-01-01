@@ -52,7 +52,9 @@ class MeasurementTests(unittest.TestCase):
             self.assertTrue(build_file.is_file())
             self.assertNotEqual(ROOT, build_file.parent)
             self.assertEqual(ROOT / "zig-out", cmd[cmd.index("--prefix") + 1])
-            self.assertEqual(cache or ROOT / ".zig-cache", cmd[cmd.index("--cache-dir") + 1])
+            self.assertEqual(
+                cache or ROOT / ".zig-cache", cmd[cmd.index("--cache-dir") + 1]
+            )
 
     def test_memory_and_size_limits(self):
         variants = {"standard": result(), "descriptor": result(95, 120, 12)}
@@ -196,20 +198,27 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual(bool(failures), expected)
                 self.assertEqual(after["samples_ns"]["Query"], new)
 
-    def test_map_signatures_include_nested_arguments_and_stop_at_member_boundaries(self):
+    def test_map_signatures_include_nested_arguments_and_stop_at_member_boundaries(
+        self,
+    ):
         name = "hash_map.Custom(u64,Entry(u8),AutoContext(u64),80)"
-        result = map_sizes([
-            f"0100 t l_{name}.get",
-            f"0120 t {name}.put",
-            f"0130 t caller({name})",
-            "0140 t _array_hash_map.Custom(a,b).get",
-            "lib.a(member.o):",
-            "0190 t _array_hash_map.Custom(a,b).get",
-            "0198 t end",
-        ], 1)
+        result = map_sizes(
+            [
+                f"0100 t l_{name}.get",
+                f"0120 t {name}.put",
+                f"0130 t caller({name})",
+                "0140 t _array_hash_map.Custom(a,b).get",
+                "lib.a(member.o):",
+                "0190 t _array_hash_map.Custom(a,b).get",
+                "0198 t end",
+            ],
+            1,
+        )
         self.assertEqual(56, result["estimated_bytes"])
         self.assertEqual(2, result["distinct_signatures"])
-        self.assertEqual({name: {"methods": 2, "estimated_bytes": 48}}, result["largest"])
+        self.assertEqual(
+            {name: {"methods": 2, "estimated_bytes": 48}}, result["largest"]
+        )
 
     def test_rank_units_separates_compiler_costs_from_symbol_sizes(self):
         def fake_run(*cmd):
@@ -220,7 +229,10 @@ class MeasurementTests(unittest.TestCase):
 
         with (
             patch("attribute_json_wire.run", side_effect=fake_run),
-            patch("attribute_json_wire.time.monotonic", side_effect=[0, 1, 1, 4, 4, 5, 5, 6, 6, 7]),
+            patch(
+                "attribute_json_wire.time.monotonic",
+                side_effect=[0, 1, 1, 4, 4, 5, 5, 6, 6, 7],
+            ),
         ):
             result = rank_units("handler", 1)
         self.assertEqual("server", result["by_wall_time"][0])
