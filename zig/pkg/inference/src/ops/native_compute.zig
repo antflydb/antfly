@@ -7883,9 +7883,9 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
     return storage.raw_bytes.len + prepared_bytes + group_cache_bytes;
 }
 
-/// ARM layer matrices (GGUF `blk.*` tensors) in Q4_0, Q4_K, Q5_K and Q6_K are
-/// repacked at load into column pairs whose quant bytes are in SMMLA operand
-/// order (`Q4_0Pairs`, `KRepQ8K`); the repacked copy replaces the mapped GGUF blocks, whose
+/// ARM layer matrices (GGUF `blk.*` tensors) in Q4_0 are repacked at load
+/// into column pairs whose quant bytes are in SMMLA operand order
+/// (`Q4_0Pairs`); the repacked copy replaces the mapped GGUF blocks, whose
 /// pages are released. Embedding tables (gathered rows, including a tied
 /// head's) keep their GGUF blocks: a gather would fault the released pages
 /// back in. Needs i8mm, an even column count and a whole-block row.
@@ -7900,9 +7900,7 @@ fn pairRepackServes(storage: *const QuantizedStorage) bool {
     if (storage.tensor_type.eql(.{ .known = .Q4_0 })) {
         return in_dim % 32 == 0 and in_dim <= q4_0_raw_row_max_in_dim and storage.raw_bytes.len == out_dim * (in_dim / 32) * Q4_0RawLegacyBlocks.block_bytes;
     }
-    if (!kReadsGgufBlocks(storage) or in_dim % 256 != 0) return false;
-    const block_bytes = gguf_tensor_types.bytesPerBlock(storage.tensor_type) orelse return false;
-    return storage.raw_bytes.len == out_dim * (in_dim / 256) * block_bytes;
+    return false;
 }
 
 fn preparePairInterleaved(storage: *QuantizedStorage) !void {
@@ -7911,17 +7909,9 @@ fn preparePairInterleaved(storage: *QuantizedStorage) !void {
     const in_dim: usize = @intCast(storage.shape[1]);
     const bytes = try storage.allocator.alloc(u8, storage.raw_bytes.len);
     errdefer storage.allocator.free(bytes);
-    const q4_0 = storage.tensor_type.eql(.{ .known = .Q4_0 });
-    const row_blocks = if (q4_0) in_dim / 32 else in_dim / 256;
+    const row_blocks = in_dim / 32;
     var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(storage.raw_mmap_source_bytes, storage.raw_bytes);
-    if (q4_0)
-        Q4_0Pairs.repack(bytes, storage.raw_bytes, out_dim, row_blocks)
-    else if (storage.tensor_type.eql(.{ .known = .Q4_K }))
-        kPairRepack(Q4KRawFormat, bytes, storage.raw_bytes, out_dim, row_blocks)
-    else if (storage.tensor_type.eql(.{ .known = .Q5_K }))
-        kPairRepack(Q5KRawFormat, bytes, storage.raw_bytes, out_dim, row_blocks)
-    else
-        kPairRepack(Q6KRawFormat, bytes, storage.raw_bytes, out_dim, row_blocks);
+    Q4_0Pairs.repack(bytes, storage.raw_bytes, out_dim, row_blocks);
     scan.deinit();
     storage.setPreparedBytes(.pair_interleaved, bytes, 2, @intCast(row_blocks));
     // The projections read only the repacked bytes.
@@ -15079,8 +15069,8 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
         if (q8KPanel16PreparedEnabled()) try prepareQ8_KPanel16PackedStorage(storage);
         return;
     }
-    // ARM layer matrices in Q4_0 (and Q4_K, Q5_K, Q6_K) are repacked into
-    // column pairs, which replace the mapped GGUF blocks (`pairRepackServes`).
+    // ARM Q4_0 layer matrices are repacked into column pairs, which replace
+    // the mapped GGUF blocks (`pairRepackServes`).
     // Other Q4_0 matrices and ARM K-quants build no prepared copy: they read
     // the GGUF blocks (`Q4_0Raw`, `kReadsGgufBlocks`).
     if (pairRepackServes(storage)) return preparePairInterleaved(storage);
@@ -27307,29 +27297,6 @@ inline fn kRawQ8Bsum(x: *const [292]u8, comptime group16: usize) i32 {
     return std.mem.readInt(i16, x[260 + 2 * group16 ..][0..2], .little);
 }
 
-/// Interleaves two columns' quant bytes in eight-byte chunks:
-/// [a 8j..8j+8 | b 8j..8j+8] for each j. A 16-byte load is then the
-/// SMMLA weight operand `interleaveHalves` builds from the two columns, and
-/// the per-byte nibble and bit steps commute with the interleave.
-fn kPairInterleave(dst: []u8, a: []const u8, b: []const u8) void {
-    std.debug.assert(a.len == b.len and dst.len == 2 * a.len and a.len % 8 == 0);
-    var j: usize = 0;
-    while (j * 8 < a.len) : (j += 1) {
-        @memcpy(dst[16 * j ..][0..8], a[8 * j ..][0..8]);
-        @memcpy(dst[16 * j + 8 ..][0..8], b[8 * j ..][0..8]);
-    }
-}
-
-/// [x 0..8 | x 0..8] (`high` false) or [x 8..16 | x 8..16]: one row's
-/// values against an interleaved operand give column c in lanes 0-1 and
-/// column c+1 in lanes 2-3 of a dot.
-inline fn kDupHalf(comptime high: bool, x: U8x16) U8x16 {
-    const base: i32 = if (high) 8 else 0;
-    comptime var mask: [16]i32 = undefined;
-    inline for (0..16) |i| mask[i] = base + @as(i32, @intCast(i % 8));
-    return @shuffle(u8, x, undefined, mask);
-}
-
 const Q4KRawFormat = Q4Q5KRawFormat(false);
 const Q5KRawFormat = Q4Q5KRawFormat(true);
 
@@ -27419,90 +27386,6 @@ fn Q4Q5KRawFormat(comptime high_bit: bool) type {
             dst.dmin = .{ m0, m1, m0, m1 };
         }
 
-        /// A column pair's interleaved block (`kPairInterleave`): both
-        /// columns' d, dmin and scales ([c 16 | c+1 16]), then Q5_K's qh and
-        /// the qs, each interleaved in eight-byte chunks.
-        const pair_bytes: usize = 2 * block_bytes;
-        const rep_qs_offset: usize = if (high_bit) 96 else 32;
-
-        fn repack(dst: *[pair_bytes]u8, b0: *const [block_bytes]u8, b1: *const [block_bytes]u8) void {
-            @memcpy(dst[0..16], b0[0..16]);
-            @memcpy(dst[16..32], b1[0..16]);
-            if (high_bit) kPairInterleave(dst[32..96], b0[16..48], b1[16..48]);
-            kPairInterleave(dst[rep_qs_offset..][0..256], b0[qs_offset..][0..128], b1[qs_offset..][0..128]);
-        }
-
-        /// The SMMLA weight operand [c k..k+8 | c+1 k..k+8] of sub-block `s`
-        /// for k = half * 16 + (second ? 8 : 0): `buildPair`'s chunk.
-        inline fn repValues(pb: *const [pair_bytes]u8, comptime s: usize, comptime half: usize, comptime second: bool) U8x16 {
-            const lane: usize = if (second) 16 else 0;
-            const qs: U8x16 = pb[rep_qs_offset + (s / 2) * 64 + half * 32 + lane ..][0..16].*;
-            const low = if (s % 2 == 0) qs & @as(U8x16, @splat(0x0f)) else qs >> @as(@Vector(16, u3), @splat(4));
-            if (comptime !high_bit) return low;
-            const qh: U8x16 = pb[32 + half * 32 + lane ..][0..16].*;
-            return low | (((qh >> @as(@Vector(16, u3), @splat(@as(u3, s)))) & @as(U8x16, @splat(1))) << @as(@Vector(16, u3), @splat(4)));
-        }
-
-        fn buildPairRep(dst: *Pair, pb: *const [pair_bytes]u8) void {
-            const s0 = scaleMins(pb[4..16]);
-            const s1 = scaleMins(pb[20..32]);
-            inline for (0..8) |s| {
-                inline for (0..2) |half| {
-                    dst.w[s][half * 2] = repValues(pb, s, half, false);
-                    dst.w[s][half * 2 + 1] = repValues(pb, s, half, true);
-                }
-                dst.sc[s] = .{ s0.sc[s], s1.sc[s], s0.sc[s], s1.sc[s] };
-                dst.m[s] = .{ s0.m[s], s1.m[s], s0.m[s], s1.m[s] };
-            }
-            const d0 = decodeFp16Le(pb[0], pb[1]);
-            const d1 = decodeFp16Le(pb[16], pb[17]);
-            const m0 = decodeFp16Le(pb[2], pb[3]);
-            const m1 = decodeFp16Le(pb[18], pb[19]);
-            dst.d = .{ d0, d1, d0, d1 };
-            dst.dmin = .{ m0, m1, m0, m1 };
-        }
-
-        /// `fold` for both columns of `n` pair blocks at one activation
-        /// block: the same integer sums (lanes 0-1 are column c, 2-3 column
-        /// c+1) and float steps; the activation halves are spread once.
-        inline fn foldRep(comptime n: usize, acc: *[n][2]f32, pbs: [n]*const [pair_bytes]u8, x: *const [292]u8) void {
-            @setEvalBranchQuota(20_000);
-            var sm: [n][2]ScaleMins = undefined;
-            inline for (0..n) |p| sm[p] = .{ scaleMins(pbs[p][4..16]), scaleMins(pbs[p][20..32]) };
-            // Scaled sub-block dots stay in lanes (column c in lanes 0-1,
-            // c+1 in 2-3) and reduce once per block: integer sums, so the
-            // same values as `fold`'s.
-            var scaled: [n]I32x4 = @splat(@splat(0));
-            var summ: [n][2]i32 = @splat(.{ 0, 0 });
-            inline for (0..8) |s| {
-                var dot: [n]I32x4 = @splat(@splat(0));
-                inline for (0..2) |half| {
-                    const xv: U8x16 = x[4 + s * 32 + half * 16 ..][0..16].*;
-                    const xl = kDupHalf(false, xv);
-                    const xh = kDupHalf(true, xv);
-                    inline for (0..n) |p| {
-                        dot[p] = kRawDot16(dot[p], xl, repValues(pbs[p], s, half, false));
-                        dot[p] = kRawDot16(dot[p], xh, repValues(pbs[p], s, half, true));
-                    }
-                }
-                const bs = bsum32(x, s);
-                inline for (0..n) |p| {
-                    scaled[p] += dot[p] * I32x4{ sm[p][0].sc[s], sm[p][0].sc[s], sm[p][1].sc[s], sm[p][1].sc[s] };
-                    summ[p][0] += sm[p][0].m[s] * bs;
-                    summ[p][1] += sm[p][1].m[s] * bs;
-                }
-            }
-            var sumi: [n][2]i32 = undefined;
-            inline for (0..n) |p| sumi[p] = .{ scaled[p][0] + scaled[p][1], scaled[p][2] + scaled[p][3] };
-            const dx = readF32Le(x[0..4]);
-            inline for (0..n) |p| inline for (0..2) |c| {
-                const d = decodeFp16Le(pbs[p][16 * c], pbs[p][16 * c + 1]);
-                const dmin = decodeFp16Le(pbs[p][16 * c + 2], pbs[p][16 * c + 3]);
-                const folded = @mulAdd(f32, -(dx * dmin), @floatFromInt(summ[p][c]), acc[p][c]);
-                acc[p][c] = @mulAdd(f32, dx * d, @floatFromInt(sumi[p][c]), folded);
-            };
-        }
-
         /// Several column pairs against one row pair's block.
         inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
             var sumi: [pairs]I32x4 = @splat(@splat(0));
@@ -27585,73 +27468,6 @@ const Q6KRawFormat = struct {
         const d0 = decodeFp16Le(b0[208], b0[209]);
         const d1 = decodeFp16Le(b1[208], b1[209]);
         dst.d = .{ d0, d1, d0, d1 };
-    }
-
-    /// A column pair's interleaved block (`kPairInterleave`): ql and qh
-    /// interleaved in eight-byte chunks, then both columns' scales
-    /// ([c 16 | c+1 16]) and d ([c 2 | c+1 2]).
-    const pair_bytes: usize = 2 * block_bytes;
-
-    fn repack(dst: *[pair_bytes]u8, b0: *const [210]u8, b1: *const [210]u8) void {
-        kPairInterleave(dst[0..256], b0[0..128], b1[0..128]);
-        kPairInterleave(dst[256..384], b0[128..192], b1[128..192]);
-        @memcpy(dst[384..400], b0[192..208]);
-        @memcpy(dst[400..416], b1[192..208]);
-        @memcpy(dst[416..418], b0[208..210]);
-        @memcpy(dst[418..420], b1[208..210]);
-    }
-
-    /// `buildPair`'s chunk `second` of sub-block `j` from a pair block.
-    inline fn repValues(pb: *const [pair_bytes]u8, comptime j: usize, comptime second: bool) U8x16 {
-        const n = j / 8;
-        const q = (j % 8) / 2;
-        const l0 = (j % 2) * 16;
-        const lane: usize = if (second) 16 else 0;
-        const ql: U8x16 = pb[2 * (n * 64 + (q % 2) * 32 + l0) + lane ..][0..16].*;
-        const qh: U8x16 = pb[256 + 2 * (n * 32 + l0) + lane ..][0..16].*;
-        const low = if (q < 2) ql & @as(U8x16, @splat(0x0f)) else ql >> @as(@Vector(16, u3), @splat(4));
-        const high = (qh >> @as(@Vector(16, u3), @splat(@intCast(2 * q)))) & @as(U8x16, @splat(3));
-        return (low | (high << @as(@Vector(16, u3), @splat(4)))) -% @as(U8x16, @splat(32));
-    }
-
-    inline fn repScale(pb: *const [pair_bytes]u8, comptime column: usize, comptime j: usize) i32 {
-        const n = j / 8;
-        const q = (j % 8) / 2;
-        return @as(i8, @bitCast(pb[384 + 16 * column + n * 8 + (j % 2) + 2 * q]));
-    }
-
-    fn buildPairRep(dst: *Pair, pb: *const [pair_bytes]u8) void {
-        inline for (0..16) |j| {
-            dst.w[j] = .{ repValues(pb, j, false), repValues(pb, j, true) };
-            dst.sc[j] = .{ repScale(pb, 0, j), repScale(pb, 1, j), repScale(pb, 0, j), repScale(pb, 1, j) };
-        }
-        const d0 = decodeFp16Le(pb[416], pb[417]);
-        const d1 = decodeFp16Le(pb[418], pb[419]);
-        dst.d = .{ d0, d1, d0, d1 };
-    }
-
-    /// `fold` for both columns of `n` pair blocks at one activation block.
-    inline fn foldRep(comptime n: usize, acc: *[n][2]f32, pbs: [n]*const [pair_bytes]u8, x: *const [292]u8) void {
-        @setEvalBranchQuota(20_000);
-        var scaled: [n]I32x4 = @splat(@splat(0));
-        inline for (0..16) |j| {
-            const xv: U8x16 = x[4 + j * 16 ..][0..16].*;
-            const xl = kDupHalf(false, xv);
-            const xh = kDupHalf(true, xv);
-            inline for (0..n) |p| {
-                var dot: I32x4 = kRawDot16(@splat(0), xl, repValues(pbs[p], j, false));
-                dot = kRawDot16(dot, xh, repValues(pbs[p], j, true));
-                const s0 = repScale(pbs[p], 0, j);
-                const s1 = repScale(pbs[p], 1, j);
-                scaled[p] += dot * I32x4{ s0, s0, s1, s1 };
-            }
-        }
-        var sumi: [n][2]i32 = undefined;
-        inline for (0..n) |p| sumi[p] = .{ scaled[p][0] + scaled[p][1], scaled[p][2] + scaled[p][3] };
-        const dx = readF32Le(x[0..4]);
-        inline for (0..n) |p| inline for (0..2) |c| {
-            acc[p][c] = @mulAdd(f32, dx * decodeFp16Le(pbs[p][416 + 2 * c], pbs[p][417 + 2 * c]), @floatFromInt(sumi[p][c]), acc[p][c]);
-        };
     }
 
     inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
@@ -27814,167 +27630,6 @@ fn KRawQ8K(comptime F: type) type {
     };
 }
 
-/// `KRawQ8K` over the interleaved pair blocks (`kPairRepack`): column pair
-/// `p`'s blocks are `rep[(p * row_blocks + b) * pair_bytes ..]`. Each output
-/// element takes the same integer sums and float steps as `KRawQ8K`, so
-/// the outputs are bit-identical; the row-pair form builds its SMMLA
-/// operands with loads and masks instead of `buildPair`'s widening.
-fn KRepQ8K(comptime F: type) type {
-    return struct {
-        const pb_bytes = F.pair_bytes;
-
-        /// Every row of columns `first..end` (both even): four column pairs
-        /// at a time, then single pairs.
-        fn columns(q_input: []const u8, rep: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
-            const x_bytes = row_blocks * k_raw_q8_block_bytes;
-            for (0..rows) |r| {
-                const x_row = q_input[r * x_bytes ..][0..x_bytes];
-                var o = first;
-                while (o + 8 <= end) : (o += 8) pairsAt(4, x_row, rep, output[r * out_dim ..][0..out_dim], row_blocks, o);
-                while (o < end) : (o += 2) pairsAt(1, x_row, rep, output[r * out_dim ..][0..out_dim], row_blocks, o);
-            }
-        }
-
-        inline fn pairsAt(comptime n: usize, x_row: []const u8, rep: []const u8, out_row: []f32, row_blocks: usize, o: usize) void {
-            var acc: [n][2]f32 = @splat(.{ 0, 0 });
-            for (0..row_blocks) |b| {
-                var pbs: [n]*const [pb_bytes]u8 = undefined;
-                inline for (0..n) |p| pbs[p] = rep[((o / 2 + p) * row_blocks + b) * pb_bytes ..][0..pb_bytes];
-                F.foldRep(n, &acc, pbs, x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
-            }
-            inline for (0..n) |p| {
-                out_row[o + 2 * p] = acc[p][0];
-                out_row[o + 2 * p + 1] = acc[p][1];
-            }
-        }
-
-        fn panelRows(q_input: []const u8, rep: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, o: usize) void {
-            const x_bytes = row_blocks * k_raw_q8_block_bytes;
-            const pairs = k_raw_panel_cols / 2;
-            var operands: [k_raw_group_blocks][pairs]F.Pair = undefined;
-            var g: usize = 0;
-            while (g < row_blocks) : (g += k_raw_group_blocks) {
-                const group = @min(k_raw_group_blocks, row_blocks - g);
-                for (0..group) |gb| inline for (0..pairs) |p| {
-                    F.buildPairRep(&operands[gb][p], rep[((o / 2 + p) * row_blocks + g + gb) * pb_bytes ..][0..pb_bytes]);
-                };
-                var r: usize = 0;
-                while (r < rows) : (r += 2) {
-                    // An unpaired last row pairs with itself, as in `KRawQ8K`.
-                    const paired = r + 1 < rows;
-                    const r1 = if (paired) r + 1 else r;
-                    const x0 = q_input[r * x_bytes ..][0..x_bytes];
-                    const x1 = q_input[r1 * x_bytes ..][0..x_bytes];
-                    const out0 = output[r * out_dim + o ..][0..k_raw_panel_cols];
-                    const out1 = output[r1 * out_dim + o ..][0..k_raw_panel_cols];
-                    var acc: [pairs]F32x4 = undefined;
-                    inline for (0..pairs) |p| acc[p] = if (g == 0) @splat(0) else .{ out0[2 * p], out0[2 * p + 1], out1[2 * p], out1[2 * p + 1] };
-                    for (0..group) |gb| {
-                        const b = g + gb;
-                        F.foldPairs(pairs, &acc, &operands[gb], x0[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes], x1[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
-                    }
-                    inline for (0..pairs) |p| {
-                        out0[2 * p] = acc[p][0];
-                        out0[2 * p + 1] = acc[p][1];
-                        if (paired) {
-                            out1[2 * p] = acc[p][2];
-                            out1[2 * p + 1] = acc[p][3];
-                        }
-                    }
-                }
-            }
-        }
-
-        fn range(q_input: []const u8, rep: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
-            var o = first;
-            if (comptime native_aarch64_i8mm) {
-                if (rows >= 2) while (o + k_raw_panel_cols <= end) : (o += k_raw_panel_cols) {
-                    panelRows(q_input, rep, output, rows, row_blocks, out_dim, o);
-                };
-            }
-            if (o < end) columns(q_input, rep, output, rows, row_blocks, out_dim, o, end);
-        }
-
-        fn dispatch(io: ?std.Io, q_input: []const u8, rep: []const u8, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !void {
-            const row_blocks = in_dim / 256;
-            std.debug.assert(out_dim % 2 == 0 and rep.len == (out_dim / 2) * row_blocks * pb_bytes);
-            std.debug.assert(q_input.len == rows * row_blocks * k_raw_q8_block_bytes);
-            const panels = out_dim / k_raw_panel_cols;
-            const work = rows * out_dim * row_blocks;
-            const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
-            const workers: usize = if (quantParallelEnabled() and work >= 4096 and panels >= 2) @min(max_workers, panels) else 1;
-            if (workers <= 1) return range(q_input, rep, output, rows, row_blocks, out_dim, 0, out_dim);
-            const Shared = struct {
-                q_input: []const u8,
-                rep: []const u8,
-                output: []f32,
-                rows: usize,
-                row_blocks: usize,
-                out_dim: usize,
-                panels: usize,
-                step: usize,
-                next: std.atomic.Value(usize) = .init(0),
-            };
-            const Worker = struct {
-                shared: *Shared,
-                err: ?anyerror = null,
-                fn job(ctx: *anyopaque) void {
-                    const self: *@This() = @ptrCast(@alignCast(ctx));
-                    const sh = self.shared;
-                    while (true) {
-                        const i = sh.next.fetchAdd(sh.step, .monotonic);
-                        if (i >= sh.panels) break;
-                        const last = @min(sh.panels, i + sh.step);
-                        const end = if (last == sh.panels) sh.out_dim else last * k_raw_panel_cols;
-                        range(sh.q_input, sh.rep, sh.output, sh.rows, sh.row_blocks, sh.out_dim, i * k_raw_panel_cols, end);
-                    }
-                }
-            };
-            var shared = Shared{ .q_input = q_input, .rep = rep, .output = output, .rows = rows, .row_blocks = row_blocks, .out_dim = out_dim, .panels = panels, .step = @max(1, panels / (workers * 8)) };
-            var contexts: [max_q4_k_parallel_workers]Worker = undefined;
-            var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
-            for (contexts[0..workers], jobs[0..workers]) |*ctx, *job| {
-                ctx.* = .{ .shared = &shared };
-                job.* = .{ .fn_ptr = Worker.job, .ctx = ctx };
-            }
-            try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
-        }
-    };
-}
-
-/// Repacks an `out_dim` x `in_dim` GGUF K-quant matrix (even `out_dim`)
-/// into `KRepQ8K`'s pair blocks: the same bytes as the GGUF blocks.
-fn kPairRepack(comptime F: type, dst: []u8, raw: []const u8, out_dim: usize, row_blocks: usize) void {
-    const bb = F.block_bytes;
-    std.debug.assert(out_dim % 2 == 0 and raw.len == out_dim * row_blocks * bb and dst.len == raw.len);
-    for (0..out_dim / 2) |p| for (0..row_blocks) |b| {
-        F.repack(dst[(p * row_blocks + b) * F.pair_bytes ..][0..F.pair_bytes], raw[(2 * p * row_blocks + b) * bb ..][0..bb], raw[((2 * p + 1) * row_blocks + b) * bb ..][0..bb]);
-    };
-}
-
-fn linearNoBiasKRepQ8KActivation(comptime F: type, allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, reps: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
-    if (in_dim % 256 != 0 or out_dim % 2 != 0) return error.InvalidQuantizedLinearShape;
-    const row_blocks = in_dim / 256;
-    for (reps) |rep| if (rep.len != out_dim * row_blocks * F.block_bytes) return error.InvalidQuantizedDataSize;
-    const q_input_len = rows * row_blocks * k_raw_q8_block_bytes;
-    var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
-    var owned: ?[]u8 = null;
-    defer if (owned) |bytes| allocator.free(bytes);
-    const q_input = if (activation_workspace) |scratch| scratch: {
-        if (scratch.len != q_input_len) return error.InvalidAssignedHostWorkspace;
-        break :scratch scratch;
-    } else if (q_input_len <= q8_k_activation_stack_max_bytes) q_input_buf[0..q_input_len] else heap: {
-        owned = try allocator.alloc(u8, q_input_len);
-        break :heap owned.?;
-    };
-    const quant_start = nativeQuantPhaseStart();
-    try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
-    noteNativeQuantPhase(.q8k_activation_quant, quant_start);
-    const compute_start = nativeQuantPhaseStart();
-    for (reps, outputs) |rep, output| try KRepQ8K(F).dispatch(io, q_input, rep, output, rows, in_dim, out_dim);
-    noteNativeQuantPhase(.q4q5_q8k_compute, compute_start);
-}
-
 /// F32 activation rows quantized to Q8_K once, as llama.cpp does, then the
 /// GGUF-block program for each projection sharing them.
 fn linearNoBiasKRawQ8KActivation(comptime F: type, allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
@@ -28020,21 +27675,6 @@ fn useKRawQ8K(storage: *const QuantizedStorage, policy: QuantizedActivationPolic
 /// Projections of one format sharing their activation rows (`useKRawQ8K`).
 fn linearNoBiasKRawQ8KRoute(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, storages: []const *const QuantizedStorage, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
     var raws: [3][]const u8 = undefined;
-    var repacked = out_dim % 2 == 0;
-    for (storages, 0..) |storage, i| {
-        const rep = storage.preparedBytes(.pair_interleaved);
-        raws[i] = rep orelse storage.raw_bytes;
-        repacked = repacked and rep != null;
-    }
-    if (repacked) {
-        if (storages[0].tensor_type.eql(.{ .known = .Q6_K }))
-            try linearNoBiasKRepQ8KActivation(Q6KRawFormat, allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace)
-        else if (storages[0].tensor_type.eql(.{ .known = .Q5_K }))
-            try linearNoBiasKRepQ8KActivation(Q5KRawFormat, allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace)
-        else
-            try linearNoBiasKRepQ8KActivation(Q4KRawFormat, allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace);
-        return;
-    }
     for (storages, 0..) |storage, i| raws[i] = storage.raw_bytes;
     const q6 = storages[0].tensor_type.eql(.{ .known = .Q6_K });
     if (q6) {
@@ -29701,10 +29341,37 @@ const Q4_0Pairs = struct {
     const row_tile = Q4_0Raw.row_tile;
     const group_pairs = 8;
 
+    /// Repacks every column pair, split over the kernel pool: preparation
+    /// runs in the first request after a load.
     fn repack(dst: []u8, raw: []const u8, out_dim: usize, row_blocks: usize) void {
         const bb = Q4_0RawLegacyBlocks.block_bytes;
         std.debug.assert(out_dim % 2 == 0 and raw.len == out_dim * row_blocks * bb and dst.len == raw.len);
-        for (0..out_dim / 2) |p| for (0..row_blocks) |b| {
+        const pairs = out_dim / 2;
+        const Range = struct {
+            dst: []u8,
+            raw: []const u8,
+            row_blocks: usize,
+            first: usize,
+            end: usize,
+            fn run(ctx: *anyopaque) void {
+                const r: *const @This() = @ptrCast(@alignCast(ctx));
+                repackPairs(r.dst, r.raw, r.row_blocks, r.first, r.end);
+            }
+        };
+        const workers = if (raw.len >= 1 << 20) @min(pairs, linalg.pool.cachedCpuCount(), linalg.pool.max_workers) else 1;
+        if (workers <= 1) return repackPairs(dst, raw, row_blocks, 0, pairs);
+        var ranges: [linalg.pool.max_workers]Range = undefined;
+        var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+        for (0..workers) |i| {
+            ranges[i] = .{ .dst = dst, .raw = raw, .row_blocks = row_blocks, .first = i * pairs / workers, .end = (i + 1) * pairs / workers };
+            jobs[i] = .{ .fn_ptr = Range.run, .ctx = &ranges[i] };
+        }
+        linalg.pool.dispatchKernelJobs(null, jobs[0..workers]) catch unreachable;
+    }
+
+    fn repackPairs(dst: []u8, raw: []const u8, row_blocks: usize, first: usize, end: usize) void {
+        const bb = Q4_0RawLegacyBlocks.block_bytes;
+        for (first..end) |p| for (0..row_blocks) |b| {
             const c0 = raw[(2 * p * row_blocks + b) * bb ..][0..bb];
             const c1 = raw[((2 * p + 1) * row_blocks + b) * bb ..][0..bb];
             const d = dst[(p * row_blocks + b) * pair_bytes ..][0..pair_bytes];
@@ -30033,7 +29700,7 @@ test "pair-interleaved layer matrices give the GGUF-block programs' bits at ever
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7e9a);
     const random = prng.random();
-    inline for (.{ gguf_tensor_types.KnownTensorType.Q4_0, gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q5_K, gguf_tensor_types.KnownTensorType.Q6_K }) |known| {
+    inline for (.{gguf_tensor_types.KnownTensorType.Q4_0}) |known| {
         const tt: gguf_tensor_types.TensorType = .{ .known = known };
         // 1,048 columns: whole panels; 1,050: a two-pair tail; 2: one pair.
         for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1050 }, .{ 512, 2 } }) |shape| {
