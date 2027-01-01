@@ -304,7 +304,7 @@ test "DiffusionGemma CUDA serving session selects the resident BF16 text path on
     defer session.close();
     const resident = Runtime(.cuda).fromSession(session).?;
     const info = resident.device.ctx.info;
-    if (info.compute_major != 12 or info.compute_minor != 1) return error.SkipZigTest;
+    if (!arithmetic.residentTextQualified(resident.store, info.compute_major, info.compute_minor)) return error.SkipZigTest;
     // The session previously ran the slow reference path: experts stayed in
     // the mapped GGUF and no request saw the resident switches.
     try std.testing.expect(resident.resident_text);
@@ -375,12 +375,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         /// request borrows them instead of uploading and widening the
         /// projector again. The source linear consumes a BF16 matrix as it
         /// would its packed F32 copy, so the tower's output bits do not
-        /// change. `ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE=0` restores the
-        /// per-request F32 upload.
+        /// change.
         fn configureResidentVision(projector: *projector_mod.ProjectorStore) void {
             if (comptime backend_kind != .cuda) @compileError("CUDA only");
-            projector.cuda_resident_bf16_vision = projector.diffusion_source and
-                @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE", true);
+            projector.cuda_resident_bf16_vision = projector.diffusion_source;
         }
 
         /// The temporary cache's policy while the vision tower runs, put back
@@ -394,13 +392,11 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         ///   F32 score plane or 205 MiB BF16 score arena, every later layer
         ///   allocates both again, and an image request held 27 of each at its
         ///   peak (about 16 GB, measured with the CUDA memory breakdown).
-        ///   `ANTFLY_DIFFUSIONGEMMA_CUDA_BOUNDED_TEMP_FIT=0` turns it off; an
-        ///   explicit `ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB` is kept.
+        ///   An explicit `ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB` is kept.
         /// - The cache may keep 3 GiB: a group of four images keeps a 1.6 GB
         ///   score plane and a 0.9 GB score arena live in every layer, more
         ///   than the ordinary 1 GiB, so each layer allocated and freed both.
-        ///   `ANTFLY_DIFFUSIONGEMMA_CUDA_MEDIA_TEMP_CACHE_MB` sets it (0 off);
-        ///   an explicit `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is kept.
+        ///   An explicit `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is kept.
         const MediaTemporaries = struct {
             const cache_mb_default: usize = 3072;
             const fit_slack_bytes: usize = 1024 * 1024;
@@ -411,17 +407,11 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 if (comptime backend_kind != .cuda) @compileError("CUDA only");
                 var result: MediaTemporaries = .{};
                 if (!has_media) return result;
-                const env = @import("antfly_platform").env;
                 if (device.runtime_policy.temp_cache_mb == null) {
-                    const mb = env.getenvUsize("ANTFLY_DIFFUSIONGEMMA_CUDA_MEDIA_TEMP_CACHE_MB") orelse cache_mb_default;
-                    if (mb != 0) {
-                        device.runtime_policy.temp_cache_mb = mb;
-                        result.cache = true;
-                    }
+                    device.runtime_policy.temp_cache_mb = cache_mb_default;
+                    result.cache = true;
                 }
-                if (device.runtime_policy.temp_fit_slack_bytes == null and
-                    env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_BOUNDED_TEMP_FIT", true))
-                {
+                if (device.runtime_policy.temp_fit_slack_bytes == null) {
                     device.runtime_policy.temp_fit_slack_bytes = fit_slack_bytes;
                     result.fit = true;
                 }
@@ -464,9 +454,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             // The resident BF16 text weights where the device qualifies, as the
             // load plan sized them; F32 projections elsewhere.
             if (backend_kind == .cuda) {
-                const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(a, self.store);
                 const info = self.device.ctx.info;
-                if (arithmetic.residentTextQualified(self.store, cfg.num_hidden_layers, cfg.num_experts_per_tok, info.compute_major, info.compute_minor)) {
+                if (arithmetic.residentTextQualified(self.store, info.compute_major, info.compute_minor)) {
                     if (@import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&self.device.computeBackend())) {
                         self.resident_text = true;
                         self.device.pinned_bf16_file_upload = true;

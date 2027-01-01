@@ -8615,12 +8615,9 @@ fn selfAttentionBatch(
         var count: usize = 0;
         defer for (projected[0..count]) |t| cb.free(t);
         const projections = [_][]const u8{ "attn_q", "attn_k", "attn_v" };
-        // One packed input serves the three projections (same bits; `=0`
-        // packs it per projection).
-        const shared = if (platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT", true))
-            try tryUnclippedSourceProjections(3, cb, allocator, store, input, total, cfg.vision_hidden, cfg.vision_hidden, layer, projections)
-        else
-            null;
+        // One packed input serves the three projections (the same bits as
+        // packing it per projection).
+        const shared = try tryUnclippedSourceProjections(3, cb, allocator, store, input, total, cfg.vision_hidden, cfg.vision_hidden, layer, projections);
         defer if (shared) |values| for (values) |value| cb.free(value);
         if (shared != null) try profile.phase(cb, "attention_qkv_linear");
         for (projections, 0..) |name, index| {
@@ -8875,8 +8872,7 @@ fn tryUnclippedSourceProjections(
         const name = try std.fmt.bufPrint(&weight_buf, "{s}.weight", .{prefix});
         weight.* = try projectorLinearWeightCt(cb, allocator, store, name, width, columns);
     }
-    const cache_workspace = @import("diffusion_gemma_arithmetic.zig").cacheCudaVisionLinearWorkspace();
-    const result = try @import("../ops/cuda/cuda_compute.zig").sourceLinearSharedInput(count, cb, input, weights, rows, width, columns, cache_workspace);
+    const result = try @import("../ops/cuda/cuda_compute.zig").sourceLinearSharedInput(count, cb, input, weights, rows, width, columns, true);
     if (result != null and platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
         std.log.info("shared BF16 vision input projections={d} rows={d}", .{ count, rows });
     return result;
@@ -8885,8 +8881,7 @@ fn tryUnclippedSourceProjections(
 // The CUDA paired BF16 path packs the shared input once for both GEMMs.
 fn tryVisionGateUpPair(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, total: usize, layer: usize) !?ops.LinearNoBiasPairResult {
     if (store.diffusionSource()) {
-        // Same bits as two separate projections; `=0` packs the input twice.
-        if (!platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT", true)) return null;
+        // Same bits as two separate projections, with one packed input.
         const pair = (try tryUnclippedSourceProjections(2, cb, allocator, store, input, total, cfg.vision_hidden, cfg.intermediate_size, layer, .{ "ffn_gate", "ffn_up" })) orelse return null;
         return .{ .first = pair[0], .second = pair[1] };
     }
@@ -9526,7 +9521,7 @@ fn linearNoBiasMaybeClippedInternal(
                 // The packed operands and vendor workspace come from the ordinary
                 // temporary cache: otherwise every tower linear allocated and freed
                 // its own (two driver calls each, about 190 a request).
-                .cache_workspace = @import("diffusion_gemma_arithmetic.zig").cacheCudaVisionLinearWorkspace(),
+                .cache_workspace = true,
                 .rows = rows,
                 .width = in_dim,
                 .columns = out_dim,

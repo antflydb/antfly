@@ -189,7 +189,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // device loads), and the expert banks uploaded (`--mapped-banks`: the
     // file's pages mapped for the device, as a coherent device whose load
     // admission cannot fund the uploads reads them).
-    const resident = if (comptime build_options.enable_cuda) !unqualified and arithmetic.residentTextQualified(store, 30, 8, opened.compute.ctx.info.compute_major, opened.compute.ctx.info.compute_minor) else false;
+    const resident = if (comptime build_options.enable_cuda) !unqualified and arithmetic.residentTextQualified(store, opened.compute.ctx.info.compute_major, opened.compute.ctx.info.compute_minor) else false;
     var mapped_budget = @import("runtime/root.zig").tier.memory.RunBudget.init(.{ .host_limit_bytes = std.math.maxInt(usize) / 4, .backend_limit_bytes = std.math.maxInt(usize) / 4, .combined_limit_bytes = std.math.maxInt(usize) / 4 });
     if (comptime build_options.enable_cuda) if (mapped_banks) {
         if (!opened.compute.supportsMappedBf16Banks()) return error.UnsupportedBackendOp;

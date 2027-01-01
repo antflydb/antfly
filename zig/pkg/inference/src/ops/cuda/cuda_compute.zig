@@ -7819,10 +7819,8 @@ pub const CudaCompute = struct {
         defer if (!published) self.allocator.destroy(storage);
         storage.* = (try readonly_bank.Bank.open(fd, offset, bytes.len, funding, &self.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations)) orelse return null;
         // Fault the admitted read-only VMA on the CPU before a GPU load can
-        // observe it. The switch retains the untreated diagnostic control.
-        if (platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_TOUCH_MAPPED_EXPERT_PAGES", true)) {
-            touchBytesForPageCache(storage.mapping);
-        }
+        // observe it.
+        touchBytesForPageCache(storage.mapping);
         root.* = .{
             .buffer = .{ .ptr = @intFromPtr(storage.data.ptr), .len = bytes.len, .borrowed = true },
             .mapped_readonly_bank = storage,
@@ -7835,33 +7833,11 @@ pub const CudaCompute = struct {
         return root;
     }
 
-    /// Read directly into the final coherent allocation while the checkpoint is open.
-    pub fn tryReadManagedBf16Weight(self: *CudaCompute, fd: std.posix.fd_t, offset: u64, dimensions: []const i64) !?CT {
-        if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            !platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MANAGED_EXPERT_READ") or
-            !self.supportsMappedBf16Banks() or self.ctx.driver.fns.cuMemAllocManaged == null) return null;
-        const count = try elementCountFromShape(dimensions);
-        const length = try checkedMul(count, @sizeOf(u16));
-        var managed = buffer_mod.DeviceBuffer.allocManagedWeight(&self.ctx, length) catch |err| switch (err) {
-            error.CudaMemoryLimitExceeded => return null,
-            else => return err,
-        };
-        errdefer managed.free(&self.ctx);
-        const destination: [*]u8 = @ptrFromInt(managed.ptr);
-        try c_file.readRegionParallelFromFd(fd, destination[0..length], offset);
-        const shape = try dupeShape(self.allocator, dimensions);
-        errdefer self.allocator.free(shape);
-        const tensor = try createTensorWithDType(self, managed, shape, count, .bf16);
-        self.noteDeviceBytes(length);
-        self.stats.device_alloc_calls += 1;
-        return tensor;
-    }
-
     /// Fill bounded page-locked slots from the checkpoint while earlier slots
     /// transfer to final device storage. An event protects each slot on reuse.
     fn tryUploadFileThroughPinnedSlots(self: *CudaCompute, fd: std.posix.fd_t, file_offset: u64, destination: buffer_mod.DeviceBuffer) !bool {
         if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            !platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PINNED_FILE_UPLOAD", self.pinned_bf16_file_upload)) return false;
+            !self.pinned_bf16_file_upload) return false;
         const default_slot_bytes = 1024 * 1024;
         const slot_count = 4;
         if (destination.len < default_slot_bytes or self.ctx.driver.fns.cuMemFreeHost == null) return false;
@@ -7915,10 +7891,6 @@ pub const CudaCompute = struct {
             else => {},
         };
         const count = bytes.len / @sizeOf(u16);
-        if (fd) |file| if (mapping) |full| {
-            const offset = c_file.mappedSliceOffset(full, bytes) orelse return error.InvalidShape;
-            if (try self.tryReadManagedBf16Weight(file, offset, &.{@intCast(count)})) |tensor| return tensor;
-        };
         const shape = try dupeShape(self.allocator, &.{@intCast(count)});
         errdefer self.allocator.free(shape);
         var compact = try allocRetainedDeviceBuffer(self, bytes.len);
@@ -7930,8 +7902,7 @@ pub const CudaCompute = struct {
                     return createTensorWithDType(self, compact, shape, count, .bf16);
             }
             c_file.MmapRegion.adviseBytesSequential(bytes);
-            const populate = platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD");
-            try copyMappedWeightChunks(self, compact, bytes, populate);
+            try copyMappedWeightChunks(self, compact, bytes, false);
         } else {
             try copyFromHostTracked(self, compact, bytes);
             try synchronizeAndDrainDeferredDeviceFrees(self);

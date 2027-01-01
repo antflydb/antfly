@@ -48,7 +48,6 @@ pub const AxialRotaryTables = struct {
     /// The coefficients broadcast over batch and heads, built by the first
     /// rotation and reused by every query and key rotation of the tower:
     /// each layer otherwise rebuilt the same two planes twice.
-    /// `ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE=0` rebuilds them per call.
     repeated: [2]?CT = .{ null, null },
     repeated_batch: usize = 0,
     repeated_heads: usize = 0,
@@ -115,11 +114,6 @@ pub const AxialRotaryTables = struct {
     fn repeatedPlane(self: *AxialRotaryTables, cb: *const ops.ComputeBackend, index: usize, batch: usize, heads: usize, owned: *bool) !CT {
         const shape = [_]i64{ @intCast(batch), @intCast(self.patches), @intCast(heads), @intCast(self.dim) };
         const coeff_shape = [_]i64{ @intCast(self.patches), @intCast(self.dim) };
-        const reuse = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE", true);
-        if (!reuse) {
-            owned.* = true;
-            return cb.primBroadcastInDim(self.coefficients[index], &shape, &.{ 1, 3 }, &coeff_shape);
-        }
         owned.* = false;
         if (self.repeated_batch != batch or self.repeated_heads != heads) {
             self.releaseRepeated(cb);
@@ -206,25 +200,19 @@ fn keyPadding(cb: *const ops.ComputeBackend, a: std.mem.Allocator, sequence: usi
 /// score plane: the score GEMM publishes BF16 and one 1,024-thread row
 /// softmax over the valid key prefix writes BF16 probabilities in place.
 /// Without that kernel (widths up to 512 or over 3,072) the F32 plane takes
-/// the masked softmax and one direct BF16 pack. Each switch `=0` restores the
-/// earlier step: `..._COMPACT_VISION_SCORES` (BF16 scores),
-/// `..._MASKED_VISION_SOFTMAX` (padding bias rows), `..._PACKED_VISION_SOFTMAX`
-/// (round, then pack in the value GEMM).
+/// the masked softmax and one direct BF16 pack.
 fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, sequence: usize, rows: usize, physical: usize) !CT {
     if (comptime !@import("build_options").enable_cuda) return error.SourceArithmeticUnavailable;
-    const env = @import("antfly_platform").env;
-    if (env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES", true)) {
-        if (try @import("../ops/cuda/cuda_compute.zig").tryCompactAttentionProbabilities(cb, q, k, sequence, physical)) |probabilities| {
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
-                std.log.info("compact BF16 vision scores rows={d} width={d} valid={d}", .{ rows, physical, sequence });
-            return probabilities;
-        }
+    if (try @import("../ops/cuda/cuda_compute.zig").tryCompactAttentionProbabilities(cb, q, k, sequence, physical)) |probabilities| {
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
+            std.log.info("compact BF16 vision scores rows={d} width={d} valid={d}", .{ rows, physical, sequence });
+        return probabilities;
     }
     const normalized = block: {
         var scores = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = q, .rhs = k, .transpose_rhs = true } })) orelse return error.SourceArithmeticUnavailable;
         errdefer cb.free(scores);
         const cuda = @import("../ops/cuda/cuda_compute.zig");
-        const masked = sequence < physical and env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX", true);
+        const masked = sequence < physical;
         if (masked and physical > 1024 and physical <= 3072 and rows / physical <= 65535) {
             try cuda.sourceMaskedSquareSoftmaxInPlace(cb, scores, sequence, physical);
         } else {
@@ -238,13 +226,8 @@ fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT
         }
         break :block scores;
     };
-    if (env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX", true)) {
-        defer cb.free(normalized);
-        return @import("../ops/cuda/cuda_compute.zig").packSourceBf16(cb, normalized);
-    }
-    // The value GEMM packs its F32 left operand to BF16 before multiplication.
-    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEFER_VISION_PROBABILITY_ROUND")) return normalized;
-    return publish(cb, normalized);
+    defer cb.free(normalized);
+    return @import("../ops/cuda/cuda_compute.zig").packSourceBf16(cb, normalized);
 }
 
 pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, key: CT, value: CT, batch: usize, sequence: usize, physical: usize, heads: usize, dim: usize) !CT {
