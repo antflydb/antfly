@@ -16,6 +16,7 @@
 
 """Offline receipt checks without a native library, database or archive."""
 
+import copy
 import hashlib
 import json
 import sys
@@ -280,8 +281,8 @@ def test_review_cannot_bound_merge_memory_without_completed_work(tmp_path):
         audit.verify(**save(tmp_path, reports()), max_merge_task_bytes=1000)
 
 
-def profiled_reports():
-    pair = reports(indexed=True)
+def profiled_reports(*, indexed=True):
+    pair = reports(indexed=indexed)
     counters = " ".join(f"{name}=5 {name}_peak=10" for name in bench.RESERVATIONS)
     trace = (
         profile()
@@ -289,13 +290,144 @@ def profiled_reports():
         .replace("activate_image ", f"activate_image {counters} ")
         .replace(
             "runUntilIdle ",
-            "runUntilIdle completed_merges=1 failed_merges=0 pending_segments=0 "
+            f"runUntilIdle {counters} completed_merges=1 failed_merges=0 pending_segments=0 "
             "skipped_stale_merges=1 deferred_for_pressure=2 merge_input_bytes=200 "
             "merge_output_bytes=180 merge_peak_task_alloc_bytes=9 ",
         )
     )
     pair["restore"]["restore_phases"] = bench.parse_profile(trace)
     return pair
+
+
+def test_current_native_resources_cover_each_open_and_all_manager_peaks(
+    tmp_path, monkeypatch, capsys
+):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    phases[2]["low_memory"] = True
+    phases[4]["reservations"]["reserved"]["peak_bytes"] = 23
+    phases[6]["reservations"]["reserved"]["peak_bytes"] = 19
+    # The maximum can be outside the required activation and drain samples.
+    phases.insert(5, {**copy.deepcopy(phases[3]), "phase": "sync"})
+    phases[5]["reservations"]["reserved"]["peak_bytes"] = 27
+    report.update(bench.profile_metrics(phases))
+    args = save(tmp_path, pair)
+    assert "native_resources" not in audit.verify(**args)
+    command = ["verify_embedded_archive_restore.py", "--require-native-resources"]
+    for name, value in args.items():
+        command.extend(["--" + name.replace("_", "-"), str(value)])
+    monkeypatch.setattr(sys, "argv", command)
+    audit.main()
+    assert json.loads(capsys.readouterr().out)["native_resources"] == {
+        "peak_reserved_bytes": 27,
+        "drain_count": 2,
+        "published_table_count": 1,
+        "allocator_low_memory_by_open": [True, False],
+    }
+
+
+def test_current_profile_accepts_two_tables_without_merges_in_one_open(tmp_path):
+    pair = profiled_reports(indexed=False)
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    del phases[5]  # one generation open, two activation and drain pairs
+    for phase in phases:
+        if phase["phase"] == "runUntilIdle":
+            phase.update(
+                dict.fromkeys(bench.MERGE_COUNTERS + bench.MERGE_SCHEDULING, 0)
+            )
+    report.update(bench.profile_metrics(phases))
+    result = audit.verify(**save(tmp_path, pair), require_native_resources=True)
+    assert result["native_resources"] == {
+        "peak_reserved_bytes": 10,
+        "drain_count": 2,
+        "published_table_count": 2,
+        "allocator_low_memory_by_open": [False],
+    }
+
+
+@pytest.mark.parametrize("cut", [3, 4])
+def test_current_profile_allows_reopen_during_activation(tmp_path, cut):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    del phases[cut:5]
+    report.update(bench.profile_metrics(phases))
+    result = audit.verify(**save(tmp_path, pair), require_native_resources=True)
+    assert result["native_resources"]["drain_count"] == 1
+    assert result["native_resources"]["allocator_low_memory_by_open"] == [False, False]
+
+
+def test_current_profile_cannot_combine_drains_from_different_opens(tmp_path):
+    # Two open attempts with a single drain each cannot qualify two tables.
+    args = save(tmp_path, profiled_reports(indexed=False))
+    assert audit.verify(**args)["status"] == "consistent"
+    with pytest.raises(ValueError, match="incomplete table coverage"):
+        audit.verify(**args, require_native_resources=True)
+
+
+def test_current_profile_cannot_claim_extra_tables_within_one_open(tmp_path):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    del phases[5]  # only one verified table, two activation and drain pairs
+    report.update(bench.profile_metrics(phases))
+    with pytest.raises(ValueError, match="unexpected table activation"):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
+
+
+def test_current_profile_option_requires_a_boolean(tmp_path):
+    with pytest.raises(ValueError, match="must be a boolean"):
+        audit.verify(**save(tmp_path, reports()), require_native_resources=0)
+
+
+@pytest.mark.parametrize(
+    "index,fields,reason",
+    [
+        (2, ("low_memory",), "allocator mode"),
+        (5, ("low_memory",), "allocator mode"),
+        (3, ("reservations",), "reservations on activate_image"),
+        (7, ("reservations",), "reservations on runUntilIdle"),
+        (4, bench.MERGE_SCHEDULING, "drain counter"),
+        (7, bench.MERGE_COUNTERS + bench.MERGE_SCHEDULING, "drain counter"),
+    ],
+)
+def test_current_review_requires_optional_baseline_samples(
+    tmp_path, index, fields, reason
+):
+    pair = profiled_reports()
+    sample = pair["restore"]["restore_phases"][index]
+    for field in fields:
+        del sample[field]
+    args = save(tmp_path, pair)
+    assert audit.verify(**args)["status"] == "consistent"
+    with pytest.raises(ValueError, match=reason):
+        audit.verify(**args, require_native_resources=True)
+
+
+@pytest.mark.parametrize("index", [4, 7])
+@pytest.mark.parametrize(
+    "field,reason",
+    [("pending_segments", "pending segments"), ("failed_merges", "failed text merge")],
+)
+def test_current_profile_rejects_unfinished_work_on_any_drain(
+    tmp_path, index, field, reason
+):
+    pair = profiled_reports()
+    pair["restore"]["restore_phases"][index][field] = 1
+    with pytest.raises(ValueError, match=reason):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
+
+
+def test_current_profile_requires_activation_before_its_drain(tmp_path):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    phases[6], phases[7] = phases[7], phases[6]
+    report.update(bench.profile_metrics(phases))
+    with pytest.raises(ValueError, match="activation before drain"):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
 
 
 def test_optional_merge_limit_recomputed_from_samples(tmp_path):

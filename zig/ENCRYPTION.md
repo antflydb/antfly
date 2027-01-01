@@ -2479,6 +2479,7 @@ from that record to check the saved results.
 
 ```sh
 python3 scripts/bench/verify_embedded_archive_restore.py \
+  --require-native-resources \
   --prepare-report "$REPORTS/prepare.json" --prepare-sha256 "$PREPARE_SHA256" \
   --restore-report "$REPORTS/restore.json" --restore-sha256 "$RESTORE_SHA256" \
   --library-sha256 "$LIBRARY_SHA256" --max-export-rss-bytes 1073741824 \
@@ -2498,7 +2499,23 @@ matches the source archive, workload, library, restored rows and cold
 reader to the measurements. It recomputes throughput, peak growth and
 the recorded memory and size checks. The native phase samples must
 also pass the live checks for reservations, allocator mode, scheduling
-and merge counters. For a saved encrypted export, the reviewer can
+and merge counters.
+
+Use `--require-native-resources` for current qualification runs. It
+requires the allocator mode at each generation open and reservation
+samples at each table activation and drain. In the final generation,
+the number of ordered activation and drain pairs must match the number
+of tables with verified rows. Earlier attempts cannot supply missing
+pairs. The trace has no table names, so this checks the count and order
+of events. The row checks establish table identity separately.
+
+The `native_resources` result reports `allocator_low_memory_by_open`,
+the highest observed `peak_reserved_bytes` and the total `drain_count`
+across attempts. Only the final open contributes to
+`published_table_count`. The reservation peak covers managed allocations.
+Use the separate process RSS limits to bound total memory.
+
+For a saved encrypted export, the reviewer can
 set `--max-export-rss-bytes` even if the producer recorded the RSS
 without a limit. Each nonempty table with a text
 index must have active segments on both readers. For each search batch,

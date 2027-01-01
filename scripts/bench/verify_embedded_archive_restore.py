@@ -20,6 +20,8 @@ The producer must use --source-sha256, --min-archive-bytes and the three
 restore RSS limits. The isolated export can also use --max-export-rss-bytes.
 Recompute the recorded checks and apply any independently supplied review
 limits without loading an SDK, key or archive.
+Use --require-native-resources to require current per-table activation and
+drain evidence, including the allocator mode observed at each generation open.
 """
 
 import argparse
@@ -123,6 +125,56 @@ def _profile(report):
     if any(phase.get("failed_merges") for phase in phases):
         raise ValueError("failed text merge")
     _match(report, bench.profile_metrics(phases))
+
+
+def _native_resources(report):
+    """Require complete current samples after shared profile and row validation."""
+    tables = len(report["verified_table_rows"])
+    modes = []
+    peak = drains = completed = 0
+    active = False
+    for event in report["restore_phases"]:
+        phase = event["phase"]
+        # A manager can span several phases. Report its highest observation
+        # across all attempts without adding up peaks from different times.
+        if "reservations" in event:
+            peak = max(peak, event["reservations"]["reserved"]["peak_bytes"])
+        if phase == "open_generation":
+            if "low_memory" not in event:
+                raise ValueError("missing allocator mode on open_generation")
+            modes.append(event["low_memory"])
+            # A page overflow can reopen the staged generation partway
+            # through activation. Earlier drains cannot qualify the retry.
+            completed = 0
+            active = False
+        elif phase in ("activate_image", "runUntilIdle"):
+            if "reservations" not in event:
+                raise ValueError(f"missing native reservations on {phase}")
+            if phase == "activate_image":
+                if not modes or active or completed >= tables:
+                    raise ValueError("unexpected table activation in restore profile")
+                active = True
+                continue
+            if not active:
+                raise ValueError("missing table activation before drain")
+            for key in bench.MERGE_COUNTERS + bench.MERGE_SCHEDULING:
+                if key not in event:
+                    raise ValueError(f"missing native drain counter {key}")
+            if event["pending_segments"]:
+                raise ValueError("pending segments after native drain")
+            active = False
+            completed += 1
+            drains += 1
+    # The native trace has no table IDs. The final open must contain one
+    # ordered activation and drain pair for each independently verified table.
+    if active or completed != tables:
+        raise ValueError("incomplete table coverage in published generation")
+    return {
+        "peak_reserved_bytes": peak,
+        "drain_count": drains,
+        "published_table_count": completed,
+        "allocator_low_memory_by_open": modes,
+    }
 
 
 def _limits(source, report):
@@ -273,13 +325,18 @@ def verify(
     max_verification_rss_bytes=None,
     max_cold_reopen_rss_bytes=None,
     max_merge_task_bytes=None,
+    require_native_resources=False,
 ):
+    if type(require_native_resources) is not bool:
+        raise ValueError("require_native_resources must be a boolean")
     source = PinnedInventory.load(prepare_report, _decode)
     restored = PinnedInventory.load(restore_report, _decode)
     if source.sha256 != prepare_sha256 or restored.sha256 != restore_sha256:
         raise ValueError("benchmark report differs from approved digest")
     try:
         metrics = _measurements(source.document, restored.document, library_sha256)
+        if require_native_resources:
+            metrics["native_resources"] = _native_resources(restored.document)
         checks = _review_limits(
             source.document,
             restored.document,
@@ -312,6 +369,11 @@ def main():
     parser.add_argument("--library-sha256", required=True)
     review = parser.add_argument_group(
         "independent review limits", "Apply these in addition to the recorded checks."
+    )
+    review.add_argument(
+        "--require-native-resources",
+        action="store_true",
+        help="require allocator and reservation samples and a drained activation per restored table",
     )
     for option in (
         "min-archive-bytes",
