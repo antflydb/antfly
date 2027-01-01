@@ -20771,6 +20771,168 @@ is in `ops/cuda/cuda_compute.zig`, so Metal and native forwards are unchanged.
 - 64 x 32 planned is 4% ahead of the resident engine (19.6 against 20.4 ms),
   a thin margin.
 
+## EmbeddingGemma 2 text on CUDA plans: two-byte attention, feed-forward and per-layer input blocks, 2027-01-01
+
+Follows "EmbeddingGemma 2 text on CUDA plans: the FFN, norms and packed
+projections". Branch `plan-2106-eg2cuda2` on plan-2106 92a2d799aa. Same
+cohorts and tools as that section (GB10, dev CLI `embedding_gemma2 embed`,
+ReleaseFast, exclusive priority lane, quiet GPU, outside gate windows).
+
+### What was slow, verified cause
+
+The a4 forward (268c7a95eb) was bound by memory traffic on four-byte rows
+between the projections. At 32 x 128 (3,104 active rows) each layer wrote
+the packed Q/K/V projection in F32 (2,048 columns), read it in three head
+preparation passes that wrote F32 heads again, converted K and V to F16
+inside the attention entry, wrote the attention output in F32 and converted
+it to BF16 for the O projection: about 133 MB a layer where the same work
+needs about 45 MB at two bytes. The per-layer input chain (projection,
+scale, norm, gate, product, projection) wrote five F32 intermediates and
+converted the token embeddings to BF16 in every layer. Each residual norm
+was its own pass over the F32 rows, and the input and pre-FFN norms wrote
+F32 rows that only the next projection read, in BF16.
+
+### Fix
+
+Three `ComputeBackend` entries, each one plan node, with two-byte rows
+between the projections. The kernels are lib/tile `compact_rows`
+(rows.compact) and `grouped_flash_attention` entries (CUDA images
+regenerated with NVCC 13.0.88 on the GB10):
+
+- `embeddingCompactAttention`: the input norm written once as BF16
+  (`antfly_rms_norm_rows_bf16`), the packed Q/K/V GEMM to BF16, one head
+  preparation pass over every packed head to F16 query, key and value rows
+  (`antfly_packed_qkv_rms_rope_rows_f16_sg32`, the arithmetic of the
+  separate preparation; bit-identical to it rounded to F16 in the device
+  test), ranged grouped flash attention reading F16 queries and writing BF16
+  (`antfly_unmasked_gqa_flash_hd{256,512}_f16qkv_bf16`, the existing
+  kernels with the query and output element types as template parameters;
+  bit-identical to the F32 form rounded to BF16), and the O projection from
+  the BF16 rows.
+- `embeddingFeedForwardBlock`: the post-attention residual add and the
+  pre-FFN norm in one pass (`antfly_residual_rms_norm_pair_rows_f32_bf16`:
+  the sum in F32, the normalized rows in BF16 only), the packed gate/up GEMM
+  to BF16, the packed GELU product, the down GEMM and the post-FFN residual
+  norm with its BF16 copy for the gate.
+- `embeddingPerLayerInput`: the layer's slice of the per-layer model
+  projection over the embeddings (converted to BF16 once per forward and
+  kept on the embeddings tensor), the gate GEMM to BF16, the scaled
+  projection norm and the tanh-GELU gated product in one pass
+  (`antfly_scaled_rms_gelu_product_rows_bf16`, BF16 out), and the projection
+  back to F32.
+
+The forward calls them where the rows are compact and every row sees one
+ordered key interval (`singleOrderedRanges`); other shapes and the other
+backends keep the separate entries. The existing flash exports keep their
+instructions (the width 512 entry's PTX reorders address adds only).
+
+### Time (GB10, median ms of passes 1 to 8, `--repeat 9`)
+
+r1 is the attention and per-layer input entries, r2 adds the feed-forward
+block and the input norm inside the attention entry, r3 keeps the
+embeddings' BF16 copy across layers. a4 and r1/r2 in one session (t2); r2,
+r3 (with `--compare`, so the resident engine in the same process) and
+vLLM 0.35.0 (offline `LLM.embed`, BF16, CUDA graphs, warm, median of 10)
+in a second session (t3). Every planned number is the plan path; the
+resident column is `runEmbeddingGemma2` (non-plan).
+
+| cohort | resident (t3) | planned a4 (t2) | planned r1 (t2) | planned r2 (t2 / t3) | planned r3 (t3) | vLLM (t3) | r3 / vLLM |
+|---|---|---|---|---|---|---|---|
+| 1 x 32 | 5.13 | 3.38 | 2.91 | 2.85 / 3.12 | 2.89 | 5.16 | 0.56 |
+| 1 x 512 | 11.5 | 8.09 | 7.01 | 6.87 / 6.81 | 5.98 | 8.50 | 0.70 |
+| 8 x 128 | 11.9 | 11.0 | 9.04 | 8.34 / 8.44 | 8.28 | 12.6 | 0.66 |
+| 32 x 128 | 47.2 | 44.6 | 31.0 | 30.1 / 30.0 | 29.1 | 34.1 | 0.85 |
+| 64 x 32 | 20.7 | 20.2 | 15.5 | 14.9 / 14.4 | 13.2 | 24.5 | 0.54 |
+| 64 x 128 | 101 | 101 | 70.6 | 66.4 / 66.9 | 65.2 | 61.7 | 1.06 |
+| 32 x 256 | 115 | 99.5 | 71.4 | 67.5 / 68.0 | 66.8 | 63.5 | 1.05 |
+| 4 x 2,048 | 245 | 119 | 89.6 | 84.9 / 85.1 | 84.2 | 81.1 | 1.04 |
+| 1 x 8,192 | 618 | 206 | 166 | 160 / 160 | 158 | 172 | 0.92 |
+
+The planned forward is now 1.5 to 3.9 times the resident engine at every
+cohort and ahead of vLLM at six of nine; vLLM is 4 to 6 percent ahead at
+64 x 128, 32 x 256 and 4 x 2,048 (8,192 or nearly 8,192 active rows).
+
+### Default switch and deletions
+
+CUDA text now runs the planned forward by default: the switch from
+`plan-2106-nonplan-b-eg2switch` (10fea10a96: embedding pipeline, the
+session's token-id embedding, the dev CLI's eager arm; gemmarilla was
+already on plans) plus the session's generic EmbeddingGemma 2 run. The
+resident encoder (`runEmbeddingGemma2`) no longer takes token ids; it keeps
+projected media rows (`inputs_embeds`, `runResidentEmbeddingEncoder`). Its
+policy no longer promotes the measured recipe on a device named exactly
+"NVIDIA L4" (`Device.qualified`, `resolve`, `globalPlansEnabled` are gone);
+a run uses the explicit settings, and the automatic bits only name the
+recipe in the artifact identity.
+
+
+### Accuracy
+
+Lowest cosine and largest absolute difference to PyTorch 2.14 F32
+(`AutoModel`, masked mean, L2) over each cohort's texts, from the t3 dumps
+(resident and planned r3 in one process):
+
+| cohort | resident | planned a4 (earlier section) | planned r3 |
+|---|---|---|---|
+| 1 x 32 | 0.999981 / 8.5e-4 | 0.999996 / 3.9e-4 | 0.999995 / 3.6e-4 |
+| 1 x 512 | 0.999997 / 2.9e-4 | 0.999999 / 1.8e-4 | 0.999999 / 1.6e-4 |
+| 8 x 128 | 0.999986 / 8.1e-4 | 0.999998 / 3.3e-4 | 0.999997 / 3.2e-4 |
+| 32 x 128 | 0.999986 / 8.5e-4 | 0.999998 / 3.4e-4 | 0.999997 / 3.6e-4 |
+| 64 x 32 | 0.999932 / 1.5e-3 | 0.999991 / 6.9e-4 | 0.999986 / 7.9e-4 |
+| 64 x 128 | 0.999986 / 8.5e-4 | 0.999997 / 3.4e-4 | 0.999997 / 3.9e-4 |
+| 32 x 256 | 0.999989 / 7.3e-4 | 0.999998 / 2.6e-4 | 0.999998 / 2.6e-4 |
+| 4 x 2,048 | 0.999995 / 4.3e-4 | 0.999999 / 1.8e-4 | 0.999999 / 1.8e-4 |
+| 1 x 8,192 | 0.999994 / 4.0e-4 | 0.999999 / 1.9e-4 | 0.999999 / 1.7e-4 |
+
+The BF16 Q/K/V rows (the checkpoint's own activation precision, as vLLM
+and PyTorch BF16 keep them) cost at most 5e-6 of cosine (64 x 32); the
+planned forward stays closer to F32 than the resident engine at every row,
+its largest difference at most half the resident's. vLLM's vectors are
+within cosine 0.99994 of r3's at every cohort (0.99990 of the resident's).
+
+### Memory
+
+Peak process RSS 708 to 730 MiB in every arm, as before (the new entries
+take operation scratch for their two-byte intermediates; the embeddings'
+BF16 copy is rows x 512 x 2 bytes, 8 MiB at 8,192 rows). vLLM's process
+peaked at 2.9 GB on the device (25 percent `gpu_memory_utilization`),
+PyTorch's at 7.8 GB with both dtypes loaded.
+
+### Tests and checks
+
+- The new device test (`CUDA packed Q/K/V heads, compact flash attention and
+  the row norms match the separate kernels`) passes on the GB10: packed
+  heads bit-identical to the separate preparation rounded to F16 for F32
+  and BF16 inputs at widths 256 and 512, compact flash output bit-identical
+  to the F32 form rounded to BF16, norms within BF16 of F64 oracles.
+- Final tree, pruned CUDA Debug test binary (`-Dtest-architectures=embedding_gemma2`)
+  filtered to `embeddinggemma2`, `EmbeddingGemma2`, `CUDA packed Q/K/V` and
+  `CUDA compact rows`: 500 selected, 350 passed, 150 skipped, 0 failed (the
+  earlier round's four CUDA_ERROR_OUT_OF_MEMORY context failures, from other
+  users' memory, passed on rerun).
+- gpt-family pruned test binary filtered to `vision`, `Vision`, `flash` and
+  `Flash` (the Gemma 4 vision tests and the grouped flash users): 228
+  selected, 154 passed, 71 skipped, 4 counted failures: a LightOnOCR-3 bias
+  epilogue test that failed CUDA context creation with out-of-memory (it
+  counts twice with its error log) and two Metal DeBERTa tests that look for
+  a Metal artifact on the CUDA host (FileNotFound); none touches this work.
+- `zig build check -Dstrip=true` with and without `-Dcuda=true` on the
+  GB10, the Metal check on stinkbug (`--summary all`, every step succeeded)
+  and `scripts/check_pruned_builds.sh --jobs 2` (68 builds, 0 failed).
+
+### Not done
+
+- vLLM is still 4 to 6 percent faster at 64 x 128, 32 x 256 and
+  4 x 2,048, the cohorts at or near 8,192 active rows. A per-entry profile
+  of r3 at 4 x 2,048 and 32 x 128 (`ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1`)
+  was queued but not run before hand-back. Candidates by the byte counts:
+  the packed gate/up and down GEMMs (cuBLASLt heuristic choice at 8,192
+  rows), the width-512 flash kernel on the global layers at 2,048 keys, the
+  layer-end residual norm fused with the next layer's input norm (the
+  attention entry still reads the F32 sum and writes its own BF16 norm),
+  and the per-layer input's F32 projection output.
+- Metal image, audio and video still use the eager forward.
+
 ## Standalone CUDA producers move into lib/tile, 2026-12-29
 
 Branch `plan-2106-standalonemove` (on plan-2106 5ec71d99d2). The hand-written

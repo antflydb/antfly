@@ -59,6 +59,8 @@ pub fn supported(major: i32, driver_version: i32, heads: usize, kv_heads: usize,
 pub const Module = struct {
     module: driver.CUmodule = null,
     functions: [widths.len]driver.CUfunction = @splat(null),
+    /// The ranged F16-query, BF16-output entries, by width.
+    compact_functions: [widths.len]driver.CUfunction = @splat(null),
     convert: driver.CUfunction = null,
     calls: usize = 0,
 
@@ -112,6 +114,69 @@ pub const Module = struct {
             self.functions[index] = found;
         }
         return self.functions[index];
+    }
+
+    pub const CompactRequest = struct {
+        /// `rows` rows of `heads * dim` BF16 values.
+        out: Buffer,
+        /// `rows` rows of `heads * dim` F16 values.
+        q: Buffer,
+        /// `keys` rows of `kv_heads * dim` F16 values each.
+        k: Buffer,
+        v: Buffer,
+        rows: usize,
+        keys: usize,
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        scale: f32,
+        /// Device u32s, six per query row, as `Request.ranges`.
+        ranges: Buffer,
+    };
+
+    /// The ranged form of `run` with F16 queries and a BF16 output
+    /// (`antfly_unmasked_gqa_flash_hd*_f16qkv_bf16`): the same schedule and
+    /// arithmetic, so the output is `run`'s F32 output rounded once to BF16
+    /// when the queries are `run`'s F32 queries rounded to F16. Returns false
+    /// when the device or the geometry is not supported, before any launch.
+    pub fn runCompact(self: *Module, ctx: *context.CudaContext, r: CompactRequest) !bool {
+        if (!supported(ctx.info.compute_major, ctx.info.driver_version, r.heads, r.kv_heads, r.dim) or r.rows == 0 or r.keys == 0) return false;
+        const index = widthIndex(r.dim).?;
+        const width = widths[index];
+        const pairs = try std.math.mul(usize, r.rows, r.heads / r.kv_heads);
+        if (pairs > std.math.maxInt(u32) or r.keys > std.math.maxInt(u32) or !std.math.isFinite(r.scale)) return error.InvalidShape;
+        const query_bytes = try std.math.mul(usize, try std.math.mul(usize, r.rows, r.heads * r.dim), @sizeOf(u16));
+        const key_bytes = try std.math.mul(usize, try std.math.mul(usize, r.keys, r.kv_heads * r.dim), @sizeOf(u16));
+        if (r.out.len < query_bytes or r.q.len < query_bytes or r.k.len < key_bytes or r.v.len < key_bytes or
+            r.ranges.len < try std.math.mul(usize, r.rows, 6 * @sizeOf(u32)) or
+            (r.q.ptr | r.k.ptr | r.v.ptr | r.out.ptr) % 16 != 0 or r.ranges.ptr % 4 != 0) return error.InvalidShape;
+        try ctx.makeCurrent();
+        try self.ensureModule(ctx);
+        if (self.compact_functions[index] == null) {
+            const names = [_][*:0]const u8{ "antfly_unmasked_gqa_flash_hd256_f16qkv_bf16", "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16" };
+            var found: driver.CUfunction = null;
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&found, self.module, names[index]));
+            const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return error.CudaKernelUnavailable;
+            try ctx.driver.check(set_attribute(found, 8, @intCast(width.shared_bytes)));
+            self.compact_functions[index] = found;
+        }
+        var output = r.out.ptr;
+        var query = r.q.ptr;
+        var key = r.k.ptr;
+        var value = r.v.ptr;
+        var n: u32 = @intCast(r.rows);
+        var m: u32 = @intCast(r.keys);
+        var h: u32 = @intCast(r.heads);
+        var kvh: u32 = @intCast(r.kv_heads);
+        var s = r.scale;
+        var ranges = r.ranges.ptr;
+        var args = [_]?*anyopaque{ &output, &query, &key, &value, &n, &m, &h, &kvh, &s, &ranges };
+        const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
+        const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
+        try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(self.compact_functions[index], grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));
+        ctx.noteKernelLaunch();
+        self.calls += 1;
+        return true;
     }
 
     pub const Request = struct {

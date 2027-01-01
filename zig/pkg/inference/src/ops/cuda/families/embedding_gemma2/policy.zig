@@ -13,23 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Immutable dispatch recipe. Qualified L4 singleton encoders select the measured
-//! profile automatically; explicit overrides retain their existing behavior.
+//! Immutable dispatch recipe. Explicit overrides select the resident
+//! encoder's optional mechanisms; the automatic bits name the recipe in the
+//! artifact identity and promote nothing (they were promoted only on a device
+//! named exactly "NVIDIA L4", a gate the planned text forward replaced).
 const std = @import("std");
 const env = @import("antfly_platform").env;
 pub const automatic_recipe = "automatic-l4-b1-encoder8192-tiled-tails-v2";
 pub const Stage = enum { encoder, vision };
-pub const Device = struct {
-    name: []const u8,
-    major: i32,
-    minor: i32,
-    has_wmma: bool,
-    has_blas: bool,
-
-    pub fn qualified(self: Device) bool {
-        return std.mem.eql(u8, self.name, "NVIDIA L4") and self.major == 8 and self.minor == 9 and self.has_wmma and self.has_blas;
-    }
-};
 /// Complete eager audio requires classic BF16, the source addmm Lt bias
 /// epilogue, and a retained source convolution provider. Text is independent.
 pub const AudioArithmetic = enum {
@@ -109,24 +100,11 @@ pub const Policy = struct {
     audio_graph: bool = false,
     source_grouped_gemm: bool = false,
 
-    pub fn resolve(self: Policy, device: Device, stage: Stage, batch: usize, sequence: usize) Policy {
+    /// The policy a run uses: its explicit settings, automatic bits cleared.
+    pub fn explicit(self: Policy) Policy {
         var result = self;
         result.automatic_bits = 0;
-        if (stage != .encoder or !device.qualified() or batch != 1 or sequence == 0 or sequence > 8192) return result;
-        inline for (promoted_fields) |name| {
-            if (self.automatic_bits & fieldBit(name) != 0) @field(result, name) = true;
-        }
-        // Graph buckets that refuse a costly tail also suppress the existing
-        // 64-row padding. Those exact tails lose more attention throughput than
-        // replay saves. Keep normal tiled padding unless replay was forced.
-        if (self.automatic_bits & fieldBit("graph_replay") != 0 and
-            sequence >= 128 and sequence % 64 != 0 and graphSequence(sequence, 8192) == sequence)
-            result.graph_replay = false;
         return result;
-    }
-
-    pub fn globalPlansEnabled(self: Policy, device: Device) bool {
-        return self.global_gemm or (device.qualified() and self.automatic_bits & fieldBit("global_gemm") != 0);
     }
     pub fn prefixAttentionSchedule(self: Policy, native_available: bool) !PrefixAttentionSchedule {
         if (self.prefix_rf_q64_k64 and native_available) return .register_bf16_q64_k64;
@@ -196,64 +174,22 @@ pub fn configured() Policy {
     return result;
 }
 
-const qualified_l4 = Device{ .name = "NVIDIA L4", .major = 8, .minor = 9, .has_wmma = true, .has_blas = true };
-
-test "embeddinggemma2 CUDA arithmetic automatic defaults match qualified explicit stages" {
+test "embeddinggemma2 CUDA automatic bits promote nothing; explicit settings stand" {
     try built_architectures.skipUnless(.embedding_gemma2);
     const defaults = automatic(true, .{});
-    const measured = automatic(false, .{ .extended_flash = true, .global_gemm = true, .packed_projections = true, .graph_replay = true, .fused_backbone = true });
-    for ([_]usize{ 1, 29, 128, 304, 512, 754, 1157, 2048, 8192 }) |n| {
-        const resolved = defaults.resolve(qualified_l4, .encoder, 1, n);
-        try std.testing.expectEqual(measured, resolved);
-        try std.testing.expect(!resolved.tuned_gemm and !resolved.native_vision and !resolved.audio_conv_bf16 and !resolved.media_batch);
-    }
-    try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .vision, 1, 2520));
-    try std.testing.expect(defaults.globalPlansEnabled(qualified_l4));
     try std.testing.expect(defaults.automatic_bits != 0);
-    try std.testing.expectEqual(@as(u32, 0), defaults.arithmeticBits());
-}
-
-test "embeddinggemma2 CUDA arithmetic automatic graph tails preserve tiled padding and explicit overrides" {
-    try built_architectures.skipUnless(.embedding_gemma2);
-    const defaults = automatic(true, .{});
-    for ([_]usize{ 129, 264, 270, 513 }) |sequence| {
-        const resolved = defaults.resolve(qualified_l4, .encoder, 1, sequence);
-        const expected_graph = graphSequence(sequence, 8192) != sequence;
-        try std.testing.expectEqual(expected_graph, resolved.graph_replay);
-        try std.testing.expect(resolved.extended_flash and resolved.packed_projections and resolved.fused_backbone and resolved.global_gemm);
-        const forced = automatic(true, .{ .graph_replay = true });
-        try std.testing.expect(forced.resolve(qualified_l4, .encoder, 1, sequence).graph_replay);
-    }
-}
-
-test "embeddinggemma2 CUDA arithmetic automatic defaults reject unsupported geometry and devices" {
-    try built_architectures.skipUnless(.embedding_gemma2);
-    const defaults = automatic(true, .{});
-    for ([_]usize{ 0, 2, 4, 8 }) |batch| try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .encoder, batch, 512));
-    for ([_]usize{ 0, 8193, 40000 }) |sequence| try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .encoder, 1, sequence));
-    try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .vision, 1, 3137));
-    try std.testing.expectEqual(Policy{}, defaults.resolve(qualified_l4, .vision, 2, 2520));
-    for ([_]Device{
-        .{ .name = "NVIDIA A100", .major = 8, .minor = 0, .has_wmma = true, .has_blas = true },
-        .{ .name = "NVIDIA GeForce RTX 4090", .major = 8, .minor = 9, .has_wmma = true, .has_blas = true },
-        .{ .name = "NVIDIA L4", .major = 9, .minor = 0, .has_wmma = true, .has_blas = true },
-        .{ .name = "NVIDIA L4", .major = 8, .minor = 9, .has_wmma = false, .has_blas = true },
-        .{ .name = "NVIDIA L4", .major = 8, .minor = 9, .has_wmma = true, .has_blas = false },
-    }) |device| {
-        try std.testing.expectEqual(Policy{}, defaults.resolve(device, .encoder, 1, 2048));
-        try std.testing.expect(!defaults.globalPlansEnabled(device));
-    }
+    try std.testing.expectEqual(Policy{}, defaults.explicit());
+    const manual = automatic(true, .{ .packed_projections = true, .global_gemm = false });
+    try std.testing.expectEqual(Policy{ .packed_projections = true }, manual.explicit());
 }
 
 test "embeddinggemma2 CUDA arithmetic automatic defaults honor explicit enables and disables" {
     try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(Policy{}, automatic(false, .{}));
     const no_global = automatic(true, .{ .global_gemm = false });
-    const resolved = no_global.resolve(qualified_l4, .encoder, 1, 8192);
-    try std.testing.expect(!resolved.global_gemm and resolved.extended_flash and resolved.packed_projections and resolved.graph_replay and resolved.fused_backbone);
-    try std.testing.expect(!no_global.globalPlansEnabled(qualified_l4));
+    try std.testing.expect(!no_global.global_gemm and no_global.explicit().automatic_bits == 0);
     const manual = automatic(false, .{ .packed_projections = true, .global_gemm = false });
-    try std.testing.expectEqual(Policy{ .packed_projections = true }, manual.resolve(qualified_l4, .encoder, 4, 16384));
+    try std.testing.expectEqual(Policy{ .packed_projections = true }, manual.explicit());
     const disabled = automatic(true, .{ .extended_flash = false, .global_gemm = false, .packed_projections = false, .graph_replay = false, .fused_backbone = false });
     try std.testing.expectEqual(Policy{}, disabled);
 }

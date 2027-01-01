@@ -2075,6 +2075,38 @@ pub const EmbeddingHeadParams = extern struct {
     }
 };
 
+/// `ComputeBackend.embeddingCompactAttention`.
+pub const EmbeddingAttentionParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    heads: u32,
+    kv_heads: u32,
+    dim: u32,
+    /// Positions repeat every `sequence` rows when no positions are given.
+    sequence: u32,
+    eps: f32,
+    theta: f32,
+    score_scale: f32,
+};
+
+/// `ComputeBackend.embeddingFeedForwardBlock`.
+pub const EmbeddingFeedForwardParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    intermediate: u32,
+    eps: f32,
+};
+
+/// `ComputeBackend.embeddingPerLayerInput`.
+pub const EmbeddingPerLayerParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    width: u32,
+    eps: f32,
+    /// Applied to the projected embeddings before the norm.
+    scale: f32,
+};
+
 pub const VisionNormRopeParams = extern struct {
     rows: u32,
     hidden: u32,
@@ -4366,6 +4398,28 @@ pub const ComputeBackend = struct {
         /// Optional bounded projection/GELU pipeline; avoids full packed FFN output.
         embeddingStreamedFFN: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT = null,
         embeddingGatedFFN: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT = null,
+        /// One compact encoder layer's self-attention from its input rows:
+        /// the layer's input norm, the packed Q/K/V projection, per-head RMS norm and rotary
+        /// (query and key weighted, value unweighted), grouped attention over
+        /// each row's device key range (`metadata`, the ranges of
+        /// `SegmentAttentionGrouped`) and the output projection, with two-byte
+        /// rows between them. `positions` holds one i32 position per row, or
+        /// is null for row `r` at `r % sequence`. F32 rows in and out; null
+        /// where the backend has no such route.
+        embeddingCompactAttention: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, positions: ?CT, metadata: CT, params: EmbeddingAttentionParams) anyerror!?CT = null,
+        /// A layer's per-layer input block: `project(gelu(gate(hidden)) *
+        /// norm(scale * slice(embeddings)))`, where `slice` is the layer's
+        /// rows of the per-layer model projection and `norm` the per-layer
+        /// projection norm. F32 rows in and out, the gated product in BF16;
+        /// null where the backend has no such route.
+        /// A compact encoder layer's feed-forward half from its input rows
+        /// and its attention output: `r = input + norm(attention)` (the
+        /// post-attention norm), then `r + norm(down(gelu(gate(n)) * up(n)))`
+        /// with `n` the pre-feed-forward norm of `r` (the post-feed-forward
+        /// norm outside). F32 rows in and out; null where the backend has no
+        /// such route.
+        embeddingFeedForwardBlock: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, attention: CT, params: EmbeddingFeedForwardParams) anyerror!?CT = null,
+        embeddingPerLayerInput: ?*const fn (ctx: *anyopaque, layer: usize, hidden: CT, embeddings: CT, params: EmbeddingPerLayerParams) anyerror!?CT = null,
         packedGeluMultiply: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT = null,
         activationMultiply: ?*const fn (ctx: *anyopaque, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
 

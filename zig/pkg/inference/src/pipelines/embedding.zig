@@ -1915,7 +1915,7 @@ pub const EmbeddingPipeline = struct {
         };
         if (self.execution_control) |control| try control.check();
 
-        if (self.residentTextEncoderEnabled() and (self.session.backend() == .metal or self.session.backend() == .native) and self.config.normalize and self.config.pooling == .mean and self.text_projection == null) {
+        if (self.residentTextEncoderEnabled() and (self.session.backend() == .metal or self.session.backend() == .native or self.session.backend() == .cuda) and self.config.normalize and self.config.pooling == .mean and self.text_projection == null) {
             if (session_factory.getEmbeddingGemma2Config(self.session)) |cfg| {
                 const dimensions = self.config.embedding_gemma2_dimensions;
                 if (!@import("../architectures/embedding_gemma2.zig").validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
@@ -1975,7 +1975,11 @@ pub const EmbeddingPipeline = struct {
                 const mask = try alloc.alloc(i64, all_mask.len);
                 defer alloc.free(mask);
                 for (mask, all_mask) |*dest, source| dest.* = source;
-                const embeddings = if (@import("../architectures/embedding_gemma2.zig").compactRowsEnabled(managed.backend.kind() == .metal) or batch * effective_len <= 8192)
+                var active_rows: usize = 0;
+                for (mask) |value| active_rows += @intFromBool(value != 0);
+                // A cohort runs as one forward up to the model's 8,192 rows
+                // (active rows when compact); larger ones run per item.
+                const embeddings = if ((@import("../architectures/embedding_gemma2.zig").compactRowsOn(&managed.backend) and active_rows <= 8192 and batch <= 64) or batch * effective_len <= 8192)
                     try @import("embedding_gemma2.zig").preparedTextsPlanned(&managed.backend, alloc, cfg, ids_i64, mask, batch, effective_len, dimensions, try session_factory.getEmbeddingGemma2PlanCache(self.session))
                 else blk: {
                     const vectors = try alloc.alloc([]f32, batch);
