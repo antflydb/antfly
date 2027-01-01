@@ -3004,7 +3004,6 @@ def _tenant_worker(
     *,
     replication=False,
     password=None,
-    metadata_index=0,
     username="tenant-worker",
 ):
     password = password or secrets.token_urlsafe(24)
@@ -7386,54 +7385,127 @@ def _check_large_tenant_restore(cluster, archive, properties):
             source_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         source.assert_processes_alive()
     with cluster() as target:
-        bases = _install_document_cluster(
-            target, 2, documents=True, delivery=True, recovery=True
+        _check_large_tenant_target(target, run)
+
+
+def _check_large_tenant_target(target, run):
+    # The tenant account is local to one data listener. Its port and account
+    # store survive restarts. Metadata elections only affect the quorum check.
+    assert target.tenant_data_gateway
+    base = _install_document_cluster(
+        target, 2, documents=True, delivery=True, recovery=True
+    )[0]
+    gateway = target.data_node_ids[0]
+    assert target.metadata_stable_leader_id(timeout_s=45) is not None
+    password = secrets.token_urlsafe(24)
+    grant, sql, _ = _tenant_worker(
+        target,
+        base,
+        ["tenant_restore"],
+        password=password,
+        replication=True,
+    )
+    grant(restore_rows=True, export_rows=True)
+    sql("SELECT label FROM tenant_docs", expected=403)
+
+    def ready():
+        # Registration alone does not confirm this table has a leader
+        # and three healthy voters in every metadata replica's view.
+        return target.fully_replicated_topology("tenant_restore", shard_count=1)
+
+    installed = wait_until(ready, timeout_s=90)
+    assert installed and installed[0] == target.table_ids["tenant_restore"]
+
+    def current_endpoint():
+        assert target.metadata_stable_leader_id(timeout_s=45) is not None
+        assert wait_until(ready, timeout_s=90) == installed
+        assert target.data_node_ids[0] == gateway and target.data_api_urls[0] == base
+        return base
+
+    try:
+        run("large-interrupt", current_endpoint(), password)
+        for index in range(3):
+            _stop(target, False, index)
+            target.restart_crashed_node(metadata=False, index=index)
+            assert wait_until(target.all_data_nodes_registered, timeout_s=60)
+            run("large-checkpoint", current_endpoint(), password, voter=index + 1)
+        run("large-resume", current_endpoint(), password)
+        run("large-verify", current_endpoint(), password)
+    finally:
+        counts = _restore_diagnostics(
+            _restore_log_lines([*target.metadata_log_paths, *target.data_log_paths])
         )
-        leader = target.metadata_stable_leader_id(timeout_s=45)
-        assert leader is not None
-        base = bases[leader - 1]
-        password = secrets.token_urlsafe(24)
-        grant, sql, _ = _tenant_worker(
-            target,
-            base,
-            ["tenant_restore"],
-            password=password,
-            replication=True,
-            metadata_index=leader - 1,
-        )
-        grant(restore_rows=True, export_rows=True)
-        sql("SELECT label FROM tenant_docs", expected=403)
+        for (phase, error), count in sorted(counts.items()):
+            print("tenant restore", phase, error, count, flush=True)
+    target.assert_processes_alive()
 
-        def ready():
-            # Registration alone does not confirm this table has a leader
-            # and three healthy voters in every metadata replica's view.
-            return target.fully_replicated_topology("tenant_restore", shard_count=1)
 
-        installed = wait_until(ready, timeout_s=90)
-        assert installed and installed[0] == target.table_ids["tenant_restore"]
+@pytest.mark.parametrize(
+    "case", ["election", "no-leader", "topology", "gateway", "url"]
+)
+def test_large_tenant_restore_keeps_enrolled_gateway_across_metadata_election(
+    monkeypatch, case
+):
+    from unittest.mock import Mock, call
 
-        def current_endpoint():
-            current = target.metadata_stable_leader_id(timeout_s=45)
-            assert current is not None
-            assert wait_until(ready, timeout_s=90) == installed
-            return bases[current - 1]
+    target = Mock(
+        tenant_data_gateway=True,
+        assert_processes_alive=Mock(),
+        data_node_ids=[4, 5, 6],
+        data_api_urls=["first", "second", "third"],
+        metadata_log_paths=[],
+        data_log_paths=[],
+        table_ids={"tenant_restore": 23},
+    )
+    target.metadata_stable_leader_id.side_effect = [2, 3, 1, 2, 3, 1, 2]
+    target.fully_replicated_topology.return_value = (23, (91,))
+    target.all_data_nodes_registered.return_value = True
+    worker = Mock(return_value=(Mock(), Mock(), Mock()))
+    monkeypatch.setitem(globals(), "_tenant_worker", worker)
+    monkeypatch.setitem(
+        globals(), "_install_document_cluster", Mock(return_value=target.data_api_urls)
+    )
+    stop = Mock()
+    monkeypatch.setitem(globals(), "_stop", stop)
 
-        try:
-            run("large-interrupt", current_endpoint(), password)
-            for index in range(3):
-                _stop(target, False, index)
-                target.restart_crashed_node(metadata=False, index=index)
-                assert wait_until(target.all_data_nodes_registered, timeout_s=60)
-                run("large-checkpoint", current_endpoint(), password, voter=index + 1)
-            run("large-resume", current_endpoint(), password)
-            run("large-verify", current_endpoint(), password)
-        finally:
-            counts = _restore_diagnostics(
-                _restore_log_lines([*target.metadata_log_paths, *target.data_log_paths])
-            )
-            for (phase, error), count in sorted(counts.items()):
-                print("tenant restore", phase, error, count, flush=True)
-        target.assert_processes_alive()
+    def restart(*, metadata, index):
+        if index != 0:
+            return
+        if case == "no-leader":
+            target.metadata_stable_leader_id.side_effect = [None]
+        elif case == "topology":
+            target.fully_replicated_topology.return_value = (23, (92,))
+        elif case == "gateway":
+            target.data_node_ids[0] = 7
+        elif case == "url":
+            target.data_api_urls[0] = "different"
+
+    target.restart_crashed_node.side_effect = restart
+    run = Mock()
+    if case != "election":
+        with pytest.raises(AssertionError):
+            _check_large_tenant_target(target, run)
+        run.assert_called_once()
+        assert run.call_args.args[:2] == ("large-interrupt", "first")
+        return
+    _check_large_tenant_target(target, run)
+    worker.assert_called_once()
+    assert worker.call_args.args[:2] == (target, "first")
+    password = worker.call_args.kwargs["password"]
+    assert run.call_args_list == [
+        call("large-interrupt", "first", password),
+        *(call("large-checkpoint", "first", password, voter=i + 1) for i in range(3)),
+        call("large-resume", "first", password),
+        call("large-verify", "first", password),
+    ]
+    assert stop.call_args_list == [call(target, False, i) for i in range(3)]
+    assert target.restart_crashed_node.call_args_list == [
+        call(metadata=False, index=i) for i in range(3)
+    ]
+    assert target.all_data_nodes_registered.call_count == 3
+    assert target.metadata_stable_leader_id.call_count == 7
+    assert target.fully_replicated_topology.call_count == 7
+    target.assert_processes_alive.assert_called_once()
 
 
 @_requires_tenant_probe

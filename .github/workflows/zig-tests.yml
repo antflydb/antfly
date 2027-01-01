@@ -1114,6 +1114,10 @@ jobs:
             test_managed_raft_upgrade.py::test_recorder_preserves_peer_receipts_and_owns_framing
             test_sql_boot_enrollment.py::test_enrollment_snapshot_retries_only_proven_authority_loss
             test_sql_boot_enrollment.py::test_private_fk_publication_waits_for_replacement_boot
+            test_tenant_failover.py::test_tenant_sdk_admission_requires_single_pinned_result
+            test_tenant_failover.py::test_tenant_restore_progress_redaction
+            test_tenant_failover.py::test_tenant_restore_page_reconciles_original_session
+            test_tenant_failover.py::test_large_tenant_restore_keeps_enrolled_gateway_across_metadata_election
             test_managed_enrollment.py::test_managed_point_receipt_reconciles_only_the_original_operation
             test_managed_enrollment.py::test_managed_document_get_preserves_the_first_access_decision
             test_managed_enrollment.py::test_managed_document_batch_never_retries_an_ambiguous_reply
