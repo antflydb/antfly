@@ -112,6 +112,7 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort reserves one unambiguous text source beside a sparse list"
         "storage.db snapshot admission binds dense members and aggregation inputs to source grants"
         "storage.db snapshot admission binds named passage highlights and ancestors to one granted cut"
+        "storage.db snapshot admission highlights only a pinned scalar member behind a partial projection"
         "storage.db snapshot admission binds primary graph membership before ordered paging"
         "storage.db snapshot admission binds sparse document embeddings to one producer and projection"
         "storage.db snapshot admission filters a named context ranking on the same primary cut"

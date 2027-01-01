@@ -70230,6 +70230,29 @@ pub const DB = struct {
             };
         }
 
+        // A public artifact ID may also name a different document. Resolve a
+        // named hit only through its typed identity on the pinned primary.
+        fn highlightKey(self: *const TextStatement, scratch: Allocator, hit: *const types.SearchHit) ![]const u8 {
+            if (hit.source_table != null) return error.UnsupportedQueryRequest;
+            const ref = hit.artifact_ref orelse {
+                if (self.member_source != null or internal_keys.isInternalUserKey(hit.id)) return error.UnsupportedQueryRequest;
+                return hit.id;
+            };
+            if (!self.mixed_members) return error.UnsupportedQueryRequest;
+            if (self.member_source) |source| {
+                if (!std.mem.eql(u8, source.name, ref.name)) return error.InvalidChunkArtifact;
+                if (source.kind == .scalar) {
+                    if (ref.kind != .asset or ref.unit_id != null) return error.UnsupportedQueryRequest;
+                    const id = try artifact_ids.artifactPublicIdAlloc(scratch, ref);
+                    defer scratch.free(id);
+                    if (!std.mem.eql(u8, id, hit.id)) return error.UnsupportedQueryRequest;
+                    return artifact_ids.internalKeyForArtifactRefAlloc(scratch, ref);
+                }
+            }
+            if (!self.passages or ref.kind != .chunk) return error.UnsupportedQueryRequest;
+            return artifact_ids.internalKeyForArtifactRefAlloc(scratch, ref);
+        }
+
         fn highlight(self: *TextStatement, request: types.SearchRequest, term: types.TextQuery, result: *types.SearchResult) !void {
             try db_query_search.checkSearchRequestDeadline(request);
             const a = result.alloc;
@@ -70255,20 +70278,7 @@ pub const DB = struct {
                     const hits = remaining[0..@min(keys.len, remaining.len)];
                     var members = std.heap.ArenaAllocator.init(platform.allocator.reclaimingScratch(a));
                     defer members.deinit();
-                    for (hits, 0..) |hit, i| {
-                        if (hit.source_table != null) return error.UnsupportedQueryRequest;
-                        if (hit.artifact_ref) |ref| {
-                            // A public artifact ID may also name a different
-                            // document. Resolve only this typed passage in
-                            // the same primary transaction as the posting.
-                            if (!self.mixed_members or !self.passages or ref.kind != .chunk) return error.UnsupportedQueryRequest;
-                            if (self.member_source) |source| if (!std.mem.eql(u8, source.name, ref.name)) return error.InvalidChunkArtifact;
-                            keys[i] = try artifact_ids.internalKeyForArtifactRefAlloc(members.allocator(), ref);
-                        } else {
-                            if (internal_keys.isInternalUserKey(hit.id)) return error.UnsupportedQueryRequest;
-                            keys[i] = hit.id;
-                        }
-                    }
+                    for (hits, 0..) |*hit, i| keys[i] = try self.highlightKey(members.allocator(), hit);
                     const rows = try loadStoredSearchDocumentsManyAt(self.db, a, keys[0..hits.len], &request, null, .{ .txn = &self.txn, .schema = self.schema });
                     defer freeOptionalOwnedBytes(a, rows);
                     try db_query_search.attachPreparedHighlights(a, &prepared, hits, rows);
@@ -73855,11 +73865,18 @@ pub const DB = struct {
             } else if (req.primary_text_index_name) |primary| {
                 if (!std.mem.eql(u8, name, primary)) return error.UnsupportedQueryRequest;
             }
-            // A partial passage projection can highlight its full body via
-            // the typed member key. Opaque values still need full hydration.
-            if (req.highlight != null and (!req.include_stored or
-                (if (kind == .chunk) !fenced or req.return_mode != .member else kind != .scalar or !req.include_all_fields)))
-                return error.UnsupportedQueryRequest;
+            if (req.highlight) |options| {
+                if (!req.include_stored or !fenced or req.return_mode != .member or kind == .extraction)
+                    return error.UnsupportedQueryRequest;
+                // The private scalar read is scoped to the field selected by
+                // this index. With no explicit fields the matcher derives that
+                // same field from highlightBinding.
+                if (kind == .scalar and !req.include_all_fields) {
+                    const source_field = ranked.source_selected_fields[0].?;
+                    for (options.fields) |field| if (!std.mem.eql(u8, source_field, field))
+                        return error.UnsupportedQueryRequest;
+                }
+            }
             var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .mixed);
             errdefer statement.release();
             if (!try statement.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
@@ -216032,6 +216049,80 @@ test "storage.db snapshot admission masks deleted parents before grouped passage
     try t.expectError(error.Forbidden, pin.validateDelivery(a));
     try t.expectError(error.Forbidden, excluded.validateDelivery(a));
     try t.expectError(error.Forbidden, Capture.open(&db, req));
+}
+
+test "storage.db snapshot admission highlights only a pinned scalar member behind a partial projection" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = try TestDirectory.init("scalar-highlight-grants");
+    defer tmp.cleanup();
+    var fake = TestAssetProducer{ .extractor_output =
+        \\{"statement":"classified comet","omitted":"secret comet"}
+    };
+    var db = try DB.open(a, tmp.path(), .{
+        .enrichment = .{ .owner_id = "worker", .asset_producer = fake.producer() },
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "brief", .kind = .asset, .field = "body", .content_type = "application/json", .producer_json =
+        \\{"type":"extractor","config":{"provider":"mock"}}
+    });
+    try db.addIndex(.{ .name = "brief_search", .kind = .full_text, .config_json =
+        \\{"sources":[{"artifact":"brief","field":"statement"}]}
+    });
+    try db.batch(.{ .writes = &.{.{ .key = "origin", .value =
+        \\{"body":"seed"}
+    }}, .sync_level = .enrichments });
+    try db.runUntilIdle();
+    try TestAudiencePublication.record(&db, "brief", "t:1");
+    const req = types.SearchRequest{
+        .index_name = "brief_search",
+        .full_text = .{ .match = .{ .field = "statement", .text = "comet" } },
+        .fields = &.{"body"},
+        .include_all_fields = false,
+        .include_stored = true,
+        .highlight = .{ .fields = &.{"statement"} },
+        .return_mode = .member,
+        .limit = 1,
+        .recorded_context_audience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{"t:1"} },
+    };
+    var pin = blk: {
+        var fence = (try db.tryRankedStatementReadFence()) orelse return error.MissingStatementFence;
+        defer fence.release();
+        var denied = req;
+        denied.highlight = .{ .fields = &.{ "statement", "omitted" } };
+        try t.expectError(error.UnsupportedQueryRequest, db.captureRankedStatementAtFence(a, denied, &fence));
+        break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+    };
+    defer pin.deinit();
+
+    // Replacing the producer output must not change an already pinned snippet.
+    fake.extractor_output =
+        \\{"statement":"replacement comet"}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "origin", .value =
+        \\{"body":"changed"}
+    }}, .sync_level = .enrichments });
+    try db.runUntilIdle();
+    const stats = try pin.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var page = try pin.searchShard(a, &.{stats});
+    defer page.result.deinit();
+    try t.expectEqual(1, page.result.hits.len);
+    const hit = page.result.hits[0];
+    try t.expectEqualStrings("origin", hit.artifact_ref.?.document_id);
+    try t.expectEqualStrings("brief", hit.artifact_ref.?.name);
+    try t.expectEqual(1, hit.highlights.len);
+    try t.expectEqualStrings("statement", hit.highlights[0].field);
+    try t.expectEqual(1, hit.highlights[0].fragments.len);
+    try t.expectEqualStrings("classified comet", hit.highlights[0].fragments[0].text);
+    try t.expect(std.mem.indexOf(u8, hit.stored_data orelse "", "comet") == null);
+    var invalid = hit;
+    invalid.artifact_ref = null;
+    try t.expectError(error.UnsupportedQueryRequest, pin.reader.highlightKey(a, &invalid));
+    try pin.validateDelivery(a);
+    try TestAudiencePublication.record(&db, "brief", "t:2");
+    try t.expectError(error.Forbidden, pin.validateDelivery(a));
 }
 
 test "storage.db snapshot admission binds named passage highlights and ancestors to one granted cut" {
