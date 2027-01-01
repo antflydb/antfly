@@ -139,11 +139,6 @@ def antfly(cli, model_dir, backend, dtype, paths, join_seconds=None):
             backend,
             "--precision",
             dtype,
-            *(
-                ["--max-chunk-seconds", str(join_seconds)]
-                if (join_seconds or 0) > 60
-                else []
-            ),
             paths[0],
             *paths,
         ],

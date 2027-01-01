@@ -18,9 +18,13 @@ const std = @import("std");
 // Version command identity independently of measured kernel evidence. Historical
 // receipts retain their original invocation; newly emitted receipts require a
 // supported command. Arguments are compared exactly, preserving promotion gates.
+// bench-cuda is a development command: it lives only in antfly-inference-dev.
 pub const Version = enum { legacy, current };
-pub const current_prefix = "antfly inference bench-cuda";
+pub const current_prefix = "antfly-inference-dev bench-cuda";
 pub const development_prefix = "zig-out/bin/antfly-inference-dev bench-cuda";
+// v2 receipts recorded before bench-cuda left the shipped CLI. Recorded
+// receipts may carry it; declared commands may not.
+pub const retired_cli_prefix = "antfly inference bench-cuda";
 pub const legacy_prefix = "zig-out/bin/antfly-inference bench-cuda";
 pub const evidence_schema = "antfly.quant_kernel_benchmark_evidence.v2";
 pub const q4_evidence_schema = "antfly.quant_kernel_q4_0_benchmark_evidence.v2";
@@ -35,7 +39,7 @@ pub fn schemaVersion(schema: []const u8) ?Version {
 pub fn arguments(command: []const u8, version: Version) ?[]const u8 {
     const prefixes: []const []const u8 = switch (version) {
         .legacy => &.{legacy_prefix},
-        .current => &.{ current_prefix, development_prefix },
+        .current => &.{ current_prefix, development_prefix, retired_cli_prefix },
     };
     for (prefixes) |prefix| {
         if (std.mem.startsWith(u8, command, prefix) and command.len > prefix.len and command[prefix.len] == ' ')
@@ -44,9 +48,17 @@ pub fn arguments(command: []const u8, version: Version) ?[]const u8 {
     return null;
 }
 
+/// Arguments of a command declared now (a catalog entry or a newly emitted
+/// receipt): only the development CLI invocation is accepted.
+pub fn declaredArguments(command: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, command, current_prefix) and command.len > current_prefix.len and command[current_prefix.len] == ' ')
+        return command[current_prefix.len..];
+    return null;
+}
+
 pub fn matches(recorded: []const u8, version: Version, expected: []const u8) bool {
     const actual_args = arguments(recorded, version) orelse return false;
-    const expected_args = arguments(expected, .current) orelse return false;
+    const expected_args = declaredArguments(expected) orelse return false;
     return std.mem.eql(u8, actual_args, expected_args);
 }
 
@@ -54,6 +66,10 @@ test "CUDA evidence command versions fence retired binaries and retain exact arg
     const tail = " --warmup-iters 5 --measure-iters 50";
     const current = current_prefix ++ tail;
     try std.testing.expect(matches(development_prefix ++ tail, .current, current));
+    try std.testing.expect(matches(retired_cli_prefix ++ tail, .current, current));
+    try std.testing.expect(!matches(current, .current, retired_cli_prefix ++ tail));
+    try std.testing.expect(declaredArguments(retired_cli_prefix ++ tail) == null);
+    try std.testing.expect(declaredArguments(development_prefix ++ tail) == null);
     try std.testing.expect(matches(legacy_prefix ++ tail, .legacy, current));
     try std.testing.expect(!matches(legacy_prefix ++ tail, .current, current));
     try std.testing.expect(!matches(current, .legacy, current));

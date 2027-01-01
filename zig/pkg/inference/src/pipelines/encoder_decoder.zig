@@ -29,6 +29,7 @@
 const stage_runtime = @import("../execution/encoder_decoder_runtime.zig");
 const decoder_stage = @import("../execution/decoder_stage.zig");
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const c_file = @import("../util/c_file.zig");
 const InferenceExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
@@ -775,7 +776,7 @@ test "encoder decoder task shares actual resident and host route owner without c
                     try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, result.text_ids);
                 }
             };
-            try std.testing.checkAllAllocationFailures(a, Case.run, .{ &task, @as(*stage_runtime.EncoderOutputs, &encoded) });
+            try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ &task, @as(*stage_runtime.EncoderOutputs, &encoded) });
         }
     }
 }

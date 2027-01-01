@@ -963,16 +963,12 @@ export function Gliner2TrainingClient({ permalinkBase }: { permalinkBase?: strin
           <Scene id="rank1" graphic={<Rank1FusedFigure step={0} />}>
             <p>
               When the adapter has rank 1, the Metal backward pass takes a shortcut that is on by
-              default: two fused GPU calls instead of the general three. An environment variable
-              turns it off if it ever needs to come off. Defaults: rank 16, alpha 32, dropout 0,
-              targets spanning the encoder plus span_rep, classifier, count_embed and count_pred.
+              default: two fused GPU calls instead of the general three. Defaults: rank 16, alpha
+              32, dropout 0, targets spanning the encoder plus span_rep, classifier, count_embed and
+              count_pred.
             </p>
             <p>
-              <CodeLink link={L("gliner2-ft-rank1-gate")} />{" "}
-              <EnvFlagChip
-                name="ANTFLY_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"
-                defaultOn={false}
-              />
+              <CodeLink link={L("gliner2-ft-rank1-gate")} />
             </p>
           </Scene>
           <Scene id="tensors" graphic={<Rank1FusedFigure step={1} />}>

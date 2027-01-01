@@ -76,7 +76,7 @@ def main():
                     rows * dim,
                 )
                 gpu.launch(
-                    "lighton_vision_norm_bf16",
+                    "antfly_layer_norm_tree256_f32_bf16",
                     (rows, 1),
                     256,
                     *map(pointer, (actual, x, gamma, beta)),
@@ -131,7 +131,7 @@ def main():
                     rows * wide,
                 )
                 gpu.launch(
-                    "lighton_vision_bias_gelu_bf16",
+                    "antfly_bias_gelu_tanh_f32_bf16",
                     ((rows * wide + 255) // 256, 1),
                     256,
                     *map(pointer, (fused, projected, bias)),
@@ -174,7 +174,7 @@ def main():
                     0,
                 )
                 gpu.launch(
-                    "lighton_vision_bias_residual_f32",
+                    "antfly_bias_residual_f32",
                     ((rows * dim + 255) // 256, 1),
                     256,
                     *map(pointer, (destination, destination, out_bias, residual)),

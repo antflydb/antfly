@@ -177,12 +177,6 @@ pub const DeviceStepRequest = struct {
 };
 pub const DeviceStepResult = union(enum) { token: DeviceTokenOutcome, logits: []f32, declined };
 
-pub fn deviceTokenHandoffEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GREEDY_DEVICE_TOKEN_HANDOFF", true);
-}
-pub fn gatedTokenTensorEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GATED_TOKEN_TENSOR_DECODE", false);
-}
 pub fn metalDirectTailDefault() bool {
     return true;
 }
@@ -410,9 +404,6 @@ pub const Runtime = struct {
     }
 
     context: graph_mod.execution.Context,
-    /// Explicitly owned by the whole-model caller, prepared cold from the
-    /// original forward trace. No Session allocator implies this capability.
-    native_program: ?*@import("native_decoder_program.zig").Program = null,
     graph_cache: ?*graph_mod.cache.GraphCache = null,
     io: ?std.Io = null,
     replay_fallbacks: ?*u64 = null,
@@ -430,7 +421,6 @@ pub const Runtime = struct {
     pub fn deviceRoute(self: *const Runtime, state: *NativeDecodeState, request: DeviceRouteRequest) DeviceRoute {
         const kind = self.context.cb.kind();
         // Preserve the seed route's existing opt-out-before-probe behavior.
-        if (request.mode == .seed and !deviceTokenHandoffEnabled()) return .handoff_disabled;
         if (if (request.mode == .scalar) kind != .cuda and kind != .metal else kind != .cuda) return .backend_not_device;
         if (self.graph_cache != null or self.context.compiled_partition_backend != null) return .graph_blocked;
         var decode = BorrowedDecodeStateRuntime.init(state);
@@ -438,7 +428,6 @@ pub const Runtime = struct {
         if (decode.kvView() == null) return .kv_missing;
         if (request.mode != .scalar and !request.pure_greedy) return .non_greedy;
         if (request.grammar_active) return .grammar_blocked;
-        if (request.mode == .tensor and !deviceTokenHandoffEnabled()) return .handoff_disabled;
         return .eligible;
     }
 
@@ -507,14 +496,8 @@ pub const Runtime = struct {
             }
         }
         if (request.input_token_tensor) |tensor| {
-            if (deviceTokenHandoffEnabled()) {
+            {
                 events.handoff_attempts += 1;
-                if (gatedTokenTensorEnabled() and (kind != .cuda or !gpt_arch.cudaDecodeGraphReplayPrefersGraph(self.context.cb))) {
-                    if (try decoder_gated_runtime.forwardGreedyTokenFromTokenTensor(cb, allocator, model, model.num_hidden_layers, request.token_ids[request.sequence_length - 1], tensor, request.sequence_length, &decode)) |result| {
-                        events.handoff_hits += 1;
-                        return .{ .token = .{ .token = result.token_id, .token_tensor = result.token_tensor } };
-                    }
-                }
                 if (try gpt_arch.forwardGreedyLastTokenFromTokenTensor(cb, allocator, model, tensor, 1, request.sequence_length, &decode)) |result| {
                     events.handoff_hits += 1;
                     return .{ .token = .{ .token = result.token_id, .token_tensor = result.token_tensor } };
@@ -539,12 +522,6 @@ pub const Runtime = struct {
         try self.context.bindDecoderCleanup(&decode);
         events.handoff_attempts += 1;
         const prefer_graph = gpt_arch.cudaDecodeGraphReplayPrefersGraph(cb);
-        if (gatedTokenTensorEnabled() and !prefer_graph) {
-            if (try decoder_gated_runtime.forwardGreedyTokenTensorOnlyFromTokenTensor(cb, self.context.allocator, model, model.num_hidden_layers, 0, input, sequence_length, &decode)) |token| {
-                events.handoff_hits += 1;
-                return token;
-            }
-        }
         if (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(cb, self.context.allocator, model, input, 1, sequence_length, &decode, if (prefer_graph) resolved_input_owner else null)) |token| {
             events.handoff_hits += 1;
             return token;
@@ -648,14 +625,6 @@ pub const Runtime = struct {
         const weight = try self.context.graphWeight("lm_head.weight");
         if (trace) |capture| capture.weight_us = @divTrunc(profileElapsedNs(true, self.io, capture.started_at), std.time.ns_per_us);
         return .{ .backend = self.context.cb, .input = input, .owns_input = owns_input, .weight = weight };
-    }
-
-    /// Prefer the same prepared quantized head used by decode frames; preserve
-    /// a precomputed tail and leave a clean decline available to the caller.
-    pub fn prepareHeadChoices(self: *Runtime, head: *const HeadRows, rows: usize, suppress: []const i32, prepared: *?[]u32) !void {
-        if (prepared.* == null and self.context.cb.kind() == .metal) {
-            prepared.* = try @import("invocation_observation.zig").callContextOperation(&self.context, .decode_step, decoder_gated_runtime.forwardPreparedLmHeadArgmaxRows, .{ self.context.cb, self.context.gpt_config.*, self.context.gpt_config.*.num_hidden_layers, head.input, rows, suppress, self.context.allocator });
-        }
     }
 
     /// Transfer a ready tail exactly once, otherwise invoke the unchanged
@@ -1088,12 +1057,8 @@ pub const Runtime = struct {
         };
     }
 
-    /// Select the prepared hidden/head tail only when the real physical query
-    /// covers exactly the requested projection rows. Historical full-history
-    /// recomputation retains its original generic hidden producer.
-    pub fn forwardPredictorHidden(self: *Runtime, window: *const PredictorVerificationWindow, history: []const i64, source: HiddenSource, suppress: []const i32) !ForwardHiddenDevice {
+    pub fn forwardPredictorHidden(self: *Runtime, window: *const PredictorVerificationWindow, history: []const i64, source: HiddenSource) !ForwardHiddenDevice {
         const input = history[window.input_start..window.sequence_length];
-        if (window.query_rows == window.forward_rows) return self.forwardTargetHiddenDevicePreparedArgmax(input, 1, window.sequence_length, &window.context, source, "gpt.mtp_verify_final_hidden", suppress);
         return self.forwardTargetHiddenDevice(input, 1, window.sequence_length, &window.context, source, "gpt.mtp_verify_final_hidden");
     }
 
@@ -1108,24 +1073,156 @@ pub const Runtime = struct {
         return .{ .allocator = self.context.allocator, .values = try self.forwardAllLogits(input, 1, sequence_length, &decode), .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size };
     }
 
-    /// Reserve and forward the true target verification window. Failed physical
-    /// execution restores both target and draft reservations in the original order;
-    /// successful acceptance and prefix rollback remain task decisions.
-    pub fn speculativeVerificationLogits(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState, draft_runtime: *const Runtime, draft_state: *NativeDecodeState) !SpeculativeLogits {
-        if (state == draft_state or draft_count > draft_state.total_tokens) return error.InvalidSpeculativeState;
+    pub const Verification = union(enum) {
+        logits: SpeculativeLogits,
+        choices: []u32,
+    };
+
+    pub fn speculativeVerificationLogits(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState) !SpeculativeLogits {
+        return (try self.verifyTarget(history, sequence_length, draft_count, state, false)).logits;
+    }
+
+    /// Batch the projections, residuals and head in one decoder invocation.
+    /// Attention still sees a sequence of one-query causal prefixes.
+    fn verifyCausalBatch(self: *Runtime, input: []const i64, state: *NativeDecodeState) !?Verification {
+        if (comptime !@import("build_options").enable_cuda) return null;
+        const cb = self.context.cb;
+        const model = self.context.gpt_config.*;
+        const a = self.context.allocator;
+        // Appending past the anchor's page can change its split-attention
+        // partition before the anchor has even run. Keep the ordered path
+        // for this case, including an anchor in the final slot of a page.
+        const page = state.kvPageSizeTokens() orelse return error.InvalidPagedKvState;
+        if (page == 0 or state.total_tokens == 0) return error.InvalidPagedKvState;
+        if (input.len > page - (state.total_tokens - 1) % page) return null;
+        const head = try gpt_arch.getLmHeadWeight(cb, model);
+        defer cb.free(head);
+        const scope = @import("../ops/cuda/families/gemma4/compute.zig").beginPromptLookupBatch(cb, model, input.len, head) orelse return null;
+        defer scope.deinit();
+        if (self.context.execution_control) |control| try control.check();
+        var ids: [9]i32 = undefined;
+        for (input, 0..) |id, i| ids[i] = @intCast(id);
+        const tokens = (try cb.fromInt32Shape(ids[0..input.len], &.{@intCast(input.len)})) orelse return error.UnsupportedBackendOp;
+        defer cb.free(tokens);
+        const weight = try gpt_arch.getEmbeddingWeight(cb, model);
+        defer cb.free(weight);
+        const hidden = (try gpt_arch.lookupScaledTokenEmbeddingsTensor(cb, a, model, weight, tokens, input.len, model.hidden_size)) orelse return error.UnsupportedBackendOp;
+        const ple = gpt_arch.computePleVectorsFromTokenTensor(cb, a, model, tokens, hidden, input.len) catch |err| {
+            cb.free(hidden);
+            return err;
+        };
+        defer if (ple) |tensor| cb.free(tensor);
+        var physical = BorrowedDecodeStateRuntime.init(state);
+        const decode = blk: {
+            errdefer cb.free(hidden);
+            try self.appendGenerated(state, input.len - 1);
+            var context = physical.makeDecodeContext(state.total_tokens, input.len);
+            try self.context.bindDecoderCleanup(&context);
+            break :blk context;
+        };
+        const result = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, model, hidden, .{}, 1, state.total_tokens, &decode, ple);
+        defer cb.free(result.hidden);
+        if (result.total_rows != input.len) return error.InvalidModelOutput;
+        if (self.context.execution_control) |control| try control.check();
+        const choices = (try cb.linearNoBiasArgmaxRowsSuppress(result.hidden, head, input.len, model.hidden_size, model.vocab_size, model.suppressTokenIds(), a)) orelse return error.UnsupportedBackendOp;
+        errdefer a.free(choices);
+        if (choices.len != input.len) return error.InvalidModelOutput;
+        for (choices) |id| if (id >= model.vocab_size) return error.InvalidModelOutput;
+        scope.complete();
+        return .{ .choices = choices };
+    }
+
+    /// The last committed token is pending. Batch only within its page.
+    /// Otherwise reserve each input immediately before its decode step.
+    /// No choice is observed until the whole proposed suffix is submitted.
+    fn verifyDecodeRows(self: *Runtime, input: []const i64, state: *NativeDecodeState) !Verification {
+        const cb = self.context.cb;
+        const a = self.context.allocator;
+        const model = self.context.gpt_config.*;
+        if (cb.kind() == .cuda) {
+            var results: [9]ops.CT = undefined;
+            if (input.len > results.len) return error.InvalidSpeculativeState;
+            if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY", true)) {
+                if (try self.verifyCausalBatch(input, state)) |result| return result;
+            }
+            var submitted: usize = 0;
+            defer for (results[0..submitted]) |tensor| cb.free(tensor);
+            const choices = try a.alloc(u32, input.len);
+            errdefer a.free(choices);
+            for (input, 0..) |id, i| {
+                if (self.context.execution_control) |control| try control.check();
+                var token = DeviceToken{ .backend = cb };
+                defer token.clear();
+                try token.seed(@intCast(id));
+                if (i != 0) try self.appendGenerated(state, 1);
+                var events: DeviceStepEvents = .{};
+                results[i] = (try self.forwardDeviceTokenTensor(state, state.total_tokens, token.tensor orelse
+                    return error.MissingDeviceToken, 4, null, &events)) orelse return error.UnsupportedBackendOp;
+                submitted += 1;
+            }
+            try cb.readTokenIds(results[0..submitted], choices);
+            for (choices) |id| if (id >= model.vocab_size) return error.InvalidModelOutput;
+            return .{ .choices = choices };
+        }
+        if (cb.kind() != .native) return error.UnsupportedBackendOp;
+        // Preserve the one-query layer stack, then project all final hidden
+        // rows together. The head has no effect on retained KV.
+        const hidden = (try cb.allocUninitF32Shape(&.{ @intCast(input.len), @intCast(model.hidden_size) })) orelse
+            return error.UnsupportedBackendOp;
+        defer cb.free(hidden);
+        var physical = BorrowedDecodeStateRuntime.init(state);
+        for (input, 0..) |_, i| {
+            if (self.context.execution_control) |control| try control.check();
+            if (i != 0) try self.appendGenerated(state, 1);
+            var decode = physical.makeDecodeContext(state.total_tokens, 1);
+            try self.context.bindDecoderCleanup(&decode);
+            const row = try gpt_arch.forwardHiddenTensorWithCudaReplay(cb, a, model, input[i..][0..1], 1, state.total_tokens, &decode, "gpt.lookup_hidden");
+            defer cb.free(row);
+            if (!try cb.copyRows2D(a, hidden, i, row, 0, 1, model.hidden_size)) return error.UnsupportedBackendOp;
+        }
+        const head = try gpt_arch.getLmHeadWeight(cb, model);
+        defer cb.free(head);
+        const logits = try cb.linearNoBias(hidden, head, input.len, model.hidden_size, model.vocab_size);
+        defer cb.free(logits);
+        const values = try cb.toFloat32(logits, a);
+        gpt_arch.applyFinalLogitSoftcapInPlace(model, values);
+        return .{ .logits = .{ .allocator = a, .values = values, .query_rows = input.len, .vocabulary_size = model.vocab_size } };
+    }
+
+    /// Only the target owns this reservation. Model proposers independently
+    /// retire their draft suffix on failure. Token-only proposers have none.
+    pub fn verifyTarget(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState, greedy: bool) !Verification {
         const original_count = state.total_tokens;
-        const draft_start = draft_state.total_tokens - draft_count;
-        errdefer draft_runtime.abortSuffix(draft_state, draft_start) catch platform.inference_process_supervisor.restartWorker();
+        if (draft_count == 0 or draft_count > 16 or original_count == 0 or
+            try std.math.add(usize, original_count, draft_count) != sequence_length) return error.InvalidSpeculativeState;
         errdefer self.abortSuffix(state, original_count) catch platform.inference_process_supervisor.restartWorker();
         var physical = BorrowedDecodeStateRuntime.init(state);
         const query_rows: usize = if (physical.kvView() != null) try std.math.add(usize, draft_count, 1) else sequence_length;
         if (query_rows == 0 or query_rows > sequence_length or sequence_length > history.len) return error.InvalidSpeculativeState;
+        const input = history[sequence_length - query_rows .. sequence_length];
+        if (greedy) switch (@import("decoder_routes.zig").promptLookupVerification(self.context.cb.kind(), self.context.gpt_config.*)) {
+            .unavailable => return error.InvalidSpeculativeState,
+            .decode_rows => {
+                if (physical.kvView() == null) return error.InvalidSpeculativeState;
+                return @import("invocation_observation.zig").callContextOperation(&self.context, .forward, @This().verifyDecodeRows, .{ self, input, state });
+            },
+            .multi_query => {},
+        };
         try reserveSpeculativeTargetVerification(&physical, self.context.cb.kind(), self.context.gpt_config.*, query_rows, draft_count, self.cleanup());
         var decode = physical.makeDecodeContext(sequence_length, query_rows);
         try self.context.bindDecoderCleanup(&decode);
-        const input = history[sequence_length - query_rows .. sequence_length];
+        if (greedy and self.context.cb.kind() == .cuda and self.graph_cache == null and self.context.compiled_partition_backend == null) {
+            // One causal forward. A declined row reduction must reuse the
+            // resident logits, since replaying would write the suffix twice.
+            const tensor = try @import("invocation_observation.zig").callContextOperation(&self.context, .forward, gpt_arch.forwardLogitsTensor, .{ self.context.cb, self.context.allocator, self.context.gpt_config.*, input, 1, sequence_length, &decode });
+            defer self.context.cb.free(tensor);
+            if (try self.greedyLogitRows(tensor, query_rows - draft_count - 1, draft_count + 1)) |choices| return .{ .choices = choices };
+            const values = try self.context.cb.toFloat32(tensor, self.context.allocator);
+            gpt_arch.applyFinalLogitSoftcapInPlace(self.context.gpt_config.*, values);
+            return .{ .logits = .{ .allocator = self.context.allocator, .values = values, .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size } };
+        }
         const values = try self.forwardAllLogits(input, 1, sequence_length, &decode);
-        return .{ .allocator = self.context.allocator, .values = values, .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size };
+        return .{ .logits = .{ .allocator = self.context.allocator, .values = values, .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size } };
     }
 
     pub fn rejectUnsupportedDeepSeekV4GraphMode(self: *const Runtime) !void {
@@ -1193,28 +1290,6 @@ pub const Runtime = struct {
     ) ![]f32 {
         const query_seq_len = decode_context.query_sequence_len;
         try self.rejectUnsupportedDeepSeekV4GraphMode();
-        const observation = @import("runtime_observation.zig");
-        if (self.graph_cache == null) if (self.native_program) |program| {
-            if (program.supportsCall(input_ids, batch, decode_context)) {
-                const NativeCall = @import("native_decoder_program.zig").Call;
-                var selected: ?NativeCall = program.beginCall(input_ids, decode_context, null) catch |err| switch (err) {
-                    error.UnsupportedAuthoredNativeCall, error.UnsupportedAuthoredPagedAttention, error.AuthoredPagedWriteRequiresExclusiveBlock => declined: {
-                        observation.nativeProgramFallback(.begin_call_declined, err);
-                        break :declined null;
-                    },
-                    else => return err,
-                };
-                if (selected) |*call| {
-                    const current = @import("cleanup_context.zig").Context{ .boundary = self.context.cleanupEpoch(), .operation = if (self.context.cb.call_context) |invocation| invocation.cleanup.operation else null };
-                    defer call.close(current);
-                    try call.prepareInto(self.context.allocator, null, current);
-                    try call.run(self.context.cb, self.context.gpt_config.*, decode_context, current);
-                    return try call.takeOutput();
-                }
-            } else observation.nativeProgramFallback(.unsupported_call, null);
-        } else if (observation.kernelEnabled() and self.context.cb.kind() == .native) {
-            observation.nativeProgramFallback(.no_prepared_native_program, null);
-        };
         if (self.graph_cache) |cache| {
             return self.graphForward(cache, input_ids, batch, seq_len, decode_context);
         }
@@ -1224,8 +1299,7 @@ pub const Runtime = struct {
         // forward (graph-replay capable, fused kernels, paged attention).
         // This is what keeps sampled (non-greedy) decoding near greedy
         // throughput; the interpreter below runs one op at a time with heavy
-        // per-op host overhead. Escape hatch:
-        // ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS=0.
+        // per-op host overhead.
         if (self.context.cb.kind() == .cuda and cudaReplayLastLogitsEnabled()) {
             if (gpt_arch.forwardLastLogitsFromTokens(
                 self.context.cb,
@@ -1542,8 +1616,6 @@ pub const Runtime = struct {
                     .hidden = direct.final_hidden,
                     .pre_norm_hidden = null,
                     .rows = direct.rows,
-                    .prepared_tail_choices = direct.prepared_tail_choices,
-                    .choices_allocator = direct.choices_allocator,
                 };
                 return true;
             }
@@ -1623,45 +1695,6 @@ pub const Runtime = struct {
             hidden_source,
             replay_label,
             unsafeTargetReplayEnabled(),
-            null,
-        );
-    }
-
-    pub fn forwardTargetHiddenDevicePreparedArgmax(
-        self: *Runtime,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        provided_decode_context: *const gpt_arch.DecodeContext,
-        hidden_source: HiddenSource,
-        replay_label: []const u8,
-        suppress_token_ids: []const i32,
-    ) !ForwardHiddenDevice {
-        var current_decode_context = provided_decode_context.*;
-        try self.context.bindDecoderCleanup(&current_decode_context);
-        const decode_context = &current_decode_context;
-        return @import("invocation_observation.zig").callContextOperation(&self.context, .forward, @This().forwardTargetHiddenDevicePreparedArgmaxUnobserved, .{ self, input_ids, batch, seq_len, decode_context, hidden_source, replay_label, suppress_token_ids });
-    }
-
-    fn forwardTargetHiddenDevicePreparedArgmaxUnobserved(
-        self: *Runtime,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-        hidden_source: HiddenSource,
-        replay_label: []const u8,
-        suppress_token_ids: []const i32,
-    ) !ForwardHiddenDevice {
-        return self.forwardTargetHiddenDeviceReplayMode(
-            input_ids,
-            batch,
-            seq_len,
-            decode_context,
-            hidden_source,
-            replay_label,
-            unsafeTargetReplayEnabled(),
-            suppress_token_ids,
         );
     }
 
@@ -1695,7 +1728,6 @@ pub const Runtime = struct {
             hidden_source,
             "",
             false,
-            null,
         );
     }
 
@@ -1708,12 +1740,11 @@ pub const Runtime = struct {
         hidden_source: HiddenSource,
         replay_label: []const u8,
         allow_replay: bool,
-        prepared_tail_suppress_token_ids: ?[]const i32,
     ) !ForwardHiddenDevice {
         var current_decode_context = provided_decode_context.*;
         try self.context.bindDecoderCleanup(&current_decode_context);
         const decode_context = &current_decode_context;
-        return @import("invocation_observation.zig").callContextOperation(&self.context, .forward, @This().forwardTargetHiddenDeviceReplayModeUnobserved, .{ self, input_ids, batch, seq_len, decode_context, hidden_source, replay_label, allow_replay, prepared_tail_suppress_token_ids });
+        return @import("invocation_observation.zig").callContextOperation(&self.context, .forward, @This().forwardTargetHiddenDeviceReplayModeUnobserved, .{ self, input_ids, batch, seq_len, decode_context, hidden_source, replay_label, allow_replay });
     }
 
     fn forwardTargetHiddenDeviceReplayModeUnobserved(
@@ -1725,7 +1756,6 @@ pub const Runtime = struct {
         hidden_source: HiddenSource,
         replay_label: []const u8,
         allow_replay: bool,
-        prepared_tail_suppress_token_ids: ?[]const i32,
     ) !ForwardHiddenDevice {
         if (hidden_source != .final) {
             return self.forwardHiddenDevice(input_ids, batch, seq_len, decode_context);
@@ -1737,62 +1767,6 @@ pub const Runtime = struct {
         const total = batch * query_seq_len;
         const hidden_size: usize = @intCast(self.context.gpt_config.*.hidden_size);
         if (input_ids.len != total) return error.InvalidTensorShape;
-
-        if (self.context.cb.kind() == .metal) {
-            const verify_trace = hiddenRowsTraceEnabled();
-            const trace_stats_before = if (verify_trace) decoder_gated_runtime.getTimingStats() else undefined;
-            const trace_started_at = profileTimestamp(verify_trace, self.io);
-            const direct_result = if (prepared_tail_suppress_token_ids) |suppress_token_ids|
-                try decoder_gated_runtime.forwardFinalHiddenRowsPreparedArgmax(
-                    self.context.cb,
-                    allocator,
-                    self.context.gpt_config.*,
-                    self.context.gpt_config.*.num_hidden_layers,
-                    input_ids,
-                    seq_len,
-                    decode_context,
-                    suppress_token_ids,
-                )
-            else
-                try decoder_gated_runtime.forwardFinalHiddenRows(
-                    self.context.cb,
-                    allocator,
-                    self.context.gpt_config.*,
-                    self.context.gpt_config.*.num_hidden_layers,
-                    input_ids,
-                    seq_len,
-                    decode_context,
-                );
-            if (direct_result) |direct| {
-                if (verify_trace) {
-                    const wall_ns = profileElapsedNs(true, self.io, trace_started_at);
-                    const after = decoder_gated_runtime.getTimingStats();
-                    std.debug.print(
-                        "mtp-verify-trace: rows={d} wall_us={d} embed_us={d} ple_us={d} frame_begin_us={d} layer_spec_us={d} plan_us={d} execute_us={d} block_us={d} finish_us={d}\n",
-                        .{
-                            direct.rows,
-                            @divTrunc(wall_ns, std.time.ns_per_us),
-                            @as(u64, @intCast(@divTrunc(after.prefill_embed_nanos - trace_stats_before.prefill_embed_nanos, std.time.ns_per_us))),
-                            @as(u64, @intCast(@divTrunc(after.prefill_ple_prepare_nanos - trace_stats_before.prefill_ple_prepare_nanos, std.time.ns_per_us))),
-                            @as(u64, @intCast(@divTrunc(after.prefill_frame_begin_nanos - trace_stats_before.prefill_frame_begin_nanos, std.time.ns_per_us))),
-                            @as(u64, @intCast(@divTrunc(after.prefill_frame_layer_spec_nanos - trace_stats_before.prefill_frame_layer_spec_nanos, std.time.ns_per_us))),
-                            @as(u64, @intCast(@divTrunc(after.prefill_frame_plan_nanos - trace_stats_before.prefill_frame_plan_nanos, std.time.ns_per_us))),
-                            @as(u64, @intCast(@divTrunc(after.prefill_frame_execute_nanos - trace_stats_before.prefill_frame_execute_nanos, std.time.ns_per_us))),
-                            @as(u64, @intCast(@divTrunc(after.prefill_block_nanos - trace_stats_before.prefill_block_nanos, std.time.ns_per_us))),
-                            @as(u64, @intCast(@divTrunc(after.prefill_frame_finish_nanos - trace_stats_before.prefill_frame_finish_nanos, std.time.ns_per_us))),
-                        },
-                    );
-                }
-                return .{
-                    .cb = self.context.cb,
-                    .hidden = direct.final_hidden,
-                    .pre_norm_hidden = null,
-                    .rows = direct.rows,
-                    .prepared_tail_choices = direct.prepared_tail_choices,
-                    .choices_allocator = direct.choices_allocator,
-                };
-            }
-        }
 
         const embed_w = try gpt_arch.getEmbeddingWeight(self.context.cb, self.context.gpt_config.*);
         defer self.context.cb.free(embed_w);
@@ -2032,7 +2006,7 @@ pub const Runtime = struct {
 };
 
 pub fn cudaReplayLastLogitsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS", true);
+    return true;
 }
 
 pub fn metalFinalHiddenFrameOwnsResidentPrefix(retained_prefix_tokens: usize) bool {
@@ -2159,6 +2133,54 @@ pub fn isSuppressedToken(token_id: u32, token_ids: []const i32) bool {
 
 fn getenvBool(comptime name: [*:0]const u8) bool {
     return platform.env.getenvBool(name);
+}
+
+test "prompt lookup decode rows retain ordinary attention after a rejected suffix crosses pages" {
+    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const kv = @import("../runtime/root.zig").kv;
+    const Fixture = @import("decoder_test_fixture.zig").Model;
+    var model = try Fixture.init(a);
+    defer model.data.deinitOwned();
+    var compute = @import("../ops/native_compute.zig").NativeCompute.init(a, &model.data, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const config = Fixture.config();
+    var decoder = Runtime{ .context = .{ .allocator = a, .cb = &cb, .gpt_config = &config, .weight_semantics = .traced_decoder } };
+    // Supply the same inputs to two independent sequences. Keep only the
+    // first two rows of the proposal, then overwrite its rejected suffix.
+    const committed = [_]i64{ 1, 2, 8, 9, 10 };
+    const proposed = [_]i64{ 1, 2, 3, 4, 5 };
+    var reference: [committed.len][16]f32 = undefined;
+    for ([_]bool{ false, true }) |verify| {
+        var manager = kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const pool_config: kv.pool.KvPoolConfig = .{ .backend = .native, .dtype = .f16, .page_size_tokens = 2, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 4 };
+        const pool = try manager.addPool(pool_config);
+        var storage = try kv.storage_runtime.KvStorageRuntime.init(a, pool_config);
+        defer storage.deinit();
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        state.kv_storage = &storage;
+        try state.notePrefill(1);
+        if (verify) {
+            var logits = (try decoder.verifyDecodeRows(&proposed, &state)).logits;
+            defer logits.deinit();
+            try std.testing.expectEqual(proposed.len, state.total_tokens);
+            // Two rows in one pass and one row a pass take different host
+            // kernels on some targets; they agree to rounding, not to the bit.
+            for (0..2) |i| for (reference[i], logits.values[i * 16 ..][0..16]) |expected, actual|
+                try std.testing.expectApproxEqAbs(expected, actual, 1e-6);
+            try decoder.truncateTo(&state, 2);
+            try std.testing.expectEqual(@as(usize, 1), state.kvView().?.logical_block_count);
+        }
+        for (if (verify) @as(usize, 2) else 0..committed.len) |i| {
+            if (i != 0) try decoder.appendGenerated(&state, 1);
+            const step = try decoder.eagerStep(&state, .{ .token_history = committed[0 .. i + 1], .sequence_length = i + 1, .generated_tokens = i, .has_prefill_logits = false });
+            defer a.free(step.logits);
+            if (verify) try std.testing.expectEqualSlices(f32, &reference[i], step.logits) else @memcpy(&reference[i], step.logits);
+        }
+    }
 }
 
 fn populateDeviceStepWeights(store: *@import("../ops/native_compute.zig").WeightStore) !void {
@@ -2460,33 +2482,6 @@ test "physical token placement actual Native allocation faults leave no physical
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
-test "Native actual decoder without prepared Program records legacy attempt before unchanged missing weight failure" {
-    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const Native = @import("../ops/native_compute.zig");
-    var store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer store.deinitOwned();
-    var compute = Native.NativeCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const cfg = @import("native_decoder_program.zig").Testing.config();
-    const decode = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 };
-    var original_error: ?anyerror = null;
-    if (gpt_arch.forward(&cb, a, cfg, &.{2}, 1, 1, &decode)) |values| {
-        a.free(values);
-        return error.ExpectedMissingWeight;
-    } else |err| original_error = err;
-    var diagnostics = @import("diagnostics.zig").Diagnostics{};
-    const binding = @import("invocation_observation.zig").Binding{ .diagnostics = &diagnostics };
-    try std.testing.expect(binding.configure(true));
-    var runtime = Runtime{ .context = .{ .allocator = a, .cb = &cb, .gpt_config = &cfg } };
-    try std.testing.expectError(original_error.?, @import("invocation_observation.zig").call(binding, Runtime.forwardLastLogits, .{ &runtime, @as([]const i64, &.{2}), @as(usize, 1), @as(usize, 1), &decode }));
-    const report = diagnostics.snapshot().?.report.?;
-    try std.testing.expect(report.native_definition_templates == null);
-    try std.testing.expectEqual(@as(u64, 1), report.authored_native_programs.?.fallback_no_prepared_native_program);
-    try std.testing.expectEqual(@as(u8, 0), report.authored_native_programs.?.count);
-}
-
 fn checkPhysicalLogitRowSelection(backend_value: ops.ComputeBackend, _: ops.ComputeBackend) !void {
     const a = std.testing.allocator;
     const backend = &backend_value;
@@ -2560,7 +2555,6 @@ fn checkPhysicalHeadRows(backend_value: ops.ComputeBackend, _: ops.ComputeBacken
     const ready = try a.dupe(u32, &.{ 1, 3 });
     var prepared: ?[]u32 = ready;
     defer if (prepared) |ids| a.free(ids);
-    try numerical.prepareHeadChoices(&selected, 2, &.{}, &prepared);
     try std.testing.expect(prepared.?.ptr == ready.ptr);
     const taken = (try numerical.headChoices(&selected, 2, &.{}, &prepared)) orelse return error.MissingHeadChoices;
     defer a.free(taken);
@@ -2729,12 +2723,9 @@ fn checkActualPredictorWindow(cb_value: ComputeBackend, _: ComputeBackend) !void
         try std.testing.expectEqual(@as(usize, if (cached) 2 else 3), window.forward_rows);
         var original_context_owner = BorrowedDecodeStateRuntime.init(&state);
         const original_context = original_context_owner.makeDecodeContext(5, expected_rows);
-        var expected = if (expected_rows == window.forward_rows)
-            try numerical.forwardTargetHiddenDevicePreparedArgmax(history[expected_start..], 1, 5, &original_context, .final, "gpt.mtp_verify_final_hidden", &.{})
-        else
-            try numerical.forwardTargetHiddenDevice(history[expected_start..], 1, 5, &original_context, .final, "gpt.mtp_verify_final_hidden");
+        var expected = try numerical.forwardTargetHiddenDevice(history[expected_start..], 1, 5, &original_context, .final, "gpt.mtp_verify_final_hidden");
         defer expected.deinit();
-        var actual = try numerical.forwardPredictorHidden(&window, &history, .final, &.{});
+        var actual = try numerical.forwardPredictorHidden(&window, &history, .final);
         defer actual.deinit();
         const expected_values = try cb.toFloat32(expected.hidden, a);
         defer a.free(expected_values);

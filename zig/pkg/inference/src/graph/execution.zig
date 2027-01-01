@@ -46,46 +46,7 @@ pub const Weights = struct {
 /// compilation. Backend/weight adapters are explicit borrows; task publication
 /// is outside this interface. The backend owner must outlive cache bindings
 /// and resident outputs.
-/// Explicit physical Reader ownership seam. The synchronous callback retains
-/// its SAME worker step while dropping/reacquiring all actual numerical lanes.
-/// Disabled builds contain no CUDA graph type or runtime callback work.
-/// Synchronous borrowed release of the numerical caller's actual KV mutex.
-/// The Reader may invoke this only after deciding to leave execution; it must
-/// never retain this stack capability or treat it as model/quota authority.
-pub const CapturedGraphOutside = struct {
-    ptr: *anyopaque,
-    release_fn: *const fn (*anyopaque) void,
-    pub fn release(self: CapturedGraphOutside) void {
-        self.release_fn(self.ptr);
-    }
-};
-
-pub const CapturedGraphPreparation = if (build_options.enable_cuda) struct {
-    const graph = @import("../ops/cuda/bounded_decode_graph.zig");
-    ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, *const ops.ComputeBackend, graph.Descriptor, *graph.GraphPhase, CapturedGraphOutside, InferenceExecutionControl) anyerror!bool,
-} else struct {};
-
-/// Actual Reader keeps its SAME worker step while preparing this independent
-/// optional DSO working set outside all numerical owners. No payload pointer
-/// is supplied until cold funding has been adopted under the restored owner.
-pub const ExternalPrefillPreparation = if (build_options.enable_cuda) struct {
-    ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, *const ops.ComputeBackend, *@import("../ops/cuda/prefill_phase.zig").Phase, InferenceExecutionControl) anyerror!void,
-} else struct {};
-
-/// One mandatory packed CPU packet, independent of optional DSO workspace.
-/// The real Reader owns the synchronous outside-window transition; no loan
-/// or borrowed phase can confer Model/provider/step authority by itself.
-pub const PackedHostPreparation = struct {
-    ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, *const ops.ComputeBackend, usize, InferenceExecutionControl) anyerror!@import("../execution/packed_host_loan.zig").Loan,
-};
-
 pub const Context = struct {
-    before_owned_forward: ?PackedHostPreparation = null,
-    external_prefill_preparation: ?ExternalPrefillPreparation = null,
-    graph_preparation: ?CapturedGraphPreparation = null,
     allocator: std.mem.Allocator,
     cb: *const ops.ComputeBackend,
     gpt_config: *const @import("../models/gpt.zig").Config,
@@ -572,13 +533,20 @@ pub fn ensureGraphEntry(
             // including offline artifacts and native graph execution.
             tc.require_resident_outputs = true;
             tc.setRuntimeEmbeddingIds(input_ids);
-            var tc_cb = tc.backend();
+            // Only record on cache misses. Subsequent executions reuse
+            // the optimized graph for the same specialization.
+            var recording = std.heap.ArenaAllocator.init(allocator);
+            defer recording.deinit();
+            const recorder = try tc.record(recording.allocator(), key.config_hash, null);
+            defer recorder.destroy();
+            var tc_cb = recorder.backend();
             var trace_dc = decode_context.*;
             trace_dc.cleanup = .{}; // tracing records math, never caller authority
             trace_dc.moe_runtime = null;
             const logits = try gpt_arch.forwardLogitsTensor(&tc_cb, allocator, pipeline.gpt_config.*, input_ids, batch, seq_len, &trace_dc);
             defer tc_cb.free(logits);
-            var output = try tc.markOutput(logits);
+            try recorder.end();
+            var output = try tc.markOutput(try recorder.borrow(logits));
             const transform = gpt_arch.finalLogitTransform(pipeline.gpt_config.*);
             var builder = @import("ml").graph.Builder.init(tc.getGraphMut());
             // These are public F32 logit operations, after tensor publication.
@@ -854,6 +822,11 @@ pub fn graphForwardCompiledModelOutput(
 pub const CompiledPrefillOptions = struct {
     prepared_rows: ?@import("../execution/resident_rows.zig").Rows = null,
     output_intent: @import("backend_contracts.zig").PrefillOutputIntent = .last_logits,
+    /// On a request's first chunk, the token count its sequence is known to
+    /// reach; 0 otherwise.
+    kv_backing_tokens: usize = 0,
+    /// See `model_runtime.PrefillRequest.visible_spans`.
+    visible_spans: ?[]const [2]u32 = null,
 };
 
 pub fn graphForwardCompiledModelOutputWithInputs(
@@ -867,6 +840,8 @@ pub fn graphForwardCompiledModelOutputWithInputs(
 ) !?model_runtime.ModelOutput {
     if (options.prepared_rows != null and (batch != 1 or decode_context.attention_mode != .paged_prefill)) return error.UnsupportedPreparedRows;
     const backend = pipeline.compiled_partition_backend orelse return null;
+    // Only the Metal whole-model runtime applies visible spans.
+    if (options.visible_spans != null and backend != .metal) return error.UnsupportedPreparedRows;
     if (pipeline.compiled_attachment_target != .whole_model) return null;
     const backend_def = compiledBackendDefinition(backend) orelse return null;
     if (backend_def.model_runtime_strategy == .none) return null;
@@ -887,7 +862,9 @@ pub fn graphForwardCompiledModelOutputWithInputs(
         request.prefill.prepared_rows = options.prepared_rows;
         request.prefill.kv_only = options.output_intent == .kv_only;
         request.prefill.prefer_greedy_token = options.output_intent.isGreedy();
-    }
+        request.prefill.kv_backing_capacity_hint = options.kv_backing_tokens;
+        request.prefill.visible_spans = options.visible_spans;
+    } else if (options.visible_spans != null) return error.UnsupportedPreparedRows;
     switch (request) {
         inline else => |*value| {
             value.backend_operation = pipeline.cb.operationToken();
@@ -1240,8 +1217,8 @@ test "graph fallback Native factory preserves numerical owner identity and disab
 test "graph fallback Native factory required allocations and observed numerics unwind all faults" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.run, .{});
-    try std.testing.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.observed, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.observed, .{});
 }
 
 test "decoder cleanup borrows current call only and rejects foreign retired outside or reused epochs" {

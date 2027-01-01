@@ -15,14 +15,6 @@
 
 const std = @import("std");
 
-/// Semantic slots within a decoder's physical layer workspace. Providers
-/// and callers use the same roles when reserving and binding each plane.
-pub const DecoderWorkspace = struct {
-    pub const AttentionProjection = enum { query, key, value };
-    pub const RecurrentProjection = enum { mixed, gate, beta, decay };
-    pub const NormWeight = enum { hidden, query, key };
-};
-
 /// Row capacity of the CUDA paged decoder packet ABI. Task partitioning,
 /// packet scratch and descriptor arrays must agree on this limit.
 pub const cuda_paged_decode_packet_rows = 64;
@@ -1270,6 +1262,12 @@ pub const UnmaskedAttentionTile = struct {
     score_bytes: usize,
     hidden: usize,
     elements: usize,
+
+    /// Device score plane used by CUDA's unmasked tiled F32 attention.
+    /// Admission and dispatch must select the same row tile and byte ceiling.
+    pub fn cudaF32(batch: usize, sequence: usize, heads: usize, dim: usize) !UnmaskedAttentionTile {
+        return init(batch, sequence, heads, dim, if (dim == 72) 256 else 512, 64 * 1024 * 1024);
+    }
 
     pub fn init(batch: usize, sequence: usize, heads: usize, dim: usize, preferred_rows: usize, score_limit: usize) !UnmaskedAttentionTile {
         if (batch == 0 or sequence == 0 or heads == 0 or dim == 0 or preferred_rows == 0) return error.InvalidShape;

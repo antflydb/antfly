@@ -178,6 +178,7 @@ pub const Layer = struct {
 };
 
 test "Inkling Metal checkpoint adapter keeps packed weights and scales resident" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -217,3 +218,5 @@ test "Inkling Metal checkpoint adapter keeps packed weights and scales resident"
         }
     }
 }
+
+const built_architectures = @import("built.zig");

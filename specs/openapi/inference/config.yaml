@@ -83,6 +83,11 @@ components:
           minimum: 1
           maximum: 8
           description: "Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled."
+        min_silence_ms:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          description: "Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only."
     Error:
       type: object
       required:
@@ -500,6 +505,10 @@ components:
           type: boolean
           nullable: true
           description: Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
+        speakers_dropped:
+          type: boolean
+          nullable: true
+          description: "Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels."
     ReadRequest:
       type: object
       required:
@@ -1042,7 +1051,7 @@ components:
         model:
           type: string
           description: Name of the generator model from models_dir/generators/
-          example: "google/gemma-3-1b-it"
+          example: "google/gemma-4-E2B-it-qat-q4_0-gguf"
         messages:
           type: array
           items:
@@ -1901,7 +1910,7 @@ paths:
     post:
       summary: Generate text using LLM (OpenAI-compatible)
       description: |
-        Generates text using local LLM models (e.g., Gemma 3).
+        Generates text using local LLM models (e.g., Gemma 4).
         Fully compatible with the OpenAI Chat Completions API.
 
         ## Models

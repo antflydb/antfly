@@ -88,11 +88,10 @@ function KernelsInner({
             The generated quantized matvec routes come from the{" "}
             <code className="font-mono text-sm">metal_production_schedules</code> table, the source
             of the production schedule rows shown here — one row per format × row-bucket × epilogue,
-            rendered into standalone MSL by{" "}
-            <code className="font-mono text-sm">quant_kernel_metal_renderer.zig</code> at build time
-            (<code className="font-mono text-sm">zig build quant-kernel-codegen</code>). This is a
-            build-time renderer. Handwritten kernels and optional runtime JIT routes also exist;
-            this table does not cover every dispatch decision.
+            rendered into MSL by <code className="font-mono text-sm">quant_metal_renderer.zig</code>{" "}
+            at build time (<code className="font-mono text-sm">zig build tile-kernel-codegen</code>
+            ). This is a build-time renderer. Handwritten kernels and optional runtime JIT routes
+            also exist; this table does not cover every dispatch decision.
           </p>
         </header>
 

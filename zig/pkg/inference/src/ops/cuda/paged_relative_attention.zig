@@ -30,15 +30,44 @@ const Program = embedded.EmbeddedModule(struct {
 const head_dim = 128;
 const partial_width = head_dim + 2;
 const keys_per_split = 128;
-const shared_decode_min_position = 4096;
+/// Two to this many rows without a replay position split each row's keys
+/// as the row's own one-row call does (`key_tile` zero tells the kernel),
+/// so a speculative verifier's rows equal one-row decode steps bit for bit.
+const per_row_max_rows = 8;
+/// One block per KV head shares each key with its three query heads; the
+/// per-head `parallel_chunks` reads it three times. Both give the same
+/// partial bits, and on a GB10 the shared program is level at 136 keys and
+/// about twice as fast from 512 (measured), so eager decode takes it from
+/// 256 keys.
+const shared_decode_min_position = 256;
 pub const shared_decode_window = 1024;
-pub const shared_decode_replay_min_position = 64 * keys_per_split;
+/// A rolling replay graph (captured at or past the window) records the
+/// shared program, which takes any key tile; `parallel_chunks` needs tiles
+/// of at most 128 keys.
+pub const shared_decode_replay_min_position = shared_decode_window;
+/// Whether a one-row decode at `start` keys takes the shared program
+/// (given the other shape conditions in `Module.run`).
+pub fn sharedDecodePosition(start: u32, replay: bool) bool {
+    return start >= @as(u32, if (replay) shared_decode_replay_min_position else shared_decode_min_position);
+}
+
+test "paged relative decode shares each key across its query heads from 256 keys and replays it past the window" {
+    try std.testing.expect(!sharedDecodePosition(255, false));
+    try std.testing.expect(sharedDecodePosition(256, false));
+    try std.testing.expect(sharedDecodePosition(3858, false));
+    try std.testing.expect(!sharedDecodePosition(1023, true));
+    try std.testing.expect(sharedDecodePosition(1024, true));
+    try std.testing.expect(sharedDecodePosition(3858, true));
+}
+
 const shared_query_rows = 4;
 const shared_query_min_position = 8192;
 const page_rows_min_queries = 16;
 const page_rows_min_position = 1024;
 
 pub const Query = @import("../paged_relative_attention.zig").Query;
+pub const Range = @import("../../runtime/kv/hybrid_paged.zig").StagedRange;
+pub const Replayed = struct { query: Query, range: Range };
 
 pub const relative_width = 16;
 pub const wide_query_rows = 128;
@@ -77,7 +106,8 @@ fn plan(query: Query, visible_start: usize, visible_end: usize) !Plan {
     const coverage = try query.coverage(visible_start, visible_end);
     const row_heads = coverage.row_heads;
     const live = coverage.live_keys;
-    const splits = @min(if (query.rows >= 8) @as(u32, 16) else 64, (live - 1) / keys_per_split + 1);
+    // Up to `per_row_max_rows` rows split like a one-row call (see `run`).
+    const splits = @min(if (query.rows > per_row_max_rows) @as(u32, 16) else 64, (live - 1) / keys_per_split + 1);
     const records = try std.math.mul(usize, row_heads, splits);
     return .{
         .rows_by_heads = row_heads,
@@ -89,6 +119,16 @@ fn plan(query: Query, visible_start: usize, visible_end: usize) !Plan {
 
 pub fn scratchBytes(query: Query, visible_start: usize, visible_end: usize) !usize {
     return (try plan(query, visible_start, visible_end)).scratch_bytes;
+}
+
+/// The most scratch a call of up to `per_row_max_rows` rows can need at any
+/// visible range: every head of every row at the most splits such a row
+/// takes. A planned forward asks for this, so its recorded layout fits every
+/// later step (`cuda_compute.takeOpScratch`); wider calls split at most 16
+/// ways and are sized from their range.
+pub fn narrowScratchBound(query: Query) usize {
+    if (query.rows > per_row_max_rows) return 0;
+    return @as(usize, query.rows) * query.q_heads * 64 * partial_width * @sizeOf(f32);
 }
 
 const Params = extern struct {
@@ -121,6 +161,74 @@ comptime {
     if (@sizeOf(Params) != 136) @compileError("paged relative attention ABI mismatch");
 }
 
+/// `Module.replayPlan` for a device that does (`tuned`) or does not run
+/// the shared decode program.
+fn replayRange(q: Query, range: Range, table_pages: usize, tuned: bool) ?Replayed {
+    if (q.rows != 1 or q.start < 3 or range.page_tokens == 0 or range.visible_end != @as(usize, q.start) + 1) return null;
+    if (q.window == 0 and range.first_page != 0) return null;
+    if (table_pages < range.page_count) return null;
+    const end = std.math.mul(usize, table_pages, range.page_tokens) catch return null;
+    if (end < range.visible_end or end > std.math.maxInt(u32)) return null;
+    var query = q;
+    query.start = @intCast(end - 1);
+    var replay = range;
+    replay.visible_end = end;
+    const shared = tuned and sharedDecodePosition(query.start, true) and range.page_tokens == 16 and
+        q.q_heads / q.kv_heads == 3 and (q.window == 0 or q.window == shared_decode_window);
+    if (q.window != 0 and shared) {
+        replay.visible_start = end - 1 - q.window;
+        replay.first_page = replay.visible_start / range.page_tokens;
+        replay.page_count = (end - 1) / range.page_tokens + 1 - replay.first_page;
+    } else {
+        // Past the window only the shared program takes a replayed
+        // position (`run`).
+        if (range.visible_start != 0) return null;
+        replay.page_count = table_pages;
+    }
+    _ = plan(query, replay.visible_start, replay.visible_end) catch return null;
+    return .{ .query = query, .range = replay };
+}
+
+test "a windowed decode step records the same replayed launch before and past its window" {
+    const table_pages = 2240; // 35,840 tokens
+    const at = struct {
+        fn step(position: u32, window: u32) Replayed {
+            const visible_start: usize = if (window == 0) 0 else position -| window;
+            const first_page = visible_start / 16;
+            const range: Range = .{
+                .first_page = first_page,
+                .page_count = position / 16 + 1 - first_page,
+                .physical_pages = 4096,
+                .page_tokens = 16,
+                .visible_start = visible_start,
+                .visible_end = position + 1,
+            };
+            const q: Query = .{ .rows = 1, .start = position, .q_heads = 24, .kv_heads = 8, .window = window, .relative_extent = 1024, .score_scale = 0.088 };
+            return replayRange(q, range, table_pages, true).?;
+        }
+    }.step;
+    for ([_]u32{ 0, shared_decode_window }) |window| {
+        const first = at(600, window);
+        for ([_]u32{ 1023, 1024, 1025, 1039, 1040, 3858, 3859, 35_223 }) |position| {
+            const later = at(position, window);
+            try std.testing.expectEqual(first.query.start, later.query.start);
+            try std.testing.expectEqual(first.range, later.range);
+            // The window the kernels derive from the position lies inside
+            // the replayed table bound.
+            const origin = (position - @min(position, window)) / 16;
+            try std.testing.expect(position / 16 - origin < later.range.page_count);
+        }
+    }
+    // Without the shared program only steps before the window replay.
+    const before: Range = .{ .first_page = 0, .page_count = 38, .physical_pages = 4096, .page_tokens = 16, .visible_start = 0, .visible_end = 601 };
+    const q: Query = .{ .rows = 1, .start = 600, .q_heads = 24, .kv_heads = 8, .window = 1024, .relative_extent = 1024, .score_scale = 0.088 };
+    try std.testing.expect(replayRange(q, before, table_pages, false) != null);
+    const past: Range = .{ .first_page = 177, .page_count = 65, .physical_pages = 4096, .page_tokens = 16, .visible_start = 2835, .visible_end = 3860 };
+    var deep = q;
+    deep.start = 3859;
+    try std.testing.expect(replayRange(deep, past, table_pages, false) == null);
+}
+
 pub const Module = struct {
     program: Program = .{},
     use_serial_chunks: bool = false,
@@ -136,6 +244,23 @@ pub const Module = struct {
         self.relative_shared_memory = false;
         self.pipeline_relative_shared_memory = false;
         self.global_relative_shared_memory = false;
+    }
+
+    /// The geometry and range a one-row decode step at `q.start` records
+    /// with when the kernels read its position from the device (`run` and
+    /// `appendReplay` with a `replay_position`): planned from the end of
+    /// the page table, `table_pages` long, as
+    /// `hybrid_paged_kv.Cache.replayBinding` plans from its capture bound,
+    /// so every step reading the same table launches the same grid, splits
+    /// and scratch. A windowed layer on the shared program derives its live
+    /// keys and the window's first page from the position, so its range is
+    /// the window ending at the table's end, not the step's own window: the
+    /// step's window start and first page would be baked into the launch and
+    /// past the window no two steps would record alike. Null where `run`
+    /// would refuse a replayed launch.
+    pub fn replayPlan(self: *const Module, ctx: *const Context, q: Query, range: Range, table_pages: usize) ?Replayed {
+        const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
+        return replayRange(q, range, table_pages, tuned);
     }
 
     pub fn appendReplay(self: *Module, ctx: *Context, binding: cache.StagedView, positions: DeviceBuffer, ids: DeviceBuffer, source: cache.Planes, kv_heads: u32, window: u32) !void {
@@ -185,6 +310,25 @@ pub const Module = struct {
         try self.program.launch(ctx, .append_rows, @intCast(rows), 1, 128, &args);
     }
 
+    /// Split count the tensor-core prefill tiles use for this shape, or
+    /// null when the shape takes another path. The tiles combine at most
+    /// two splits, so their partials need far less scratch than `plan`.
+    fn mmaSplits(self: *const Module, ctx: *const Context, q: Query, g: Plan, page_tokens: usize, use_native_prefill: bool, replay: bool) ?u32 {
+        const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and !replay;
+        if (!(use_native_prefill and tuned and page_tokens == 16 and q.rows >= wide_query_rows)) return null;
+        const max_splits: u32 = if (q.rows < 512) 2 else 1;
+        return if (q.window != 0) 1 else @min(g.splits, max_splits);
+    }
+
+    /// Scratch `run` needs for this shape: zero when the prefill tiles take
+    /// one split, their two-split partials, or the split-key partials.
+    pub fn scratchBytesFor(self: *const Module, ctx: *const Context, query: Query, range: @FieldType(cache.StagedView, "range"), use_native_prefill: bool) !usize {
+        const g = try plan(query, range.visible_start, range.visible_end);
+        const splits = self.mmaSplits(ctx, query, g, range.page_tokens, use_native_prefill, false) orelse return g.scratch_bytes;
+        if (splits == 1) return 0;
+        return try std.math.mul(usize, @as(usize, g.rows_by_heads) * splits, partial_width * @sizeOf(f32));
+    }
+
     pub fn supportsRelativeProjection(self: *const Module, ctx: *const Context, rows: u32, query_heads: u32, kv_heads: u32) bool {
         return !self.use_serial_chunks and ctx.info.compute_major == 12 and
             ctx.info.compute_minor == 1 and rows >= wide_query_rows and kv_heads != 0 and query_heads / kv_heads >= 2;
@@ -217,12 +361,18 @@ pub const Module = struct {
         const relative_basis_bytes = if (fuse_relative) @as(usize, q.relative_extent) * relative_width * 2 else 0;
         const replay_bytes: usize = if (r.replay_position.ptr == 0) 0 else 4;
         if (replay_bytes != 0 and q.rows != 1) return error.InvalidAttentionGeometry;
+        const aligned = (r.query.ptr | r.kv.planes.key.ptr | r.kv.planes.value.ptr) % 16 == 0;
+        const mma_splits = if (aligned) self.mmaSplits(ctx, q, g, page_tokens, r.use_native_prefill, replay_bytes != 0) else null;
+        const scratch_bytes: usize = if (mma_splits) |splits|
+            (if (splits == 1) 0 else @as(usize, g.rows_by_heads) * splits * partial_width * @sizeOf(f32))
+        else
+            g.scratch_bytes;
         try buffer.validateRegions(12, .{
             r.query,           r.kv.planes.key,   r.kv.planes.value, r.relative, projection.query, projection.basis, r.sinks, r.gate,
             r.device_page_ids, r.replay_position, r.scratch,         r.output,
         }, .{
-            q_bytes,              kv_bytes,     kv_bytes,        relative_bytes, relative_query_bytes, relative_basis_bytes, @as(usize, g.rows_by_heads) * 2, q_bytes,
-            range.page_count * 4, replay_bytes, g.scratch_bytes, q_bytes,
+            q_bytes,              kv_bytes,     kv_bytes,      relative_bytes, relative_query_bytes, relative_basis_bytes, @as(usize, g.rows_by_heads) * 2, q_bytes,
+            range.page_count * 4, replay_bytes, scratch_bytes, q_bytes,
         }, .{ 2, 2, 2, 2, 4, 4, 2, 2, 4, 4, 4, 2 }, 10);
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         try self.program.init(ctx);
@@ -253,6 +403,13 @@ pub const Module = struct {
         };
         var args = [_]?*anyopaque{&params};
         const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
+        const per_row = replay_bytes == 0 and !fuse_relative and q.rows > 1 and q.rows <= per_row_max_rows;
+        if (per_row) {
+            params.key_tile = 0;
+            const parallel_rows = tuned and g.key_tile <= keys_per_split;
+            try self.program.launch(ctx, if (parallel_rows) .parallel_chunks else .chunks, g.splits, g.rows_by_heads, if (parallel_rows) 256 else 32, &args);
+            return self.program.launch(ctx, .combine, g.rows_by_heads, 1, 32, &args);
+        }
         const parallel = tuned and q.rows == 1 and g.key_tile <= keys_per_split;
         const eager_sm121 = tuned and ctx.info.compute_minor == 1 and replay_bytes == 0;
         // Initial-window capture plans from the window bound. At replay the
@@ -260,19 +417,18 @@ pub const Module = struct {
         const initial_shared_replay = replay_bytes != 0 and range.visible_start == 0 and
             q.start < shared_decode_window and q.start + 1 >= shared_decode_window / 2;
         const shared_decode = tuned and ctx.info.compute_minor == 1 and q.rows == 1 and
-            (initial_shared_replay or
-                q.start >= (if (replay_bytes == 0) @as(u32, shared_decode_min_position) else shared_decode_replay_min_position)) and
+            (initial_shared_replay or sharedDecodePosition(q.start, replay_bytes != 0)) and
             page_tokens == 16 and q.q_heads / q.kv_heads == 3 and (q.window == 0 or q.window == shared_decode_window);
         if (replay_bytes != 0 and !shared_decode and range.visible_start != 0) return error.InvalidAttentionGeometry;
         const page_rows = eager_sm121 and self.use_page_rows and page_tokens == 16 and q.rows >= page_rows_min_queries and q.start >= page_rows_min_position and
             q.rows % shared_query_rows == 0;
         const share_rows = eager_sm121 and q.window == 0 and q.start >= shared_query_min_position and q.rows % shared_query_rows == 0;
-        const mma = r.use_native_prefill and eager_sm121 and page_tokens == 16 and q.rows >= wide_query_rows and (r.query.ptr | r.kv.planes.key.ptr | r.kv.planes.value.ptr) % 16 == 0;
+        const mma = mma_splits != null;
+        std.debug.assert(!mma or eager_sm121);
         if (fuse_relative and (!mma or q.relative_extent == 0 or
             !self.supportsRelativeProjection(ctx, q.rows, q.q_heads, q.kv_heads))) return error.InvalidAttentionGeometry;
         if (mma) {
-            const max_splits: u32 = if (q.rows < 512) 2 else 1;
-            params.splits = if (q.window != 0) 1 else @min(g.splits, max_splits);
+            params.splits = mma_splits.?;
             const wide_global = fuse_relative and q.window == 0 and params.splits == 1 and
                 q.q_heads == 24 and q.kv_heads == 8 and q.relative_extent == 1024 and
                 q.rows >= global_prefill_min_queries and q.start >= global_prefill_min_position;

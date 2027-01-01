@@ -45,7 +45,7 @@ Chandra OCR 2 is an image-text-to-text `qwen3_5` checkpoint with:
 - Qwen VL vision MLP sizing now accepts `vision_config.intermediate_size`, which Chandra uses instead of `mlp_ratio`.
 - Native Qwen image prompt preparation now expands each tokenized `<|image_pad|>` to the dynamic prepared image token count and injects projected image embeddings at those offsets.
 - Native Qwen generation inserts visual placeholder token IDs from parsed model config (`vision_start_token_id`, `image_token_id`, `vision_end_token_id`) instead of relying on hardcoded Qwen marker text.
-- Native generation routes `qwen3_5` image prompts through the Qwen dynamic-image preparation path instead of the Gemma3 fixed-token image path.
+- Native generation routes `qwen3_5` image prompts through the Qwen dynamic-image preparation path instead of a fixed-token image path.
 - Web model discovery recognizes `qwen3_5` and `qwen3_5_text`.
 
 ## Fine-Tuning Readiness

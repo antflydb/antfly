@@ -187,6 +187,21 @@ extern "C" __global__ void NAME(const float* q, const float* qr, const AntflyMat
 AM_ROTATED(attention_match_rotated_f16, __half)
 AM_ROTATED(attention_match_rotated_f32, float)
 #undef AM_ROTATED
+// Planned (replayable) entries: the first query position is a device word
+// written before each launch plus a fixed offset, so one recorded launch
+// serves every step. The descriptors are read from device memory as above.
+#define AM_PARTIAL_WORD(NAME, TYPE, ROTATED) \
+extern "C" __global__ void NAME(const float* q, const float* qr, const AntflyMatchHead* heads, float* partials, \
+    int query_heads, int kv_heads, int dim, int splits, const uint64_t* position, uint64_t offset, \
+    float scale, float softcap, uint64_t window) { \
+    am_decode_partial<TYPE>(q, ROTATED ? qr : nullptr, heads, partials, query_heads, kv_heads, dim, splits, \
+        *position + offset, scale, softcap, window); \
+}
+AM_PARTIAL_WORD(attention_match_partial_word_f16, __half, false)
+AM_PARTIAL_WORD(attention_match_partial_word_f32, float, false)
+AM_PARTIAL_WORD(attention_match_rotated_word_f16, __half, true)
+AM_PARTIAL_WORD(attention_match_rotated_word_f32, float, true)
+#undef AM_PARTIAL_WORD
 
 extern "C" __global__ void attention_match_merge(const float* partials, float* output,
     float* log_mass, int dim, int splits) {
@@ -255,3 +270,13 @@ extern "C" __global__ void NAME(const float* k, const float* v, const AntflyMatc
 AM_APPEND(attention_match_append_f16, __half)
 AM_APPEND(attention_match_append_f32, float)
 #undef AM_APPEND
+// Planned append: the first position is a device word. Its descriptors
+// carry the rows before this append, written before each launch.
+#define AM_APPEND_WORD(NAME, TYPE) \
+extern "C" __global__ void NAME(const float* k, const float* v, const AntflyMatchHead* heads, \
+    int kv_heads, int dim, int rows, const uint64_t* position, int* invalid) { \
+    am_append<TYPE>(k, v, heads, kv_heads, dim, rows, *position, invalid); \
+}
+AM_APPEND_WORD(attention_match_append_word_f16, __half)
+AM_APPEND_WORD(attention_match_append_word_f32, float)
+#undef AM_APPEND_WORD

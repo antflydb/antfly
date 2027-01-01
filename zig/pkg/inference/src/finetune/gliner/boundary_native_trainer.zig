@@ -30,6 +30,7 @@ const run = @import("boundary_run.zig");
 const data = @import("boundary_dataset.zig");
 const step = @import("boundary_train_step.zig");
 const encoder = @import("boundary_encoder_graph.zig");
+const qat_mod = @import("boundary_qat.zig");
 const peft = @import("boundary_peft_graph.zig");
 const adapters = @import("boundary_adapter_layout.zig");
 const processor = @import("../../pipelines/gliner_boundary_processor.zig");
@@ -95,6 +96,7 @@ pub const Options = struct {
     calibration_sha256: ?[32]u8 = null,
     test_sha256: ?[32]u8 = null,
     peft: ?peft.Config = null,
+    qat: ?qat_mod.Schedule = null,
     processor: processor.Options = .{},
     capacities: step.Capacities = .{},
     weights: objectives.Weights = .{},
@@ -124,6 +126,7 @@ pub const Report = struct {
     backend_peak_bytes: usize,
     resident_device_upper_bound_bytes: usize = 0,
     transfers: transfer_mod.Diagnostics = .{},
+    qat_bindings: usize = 0,
     resident_gradient_control_bytes: usize = 0,
     /// Internal kernel scalar observations are conservatively admitted. This
     /// is separate from measured objective/gradient transfer diagnostics.
@@ -298,6 +301,7 @@ pub const Trainer = struct {
         const host = self.host_budget.allocator();
         self.validators = regex.Context.init(host, options.regex);
         errdefer self.validators.deinit();
+        if (options.qat) |q| try qat_mod.validate(q, options.peft, options.execution == .resident_cuda);
         var run_config = options.run;
         if (options.peft) |p| {
             self.adapter_layout = try self.initializeAdapterLayout(host, source, p, original);
@@ -305,6 +309,10 @@ pub const Trainer = struct {
         }
         errdefer if (self.adapter_layout) |*layout| layout.deinit();
         self.run_plan = try run.Plan.init(run_config, source, .{ .train_sha256 = dataset.sha256, .schema_sha256 = dataset.schemas_sha256, .calibration_sha256 = options.calibration_sha256, .test_sha256 = options.test_sha256, .examples = std.math.cast(u32, dataset.index.len) orelse return error.BoundaryTrainingRunLimitExceeded }, options.limits.run);
+        if (options.qat) |q| {
+            try q.check(self.run_plan.total_optimizer_steps);
+            _ = try qat_mod.shadowBytes(self.adapter_layout.?, q);
+        }
         // Validate the actual schedule before reading or updating any batch.
         _ = try objectives.scales(config.head, .{ .optimizer_step = 0, .total_optimizer_steps = self.run_plan.total_optimizer_steps, .gold_start = options.gold_start, .gold_end = options.gold_end, .gold_hold_fraction = options.gold_hold_fraction });
         inline for (comptime std.meta.fieldNames(objectives.Weights)) |reflected_name| {
@@ -404,6 +412,10 @@ pub const Trainer = struct {
             hash.update("\x00");
         }
         hash.update(&try self.run_plan.fingerprint(scratch));
+        if (options.qat) |q| {
+            hash.update("gliner25-qat-v1");
+            hash.update(try std.json.Stringify.valueAlloc(scratch, q, .{}));
+        }
         if (options.activation_profile != .retained_v1) {
             hash.update("activation_profile\x00");
             hash.update(@tagName(options.activation_profile));
@@ -556,6 +568,7 @@ pub const Trainer = struct {
         return export_mod.exportSnapshot(a, io, source, output, .{
             .mode = self.run_plan.config.mode,
             .slots = slots,
+            .qat = self.options.qat,
             .adapter_layout = if (self.adapter_layout) |*layout| layout else null,
             .base_model_name_or_path = source_locator,
             .provenance = .{ .run_fingerprint = self.fingerprint, .dataset_sha256 = self.dataset.sha256, .schemas_sha256 = self.dataset.schemas_sha256, .optimizer_identity = self.optimizer.identity(), .accumulated_microbatches = self.optimizer.owner.accum_count },
@@ -576,6 +589,7 @@ pub const Trainer = struct {
         return export_mod.estimateSnapshot(a, source, .{
             .mode = self.run_plan.config.mode,
             .slots = slots,
+            .qat = self.options.qat,
             .adapter_layout = if (self.adapter_layout) |*layout| layout else null,
             .base_model_name_or_path = source_locator,
             .provenance = .{ .run_fingerprint = self.fingerprint, .dataset_sha256 = self.dataset.sha256, .schemas_sha256 = self.dataset.schemas_sha256, .optimizer_identity = self.optimizer.identity(), .accumulated_microbatches = 0 },
@@ -592,9 +606,18 @@ pub const Trainer = struct {
         return self.nextOwned(control) catch |err| return self.memory_failures.report(err);
     }
 
+    fn localPosition(self: *const Trainer, pos: run.Position) run.Position {
+        const group = self.optimizer.collective orelse return pos;
+        const slice = group.world.slice(pos.offset, pos.offset + pos.count);
+        var local = pos;
+        local.offset = @intCast(slice.start);
+        local.count = @intCast(slice.end - slice.start);
+        return local;
+    }
+
     fn nextOwned(self: *Trainer, control: ?Control) !?Report {
         try check(control);
-        const pos = try self.run_plan.position(self.optimizer.identity(), self.optimizer.owner.accum_count);
+        const pos = self.localPosition(try self.run_plan.position(self.optimizer.identity(), self.optimizer.owner.accum_count));
         if (pos.complete) return null;
         if (pos.requires_flush) {
             self.memory_failures.begin(.optimizer);
@@ -664,12 +687,19 @@ pub const Trainer = struct {
         var negative_rng = run.Random.init(self.run_plan.config.seed, identity.microbatch_step, "negative_queries");
         for (negative_draws) |*value| value.* = negative_rng.uniform();
         const context = step.StepContext{ .decision_observer = self.options.decision_observer, .identity = .{ .binding = self.fingerprint, .optimizer_step = identity.optimizer_step, .microbatch = identity.microbatch_step }, .replay = .{ .seed = self.run_plan.config.seed, .micro_batch = identity.microbatch_step }, .progress = .{ .optimizer_step = identity.optimizer_step, .total_optimizer_steps = self.run_plan.total_optimizer_steps, .gold_start = self.options.gold_start, .gold_end = self.options.gold_end, .gold_hold_fraction = self.options.gold_hold_fraction }, .weights = self.options.weights, .injection_draws = draws, .negative_query_draws = negative_draws, .require_gold_relation_coverage = self.options.require_gold_relation_coverage, .distillation = if (teacher_states) |states| .{ .text = states.text, .queries = states.queries, .classifications = states.classifications, .parents = states.parents, .weight = self.options.distillation.?.weight, .observer = self.options.distillation.?.observer } else null };
+        var qat_bindings: usize = 0;
         var result = blk: {
             self.memory_failures.begin(.forward_backward);
             var bindings = try self.optimizer.bind(plan.graph, control);
             defer bindings.deinit();
             var frozen = try self.backend.bindFrozen(plan.graph, control);
             defer frozen.deinit();
+            if (self.options.qat) |q| if (q.active(identity.optimizer_step)) {
+                if (plan.peft) |result_peft| {
+                    try qat_mod.bind(a, &self.cb, &frozen, bindings.inputs, result_peft.adapters, q.format);
+                    qat_bindings = result_peft.adapters.len;
+                }
+            };
             const parameters = if (frozen.inputs.len == 0) bindings.inputs else combine: {
                 const all = try scratch.alloc(@import("../../graph/interpreter.zig").RuntimeInput, bindings.inputs.len + frozen.inputs.len);
                 @memcpy(all[0..bindings.inputs.len], bindings.inputs);
@@ -712,6 +742,17 @@ pub const Trainer = struct {
                 };
                 try observe(fixture.observer_context, .{ .backend = &self.cb, .prepared = prepared, .result = &result, .gradients = gradients, .optimizer_loss = optimizer_loss, .zero_loss_fallback = zero_loss_fallback });
             };
+        }
+        // A rank missing an optional head contributes zeros only if a peer
+        // used that head. Globally absent slots retain their Adam step/moments.
+        if (self.optimizer.collective) |group| {
+            const presence = try scratch.alloc(f32, routes.len);
+            defer scratch.free(presence);
+            for (routes, presence) |route, *flag| flag.* = if (route.kind == .absent) 0 else 1;
+            try group.control(&self.backend.cuda_backend.?.ctx, presence);
+            for (routes, presence) |*route, flag| {
+                if (flag != 0 and route.kind == .absent) route.* = .{ .kind = .computed_zero };
+            }
         }
         var gradient_control_bytes: usize = 0;
         const updated = if (self.options.execution == .native) cpu: {
@@ -756,7 +797,7 @@ pub const Trainer = struct {
             self.memory_failures.begin(.optimizer);
             break :gpu try self.optimizer.submitResident(identity, optimizer_loss, gradients.items, control);
         };
-        return .{ .epoch = pos.epoch, .batch = pos.batch, .examples = pos.count, .terms = terms, .coverage = coverage, .optimizer = updated, .decision_fingerprint = decisions, .host_peak_bytes = self.host_budget.peak, .backend_peak_bytes = self.backend_budget.peak, .resident_device_upper_bound_bytes = self.resident_device_upper_bound_bytes, .transfers = transfers, .resident_gradient_control_bytes = gradient_control_bytes, .resident_instruction_control_readback_upper_bound_bytes = instruction_control_readback_upper_bound, .zero_loss_fallback = zero_loss_fallback };
+        return .{ .epoch = pos.epoch, .batch = pos.batch, .examples = pos.count, .terms = terms, .coverage = coverage, .optimizer = updated, .decision_fingerprint = decisions, .host_peak_bytes = self.host_budget.peak, .backend_peak_bytes = self.backend_budget.peak, .resident_device_upper_bound_bytes = self.resident_device_upper_bound_bytes, .transfers = transfers, .qat_bindings = qat_bindings, .resident_gradient_control_bytes = gradient_control_bytes, .resident_instruction_control_readback_upper_bound_bytes = instruction_control_readback_upper_bound, .zero_loss_fallback = zero_loss_fallback };
     }
 
     /// One microbatch's samples, schemas, annotations, items and prepared
@@ -843,7 +884,7 @@ pub const Trainer = struct {
             pos = self.run_plan.position(following, accum) catch return null;
         }
         if (pos.complete or pos.count == 0) return null;
-        return pos;
+        return self.localPosition(pos);
     }
 
     fn encodeTeacher(teacher: Teacher, a: Allocator, inputs: []const processor.Item, prepared: *const processor.PreparedBatch) anyerror!TeacherStates {
@@ -989,6 +1030,7 @@ pub const Trainer = struct {
         if (self.options.execution != .native) {
             const update = try self.optimizer.residentUpdateAdmission(self.host_budget.allocator());
             owner.fixed_backend_bytes = try std.math.add(usize, self.options.limits.max_backend_host_bytes, try std.math.add(usize, self.backend.admission.frozen_device_bytes, self.optimizer.owner.device_trainable_bytes));
+            if (self.options.qat) |q| owner.fixed_backend_bytes = try std.math.add(usize, owner.fixed_backend_bytes, try qat_mod.shadowBytes(self.adapter_layout.?, q));
             owner.optimizer_transaction_backend_bytes = update.device_upper_bound_bytes;
             owner.optimizer_transaction_host_bytes = update.host_metadata_upper_bound_bytes;
             owner.optimizer_transaction_work = update.total_work;
@@ -1038,7 +1080,8 @@ pub const Trainer = struct {
 
     fn admitResident(self: *Trainer, additional_bytes: usize) !void {
         const fixed = try std.math.add(usize, self.backend.admission.frozen_device_bytes, self.optimizer.owner.device_trainable_bytes);
-        const bound = try std.math.add(usize, fixed, try std.math.add(usize, self.options.limits.max_backend_host_bytes, additional_bytes));
+        const shadow = if (self.options.qat) |q| try qat_mod.shadowBytes(self.adapter_layout.?, q) else 0;
+        const bound = try std.math.add(usize, try std.math.add(usize, fixed, shadow), try std.math.add(usize, self.options.limits.max_backend_host_bytes, additional_bytes));
         if (bound > self.options.limits.max_backend_bytes) return error.BoundaryTrainingRunLimitExceeded;
         self.resident_device_upper_bound_bytes = @max(self.resident_device_upper_bound_bytes, bound);
     }

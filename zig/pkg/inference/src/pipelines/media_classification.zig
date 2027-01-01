@@ -16,6 +16,7 @@
 //! Supervised logits over borrowed decoded media. Vocabulary and preprocessing
 //! belong to the model bundle; this path never embeds caller label prompts.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const image = @import("antfly_image");
 const audio = @import("inference_audio");
@@ -520,7 +521,7 @@ test "model aware media frame classifiers batch compatible tensors with one mode
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(a, AllocationProbe.run, .{});
+    try platform.allocator.checkAllAllocationFailures(a, AllocationProbe.run, .{});
     fake.fixed_two = true;
     const before = fake.calls;
     const tiled = try classifyPreparedFrames(a, fake.session(), profile, &.{ "negative", "positive" }, &.{ &.{ 1, 0, 0 }, &.{ 0, 1, 0 }, &.{ 1, 0, 0 }, &.{ 0, 1, 0 }, &.{ 1, 0, 0 } }, 1, .{});

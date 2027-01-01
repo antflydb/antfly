@@ -166,6 +166,12 @@ pub const Device = struct {
         const zero: f32 = 0;
         if (d.blas.library.fns.gemmEx.?(d.blas.handle, 1, 0, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), kind, @intCast(k), @ptrFromInt(input), kind, @intCast(k), &zero, @ptrFromInt(out), 0, @intCast(n), 68, -1) != 0) return error.CublasFailure;
     }
+    /// Debug only: wait for the stream and read `out.len` floats at `ptr`.
+    pub fn debugRead(d: *Device, ptr: u64, out: []f32) !void {
+        try d.sync();
+        const src: Buffer = .{ .ptr = ptr, .len = out.len * @sizeOf(f32) };
+        try src.copyToHost(&d.ctx, std.mem.sliceAsBytes(out));
+    }
     pub fn clear(d: *Device, ptr: u64, bytes: usize) !void {
         try d.ctx.driver.check(d.memset(ptr, 0, bytes, d.ctx.stream));
     }

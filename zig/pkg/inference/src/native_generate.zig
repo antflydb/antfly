@@ -86,6 +86,37 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
     return requested_max_tokens < generation.gemma4MtpAutoMinGenerationTokens();
 }
 
+/// A Gemma 4 assistant on the planned route (`generation.plannedSpeculationRequested`)
+/// drafts only as planned rounds a measurement asks for (`--planned-rounds`,
+/// `generation.plannedRoundsRequested`); otherwise the request decodes as
+/// planned greedy steps, with the same tokens, and the assistant is not
+/// loaded at all. `target_planned`: the target takes planned steps
+/// (`generation.plannedStepsRequested`).
+/// On Metal the assistant is never loaded otherwise: its non-plan verify
+/// route is gone.
+fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config, target_planned: bool) bool {
+    if (!draft_cfg.gemma4_mtp_assistant) return false;
+    if (opts.backend == .metal) return !(opts.planned_rounds and opts.speculation_policy == .force and target_planned);
+    if ((opts.planned_rounds and opts.speculation_policy == .force) or !target_planned) return false;
+    if (opts.backend != .metal and opts.backend != .cuda) return false;
+    if (opts.temperature > 0 or opts.repetition_penalty != 1.0) return false;
+    return opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null;
+}
+
+/// Whether the target in `model_dir` takes planned steps on `backend`
+/// (`generation.plannedStepsRequested`); false when its config cannot be read.
+fn targetTakesPlannedSteps(allocator: std.mem.Allocator, model_dir: []const u8, backend: BackendChoice) bool {
+    const kind: ops.BackendKind = switch (backend) {
+        .metal => .metal,
+        .cuda => .cuda,
+        else => return false,
+    };
+    var manifest = manifest_mod.loadFromDir(allocator, model_dir) catch return false;
+    defer manifest.deinit();
+    const target_cfg = session_factory.loadGptConfigFromModelDir(allocator, model_dir, manifest) catch return false;
+    return gpt_arch.plainKvServes(&target_cfg) and generation.plannedStepsRequested(kind, &target_cfg);
+}
+
 const Options = struct {
     model_dir: []const u8,
     prompt: []const u8,
@@ -103,8 +134,17 @@ const Options = struct {
     repetition_penalty: f32 = 1.0,
     prefill_chunk_size: usize = 0,
     draft_model: ?[]const u8 = null,
+    prompt_lookup: bool = false,
     speculative_k: u32 = 4,
     speculation_policy: generation.SpeculationPolicy = .auto,
+    /// Measurement: adaptive rounds start from zero acceptance, so the
+    /// request alternates plain steps and probe rounds.
+    speculation_plain_first: bool = false,
+    /// Measurement: planned rounds one at a time (no pipelined next round).
+    speculation_unpipelined: bool = false,
+    /// Measurement: a forced assistant draft on the planned route runs
+    /// planned rounds instead of planned greedy decode.
+    planned_rounds: bool = false,
     speculation_calibration: generation.SpeculationCalibration = .none,
     no_chat_template: bool = false,
     enable_thinking: ?bool = null,
@@ -118,6 +158,8 @@ const Options = struct {
     debug_mtp: bool = false,
     debug_gemma4_target: bool = false,
     disable_gemma_embedding_scale: bool = false,
+    /// Native quantized projections keep F32 activation rows.
+    native_f32_activations: bool = false,
     host_budget_mb: usize = 0,
     backend_budget_mb: usize = 0,
     combined_budget_mb: usize = 0,
@@ -133,7 +175,6 @@ const Options = struct {
     a4b_prepared_pack: ops.A4bPreparedPackMode = .auto,
     a4b_drop_host_cache_after_load: bool = false,
     a4b_options_explicit: bool = false,
-    a4b_metal_long_prefill: bool = false,
     raw_prompt: bool = false,
     no_bos: bool = false,
     raw_decode_bench: bool = false,
@@ -154,6 +195,10 @@ const Options = struct {
     qwen3vl_parity_json_path: ?[]const u8 = null,
     qwen3vl_parity_patch_path: ?[]const u8 = null,
     qwen3vl_parity_logits_path: ?[]const u8 = null,
+    /// Measurement: write the prompt's last-row logits (the first generated
+    /// token's distribution) as little-endian F32 to this path, for
+    /// comparing kernels' numerics against a reference runtime.
+    prefill_logits_path: ?[]const u8 = null,
     kernel_jit: kernel_jit.Config = .{},
     kernel_jit_options_explicit: bool = false,
     kernel_jit_mode_explicit: bool = false,
@@ -252,7 +297,7 @@ fn hasLocalKernelJitOptions(opts: Options) bool {
 
 fn selectedServerUrl(opts: Options, ambient_server_url: ?[]const u8) ?[]const u8 {
     if (opts.server_url) |url| return url;
-    if (hasLocalKernelJitOptions(opts)) return null;
+    if (opts.prompt_lookup or hasLocalKernelJitOptions(opts)) return null;
     return ambient_server_url;
 }
 
@@ -279,14 +324,12 @@ fn writeKernelJitWorkloadProfile(
     kernel_jit_profile_output.logWriteSummary(path, report);
 }
 
-fn shouldSkipMetalAutoDraftLoadWithGate(opts: Options, draft_is_gemma4_mtp: bool, metal_auto_enabled: bool) bool {
-    return opts.backend == .metal and
-        opts.speculation_policy == .auto and
-        (!draft_is_gemma4_mtp or !metal_auto_enabled);
-}
-
+/// Metal auto speculation loads no draft: a Gemma 4 assistant drafts on
+/// Metal only as planned rounds a measurement asks for
+/// (`shouldSkipPlannedRouteDraftLoad`), and other drafts were never qualified.
 fn shouldSkipMetalAutoDraftLoad(opts: Options, draft_is_gemma4_mtp: bool) bool {
-    return shouldSkipMetalAutoDraftLoadWithGate(opts, draft_is_gemma4_mtp, generation.gemma4MtpMetalAutoEnabled());
+    _ = draft_is_gemma4_mtp;
+    return opts.backend == .metal and opts.speculation_policy == .auto;
 }
 
 fn validateCacheCompactionOption(ratio: ?f32) !void {
@@ -294,6 +337,71 @@ fn validateCacheCompactionOption(ratio: ?f32) !void {
     try (runtime.kv.compaction.CompactionConfig{ .target_ratio = value }).validate();
     return error.KvStorageCompactionNotSupported;
 }
+
+/// How `antfly inference generate` runs a decoder request on a loaded
+/// session: the prepared Metal runtime, an explicit compiled partition, or
+/// the eager route. The dev CLI's `gpt generate` runs `main` itself, so both
+/// decode through one route.
+pub const GenerationRoute = struct {
+    explicit_partition_backend: ?ops.BackendKind,
+    compiled_attachment_target: CompiledTarget,
+    graph_mode: bool,
+
+    pub const Request = struct {
+        backend: BackendChoice = .auto,
+        mode: ?ExecutionMode = null,
+        compiled_target: ?CompiledTarget = null,
+        /// The requested KV dtype; null takes the session's recommendation.
+        cache_dtype: ?runtime.kv.pool.KvDType = null,
+        prompt_cache_enabled: bool = false,
+        speculation_requested: bool = false,
+        has_draft: bool = false,
+        /// Images, audio or video in the request.
+        media: bool = false,
+    };
+
+    pub fn select(session: backends.Session, gpt_config: gpt_mod.Config, request: Request) GenerationRoute {
+        _ = gpt_config;
+        // Explicit modes and diagnostic live execution keep their policies.
+        const compiled_mode_requested = if (request.mode) |mode| mode == .compiled else false;
+        const explicit_partition_backend = blk: {
+            const requested = native_backend_choice.compiledPartitionBackendForMode(
+                request.backend,
+                compiled_mode_requested,
+            );
+            if (requested) |backend| break :blk backend;
+            if (compiled_mode_requested and request.backend == .auto and build_options.enable_metal and session.backend() == .metal) {
+                break :blk ops.BackendKind.metal;
+            }
+            break :blk @as(?ops.BackendKind, null);
+        };
+        const compiled_attachment_target: CompiledTarget = request.compiled_target orelse blk: {
+            if (explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
+            break :blk .partitioned;
+        };
+        // Metal's whole-model target is the planned route: the eager
+        // pipeline's planned prefill and decode steps.
+        if (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model) return .{
+            .explicit_partition_backend = null,
+            .compiled_attachment_target = .partitioned,
+            .graph_mode = native_backend_choice.forcesGraphMode(request.backend) or graphModeEnabled(),
+        };
+        return .{
+            .explicit_partition_backend = explicit_partition_backend,
+            .compiled_attachment_target = compiled_attachment_target,
+            .graph_mode = native_backend_choice.forcesGraphMode(request.backend) or
+                compiled_mode_requested or graphModeEnabled(),
+        };
+    }
+
+    /// The KV pool this route decodes with: a backend-owned (PJRT) route
+    /// keeps no host copy.
+    pub fn poolPlan(self: GenerationRoute, backend: runtime.kv.pool.BackendKind, dtype: runtime.kv.pool.KvDType, gpt_config: *const gpt_mod.Config) runtime.kv.pool.KvPoolConfig {
+        var plan = decoder_storage.generationPoolPlan(backend, dtype, gpt_config);
+        if (self.explicit_partition_backend == .pjrt) plan.store_cpu_bytes = false;
+        return plan;
+    }
+};
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (generateHelpRequested(args)) {
@@ -345,12 +453,17 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (try selectsDiffusionGemma(allocator, opts.model_dir)) return runDiffusionText(allocator, io, opts);
 
     var preflight_draft_gpt_config: ?gpt_mod.Config = null;
-    const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal and opts.speculation_policy == .auto) blk: {
+    const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal or opts.backend == .cuda) blk: {
         const draft_model_dir = opts.draft_model orelse break :blk null;
-        var draft_manifest = try manifest_mod.loadFromDir(allocator, draft_model_dir);
+        const metal_auto = opts.backend == .metal and opts.speculation_policy == .auto;
+        // Outside Metal auto the draft's config only decides the planned
+        // route; a draft it cannot read is loaded as before.
+        var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
-        const draft_cfg = try session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest);
-        if (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant)) {
+        const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
+        if ((metal_auto and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+            (draft_cfg.gemma4_mtp_assistant and shouldSkipPlannedRouteDraftLoad(opts, draft_cfg, targetTakesPlannedSteps(allocator, opts.model_dir, opts.backend))))
+        {
             preflight_draft_gpt_config = draft_cfg;
             break :blk null;
         }
@@ -430,9 +543,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .repetition_penalty = opts.repetition_penalty,
         .prefill_chunk_size = opts.prefill_chunk_size,
         .draft_model = effective_draft_model,
+        .prompt_lookup = opts.prompt_lookup,
         .speculative_k = opts.speculative_k,
         .speculation_requested = opts.draft_model != null and opts.speculation_policy != .off,
         .speculation_policy = opts.speculation_policy,
+        .speculation_plain_first = opts.speculation_plain_first,
+        .speculation_unpipelined = opts.speculation_unpipelined,
+        .planned_rounds = opts.planned_rounds,
         .speculation_calibration = opts.speculation_calibration,
         .cache_compaction_ratio = opts.cache_compaction_ratio,
         .ignore_eos = opts.ignore_eos,
@@ -460,6 +577,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer if (resolved_artifact_dir) |path| allocator.free(path);
 
     var session_manager = backends.SessionManager.initWithIo(allocator, io);
+    // A command-line run owns its process: uninterruptible native calls (the
+    // Gemma 4 A4B runtime) run in it, as `read`, `embed` and `transcribe` do.
+    session_manager.native_call_policy = .in_process;
+    session_manager.process_termination_available = false;
+    session_manager.load_inkling2_draft = !opts.prompt_lookup;
     configureBackendPreference(&session_manager, opts.backend);
     session_manager.a4b_inference_request = a4bInferenceRequest(opts);
     session_manager.kernel_jit = jit_config;
@@ -478,6 +600,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     try load_budget.configure(&model_manager);
 
     var draft_session_manager = backends.SessionManager.initWithIo(allocator, io);
+    draft_session_manager.native_call_policy = .in_process;
+    draft_session_manager.process_termination_available = false;
     configureBackendPreference(&draft_session_manager, opts.backend);
     const draft_jit_config = try draftKernelJitConfig(
         jit_config,
@@ -502,10 +626,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             const host = @import("builtin").target;
             const overlap_default = host.os.tag == .linux and host.cpu.arch == .aarch64 and
                 opts.raw_prompt and std.mem.endsWith(u8, opts.model_dir, ".gguf");
-            if (opts.backend == .cuda and platform.env.getenvBoolDefault(
-                "ANTFLY_INFERENCE_CUDA_OVERLAP_CONTEXT_INIT",
-                overlap_default,
-            )) {
+            if (opts.backend == .cuda and overlap_default) {
                 pending_context = io.concurrent(warmInitCudaBeforeLargeModelScan, .{opts.backend}) catch null;
             }
         }
@@ -522,6 +643,19 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     };
     debugGenerateSetup("load model done backend={s}", .{@tagName(model.session.backend())});
     const loaded_model_at = std.Io.Timestamp.now(io, .awake);
+    {
+        const InklingOps = @import("architectures/inkling2_ops_session.zig");
+        if (InklingOps.Runtime.fromSession(model.session)) |planned|
+            return runResidentGenerate(InklingOps.Pipeline, allocator, io, opts, model, planned, &messages, config, started_at, loaded_model_at);
+    }
+    if (comptime build_options.enable_cuda) {
+        const Qwen4 = @import("architectures/qwen4_session.zig");
+        const Inkling = @import("architectures/inkling2_session.zig");
+        if (Qwen4.Runtime.fromSession(model.session)) |resident|
+            return runResidentGenerate(Qwen4.Pipeline, allocator, io, opts, model, resident, &messages, config, started_at, loaded_model_at);
+        if (Inkling.Runtime.fromSession(model.session)) |resident|
+            return runResidentGenerate(Inkling.Pipeline, allocator, io, opts, model, resident, &messages, config, started_at, loaded_model_at);
+    }
     var gpt_config = session_factory.getGptConfig(model.session) orelse return error.InvalidModelForGeneration;
     if (opts.disable_gemma_embedding_scale and gpt_config.family == .gemma) {
         gpt_config.disable_token_embedding_scale = true;
@@ -563,7 +697,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     else
         try generation.formatMessages(allocator, &messages);
     defer allocator.free(rendered_prompt);
-    const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
+    // Media requests use the model's projector store, as the server's do:
+    // its tower matrices stay bound between requests instead of a copy each.
+    const prompt_projector = if (promptHasMedia(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
     var prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
@@ -628,51 +764,22 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         print("\n", .{});
     }
 
-    // Qualified prepared native execution shares the same pipeline for text and
-    // media. Explicit modes and diagnostic live execution keep their policies.
-    const compiled_mode_requested = if (opts.mode) |mode| mode == .compiled else false;
-    const automatic_prepared_runtime = build_options.enable_metal and model.session.backend() == .metal and
-        opts.mode == null and opts.compiled_target == null and
-        platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") == null and
-        platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
-        @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, if (opts.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) orelse .f32 else session_factory.recommendedKvDTypeForSession(model.session, .metal)) and graph_mod.metal_executor.supportsSession(model.session) and !forcePrefillHostLogits() and
-        !config.prompt_cache_enabled and !config.speculation_requested and effective_draft_model == null and
-        (opts.backend == .auto or opts.backend == .metal);
-    const explicit_partition_backend = blk: {
-        const requested = native_backend_choice.compiledPartitionBackendForMode(
-            opts.backend,
-            compiled_mode_requested,
-        );
-        if (requested) |backend| break :blk backend;
-        if (automatic_prepared_runtime) break :blk ops.BackendKind.metal;
-        if (compiled_mode_requested and opts.backend == .auto and build_options.enable_metal and model.session.backend() == .metal) {
-            break :blk ops.BackendKind.metal;
-        }
-        break :blk @as(?ops.BackendKind, null);
-    };
+    const route = GenerationRoute.select(model.session, gpt_config, .{
+        .backend = opts.backend,
+        .mode = opts.mode,
+        .compiled_target = opts.compiled_target,
+        .cache_dtype = if (opts.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) orelse .f32 else null,
+        .prompt_cache_enabled = config.prompt_cache_enabled,
+        .speculation_requested = config.speculation_requested,
+        .has_draft = effective_draft_model != null,
+        .media = opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
+    });
+    const explicit_partition_backend = route.explicit_partition_backend;
     try native_backend_choice.validateRequiredCompiledBackend(&session_manager, explicit_partition_backend);
-    const compiled_attachment_target: graph_mod.compiled_backend.AttachmentTarget = opts.compiled_target orelse blk: {
-        if (automatic_prepared_runtime or explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
-        break :blk .partitioned;
-    };
-    const graph_mode = native_backend_choice.forcesGraphMode(opts.backend) or
-        automatic_prepared_runtime or compiled_mode_requested or graphModeEnabled();
+    const compiled_attachment_target = route.compiled_attachment_target;
+    const graph_mode = route.graph_mode;
     if (graph_mode and generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) {
         return error.DeepSeekV4CompressedGraphModeNotSupported;
-    }
-
-    if (build_options.enable_metal and
-        graph_mode and
-        explicit_partition_backend == .metal and
-        compiled_attachment_target == .whole_model and
-        effective_draft_model == null and
-        opts.video_path == null and opts.image_count == 0 and
-        opts.audio_count == 0 and
-        graph_mod.metal_executor.supportsSession(model.session))
-    {
-        _ = graph_mod.metal_executor.prewarmSharedDecoderRuntime(allocator, model.session, gpt_config) catch |err| {
-            std.log.warn("metal decoder-runtime prewarm failed for {s}: {s}", .{ opts.model_dir, @errorName(err) });
-        };
     }
 
     const backend_kind: runtime.kv.pool.BackendKind = switch (model.session.backend()) {
@@ -686,10 +793,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         model.session,
         prompt_tokens,
         opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
-        decoder_prefill.idleChunkCeiling(
+        decoder_prefill.idleChunkCeilingForPrompt(
             backend_kind,
             gpt_config,
             (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
+            prompt_tokens,
         ),
     );
     const decoder_runtime_scheduler_override = false;
@@ -725,34 +833,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         prompt_tokens,
         @intCast(@max(opts.max_tokens, 1)),
     );
-    const a4b_flags = @import("util/a4b_feature_flags.zig");
-    const previous_resident_request = a4b_flags.resident_decode_request;
-    const resident_decode = if (comptime build_options.enable_metal)
-        backend_kind == .metal and kv_dtype == .f16 and opts.mode == .eager and
-            opts.a4b_residency_mode == .resident and opts.pipeline_stage == null and
-            opts.raw_prompt and opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null and
-            draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
-            ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
-                (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts, prompt_tokens))) and
-            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.appleSimdgroupDeviceDefault() and
-            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
-            platform.env.getenv("ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE") == null
-    else
-        false;
-    const previous_metal_request = if (comptime build_options.enable_metal) blk: {
-        if (!resident_decode) break :blk false;
-        a4b_flags.resident_decode_request = true;
-        if (opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
-        break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
-    } else false;
-    defer if (comptime build_options.enable_metal) {
-        if (resident_decode) {
-            _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
-            a4b_flags.resident_decode_request = previous_resident_request;
-        }
-    };
     if (opts.print_timing and kv_dtype != requested_kv_dtype) {
         print("cache_dtype_effective: requested={s} effective={s}\n", .{ @tagName(requested_kv_dtype), @tagName(kv_dtype) });
     }
@@ -797,29 +877,28 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .host_scratch_bytes = media_host_bytes,
         .backend_scratch_bytes = media_backend_bytes,
     };
-    const preparation_budget = run_budget;
     print("budget: host={d}MiB backend={d}MiB combined={d}MiB\n", .{
         budget_limits.host_limit_bytes / (1024 * 1024),
         budget_limits.backend_limit_bytes / (1024 * 1024),
         budget_limits.combined_limit_bytes / (1024 * 1024),
     });
-    const compiled_whole_model_route = graph_mode and
-        explicit_partition_backend == .metal and
-        compiled_attachment_target == .whole_model and
-        backend_kind == .metal and
-        graph_mod.metal_executor.supportsSession(model.session);
-    const live_whole_model_route = liveWholeModelExecutorRequested(&opts, gpt_config) and
-        backend_kind == .metal and
-        !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config) and
-        config.draft_model == null and
-        !config.speculation_requested and
-        opts.video_path == null and opts.image_count == 0 and
-        opts.audio_count == 0;
+    config.planned_speculation = generation.plannedSpeculationRequested(switch (backend_kind) {
+        .cuda => .cuda,
+        .metal => .metal,
+        .native => .native,
+    }, gpt_config, draft_gpt_config, config);
+    // Planned rounds read only rows inside the window, so their
+    // storage is the whole-model route's (its window ring): a full history
+    // made an assistant's 18,291-token prefill 3.3 times the GPU time of the
+    // same prompt without one.
+    const planned_rounds_ring = backend_kind == .metal and generation.plannedRoundsRequested(config);
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route or live_whole_model_route)
+        if (planned_rounds_ring)
             .metal_whole_model
+        else if (backend_kind == .cuda)
+            .cuda_device
         else
-            .standard,
+            generation.generationPagedKvRoute(backend_kind),
         gpt_config,
         config,
         kv_dtype,
@@ -848,6 +927,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .kv_dtype = kv_dtype,
         .config = gpt_config,
         .kv_capacity_policy = kv_capacity_policy,
+        .verification = if (graph_mode) .{} else generation.promptLookupWorkspace(backend_kind, gpt_config, config, opts.image_count != 0 or opts.audio_count != 0 or opts.video_path != null),
         .workspace_capacity = model.session.generationWorkspaceCapacity(),
         .backend_owns_kv = explicit_partition_backend == .pjrt,
         .fixed_prefill_shape = explicit_partition_backend == .pjrt,
@@ -897,6 +977,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         return err;
     };
+    debugGenerateSetup("kv capacity policy={s} prefill_chunk_size={d}", .{ @tagName(kv_capacity_policy), config.prefill_chunk_size });
 
     var generation_resources = try acquireCliGenerationResources(
         &model_manager,
@@ -911,78 +992,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         media_amounts,
     );
     defer generation_resources.release();
-
-    // The live executor is an alternate implementation of this admitted
-    // route, not an admission bypass. Reuse the effective KV dtype, capacity
-    // policy, scheduler lease, and selected prefill geometry above.
-    debugGenerateSetup("live whole-model executor probe begin", .{});
-    const live_whole_model_executed = if (automatic_prepared_runtime) false else tryRunLiveWholeModelExecutorGenerate(
-        allocator,
-        io,
-        &opts,
-        model,
-        gpt_config,
-        tokenizer,
-        config,
-        kv_dtype,
-        kv_capacity_policy,
-        prompt_encoded.ids[0..countPromptTokens(prompt_encoded.attention_mask)],
-        prompt_tokens,
-        started_at,
-        loaded_model_at,
-        encoded_prompt_at,
-    ) catch |err| {
-        print("error: live whole-model generate failed for {s} with backend {s}: {s}\n", .{
-            opts.model_dir,
-            @tagName(opts.backend),
-            @errorName(err),
-        });
-        return err;
-    };
-    if (live_whole_model_executed) {
-        debugGenerateSetup("live whole-model executor handled request", .{});
-        return;
-    }
-    debugGenerateSetup("live whole-model executor skipped", .{});
-
-    // A requested live route can decline when the installed executor lacks an
-    // operation. Re-admit the actual fallback route before it allocates a cache;
-    // a split-ring estimate must never leak into a full-history execution.
-    const fallback_kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route) .metal_whole_model else .standard,
-        gpt_config,
-        config,
-        kv_dtype,
-    );
-    if (fallback_kv_capacity_policy != kv_capacity_policy) {
-        generation_resources.release();
-        budget_components[0].kv_capacity_policy = fallback_kv_capacity_policy;
-        run_budget = preparation_budget;
-        config.prefill_chunk_size = runtime.tier.memory.reserveGptGenerationAtLargestChunk(
-            &run_budget,
-            budget_components[0..budget_component_count],
-            prompt_tokens,
-            budget_max_tokens,
-            admission_prefill_ceiling,
-        ) catch |err| {
-            if (err == error.MemoryBudgetExceeded) {
-                printBudgetExceeded(model.session, &run_budget);
-            }
-            return err;
-        };
-        generation_resources = try acquireCliGenerationResources(
-            &model_manager,
-            model.session,
-            if (draft_model) |draft| draft.session else null,
-            budget_components[0..budget_component_count],
-            budget_limits,
-            prompt_tokens,
-            budget_max_tokens,
-            &config.prefill_chunk_size,
-            &run_budget,
-            media_amounts,
-        );
-    }
 
     if (!graph_mode) {
         graph_mod.executor_stats.printBypass("inference.generate", "native_generation_direct_decoder_runtime");
@@ -1015,6 +1024,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     debugGenerateSetup("compute backend done", .{});
     const created_backend_at = std.Io.Timestamp.now(io, .awake);
     defer if (publication_cleanup) |*owner| cb.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = cb.operationToken() }) else cb.deinit();
+    if (opts.native_f32_activations) {
+        if (comptime !build_options.enable_native) return error.InvalidArguments;
+        if (cb.kind() != .native) return error.InvalidArguments;
+        const native: *@import("ops/native_compute.zig").NativeCompute = @ptrCast(@alignCast(cb.ptr));
+        native.quantized_activation_policy = .strict_f32;
+    }
     if (opts.debug_gemma4_target) {
         try printGemma4TargetDebug(&cb, tokenizer, model.manifest, gpt_config, prompt_encoded.ids[0..countPromptTokens(prompt_encoded.attention_mask)]);
     }
@@ -1029,11 +1044,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         null;
     defer if (draft_cb) |*backend| backend.deinit();
 
-    var kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
-    if (explicit_partition_backend == .pjrt or (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model)) kv_pool_config.store_cpu_bytes = false;
-    kv_pool_config.demand_paged_host_blocks = backend_kind == .cuda;
+    const kv_pool_config = route.poolPlan(backend_kind, kv_dtype, &gpt_config);
     const pool_id = try kv_manager.addPool(kv_pool_config);
-    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
+    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, @import("execution/decoder_storage.zig").requestStoragePool(kv_pool_config));
     defer kv_storage.deinit();
     if (opts.stage_device_kv != .automatic and kv_dtype != .f16) return error.InvalidArguments;
     if (opts.stage_device_kv != .automatic or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("ANTFLY_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
@@ -1053,7 +1066,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
 
     var cuda_gemma_prefill_prewarm_ms: u64 = 0;
-    if (cudaGemmaPrefillPrewarmEnabled()) {
+    {
         const prewarm_started_at = std.Io.Timestamp.now(io, .awake);
         // Prewarm is a pure residency optimization; a failure must not
         // abort the generation the real prefill could still serve.
@@ -1088,7 +1101,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (draft_model != null) {
         if (draft_gpt_config) |draft_cfg| {
             draft_kv_manager = runtime.kv.manager.KvManager.init(allocator);
-            const draft_pool_config = decoder_storage.poolPlan(draft_backend_kind.?, draft_kv_dtype.?, &draft_cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+            const draft_pool_config = decoder_storage.poolPlan(draft_backend_kind.?, draft_kv_dtype.?, &draft_cfg, .{ .force_sliding_trim = false });
             const draft_pool_id = try draft_kv_manager.?.addPool(draft_pool_config);
             draft_decode_state = generation.NativeDecodeState.initPaged(allocator, &draft_kv_manager.?, draft_pool_id, null);
         }
@@ -1155,6 +1168,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .pjrt_admission = if (explicit_partition_backend == .pjrt) &pjrt_admission_policy else null,
         .pjrt_plugin_path = pjrt_plugin_path,
     };
+    const prefill_logits: ?[]f32 = if (opts.prefill_logits_path != null) try allocator.alloc(f32, gpt_config.vocab_size) else null;
+    defer if (prefill_logits) |row| allocator.free(row);
+    pipeline.prefill_logits_out = prefill_logits;
 
     if (opts.pipeline_stage) |range| {
         if (!@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(gpt_config)) return error.UnsupportedShape;
@@ -1314,6 +1330,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         return err;
     };
+    if (opts.prefill_logits_path) |path| try c_file.writeF32LeFile(allocator, io, path, prefill_logits.?);
     const finished_generate_at = std.Io.Timestamp.now(io, .awake);
     // Drain buffered per-op profile events (single host sync, off the hot path)
     // so the prefill/decode profile counters below reflect the whole request.
@@ -1370,30 +1387,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         );
     }
 
-    if (!opts.stream) print("{s}\n", .{result.text});
-    if (opts.print_token_ids) {
-        if (result.token_ids) |ids| {
-            print("token_ids:", .{});
-            for (ids) |id| print(" {d}", .{id});
-            print("\n", .{});
-        } else {
-            print("token_ids=unavailable\n", .{});
-        }
-    }
-    if (opts.print_finish_reason or opts.print_token_count) {
-        if (opts.print_finish_reason and opts.print_token_count) {
-            print("finish_reason={s} tokens={d}\n", .{ result.finish_reason, result.tokens_used });
-        } else if (opts.print_finish_reason) {
-            print("finish_reason={s}\n", .{result.finish_reason});
-        } else {
-            print("tokens={d}\n", .{result.tokens_used});
-        }
-    }
-    if (opts.print_timing) printSpeculativeStats(&result);
+    printGenerationResult(opts, &result);
     if (opts.print_timing) {
-        if (build_options.enable_metal and explicit_partition_backend == .metal and compiled_attachment_target == .whole_model) {
-            printLiveWholeModelExecutorDetails(graph_cache.getSessionCompiledModelRuntime(.metal, .whole_model));
-        }
         print(
             "timing_ms: load_model={d} prompt_prep={d} scheduler={d} backend_setup={d} decode_setup={d} generate={d} total={d}\n",
             .{
@@ -1783,10 +1778,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_shared={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                         .{
                             generate_stats.launch_attention_gqa_decode,
-                            generate_stats.launch_attention_gqa_decode_generated,
                             generate_stats.launch_attention_gqa_decode_score_prework,
                             generate_stats.launch_attention_gqa_decode_score_prework_serial,
                             generate_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -1798,6 +1792,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.launch_attention_gqa_decode_score_prework_tiled64_forbidden_routes,
                             generate_stats.launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks,
                             generate_stats.launch_attention_gqa_decode_fast,
+                            generate_stats.launch_attention_gqa_decode_wide,
+                            generate_stats.launch_attention_gqa_decode_shared,
                             generate_stats.launch_attention_gqa_decode_fast_fallbacks,
                             generate_stats.launch_attention_gqa_prefill_fast,
                             generate_stats.launch_attention_gqa_prefill_tiled,
@@ -1831,18 +1827,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_decode_splitk_online_sm89: active={d} hd256={d} hd512={d} fallbacks={d} ineligible_fallbacks={d} symbol_fallbacks={d} forbidden_routes={d}\n",
-                        .{
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
-                        },
-                    );
-                    print(
                         "cuda_generate_rates: launches_per_token={d:.3} syncs_per_token={d:.3}\n",
                         .{
                             perToken(generate_stats.kernel_launches, result.tokens_used),
@@ -1850,7 +1834,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_graph_capture_counts: begins={d} replays={d} discards={d} instantiates={d} update_successes={d} update_failures={d} update_unavailable={d} scalar_updates={d} persistent_replays={d} capacity_skips={d}\n",
+                        "cuda_generate_graph_capture_counts: begins={d} replays={d} discards={d} instantiates={d} update_successes={d} update_failures={d} update_unavailable={d} scalar_updates={d} persistent_replays={d} capacity_skips={d} route_downgrades={d}\n",
                         .{
                             generate_stats.cuda_graph_capture_begins,
                             generate_stats.cuda_graph_capture_replays,
@@ -1862,6 +1846,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.cuda_graph_capture_scalar_updates,
                             generate_stats.cuda_graph_capture_persistent_replays,
                             generate_stats.cuda_graph_capture_capacity_skips,
+                            generate_stats.capture_route_downgrades,
                         },
                     );
                     print(
@@ -1874,7 +1859,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} generated_q6_k_q8_1_hits={d} generated_q6_k_q8_1_fallbacks={d} fallbacks={d}\n",
+                        "cuda_generate_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} fallbacks={d}\n",
                         .{
                             generate_stats.lm_head_argmax_fused_q8,
                             generate_stats.lm_head_argmax_fused_q4_0,
@@ -1882,8 +1867,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                             generate_stats.lm_head_argmax_fused_q4,
                             generate_stats.lm_head_argmax_fused_q6,
-                            generate_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                            generate_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                             generate_stats.lm_head_argmax_fallbacks,
                         },
                     );
@@ -2093,10 +2076,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_shared={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                     .{
                         cuda_stats.launch_attention_gqa_decode,
-                        cuda_stats.launch_attention_gqa_decode_generated,
                         cuda_stats.launch_attention_gqa_decode_score_prework,
                         cuda_stats.launch_attention_gqa_decode_score_prework_serial,
                         cuda_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -2108,6 +2090,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         cuda_stats.launch_attention_gqa_decode_score_prework_tiled64_forbidden_routes,
                         cuda_stats.launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks,
                         cuda_stats.launch_attention_gqa_decode_fast,
+                        cuda_stats.launch_attention_gqa_decode_wide,
+                        cuda_stats.launch_attention_gqa_decode_shared,
                         cuda_stats.launch_attention_gqa_decode_fast_fallbacks,
                         cuda_stats.launch_attention_gqa_prefill_fast,
                         cuda_stats.launch_attention_gqa_prefill_tiled,
@@ -2138,18 +2122,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         cuda_stats.launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512,
                         cuda_stats.launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3,
                         cuda_stats.launch_attention_gqa_scalar,
-                    },
-                );
-                print(
-                    "cuda_decode_splitk_online_sm89: active={d} hd256={d} hd512={d} fallbacks={d} ineligible_fallbacks={d} symbol_fallbacks={d} forbidden_routes={d}\n",
-                    .{
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
                     },
                 );
                 print(
@@ -2287,7 +2259,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} generated_q6_k_q8_1_hits={d} generated_q6_k_q8_1_fallbacks={d} fallbacks={d}\n",
+                    "cuda_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} fallbacks={d}\n",
                     .{
                         cuda_stats.lm_head_argmax_fused_q8,
                         cuda_stats.lm_head_argmax_fused_q4_0,
@@ -2295,8 +2267,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         cuda_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                         cuda_stats.lm_head_argmax_fused_q4,
                         cuda_stats.lm_head_argmax_fused_q6,
-                        cuda_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                        cuda_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                         cuda_stats.lm_head_argmax_fallbacks,
                     },
                 );
@@ -2374,45 +2344,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_q4_0_generated_counts: mmv_hits={d} mmv_fallbacks={d} mm_hits={d} mm_fallbacks={d} pair_hits={d} pair_fallbacks={d} pair_q8_hits={d} pair_q8_fallbacks={d} down_q8_hits={d} down_q8_fallbacks={d} e2b_pair_q8_hits={d} e2b_pair_q8_fallbacks={d} e2b_down_q8_hits={d} e2b_down_q8_fallbacks={d} e2b_pair_only_hits={d} e2b_pair_only_fallbacks={d} e2b_exact_pair_f32_hits={d} e2b_exact_pair_f32_fallbacks={d} e2b_exact_down_f32_hits={d} e2b_exact_down_f32_fallbacks={d} catalog_resolve_attempts={d} catalog_resolve_misses={d} catalog_hits={d} catalog_fallbacks={d}\n",
-                    .{
-                        cuda_stats.q4_0_generated_mmv_hits,
-                        cuda_stats.q4_0_generated_mmv_fallbacks,
-                        cuda_stats.q4_0_generated_mm_hits,
-                        cuda_stats.q4_0_generated_mm_fallbacks,
-                        cuda_stats.q4_0_generated_pair_hits,
-                        cuda_stats.q4_0_generated_pair_fallbacks,
-                        cuda_stats.q4_0_generated_pair_q8_hits,
-                        cuda_stats.q4_0_generated_pair_q8_fallbacks,
-                        cuda_stats.q4_0_generated_down_q8_hits,
-                        cuda_stats.q4_0_generated_down_q8_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_pair_q8_hits,
-                        cuda_stats.q4_0_generated_e2b_pair_q8_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_down_q8_hits,
-                        cuda_stats.q4_0_generated_e2b_down_q8_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_pair_only_hits,
-                        cuda_stats.q4_0_generated_e2b_pair_only_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_exact_pair_f32_hits,
-                        cuda_stats.q4_0_generated_e2b_exact_pair_f32_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_exact_down_f32_hits,
-                        cuda_stats.q4_0_generated_e2b_exact_down_f32_fallbacks,
-                        cuda_stats.generated_kernel_catalog_resolve_attempts,
-                        cuda_stats.generated_kernel_catalog_resolve_misses,
-                        cuda_stats.generated_kernel_catalog_hits,
-                        cuda_stats.generated_kernel_catalog_fallbacks,
-                    },
-                );
-                print(
-                    "cuda_q4_0_ggml_q8_1_counts: e2b_ffn_hits={d} e2b_ffn_fallbacks={d} quantize_fallbacks={d} pair_fallbacks={d} down_fallbacks={d}\n",
-                    .{
-                        cuda_stats.q4_0_ggml_q8_1_e2b_ffn_hits,
-                        cuda_stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks,
-                        cuda_stats.q4_0_ggml_q8_1_quantize_fallbacks,
-                        cuda_stats.q4_0_ggml_q8_1_pair_fallbacks,
-                        cuda_stats.q4_0_ggml_q8_1_down_fallbacks,
-                    },
-                );
-                print(
                     "cuda_quant_kernel_plan: planned={d} handwritten_production={d} generated_production={d} unsupported_routes={d} generated_candidates={d} generated_artifact_missing={d} generated_runtime_not_wired={d} unsupported={d} unsupported_format={d} unsupported_shape={d} unsupported_epilogue={d} unsupported_backend={d} tensor_core_repack_required={d}\n",
                     .{
                         cuda_stats.quant_kernel_planned_ops,
@@ -2438,24 +2369,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_mtp_counts: preproject_fused_hits={d} preproject_fused_f32_weight_hits={d} preproject_fused_bf16_weight_hits={d} preproject_fused_f16_weight_hits={d} preproject_fused_fallbacks={d} masked_select_fused_hits={d} masked_select_fused_f32_weight_hits={d} masked_select_fused_bf16_weight_hits={d} masked_select_fused_f16_weight_hits={d} masked_select_fused_fallbacks={d} masked_select_hidden_fused_hits={d} masked_select_hidden_fused_bf16_hits={d} masked_select_hidden_multiblock_hits={d} masked_select_hidden_fused_fallbacks={d} masked_argmax_hits={d} masked_argmax_fallbacks={d} verify_device_hits={d} verify_device_fallbacks={d} verify_result_downloads={d} verify_choice_downloads={d}\n",
+                    "cuda_mtp_counts: preproject_fused_hits={d} preproject_fused_f32_weight_hits={d} preproject_fused_bf16_weight_hits={d} preproject_fused_f16_weight_hits={d} preproject_fused_fallbacks={d} verify_device_hits={d} verify_device_fallbacks={d} verify_result_downloads={d} verify_choice_downloads={d}\n",
                     .{
                         cuda_stats.mtp_preproject_fused_hits,
                         cuda_stats.mtp_preproject_fused_f32_weight_hits,
                         cuda_stats.mtp_preproject_fused_bf16_weight_hits,
                         cuda_stats.mtp_preproject_fused_f16_weight_hits,
                         cuda_stats.mtp_preproject_fused_fallbacks,
-                        cuda_stats.mtp_masked_select_fused_hits,
-                        cuda_stats.mtp_masked_select_fused_f32_weight_hits,
-                        cuda_stats.mtp_masked_select_fused_bf16_weight_hits,
-                        cuda_stats.mtp_masked_select_fused_f16_weight_hits,
-                        cuda_stats.mtp_masked_select_fused_fallbacks,
-                        cuda_stats.mtp_masked_select_hidden_fused_hits,
-                        cuda_stats.mtp_masked_select_hidden_fused_bf16_hits,
-                        cuda_stats.mtp_masked_select_hidden_multiblock_hits,
-                        cuda_stats.mtp_masked_select_hidden_fused_fallbacks,
-                        cuda_stats.mtp_masked_argmax_hits,
-                        cuda_stats.mtp_masked_argmax_fallbacks,
                         cuda_stats.mtp_verify_commit_device_hits,
                         cuda_stats.mtp_verify_commit_device_fallbacks,
                         cuda_stats.mtp_verify_commit_result_downloads,
@@ -2488,7 +2408,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             if (draft_model) |loaded_draft| {
                 if (session_factory.getCudaRuntimeStats(loaded_draft.session)) |draft_cuda_stats| {
                     print(
-                        "draft_cuda_counts: launches={d} syncs={d} upload_syncs={d} download_syncs={d} linear={d} argmax={d} h2d={d} d2h={d} cross_backend_copies={d} cross_backend_bytes={d} cross_backend_event_records={d} cross_backend_event_waits={d} cross_backend_sync_fallbacks={d} mtp_preproject_fused_hits={d} mtp_preproject_fused_fallbacks={d} mtp_masked_select_fused_hits={d} mtp_masked_select_fused_fallbacks={d} mtp_masked_select_hidden_fused_hits={d} mtp_masked_select_hidden_multiblock_hits={d} mtp_masked_select_hidden_fused_fallbacks={d} mtp_masked_argmax_hits={d} mtp_masked_argmax_fallbacks={d} device_kv_attempts={d} device_kv_successes={d} device_kv_reads={d} device_kv_writes={d} device_kv_fail_read={d} device_kv_fail_shape={d}\n",
+                        "draft_cuda_counts: launches={d} syncs={d} upload_syncs={d} download_syncs={d} linear={d} argmax={d} h2d={d} d2h={d} cross_backend_copies={d} cross_backend_bytes={d} cross_backend_event_records={d} cross_backend_event_waits={d} cross_backend_sync_fallbacks={d} mtp_preproject_fused_hits={d} mtp_preproject_fused_fallbacks={d} device_kv_attempts={d} device_kv_successes={d} device_kv_reads={d} device_kv_writes={d} device_kv_fail_read={d} device_kv_fail_shape={d}\n",
                         .{
                             draft_cuda_stats.kernel_launches,
                             draft_cuda_stats.stream_syncs,
@@ -2505,13 +2425,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             draft_cuda_stats.cross_backend_sync_fallbacks,
                             draft_cuda_stats.mtp_preproject_fused_hits,
                             draft_cuda_stats.mtp_preproject_fused_fallbacks,
-                            draft_cuda_stats.mtp_masked_select_fused_hits,
-                            draft_cuda_stats.mtp_masked_select_fused_fallbacks,
-                            draft_cuda_stats.mtp_masked_select_hidden_fused_hits,
-                            draft_cuda_stats.mtp_masked_select_hidden_multiblock_hits,
-                            draft_cuda_stats.mtp_masked_select_hidden_fused_fallbacks,
-                            draft_cuda_stats.mtp_masked_argmax_hits,
-                            draft_cuda_stats.mtp_masked_argmax_fallbacks,
                             draft_cuda_stats.device_kv_attempts,
                             draft_cuda_stats.device_kv_successes,
                             draft_cuda_stats.device_kv_reads,
@@ -2551,6 +2464,82 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             draft_cuda_generate_stats,
         );
     }
+}
+
+fn printGenerationResult(opts: Options, result: *const generation.GenerationResult) void {
+    if (!opts.stream) print("{s}\n", .{result.text});
+    if (opts.print_token_ids) {
+        if (result.token_ids) |ids| {
+            print("token_ids:", .{});
+            for (ids) |id| print(" {d}", .{id});
+            print("\n", .{});
+        } else {
+            print("token_ids=unavailable\n", .{});
+        }
+    }
+    if (opts.print_finish_reason or opts.print_token_count) {
+        if (opts.print_finish_reason and opts.print_token_count) {
+            print("finish_reason={s} tokens={d}\n", .{ result.finish_reason, result.tokens_used });
+        } else if (opts.print_finish_reason) {
+            print("finish_reason={s}\n", .{result.finish_reason});
+        } else {
+            print("tokens={d}\n", .{result.tokens_used});
+        }
+    }
+    if (opts.print_timing) printSpeculativeStats(result);
+}
+
+fn runResidentGenerate(
+    comptime Pipeline: type,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: Options,
+    model: *model_manager_mod.LoadedModel,
+    resident: anytype,
+    messages: []const generation.Message,
+    requested: generation.GenerationConfig,
+    started_at: std.Io.Timestamp,
+    loaded_at: std.Io.Timestamp,
+) !void {
+    if (opts.mode == .compiled or opts.compiled_target != null or opts.raw_prompt or opts.no_bos or
+        opts.raw_decode_bench or opts.no_chat_template or opts.print_prompt or opts.print_prompt_token_ids or
+        opts.print_chat_template_status or opts.prefill_chunk_size != 0 or opts.draft_model != null or
+        opts.video_path != null or opts.audio_count != 0 or opts.pipeline_stage != null or opts.prefill_logits_path != null) return error.InvalidArguments;
+    var config = requested;
+    config.cache_dtype = opts.cache_dtype;
+    var pipeline = try Pipeline.init(allocator, resident, model.session, model.getTokenizer(), .{ .io = io, .native_call_policy = .in_process }, messages, config, null);
+    defer pipeline.deinit();
+    const prepared_at = std.Io.Timestamp.now(io, .awake);
+    var result = try generateWithOptionalStreaming(&pipeline, messages, config, opts.stream);
+    defer result.deinit();
+    const finished_at = std.Io.Timestamp.now(io, .awake);
+    const elapsed = durationMillis(prepared_at, finished_at);
+    if (result.timing_ms) |*timing| timing.total = elapsed;
+    printGenerationResult(opts, &result);
+    if (opts.print_timing) print("timing_ms: load_model={d} prompt_prep={d} generate={d} total={d}\n", .{
+        durationMillis(started_at, loaded_at), durationMillis(loaded_at, prepared_at), elapsed, durationMillis(started_at, finished_at),
+    });
+    if (opts.json_timing_path) |path| try writeJsonTiming(
+        allocator,
+        io,
+        path,
+        opts.model_dir,
+        @tagName(model.session.backend()),
+        &result,
+        durationMillis(started_at, loaded_at),
+        durationMillis(loaded_at, prepared_at),
+        0,
+        0,
+        0,
+        elapsed,
+        durationMillis(started_at, finished_at),
+        null,
+        .{},
+        null,
+        null,
+        null,
+        null,
+    );
 }
 
 fn generateHelpRequested(args: []const []const u8) bool {
@@ -2611,11 +2600,7 @@ fn runRawDecodeBench(
     defer if (last_hidden) |hidden| cb.free(hidden);
     var last_token_tensor: ?ops.CT = null;
     defer if (last_token_tensor) |token| cb.free(token);
-    const include_greedy_token = rawDecodeBenchGreedyTokenTensorEnabled();
-    const scope = if (include_greedy_token)
-        "greedy_token_tensor_no_host_resolution"
-    else
-        "hidden_decode_no_lm_head_sampler";
+    const scope = "hidden_decode_no_lm_head_sampler";
 
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
     var offset: usize = 0;
@@ -2654,20 +2639,6 @@ fn runRawDecodeBench(
         for (resident_token_tensors.items) |token_tensor| cb.free(token_tensor);
         resident_token_tensors.deinit(allocator);
     }
-    if (rawDecodeBenchResidentTokenInputsEnabled()) {
-        var idx: usize = 0;
-        while (idx < total_decode_steps) : (idx += 1) {
-            const token_id = rawDecodeBenchToken(idx, gpt_config.vocab_size);
-            const token_id_i32 = std.math.cast(i32, token_id) orelse return error.InvalidTokenId;
-            token_buf_i32[0] = token_id_i32;
-            const token_tensor = (try cb.fromInt32Shape(token_buf_i32[0..], &token_shape)) orelse break;
-            try resident_token_tensors.append(allocator, token_tensor);
-        }
-        if (resident_token_tensors.items.len != total_decode_steps) {
-            for (resident_token_tensors.items) |token_tensor| cb.free(token_tensor);
-            resident_token_tensors.clearRetainingCapacity();
-        }
-    }
     const use_resident_token_tensors = resident_token_tensors.items.len == total_decode_steps;
     const device_warmup_ms = try runRawDecodeDeviceWarmup(allocator, io, cb);
 
@@ -2693,19 +2664,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,
@@ -2761,19 +2719,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,
@@ -2824,11 +2769,11 @@ fn runRawDecodeDeviceWarmup(
     cb: *const ops.ComputeBackend,
 ) !u64 {
     _ = allocator;
-    const target_ms = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_MS") orelse 0;
-    const fixed_iters = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_ITERS") orelse 0;
+    const target_ms = 0;
+    const fixed_iters = 0;
     if (target_ms == 0 and fixed_iters == 0) return 0;
 
-    const warmup_mb = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_MB") orelse 256;
+    const warmup_mb = 256;
     const warmup_bytes = try std.math.mul(usize, warmup_mb, 1024 * 1024);
     const iterations = if (fixed_iters != 0) fixed_iters else @max(target_ms, 1);
     const started_at = std.Io.Timestamp.now(io, .awake);
@@ -2837,15 +2782,7 @@ fn runRawDecodeDeviceWarmup(
 }
 
 fn rawDecodeBenchWarmupTokens() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_WARMUP_TOKENS") orelse 0;
-}
-
-fn rawDecodeBenchResidentTokenInputsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_RAW_DECODE_RESIDENT_TOKEN_INPUTS", false);
-}
-
-fn rawDecodeBenchGreedyTokenTensorEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_RAW_DECODE_GREEDY_TOKEN_TENSOR", false);
+    return 0;
 }
 
 fn rawDecodeBenchToken(index: usize, vocab_size: u32) i64 {
@@ -3110,6 +3047,7 @@ fn cudaStatsCompactJson(
         \\"graph_capture_scalar_updates":{d},
         \\"graph_capture_persistent_replays":{d},
         \\"graph_capture_capacity_skips":{d},
+        \\"graph_capture_route_downgrades":{d},
         \\"temp_arena_plan_observations":{d},
         \\"temp_arena_plan_activations":{d},
         \\"temp_arena_plan_invalidations":{d},
@@ -3143,6 +3081,7 @@ fn cudaStatsCompactJson(
             stats.cuda_graph_capture_scalar_updates,
             stats.cuda_graph_capture_persistent_replays,
             stats.cuda_graph_capture_capacity_skips,
+            stats.capture_route_downgrades,
             stats.cuda_temp_arena_plan_observations,
             stats.cuda_temp_arena_plan_activations,
             stats.cuda_temp_arena_plan_invalidations,
@@ -3228,21 +3167,7 @@ fn cudaStatsCompactJson(
         \\"lm_head_argmax_q4_0_q8_1_fallbacks":{d},
         \\"lm_head_argmax_fused_q4":{d},
         \\"lm_head_argmax_fused_q6":{d},
-        \\"lm_head_argmax_generated_q6_k_q8_1_hits":{d},
-        \\"lm_head_argmax_generated_q6_k_q8_1_fallbacks":{d},
         \\"lm_head_argmax_fallbacks":{d},
-        \\"q4_0_generated_e2b_pair_q8_hits":{d},
-        \\"q4_0_generated_e2b_pair_q8_fallbacks":{d},
-        \\"q4_0_generated_e2b_down_q8_hits":{d},
-        \\"q4_0_generated_e2b_down_q8_fallbacks":{d},
-        \\"q4_0_generated_e2b_exact_pair_f32_hits":{d},
-        \\"q4_0_generated_e2b_exact_pair_f32_fallbacks":{d},
-        \\"q4_0_generated_e2b_exact_down_f32_hits":{d},
-        \\"q4_0_generated_e2b_exact_down_f32_fallbacks":{d},
-        \\"generated_kernel_catalog_resolve_attempts":{d},
-        \\"generated_kernel_catalog_resolve_misses":{d},
-        \\"generated_kernel_catalog_hits":{d},
-        \\"generated_kernel_catalog_fallbacks":{d},
         \\
     ,
         .{
@@ -3262,33 +3187,12 @@ fn cudaStatsCompactJson(
             stats.lm_head_argmax_q4_0_q8_1_fallbacks,
             stats.lm_head_argmax_fused_q4,
             stats.lm_head_argmax_fused_q6,
-            stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-            stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
             stats.lm_head_argmax_fallbacks,
-            stats.q4_0_generated_e2b_pair_q8_hits,
-            stats.q4_0_generated_e2b_pair_q8_fallbacks,
-            stats.q4_0_generated_e2b_down_q8_hits,
-            stats.q4_0_generated_e2b_down_q8_fallbacks,
-            stats.q4_0_generated_e2b_exact_pair_f32_hits,
-            stats.q4_0_generated_e2b_exact_pair_f32_fallbacks,
-            stats.q4_0_generated_e2b_exact_down_f32_hits,
-            stats.q4_0_generated_e2b_exact_down_f32_fallbacks,
-            stats.generated_kernel_catalog_resolve_attempts,
-            stats.generated_kernel_catalog_resolve_misses,
-            stats.generated_kernel_catalog_hits,
-            stats.generated_kernel_catalog_fallbacks,
         },
     );
     try appendFmt(
         allocator,
         &out,
-        \\"q4_0_generated_e2b_pair_only_hits":{d},
-        \\"q4_0_generated_e2b_pair_only_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_e2b_ffn_hits":{d},
-        \\"q4_0_ggml_q8_1_e2b_ffn_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_quantize_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_pair_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_down_fallbacks":{d},
         \\"bf16_cublaslt_tuning_tuned_calls":{d},
         \\"bf16_cublaslt_tuning_heuristic_calls":{d},
         \\"bf16_cublaslt_tuning_api_fallbacks":{d},
@@ -3298,13 +3202,6 @@ fn cudaStatsCompactJson(
         \\
     ,
         .{
-            stats.q4_0_generated_e2b_pair_only_hits,
-            stats.q4_0_generated_e2b_pair_only_fallbacks,
-            stats.q4_0_ggml_q8_1_e2b_ffn_hits,
-            stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks,
-            stats.q4_0_ggml_q8_1_quantize_fallbacks,
-            stats.q4_0_ggml_q8_1_pair_fallbacks,
-            stats.q4_0_ggml_q8_1_down_fallbacks,
             stats.bf16_cublaslt_tuning_tuned_calls,
             stats.bf16_cublaslt_tuning_heuristic_calls,
             stats.bf16_cublaslt_tuning_api_fallbacks,
@@ -3353,17 +3250,6 @@ fn cudaStatsCompactJson(
         \\"mtp_preproject_fused_bf16_weight_hits":{d},
         \\"mtp_preproject_fused_f16_weight_hits":{d},
         \\"mtp_preproject_fused_fallbacks":{d},
-        \\"mtp_masked_select_fused_hits":{d},
-        \\"mtp_masked_select_fused_f32_weight_hits":{d},
-        \\"mtp_masked_select_fused_bf16_weight_hits":{d},
-        \\"mtp_masked_select_fused_f16_weight_hits":{d},
-        \\"mtp_masked_select_fused_fallbacks":{d},
-        \\"mtp_masked_select_hidden_fused_hits":{d},
-        \\"mtp_masked_select_hidden_fused_bf16_hits":{d},
-        \\"mtp_masked_select_hidden_multiblock_hits":{d},
-        \\"mtp_masked_select_hidden_fused_fallbacks":{d},
-        \\"mtp_masked_argmax_hits":{d},
-        \\"mtp_masked_argmax_fallbacks":{d},
         \\"mtp_verify_commit_device_hits":{d},
         \\"mtp_verify_commit_device_fallbacks":{d},
         \\"mtp_verify_commit_result_downloads":{d},
@@ -3376,17 +3262,6 @@ fn cudaStatsCompactJson(
             stats.mtp_preproject_fused_bf16_weight_hits,
             stats.mtp_preproject_fused_f16_weight_hits,
             stats.mtp_preproject_fused_fallbacks,
-            stats.mtp_masked_select_fused_hits,
-            stats.mtp_masked_select_fused_f32_weight_hits,
-            stats.mtp_masked_select_fused_bf16_weight_hits,
-            stats.mtp_masked_select_fused_f16_weight_hits,
-            stats.mtp_masked_select_fused_fallbacks,
-            stats.mtp_masked_select_hidden_fused_hits,
-            stats.mtp_masked_select_hidden_fused_bf16_hits,
-            stats.mtp_masked_select_hidden_multiblock_hits,
-            stats.mtp_masked_select_hidden_fused_fallbacks,
-            stats.mtp_masked_argmax_hits,
-            stats.mtp_masked_argmax_fallbacks,
             stats.mtp_verify_commit_device_hits,
             stats.mtp_verify_commit_device_fallbacks,
             stats.mtp_verify_commit_result_downloads,
@@ -3438,19 +3313,9 @@ fn cudaStatsCompactJson(
     return try out.toOwnedSlice(allocator);
 }
 
-test "compact CUDA stats serialize generated catalog and legacy FFN counters" {
+test "compact CUDA stats serialize prefill attention and device KV counters" {
     if (build_options.enable_cuda) {
         var stats = session_factory.CudaRuntimeStats{};
-        stats.q4_0_generated_e2b_pair_q8_hits = 11;
-        stats.q4_0_generated_e2b_pair_q8_fallbacks = 12;
-        stats.q4_0_generated_e2b_down_q8_hits = 13;
-        stats.q4_0_generated_e2b_down_q8_fallbacks = 14;
-        stats.q4_0_generated_e2b_pair_only_hits = 15;
-        stats.q4_0_generated_e2b_pair_only_fallbacks = 16;
-        stats.generated_kernel_catalog_resolve_attempts = 17;
-        stats.generated_kernel_catalog_resolve_misses = 18;
-        stats.generated_kernel_catalog_hits = 19;
-        stats.generated_kernel_catalog_fallbacks = 20;
         stats.launch_attention_gqa_prefill_tiled_f16_exact = 21;
         stats.launch_attention_gqa_prefill_tiled_f16_exact_hd256 = 22;
         stats.launch_attention_gqa_prefill_tiled_f16_exact_hd512 = 23;
@@ -3487,16 +3352,6 @@ test "compact CUDA stats serialize generated catalog and legacy FFN counters" {
         stats.device_kv_fail_shape = 54;
         const json = try cudaStatsCompactJson(std.testing.allocator, stats, 1);
         defer std.testing.allocator.free(json);
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_q8_hits\":11"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_q8_fallbacks\":12"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_down_q8_hits\":13"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_down_q8_fallbacks\":14"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_only_hits\":15"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_only_fallbacks\":16"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_resolve_attempts\":17"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_resolve_misses\":18"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_hits\":19"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_fallbacks\":20"));
         try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"launch_attention_gqa_prefill_tiled_f16_exact\":21"));
         try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"launch_attention_gqa_prefill_tiled_f16_exact_hd256\":22"));
         try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"launch_attention_gqa_prefill_tiled_f16_exact_hd512\":23"));
@@ -3653,8 +3508,7 @@ fn metalStatsCompactJson(
         \\"generated_flash_prefill":{d},
         \\"generated_flash_prefill_hd512":{d},
         \\"prefill_direct_kv":{d},
-        \\"prefill_paged_kv":{d},
-        \\"generated_rms_norm":{d}
+        \\"prefill_paged_kv":{d}
         \\}},
         \\"decode_gqa_split_policy":{{
         \\"min_kv":{d},
@@ -3679,7 +3533,6 @@ fn metalStatsCompactJson(
             provider.metal_runtime_generated_attention_flash_prefill_hd512_calls,
             provider.metal_runtime_attention_prefill_direct_kv_calls,
             provider.metal_runtime_attention_prefill_paged_kv_calls,
-            provider.metal_runtime_generated_rms_norm_calls,
             provider.metal_runtime_decode_gqa_split_min_kv_tokens,
             provider.metal_runtime_decode_gqa_split_below_min_kv_calls,
             provider.metal_runtime_prepared_frame_fast_path_calls,
@@ -4365,7 +4218,6 @@ fn writeJsonTiming(
     draft_cuda_generate_stats_opt: ?session_factory.CudaRuntimeStats,
 ) !void {
     const inner_timing = result.timing_ms orelse generation.GenerationTimingMs{};
-    const runtime_stats = graph_mod.metal_executor.getTimingStats();
     const decoder_debug_stats = generation.getDecoderRuntimeDebugStats();
     const decode_ms = if (inner_timing.decode != 0) inner_timing.decode else generate_ms;
     const speculative_json = if (result.speculative) |stats| blk: {
@@ -4490,9 +4342,33 @@ fn writeJsonTiming(
         );
         const profile_json = try profile_out.toOwnedSlice(allocator);
         defer allocator.free(profile_json);
+        const counters = try std.fmt.allocPrint(
+            allocator,
+            \\"draft_source":"{s}",
+            \\"lookup_attempts":{d},
+            \\"lookup_hits":{d},
+            \\"lookup_ns":{d},
+            \\"verification_passes":{d},
+            \\"verification_ns":{d},
+            \\"device_verification_passes":{d},
+            \\"fallback_reason":{f},
+        ,
+            .{
+                stats.draft_source,
+                stats.lookup_attempts,
+                stats.lookup_hits,
+                stats.lookup_ns,
+                stats.rounds,
+                stats.verification_ns,
+                stats.device_verification_passes,
+                std.json.fmt(stats.fallback_reason orelse stats.mtp_disabled_reason, .{}),
+            },
+        );
+        defer allocator.free(counters);
         break :blk try std.fmt.allocPrint(
             allocator,
             \\{{
+            \\{s}
             \\"speculation_policy":"{s}",
             \\"speculation_calibration":"{s}",
             \\"speculation_policy_decision":"{s}",
@@ -4524,6 +4400,7 @@ fn writeJsonTiming(
             \\}}
         ,
             .{
+                counters,
                 stats.speculation_policy.name(),
                 stats.speculation_calibration.name(),
                 stats.speculation_policy_decision.name(),
@@ -4680,6 +4557,7 @@ fn writeJsonTiming(
                 \\"graph_capture_scalar_updates":{d},
                 \\"graph_capture_persistent_replays":{d},
                 \\"graph_capture_capacity_skips":{d},
+                \\"graph_capture_route_downgrades":{d},
                 \\"temp_arena_plan_observations":{d},
                 \\"temp_arena_plan_activations":{d},
                 \\"temp_arena_plan_invalidations":{d},
@@ -4707,6 +4585,7 @@ fn writeJsonTiming(
                     cuda_stats.cuda_graph_capture_scalar_updates,
                     cuda_stats.cuda_graph_capture_persistent_replays,
                     cuda_stats.cuda_graph_capture_capacity_skips,
+                    cuda_stats.capture_route_downgrades,
                     cuda_stats.cuda_temp_arena_plan_observations,
                     cuda_stats.cuda_temp_arena_plan_activations,
                     cuda_stats.cuda_temp_arena_plan_invalidations,
@@ -4723,7 +4602,6 @@ fn writeJsonTiming(
                 \\"launch_rope":{d},
                 \\"launch_attention":{d},
                 \\"launch_attention_gqa_decode":{d},
-                \\"launch_attention_gqa_decode_generated":{d},
                 \\"launch_attention_gqa_decode_score_prework":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial_hd256":{d},
@@ -4757,7 +4635,6 @@ fn writeJsonTiming(
                     cuda_stats.launch_rope,
                     cuda_stats.launch_attention,
                     cuda_stats.launch_attention_gqa_decode,
-                    cuda_stats.launch_attention_gqa_decode_generated,
                     cuda_stats.launch_attention_gqa_decode_score_prework,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -4786,23 +4663,11 @@ fn writeJsonTiming(
             try appendFmt(
                 allocator,
                 &cuda_out,
-                \\"launch_attention_gqa_decode_splitk_online_sm89":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd256":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd512":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes":{d},
+                \\"launch_attention_gqa_decode_wide":{d},
                 \\
             ,
                 .{
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
+                    cuda_stats.launch_attention_gqa_decode_wide,
                 },
             );
             try appendFmt(
@@ -5000,31 +4865,9 @@ fn writeJsonTiming(
                 \\"lm_head_argmax_q4_0_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fused_q4":{d},
                 \\"lm_head_argmax_fused_q6":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_hits":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fallbacks":{d},
                 \\"q4k_decode_fast_hits":{d},
                 \\"q4k_decode_fast_fallbacks":{d},
-                \\"q4_0_generated_mmv_hits":{d},
-                \\"q4_0_generated_mmv_fallbacks":{d},
-                \\"q4_0_generated_mm_hits":{d},
-                \\"q4_0_generated_mm_fallbacks":{d},
-                \\"q4_0_generated_pair_hits":{d},
-                \\"q4_0_generated_pair_fallbacks":{d},
-                \\"q4_0_generated_pair_q8_hits":{d},
-                \\"q4_0_generated_pair_q8_fallbacks":{d},
-                \\"q4_0_generated_down_q8_hits":{d},
-                \\"q4_0_generated_down_q8_fallbacks":{d},
-                \\"q4_0_generated_e2b_pair_q8_hits":{d},
-                \\"q4_0_generated_e2b_pair_q8_fallbacks":{d},
-                \\"q4_0_generated_e2b_down_q8_hits":{d},
-                \\"q4_0_generated_e2b_down_q8_fallbacks":{d},
-                \\"q4_0_generated_e2b_pair_only_hits":{d},
-                \\"q4_0_generated_e2b_pair_only_fallbacks":{d},
-                \\"q4_0_generated_e2b_exact_pair_f32_hits":{d},
-                \\"q4_0_generated_e2b_exact_pair_f32_fallbacks":{d},
-                \\"q4_0_generated_e2b_exact_down_f32_hits":{d},
-                \\"q4_0_generated_e2b_exact_down_f32_fallbacks":{d},
                 \\
             ,
                 .{
@@ -5034,65 +4877,9 @@ fn writeJsonTiming(
                     cuda_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fused_q4,
                     cuda_stats.lm_head_argmax_fused_q6,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fallbacks,
                     cuda_stats.q4k_decode_fast_hits,
                     cuda_stats.q4k_decode_fast_fallbacks,
-                    cuda_stats.q4_0_generated_mmv_hits,
-                    cuda_stats.q4_0_generated_mmv_fallbacks,
-                    cuda_stats.q4_0_generated_mm_hits,
-                    cuda_stats.q4_0_generated_mm_fallbacks,
-                    cuda_stats.q4_0_generated_pair_hits,
-                    cuda_stats.q4_0_generated_pair_fallbacks,
-                    cuda_stats.q4_0_generated_pair_q8_hits,
-                    cuda_stats.q4_0_generated_pair_q8_fallbacks,
-                    cuda_stats.q4_0_generated_down_q8_hits,
-                    cuda_stats.q4_0_generated_down_q8_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_pair_q8_hits,
-                    cuda_stats.q4_0_generated_e2b_pair_q8_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_down_q8_hits,
-                    cuda_stats.q4_0_generated_e2b_down_q8_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_pair_only_hits,
-                    cuda_stats.q4_0_generated_e2b_pair_only_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_exact_pair_f32_hits,
-                    cuda_stats.q4_0_generated_e2b_exact_pair_f32_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_exact_down_f32_hits,
-                    cuda_stats.q4_0_generated_e2b_exact_down_f32_fallbacks,
-                },
-            );
-            try appendFmt(
-                allocator,
-                &cuda_out,
-                \\"q4_0_ggml_q8_1_e2b_ffn_hits":{d},
-                \\"q4_0_ggml_q8_1_e2b_ffn_fallbacks":{d},
-                \\"q4_0_ggml_q8_1_quantize_fallbacks":{d},
-                \\"q4_0_ggml_q8_1_pair_fallbacks":{d},
-                \\"q4_0_ggml_q8_1_down_fallbacks":{d},
-                \\
-            ,
-                .{
-                    cuda_stats.q4_0_ggml_q8_1_e2b_ffn_hits,
-                    cuda_stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks,
-                    cuda_stats.q4_0_ggml_q8_1_quantize_fallbacks,
-                    cuda_stats.q4_0_ggml_q8_1_pair_fallbacks,
-                    cuda_stats.q4_0_ggml_q8_1_down_fallbacks,
-                },
-            );
-            try appendFmt(
-                allocator,
-                &cuda_out,
-                \\"generated_kernel_catalog_resolve_attempts":{d},
-                \\"generated_kernel_catalog_resolve_misses":{d},
-                \\"generated_kernel_catalog_hits":{d},
-                \\"generated_kernel_catalog_fallbacks":{d},
-                \\
-            ,
-                .{
-                    cuda_stats.generated_kernel_catalog_resolve_attempts,
-                    cuda_stats.generated_kernel_catalog_resolve_misses,
-                    cuda_stats.generated_kernel_catalog_hits,
-                    cuda_stats.generated_kernel_catalog_fallbacks,
                 },
             );
             try appendFmt(
@@ -5448,6 +5235,8 @@ fn writeJsonTiming(
             try appendFmt(
                 allocator,
                 &cuda_generate_out,
+                \\"batched_decode_passes":{d},
+                \\"argmax_choice_downloads":{d},
                 \\"device_kv_attempts":{d},
                 \\"device_kv_successes":{d},
                 \\"device_kv_reads":{d},
@@ -5465,6 +5254,8 @@ fn writeJsonTiming(
                 \\
             ,
                 .{
+                    cuda_stats.batched_decode_passes,
+                    cuda_stats.argmax_choice_downloads,
                     cuda_stats.device_kv_attempts,
                     cuda_stats.device_kv_successes,
                     cuda_stats.device_kv_reads,
@@ -5494,6 +5285,7 @@ fn writeJsonTiming(
                 \\"graph_capture_scalar_updates":{d},
                 \\"graph_capture_persistent_replays":{d},
                 \\"graph_capture_capacity_skips":{d},
+                \\"graph_capture_route_downgrades":{d},
                 \\"temp_arena_plan_observations":{d},
                 \\"temp_arena_plan_activations":{d},
                 \\"temp_arena_plan_invalidations":{d},
@@ -5513,6 +5305,7 @@ fn writeJsonTiming(
                     cuda_stats.cuda_graph_capture_scalar_updates,
                     cuda_stats.cuda_graph_capture_persistent_replays,
                     cuda_stats.cuda_graph_capture_capacity_skips,
+                    cuda_stats.capture_route_downgrades,
                     cuda_stats.cuda_temp_arena_plan_observations,
                     cuda_stats.cuda_temp_arena_plan_activations,
                     cuda_stats.cuda_temp_arena_plan_invalidations,
@@ -5629,7 +5422,6 @@ fn writeJsonTiming(
                 \\"launch_norm_head_rope":{d},
                 \\"launch_attention":{d},
                 \\"launch_attention_gqa_decode":{d},
-                \\"launch_attention_gqa_decode_generated":{d},
                 \\"launch_attention_gqa_decode_score_prework":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial_hd256":{d},
@@ -5664,7 +5456,6 @@ fn writeJsonTiming(
                     cuda_stats.launch_norm_head_rope,
                     cuda_stats.launch_attention,
                     cuda_stats.launch_attention_gqa_decode,
-                    cuda_stats.launch_attention_gqa_decode_generated,
                     cuda_stats.launch_attention_gqa_decode_score_prework,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -5704,23 +5495,11 @@ fn writeJsonTiming(
             try appendFmt(
                 allocator,
                 &cuda_generate_out,
-                \\"launch_attention_gqa_decode_splitk_online_sm89":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd256":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd512":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes":{d},
+                \\"launch_attention_gqa_decode_wide":{d},
                 \\
             ,
                 .{
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
+                    cuda_stats.launch_attention_gqa_decode_wide,
                 },
             );
             try appendFmt(
@@ -5776,8 +5555,6 @@ fn writeJsonTiming(
                 \\"lm_head_argmax_q4_0_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fused_q4":{d},
                 \\"lm_head_argmax_fused_q6":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_hits":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fallbacks":{d},
                 \\"mtp_verify_commit_device_hits":{d},
                 \\"mtp_verify_commit_device_fallbacks":{d},
@@ -5792,8 +5569,6 @@ fn writeJsonTiming(
                     cuda_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fused_q4,
                     cuda_stats.lm_head_argmax_fused_q6,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fallbacks,
                     cuda_stats.mtp_verify_commit_device_hits,
                     cuda_stats.mtp_verify_commit_device_fallbacks,
@@ -5879,26 +5654,6 @@ fn writeJsonTiming(
         try allocator.dupe(u8, "null");
     defer allocator.free(draft_cuda_generate_json);
 
-    const runtime_json = try std.fmt.allocPrint(
-        allocator,
-        \\{{
-        \\"decode_greedy_calls":{d},
-        \\"decode_greedy_device_token_handoff_attempts":{d},
-        \\"decode_greedy_device_token_handoff_hits":{d},
-        \\"decode_greedy_device_token_handoff_fallbacks":{d},
-        \\"decode_greedy_device_token_seeds":{d}
-        \\}}
-    ,
-        .{
-            runtime_stats.decode_greedy_calls,
-            runtime_stats.decode_greedy_device_token_handoff_attempts,
-            runtime_stats.decode_greedy_device_token_handoff_hits,
-            runtime_stats.decode_greedy_device_token_handoff_fallbacks,
-            runtime_stats.decode_greedy_device_token_seeds,
-        },
-    );
-    defer allocator.free(runtime_json);
-
     const generation_decoder_runtime_json = try std.fmt.allocPrint(
         allocator,
         \\{{
@@ -5956,9 +5711,9 @@ fn writeJsonTiming(
         \\"prefill_inner":{d},
         \\"decode_inner":{d},
         \\"text_decode_inner":{d},
+        \\"first_delta_inner":{f},
         \\"total_inner":{d}
         \\}},
-        \\"runtime":{s},
         \\"generation_decoder_runtime":{s},
         \\"speculative":{s},
         \\"metal":{s},
@@ -5990,8 +5745,8 @@ fn writeJsonTiming(
             inner_timing.prefill,
             inner_timing.decode,
             inner_timing.text_decode,
+            std.json.fmt(inner_timing.first_delta, .{}),
             inner_timing.total,
-            runtime_json,
             generation_decoder_runtime_json,
             speculative_json,
             metal_json,
@@ -6154,16 +5909,16 @@ fn printMetalQuantDispatchSummary(metal_snapshot: ops.BackendDebugTimingSnapshot
         },
     );
     print(
-        "metal_attention_dispatch: paged_1x={d} decode_gqa_split={d} generated_decode_1x={d} generated_flash_prefill={d} generated_flash_prefill_hd512={d} prefill_direct_kv={d} prefill_paged_kv={d} generated_rms_norm={d}\n",
+        "metal_attention_dispatch: paged_1x={d} decode_gqa_split={d} generated_decode_1x={d} shared_decode={d} generated_flash_prefill={d} generated_flash_prefill_hd512={d} prefill_direct_kv={d} prefill_paged_kv={d}\n",
         .{
             metal_snapshot.provider.metal_runtime_paged_attention_1x_calls,
             metal_snapshot.provider.metal_runtime_decode_gqa_split_calls,
             metal_snapshot.provider.metal_runtime_generated_attention_decode_1x_calls,
+            metal_snapshot.provider.metal_runtime_shared_decode_attention_calls,
             metal_snapshot.provider.metal_runtime_generated_attention_flash_prefill_calls,
             metal_snapshot.provider.metal_runtime_generated_attention_flash_prefill_hd512_calls,
             metal_snapshot.provider.metal_runtime_attention_prefill_direct_kv_calls,
             metal_snapshot.provider.metal_runtime_attention_prefill_paged_kv_calls,
-            metal_snapshot.provider.metal_runtime_generated_rms_norm_calls,
         },
     );
     print(
@@ -6312,68 +6067,9 @@ fn detailedGpuTimingEnabled() bool {
     return envFlagEnabled("ANTFLY_DEBUG_METAL_TIMING") or envFlagEnabled("ANTFLY_DEBUG_GPT_STATS");
 }
 
-fn metalExecutorReuseProbeEnabled() bool {
-    return envFlagEnabled("ANTFLY_METAL_EXECUTOR_REUSE_PROBE");
-}
-
-fn gemmaPrefillPrewarmEnabled() bool {
-    if (envFlagEnabled("ANTFLY_METAL_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    return envFlagEnabled("ANTFLY_METAL_ENABLE_GEMMA_PREFILL_PREWARM");
-}
-
-fn prefillGreedyTokenEnabled() bool {
-    return !envFlagEnabled("ANTFLY_METAL_DISABLE_PREFILL_GREEDY_TOKEN");
-}
-
-fn runtimeTokenDecodeEnabled() bool {
-    return !envFlagEnabled("ANTFLY_METAL_DISABLE_RUNTIME_TOKEN_DECODE");
-}
-
-fn forcePrefillHostLogits() bool {
-    return envFlagEnabled("ANTFLY_METAL_FORCE_PREFILL_HOST_LOGITS");
-}
-
-fn traceGenerateTopLogitsEnabled() bool {
-    return envFlagEnabled("ANTFLY_METAL_TRACE_GENERATE_TOP_LOGITS");
-}
-
 fn dumpGenerateLogitsPath() ?[]const u8 {
     const path = platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") orelse return null;
     return if (path.len == 0) null else path;
-}
-
-fn parseTeacherForceTokenIdsValue(allocator: std.mem.Allocator, raw: []const u8) ![]i32 {
-    var ids = std.ArrayListUnmanaged(i32).empty;
-    errdefer ids.deinit(allocator);
-    var tokens = std.mem.tokenizeAny(u8, raw, ", \t\r\n");
-    while (tokens.next()) |token| {
-        const id = std.fmt.parseInt(i32, token, 10) catch return error.InvalidTeacherForceTokenIds;
-        try ids.append(allocator, id);
-    }
-    if (ids.items.len == 0) return error.InvalidTeacherForceTokenIds;
-    return ids.toOwnedSlice(allocator);
-}
-
-fn teacherForceTokenIds(allocator: std.mem.Allocator) !?[]i32 {
-    const raw = platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") orelse return null;
-    return try parseTeacherForceTokenIdsValue(allocator, raw);
-}
-
-fn diagnosticGenerateTokenLimit(
-    configured_max_tokens: usize,
-    teacher_force_token_ids: ?[]const i32,
-    dump_logits_path: ?[]const u8,
-) !usize {
-    const ids = teacher_force_token_ids orelse return configured_max_tokens;
-    // Teacher forcing changes model output, so require the paired raw-logit
-    // evidence path instead of allowing a stray environment variable to alter
-    // an ordinary CLI or server request silently.
-    if (dump_logits_path == null) return error.TeacherForceRequiresLogitDump;
-    // Never truncate a requested teacher sequence: a partial quality record can
-    // otherwise look complete while comparing fewer tokens than the fixture.
-    if (configured_max_tokens == 0 or ids.len > configured_max_tokens)
-        return error.TeacherForceTokenCountExceedsMaxTokens;
-    return ids.len;
 }
 
 /// Write the exact host logits produced by the live generation runtime. The
@@ -6398,35 +6094,6 @@ fn dumpGenerateLogits(
     );
 }
 
-fn traceGenerateTopLogits(label: []const u8, step: usize, logits: []const f32) void {
-    if (!traceGenerateTopLogitsEnabled()) return;
-    var top_ids = @as([8]usize, @splat(0));
-    var top_vals = @as([8]f32, @splat(-std.math.inf(f32)));
-    for (logits, 0..) |logit, idx| {
-        var insert_at: ?usize = null;
-        for (top_vals, 0..) |current, slot| {
-            if (logit > current) {
-                insert_at = slot;
-                break;
-            }
-        }
-        if (insert_at) |slot| {
-            var i: usize = top_vals.len - 1;
-            while (i > slot) : (i -= 1) {
-                top_vals[i] = top_vals[i - 1];
-                top_ids[i] = top_ids[i - 1];
-            }
-            top_vals[slot] = logit;
-            top_ids[slot] = idx;
-        }
-    }
-    std.debug.print("generate_top_logits step={d} label={s}:", .{ step, label });
-    for (top_ids, top_vals) |id, value| {
-        std.debug.print(" {d}:{d:.6}", .{ id, value });
-    }
-    std.debug.print("\n", .{});
-}
-
 fn generationKvBackendKind(backend: backends.BackendType) ?runtime.kv.pool.BackendKind {
     return switch (backend) {
         .native => .native,
@@ -6434,26 +6101,6 @@ fn generationKvBackendKind(backend: backends.BackendType) ?runtime.kv.pool.Backe
         .cuda => .cuda,
         .pjrt, .wasm => null,
     };
-}
-
-// Promoted default: prefill residency prewarm is default-on. It is a pure
-// residency optimization guarded downstream to the CUDA backend and Gemma
-// non-MoE configs, and a failure never aborts generation. Explicit env values
-// keep overriding in both directions (the DISABLE variables and an explicit
-// `0` on either enable variable turn it off).
-fn cudaGemmaPrefillPrewarmEnabled() bool {
-    if (envFlagEnabled("ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    if (envFlagEnabled("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    if (platform.env.getenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM")) |_| {
-        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", true)) return false;
-    }
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM")) |_| {
-        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", true)) return false;
-    }
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM",
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", true),
-    );
 }
 
 fn prewarmCudaGemmaPrefillResidency(
@@ -6486,768 +6133,6 @@ fn prewarmCudaGemmaPrefillResidency(
     return true;
 }
 
-fn printLiveWholeModelExecutorDetails(runtime_opt: ?*const graph_mod.model_runtime.ModelRuntime) void {
-    if (runtime_opt) |runtime_model| {
-        runtime_model.printDebugTiming();
-    }
-}
-
-fn isPureGreedyConfig(config: generation.GenerationConfig) bool {
-    return config.temperature <= 0 and
-        config.repetition_penalty == 1.0 and
-        config.frequency_penalty == 0 and
-        config.presence_penalty == 0;
-}
-
-fn liveWholeModelDeclineError(err: anyerror) bool {
-    return switch (err) {
-        error.UnsupportedOperation,
-        error.UnsupportedTensorType,
-        error.UnsupportedShape,
-        error.UnsupportedPrimitiveOp,
-        error.UnsupportedBackend,
-        error.UnsupportedCompileBackend,
-        => true,
-        else => false,
-    };
-}
-
-fn liveWholeModelExecutorRequestedForPreparedA4b(
-    opts: *const Options,
-    prepared_a4b: bool,
-) bool {
-    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
-    const explicit_whole_model = opts.mode != null and opts.mode.? == .compiled and
-        opts.compiled_target != null and opts.compiled_target.? == .whole_model;
-    if (explicit_whole_model and !prepared_a4b) return false;
-    if (!explicit_whole_model and opts.backend != .metal) return false;
-    return switch (opts.backend) {
-        .auto, .native, .metal => true,
-        else => false,
-    };
-}
-
-fn liveWholeModelExecutorRequested(
-    opts: *const Options,
-    gpt_config: gpt_mod.Config,
-) bool {
-    return liveWholeModelExecutorRequestedForPreparedA4b(
-        opts,
-        gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
-    );
-}
-
-fn liveWholeModelFirstGreedyToken(
-    output: *graph_mod.model_runtime.ModelOutput,
-    allocator: std.mem.Allocator,
-    config: *const gpt_mod.Config,
-) !i32 {
-    return @intCast(try output.greedyTokenSuppress(allocator, config.vocab_size, config.suppressTokenIds()));
-}
-
-fn liveWholeModelShouldStopOnEos(gpt_config: gpt_mod.Config, ignore_eos: bool, token_id: i32) bool {
-    return !ignore_eos and token_id >= 0 and gpt_config.isEosToken(@intCast(token_id));
-}
-
-fn liveWholeModelPrefillChunkSize(config: generation.GenerationConfig, prompt_tokens: usize) usize {
-    const admitted = if (config.prefill_chunk_size > 0)
-        config.prefill_chunk_size
-    else
-        runtime.tier.memory.generation_default_prefill_chunk_tokens;
-    return @max(@min(admitted, prompt_tokens), 1);
-}
-
-fn runLiveWholeModelExecutorReuseProbe(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    model: *model_manager_mod.LoadedModel,
-    gpt_config: @import("models/gpt.zig").Config,
-    prompt_ids: []const i64,
-    prefill_chunk_size: usize,
-    kv_dtype: runtime.kv.pool.KvDType,
-) !void {
-    if (!model.session.backend().usesGpuHostedSession()) return;
-
-    gpt_arch.resetDebugTimingStats();
-
-    const started_at = std.Io.Timestamp.now(io, .awake);
-    var executor = (try model.wholeModelExecutor(allocator, kv_dtype)) orelse return;
-    defer executor.deinit();
-    var runtime_model = try executor.createRuntime(allocator);
-    defer runtime_model.deinit();
-    runtime_model.resetDebugTimingStats();
-    const created_runtime_at = std.Io.Timestamp.now(io, .awake);
-
-    var processed: usize = 0;
-    var output_accum: ?graph_mod.model_runtime.ModelOutput = null;
-    errdefer if (output_accum) |*owned| owned.deinit(allocator);
-    const allow_swa_ring = generation.generationKvCapacityPolicyForRoute(
-        .metal_whole_model,
-        gpt_config,
-        .{},
-        kv_dtype,
-    ) == .split_swa_ring;
-    while (processed < prompt_ids.len) {
-        const chunk_end = @min(prompt_ids.len, processed + @max(prefill_chunk_size, 1));
-        if (output_accum) |*owned| owned.deinit(allocator);
-        output_accum = null;
-        output_accum = try runtime_model.prefill(allocator, .{
-            .input_ids = prompt_ids[processed..chunk_end],
-            .seq_len = chunk_end,
-            .query_seq_len = chunk_end - processed,
-            .attention_mode = .paged_prefill,
-            .max_inflight_tokens = if (allow_swa_ring) @max(prefill_chunk_size, 1) else 0,
-            .allow_swa_ring = allow_swa_ring,
-            .kv_only = chunk_end < prompt_ids.len,
-            .force_host_logits = forcePrefillHostLogits(),
-            .prefer_greedy_token = prefillGreedyTokenEnabled() and chunk_end == prompt_ids.len,
-        });
-        processed = chunk_end;
-    }
-    const finished_prefill_at = std.Io.Timestamp.now(io, .awake);
-    var first_token_at = finished_prefill_at;
-    if (runtime_model.capabilities().supports_greedy_decode) {
-        _ = try liveWholeModelFirstGreedyToken(&output_accum.?, allocator, &gpt_config);
-        first_token_at = std.Io.Timestamp.now(io, .awake);
-    }
-    if (output_accum) |*owned| owned.deinit(allocator);
-    const finished_at = first_token_at;
-
-    print(
-        "metal_executor_reuse_ms: backend_setup={d} prefill={d} first_token={d} total={d}\n",
-        .{
-            durationMillis(started_at, created_runtime_at),
-            durationMillis(created_runtime_at, finished_prefill_at),
-            durationMillis(finished_prefill_at, first_token_at),
-            durationMillis(started_at, finished_at),
-        },
-    );
-    print(
-        "metal_executor_reuse_first_token_ms: service={d} prefill={d} sample={d}\n",
-        .{
-            durationMillis(created_runtime_at, first_token_at),
-            durationMillis(created_runtime_at, finished_prefill_at),
-            durationMillis(finished_prefill_at, first_token_at),
-        },
-    );
-    printLiveWholeModelExecutorDetails(&runtime_model);
-}
-
-fn tryRunLiveWholeModelExecutorGenerate(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    opts: *const Options,
-    model: *model_manager_mod.LoadedModel,
-    gpt_config: @import("models/gpt.zig").Config,
-    tokenizer: tokenizer_mod.Tokenizer,
-    config: generation.GenerationConfig,
-    kv_dtype: runtime.kv.pool.KvDType,
-    kv_capacity_policy: runtime.tier.memory.GenerationKvCapacityPolicy,
-    prompt_token_ids: []const i32,
-    prompt_tokens: usize,
-    started_at: std.Io.Timestamp,
-    loaded_model_at: std.Io.Timestamp,
-    encoded_prompt_at: std.Io.Timestamp,
-) !bool {
-    if (!liveWholeModelExecutorRequested(opts, gpt_config)) return false;
-    // Formatted streaming uses the generation pipeline's public-channel projection.
-    if (opts.stream and !opts.raw_prompt) return false;
-    if (generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) return false;
-    if (config.draft_model != null or config.speculation_requested) return false;
-    if (opts.image_count > 0 or opts.audio_count > 0 or opts.video_path != null) return false;
-
-    gpt_arch.resetDebugTimingStats();
-
-    var executor = (model.wholeModelExecutor(allocator, kv_dtype) catch |err| {
-        debugGenerateSetup("live whole-model executor unavailable err={s}", .{@errorName(err)});
-        if (liveWholeModelDeclineError(err)) return false;
-        return err;
-    }) orelse return false;
-    defer executor.deinit();
-
-    var runtime_model = executor.createRuntime(allocator) catch |err| {
-        debugGenerateSetup("live whole-model runtime unavailable err={s}", .{@errorName(err)});
-        if (liveWholeModelDeclineError(err)) return false;
-        return err;
-    };
-    defer runtime_model.deinit();
-    if ((opts.print_timing or opts.json_timing_path != null) and model.session.backend().usesGpuHostedSession()) {
-        runtime_model.resetDebugTimingStats();
-    }
-    const created_runtime_at = std.Io.Timestamp.now(io, .awake);
-
-    const prompt_ids = try allocator.alloc(i64, prompt_tokens);
-    defer allocator.free(prompt_ids);
-    for (prompt_token_ids, 0..) |token_id, idx| prompt_ids[idx] = token_id;
-    if (prompt_ids.len == 0) return error.EmptyPrompt;
-    // Prewarming and execution must use the same admitted row geometry.
-    // Passing the complete long-context prompt to prepare() would preplan and
-    // reserve full-prompt Metal scratch before chunked execution begins.
-    const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
-    const requested_chunk = @min(prompt_tokens, metal_long_prefill_chunk);
-    const long_prefill_enabled = if (comptime build_options.enable_metal)
-        opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
-            admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
-            gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
-            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and metal_runtime.appleSimdgroupDeviceDefault() and
-            graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
-    else
-        false;
-    defer if (comptime build_options.enable_metal) {
-        if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
-    };
-    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk else admitted_chunk;
-    if (opts.a4b_metal_long_prefill and opts.print_timing) {
-        print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
-    }
-
-    var warmed_runtime_at = created_runtime_at;
-    var runtime_prewarm_ms: u64 = 0;
-    if (build_options.enable_metal and
-        gpt_config.family == .gemma and
-        model.session.backend().usesGpuHostedSession() and
-        gemmaPrefillPrewarmEnabled())
-    {
-        const prewarm_started_at = std.Io.Timestamp.now(io, .awake);
-        const prewarm_ok = runtime_model.prepare(allocator, .{
-            .kv_tokens_hint = prefill_chunk_size,
-        }) catch |err| blk: {
-            std.log.warn("Gemma4 Metal runtime prewarm failed for {s}: {s}", .{ opts.model_dir, @errorName(err) });
-            break :blk false;
-        };
-        warmed_runtime_at = std.Io.Timestamp.now(io, .awake);
-        runtime_prewarm_ms = durationMillis(prewarm_started_at, warmed_runtime_at);
-        if (!prewarm_ok) {
-            std.log.warn("Gemma4 Metal runtime prewarm declined for {s}", .{opts.model_dir});
-        }
-        if (opts.print_timing or opts.json_timing_path != null) {
-            runtime_model.resetDebugTimingStats();
-        }
-    }
-    const runtime_caps = runtime_model.capabilities();
-
-    var all_token_ids = std.ArrayListUnmanaged(i64).empty;
-    defer all_token_ids.deinit(allocator);
-    try all_token_ids.appendSlice(allocator, prompt_ids);
-
-    var generated_token_ids = std.ArrayListUnmanaged(i32).empty;
-    defer generated_token_ids.deinit(allocator);
-
-    var finish_reason: []const u8 = "length";
-    const configured_max_tokens: usize = if (opts.max_tokens > 0) @intCast(opts.max_tokens) else 0;
-    const dump_generate_logits_path = dumpGenerateLogitsPath();
-    const teacher_force_token_ids = try teacherForceTokenIds(allocator);
-    defer if (teacher_force_token_ids) |ids| allocator.free(ids);
-    if (teacher_force_token_ids) |ids| {
-        for (ids) |id| {
-            if (id < 0 or @as(usize, @intCast(id)) >= gpt_config.vocab_size) return error.InvalidTeacherForceTokenIds;
-        }
-    }
-    const max_tokens = try diagnosticGenerateTokenLimit(
-        configured_max_tokens,
-        teacher_force_token_ids,
-        dump_generate_logits_path,
-    );
-    const sampling_config: graph_mod.model_runtime.SamplingConfig = .{
-        .temperature = config.temperature,
-        .top_p = config.top_p,
-        .top_k = config.top_k,
-        .min_p = config.min_p,
-        .repetition_penalty = config.repetition_penalty,
-        .frequency_penalty = config.frequency_penalty,
-        .presence_penalty = config.presence_penalty,
-    };
-    // A raw-logit evidence run must consume the same ModelOutput tensors as
-    // sampling instead of the device-only greedy/sample shortcut.
-    const diagnostic_host_logits = dump_generate_logits_path != null or teacher_force_token_ids != null;
-    if (dump_generate_logits_path != null) {
-        std.debug.print("generate_logits_suppress_token_ids:", .{});
-        for (gpt_config.suppressTokenIds()) |token_id| std.debug.print(" {d}", .{token_id});
-        std.debug.print("\n", .{});
-    }
-    const use_runtime_token_decode = runtimeTokenDecodeEnabled() and !diagnostic_host_logits;
-    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config);
-    const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
-    const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
-    const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
-    // Larger requests can grow their backing incrementally. The automatic
-    // reservation is bounded by the largest qualified F16 resident request.
-    const requested_capacity = std.math.add(usize, prompt_ids.len, configured_max_tokens) catch 0;
-    const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/a4b_feature_flags.zig").resident_decode_request and
-        !allow_swa_ring and prompt_ids.len > prefill_chunk_size and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", requested_capacity <= 3750 + 512))
-        requested_capacity
-    else
-        0;
-    const graph_stats_before_generate = graph_mod.executor_stats.snapshot();
-    debugGenerateSetup("live prefill prompt_token_count={d}", .{prompt_ids.len});
-    const prefill_started_at = std.Io.Timestamp.now(io, .awake);
-    var output = blk: {
-        var processed: usize = 0;
-        var output_accum: ?graph_mod.model_runtime.ModelOutput = null;
-        errdefer if (output_accum) |*owned| owned.deinit(allocator);
-
-        while (processed < prompt_ids.len) {
-            const chunk_end = @min(prompt_ids.len, processed + prefill_chunk_size);
-            if (output_accum) |*owned| owned.deinit(allocator);
-            output_accum = null;
-            output_accum = runtime_model.prefill(allocator, .{
-                .input_ids = prompt_ids[processed..chunk_end],
-                .seq_len = chunk_end,
-                .query_seq_len = chunk_end - processed,
-                .attention_mode = .paged_prefill,
-                .max_inflight_tokens = if (allow_swa_ring) prefill_chunk_size else 0,
-                .allow_swa_ring = allow_swa_ring,
-                .kv_backing_capacity_hint = if (processed == 0) kv_backing_capacity_hint else 0,
-                .kv_only = chunk_end < prompt_ids.len,
-                .force_host_logits = forcePrefillHostLogits(),
-                .prefer_greedy_token = prefer_prefill_greedy_token and chunk_end == prompt_ids.len,
-            }) catch |err| {
-                debugGenerateSetup("live whole-model prefill unavailable err={s}", .{@errorName(err)});
-                if (liveWholeModelDeclineError(err)) return false;
-                return err;
-            };
-            processed = chunk_end;
-        }
-        break :blk output_accum.?;
-    };
-    const finished_prefill_at = std.Io.Timestamp.now(io, .awake);
-    defer output.deinit(allocator);
-
-    var streamed_bytes: usize = 0;
-    var generated: usize = 0;
-    var first_token_at: ?std.Io.Timestamp = null;
-    while (generated < max_tokens) {
-        const sampled_token_i32: i32 = if (use_greedy_decode) blk: {
-            if (generated == 0) break :blk try liveWholeModelFirstGreedyToken(&output, allocator, &gpt_config);
-            const greedy = try runtime_model.decodeGreedy(allocator, .{
-                .token_id = all_token_ids.items[all_token_ids.items.len - 1],
-                .position = all_token_ids.items.len - 1,
-                .attention_mode = .paged_decode,
-                .continuation = .{ .remaining_tokens = max_tokens - generated },
-            });
-            break :blk @intCast(greedy.token_id);
-        } else if (generated != 0 and use_sample_decode) blk: {
-            const sampled = try runtime_model.decodeSample(allocator, .{
-                .decode = .{
-                    .token_id = all_token_ids.items[all_token_ids.items.len - 1],
-                    .position = all_token_ids.items.len - 1,
-                    .attention_mode = .paged_decode,
-                    .continuation = .{ .remaining_tokens = max_tokens - generated },
-                },
-                .sampling = sampling_config,
-                .token_history = all_token_ids.items,
-            });
-            break :blk @intCast(sampled.token_id);
-        } else blk: {
-            const output_logits = try output.takeHostLogits(allocator);
-            defer allocator.free(output_logits);
-            const stage = if (generated == 0) "prefill" else "decode";
-            traceGenerateTopLogits(stage, generated, output_logits);
-            try dumpGenerateLogits(allocator, io, dump_generate_logits_path, stage, generated, output_logits);
-            break :blk @intCast(try graph_mod.model_runtime.sampleTokenFromLogitsSuppressInPlace(
-                allocator,
-                output_logits,
-                sampling_config,
-                all_token_ids.items,
-                gpt_config.suppressTokenIds(),
-            ));
-        };
-        const next_token_i32 = if (teacher_force_token_ids) |ids| ids[generated] else sampled_token_i32;
-        const next_token_i64: i64 = next_token_i32;
-        if (liveWholeModelShouldStopOnEos(gpt_config, config.ignore_eos, next_token_i32)) {
-            finish_reason = "stop";
-            break;
-        }
-        try generated_token_ids.append(allocator, next_token_i32);
-        try all_token_ids.append(allocator, next_token_i64);
-        generated += 1;
-        if (generated == 1) first_token_at = std.Io.Timestamp.now(io, .awake);
-        if (opts.stream) {
-            const decoded = try tokenizer.decode(allocator, generated_token_ids.items);
-            defer allocator.free(decoded);
-            // Byte-fallback tokens can complete a UTF-8 character on the next
-            // step. Keep the undecided suffix until the tokenizer resolves it.
-            const end = stableRawStreamEnd(decoded, streamed_bytes);
-            if (end > streamed_bytes) {
-                try std.Io.File.stdout().writeStreamingAll(io, decoded[streamed_bytes..end]);
-                streamed_bytes = end;
-            }
-        }
-
-        if (liveWholeModelShouldStopOnEos(gpt_config, config.ignore_eos, next_token_i32)) {
-            finish_reason = "stop";
-            break;
-        }
-        if (generated >= max_tokens) break;
-        if (use_greedy_decode or use_sample_decode) continue;
-
-        const next_output = try runtime_model.decode(allocator, .{
-            .token_id = next_token_i64,
-            .position = all_token_ids.items.len - 1,
-            .attention_mode = .paged_decode,
-        });
-        output.deinit(allocator);
-        output = next_output;
-    }
-
-    const result_token_ids = try allocator.dupe(i32, generated_token_ids.items);
-    defer allocator.free(result_token_ids);
-    const result_text = if (result_token_ids.len > 0)
-        try tokenizer.decode(allocator, result_token_ids)
-    else
-        try allocator.dupe(u8, "");
-    defer allocator.free(result_text);
-
-    const finished_generate_at = std.Io.Timestamp.now(io, .awake);
-    const graph_generate_stats = graph_mod.executor_stats.delta(graph_mod.executor_stats.snapshot(), graph_stats_before_generate);
-    const load_model_ms = durationMillis(started_at, loaded_model_at);
-    const prompt_prep_ms = durationMillis(loaded_model_at, encoded_prompt_at);
-    const backend_setup_ms = durationMillis(encoded_prompt_at, created_runtime_at);
-    const generate_ms = durationMillis(warmed_runtime_at, finished_generate_at);
-    const total_ms = durationMillis(started_at, finished_generate_at);
-    const decode_ms = durationMillis(finished_prefill_at, finished_generate_at);
-    const first_token_value_at = first_token_at orelse finished_generate_at;
-    if (opts.stream) {
-        try std.Io.File.stdout().writeStreamingAll(io, result_text[@min(streamed_bytes, result_text.len)..]);
-        try std.Io.File.stdout().writeStreamingAll(io, "\n");
-    } else {
-        print("{s}\n", .{result_text});
-    }
-    if (opts.print_token_ids) {
-        print("token_ids:", .{});
-        for (result_token_ids) |id| print(" {d}", .{id});
-        print("\n", .{});
-    }
-    if (opts.print_finish_reason or opts.print_token_count) {
-        if (opts.print_finish_reason and opts.print_token_count) {
-            print("finish_reason={s} tokens={d}\n", .{ finish_reason, result_token_ids.len });
-        } else if (opts.print_finish_reason) {
-            print("finish_reason={s}\n", .{finish_reason});
-        } else {
-            print("tokens={d}\n", .{result_token_ids.len});
-        }
-    }
-    if (opts.print_timing) {
-        print(
-            "timing_ms: load_model={d} prompt_prep={d} scheduler=0 backend_setup={d} runtime_prewarm={d} decode_setup=0 generate={d} total={d}\n",
-            .{
-                load_model_ms,
-                prompt_prep_ms,
-                backend_setup_ms,
-                runtime_prewarm_ms,
-                generate_ms,
-                total_ms,
-            },
-        );
-        print(
-            "first_token_ms: request={d} service={d} prefill={d} sample={d}\n",
-            .{
-                durationMillis(started_at, first_token_value_at),
-                durationMillis(warmed_runtime_at, first_token_value_at),
-                durationMillis(prefill_started_at, finished_prefill_at),
-                durationMillis(finished_prefill_at, first_token_value_at),
-            },
-        );
-        print("decode_tok_per_s={d:.3}\n", .{tokensPerSecond(result_token_ids.len, decode_ms)});
-        if (model.session.backend().usesGpuHostedSession()) {
-            printLiveWholeModelExecutorDetails(&runtime_model);
-            if (metalExecutorReuseProbeEnabled()) {
-                try runLiveWholeModelExecutorReuseProbe(
-                    allocator,
-                    io,
-                    model,
-                    gpt_config,
-                    prompt_ids,
-                    prefill_chunk_size,
-                    kv_dtype,
-                );
-            }
-        }
-        if (build_options.enable_metal and opts.backend == .metal) {
-            const metal_snapshot = runtime_model.debugTimingStats().backend;
-            const gated_stats = decoder_gated_runtime.getTimingStats();
-            print(
-                "metal_direct_paths: gated_direct_ok={d} gated_direct_fail={d} gated_direct_fail_replace={d} gated_direct_fail_attn={d} gated_direct_fail_prefix={d} gated_direct_fail_ffn={d} dense_fast_attempts={d} gated_fast_attempts={d}\n",
-                .{
-                    metal_snapshot.provider.compressed_block_gated_direct_successes,
-                    metal_snapshot.provider.compressed_block_gated_direct_runtime_failures,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_replace_span,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_attention_span,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_attention_prefix,
-                    metal_snapshot.provider.compressed_block_gated_direct_fail_gated_ffn,
-                    metal_snapshot.quant.dense_block_fast_attempts,
-                    metal_snapshot.quant.gated_block_fast_attempts,
-                },
-            );
-            printMetalQuantDispatchSummary(
-                metal_snapshot,
-                metalStatsWithRuntimePlanCounters(graph_generate_stats, metal_snapshot.provider),
-            );
-            print(
-                "metal_gated_quantized_block: calls={d} quantized_branch={d} attn_calls={d} attn_nulls={d} attn_prefill_nulls={d} attn_decode_nulls={d} norm_nulls={d} f32_kv_calls={d} f32_kv_ok={d} f32_kv_nulls={d} f32_quant_direct_ok={d} f32_quant_direct_fail={d} compressed_f32_reroutes={d} active_bootstrap_misses={d}\n",
-                .{
-                    metal_snapshot.provider.compressed_block_gated_calls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_branch_calls,
-                    metal_snapshot.provider.compressed_block_quantized_attention_calls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_attention_nulls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_attention_prefill_nulls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_attention_decode_nulls,
-                    metal_snapshot.provider.compressed_block_gated_quantized_norm_nulls,
-                    metal_snapshot.provider.f32_kv_gated_block_calls,
-                    metal_snapshot.provider.f32_kv_gated_block_successes,
-                    metal_snapshot.provider.f32_kv_gated_block_nulls,
-                    metal_snapshot.provider.f32_kv_quant_direct_block_successes,
-                    metal_snapshot.provider.f32_kv_quant_direct_block_failures,
-                    metal_snapshot.provider.compressed_block_active_frame_f32_reroutes,
-                    metal_snapshot.provider.compressed_block_active_frame_bootstrap_misses,
-                },
-            );
-            print(
-                "metal_decoder_frame: begins={d} submits={d} wait_ms={d} gpu_ms={d} last_compute_encoders={d} last_blit_encoders={d} total_compute_encoders={d} total_blit_encoders={d}\n",
-                .{
-                    metal_snapshot.provider.decoder_runtime_frame_begins,
-                    metal_snapshot.provider.decoder_runtime_frame_submits,
-                    @divTrunc(metal_snapshot.provider.decoder_runtime_frame_wait_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.decoder_runtime_frame_gpu_nanos, std.time.ns_per_ms),
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_encoder_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_encoder_count,
-                    metal_snapshot.provider.metal_runtime_compute_encoder_count,
-                    metal_snapshot.provider.metal_runtime_blit_encoder_count,
-                },
-            );
-            printMetalStageTiming(metal_snapshot.provider);
-            print(
-                "metal_decoder_frame_blits: upload={d} copy={d} slice={d} attention_span={d} ffn_copy={d} embedding={d} other={d}\n",
-                .{
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_buffer_upload_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_buffer_copy_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_buffer_slice_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_attention_span_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_ffn_copy_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_embedding_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_blit_other_count,
-                },
-            );
-            print(
-                "metal_decoder_frame_compute_sources: quant_linear={d} quant_qkv={d} quant_pair_act={d} attention={d} rms_norm={d} head_rope={d} ffn={d} ple={d} tail={d} embedding={d} dense_linear={d} layer={d} other={d}\n",
-                .{
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_quant_linear_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_quant_qkv_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_quant_pair_act_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_attention_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_rms_norm_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_head_rope_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_ffn_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_ple_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_tail_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_embedding_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_dense_linear_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_layer_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_other_count,
-                },
-            );
-            print(
-                "metal_decoder_frame_compute_regions: attention={d} attention_project={d} ffn_norm={d} ffn={d} ple={d} tail={d} embedding={d} layer={d} other={d}\n",
-                .{
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_attention_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_attention_project_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_ffn_norm_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_ffn_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_ple_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_tail_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_embedding_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_layer_count,
-                    metal_snapshot.provider.metal_runtime_last_frame_compute_region_other_count,
-                },
-            );
-            print(
-                "metal_active_decode_kernels: attention_f32={d} quant_linear={d} quant_attn_linear={d} quant_ffn_down={d} quant_ple={d} quant_gate_up_pair={d} rms_norm={d} rms_norm_add={d} layer_norm={d} add={d} head_norm_rope_fused={d} blit={d}\n",
-                .{
-                    metal_snapshot.provider.active_decode_attention_f32_kernels,
-                    metal_snapshot.provider.active_decode_quant_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_attention_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_ffn_down_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_ple_linear_kernels,
-                    metal_snapshot.provider.active_decode_quant_gate_up_pair_kernels,
-                    metal_snapshot.provider.active_decode_rms_norm_kernels,
-                    metal_snapshot.provider.active_decode_rms_norm_add_kernels,
-                    metal_snapshot.provider.active_decode_layer_norm_kernels,
-                    metal_snapshot.provider.active_decode_add_kernels,
-                    metal_snapshot.provider.active_decode_head_norm_rope_fused_kernels,
-                    metal_snapshot.provider.active_decode_blit_copies,
-                },
-            );
-            print(
-                "metal_active_decode_ops: layers={d} layer_input_direct={d}/{d} attn_norm={d} q_linear={d} qkv={d} head_norm={d} rope={d} head_norm_rope_fused={d} ple={d} final_fused_argmax={d} final_split_argmax={d}\n",
-                .{
-                    metal_snapshot.provider.active_decode_layers,
-                    metal_snapshot.provider.active_decode_layer_input_direct_hits,
-                    metal_snapshot.provider.active_decode_layer_input_direct_attempts,
-                    metal_snapshot.provider.active_decode_attn_norm_ops,
-                    metal_snapshot.provider.active_decode_q_linear_ops,
-                    metal_snapshot.provider.active_decode_qkv_ops,
-                    metal_snapshot.provider.active_decode_head_norm_ops,
-                    metal_snapshot.provider.active_decode_rope_ops,
-                    metal_snapshot.provider.active_decode_head_norm_rope_fused_ops,
-                    metal_snapshot.provider.active_decode_ple_ops,
-                    metal_snapshot.provider.active_decode_final_fused_argmax_ops,
-                    metal_snapshot.provider.active_decode_final_split_argmax_ops,
-                },
-            );
-            print(
-                "metal_frame_fallbacks: decode_attempts={d} decode_success={d} decode_disabled={d} decode_scratch_fail={d} decode_fallback={d} decode_batch={d} decode_initial={d} decode_layer={d} decode_tail={d} prefill_plan={d}/{d} prefill_plan_fail={d} prefill_execute={d}/{d} prefill_execute_fail={d} prefill_missing_ple={d}\n",
-                .{
-                    metal_snapshot.provider.active_decode_frame_attempts,
-                    metal_snapshot.provider.active_decode_frame_successes,
-                    metal_snapshot.provider.active_decode_frame_disabled,
-                    metal_snapshot.provider.active_decode_frame_scratch_failures,
-                    metal_snapshot.provider.active_decode_frame_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_batch_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_initial_tensor_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_layer_fallbacks,
-                    metal_snapshot.provider.active_decode_frame_tail_fallbacks,
-                    metal_snapshot.provider.prefill_frame_plan_successes,
-                    metal_snapshot.provider.prefill_frame_plan_attempts,
-                    metal_snapshot.provider.prefill_frame_plan_failures,
-                    metal_snapshot.provider.prefill_frame_execute_successes,
-                    metal_snapshot.provider.prefill_frame_execute_attempts,
-                    metal_snapshot.provider.prefill_frame_execute_failures,
-                    metal_snapshot.provider.prefill_frame_execute_missing_ple,
-                },
-            );
-            print(
-                "metal_frame_contract: ops={d} scopes={d} barriers={d} windows={d} full_frames={d} layer_contracts={d} tail_contracts={d} local_plan_bypass={d} scope_links={d} layer_runtime={d}/{d} layer_runtime_fail={d} layer_staged_path={d} tail_hits={d} tail_misses={d} no_runtime={d} no_active={d} invalid_contract={d} invalid_shape={d} missing_plan={d} plan_mismatch={d} output_hidden_set={d}\n",
-                .{
-                    metal_snapshot.provider.prefill_frame_contract_ops,
-                    metal_snapshot.provider.prefill_frame_contract_scopes,
-                    metal_snapshot.provider.prefill_frame_contract_barriers,
-                    metal_snapshot.provider.prefill_frame_contract_windows,
-                    metal_snapshot.provider.prefill_frame_contract_full_frames,
-                    metal_snapshot.provider.prefill_frame_executor_layer_contracts,
-                    metal_snapshot.provider.prefill_frame_executor_tail_contracts,
-                    metal_snapshot.provider.prefill_frame_executor_local_plan_bypasses,
-                    metal_snapshot.provider.prefill_frame_executor_scope_links,
-                    metal_snapshot.provider.prefill_frame_executor_layer_runtime_successes,
-                    metal_snapshot.provider.prefill_frame_executor_layer_runtime_calls,
-                    metal_snapshot.provider.prefill_frame_executor_layer_runtime_failures,
-                    metal_snapshot.provider.prefill_frame_executor_layer_staged_paths,
-                    metal_snapshot.provider.prefill_frame_tail_contract_hits,
-                    metal_snapshot.provider.prefill_frame_tail_contract_misses,
-                    metal_snapshot.provider.prefill_frame_execute_no_runtime,
-                    metal_snapshot.provider.prefill_frame_execute_no_active_frame,
-                    metal_snapshot.provider.prefill_frame_execute_invalid_contract,
-                    metal_snapshot.provider.prefill_frame_execute_invalid_shape,
-                    metal_snapshot.provider.prefill_frame_execute_missing_plan,
-                    metal_snapshot.provider.prefill_frame_execute_plan_mismatch,
-                    metal_snapshot.provider.prefill_frame_execute_output_hidden_set,
-                },
-            );
-            print(
-                "metal_quant_block_apply_ms: total={d} replace_span={d} attention_span={d} attention_prefix={d} gated_ffn={d} command_wait={d} gpu={d}\n",
-                .{
-                    @divTrunc(metal_snapshot.provider.compressed_block_apply_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_replace_span_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_attention_span_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_attention_prefix_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_gated_ffn_residual_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_command_wait_nanos, std.time.ns_per_ms),
-                    @divTrunc(metal_snapshot.provider.compressed_block_gpu_nanos, std.time.ns_per_ms),
-                },
-            );
-            print(
-                "metal_gated_quantized_failures: span_update={d} span_attn={d} post_linear_fail={d} ffn_direct_ok={d} ffn_direct_fallback={d} ffn_backend_fallback={d} ffn_runtime_fail={d}\n",
-                .{
-                    metal_snapshot.provider.compressed_attention_residual_update_span_failures,
-                    metal_snapshot.provider.compressed_attention_residual_attention_span_failures,
-                    metal_snapshot.provider.compressed_attention_residual_post_linear_failures,
-                    metal_snapshot.provider.quantized_gated_ffn_direct_successes,
-                    metal_snapshot.provider.quantized_gated_ffn_direct_fallbacks,
-                    metal_snapshot.provider.quantized_gated_ffn_backend_fallbacks,
-                    metal_snapshot.provider.quantized_gated_ffn_runtime_failures,
-                },
-            );
-            print(
-                "metal_gemma_family: qkv_hits={d} qkv_fallbacks={d} attn_hits={d} attn_fallbacks={d} ffn_hits={d} ffn_fallbacks={d}\n",
-                .{
-                    gated_stats.gemma_fused_qkv_hits,
-                    gated_stats.gemma_fused_qkv_fallbacks,
-                    gated_stats.gemma_fused_attn_residual_hits,
-                    gated_stats.gemma_fused_attn_residual_fallbacks,
-                    gated_stats.gemma_fused_ffn_hits,
-                    gated_stats.gemma_fused_ffn_fallbacks,
-                },
-            );
-            print(
-                "metal_gemma_runtime_residency: qkv_hits={d} qkv_fallbacks={d} o_proj_hits={d} o_proj_fallbacks={d} mlp_proj_hits={d} mlp_proj_fallbacks={d} attention_matmul_hits={d} attention_matmul_fallbacks={d} rms_norm_hits={d} rms_norm_fallbacks={d} softmax_hits={d} softmax_fallbacks={d} residual_add_hits={d} residual_add_fallbacks={d} elementwise_mul_hits={d} elementwise_mul_fallbacks={d}\n",
-                .{
-                    gated_stats.gemma_qkv_hits,
-                    gated_stats.gemma_qkv_fallbacks,
-                    gated_stats.gemma_o_proj_hits,
-                    gated_stats.gemma_o_proj_fallbacks,
-                    gated_stats.gemma_mlp_proj_hits,
-                    gated_stats.gemma_mlp_proj_fallbacks,
-                    gated_stats.gemma_attention_matmul_hits,
-                    gated_stats.gemma_attention_matmul_fallbacks,
-                    gated_stats.gemma_rms_norm_hits,
-                    gated_stats.gemma_rms_norm_fallbacks,
-                    gated_stats.gemma_softmax_hits,
-                    gated_stats.gemma_softmax_fallbacks,
-                    gated_stats.gemma_residual_add_hits,
-                    gated_stats.gemma_residual_add_fallbacks,
-                    gated_stats.gemma_elementwise_mul_hits,
-                    gated_stats.gemma_elementwise_mul_fallbacks,
-                },
-            );
-        }
-    }
-    if (opts.json_timing_path) |path| {
-        const live_timing = generation.GenerationTimingMs{
-            .prompt_format = 0,
-            .tokenize = durationMillis(loaded_model_at, encoded_prompt_at),
-            .runtime_prepare = durationMillis(encoded_prompt_at, warmed_runtime_at),
-            .prefill = durationMillis(prefill_started_at, finished_prefill_at),
-            .decode = durationMillis(finished_prefill_at, finished_generate_at),
-            .total = durationMillis(started_at, finished_generate_at),
-        };
-        const live_result = generation.GenerationResult{
-            .text = result_text,
-            .token_ids = result_token_ids,
-            .prompt_tokens = prompt_tokens,
-            .tokens_used = result_token_ids.len,
-            .finish_reason = finish_reason,
-            .timing_ms = live_timing,
-            .allocator = allocator,
-        };
-        const metal_stats: ?ops.BackendDebugTimingSnapshot = if (comptime build_options.enable_metal) blk: {
-            if (model.session.backend() == .metal) break :blk runtime_model.debugTimingStats().backend;
-            break :blk null;
-        } else null;
-        try writeJsonTiming(
-            allocator,
-            io,
-            path,
-            opts.model_dir,
-            @tagName(model.session.backend()),
-            &live_result,
-            durationMillis(started_at, loaded_model_at),
-            durationMillis(loaded_model_at, encoded_prompt_at),
-            0,
-            durationMillis(encoded_prompt_at, created_runtime_at),
-            0,
-            durationMillis(warmed_runtime_at, finished_generate_at),
-            durationMillis(started_at, finished_generate_at),
-            metal_stats,
-            graph_generate_stats,
-            null,
-            null,
-            null,
-            null,
-        );
-    }
-    return true;
-}
-
 const stableRawStreamEnd = @import("pipelines/gemma4_channels.zig").stableRawStreamEnd;
 
 test "raw streaming retains incomplete tokenizer bytes and emits their completed character once" {
@@ -7260,10 +6145,12 @@ test "raw streaming retains incomplete tokenizer bytes and emits their completed
 
 const CliStreamPrinter = struct {
     wrote_text: bool = false,
+    first_delta_ns: u64 = 0,
 
     fn onToken(raw_ctx: *anyopaque, token_text: []const u8) bool {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
         if (token_text.len > 0) {
+            if (!self.wrote_text) self.first_delta_ns = platform.time.monotonicNs();
             print("{s}", .{token_text});
             self.wrote_text = true;
         }
@@ -7280,6 +6167,7 @@ fn generateWithOptionalStreaming(
     if (!stream) return pipeline.generate(messages, config);
 
     var stream_printer = CliStreamPrinter{};
+    const started_ns = platform.time.monotonicNs();
     var result = try pipeline.generateStreaming(
         messages,
         config,
@@ -7287,6 +6175,9 @@ fn generateWithOptionalStreaming(
         CliStreamPrinter.onToken,
     );
     errdefer result.deinit();
+    if (stream_printer.wrote_text) {
+        if (result.timing_ms) |*timing| timing.first_delta = (stream_printer.first_delta_ns -| started_ns) / std.time.ns_per_ms;
+    }
     if (!stream_printer.wrote_text and result.text.len > 0) {
         print("{s}", .{result.text});
     }
@@ -7608,7 +6499,7 @@ fn stripDefaultModelsDir(home: []const u8, model_dir: []const u8) ?[]const u8 {
 }
 
 fn serverGenerateSupportsOptions(opts: Options) bool {
-    return opts.video_path == null and opts.image_count == 0 and
+    return !opts.prompt_lookup and opts.video_path == null and opts.image_count == 0 and
         opts.audio_count == 0 and
         !opts.raw_prompt and
         !opts.no_bos and
@@ -7625,7 +6516,7 @@ fn serverGenerateSupportsOptions(opts: Options) bool {
         opts.combined_budget_mb == 0 and
         opts.kv_budget_mb == 0 and
         opts.scratch_budget_mb == 0 and
-        !opts.a4b_options_explicit and !opts.a4b_metal_long_prefill and
+        !opts.a4b_options_explicit and
         opts.artifact_dir == null and
         opts.json_timing_path == null and
         !hasLocalKernelJitOptions(opts) and
@@ -7764,11 +6655,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len or args[i].len == 0) return error.InvalidArguments;
             opts.stage_expected_gguf = args[i];
-        } else if (std.mem.eql(u8, arg, "--a4b-pipeline-stage")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            const split = std.mem.indexOfScalar(u8, args[i], ':') orelse return error.InvalidArguments;
-            opts.pipeline_stage = .{ try std.fmt.parseInt(u16, args[i][0..split], 10), try std.fmt.parseInt(u16, args[i][split + 1 ..], 10) };
         } else if (std.mem.eql(u8, arg, "--prefill-chunk-size")) {
             i += 1;
             if (i >= args.len) return error.MissingPrefillChunkSize;
@@ -7777,6 +6663,8 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingDraftModel;
             opts.draft_model = args[i];
+        } else if (std.mem.eql(u8, arg, "--prompt-lookup")) {
+            opts.prompt_lookup = true;
         } else if (std.mem.eql(u8, arg, "--speculative-k")) {
             i += 1;
             if (i >= args.len) return error.MissingSpeculativeK;
@@ -7784,6 +6672,12 @@ fn parseArgs(args: []const []const u8) !Options {
             if (opts.speculative_k == 0 or opts.speculative_k > runtime.tier.memory.generation_max_speculative_k) {
                 return error.InvalidSpeculativeK;
             }
+        } else if (std.mem.eql(u8, arg, "--speculation-plain-first")) {
+            opts.speculation_plain_first = true;
+        } else if (std.mem.eql(u8, arg, "--speculation-unpipelined")) {
+            opts.speculation_unpipelined = true;
+        } else if (std.mem.eql(u8, arg, "--planned-rounds")) {
+            opts.planned_rounds = true;
         } else if (std.mem.eql(u8, arg, "--speculation-policy")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -7843,6 +6737,10 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingQwen3VlParityPatchPath;
             opts.qwen3vl_parity_patch_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--prefill-logits-f32le")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.prefill_logits_path = args[i];
         } else if (std.mem.eql(u8, arg, "--qwen3vl-parity-logits-f32le")) {
             i += 1;
             if (i >= args.len) return error.MissingQwen3VlParityLogitsPath;
@@ -7897,6 +6795,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.debug_gemma4_target = true;
         } else if (std.mem.eql(u8, arg, "--disable-gemma-embedding-scale")) {
             opts.disable_gemma_embedding_scale = true;
+        } else if (std.mem.eql(u8, arg, "--native-f32-activations")) {
+            opts.native_f32_activations = true;
         } else if (std.mem.eql(u8, arg, "--raw-prompt")) {
             opts.raw_prompt = true;
         } else if (std.mem.eql(u8, arg, "--no-bos")) {
@@ -7933,54 +6833,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingScratchBudget;
             opts.scratch_budget_mb = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--a4b-metal-long-prefill")) {
-            opts.a4b_metal_long_prefill = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-residency-mode")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bResidencyMode;
-            opts.a4b_residency_mode = std.meta.stringToEnum(ops.A4bResidencyMode, args[i]) orelse
-                return error.InvalidA4bResidencyMode;
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-memory-budget-mb")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bMemoryBudget;
-            opts.a4b_memory_budget_mb = try std.fmt.parseInt(u32, args[i], 10);
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-kv-budget-mb")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bKvBudget;
-            opts.a4b_kv_budget_mb = try std.fmt.parseInt(u32, args[i], 10);
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-scratch-reserve-mb")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bScratchReserve;
-            opts.a4b_scratch_reserve_mb = try std.fmt.parseInt(u32, args[i], 10);
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-load-strategy")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bLoadStrategy;
-            opts.a4b_load_strategy = std.meta.stringToEnum(ops.A4bLoadStrategy, args[i]) orelse
-                return error.InvalidA4bLoadStrategy;
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-load-workers")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bLoadWorkers;
-            opts.a4b_load_workers = try std.fmt.parseInt(u8, args[i], 10);
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-load-staging-mb")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bLoadStagingBudget;
-            opts.a4b_load_staging_mb = try std.fmt.parseInt(u32, args[i], 10);
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-prepared-pack")) {
-            i += 1;
-            if (i >= args.len) return error.MissingA4bPreparedPackMode;
-            opts.a4b_prepared_pack = std.meta.stringToEnum(ops.A4bPreparedPackMode, args[i]) orelse
-                return error.InvalidA4bPreparedPackMode;
-            opts.a4b_options_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--a4b-drop-host-cache-after-load")) {
-            opts.a4b_drop_host_cache_after_load = true;
-            opts.a4b_options_explicit = true;
         } else if (std.mem.eql(u8, arg, "--server")) {
             i += 1;
             if (i >= args.len) return error.MissingServerUrl;
@@ -7992,10 +6844,58 @@ fn parseArgs(args: []const []const u8) !Options {
             return error.InvalidArguments;
         }
     }
-
+    try applyA4bEnvironment(&opts);
+    if (opts.prompt_lookup and opts.draft_model != null) return error.ConflictingDraftSources;
+    if (opts.prompt_lookup and (opts.raw_decode_bench or opts.pipeline_stage != null)) return error.InvalidArguments;
     return opts;
 }
 
+/// Gemma 4 A4B's load and envelope knobs are qualification controls, not
+/// user options: `ANTFLY_A4B_RESIDENCY` (auto|streamed|resident),
+/// `ANTFLY_A4B_MEMORY_BUDGET_MB`, `ANTFLY_A4B_KV_BUDGET_MB`,
+/// `ANTFLY_A4B_SCRATCH_RESERVE_MB`, `ANTFLY_A4B_LOAD_STRATEGY`,
+/// `ANTFLY_A4B_LOAD_WORKERS`, `ANTFLY_A4B_LOAD_STAGING_MB`,
+/// `ANTFLY_A4B_PREPARED_PACK`, `ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD`, and the
+/// debugging split `ANTFLY_A4B_PIPELINE_STAGE=BEGIN:END`. Without them the
+/// backend sizes the envelope (CUDA from device memory, Metal from system
+/// memory), and the long-prefill lane runs wherever it qualifies.
+fn applyA4bEnvironment(opts: *Options) !void {
+    const env = platform.env;
+    if (env.getenv("ANTFLY_A4B_RESIDENCY")) |value| {
+        opts.a4b_residency_mode = std.meta.stringToEnum(ops.A4bResidencyMode, value) orelse return error.InvalidA4bResidencyMode;
+        opts.a4b_options_explicit = true;
+    }
+    inline for (.{
+        .{ "ANTFLY_A4B_MEMORY_BUDGET_MB", "a4b_memory_budget_mb" },
+        .{ "ANTFLY_A4B_KV_BUDGET_MB", "a4b_kv_budget_mb" },
+        .{ "ANTFLY_A4B_SCRATCH_RESERVE_MB", "a4b_scratch_reserve_mb" },
+        .{ "ANTFLY_A4B_LOAD_STAGING_MB", "a4b_load_staging_mb" },
+        .{ "ANTFLY_A4B_LOAD_WORKERS", "a4b_load_workers" },
+    }) |entry| if (env.getenv(entry[0])) |value| {
+        @field(opts, entry[1]) = try std.fmt.parseInt(@FieldType(Options, entry[1]), value, 10);
+        opts.a4b_options_explicit = true;
+    };
+    if (env.getenv("ANTFLY_A4B_LOAD_STRATEGY")) |value| {
+        opts.a4b_load_strategy = std.meta.stringToEnum(ops.A4bLoadStrategy, value) orelse return error.InvalidA4bLoadStrategy;
+        opts.a4b_options_explicit = true;
+    }
+    if (env.getenv("ANTFLY_A4B_PREPARED_PACK")) |value| {
+        opts.a4b_prepared_pack = std.meta.stringToEnum(ops.A4bPreparedPackMode, value) orelse return error.InvalidA4bPreparedPackMode;
+        opts.a4b_options_explicit = true;
+    }
+    if (env.getenvBool("ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD")) {
+        opts.a4b_drop_host_cache_after_load = true;
+        opts.a4b_options_explicit = true;
+    }
+    if (env.getenv("ANTFLY_A4B_PIPELINE_STAGE")) |value| {
+        const split = std.mem.indexOfScalar(u8, value, ':') orelse return error.InvalidArguments;
+        opts.pipeline_stage = .{ try std.fmt.parseInt(u16, value[0..split], 10), try std.fmt.parseInt(u16, value[split + 1 ..], 10) };
+    }
+}
+
+/// Resident placement, asked for or the default where every expert fits
+/// (Metal: 32 GiB of system memory with live room for the resident envelope,
+/// as `metalA4bResidentDefault`).
 fn parseBackendChoice(value: []const u8) ?BackendChoice {
     return native_backend_choice.parse(value);
 }
@@ -8027,8 +6927,11 @@ fn printBudgetExceeded(
 
 fn printSpeculativeStats(result: *const generation.GenerationResult) void {
     const stats = result.speculative orelse return;
+    if (std.mem.eql(u8, stats.draft_source, "prompt_lookup")) {
+        print("prompt_lookup attempts={d} hits={d} lookup_ns={d} verification_ns={d} fallback={s}\n", .{ stats.lookup_attempts, stats.lookup_hits, stats.lookup_ns, stats.verification_ns, stats.fallback_reason orelse "none" });
+    }
     print(
-        "speculative: policy={s} calibration={s} decision={s} rounds={d} drafted={d} matched={d} rejected={d} accepted={d} corrections={d} bonus={d} adaptive_fallbacks={d} mtp_enabled={} mtp_graph_replay={s} mtp_acceptance_permille={d} mtp_acceptance_gate_fallbacks={d}",
+        "speculative: policy={s} calibration={s} decision={s} rounds={d} drafted={d} matched={d} rejected={d} accepted={d} corrections={d} bonus={d} adaptive_fallbacks={d} planned_plain={d} planned_pipeline={d}/{d} mtp_enabled={} mtp_graph_replay={s} mtp_acceptance_permille={d} mtp_acceptance_gate_fallbacks={d}",
         .{
             stats.speculation_policy.name(),
             stats.speculation_calibration.name(),
@@ -8041,6 +6944,9 @@ fn printSpeculativeStats(result: *const generation.GenerationResult) void {
             stats.correction_tokens,
             stats.bonus_tokens,
             stats.adaptive_fallbacks,
+            stats.planned_plain_tokens,
+            stats.planned_pipeline_hits,
+            stats.planned_pipeline_hits + stats.planned_pipeline_misses,
             stats.mtp_enabled,
             stats.mtp_graph_replay_status,
             stats.acceptancePermille(),
@@ -8269,40 +7175,6 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
     };
 }
 
-const metal_long_prefill_chunk: usize = 896;
-
-fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
-    return opts.mode == .eager and opts.a4b_residency_mode == .resident and
-        opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
-        opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
-        (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk) and
-        (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
-}
-
-test "Metal long prefill preserves shorter, streamed and explicit chunk routes" {
-    var opts = try parseArgs(&.{ "model", "prompt", "--mode", "eager", "--backend", "metal", "--a4b-residency-mode", "resident", "--raw-prompt", "--max-tokens", "512", "--a4b-metal-long-prefill" });
-    try std.testing.expect(opts.a4b_metal_long_prefill);
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 870));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 869));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk - 1));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk + 1));
-    opts.prefill_chunk_size = 256;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.prefill_chunk_size = 0;
-    opts.a4b_residency_mode = .streamed;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.a4b_residency_mode = .resident;
-    opts.max_tokens = 128;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    opts.max_tokens = 16;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 4096));
-    opts.max_tokens = 512;
-    opts.pipeline_stage = .{ 0, 1 };
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-}
-
 fn acquireCliGenerationResources(
     manager: *model_manager_mod.ModelManager,
     target: backends.Session,
@@ -8458,23 +7330,31 @@ const DiffusionMediaInputs = struct {
             self.workspace_bytes +|= plan.workspace;
             self.host_bytes +|= plan.host;
         }
+        const media = @import("pipelines/diffusion_media.zig");
+        var geometries: [8]Projector.Geometry = undefined;
         for (paths) |image_path| {
             const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
             self.bytes[self.count] = data;
+            const plan = try media.imagePlan(self.projector.?, data, backend);
+            geometries[self.count] = plan.geometry;
             self.count += 1;
-            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data, backend);
             self.rows[self.count - 1] = plan.tokens;
-            self.host_bytes +|= plan.host;
-            self.workspace_bytes +|= plan.workspace;
+            if (backend == .cuda) {
+                self.host_bytes +|= plan.host;
+                self.workspace_bytes +|= plan.workspace;
+            } else self.host_bytes +|= plan.pixels;
+        }
+        // Metal charges the largest tower pass once (see `diffusion_media.imagesWorkspace`).
+        if (backend != .cuda and self.count != 0) {
+            const pass = try media.imagesWorkspace(self.projector.?, geometries[0..self.count], backend);
+            self.host_bytes +|= pass.host;
+            self.workspace_bytes +|= pass.device;
         }
     }
 
-    fn addToMemoryPlan(self: *const @This(), plan: *@import("pipelines/block_diffusion.zig").TextMemoryPlan, prompt: usize, width: usize, source_cuda: bool) !void {
-        const projector = self.projector orelse return;
-        const workspace = if (source_cuda)
-            try std.math.mul(usize, try Projector.diffusionSourceVisionWorkspace(projector, self.video != null), if (self.video != null) 1 else self.count)
-        else
-            self.workspace_bytes;
+    fn addToMemoryPlan(self: *const @This(), plan: *@import("pipelines/block_diffusion.zig").TextMemoryPlan, prompt: usize, width: usize) !void {
+        if (self.projector == null) return;
+        const workspace = self.workspace_bytes;
         plan.host_weights +|= self.host_bytes;
         plan.backend_weights +|= self.backend_bytes;
         plan.request.scratch_bytes +|= workspace;
@@ -8493,8 +7373,8 @@ const DiffusionPromptEncoding = @import("pipelines/diffusion_media.zig").PromptE
 fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const pipeline = @import("pipelines/block_diffusion.zig");
     if (opts.audio_count != 0 or (opts.image_count != 0 and opts.video_path != null)) return error.UnsupportedDiffusionModality;
-    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or
-        opts.cache_dtype != null or opts.a4b_options_explicit or opts.a4b_metal_long_prefill or opts.kernel_jit_options_explicit or
+    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or opts.prompt_lookup or
+        opts.cache_dtype != null or opts.a4b_options_explicit or opts.kernel_jit_options_explicit or
         opts.temperature != 0 or opts.top_p != 0 or opts.top_k != 0 or opts.repetition_penalty != 1) return error.UnsupportedDiffusionOption;
     const backend: backends.BackendType = switch (opts.backend) {
         .cuda => .cuda,
@@ -8567,9 +7447,8 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     const previous_resident = arithmetic.setResidentText(false);
     defer _ = arithmetic.setResidentText(previous_resident);
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
-    var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
-    if (source_profile != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
-    try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, false);
+    var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
+    try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size);
     trace("end", "gguf");
     if (backend == .cuda) {
         if (comptime build_options.enable_cuda) {
@@ -8580,55 +7459,49 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             trace("begin", "admission");
             var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var device = try compute.deviceMemoryInfo();
-            if (compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and
-                cfg.num_hidden_layers == 30 and cfg.num_experts_per_tok == 8 and arithmetic.canSelectResidentText(store))
-            {
-                _ = arithmetic.setResidentText(true);
-                var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
-                try media_inputs.addToMemoryPlan(&resident_plan, reserved_prompt, cfg.hidden_size, true);
-                const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, false) catch |err| switch (err) {
-                    error.MemoryBudgetExceeded => null,
-                    else => return err,
-                };
-                if (resident_budget) |budget| try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, budget.backendTotalBytes(), &device);
-                if (resident_budget != null and resident_budget.?.backendTotalBytes() <= device.free_bytes) {
-                    if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
-                        plan = resident_plan;
-                        compute.pinned_bf16_file_upload = true;
-                        if (media_inputs.projector) |projector| projector.diffusion_source = true;
-                        std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
-                    } else |err| {
-                        std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
-                        _ = arithmetic.setResidentText(false);
-                    }
-                } else {
-                    std.log.info("diffusion CUDA resident BF16 admission declined: plan_admitted={} driver_free_bytes={d}", .{ resident_budget != null, device.free_bytes });
-                    _ = arithmetic.setResidentText(false);
-                }
+            const unified = (try compute.ctx.driver.defaultDeviceMemory()).unified;
+            // The resident BF16 text weights (compact projections, BF16
+            // source arithmetic, device sampling) on a qualified device; F32
+            // projections elsewhere. The expert banks are on the device
+            // either way.
+            if (arithmetic.residentTextQualified(store, compute.ctx.info.compute_major, compute.ctx.info.compute_minor)) {
+                if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
+                    _ = arithmetic.setResidentText(true);
+                    compute.pinned_bf16_file_upload = true;
+                    std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
+                } else |err| std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
             }
+            plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
+            try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size);
             const decoder = @import("architectures/diffusion_gemma.zig");
-            var admission_plan = plan;
-            const candidate_bytes = if (decoder.cudaMappedBf16ExpertSources() and compute.supportsMappedBf16Banks())
-                try decoder.visitMappedExpertBanks(store, null, &compute)
-            else
-                0;
-            admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
-            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, true);
             defer {
                 compute.prepared_bf16_banks = null;
                 placement.clear(&compute);
                 compute.mapped_bf16_funding = null;
             }
-            if (candidate_bytes != 0) {
+            // Uploaded expert banks first; where admission or the device
+            // cannot hold them, a coherent device reads the file's pages.
+            const uploaded: ?runtime.tier.memory.RunBudget = admitDiffusionText(plan, opts, device.total_bytes, unified, false) catch |err| switch (err) {
+                error.MemoryBudgetExceeded => null,
+                else => return err,
+            };
+            if (uploaded) |admitted| try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, admitted.backendTotalBytes(), &device);
+            var budget: runtime.tier.memory.RunBudget = undefined;
+            if (uploaded != null and uploaded.?.backendTotalBytes() <= device.free_bytes) {
+                budget = uploaded.?;
+            } else {
+                if (!compute.supportsMappedBf16Banks()) {
+                    std.log.err("diffusion CUDA expert banks need {d} bytes on the device (plan total {d}), driver reports {d} free of {d}; this device cannot map them from the file", .{ plan.backend_weights, if (uploaded) |admitted| admitted.backendTotalBytes() else plan.backend_weights, device.free_bytes, device.total_bytes });
+                    _ = try admitDiffusionText(plan, opts, device.total_bytes, unified, true);
+                    return error.MemoryBudgetExceeded;
+                }
+                var admission_plan = plan;
+                const candidate_bytes = try decoder.visitMappedExpertBanks(store, null, &compute);
+                admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
+                budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, unified, true);
                 compute.mapped_bf16_funding = .{ .unplaced = &budget };
                 _ = try decoder.visitMappedExpertBanks(store, &placement, &compute);
-                const upload = try std.math.sub(usize, candidate_bytes, placement.bytes);
-                if (budget.tryReserveWeight(.backend, upload)) |_| {} else |_| {
-                    // Rounded host pages can exhaust a tight combined cap.
-                    // Retry the exact-size ordinary plan before rejecting it.
-                    placement.clear(&compute);
-                    budget = try admitDiffusionText(plan, opts, device.total_bytes, true);
-                }
+                _ = try budget.tryReserveWeight(.backend, try std.math.sub(usize, candidate_bytes, placement.bytes));
                 compute.prepared_bf16_banks = &placement;
                 std.log.info("diffusion CUDA expert placement mapped={d} banks/{d} bytes, remaining expert uploads={d} bytes", .{ placement.by_source.count(), placement.bytes, candidate_bytes - placement.bytes });
             }
@@ -8641,7 +7514,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget, source_profile);
         }
     } else if (comptime build_options.enable_metal) {
-        var budget = try admitDiffusionText(plan, opts, 0, true);
+        var budget = try admitDiffusionText(plan, opts, 0, false, true);
         var hosted = @import("ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
         defer hosted.lazy_weights.deinit(allocator);
         var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
@@ -8660,7 +7533,7 @@ fn reclaimDiffusionUploadPages(
     device: *@import("ops/cuda/context.zig").DeviceMemoryInfo,
 ) !void {
     if (required > device.free_bytes and @import("builtin").os.tag == .linux and
-        @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
+        store.streamedGgufDescriptor() != null and
         (try compute.ctx.driver.defaultDeviceMemory()).unified)
     {
         // On integrated Linux CUDA devices the driver can report MemFree
@@ -8682,7 +7555,7 @@ fn reclaimDiffusionUploadPages(
     }
 }
 
-fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize, report_denial: bool) !runtime.tier.memory.RunBudget {
+fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize, unified: bool, report_denial: bool) !runtime.tier.memory.RunBudget {
     const mem = runtime.tier.memory;
     const capacity = mem.defaultSharedAdmissionLimits().host_limit_bytes;
     var limits = mem.limitsForDiscreteDevice(mem.defaultLimitsForBackend(.gpu), device_bytes, 0);
@@ -8690,6 +7563,9 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
     // backend. Bound their sum even when the driver reports separate heaps.
     limits.host_limit_bytes = capacity;
     limits.combined_limit_bytes = capacity;
+    // An integrated device's KV and scratch caps follow the pool, as the
+    // serving limits do (`backends.defaultMemoryLimits`).
+    if (unified) limits = mem.unifiedPoolLimits(mem.clampUnifiedDeviceLimits(limits, capacity));
     limits = try mem.withAutomaticScratchFloor(limits, opts.scratch_budget_mb, plan.request.host_metadata_bytes, plan.request.scratch_bytes);
     limits = try applyBudgetOverrides(limits, opts);
     limits = mem.clampDiscreteDeviceLimits(limits, device_bytes, 0);
@@ -8807,7 +7683,14 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     };
     defer sink.ids.deinit(allocator);
     const loaded_at = platform.time.monotonicNs();
-    var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
+    const planned_forward = @import("architectures/diffusion_gemma_ops.zig");
+    if (!planned_forward.supported(cb, &weights)) {
+        std.log.err("DiffusionGemma's planned forward needs BF16 routed expert banks (a BF16 GGUF) and a backend with grouped attention, device routes and routed experts", .{});
+        return error.UnsupportedDiffusionBackend;
+    }
+    const planned = try planned_forward.Planned.create(allocator, cb.*, &weights);
+    defer planned.destroy();
+    var request = try diffusion.TextRequest.init(allocator, cb, planned, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
     defer request.deinit();
     if (projected) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, media_inputs.rows[0..media_inputs.count])) return error.ImagePlaceholderCountMismatch;
     const projected_rows = if (projected) |*rows| rows.promptRows() else if (video) |*v| v.images.promptRows() else null;
@@ -8829,7 +7712,7 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     const finished = platform.time.monotonicNs();
     if (opts.json_timing_path) |path| {
         const process = platform.process_memory.pressureSnapshot();
-        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.kind() == .cuda) peak: {
+        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.isDirect(.cuda)) peak: {
             const compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
             break :peak compute.ctx.device_allocations.snapshot().physical_peak;
         } else null;
@@ -9103,7 +7986,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-metal-long-prefill] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-kv-budget-mb N] [--a4b-scratch-reserve-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--a4b-pipeline-stage BEGIN:END] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--planned-rounds] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--native-f32-activations] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--prefill-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
@@ -9118,6 +8001,7 @@ fn printUsage() void {
         \\  --video accepts one clip with a Gemma 4 vision projector. Sampling targets 1 FPS, up to 32 frames.
         \\  CUDA uses NVDEC for supported H.264, HEVC and AV1 MP4. Portable decoding supports H.264, AV1, VP8, VP9 and MJPEG. HEVC requires NVDEC or VideoToolbox. Video may be combined with text.
         \\  --require-server or ANTFLY_INFERENCE_REQUIRE_WARM_SERVER=1 fails unless a server URL is configured.
+        \\  --prompt-lookup proposes tokens from this request for local greedy text generation without an assistant.
         \\  draft-model enables native speculative decoding with a tokenizer-compatible drafter such as a Gemma 4 *-assistant model.
         \\  speculation-calibration defaults to none; Gemma4 MTP auto mode requires probe or positive to run the drafter.
         \\  Explicit compiled backends consult ~/.antfly/inference/artifacts/<owner>/<model>/<backend>/... by default.
@@ -9171,11 +8055,11 @@ pub fn effectiveGenerationKvDType(
         .polar4, .turbo3 => {},
         else => return requested,
     }
-    const min_tokens = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_TURBOQUANT_MIN_TOKENS") orelse 256;
+    const min_tokens = 256;
     if (min_tokens == 0) return requested;
     const total_tokens = prompt_tokens + max_tokens;
     if (total_tokens < min_tokens) return .f32;
-    if (requested == .turbo3 and !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_ENABLE_TURBO3_KV")) {
+    if (requested == .turbo3) {
         return .polar4;
     }
     return requested;
@@ -9518,17 +8402,25 @@ test "raw decode bench json includes metal compact stats" {
     try std.testing.expectEqual(@as(i64, 2), metal.get("quant_kernel_plan").?.object.get("top_fallback_count").?.integer);
 }
 
-test "Metal auto draft admission defaults off and stays Gemma4 MTP-only" {
+test "Metal loads a Gemma 4 assistant draft only for planned-round measurements" {
     const opts = Options{
         .model_dir = "model",
         .prompt = "prompt",
         .backend = .metal,
         .speculation_policy = .auto,
     };
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, true, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, true));
-    try std.testing.expect(!shouldSkipMetalAutoDraftLoadWithGate(opts, true, true));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, false));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, true));
+    var forced = opts;
+    forced.speculation_policy = .force;
+    try std.testing.expect(!shouldSkipMetalAutoDraftLoad(forced, true));
+    // A forced assistant draft on Metal decodes as planned greedy steps
+    // unless a measurement asks for planned rounds of a planned target.
+    const assistant = gpt_mod.Config{ .gemma4_mtp_assistant = true };
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, false));
+    forced.planned_rounds = true;
+    try std.testing.expect(!shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
 }
 
 test "draft KV backend follows the loaded draft session" {
@@ -9582,28 +8474,19 @@ test "parseArgs accepts artifact dir" {
     try std.testing.expect(opts.raw_prompt);
 }
 
-test "parseArgs builds the explicit A4B residency request" {
-    const opts = try parseArgs(&.{
-        "/tmp/model",
-        "hello",
-        "--a4b-residency-mode",
-        "streamed",
-        "--a4b-memory-budget-mb",
-        "4096",
-        "--a4b-kv-budget-mb",
-        "768",
-        "--a4b-scratch-reserve-mb",
-        "256",
-        "--a4b-load-strategy",
-        "pipeline",
-        "--a4b-load-workers",
-        "6",
-        "--a4b-load-staging-mb",
-        "384",
-        "--a4b-prepared-pack",
-        "required",
-        "--a4b-drop-host-cache-after-load",
-    });
+test "A4B envelope knobs build the explicit request; the old flags are gone" {
+    var opts = try parseArgs(&.{ "/tmp/model", "hello" });
+    try std.testing.expect(a4bInferenceRequest(opts) == null);
+    opts.a4b_residency_mode = .streamed;
+    opts.a4b_memory_budget_mb = 4096;
+    opts.a4b_kv_budget_mb = 768;
+    opts.a4b_scratch_reserve_mb = 256;
+    opts.a4b_load_strategy = .pipeline;
+    opts.a4b_load_workers = 6;
+    opts.a4b_load_staging_mb = 384;
+    opts.a4b_prepared_pack = .required;
+    opts.a4b_drop_host_cache_after_load = true;
+    opts.a4b_options_explicit = true;
     const request = a4bInferenceRequest(opts).?;
     try std.testing.expectEqual(ops.A4bResidencyMode.streamed, request.residency_mode);
     try std.testing.expectEqual(@as(u32, 4096), request.memory_budget_mb);
@@ -9615,13 +8498,8 @@ test "parseArgs builds the explicit A4B residency request" {
     try std.testing.expectEqual(ops.A4bPreparedPackMode.required, request.prepared_pack);
     try std.testing.expect(request.drop_host_cache_after_load);
     try std.testing.expect(!serverGenerateSupportsOptions(opts));
-
-    try std.testing.expectError(error.InvalidA4bResidencyMode, parseArgs(&.{
-        "/tmp/model",
-        "hello",
-        "--a4b-residency-mode",
-        "partial",
-    }));
+    for ([_][]const u8{ "--a4b-residency-mode", "--a4b-memory-budget-mb", "--a4b-kv-budget-mb", "--a4b-metal-long-prefill", "--a4b-pipeline-stage" }) |flag|
+        try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "/tmp/model", "hello", flag, "1" }));
 }
 
 test "parseArgs preserves explicit chat template thinking mode" {
@@ -10123,19 +9001,7 @@ test "server model name strips local models dir prefix" {
     ) == null);
 }
 
-test "only explicit prepared A4B may route compiled whole model through live executor" {
-    const opts = Options{
-        .model_dir = "/tmp/model",
-        .prompt = "hello",
-        .backend = .metal,
-        .mode = .compiled,
-        .compiled_target = .whole_model,
-    };
-    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, false));
-    try std.testing.expect(liveWholeModelExecutorRequestedForPreparedA4b(&opts, true));
-}
-
-test "live whole-model route uses the shared KV capacity policy" {
+test "Metal whole-model KV route uses the shared KV capacity policy" {
     const gpt_config = gpt_mod.Config{
         .family = .gemma,
         .num_hidden_layers = 6,
@@ -10160,136 +9026,6 @@ test "live whole-model route uses the shared KV capacity policy" {
             .cache_compaction_ratio = 0.5,
         }, .f16),
     );
-}
-
-test "live whole-model prewarm stays within admitted prefill geometry" {
-    try std.testing.expectEqual(
-        @as(usize, 128),
-        liveWholeModelPrefillChunkSize(.{ .prefill_chunk_size = 128 }, 65_536),
-    );
-    try std.testing.expectEqual(
-        @as(usize, 64),
-        liveWholeModelPrefillChunkSize(.{ .prefill_chunk_size = 128 }, 64),
-    );
-    try std.testing.expectEqual(
-        runtime.tier.memory.generation_default_prefill_chunk_tokens,
-        liveWholeModelPrefillChunkSize(.{}, 65_536),
-    );
-}
-
-test "live whole-model first greedy token honors configured suppression" {
-    const allocator = std.testing.allocator;
-    var config = gpt_mod.Config{ .vocab_size = 3, .suppress_token_ids_len = 1 };
-    config.suppress_token_ids[0] = 1;
-    var output = graph_mod.model_runtime.ModelOutput{ .logits = try allocator.dupe(f32, &.{ 0, 9, 8 }) };
-    defer output.deinit(allocator);
-    try std.testing.expectEqual(@as(i32, 2), try liveWholeModelFirstGreedyToken(&output, allocator, &config));
-    try std.testing.expectEqualSlices(f32, &.{ 0, 9, 8 }, try output.hostLogits(allocator));
-}
-
-test "live whole-model generation excludes all EOS tokens unless ignored" {
-    var gpt_config = gpt_mod.Config{
-        .eos_token_id = 7,
-        .extra_eos_token_ids_len = 1,
-    };
-    gpt_config.extra_eos_token_ids[0] = 9;
-
-    try std.testing.expect(liveWholeModelShouldStopOnEos(gpt_config, false, 7));
-    try std.testing.expect(liveWholeModelShouldStopOnEos(gpt_config, false, 9));
-    try std.testing.expect(!liveWholeModelShouldStopOnEos(gpt_config, false, 4));
-    try std.testing.expect(!liveWholeModelShouldStopOnEos(gpt_config, true, 7));
-    try std.testing.expect(!liveWholeModelShouldStopOnEos(gpt_config, false, -1));
-}
-
-test "teacher-force token IDs accept delimiters and reject malformed input" {
-    const allocator = std.testing.allocator;
-    const ids = try parseTeacherForceTokenIdsValue(allocator, "1, 2\t3\n4");
-    defer allocator.free(ids);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4 }, ids);
-
-    try std.testing.expectError(
-        error.InvalidTeacherForceTokenIds,
-        parseTeacherForceTokenIdsValue(allocator, ""),
-    );
-    try std.testing.expectError(
-        error.InvalidTeacherForceTokenIds,
-        parseTeacherForceTokenIdsValue(allocator, "1,nope,3"),
-    );
-}
-
-test "teacher forcing requires a dump path and never truncates its token contract" {
-    const ids = [_]i32{ 1, 2, 3 };
-    try std.testing.expectEqual(@as(usize, 7), try diagnosticGenerateTokenLimit(7, null, null));
-    try std.testing.expectError(
-        error.TeacherForceRequiresLogitDump,
-        diagnosticGenerateTokenLimit(3, &ids, null),
-    );
-    try std.testing.expectError(
-        error.TeacherForceTokenCountExceedsMaxTokens,
-        diagnosticGenerateTokenLimit(2, &ids, "/tmp/logits"),
-    );
-    try std.testing.expectError(
-        error.TeacherForceTokenCountExceedsMaxTokens,
-        diagnosticGenerateTokenLimit(0, &ids, "/tmp/logits"),
-    );
-    try std.testing.expectEqual(
-        @as(usize, ids.len),
-        try diagnosticGenerateTokenLimit(8, &ids, "/tmp/logits"),
-    );
-}
-
-extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern fn unsetenv(name: [*:0]const u8) c_int;
-
-test "cuda gemma prefill prewarm defaults on with bidirectional env overrides" {
-    const allocator = std.testing.allocator;
-    const names = [_][:0]const u8{
-        "ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM",
-    };
-    var saved: [names.len]?[:0]u8 = @splat(null);
-    defer for (names, saved) |name, value| {
-        if (value) |owned| {
-            _ = setenv(name.ptr, owned.ptr, 1);
-            allocator.free(owned);
-        } else {
-            _ = unsetenv(name.ptr);
-        }
-    };
-    for (names, &saved) |name, *slot| {
-        if (platform.env.getenv(name.ptr)) |value| slot.* = try allocator.dupeSentinel(u8, value, 0);
-        _ = unsetenv(name.ptr);
-    }
-
-    // Unset: promoted default-on.
-    try std.testing.expect(cudaGemmaPrefillPrewarmEnabled());
-
-    // Explicit 0 on either enable variable disables.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM"));
-
-    // Either explicit false wins when both enable variables are configured.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM"));
-
-    // The DISABLE variables always win.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM"));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
 }
 
 test "native generation raw budget overrides preserve omitted composite and scratch provenance" {
@@ -10403,4 +9139,18 @@ test "native generation file prompts avoid process argument limits" {
     try std.testing.expectError(error.MissingPromptFile, parseArgs(&.{ "model", "--prompt-file" }));
     try std.testing.expectError(error.ConflictingPromptSources, parseArgs(&.{ "model", "text", "--prompt-file", "long.txt" }));
     try std.testing.expectError(error.ConflictingPromptSources, parseArgs(&.{ "model", "--prompt-file", "first.txt", "--prompt-file", "second.txt" }));
+}
+
+test "prompt lookup CLI is local and never loads a draft model" {
+    const opts = try parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--speculative-k", "8", "--speculation-policy", "force" });
+    try std.testing.expect(opts.prompt_lookup and opts.draft_model == null and opts.speculative_k == 8);
+    try std.testing.expect(!serverGenerateSupportsOptions(opts));
+    try std.testing.expect(selectedServerUrl(opts, "http://localhost:8080") == null);
+    try std.testing.expectError(error.UnsupportedDiffusionOption, runDiffusionText(std.testing.allocator, std.testing.io, opts));
+    try std.testing.expectError(error.ConflictingDraftSources, parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--draft-model", "draft" }));
+}
+
+fn promptHasMedia(messages: []const generation.Message) bool {
+    for (messages) |message| if (message.hasImages() or message.hasAudio() or message.video_bytes != null) return true;
+    return false;
 }

@@ -752,6 +752,58 @@ pub fn quantizeQ8_KBlock(input: []const f32, output: []u8) void {
     }
 }
 
+/// Quantizes one 256-value activation block exactly as llama.cpp's
+/// quantize_row_q8_K_ref (also its ARM repack's 4-row packer): the scale is
+/// -127 over the first value of largest magnitude, values are
+/// iscale * x rounded half to even and capped at 127, and d = 1 / iscale.
+/// Activation rows quantized here are bit-identical to llama.cpp's, so a
+/// q4_K x q8_K projection sees the same integer operands.
+pub fn quantizeQ8_KActivationBlock(input: []const f32, output: []u8) void {
+    std.debug.assert(input.len == tensor_types.valuesPerBlock(.{ .known = .Q8_K }).?);
+    std.debug.assert(output.len == tensor_types.bytesPerBlock(.{ .known = .Q8_K }).?);
+
+    var max_vec: F32xN = @splat(0.0);
+    comptime var max_i: usize = 0;
+    inline while (max_i < 256) : (max_i += vec_len) {
+        const vals: F32xN = input[max_i..][0..vec_len].*;
+        max_vec = @max(max_vec, @abs(vals));
+    }
+    const amax = @reduce(.Max, max_vec);
+    if (amax == 0.0) {
+        @memset(output, 0);
+        return;
+    }
+    var signed_max: f32 = amax;
+    for (input[0..256]) |x| {
+        if (@abs(x) == amax) {
+            signed_max = x;
+            break;
+        }
+    }
+    const iscale: f32 = -127.0 / signed_max;
+    writeF32Le(output[0..4], 1.0 / iscale);
+
+    // x + 1.5 * 2^23 - 1.5 * 2^23 rounds half to even, as nearest_int does.
+    const magic: F32xN = @splat(12582912.0);
+    const scale_vec: F32xN = @splat(iscale);
+    const hi: F32xN = @splat(127.0);
+    comptime var group: usize = 0;
+    inline while (group < 16) : (group += 1) {
+        var sum: i32 = 0;
+        inline for (0..16 / vec_len) |chunk| {
+            const i = group * 16 + chunk * vec_len;
+            const vals: F32xN = input[i..][0..vec_len].*;
+            const product = scale_vec * vals;
+            const rounded = (product + magic) - magic;
+            const q: I8xN = @intFromFloat(@min(rounded, hi));
+            output[4 + i ..][0..vec_len].* = @bitCast(q);
+            const q_i32: I32xN = @intCast(q);
+            sum += @reduce(.Add, q_i32);
+        }
+        std.mem.writeInt(i16, output[260 + group * 2 ..][0..2], @intCast(sum), .little);
+    }
+}
+
 pub fn quantizeQ2_KFromF32(allocator: std.mem.Allocator, input: []const f32) ![]u8 {
     const block_values = tensor_types.valuesPerBlock(.{ .known = .Q2_K }).?;
     const block_bytes = tensor_types.bytesPerBlock(.{ .known = .Q2_K }).?;
@@ -3068,6 +3120,47 @@ fn quantizeQ8_KBlockScalarReference(input: []const f32, output: []u8) void {
     }
     for (block_sums, 0..) |sum, group| {
         std.mem.writeInt(i16, output[260 + group * 2 ..][0..2], sum, .little);
+    }
+}
+
+test "q8_k activation block matches llama.cpp quantize_row_q8_K_ref" {
+    var prng = std.Random.DefaultPrng.init(0x9a17);
+    const random = prng.random();
+    for (0..64) |case| {
+        var input: [256]f32 = undefined;
+        for (&input, 0..) |*value, idx| {
+            value.* = (random.float(f32) * 2 - 1) * (if (idx % 37 == 5) @as(f32, 30) else 1);
+            // Exact halves after scaling exercise the half-to-even ties.
+            if (case % 4 == 1 and idx % 11 == 0) value.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 9)) - 4)) + 0.5;
+        }
+        if (case % 4 == 1) input[3] = -127.0;
+        if (case % 4 == 2) input[200] = -@abs(input[200]) - 40.0;
+        if (case == 3) @memset(&input, 0.0);
+
+        var expected: [292]u8 = @as([292]u8, @splat(0));
+        var max: f32 = 0;
+        var amax: f32 = 0;
+        for (input) |x| if (@abs(x) > amax) {
+            amax = @abs(x);
+            max = x;
+        };
+        if (amax != 0) {
+            const iscale: f32 = -127.0 / max;
+            var sums: [16]i32 = @as([16]i32, @splat(0));
+            for (input, 0..) |x, j| {
+                // nearest_int: the low mantissa bits of x + 1.5 * 2^23.
+                const shifted: f32 = iscale * x + 12582912.0;
+                const bits: i32 = @bitCast(shifted);
+                const v: i32 = @min(127, (bits & 0x007fffff) - 0x00400000);
+                expected[4 + j] = @bitCast(@as(i8, @intCast(v)));
+                sums[j / 16] += v;
+            }
+            writeF32Le(expected[0..4], 1.0 / iscale);
+            for (sums, 0..) |s, g| std.mem.writeInt(i16, expected[260 + g * 2 ..][0..2], @intCast(s), .little);
+        }
+        var actual: [292]u8 = @as([292]u8, @splat(0xA5));
+        quantizeQ8_KActivationBlock(&input, &actual);
+        try std.testing.expectEqualSlices(u8, &expected, &actual);
     }
 }
 

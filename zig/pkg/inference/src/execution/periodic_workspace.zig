@@ -16,6 +16,7 @@
 //! Physical workspace for fixed-address iteration replay. A provider binds aligned
 //! views of one admitted allocation before capture and owns its retirement.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const run_memory = @import("../runtime/tier/memory.zig");
 
 const default_temp_arena_admission_budget_bytes: usize = 512 * 1024 * 1024;
@@ -310,7 +311,7 @@ test "periodic physical layout validates fixed compact and mixed-width boundary 
             try std.testing.expectEqual(@as(usize, 0), layout.in_use);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &sizes, recipe, bytes });
+    try platform.allocator.checkAllAllocationFailures(a, Check.run, .{ &sizes, recipe, bytes });
     try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, recipe, bytes - 1));
     try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, .{ .first = &.{ 0, 0, 2, 3 }, .interior = recipe.interior }, bytes));
     try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, .{ .first = &.{ 0, 1, 0, 0 }, .interior = recipe.interior }, bytes));

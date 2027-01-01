@@ -32,18 +32,36 @@ pub const DerivedKey = union(enum) {
     packed_qkv_weight: u32,
 };
 
-pub const PackedQkvRequest = struct {
-    input: CT,
-    packed_weight: CT,
-    biases: [3]CT,
-    rows: usize,
-    hidden: usize,
-};
-
 pub const PackedQkvResult = struct {
     query: CT,
     key: CT,
     value: CT,
+};
+
+/// One packed Q/K/V projection (`boundaryPackedQkv`): the input times the
+/// generation-owned `[3 * hidden, hidden]` matrix, plus each bias.
+pub const PackedQkvCall = struct {
+    input: CT,
+    packed_weight: CT,
+    query_bias: CT,
+    key_bias: CT,
+    value_bias: CT,
+    rows: usize,
+    hidden: usize,
+};
+
+/// Three separate strict F32 projections of one input (`boundaryQkv`), as
+/// the three `linear` requests they replace, in query, key, value order.
+pub const QkvCall = struct {
+    input: CT,
+    query_weight: CT,
+    query_bias: CT,
+    key_weight: CT,
+    key_bias: CT,
+    value_weight: CT,
+    value_bias: CT,
+    rows: usize,
+    hidden: usize,
 };
 
 pub const FusedFfnRequest = struct {
@@ -59,180 +77,6 @@ pub const FusedFfnRequest = struct {
     hidden: usize,
     intermediate: usize,
     eps: f32,
-};
-
-/// Only intermediate FP32 GEMM products use this workspace. Bias outputs,
-/// hidden states and head results retain their ordinary request ownership.
-/// Two encoder layers contain six projections each: five H-wide products and
-/// one I-wide product per layer. This is physical capacity, admitted separately
-/// from request allocations; it does not increase their enclosing limits.
-pub const EncoderWorkspacePlan = struct {
-    capacity_bytes: usize,
-    max_product_elements: usize,
-
-    pub fn init(batch: usize, sequence: usize, hidden: usize, intermediate: usize) !EncoderWorkspacePlan {
-        for ([_]usize{ batch, sequence, hidden, intermediate }) |dimension|
-            if (dimension == 0 or dimension > std.math.maxInt(i32)) return error.InvalidBoundaryDeviceShape;
-        if (intermediate < hidden) return error.InvalidBoundaryDeviceShape;
-        const rows = try std.math.mul(usize, batch, sequence);
-        const max_product_elements = try std.math.mul(usize, rows, intermediate);
-        if (max_product_elements > std.math.maxInt(i32)) return error.ResourceLimitExceeded;
-        const layer_width = try std.math.add(usize, try std.math.mul(usize, hidden, 5), intermediate);
-        const capacity_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, layer_width), 8);
-        _ = try ProductWorkspaceCursor.init(capacity_bytes, max_product_elements);
-        return .{ .capacity_bytes = capacity_bytes, .max_product_elements = max_product_elements };
-    }
-};
-
-/// Request-owned monotonic range allocation. An offset cannot be recycled
-/// until the caller has completed/cancelled its frame and released its views.
-pub const ProductWorkspaceCursor = struct {
-    capacity_bytes: usize,
-    max_product_elements: usize,
-    used_bytes: usize = 0,
-    peak_bytes: usize = 0,
-
-    pub fn init(capacity_bytes: usize, max_product_elements: usize) !ProductWorkspaceCursor {
-        if (capacity_bytes == 0 or capacity_bytes % 4 != 0 or
-            capacity_bytes > ScopeLimits.hard_pending_device_bytes or
-            max_product_elements == 0 or max_product_elements > std.math.maxInt(i32) or
-            max_product_elements > capacity_bytes / 4)
-            return error.InvalidGlinerBoundaryWorkspaceRange;
-        return .{ .capacity_bytes = capacity_bytes, .max_product_elements = max_product_elements };
-    }
-
-    pub fn eligible(self: ProductWorkspaceCursor, elements: usize) !bool {
-        if (elements == 0 or elements > std.math.maxInt(i32)) return error.InvalidBoundaryDeviceShape;
-        return elements <= self.max_product_elements;
-    }
-
-    pub fn needsDrain(self: ProductWorkspaceCursor, elements: usize) !bool {
-        if (!try self.eligible(elements)) return false;
-        return elements * 4 > self.capacity_bytes - self.used_bytes;
-    }
-
-    /// Oversized products stay on the explicitly counted allocated path.
-    /// Capacity denial never changes the cursor or high-water mark.
-    pub fn reserve(self: *ProductWorkspaceCursor, elements: usize) !?usize {
-        if (!try self.eligible(elements)) return null;
-        if (try self.needsDrain(elements)) return error.GlinerBoundaryWorkspaceFenceRequired;
-        const offset = self.used_bytes;
-        self.used_bytes += elements * 4;
-        self.peak_bytes = @max(self.peak_bytes, self.used_bytes);
-        return offset;
-    }
-
-    pub fn retired(self: *ProductWorkspaceCursor) void {
-        self.used_bytes = 0;
-    }
-};
-
-/// An explicit request-owned scope uses the provider's existing serial queue.
-/// These ceilings do not replace the enclosing physical-memory admission.
-/// Callers bound encoder regions to at most two layers and drain at readbacks.
-pub const ScopeLimits = struct {
-    max_pending_device_bytes: usize,
-    max_dispatches: usize,
-
-    pub const hard_pending_device_bytes: usize = 4 * 1024 * 1024 * 1024;
-    pub const hard_dispatches: usize = 4096;
-
-    pub fn validate(self: ScopeLimits) !void {
-        if (self.max_pending_device_bytes == 0 or self.max_pending_device_bytes > hard_pending_device_bytes or
-            self.max_dispatches == 0 or self.max_dispatches > hard_dispatches)
-            return error.InvalidGlinerBoundaryScopeLimits;
-    }
-
-    /// Every dispatch can introduce at most ten input allocations and two
-    /// outputs (linear product plus bias). Retained wrappers use a bounded
-    /// array; its exact backend byte bound is exposed through ScopeStats.
-    pub fn maxBuffers(self: ScopeLimits) !usize {
-        try self.validate();
-        return std.math.mul(usize, self.max_dispatches, max_inputs + 2);
-    }
-
-    /// Conservative metadata reservation, independent of optional Metal
-    /// imports. The backend checks that its retained tensor fits this slot.
-    pub fn retainedHostUpperBound(self: ScopeLimits) !usize {
-        return std.math.mul(usize, try self.maxBuffers(), 256);
-    }
-};
-
-pub const ScopeRequest = union(enum) {
-    begin: ScopeLimits,
-    finish: struct { generation: u64 },
-    cancel: struct { generation: u64 },
-    snapshot,
-};
-
-pub const ScopeStats = struct {
-    active: bool = false,
-    generation: u64 = 0,
-    pending_device_bytes: usize = 0,
-    peak_pending_device_bytes: usize = 0,
-    retained_host_bytes: usize = 0,
-    begins: u64 = 0,
-    dispatches: u64 = 0,
-    submissions: u64 = 0,
-    cancellations: u64 = 0,
-    readback_drains: u64 = 0,
-    wait_nanos: u64 = 0,
-    gpu_nanos: u64 = 0,
-    actual_weight_upload_bytes: u64 = 0,
-    resident_weight_acquires: u64 = 0,
-    resident_derived_acquires: u64 = 0,
-    resident_model_live_bytes: usize = 0,
-    workspace_live_bytes: usize = 0,
-    workspace_pending_bytes: usize = 0,
-    workspace_peak_pending_bytes: usize = 0,
-    workspace_product_bytes: u64 = 0,
-    workspace_products: u64 = 0,
-    workspace_oversized_products: u64 = 0,
-    workspace_drains: u64 = 0,
-    /// Successful strict boundary fused-FFN dispatches in this backend scope.
-    fused_ffn_calls: u64 = 0,
-};
-
-/// Allocation-free admission state. Pending payload includes queued upload
-/// staging and buffers whose request CT was already freed. It is released
-/// only after the owning frame has completed or has been cancelled.
-pub const ScopeAccounting = struct {
-    limits: ScopeLimits = .{ .max_pending_device_bytes = 1, .max_dispatches = 1 },
-    stats: ScopeStats = .{},
-    scope_dispatches: usize = 0,
-
-    pub fn begin(self: *ScopeAccounting, limits: ScopeLimits) !void {
-        try limits.validate();
-        if (self.stats.active) return error.GlinerBoundaryScopeAlreadyActive;
-        const next = std.math.add(u64, self.stats.generation, 1) catch return error.GlinerBoundaryScopeGenerationExhausted;
-        self.limits = limits;
-        self.stats.active = true;
-        self.stats.generation = next;
-        self.stats.pending_device_bytes = 0;
-        self.stats.begins +|= 1;
-        self.scope_dispatches = 0;
-    }
-
-    pub fn validateGeneration(self: *const ScopeAccounting, generation: u64) !void {
-        if (generation == 0 or generation != self.stats.generation) return error.GlinerBoundaryScopeIdentityMismatch;
-    }
-
-    pub fn reserve(self: *ScopeAccounting, bytes: usize, dispatches: usize) !void {
-        if (!self.stats.active) return error.GlinerBoundaryScopeNotActive;
-        const pending = std.math.add(usize, self.stats.pending_device_bytes, bytes) catch return error.ResourceLimitExceeded;
-        const count = std.math.add(usize, self.scope_dispatches, dispatches) catch return error.ResourceLimitExceeded;
-        if (pending > self.limits.max_pending_device_bytes or count > self.limits.max_dispatches)
-            return error.ResourceLimitExceeded;
-        self.stats.pending_device_bytes = pending;
-        self.stats.peak_pending_device_bytes = @max(self.stats.peak_pending_device_bytes, pending);
-        self.scope_dispatches = count;
-    }
-
-    pub fn retired(self: *ScopeAccounting) void {
-        self.stats.active = false;
-        self.stats.pending_device_bytes = 0;
-        self.scope_dispatches = 0;
-    }
 };
 
 /// Physical encoder weight representation. Activations and every task head
@@ -286,6 +130,119 @@ pub const Request = union(enum) {
     linear_reduced: struct { input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, precision: WeightPrecision },
     embedding_reduced: struct { weight: CT, ids: []const i64, vocabulary: usize, width: usize, precision: WeightPrecision },
     kernel: Kernel,
+};
+
+/// The boundary operations as `ComputeBackend` entries (`boundaryUpload`,
+/// `boundaryWeight`, `boundaryLinear`, `boundaryEmbedding`, `boundaryKernel`,
+/// `relativeBoundaryAttention`). Each call is a request of tensors, plain
+/// values and slices, so a forward written against them is recorded and run
+/// by `PlanCompute` like any other operator. Each computes exactly what the
+/// matching `Request` computes, on the same kernels.
+pub const UploadCall = struct {
+    /// Exactly one of the two is set.
+    float_values: ?[]const f32 = null,
+    integer_values: ?[]const i32 = null,
+    shape: []const i32,
+};
+
+pub const WeightSource = enum(u8) {
+    /// A checkpoint tensor, as an F32 device tensor (`resident_f32` over the
+    /// session's weight, or `load_f32_weight` with `resident`).
+    checkpoint,
+    /// The model's immutable prepared owner (`load_f32_weight`).
+    resident,
+    /// A prepared owner's derived table (`load_f32_derived`).
+    derived,
+    /// A reduced-precision matrix in its checkpoint encoding (`load_matrix`).
+    matrix,
+};
+
+pub const WeightCall = struct {
+    source: WeightSource,
+    name: []const u8 = "",
+    shape: []const i64 = &.{},
+    derived: DerivedKey = .relative_normalized,
+    rows: usize = 0,
+    columns: usize = 0,
+    precision: WeightPrecision = .f32,
+};
+
+/// `input`, an activation another stage produced, as a strict F32 device
+/// tensor of its own (`resident_f32`; `half_input` converts F16).
+pub const ActivationCall = struct {
+    input: CT,
+    half_input: bool = false,
+};
+
+/// `linear` (F32 `weight`) or `linear_reduced` (`precision` other than F32).
+/// Publish a derived table into the model's prepared owner
+/// (`boundaryPublishDerived`), during resident preparation only.
+pub const PublishCall = struct {
+    key: DerivedKey,
+    shape: []const i64,
+    input: CT,
+};
+
+pub const LinearCall = struct {
+    input: CT,
+    weight: CT,
+    bias: CT,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    precision: WeightPrecision = .f32,
+};
+
+pub const EmbeddingCall = struct {
+    weight: CT,
+    ids: []const i64,
+    vocabulary: usize,
+    width: usize,
+    precision: WeightPrecision,
+};
+
+pub const KernelCall = struct {
+    kind: Kind,
+    inputs: []const ?CT,
+    dims: [8]u32 = @splat(0),
+    scalars: [4]f32 = @splat(0),
+
+    pub fn kernel(self: *const KernelCall) !Kernel {
+        if (self.inputs.len > max_inputs) return error.InvalidBoundaryDeviceShape;
+        var result = Kernel{ .kind = self.kind, .dims = self.dims, .scalars = self.scalars };
+        for (self.inputs, 0..) |input, i| result.inputs[i] = input;
+        _ = try result.layout();
+        return result;
+    }
+};
+
+/// DeBERTa disentangled attention over one request's rows. `query`, `key`
+/// and `value` are [batch * sequence, heads * head_dim]; `relative_query`
+/// and `relative_key` are [relative_rows, heads * head_dim];
+/// `relative_ids` (i32, 2 * sequence - 1) maps a relative offset to its row;
+/// `mask` (i32, batch * sequence) is the attention mask.
+pub const RelativeAttentionCall = struct {
+    query: CT,
+    key: CT,
+    value: CT,
+    relative_query: CT,
+    relative_key: CT,
+    relative_ids: CT,
+    mask: CT,
+    batch: usize,
+    sequence: usize,
+    heads: usize,
+    head_dim: usize,
+    relative_rows: usize,
+
+    pub fn kernel(self: *const RelativeAttentionCall) !Kernel {
+        var result = Kernel{ .kind = .deberta_attention };
+        const dims = [_]usize{ self.batch, self.sequence, self.heads, self.head_dim, self.relative_rows };
+        for (dims, 0..) |value, i| result.dims[i] = std.math.cast(u32, value) orelse return error.InvalidBoundaryDeviceShape;
+        result.inputs[0..7].* = .{ self.query, self.key, self.value, self.relative_query, self.relative_key, self.relative_ids, self.mask };
+        _ = try result.layout();
+        return result;
+    }
 };
 
 /// Numeric values form the private Zig/MSL ABI. Keep the implementation in
@@ -785,6 +742,7 @@ pub fn layoutFor(kind: Kind, d: [8]u32, scalars: [4]f32) !Layout {
 }
 
 test "boundary device layouts reject overflow and bound attention memory" {
+    try built_architectures.skipUnless(.gliner);
     const small = try layoutFor(.banded_attention, .{ 2, 7, 4, 4, 128, 0, 0, 0 }, @splat(0));
     try std.testing.expectEqual(@as(usize, 2 * 7 * 16), small.output_elements);
     const long = try layoutFor(.banded_attention, .{ 1, 8193, 4, 32, 128, 0, 0, 0 }, @splat(0));
@@ -805,6 +763,7 @@ test "boundary device layouts reject overflow and bound attention memory" {
 }
 
 test "boundary device precision sizes preserve packed row blocks" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.expectEqual(@as(usize, 256 * 384 * 4), try WeightPrecision.f32.byteLen(384, 256));
     try std.testing.expectEqual(@as(usize, 256 * 384 * 2), try WeightPrecision.f16.byteLen(384, 256));
     try std.testing.expectEqual(@as(usize, 8 * 384 * 34), try WeightPrecision.q8_0.byteLen(384, 256));
@@ -815,101 +774,4 @@ test "boundary device precision sizes preserve packed row blocks" {
     try std.testing.expectError(error.ResourceLimitExceeded, WeightPrecision.f32.byteLen(std.math.maxInt(i32), 2));
 }
 
-test "strict GLiNER boundary scope admission is transactional and generation checked" {
-    var state = ScopeAccounting{};
-    try std.testing.expectError(error.InvalidGlinerBoundaryScopeLimits, state.begin(.{ .max_pending_device_bytes = 0, .max_dispatches = 1 }));
-    try std.testing.expectError(error.InvalidGlinerBoundaryScopeLimits, state.begin(.{ .max_pending_device_bytes = ScopeLimits.hard_pending_device_bytes + 1, .max_dispatches = 1 }));
-    try std.testing.expectError(error.InvalidGlinerBoundaryScopeLimits, state.begin(.{ .max_pending_device_bytes = 64, .max_dispatches = ScopeLimits.hard_dispatches + 1 }));
-    const limits = ScopeLimits{ .max_pending_device_bytes = 64, .max_dispatches = 2 };
-    try state.begin(limits);
-    const first = state.stats.generation;
-    try state.reserve(32, 1);
-    const before = state;
-    try std.testing.expectError(error.ResourceLimitExceeded, state.reserve(33, 1));
-    try std.testing.expectEqualDeep(before, state);
-    try std.testing.expectError(error.ResourceLimitExceeded, state.reserve(1, 2));
-    try std.testing.expectEqualDeep(before, state);
-    try std.testing.expectError(error.ResourceLimitExceeded, state.reserve(std.math.maxInt(usize), 0));
-    try std.testing.expectEqualDeep(before, state);
-    try std.testing.expectError(error.GlinerBoundaryScopeAlreadyActive, state.begin(limits));
-    try std.testing.expectEqualDeep(before, state);
-    try state.reserve(32, 1);
-    try std.testing.expectEqual(@as(usize, 64), state.stats.pending_device_bytes);
-    state.retired();
-    try std.testing.expectEqual(@as(usize, 0), state.stats.pending_device_bytes);
-    try std.testing.expectEqual(@as(usize, 64), state.stats.peak_pending_device_bytes);
-    try state.validateGeneration(first); // finish is idempotent after drain.
-    try state.begin(limits);
-    try std.testing.expectError(error.GlinerBoundaryScopeIdentityMismatch, state.validateGeneration(first));
-    try std.testing.expectEqual(@as(usize, 24 * 256), try limits.retainedHostUpperBound());
-    state.retired();
-    state.stats.generation = std.math.maxInt(u64);
-    try std.testing.expectError(error.GlinerBoundaryScopeGenerationExhausted, state.begin(limits));
-    try std.testing.expect(!state.stats.active);
-}
-
-test "strict GLiNER boundary scope workspace geometry and fenced ranges are bounded" {
-    const plan = try EncoderWorkspacePlan.init(2, 128, 384, 1536);
-    try std.testing.expectEqual(@as(usize, 2 * 2 * 128 * (5 * 384 + 1536) * 4), plan.capacity_bytes);
-    try std.testing.expectEqual(@as(usize, 2 * 128 * 1536), plan.max_product_elements);
-    for ([_][4]usize{
-        .{ 0, 128, 384, 1536 },
-        .{ 1, 0, 384, 1536 },
-        .{ 1, 128, 0, 1536 },
-        .{ 1, 128, 384, 383 },
-    }) |dims| try std.testing.expectError(error.InvalidBoundaryDeviceShape, EncoderWorkspacePlan.init(dims[0], dims[1], dims[2], dims[3]));
-    try std.testing.expectError(error.ResourceLimitExceeded, EncoderWorkspacePlan.init(std.math.maxInt(i32), 2, 1, 1));
-    try std.testing.expectError(error.Overflow, EncoderWorkspacePlan.init(std.math.maxInt(i32), std.math.maxInt(i32), std.math.maxInt(i32), std.math.maxInt(i32)));
-    try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceRange, EncoderWorkspacePlan.init(1, 256 * 1024 * 1024, 1, 1));
-    try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceRange, ProductWorkspaceCursor.init(31, 4));
-    try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceRange, ProductWorkspaceCursor.init(16, 5));
-    var cursor = try ProductWorkspaceCursor.init(32, 4);
-    try std.testing.expectEqual(@as(?usize, 0), try cursor.reserve(4));
-    try std.testing.expectEqual(@as(?usize, 16), try cursor.reserve(4));
-    const full = cursor;
-    try std.testing.expect(try cursor.needsDrain(1));
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceFenceRequired, cursor.reserve(1));
-    try std.testing.expectEqualDeep(full, cursor);
-    try std.testing.expectEqual(@as(?usize, null), try cursor.reserve(5));
-    try std.testing.expectEqualDeep(full, cursor);
-    try std.testing.expectError(error.InvalidBoundaryDeviceShape, cursor.reserve(0));
-    try std.testing.expectEqualDeep(full, cursor);
-    cursor.retired();
-    try std.testing.expectEqual(@as(?usize, 0), try cursor.reserve(4));
-    try std.testing.expectEqual(@as(usize, 32), cursor.peak_bytes);
-}
-
-test "packed QKV product consumes one exact arena range and drains atomically" {
-    const rows: usize = 61;
-    const hidden: usize = 768;
-    const intermediate: usize = 3072;
-    const plan = try EncoderWorkspacePlan.init(1, rows, hidden, intermediate);
-    var cursor = try ProductWorkspaceCursor.init(plan.capacity_bytes, plan.max_product_elements);
-    const packed_elements = rows * 3 * hidden;
-    try std.testing.expect(try cursor.eligible(packed_elements));
-    try std.testing.expectEqual(@as(?usize, 0), try cursor.reserve(packed_elements));
-    const after_first = cursor;
-    try std.testing.expectEqual(@as(?usize, packed_elements * 4), try cursor.reserve(packed_elements));
-    try std.testing.expect(!try cursor.needsDrain(packed_elements));
-    for (0..4) |_| _ = try cursor.reserve(packed_elements);
-    try std.testing.expect(try cursor.needsDrain(packed_elements));
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceFenceRequired, cursor.reserve(packed_elements));
-    try std.testing.expect(cursor.used_bytes > after_first.used_bytes);
-    cursor.retired();
-    try std.testing.expectEqual(@as(?usize, 0), try cursor.reserve(packed_elements));
-}
-
-test "packed QKV scope admission charges three logical dispatches atomically" {
-    const output_bytes: usize = 61 * 768 * 3 * @sizeOf(f32);
-    var scope = ScopeAccounting{};
-    try scope.begin(.{ .max_pending_device_bytes = output_bytes, .max_dispatches = 3 });
-    try scope.reserve(output_bytes, 3);
-    const full = scope;
-    try std.testing.expectError(error.ResourceLimitExceeded, scope.reserve(1, 0));
-    try std.testing.expectEqualDeep(full, scope);
-    try std.testing.expectError(error.ResourceLimitExceeded, scope.reserve(0, 1));
-    try std.testing.expectEqualDeep(full, scope);
-    scope.retired();
-    try std.testing.expectEqual(@as(usize, 0), scope.stats.pending_device_bytes);
-    try std.testing.expectEqual(@as(usize, 0), scope.scope_dispatches);
-}
+const built_architectures = @import("../architectures/built.zig");

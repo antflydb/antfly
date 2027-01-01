@@ -17,6 +17,7 @@
 //! Separate spans preserve previously encoded bytes even when a later cycle
 //! falls back to FP16. Exact rows remain in logical order outside these spans.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const rotated = @import("turboquant_rotated.zig");
 const Control = @import("attention_match.zig").Control;
 
@@ -333,7 +334,7 @@ fn allocationTest(allocator: std.mem.Allocator) !void {
 
 test "packed compaction spans preserve earlier bytes through gaps merges clones and allocation failures" {
     try allocationTest(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationTest, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationTest, .{});
 }
 
 test "packed compaction validates canonical ranges row widths and value codes" {
@@ -379,5 +380,5 @@ fn selectionAllocationTest(a: std.mem.Allocator) !void {
 
 test "packed training selection preserves old bytes canonical spans and exact indices atomically" {
     try selectionAllocationTest(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, selectionAllocationTest, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, selectionAllocationTest, .{});
 }

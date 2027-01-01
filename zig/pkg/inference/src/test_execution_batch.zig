@@ -34,7 +34,7 @@ test "CUDA E4B paired head hardware arithmetic" {
     var compute = try Compute.init(std.testing.allocator);
     defer compute.deinit();
     const width = 262144;
-    if (!@import("ops/cuda/gemma_decode_head.zig").supported(compute.ctx.info.compute_major, compute.ctx.info.driver_version, 2, 2560, width)) return error.SkipZigTest;
+    if (!@import("ops/cuda/q6_k_pair_head.zig").supported(compute.ctx.info.compute_major, compute.ctx.info.driver_version, 2, 2560, width)) return error.SkipZigTest;
     const row_bytes = 2880;
     const a = std.testing.allocator;
     const weights = try a.alloc(u8, width * 2100);
@@ -68,7 +68,7 @@ test "CUDA E4B paired head hardware arithmetic" {
         }
         try input.copyFromHost(&compute.ctx, &activations);
         for (0..2) |row| try compute.kernels.launchLinearQ6KQ8_1F32Tile8E4B(&compute.ctx, .{ .ptr = expected.ptr + row * width * 4, .len = width * 4 }, .{ .ptr = input.ptr + row * row_bytes, .len = row_bytes }, weight, 2560, width);
-        try std.testing.expect(try compute.gemma_decode_head.run(&compute.ctx, actual, input, weight, 2, 2560, width));
+        try std.testing.expect(try compute.q6_k_pair_head.run(&compute.ctx, actual, input, weight, 2, 2560, width));
         try expected.copyToHost(&compute.ctx, expected_host);
         try actual.copyToHost(&compute.ctx, actual_host);
         try compute.ctx.synchronize();
@@ -78,7 +78,7 @@ test "CUDA E4B paired head hardware arithmetic" {
     for (0..20) |_| for (0..2) |row| try compute.kernels.launchLinearQ6KQ8_1F32Tile8E4B(&compute.ctx, .{ .ptr = expected.ptr + row * width * 4, .len = width * 4 }, .{ .ptr = input.ptr + row * row_bytes, .len = row_bytes }, weight, 2560, width);
     try compute.ctx.synchronize();
     const middle = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-    for (0..20) |_| _ = try compute.gemma_decode_head.run(&compute.ctx, actual, input, weight, 2, 2560, width);
+    for (0..20) |_| _ = try compute.q6_k_pair_head.run(&compute.ctx, actual, input, weight, 2, 2560, width);
     try compute.ctx.synchronize();
     const ended = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
     std.debug.print("GEMMA_PAIRED_HEAD baseline_ns={d} paired_ns={d}\n", .{ middle - started, ended - middle });

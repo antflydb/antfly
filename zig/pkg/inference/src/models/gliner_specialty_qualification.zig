@@ -163,6 +163,7 @@ pub fn pinnedIdentity(profile: Profile) Identity {
 }
 
 test "specialty profiles authenticate original bytes independently of Decide grants" {
+    try built_architectures.skipUnless(.gliner);
     inline for (.{ Profile.pii, Profile.gliguard }) |profile| {
         const identity = pinnedIdentity(profile);
         try std.testing.expectEqual(profile, try require(identity));
@@ -195,6 +196,7 @@ test "specialty profiles authenticate original bytes independently of Decide gra
 }
 
 test "specialty raw hints reject original weight config drift and preserve unrelated fine-tunes" {
+    try built_architectures.skipUnless(.gliner);
     inline for (.{ Profile.pii, Profile.gliguard }) |profile| {
         const identity = pinnedIdentity(profile);
         try requireKnownWeightConfig(identity.weight, identity.sidecars.config);
@@ -209,6 +211,7 @@ test "specialty raw hints reject original weight config drift and preserve unrel
 }
 
 test "specialty managed source pins reject revision format and missing provenance drift" {
+    try built_architectures.skipUnless(.gliner);
     inline for (.{ Profile.pii, Profile.gliguard }) |profile| {
         const artifact = artifacts[@backingInt(profile)];
         try requireManagedSource(profile, artifact.revision, "safetensors");
@@ -299,6 +302,7 @@ pub fn requireBackend(_: Profile, backend: Backend) !void {
 }
 
 test "specialty shared qualification permits only native Metal and CUDA" {
+    try built_architectures.skipUnless(.gliner);
     inline for (.{ Profile.pii, Profile.gliguard }) |profile| {
         inline for (.{ Backend.native, Backend.metal, Backend.cuda }) |backend|
             try requireBackend(profile, backend);
@@ -311,3 +315,5 @@ test "specialty shared qualification permits only native Metal and CUDA" {
         try std.testing.expectError(error.UnsupportedGlinerSpecialtyArtifact, requirePinnedWeightProfile(if (profile == .pii) .gliguard else .pii, identity.weight));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

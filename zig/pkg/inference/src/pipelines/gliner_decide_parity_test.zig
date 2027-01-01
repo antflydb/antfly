@@ -35,10 +35,12 @@ const Fixture = struct {
 };
 
 test "Decide published checkpoint matches upstream tokenization and logits" {
+    try built_architectures.skipUnless(.gliner);
     try checkpointParity(false);
 }
 
 test "Decide Q8 published bundle matches upstream tokenization and logits" {
+    try built_architectures.skipUnless(.gliner);
     try checkpointParity(true);
 }
 
@@ -155,3 +157,5 @@ fn checkpointParity(comptime quantized: bool) !void {
     try std.testing.expectEqualStrings("urgency", classes[1].object.get("name").?.string);
     try std.testing.expectEqualStrings("low", classes[1].object.get("label").?.string);
 }
+
+const built_architectures = @import("../architectures/built.zig");

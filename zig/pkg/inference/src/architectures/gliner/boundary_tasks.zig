@@ -420,6 +420,7 @@ pub fn scoreRecordNative(cb: *const compute.ComputeBackend, allocator: std.mem.A
 }
 
 test "gliner boundary task scoring validates bounds before acquiring weights" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const native = @import("../../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -480,3 +481,5 @@ test "gliner boundary task scoring validates bounds before acquiring weights" {
     try std.testing.expectError(error.ResourceLimitExceeded, scoreRecordNative(&cb, a, &config, .{ .mode = .latent, .fields = &fields }, .{ .max_record_instances = 1 }));
     try std.testing.expectError(error.ResourceLimitExceeded, scoreRecordNative(&cb, a, &config, .{ .mode = .natural, .fields = &fields, .anchor_field = 0 }, .{ .math = .{ .max_intermediate_bytes = 1 } }));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

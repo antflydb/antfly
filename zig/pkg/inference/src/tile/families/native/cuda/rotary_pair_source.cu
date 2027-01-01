@@ -31,16 +31,3 @@ extern "C" __global__ void antfly_rotary_pair_i32_bf16_source(
     ko[i] = __float2bfloat16_rn(kv);
 }
 
-// native-program:entry antfly_rotary_table_products_bf16_f32
-extern "C" __global__ void antfly_rotary_table_products_bf16_f32(
-    float* output, const float* input, const float* cosine, const float* signed_sine,
-    unsigned count, unsigned heads, unsigned dim) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const unsigned head = i / dim, lane = i % dim, half = dim / 2;
-    const unsigned table = (head / heads) * dim + lane;
-    const bool upper = lane >= half;
-    const unsigned lo = head * dim + (upper ? lane - half : lane);
-    const float s = signed_sine[upper ? table : table + half];
-    output[i] = antfly_rotary_component<antfly_rotary_products::bf16_source>(input[lo], input[lo + half], cosine[table], s, upper);
-}

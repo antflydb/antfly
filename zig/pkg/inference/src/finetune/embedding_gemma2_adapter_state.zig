@@ -260,6 +260,7 @@ const TestStream = struct {
 };
 
 test "EmbeddingGemma2 adapter layout enumerates exactly 169 deterministic adapters" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const layout = try Layout.init(.{});
     try layout.validate();
     try std.testing.expectEqual(@as(usize, adapter_count), layout.descriptors.len);
@@ -270,6 +271,7 @@ test "EmbeddingGemma2 adapter layout enumerates exactly 169 deterministic adapte
 }
 
 test "EmbeddingGemma2 checkpoint roundtrip is chunked and fail closed" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const layout = try Layout.init(.{ .rank = 1, .alpha = 2 });
     const count: usize = @intCast(layout.total_parameter_elements);
     const values = try std.testing.allocator.alloc(f32, count);
@@ -298,3 +300,5 @@ test "EmbeddingGemma2 checkpoint roundtrip is chunked and fail closed" {
     stream.bytes.items.len -= 1;
     try std.testing.expectError(error.TruncatedCheckpoint, readCheckpoint(&layout, base, fingerprint, .{ .master = a, .first_moment = first, .second_moment = second }, 4093, &stream, TestStream.read));
 }
+
+const built_architectures = @import("../architectures/built.zig");

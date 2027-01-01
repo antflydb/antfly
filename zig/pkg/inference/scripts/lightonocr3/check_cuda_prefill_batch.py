@@ -92,7 +92,7 @@ def main():
                             )
                         ]
                         gpu.launch(
-                            "lighton_conv_cached_gates",
+                            "antfly_gdn_conv_cached_gates",
                             (channels // 128, 1),
                             128,
                             *map(pointer, (xx, cw, history, next_history, cc)),
@@ -103,7 +103,7 @@ def main():
                             vh,
                         )
                         gpu.launch(
-                            "lighton_normalize",
+                            "antfly_gdn_normalize",
                             (seq * 2 * kh, 1),
                             128,
                             pointer(cc),
@@ -111,7 +111,7 @@ def main():
                             kh,
                         )
                         gpu.launch(
-                            "lighton_recurrent_cached_gates",
+                            "antfly_gdn_recurrent_cached_gates",
                             (4, vh),
                             128,
                             *map(pointer, (cc, bb, aa, alog, dt, state, yy)),
@@ -122,7 +122,7 @@ def main():
                             pointer(oo),
                         )
                         gpu.launch(
-                            "lighton_gated_norm",
+                            "antfly_gdn_gated_norm",
                             (seq * vh, 1),
                             128,
                             *map(pointer, (yy, zz, norm, oo)),
@@ -170,20 +170,20 @@ def main():
                     torch.cuda.synchronize()
                     packet_launch(
                         gpu,
-                        "lighton_prefix_batch_conv_normalize",
+                        "antfly_gdn_prefix_batch_conv_normalize",
                         (channels // 128, count * seq),
                         p,
                     )
                     packet_launch(
                         gpu,
-                        "lighton_prefix_batch_recurrent_shared_qk"
+                        "antfly_gdn_prefix_batch_recurrent_shared_qk"
                         if args.shared_qk
-                        else "lighton_prefix_batch_recurrent",
+                        else "antfly_gdn_prefix_batch_recurrent",
                         (4, count * vh),
                         p,
                     )
                     gpu.launch(
-                        "lighton_gated_norm",
+                        "antfly_gdn_gated_norm",
                         (count * seq * vh, 1),
                         128,
                         *map(pointer, (batch_core, reordered[1], norm, batch_out)),

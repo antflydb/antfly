@@ -39,6 +39,8 @@ class ChunkOutputResult:
             by start then speaker. Spans may overlap; silence has no span. No transcript is required.
         speakers_saturated (bool | Unset): Every speaker slot of the diarizer has been used in this source so far; the
             recording may hold more voices than it can separate.
+        speakers_dropped (bool | Unset): By the end of this window the diarizer has heard speech of a voice it had no
+            slot left for (more voices than its 8 slots, or than max_speakers); that speech is reported under other labels.
         start_ns (int | Unset):
         end_ns (int | Unset):
         attempts (int | Unset): Durable repair attempts made by the enrichment consumer.
@@ -61,6 +63,7 @@ class ChunkOutputResult:
     speaker_model_revision: str | Unset = UNSET
     speaker_spans: list[ChunkSpeakerSpan] | Unset = UNSET
     speakers_saturated: bool | Unset = UNSET
+    speakers_dropped: bool | Unset = UNSET
     start_ns: int | Unset = UNSET
     end_ns: int | Unset = UNSET
     attempts: int | Unset = UNSET
@@ -100,6 +103,8 @@ class ChunkOutputResult:
                 speaker_spans.append(speaker_spans_item)
 
         speakers_saturated = self.speakers_saturated
+
+        speakers_dropped = self.speakers_dropped
 
         start_ns = self.start_ns
 
@@ -150,6 +155,8 @@ class ChunkOutputResult:
             field_dict["speaker_spans"] = speaker_spans
         if speakers_saturated is not UNSET:
             field_dict["speakers_saturated"] = speakers_saturated
+        if speakers_dropped is not UNSET:
+            field_dict["speakers_dropped"] = speakers_dropped
         if start_ns is not UNSET:
             field_dict["start_ns"] = start_ns
         if end_ns is not UNSET:
@@ -207,6 +214,8 @@ class ChunkOutputResult:
 
         speakers_saturated = d.pop("speakers_saturated", UNSET)
 
+        speakers_dropped = d.pop("speakers_dropped", UNSET)
+
         start_ns = d.pop("start_ns", UNSET)
 
         end_ns = d.pop("end_ns", UNSET)
@@ -250,6 +259,7 @@ class ChunkOutputResult:
             speaker_model_revision=speaker_model_revision,
             speaker_spans=speaker_spans,
             speakers_saturated=speakers_saturated,
+            speakers_dropped=speakers_dropped,
             start_ns=start_ns,
             end_ns=end_ns,
             attempts=attempts,

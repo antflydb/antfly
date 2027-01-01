@@ -181,6 +181,14 @@ fn populateFusedChunkerWeights(allocator: std.mem.Allocator, store: *WeightStore
 // ── The test ──────────────────────────────────────────────────────────
 
 test "Fused chunker integration: loss decreases over training steps" {
+    try trainFixture(false);
+}
+
+test "QAT Fused chunker native graph LoRA updates" {
+    try trainFixture(true);
+}
+
+fn trainFixture(simulate: bool) !void {
     const allocator = std.testing.allocator;
 
     // 1. Populate weight store with random ModernBERT + boundary head parameters.
@@ -217,6 +225,7 @@ test "Fused chunker integration: loss decreases over training steps" {
         allocator,
         &cb,
         .{
+            .qat = if (simulate) .{ .schedule = .{ .format = .q8_0, .start_step = 1 } } else null,
             .lora = .{
                 .rank = 4,
                 .alpha = 1.0,
@@ -271,8 +280,11 @@ test "Fused chunker integration: loss decreases over training steps" {
             SEQ_LEN,
         );
         const result = try trainer.step(trainer_input);
+        try std.testing.expect(std.math.isFinite(result.loss));
+        try std.testing.expectEqual(if (simulate) step_i * (trainer.lora_params.items.len / 2) else 0, trainer.qat_bindings);
         losses[step_i] = result.loss;
     }
+    if (simulate) try real_autodiff.checkQatExport(&trainer);
 
     // 6. Assert loss decreased: final < initial.
     const initial_loss = losses[0];

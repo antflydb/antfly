@@ -647,6 +647,7 @@ pub const Stream = struct {
 };
 
 test "embeddinggemma2 video streaming output acknowledgement survives cancellation during real window commit" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/live-fragmented.mp4");
     const Gate = struct {
@@ -695,6 +696,7 @@ test "embeddinggemma2 video streaming output acknowledgement survives cancellati
 }
 
 test "embeddinggemma2 live idle drain needs no model admission or allocator" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var coordinator = try coordinator_mod.Coordinator.init(std.testing.allocator, .{});
     defer coordinator.deinit();
     var stream: Stream = undefined;
@@ -712,6 +714,7 @@ test "embeddinggemma2 live idle drain needs no model admission or allocator" {
 }
 
 test "embeddinggemma2 live producer overlaps caller delivery cancels blocked reads and retains queued acknowledgement" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Fake = struct {
@@ -801,6 +804,7 @@ test "embeddinggemma2 live producer overlaps caller delivery cancels blocked rea
 }
 
 test "embeddinggemma2 live bounded validation reuses every window of a long publication" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/live-fragmented.mp4");
     var pool = media.admission.Pool{ .limits = .{ .host_bytes = 16 * 1024 * 1024 } };
@@ -850,6 +854,7 @@ test "embeddinggemma2 live bounded validation reuses every window of a long publ
 }
 
 test "embeddinggemma2 live validation worker owns append while immutable model windows remain pinned" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/live-fragmented.mp4");
     var ingest = try media.live_mp4.Ingest.init(a, "validation-worker", bytes[0..797], .{});
@@ -899,6 +904,7 @@ test "embeddinggemma2 live validation worker owns append while immutable model w
 }
 
 test "embeddinggemma2 live cache misses in both cohort rows retain the same decoder" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/live-fragmented.mp4");
     var ingest = try media.live_mp4.Ingest.init(a, "leased-cohort", bytes[0..797], .{});
@@ -935,6 +941,7 @@ test "embeddinggemma2 live cache misses in both cohort rows retain the same deco
 }
 
 test "embeddinggemma2 live serial fallback restarts validation after its ownership join" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Probe = struct {
         entered: std.atomic.Value(bool) = .init(false),
         fn run(raw: *anyopaque, stop: *const std.atomic.Value(bool)) void {
@@ -964,6 +971,7 @@ test "embeddinggemma2 live serial fallback restarts validation after its ownersh
 }
 
 test "embeddinggemma2 live decoder lease wait observes producer cancellation while another row holds the mutex" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
     var stream: Stream = undefined;
     stream.decoder_mutex = .unlocked;
@@ -1005,3 +1013,5 @@ test "embeddinggemma2 live decoder lease wait observes producer cancellation whi
     try std.testing.expectEqual(error.Cancelled, worker.failure.?);
     try std.testing.expect(!stream.decoder_mutex.tryLock());
 }
+
+const built_architectures = @import("../architectures/built.zig");

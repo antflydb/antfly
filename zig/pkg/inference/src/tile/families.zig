@@ -18,3 +18,24 @@
 const r = @import("region.zig");
 pub const Region = r.Region;
 pub const regions = @import("families/native.zig").regions;
+/// Regions whose text is rendered at run time (zig fmt-formatted CPU owners).
+pub const rendered_regions = @import("families/rendered.zig").regions;
+
+/// Every region with its text: the compile-time regions, then the rendered ones.
+pub fn allRegions(allocator: @import("std").mem.Allocator) ![]Region {
+    const result = try allocator.alloc(Region, regions.len + rendered_regions.len);
+    errdefer allocator.free(result);
+    @memcpy(result[0..regions.len], &regions);
+    var done: usize = 0;
+    errdefer for (result[regions.len..][0..done]) |region| allocator.free(region.data);
+    for (rendered_regions, result[regions.len..]) |rendered, *region| {
+        region.* = .{ .path = rendered.path, .begin = rendered.begin, .end = rendered.end, .data = try rendered.render(allocator) };
+        done += 1;
+    }
+    return result;
+}
+
+pub fn freeRegions(allocator: @import("std").mem.Allocator, all: []Region) void {
+    for (all[regions.len..]) |region| allocator.free(region.data);
+    allocator.free(all);
+}

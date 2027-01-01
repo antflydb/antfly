@@ -159,6 +159,7 @@ fn weightsWith(a: Allocator, cb: *const ops.ComputeBackend, plan: *const step.Pl
 }
 
 test "boundary training step runs mixed live encoder candidate record relation losses and preserves absence" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var schema = try schema_mod.compile(a, rich_schema, .{});
     defer schema.deinit();
@@ -216,10 +217,12 @@ test "boundary training step runs mixed live encoder candidate record relation l
 }
 
 test "boundary training step trains every head and the encoder on a ModernBERT trunk" {
+    try built_architectures.skipUnless(.gliner);
     try trainsModernBert(.none);
 }
 
 test "boundary training step trains an Antenna neck between the ModernBERT trunk and the heads" {
+    try built_architectures.skipUnless(.gliner);
     try trainsModernBert(.linear);
 }
 
@@ -303,6 +306,7 @@ fn gradientOf(a: Allocator, cb: *const ops.ComputeBackend, plan: *const step.Pla
 }
 
 test "boundary training step distills necked ModernBERT states without building any head" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var schema = try schema_mod.compile(a, rich_schema, .{});
     defer schema.deinit();
@@ -369,6 +373,7 @@ test "boundary training step distills necked ModernBERT states without building 
 }
 
 test "boundary training step combines task heads with feature distillation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var schema = try schema_mod.compile(a, rich_schema, .{});
     defer schema.deinit();
@@ -401,6 +406,7 @@ test "boundary training step combines task heads with feature distillation" {
 }
 
 test "boundary training step rejects aggregate allocation limits and stale schema before forward" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var schema = try schema_mod.compile(a, "{\"entities\":[\"person\"]}", .{});
     defer schema.deinit();
@@ -415,6 +421,7 @@ test "boundary training step rejects aggregate allocation limits and stale schem
 }
 
 test "boundary training step validates complete controlled dropout and deterministic replay" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var schema = try schema_mod.compile(a, rich_schema, .{});
     defer schema.deinit();
@@ -500,6 +507,7 @@ test "boundary training step validates complete controlled dropout and determini
 }
 
 test "boundary training step construction failures require a fresh owned plan" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var schema = try schema_mod.compile(a, "{\"entities\":[\"person\"]}", .{});
     defer schema.deinit();
@@ -520,3 +528,5 @@ test "boundary training step construction failures require a fresh owned plan" {
     try std.testing.expectError(error.InvalidBoundaryPeftConfig, peft_plan.applyPeft(.{ .rank = 0 }, .{}));
     try std.testing.expectError(error.BoundaryTrainingPlanInvalidated, peft_plan.applyPeft(.{ .rank = 2 }, .{}));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

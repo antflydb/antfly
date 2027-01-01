@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Exact scratch/output lifetimes for the existing BF16-input/F32-output
+//! Exact scratch/output lifetimes for the 16-bit input, F32-output
 //! dense SiLU FFN. Geometry is a declaration, never provider/source authority.
 const std = @import("std");
 const storage = @import("../../execution/prepared_storage_admission.zig");
@@ -97,6 +97,7 @@ pub const Layout = struct {
     rows: usize,
     hidden: usize,
     intermediate: usize,
+    activation_offset: usize = 0,
     gate_offset: usize,
     up_offset: usize,
     scratch_bytes: usize,
@@ -109,28 +110,34 @@ pub const Layout = struct {
         return (try std.math.add(usize, bytes, alignment - 1)) & ~@as(usize, alignment - 1);
     }
     pub fn init(rows: usize, hidden: usize, intermediate: usize, vendor_bytes: usize) !Layout {
-        return initStorage(rows, hidden, intermediate, vendor_bytes, .f32);
+        return initStorage(rows, hidden, intermediate, intermediate, vendor_bytes, .f32);
     }
 
     pub fn initCompact(rows: usize, hidden: usize, intermediate: usize) !Layout {
-        return initStorage(rows, hidden, intermediate, 0, .bf16);
+        return initStorage(rows, hidden, intermediate, intermediate, 0, .bf16);
     }
 
-    fn initStorage(rows: usize, hidden: usize, intermediate: usize, vendor_bytes: usize, comptime intermediate_storage: enum { f32, bf16 }) !Layout {
+    pub fn initPanels(rows: usize, hidden: usize, intermediate: usize, columns: usize) !Layout {
+        if (columns == 0 or intermediate % columns != 0) return error.InvalidShape;
+        return initStorage(rows, hidden, intermediate, columns, 0, .f32);
+    }
+
+    fn initStorage(rows: usize, hidden: usize, intermediate: usize, columns: usize, vendor_bytes: usize, comptime intermediate_storage: enum { f32, bf16 }) !Layout {
         if (rows == 0 or rows > 8192 or hidden == 0 or intermediate == 0 or hidden > std.math.maxInt(u32) or intermediate > std.math.maxInt(u32)) return error.InvalidShape;
         const narrow = try std.math.mul(usize, rows, hidden);
         const wide = try std.math.mul(usize, rows, intermediate);
         if (narrow > std.math.maxInt(u32) or wide > std.math.maxInt(u32)) return error.InvalidShape;
-        // Normalized BF16 dies after gate AND up; activated BF16 is then
-        // written on that same stream. Gate/up remain distinct through SiLU.
-        const activation = try alignBytes(try std.math.mul(usize, @max(narrow, wide), 2));
+        // A full gate/up pair releases its input before SiLU. With column
+        // panels the input stays live until the final pair has consumed it.
+        const offset = if (columns == intermediate) 0 else try alignBytes(try std.math.mul(usize, narrow, 2));
+        const activation = try std.math.add(usize, offset, try alignBytes(try std.math.mul(usize, if (offset == 0) @max(narrow, wide) else wide, 2)));
         const gate_bytes = switch (intermediate_storage) {
-            .f32 => try alignBytes(try std.math.mul(usize, wide, @sizeOf(f32))),
+            .f32 => try alignBytes(try std.math.mul(usize, rows * columns, @sizeOf(f32))),
             .bf16 => try alignBytes(try std.math.mul(usize, @max(narrow, wide), @sizeOf(u16))),
         };
         const up_bytes = if (intermediate_storage == .f32) gate_bytes else try alignBytes(try std.math.mul(usize, wide, @sizeOf(u16)));
         const up = try std.math.add(usize, activation, gate_bytes);
-        return .{ .rows = rows, .hidden = hidden, .intermediate = intermediate, .gate_offset = activation, .up_offset = up, .scratch_bytes = try std.math.add(usize, up, up_bytes), .output_bytes = try alignBytes(try std.math.mul(usize, narrow, 4)), .vendor_bytes = try alignBytes(vendor_bytes), .vendor_workspace_bytes = vendor_bytes };
+        return .{ .rows = rows, .hidden = hidden, .intermediate = intermediate, .activation_offset = offset, .gate_offset = activation, .up_offset = up, .scratch_bytes = try std.math.add(usize, up, up_bytes), .output_bytes = try alignBytes(try std.math.mul(usize, narrow, 4)), .vendor_bytes = try alignBytes(vendor_bytes), .vendor_workspace_bytes = vendor_bytes };
     }
     pub fn requirements(self: Layout, builder: *storage.Builder) !void {
         try builder.append(.{ .backend = .cuda, .class = .workspace, .bytes = self.scratch_bytes });
@@ -165,4 +172,19 @@ test "dense FFN layout derives original lifetimes and checked physical banks" {
     try std.testing.expectError(error.InvalidShape, Layout.init(0, 1024, 3584, 0));
     try std.testing.expectError(error.InvalidShape, Layout.init(1, std.math.maxInt(usize), 2, 0));
     try std.testing.expectError(error.Overflow, Layout.init(1, 1024, 3584, std.math.maxInt(usize)));
+}
+
+test "CUDA gated projection column panels keep projection inputs live and reuse the F32 pair" {
+    const full = try Layout.init(2048, 2560, 9216, 0);
+    try std.testing.expectEqual(full, try Layout.initPanels(2048, 2560, 9216, 9216));
+    const panel = try Layout.initPanels(2048, 2560, 9216, 512);
+    try std.testing.expectEqual(@as(usize, 54 * 1024 * 1024), panel.scratch_bytes);
+    try std.testing.expectEqual(full.output_bytes, panel.output_bytes);
+    const odd = try Layout.initPanels(17, 257, 1536, 512);
+    try std.testing.expect(odd.activation_offset >= 17 * 257 * 2);
+    try std.testing.expect(odd.gate_offset >= odd.activation_offset + 17 * 1536 * 2);
+    try std.testing.expect(odd.up_offset >= odd.gate_offset + 17 * 512 * 4);
+    try std.testing.expect(odd.scratch_bytes >= odd.up_offset + 17 * 512 * 4);
+    try std.testing.expectError(error.InvalidShape, Layout.initPanels(17, 257, 1536, 0));
+    try std.testing.expectError(error.InvalidShape, Layout.initPanels(17, 257, 1536, 511));
 }

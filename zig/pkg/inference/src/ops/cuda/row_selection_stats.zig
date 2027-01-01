@@ -24,15 +24,16 @@ const catalog = @import("../../tile/cuda_standalone.zig");
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = @import("embedded_module.zig").profile(catalog.row_selection_stats_f32).image;
 }, catalog.row_selection_stats_f32_entries);
-/// Physically qualified on SM121 for the 248,320-column vocabulary. The
-/// final short tile and the original scalar F32 tie/sentinel policy are exact.
+/// Physically qualified on SM121 for the 248,320- and 262,144-column
+/// vocabularies. The final short tile and the original scalar F32
+/// tie/sentinel policy are exact.
 pub const WideRows = struct {
     rows: u32,
     columns: u32,
     suppress_count: u32,
 
     pub fn select(major: i32, minor: i32, rows: usize, columns: usize, suppressed: usize) ?WideRows {
-        if (major != 12 or minor != 1 or rows == 0 or rows > 32 or columns != 248320 or suppressed > 3) return null;
+        if (major != 12 or minor != 1 or rows == 0 or rows > 32 or (columns != 248320 and columns != 262144) or suppressed > 3) return null;
         return .{ .rows = @intCast(rows), .columns = @intCast(columns), .suppress_count = @intCast(suppressed) };
     }
 
@@ -48,7 +49,6 @@ pub const WideRows = struct {
 pub const Module = struct {
     program: Program = .{},
     wide_submissions: u64 = 0,
-    completed: [2]?ops.WhisperLogitsStatsRaw = @splat(null),
     pub fn deinit(self: *Module, ctx: *context.CudaContext) void {
         self.program.deinitChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         self.* = .{};
@@ -56,13 +56,22 @@ pub const Module = struct {
     pub fn init(self: *Module, ctx: *context.CudaContext) !void {
         try self.program.init(ctx);
     }
-    pub fn launch(self: *Module, ctx: *context.CudaContext, logits: driver.CUdeviceptr, ids: driver.CUdeviceptr, partials: driver.CUdeviceptr, output: driver.CUdeviceptr, params: ops.WhisperLogitsParams, count: u32) !void {
+    /// Both reductions, the timestamp window read from `window` (three
+    /// words: text_allowed, ts_min, ts_max); `params.mode` must be
+    /// `whisper_logits_mode_device_window`.
+    pub fn launch(self: *Module, ctx: *context.CudaContext, logits: driver.CUdeviceptr, ids: driver.CUdeviceptr, partials: driver.CUdeviceptr, output: driver.CUdeviceptr, params: ops.WhisperLogitsParams, window: driver.CUdeviceptr, count: u32) !void {
+        if (window == 0 or params.mode != ops.whisper_logits_mode_device_window) return error.InvalidCudaState;
         var values = logits;
         var suppress = ids;
         var scratch = partials;
         var out = output;
         var p = params;
-        var grammar: driver.CUdeviceptr = 0;
+        // The window fields are read from the device; zero them so every
+        // step's arguments are the same bytes.
+        p.text_allowed = 0;
+        p.ts_min = 0;
+        p.ts_max = 0;
+        var grammar = window;
         var blocks = count;
         var first = [_]?*anyopaque{ &values, &suppress, &scratch, &p, &grammar };
         try self.program.launch(ctx, .partials, count, 1, 256, &first);
@@ -93,18 +102,5 @@ pub const Module = struct {
         try ctx.launchKernel(finish, rows, 1, 1, 256, 1, 1, 0, ctx.stream, &merge_args, null);
         ctx.noteKernelLaunch();
         self.wide_submissions +|= 1;
-    }
-
-    pub fn publish(self: *Module, slot: usize, stats: ops.WhisperLogitsStatsRaw) void {
-        std.debug.assert(slot < self.completed.len);
-        self.completed[slot] = stats;
-    }
-    pub fn read(self: *Module, slot: usize, out: *ops.WhisperLogitsStatsRaw) bool {
-        if (slot >= self.completed.len) return false;
-        const value = self.completed[slot] orelse return false;
-        self.completed[slot] = null;
-        if (!@import("../row_selection_stats.zig").completedFiniteResult(&value)) return false;
-        out.* = value;
-        return true;
     }
 };

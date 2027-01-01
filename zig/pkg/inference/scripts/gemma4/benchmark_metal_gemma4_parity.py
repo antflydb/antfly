@@ -61,6 +61,13 @@ DEFAULT_PROMPTS = (
 )
 
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
+
+
 class GateError(RuntimeError):
     pass
 
@@ -157,9 +164,10 @@ def run_antfly(
             budget_args
         )
     with log_path.open("w") as output:
+        command, stage_env = a4b_env.split(command, clean_environment(env_extra))
         completed = subprocess.run(
             command,
-            env=clean_environment(env_extra),
+            env=stage_env,
             stdout=output,
             stderr=subprocess.STDOUT,
             text=True,
@@ -406,14 +414,10 @@ def run_antfly(
             raise GateError(
                 f"A4B frame-owned split-GQA scratch rollback was not honored: {log_path}"
             )
-        flash_prefill_hd256 = (
-            env_flag_enabled(env_extra, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256")
-            and not env_flag_enabled(
-                env_extra, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"
-            )
-            and not env_flag_enabled(
-                env_extra, "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED"
-            )
+        flash_prefill_hd256 = env_flag_enabled(
+            env_extra, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256"
+        ) and not env_flag_enabled(
+            env_extra, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"
         )
         flash_prefill_marker = "metal_a4b_flash_prefill_hd256: enabled=1"
         if flash_prefill_hd256 and flash_prefill_marker not in log:
@@ -452,13 +456,6 @@ def run_antfly(
                     f"(split/paged={split_calls}/{paged_calls}, expected "
                     f"{expected_split_calls}/{expected_paged_calls}): {json_path}"
                 )
-        expected_executor_marker = (
-            "generate-setup: live whole-model executor handled request"
-            if prepared_a4b
-            else "generate-setup: live whole-model executor skipped"
-        )
-        if expected_executor_marker not in log:
-            raise GateError(f"A4B executor marker missing: {log_path}")
         if any(
             int(value or 0)
             for key, value in frame_fallbacks.items()

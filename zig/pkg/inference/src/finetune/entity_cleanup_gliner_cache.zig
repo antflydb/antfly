@@ -261,6 +261,7 @@ fn freeCachedMentionSummary(allocator: std.mem.Allocator, mention: *cleanup_mode
 }
 
 test "prepare cleanup summary from boundary summary pools GLiNER features by mention span" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
 
     var mentions = [_]cleanup_data.Mention{
@@ -336,6 +337,7 @@ test "prepare cleanup summary from boundary summary pools GLiNER features by men
 }
 
 test "prepare cleanup summary rejects unaligned mention spans" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
 
     var mentions = [_]cleanup_data.Mention{
@@ -400,3 +402,5 @@ test "prepare cleanup summary rejects unaligned mention spans" {
         prepareCachedSummaryFromBoundarySummary(allocator, "/tmp/in.jsonl", "train", examples[0..], &boundary_summary),
     );
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -60,7 +60,7 @@ pub const specs = [_]common.TestSpec{
         .root_source_file = "src/test_embedding_gemma2_graph.zig",
         .filters = &embedding_gemma2_graph_filters,
         .description = "Run exact EmbeddingGemma 2 differentiable graph and adapter-layout unit tests",
-        .imports = &.{ .antfly_platform, .ml },
+        .imports = &.{ .antfly_platform, .build_options, .ml },
         .native_link = .default,
     },
     .{
@@ -69,7 +69,7 @@ pub const specs = [_]common.TestSpec{
         .root_source_file = "src/test_embedding_gemma2_job.zig",
         .filters = &embedding_gemma2_job_filters,
         .description = "Run EmbeddingGemma 2 data, job, contrastive oracle and export tests",
-        .imports = &.{ .antfly_platform, .antfly_extracting },
+        .imports = &.{ .antfly_platform, .build_options, .antfly_extracting },
         .native_link = .default,
     },
     .{

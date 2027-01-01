@@ -383,6 +383,7 @@ fn encodeTokensForLayoutLMv3(
 }
 
 test "encode tokens for layoutlmv3 expands per-token boxes across wordpieces" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const alloc = std.testing.allocator;
     const tokenizer_json =
         \\{
@@ -419,3 +420,5 @@ test "encode tokens for layoutlmv3 expands per-token boxes across wordpieces" {
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4 }, encoded.bbox[4..8]);
     try std.testing.expectEqualSlices(i32, &.{ 5, 6, 7, 8 }, encoded.bbox[8..12]);
 }
+
+const built_architectures = @import("../architectures/built.zig");

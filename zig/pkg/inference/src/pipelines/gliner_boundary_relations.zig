@@ -148,6 +148,7 @@ pub fn generate(allocator: std.mem.Allocator, input: Input, routes: []const Rout
 }
 
 test "gliner boundary relation proposals preserve typed ranking self exclusion and masks" {
+    try built_architectures.skipUnless(.gliner);
     const Check = struct {
         fn run(a: std.mem.Allocator) !void {
             const input = Input{
@@ -406,6 +407,7 @@ pub fn deduplicate(allocator: std.mem.Allocator, input: []const Edge, options: D
 }
 
 test "gliner boundary relation semantic Unicode folding and allocation cleanup" {
+    try built_architectures.skipUnless(.gliner);
     const Check = struct {
         fn run(a: std.mem.Allocator) !void {
             const folded = try semanticText(a, "  STRAẞE\u{a0}\u{2003}Σςσ İ K ﬃ  ");
@@ -422,3 +424,5 @@ test "gliner boundary relation semantic Unicode folding and allocation cleanup" 
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
+
+const built_architectures = @import("../architectures/built.zig");

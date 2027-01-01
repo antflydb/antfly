@@ -600,7 +600,7 @@ paths:
     post:
       summary: Generate text using LLM (OpenAI-compatible)
       description: |
-        Generates text using local LLM models (e.g., Gemma 3).
+        Generates text using local LLM models (e.g., Gemma 4).
         Fully compatible with the OpenAI Chat Completions API.
 
         ## Models
@@ -1430,7 +1430,7 @@ paths:
     post:
       operationId: decide
       summary: Answer named decision questions
-      description: Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Native trained and embedding deciders require text. Embedding similarity supports choice and multi_choice;
+      description: Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Native trained and embedding deciders require text strings. Embedding similarity supports choice and multi_choice;
         trained decision models support choice, score and predicate. Answer variants distinguish trained
         probabilities from raw cosine similarities.
       tags:
@@ -3030,6 +3030,10 @@ components:
           type: boolean
           nullable: true
           description: Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
+        speakers_dropped:
+          type: boolean
+          nullable: true
+          description: "Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels."
     ReadRequest:
       type: object
       required:
@@ -3546,7 +3550,7 @@ components:
           type: integer
     DictationSegment:
       type: object
-      description: One phrase bracketed by Whisper timestamp tokens (about 20 ms resolution).
+      description: One phrase of the transcript. Whisper brackets phrases with its timestamp tokens (about 20 ms resolution); Parakeet ends a phrase at a sentence mark or a pause of 0.8 s.
       required:
         - text
         - start_ms
@@ -3565,7 +3569,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DictationWord'
-          description: Word spans estimated inside the phrase by distributing its duration over word lengths.
+          description: Word spans inside the phrase. Parakeet measures each word from the frames its first and last tokens were emitted at; Whisper estimates them by distributing the phrase's duration over word lengths.
         speaker:
           type: string
           description: Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
@@ -4123,6 +4127,11 @@ components:
           additionalProperties:
             $ref: '#/components/schemas/ModelInfo'
           description: Available Seq2Seq rewriter models from models_dir/rewriters/
+        memory_modules:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/ModelInfo'
+          description: Independently installed memory module checkpoints
         readers:
           type: object
           additionalProperties:
@@ -4281,6 +4290,66 @@ components:
             Controls templates that support an `enable_thinking` variable. False asks the
             template to open a public/final response channel directly. Omitted preserves the
             model template's default behavior.
+    MemoryModulePassage:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: Unique identifier for this passage and its revision within the request.
+        text:
+          type: string
+          minLength: 1
+        embedding:
+          type: array
+          items: {type: number, format: float}
+    MemoryModuleOptions:
+      type: object
+      additionalProperties: false
+      required: [model, embedder, passages]
+      description: |
+        Select a trained checkpoint and the installed embedder it was trained with.
+        The outer model selects the compatible generator. Supply exactly one user
+        message containing the question, with no tools, streaming, or sampling.
+        Supply text on every passage or none, and embeddings on every passage or
+        none. Stored vectors require their exact encoder execution identity.
+        Span reads require the original texts in the same order.
+      properties:
+        model: {type: string, minLength: 1}
+        embedder: {type: string, minLength: 1}
+        passages:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            $ref: '#/components/schemas/MemoryModulePassage'
+        encoder_execution_identity:
+          type: string
+          description: Producer identity for all supplied embeddings. Omit for text alone.
+        read_mode:
+          type: string
+          enum: [none, narrow, wide, auto]
+          description: Optional span cascade policy on modules that support it.
+    MemoryModuleSpan:
+      type: object
+      required: [passage_id, start_byte, end_byte, text]
+      properties:
+        passage_id: {type: string}
+        start_byte: {type: integer, minimum: 0, description: Inclusive UTF-8 byte offset.}
+        end_byte: {type: integer, minimum: 0, description: Exclusive UTF-8 byte offset.}
+        text: {type: string}
+    MemoryModuleDiagnostics:
+      type: object
+      required: [model, embedder, abstained, context_source]
+      properties:
+        model: {type: string}
+        embedder: {type: string}
+        abstained: {type: boolean}
+        context_source:
+          type: string
+          description: Whether the module used supplied documents, embeddings, or both.
     GenerateRequest:
       type: object
       required:
@@ -4290,7 +4359,10 @@ components:
         model:
           type: string
           description: Name of the generator model from models_dir/generators/
-          example: google/gemma-3-1b-it
+          example: google/gemma-4-E2B-it-qat-q4_0-gguf
+        memory_module:
+          x-go-type-skip-optional-pointer: false
+          $ref: '#/components/schemas/MemoryModuleOptions'
         messages:
           type: array
           items:
@@ -4565,6 +4637,14 @@ components:
           description: Provider-reported token usage, or null when the provider does not supply it.
           allOf:
             - $ref: '#/components/schemas/GenerateUsage'
+        citations:
+          type: array
+          description: Supporting spans in the original passages for memory-assisted generation.
+          items:
+            $ref: '#/components/schemas/MemoryModuleSpan'
+        memory_diagnostics:
+          x-go-type-skip-optional-pointer: false
+          $ref: '#/components/schemas/MemoryModuleDiagnostics'
         speculation:
           x-go-type-skip-optional-pointer: false
           nullable: true
@@ -5283,6 +5363,7 @@ components:
         - classifier
         - rewriter
         - reader
+        - memory_module
         - transcriber
         - extractor
     ModelBackend:

@@ -247,60 +247,6 @@ pub fn forwardGreedyFromFinalHidden(
     return @intCast(best_idx);
 }
 
-fn greedyTokenTensorFromFinalHidden(
-    cb: *const ops.ComputeBackend,
-    gpt_config: gpt_mod.Config,
-    final_hidden: ops.CT,
-    norm_kind: FinalNormKind,
-    norm_slot: usize,
-) !?ops.CT {
-    if (!gpt_arch.canUseFastGreedyArgmaxForConfig(gpt_config)) return null;
-
-    var started_at = monotonicNowNs();
-    const lm_head_weight = try getLmHeadWeight(cb, gpt_config);
-    var finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.greedy_lm_head_lookup_nanos += finished_at - started_at;
-    defer cb.free(lm_head_weight);
-
-    started_at = monotonicNowNs();
-    const final_norm = (try applyFinalNorm(
-        cb,
-        norm_kind,
-        norm_slot,
-        final_hidden,
-        gpt_config.hidden_size,
-        gpt_config.norm_eps,
-    )) orelse return null;
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.greedy_fallback_norm_nanos += finished_at - started_at;
-    defer cb.free(final_norm);
-
-    started_at = monotonicNowNs();
-    const token_tensor = blk: {
-        const suppress_token_ids = gpt_config.suppressTokenIds();
-        if (suppress_token_ids.len > 0) {
-            break :blk (try cb.linearNoBiasArgmaxLastRowSuppressTensor(
-                final_norm,
-                lm_head_weight,
-                1,
-                gpt_config.hidden_size,
-                gpt_config.vocab_size,
-                suppress_token_ids,
-            )) orelse return null;
-        }
-        break :blk (try cb.linearNoBiasArgmaxLastRowTensor(
-            final_norm,
-            lm_head_weight,
-            1,
-            gpt_config.hidden_size,
-            gpt_config.vocab_size,
-        )) orelse return null;
-    };
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.greedy_fast_argmax_nanos += finished_at - started_at;
-    return token_tensor;
-}
-
 pub fn forwardGreedyTokenTensorFromFinalHidden(
     cb: *const ops.ComputeBackend,
     allocator: std.mem.Allocator,
@@ -316,22 +262,6 @@ pub fn forwardGreedyTokenTensorFromFinalHidden(
         try gpt_arch.applyFinalNorm(cb, allocator, gpt_config, final_hidden);
     defer cb.free(normalized);
     return try gpt_arch.greedyLastTokenTensorFromFinalHiddenRetain(cb, allocator, gpt_config, .{ .hidden = normalized, .total_rows = 1 });
-}
-
-pub fn forwardGreedyTokenTensorOnlyFromFinalHidden(
-    cb: *const ops.ComputeBackend,
-    gpt_config: gpt_mod.Config,
-    final_hidden: ops.CT,
-    norm_kind: FinalNormKind,
-    norm_slot: usize,
-) !?ops.CT {
-    return try greedyTokenTensorFromFinalHidden(
-        cb,
-        gpt_config,
-        final_hidden,
-        norm_kind,
-        norm_slot,
-    );
 }
 
 fn forwardLogitsTensorFromFinalHidden(

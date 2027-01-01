@@ -1,33 +1,35 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 #pragma once
 
 #include <cuda_bf16.h>
 #include <math.h>
+#include "block_scaled_formats.cuh"
 
 namespace antfly_routed_swiglu {
 
-__device__ inline float sigmoid(float x) {
-    float result;
-    asm("{ .reg .f32 t; mul.rn.f32 t, %1, 0fBFB8AA3B; "
-        "ex2.approx.ftz.f32 t, t; add.rn.f32 t, t, 0f3F800000; "
-        "rcp.approx.ftz.f32 %0, t; }" : "=f"(result) : "f"(x));
-    return result;
-}
+__device__ inline float sigmoid(float x) { return antfly_sigmoid(x); }
 
-__device__ inline float softcap(float x, float cap) {
-    const float scaled = __fdiv_rn(x, cap);
-    float value;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(value) : "f"(scaled));
-    return cap * value;
-}
+__device__ inline float softcap(float x, float cap) { return antfly_softcap(x, cap); }
 
 __device__ inline __nv_bfloat16 weighted(__nv_bfloat16 gate_word, __nv_bfloat16 up_word,
                                         float route_weight, float gate_cap, float up_cap) {
     const float gate = __bfloat162float(gate_word);
     const float up = __bfloat162float(up_word);
-    const float value = ((softcap(gate, gate_cap) * sigmoid(gate)) * softcap(up, up_cap)) * route_weight;
+    const float value = antfly_capped_swiglu(gate, up, gate_cap, up_cap) * route_weight;
     return __float2bfloat16_rn(value);
 }
 

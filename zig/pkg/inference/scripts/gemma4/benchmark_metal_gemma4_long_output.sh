@@ -598,13 +598,8 @@ path.write_text(json.dumps({
     "metal_policy_env": {
         name: os.environ.get(name)
         for name in (
-            "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
             "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-            "ANTFLY_METAL_Q4_0_MMV_VARIANT",
-            "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
             "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
-            "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
-            "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
             "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
             "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
             "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",

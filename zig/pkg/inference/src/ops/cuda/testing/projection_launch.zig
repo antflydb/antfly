@@ -24,7 +24,6 @@ const cases = [_]Case{
     .{ .adapter = "launchLinearQ4KArgmaxTile4F32", .kernel = "linear_q4_k_argmax_stage1_tile4", .kind = .argmax_last, .values = 256, .bytes = 144, .columns = 4, .threads = 256 },
     .{ .adapter = "launchLinearQ8_0ArgmaxRowsTile4F32", .kernel = "linear_q8_0_argmax_rows_stage1_tile4", .kind = .argmax_rows, .values = 32, .bytes = 34, .columns = 4, .threads = 256 },
     .{ .adapter = "launchLinearQ4_0ArgmaxRowsTile4F32", .kernel = "linear_q4_0_argmax_rows_stage1_tile4", .kind = .argmax_rows, .values = 32, .bytes = 18, .columns = 4, .threads = 256 },
-    .{ .adapter = "launchLinearQ4_0ArgmaxRowsTile16F32", .kernel = "linear_q4_0_argmax_rows_stage1_tile16", .kind = .argmax_rows, .values = 32, .bytes = 18, .columns = 16, .threads = 256 },
     .{ .adapter = "launchLinearQ4KArgmaxRowsTile4F32", .kernel = "linear_q4_k_argmax_rows_stage1_tile4", .kind = .argmax_rows, .values = 256, .bytes = 144, .columns = 4, .threads = 256 },
     .{ .adapter = "launchLinearQ6KArgmaxRowsTile4F32", .kernel = "linear_q6_k_argmax_rows_stage1_tile4", .kind = .argmax_rows, .values = 256, .bytes = 210, .columns = 4, .threads = 256 },
     .{ .adapter = "launchLinearQ6KArgmaxRowsTile8F32", .kernel = "linear_q6_k_argmax_rows_stage1_tile8", .kind = .argmax_rows, .values = 256, .bytes = 210, .columns = 8, .threads = 256 },
@@ -40,10 +39,8 @@ const cases = [_]Case{
     .{ .adapter = "launchLinearQ4KQkvNoBiasTiledF32", .kernel = "linear_q4_k_qkv_nobias_f32_tiled", .kind = .qkv, .values = 256, .bytes = 144, .columns = 0, .threads = 256 },
     .{ .adapter = "launchLinearQ8_0QkvNoBiasTile4F32", .kernel = "linear_q8_0_qkv_nobias_f32_tile4", .kind = .qkv, .values = 32, .bytes = 34, .columns = 4, .threads = 256 },
     .{ .adapter = "launchLinearQ4_0QkvNoBiasTile4F32", .kernel = "linear_q4_0_qkv_nobias_f32_tile4", .kind = .qkv, .values = 32, .bytes = 18, .columns = 4, .threads = 256 },
-    .{ .adapter = "launchLinearQ4_0QkvNoBiasTile4W4F32", .kernel = "linear_q4_0_qkv_nobias_f32_tile4_w4", .kind = .qkv, .values = 32, .bytes = 18, .columns = 4, .threads = 128 },
     .{ .adapter = "launchLinearQ4_0QkvNoBiasQ8_1Tile4F32", .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile4", .kind = .qkv, .values = 32, .bytes = 18, .columns = 4, .threads = 128, .packed_input = true },
     .{ .adapter = "launchLinearQ4_0QkvNoBiasQ8_1Tile8F32", .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile8", .kind = .qkv, .values = 32, .bytes = 18, .columns = 8, .threads = 128, .packed_input = true, .rows_kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4" },
-    .{ .adapter = "launchLinearQ4_0QkvNoBiasQ8_1Tile8W8F32", .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8", .kind = .qkv, .values = 32, .bytes = 18, .columns = 8, .threads = 256, .packed_input = true },
     .{ .adapter = "launchLinearQ4_0QkvNoBiasTile8F32", .kernel = "linear_q4_0_qkv_nobias_f32_tile8", .kind = .qkv, .values = 32, .bytes = 18, .columns = 8, .threads = 256 },
 };
 const Record = struct { function: usize, grid: [3]u32, block: [3]u32, shared: u32, stream: usize, arguments: [11]u64 = @splat(0) };

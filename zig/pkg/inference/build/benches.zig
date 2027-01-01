@@ -45,25 +45,6 @@ fn createCpuComputeModule(ctx: Context, source: []const u8) *std.Build.Module {
     return module;
 }
 
-/// Standalone device-image qualification uses the same driver contract options
-/// as other native tools, without requiring a statically linked CUDA toolkit.
-pub fn addCudaFlashPrefill(ctx: Context) void {
-    const module = ctx.b.createModule(.{
-        .root_source_file = ctx.path("src/quant_kernel_cuda_flash_prefill_prototype.zig"),
-        .target = ctx.target,
-        .optimize = ctx.optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = ctx.graph.build_options_mod },
-            .{ .name = "antfly_platform", .module = ctx.graph.platform_mod },
-        },
-    });
-    const executable = ctx.b.addExecutable(.{ .name = "antfly-cuda-flash-prefill-prototype", .root_module = module });
-    ctx.step("build-cuda-flash-prefill-prototype", "Build the shared CUDA Flash-prefill qualification harness").dependOn(&ctx.b.addInstallArtifact(executable, .{}).step);
-    const tests = ctx.b.addTest(.{ .root_module = module });
-    ctx.step("test-cuda-flash-prefill-prototype", "Test the CUDA Flash-prefill qualification contracts without a GPU").dependOn(&ctx.addRunArtifact(tests).step);
-}
-
 pub fn addPagedAttention(ctx: Context) void {
     const b = ctx.b;
     const bench_exe = b.addExecutable(.{
@@ -246,6 +227,11 @@ pub fn addGliner25(ctx: Context) *std.Build.Module {
     core_bench.root_module.addImport("inference_linalg", ctx.graph.inference_linalg_mod);
     core_bench.root_module.link_libc = true;
     ctx.step("bench-gliner25-core-build", "Build prepared GLiNER2.5 encoder/classifier comparison").dependOn(&b.addInstallArtifact(core_bench, .{}).step);
+    if (ctx.backend.enable_cuda) {
+        const head = b.addExecutable(.{ .name = "train-gemma4-head", .root_module = b.createModule(.{ .root_source_file = ctx.path("src/bench/gemma4_head.zig"), .target = ctx.target, .optimize = ctx.optimize, .link_libc = true }) });
+        head.root_module.addImport("inference_internal", ctx.graph.inference_internal_mod);
+        ctx.step("train-gemma4-head", "Build Gemma 4 frozen decoder CUDA qualification").dependOn(&b.addInstallArtifact(head, .{}).step);
+    }
     const gemma4_core = b.addExecutable(.{ .name = "antfly-gemma4-core", .root_module = b.createModule(.{ .root_source_file = ctx.path("src/bench/gemma4_core.zig"), .target = ctx.target, .optimize = ctx.optimize }) });
     gemma4_core.root_module.strip = ctx.strip;
     gemma4_core.root_module.addImport("inference_internal", ctx.graph.inference_internal_mod);
@@ -388,4 +374,17 @@ pub fn addGliner25(ctx: Context) *std.Build.Module {
     const install_gliner25_trained_check = b.addInstallArtifact(gliner25_trained_check, .{});
     ctx.step("gliner25-trained-check-build", "Build the bounded trained GLiNER2.5 CPU/Metal artifact execution worker").dependOn(&install_gliner25_trained_check.step);
     return gliner25_trained_check_module;
+}
+
+pub fn addPlanInference(ctx: Context) void {
+    const root = ctx.b.createModule(.{
+        .root_source_file = ctx.path("src/plan_inference_bench.zig"),
+        .target = ctx.target,
+        .optimize = ctx.optimize,
+        .link_libc = true,
+    });
+    var imports = ctx.graph.inference_internal_mod.import_table.iterator();
+    while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    const exe = ctx.b.addExecutable(.{ .name = "bench-plan-inference", .root_module = root });
+    ctx.step("build-plan-inference-bench", "Build an eager and planned CUDA encoder and decoder comparison").dependOn(&ctx.b.addInstallArtifact(exe, .{}).step);
 }

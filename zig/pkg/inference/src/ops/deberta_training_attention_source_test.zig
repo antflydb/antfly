@@ -283,8 +283,8 @@ fn deviceCase(a: Allocator, device: anytype, case: Case, input: Inputs) !void {
     defer a.free(output_values);
     const gradient_values = try a.alloc(f32, input.gradient.len);
     defer a.free(gradient_values);
-    try cb.glinerBoundaryDownload(output, output_values);
-    try cb.glinerBoundaryDownload(gradient, gradient_values);
+    try cb.boundaryDownload(output, output_values);
+    try cb.boundaryDownload(gradient, gradient_values);
     try compare(case, input.output, output_values, "context");
     try compareGradients(case, input.gradient, gradient_values);
 }
@@ -355,13 +355,18 @@ fn exercise(comptime backend: enum { native, metal, cuda }) !void {
 }
 
 test "replay DeBERTa training attention pinned source CPU nine cases forward and five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     try exercise(.native);
 }
 
 test "replay DeBERTa training attention pinned source Metal nine cases forward and five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     try exercise(.metal);
 }
 
 test "replay DeBERTa training attention pinned source CUDA nine cases forward and five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     try exercise(.cuda);
 }
+
+const built_architectures = @import("../architectures/built.zig");

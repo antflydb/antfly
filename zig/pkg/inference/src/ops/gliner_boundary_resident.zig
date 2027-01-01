@@ -79,15 +79,6 @@ pub const Stats = struct {
 };
 
 pub const Owner = OwnerWithDevice(MetalDevice);
-pub const Workspace = WorkspaceWithDevice(MetalDevice);
-
-pub const WorkspaceStats = struct {
-    live_bytes: usize = 0,
-    capacity_bytes: usize = 0,
-    generation: u64 = 0,
-    epoch: u64 = 0,
-    active: bool = false,
-};
 
 pub fn estimate(backbone: model.Backbone) !Estimate {
     // Resident serving holds the published DeBERTa geometry only.
@@ -174,7 +165,6 @@ fn OwnerWithDevice(comptime Device: type) type {
         runtime_identity: ?*anyopaque = null,
         geometry: Geometry,
         specs: []const Spec,
-        workspace: WorkspaceWithDevice(Device),
         weights: [max_weights]?Tensor = @splat(null),
         derived: [max_derived]?Tensor = @splat(null),
         state: State = .empty,
@@ -191,12 +181,11 @@ fn OwnerWithDevice(comptime Device: type) type {
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
             const generation = try newGeneration();
-            self.* = .{ .allocator = allocator, .identity = identity, .generation = generation, .geometry = geometry, .specs = specs, .workspace = .{ .allocator = allocator, .model_generation = generation }, .counters = .{ .generation = generation } };
+            self.* = .{ .allocator = allocator, .identity = identity, .generation = generation, .geometry = geometry, .specs = specs, .counters = .{ .generation = generation } };
             return self;
         }
 
         pub fn destroy(self: *Self) void {
-            self.workspace.deinit();
             self.clearTensors();
             const allocator = self.allocator;
             allocator.destroy(self);
@@ -534,165 +523,6 @@ const MetalDevice = struct {
     }
 };
 
-/// One admitted physical arena per model. Slot offsets and shapes remain
-/// request-owned. There is no shape cache, implicit growth, or allocation during
-/// borrow. The caller acquires replacement admission outside execution locks;
-/// all methods that touch tensors run under the model/provider lease.
-fn WorkspaceWithDevice(comptime Device: type) type {
-    return struct {
-        const Self = @This();
-        const Tensor = Device.Tensor;
-
-        allocator: std.mem.Allocator,
-        model_generation: u64,
-        runtime_identity: ?*anyopaque = null,
-        tensor: ?Tensor = null,
-        lease: ?memory.AdmissionLease = null,
-        capacity_bytes: usize = 0,
-        generation: u64 = 0,
-        epoch: u64 = 0,
-        active: bool = false,
-
-        pub const Pending = struct {
-            model_generation: u64,
-            runtime_identity: *anyopaque,
-            capacity_bytes: usize,
-            tensor: ?Tensor,
-            lease: ?memory.AdmissionLease,
-
-            pub fn deinit(self: *Pending) void {
-                // The lease remains owned until physical storage is released.
-                if (self.tensor) |*tensor| Device.release(tensor);
-                self.tensor = null;
-                if (self.lease) |*lease| lease.release();
-                self.lease = null;
-            }
-        };
-
-        pub const Borrow = struct {
-            workspace: ?*Self,
-            generation: u64,
-            epoch: u64,
-
-            fn checked(self: *const Borrow) !*Self {
-                const workspace = self.workspace orelse return error.GlinerBoundaryWorkspaceBorrowReleased;
-                if (!workspace.active or workspace.generation != self.generation or workspace.epoch != self.epoch)
-                    return error.GlinerBoundaryWorkspaceGenerationMismatch;
-                return workspace;
-            }
-
-            pub fn view(self: *const Borrow, offset_bytes: usize, shape: []const i64) !Tensor {
-                const workspace = try self.checked();
-                const size = try shapeBytes(shape);
-                if (offset_bytes % 4 != 0 or offset_bytes > workspace.capacity_bytes or size > workspace.capacity_bytes - offset_bytes)
-                    return error.InvalidGlinerBoundaryWorkspaceRange;
-                var dims: [metal_tensor.max_dims]i32 = undefined;
-                for (shape, 0..) |dimension, axis| dims[axis] = @intCast(dimension);
-                return Device.view(&workspace.tensor.?, offset_bytes, size, dims[0..shape.len]);
-            }
-
-            /// Drain commands and release every retained view first. A failed
-            /// finish leaves the borrow active, preventing reuse or replacement.
-            pub fn finish(self: *Borrow) !void {
-                if (self.workspace == null) return;
-                const workspace = try self.checked();
-                try Device.checkIdle(workspace.runtime_identity.?);
-                if (!Device.exclusive(&workspace.tensor.?)) return error.GlinerBoundaryWorkspaceViewsOutstanding;
-                workspace.active = false;
-                self.workspace = null;
-            }
-        };
-
-        pub fn replacementAmounts(capacity_bytes: usize) !memory.AdmissionAmounts {
-            if (capacity_bytes == 0 or capacity_bytes % 4 != 0 or capacity_bytes / 4 > std.math.maxInt(i32))
-                return error.InvalidGlinerBoundaryWorkspaceRange;
-            return .{ .host_scratch_bytes = Device.metadata_bytes, .backend_scratch_bytes = capacity_bytes };
-        }
-
-        /// The entire replacement is charged while any old generation remains
-        /// resident. A lease carrying model/request resources cannot be stolen.
-        pub fn prepareReplacement(self: *Self, runtime_identity: *anyopaque, model_generation: u64, capacity_bytes: usize, permit: *memory.AdmissionLease, control: ?Control) !Pending {
-            try check(control);
-            if (model_generation != self.model_generation) return error.GlinerBoundaryWorkspaceGenerationMismatch;
-            if (self.runtime_identity) |bound| if (bound != runtime_identity) return error.ForeignGlinerBoundaryResidentRuntime;
-            if (self.active) return error.GlinerBoundaryWorkspaceBusy;
-            try Device.checkIdle(runtime_identity);
-            const amounts = try replacementAmounts(capacity_bytes);
-            if (permit.controller == null or permit.retain_backend_class != .gpu or
-                !std.meta.eql(permit.amounts, amounts))
-                return error.InvalidGlinerBoundaryWorkspaceAdmission;
-            for (permit.amounts_by_backend, 0..) |backend_amounts, index| {
-                const expected: memory.AdmissionAmounts = if (index == @backingInt(memory.BackendClass.gpu)) amounts else .{};
-                if (!std.meta.eql(backend_amounts, expected)) return error.InvalidGlinerBoundaryWorkspaceAdmission;
-            }
-            const dims = [_]i32{@intCast(capacity_bytes / 4)};
-            var tensor = try Device.allocate(self.allocator, runtime_identity, capacity_bytes, &dims);
-            errdefer Device.release(&tensor);
-            try check(control);
-            try permit.retain(amounts);
-            const owned_permit = permit.*;
-            permit.* = .{ .controller = null, .amounts = .{}, .amounts_by_backend = @splat(.{}), .retain_backend_class = null, .live_reserved_bytes = 0 };
-            return .{ .model_generation = model_generation, .runtime_identity = runtime_identity, .capacity_bytes = capacity_bytes, .tensor = tensor, .lease = owned_permit };
-        }
-
-        pub fn install(self: *Self, pending: *Pending) !void {
-            if (self.active) return error.GlinerBoundaryWorkspaceBusy;
-            if (pending.model_generation != self.model_generation or pending.tensor == null or pending.lease == null)
-                return error.GlinerBoundaryWorkspaceGenerationMismatch;
-            if (self.runtime_identity) |bound| if (bound != pending.runtime_identity) return error.ForeignGlinerBoundaryResidentRuntime;
-            try Device.checkIdle(pending.runtime_identity);
-            if (self.tensor) |*tensor| if (!Device.exclusive(tensor)) return error.GlinerBoundaryWorkspaceViewsOutstanding;
-            const generation = try std.math.add(u64, self.generation, 1);
-            // All checks precede this ownership swap. No fallible operation may
-            // publish half a workspace or release capacity before its buffers.
-            if (self.tensor) |*tensor| Device.release(tensor);
-            if (self.lease) |*lease| lease.release();
-            self.tensor = pending.tensor;
-            self.lease = pending.lease;
-            self.capacity_bytes = pending.capacity_bytes;
-            self.runtime_identity = pending.runtime_identity;
-            self.generation = generation;
-            pending.tensor = null;
-            pending.lease = null;
-        }
-
-        pub fn begin(self: *Self, runtime_identity: *anyopaque, model_generation: u64) !Borrow {
-            if (model_generation != self.model_generation) return error.GlinerBoundaryWorkspaceGenerationMismatch;
-            if (self.runtime_identity != runtime_identity) return error.ForeignGlinerBoundaryResidentRuntime;
-            if (self.active) return error.GlinerBoundaryWorkspaceBusy;
-            if (self.tensor == null) return error.GlinerBoundaryWorkspaceNotPrepared;
-            try Device.checkIdle(runtime_identity);
-            if (!Device.exclusive(&self.tensor.?)) return error.GlinerBoundaryWorkspaceViewsOutstanding;
-            self.epoch = try std.math.add(u64, self.epoch, 1);
-            self.active = true;
-            return .{ .workspace = self, .generation = self.generation, .epoch = self.epoch };
-        }
-
-        pub fn stats(self: *const Self) WorkspaceStats {
-            return .{ .live_bytes = if (self.tensor != null) self.capacity_bytes else 0, .capacity_bytes = self.capacity_bytes, .generation = self.generation, .epoch = self.epoch, .active = self.active };
-        }
-
-        /// Scalar accounting only; no lease token or release authority escapes.
-        /// Read under the execution lock or after the model owner has proved
-        /// there are no active handles and blocked acquisition of new handles.
-        pub fn admittedAmounts(self: *const Self) memory.AdmissionAmounts {
-            return if (self.lease) |lease| lease.amounts else .{};
-        }
-
-        pub fn deinit(self: *Self) void {
-            std.debug.assert(!self.active);
-            if (self.tensor) |*tensor| {
-                std.debug.assert(Device.exclusive(tensor));
-                Device.release(tensor);
-            }
-            self.tensor = null;
-            if (self.lease) |*lease| lease.release();
-            self.lease = null;
-            self.capacity_bytes = 0;
-        }
-    };
-}
-
 const TestDevice = struct {
     const Context = struct {
         live: usize = 0,
@@ -823,6 +653,7 @@ fn testPopulate(owner: *TestOwner, source: *const TestSource, ctx: *TestDevice.C
 }
 
 test "gliner boundary resident model owns exact weights derived slots and runtime generation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const source = TestSource{};
     var ctx = TestDevice.Context{};
@@ -851,6 +682,7 @@ test "gliner boundary resident model owns exact weights derived slots and runtim
 }
 
 test "gliner boundary resident packs verified QKV rows into generation-owned storage" {
+    try built_architectures.skipUnless(.gliner);
     const Source = struct {
         const specs = [_]Spec{
             .{ .name = "encoder.encoder.layer.0.attention.self.query_proj.weight", .shape = &.{ 2, 2 }, .registration_order = 0 },
@@ -902,6 +734,7 @@ test "gliner boundary resident packs verified QKV rows into generation-owned sto
 }
 
 test "gliner boundary resident rejects partial wrong identity and nonfinite before allocation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var source = TestSource{};
     var ctx = TestDevice.Context{};
@@ -926,6 +759,7 @@ test "gliner boundary resident rejects partial wrong identity and nonfinite befo
 }
 
 test "gliner boundary resident failed preparation frees prefix and retries without partial publication" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const source = TestSource{};
     var ctx = TestDevice.Context{ .fail_upload = 2 };
@@ -950,6 +784,7 @@ test "gliner boundary resident failed preparation frees prefix and retries witho
 }
 
 test "gliner boundary resident cancellation and external frame preserve empty owner" {
+    try built_architectures.skipUnless(.gliner);
     const Cancel = struct {
         fn checkControl(raw: ?*anyopaque) !void {
             const ctx: *const TestDevice.Context = @ptrCast(@alignCast(raw.?));
@@ -983,10 +818,12 @@ fn testAllocationFailures(a: std.mem.Allocator) !void {
 }
 
 test "gliner boundary resident allocation failures release every owned tensor and metadata" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, testAllocationFailures, .{});
 }
 
 test "gliner boundary resident model estimate includes constants and bounded upload staging" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]model.Backbone{ .small, .base, .multi }) |backbone| {
         const result = try estimate(backbone);
         var exact: usize = 0;
@@ -1003,158 +840,4 @@ test "gliner boundary resident model estimate includes constants and bounded upl
     }
 }
 
-test "gliner boundary resident workspace admits full replacement and retains old generation on failure" {
-    const W = WorkspaceWithDevice(TestDevice);
-    var controller = memory.AdmissionController{};
-    defer controller.deinit();
-    var ctx = TestDevice.Context{};
-    var workspace = W{ .allocator = std.testing.allocator, .model_generation = 7 };
-    defer workspace.deinit();
-    const limits = memory.Limits{ .backend_limit_bytes = 128 };
-    var permit = try controller.tryAcquire(.gpu, limits, try W.replacementAmounts(32), false);
-    defer permit.release();
-    var first = try workspace.prepareReplacement(&ctx, 7, 32, &permit, null);
-    defer first.deinit();
-    try std.testing.expect(permit.controller == null);
-    try workspace.install(&first);
-    const first_generation = workspace.generation;
-    try std.testing.expectEqual(@as(usize, 32), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expectEqual(try W.replacementAmounts(32), workspace.admittedAmounts());
-
-    // A delta-only permit cannot cover coexistence of old and new allocations.
-    var delta = try controller.tryAcquire(.gpu, limits, try W.replacementAmounts(32), false);
-    defer delta.release();
-    try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceAdmission, workspace.prepareReplacement(&ctx, 7, 64, &delta, null));
-    try std.testing.expectEqual(@as(usize, 1), ctx.live);
-    try std.testing.expectEqual(first_generation, workspace.generation);
-    delta.release();
-
-    var full = try controller.tryAcquire(.gpu, limits, try W.replacementAmounts(64), false);
-    defer full.release();
-    var replacement = try workspace.prepareReplacement(&ctx, 7, 64, &full, null);
-    defer replacement.deinit();
-    try std.testing.expectEqual(@as(usize, 96), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expectEqual(@as(usize, 2), ctx.live);
-    try workspace.install(&replacement);
-    try std.testing.expectEqual(@as(usize, 64), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expectEqual(try W.replacementAmounts(64), workspace.admittedAmounts());
-    try std.testing.expectEqual(@as(usize, 1), ctx.live);
-    try std.testing.expectEqual(first_generation + 1, workspace.generation);
-    workspace.deinit();
-    try std.testing.expectEqual(@as(usize, 0), ctx.live);
-    try std.testing.expectEqual(memory.AdmissionAmounts{}, controller.snapshot());
-    try std.testing.expectEqual(memory.AdmissionAmounts{}, workspace.admittedAmounts());
-}
-
-test "gliner boundary resident workspace rejects active frames views and stale borrow epochs" {
-    const W = WorkspaceWithDevice(TestDevice);
-    var controller = memory.AdmissionController{};
-    defer controller.deinit();
-    var ctx = TestDevice.Context{};
-    var workspace = W{ .allocator = std.testing.allocator, .model_generation = 11 };
-    defer workspace.deinit();
-    var permit = try controller.tryAcquire(.gpu, .{}, try W.replacementAmounts(32), false);
-    defer permit.release();
-    var pending = try workspace.prepareReplacement(&ctx, 11, 32, &permit, null);
-    defer pending.deinit();
-    try workspace.install(&pending);
-    var borrow = try workspace.begin(&ctx, 11);
-    defer borrow.finish() catch unreachable;
-    const stale = borrow;
-    var view = try borrow.view(16, &.{ 2, 2 });
-    var view_alive = true;
-    defer if (view_alive) TestDevice.release(&view);
-    try std.testing.expectEqual(@as(usize, 16), view.offset);
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceViewsOutstanding, borrow.finish());
-    try std.testing.expect(workspace.stats().active);
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceBusy, workspace.begin(&ctx, 11));
-    try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceRange, borrow.view(20, &.{ 2, 2 }));
-    try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceRange, borrow.view(1, &.{1}));
-    TestDevice.release(&view);
-    view_alive = false;
-    ctx.active_frame = true;
-    defer ctx.active_frame = false;
-    try std.testing.expectError(error.GlinerBoundaryExternalFrame, borrow.finish());
-    ctx.active_frame = false;
-    try borrow.finish();
-    var next = try workspace.begin(&ctx, 11);
-    defer next.finish() catch unreachable;
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceGenerationMismatch, stale.view(0, &.{1}));
-    try std.testing.expect(next.epoch > stale.epoch);
-}
-
-test "gliner boundary resident workspace cannot consume a request or CPU permit" {
-    const W = WorkspaceWithDevice(TestDevice);
-    var controller = memory.AdmissionController{};
-    defer controller.deinit();
-    var ctx = TestDevice.Context{};
-    var workspace = W{ .allocator = std.testing.allocator, .model_generation = 11 };
-    defer workspace.deinit();
-    const exact = try W.replacementAmounts(32);
-    const cases = [_]struct { backend: memory.BackendClass, amounts: memory.AdmissionAmounts }{
-        .{ .backend = .cpu, .amounts = exact },
-        .{ .backend = .gpu, .amounts = .{ .host_scratch_bytes = exact.host_scratch_bytes + 1, .backend_scratch_bytes = 32 } },
-        .{ .backend = .gpu, .amounts = .{ .host_scratch_bytes = exact.host_scratch_bytes, .backend_scratch_bytes = 64 } },
-        .{ .backend = .gpu, .amounts = .{ .host_scratch_bytes = exact.host_scratch_bytes, .backend_scratch_bytes = 32, .backend_weight_bytes = 4 } },
-    };
-    for (cases) |case| {
-        var permit = try controller.tryAcquire(case.backend, .{}, case.amounts, false);
-        defer permit.release();
-        const before = controller.snapshot();
-        try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceAdmission, workspace.prepareReplacement(&ctx, 11, 32, &permit, null));
-        try std.testing.expectEqual(before, controller.snapshot());
-        try std.testing.expect(permit.controller != null);
-        try std.testing.expectEqual(@as(usize, 0), ctx.live);
-        try std.testing.expectEqual(@as(u64, 0), workspace.generation);
-    }
-}
-
-fn testWorkspaceAllocationFailures(a: std.mem.Allocator) !void {
-    const W = WorkspaceWithDevice(TestDevice);
-    var controller = memory.AdmissionController{};
-    defer controller.deinit();
-    var ctx = TestDevice.Context{};
-    defer std.debug.assert(ctx.live == 0);
-    var workspace = W{ .allocator = a, .model_generation = 3 };
-    defer workspace.deinit();
-    var permit = try controller.tryAcquire(.gpu, .{}, try W.replacementAmounts(16), false);
-    defer permit.release();
-    var first = try workspace.prepareReplacement(&ctx, 3, 16, &permit, null);
-    defer first.deinit();
-    try workspace.install(&first);
-    var second_permit = try controller.tryAcquire(.gpu, .{}, try W.replacementAmounts(64), false);
-    defer second_permit.release();
-    var replacement = try workspace.prepareReplacement(&ctx, 3, 64, &second_permit, null);
-    defer replacement.deinit();
-    // An abandoned successful preparation also frees only the private pending
-    // allocation, retaining the published first generation and its admission.
-    replacement.deinit();
-    try std.testing.expectEqual(@as(usize, 16), workspace.stats().live_bytes);
-    try std.testing.expectEqual(@as(usize, 16), controller.snapshot().backend_scratch_bytes);
-}
-
-test "gliner boundary resident workspace allocation failures preserve leases and old storage" {
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, testWorkspaceAllocationFailures, .{});
-}
-
-test "gliner boundary resident workspace cancellation keeps permit with caller" {
-    const Cancel = struct {
-        fn afterAllocation(raw: ?*anyopaque) !void {
-            const ctx: *const TestDevice.Context = @ptrCast(@alignCast(raw.?));
-            if (ctx.live != 0) return error.Cancelled;
-        }
-    };
-    const W = WorkspaceWithDevice(TestDevice);
-    var controller = memory.AdmissionController{};
-    defer controller.deinit();
-    var ctx = TestDevice.Context{};
-    var workspace = W{ .allocator = std.testing.allocator, .model_generation = 3 };
-    defer workspace.deinit();
-    var permit = try controller.tryAcquire(.gpu, .{}, try W.replacementAmounts(16), false);
-    defer permit.release();
-    try std.testing.expectError(error.Cancelled, workspace.prepareReplacement(&ctx, 3, 16, &permit, .{ .ptr = &ctx, .check_fn = Cancel.afterAllocation }));
-    try std.testing.expect(permit.controller != null);
-    try std.testing.expectEqual(@as(usize, 0), ctx.live);
-    try std.testing.expectEqual(@as(usize, 0), workspace.stats().live_bytes);
-    try std.testing.expectEqual(@as(usize, 16), controller.snapshot().backend_scratch_bytes);
-}
+const built_architectures = @import("../architectures/built.zig");

@@ -236,6 +236,7 @@ fn setAllAxes(positions: []u32, token_count: usize, index: usize, temporal: u32,
 }
 
 test "Qwen3-VL request plan matches official mixed text image M-RoPE semantics" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const modality_ids = [_]u8{
         text_modality,
@@ -268,6 +269,7 @@ test "Qwen3-VL request plan matches official mixed text image M-RoPE semantics" 
 }
 
 test "Qwen3-VL request plan fails closed on mismatched images video and admission" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const limits = Limits{ .max_input_tokens = 8, .max_images = 1, .max_visual_tokens = 4 };
     try std.testing.expectError(
@@ -283,3 +285,5 @@ test "Qwen3-VL request plan fails closed on mismatched images video and admissio
         buildRequestPlan(allocator, &.{ text_modality, text_modality, text_modality }, &.{}, 2, .{ .max_input_tokens = 2, .max_images = 0, .max_visual_tokens = 0 }),
     );
 }
+
+const built_architectures = @import("built.zig");

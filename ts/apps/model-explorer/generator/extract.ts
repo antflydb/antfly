@@ -1,4 +1,6 @@
-import { readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   EnvFlagGate,
@@ -10,7 +12,8 @@ import { readRepoFile, repoRoot } from "./lib.ts";
 import { requireUnique } from "./merge.ts";
 
 const NODE_ZIG = "zig/lib/ml/src/graph/node.zig";
-const COMPILER_ZIG = "zig/pkg/inference/src/graph/quant_kernel_compiler.zig";
+const SCHEDULE_ZIG = "zig/lib/tile/src/quant_kernel_schedule.zig";
+const INFERENCE_PKG = "zig/pkg/inference";
 const KERNELS_M = "zig/pkg/inference/src/backends/metal_kernels.m";
 const GENERATED_DIR = "zig/pkg/inference/src/ops/metal/generated";
 const INFERENCE_SRC = "zig/pkg/inference/src";
@@ -52,86 +55,78 @@ export function extractOpKinds(): OpKindEntry[] {
   return out;
 }
 
-/** Parse metal_production_schedules struct-literal rows. */
-export function extractSchedules(): KernelRoute[] {
-  return parseSchedules(readRepoFile(COMPILER_ZIG));
+/** One `metal_routes` row of the `tile-kernel-codegen --inventory` export. */
+export interface InventoryMetalRoute {
+  format: string;
+  row_bucket: string;
+  epilogue: string;
+  threads_per_threadgroup: number;
+  cols_per_threadgroup: number;
+  rows_per_threadgroup: number;
+  reduction: string;
 }
 
-export function parseSchedules(content: string): KernelRoute[] {
-  const tableStart = content.indexOf("pub const metal_production_schedules");
-  if (tableStart < 0) throw new Error(`metal_production_schedules not found in ${COMPILER_ZIG}`);
-  const tableEnd = content.indexOf("\n};", tableStart);
-  if (tableEnd < 0) throw new Error(`unterminated metal_production_schedules`);
-  const table = content.slice(tableStart, tableEnd);
-  const rowRe =
-    /\.\{\s*\.format\s*=\s*\.(\w+),\s*\.row_bucket\s*=\s*\.(\w+),\s*\.epilogue\s*=\s*\.(\w+),\s*\.schedule\s*=\s*\.\{\s*([^}]*)\}\s*\}/g;
-  const routes: KernelRoute[] = [];
-  for (const m of table.matchAll(rowRe)) {
-    const [, format, rowBucket, epilogue, schedBody] = m;
-    const sched: Record<string, number | string | boolean> = {};
-    for (const fieldMatch of schedBody.matchAll(/\.(\w+)\s*=\s*\.?([\w]+)\s*(?:,|$)/g)) {
-      const [, key, raw] = fieldMatch;
-      sched[key] = /^\d+$/.test(raw)
-        ? Number(raw)
-        : raw === "true"
-          ? true
-          : raw === "false"
-            ? false
-            : raw;
-    }
-    if (Object.keys(sched).length !== [...schedBody.matchAll(/\.\w+\s*=/g)].length) {
-      throw new Error(`unsupported schedule expression in ${format}/${rowBucket}/${epilogue}`);
-    }
-    const known = new Set([
+/**
+ * The kernel ownership inventory, exported by the one kernel generator:
+ * `zig build tile-kernel-codegen -- --inventory <path>`. Set KERNEL_INVENTORY
+ * to reuse an export; otherwise this runs the generator (ZIG, default `zig`).
+ */
+export function readKernelInventory(): { metal_routes: InventoryMetalRoute[] } {
+  const given = process.env.KERNEL_INVENTORY;
+  if (given) return JSON.parse(readFileSync(given, "utf8"));
+  const dir = mkdtempSync(join(tmpdir(), "model-explorer-inventory-"));
+  try {
+    const path = join(dir, "kernel-inventory.json");
+    execFileSync(
+      process.env.ZIG ?? "zig",
+      ["build", "tile-kernel-codegen", "--", "--inventory", path],
+      { cwd: join(repoRoot, INFERENCE_PKG), stdio: ["ignore", "ignore", "inherit"] }
+    );
+    return JSON.parse(readFileSync(path, "utf8"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Metal small-batch quant routes and their dispatch schedules. */
+export function extractSchedules(): KernelRoute[] {
+  return parseSchedules(readKernelInventory());
+}
+
+export function parseSchedules(inventory: { metal_routes?: InventoryMetalRoute[] }): KernelRoute[] {
+  const rows = inventory.metal_routes;
+  if (!Array.isArray(rows) || rows.length === 0)
+    throw new Error("kernel inventory has no metal_routes");
+  const routes: KernelRoute[] = rows.map((row) => {
+    for (const key of ["format", "row_bucket", "epilogue", "reduction"] as const)
+      if (typeof row[key] !== "string") throw new Error(`metal route field ${key} is not a string`);
+    for (const key of [
       "threads_per_threadgroup",
       "cols_per_threadgroup",
       "rows_per_threadgroup",
-      "reduction",
-      "key_chunk",
-      "skip_rescale",
-    ]);
-    const extra = Object.fromEntries(Object.entries(sched).filter(([key]) => !known.has(key)));
-    routes.push({
-      id: `${format}/${rowBucket}/${epilogue}`,
-      format,
-      rowBucket,
-      epilogue,
+    ] as const)
+      if (!Number.isInteger(row[key]))
+        throw new Error(`metal route field ${key} is not an integer`);
+    return {
+      id: `${row.format}/${row.row_bucket}/${row.epilogue}`,
+      format: row.format,
+      rowBucket: row.row_bucket,
+      epilogue: row.epilogue,
       schedule: {
-        threadsPerThreadgroup: sched.threads_per_threadgroup as number | undefined,
-        colsPerThreadgroup: sched.cols_per_threadgroup as number | undefined,
-        rowsPerThreadgroup: sched.rows_per_threadgroup as number | undefined,
-        reduction: sched.reduction as string | undefined,
-        keyChunk: sched.key_chunk as number | undefined,
-        skipRescale: sched.skip_rescale as boolean | undefined,
-        ...(Object.keys(extra).length ? { extra } : {}),
+        threadsPerThreadgroup: row.threads_per_threadgroup,
+        colsPerThreadgroup: row.cols_per_threadgroup,
+        rowsPerThreadgroup: row.rows_per_threadgroup,
+        reduction: row.reduction,
       },
       generated: true,
-      generatedFile: guessGeneratedFile(format, epilogue),
-      source: { path: COMPILER_ZIG },
-    });
-  }
-  const expectedRows = [...table.matchAll(/\.format\s*=/g)].length;
-  if (routes.length === 0 || routes.length !== expectedRows) {
-    throw new Error(
-      `schedule extraction incomplete: parsed ${routes.length} of ${expectedRows} rows`
-    );
-  }
+      source: { path: SCHEDULE_ZIG },
+    };
+  });
   requireUnique(
     routes.map((route) => route.id),
     "kernel routes"
   );
   return routes;
-}
-
-function guessGeneratedFile(format: string, epilogue: string): string | undefined {
-  const suffix = epilogue === "none" ? "" : `_${epilogue}`;
-  const candidate = `quant_kernel_${format}_small_batch${suffix}.metal`;
-  try {
-    const files = readdirSync(join(repoRoot, GENERATED_DIR));
-    return files.includes(candidate) ? `${GENERATED_DIR}/${candidate}` : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 const FAMILY_RULES: Array<[RegExp, KernelInventoryEntry["family"]]> = [

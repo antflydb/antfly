@@ -7,8 +7,10 @@ predicate `probability` follow the [OpenAI Decisions conventions](https://develo
 Antfly adds embedding similarity answers, multi-choice selection and text
 batches. Supported hosted providers also accept multimodal evidence; see the
 [gateway decision contract](inference-gateway.md#public-contracts)
-for provider and method restrictions. Native trained/embedding decisions and the
-browser surface retain their text restrictions. Choice values are strings and
+for provider and method restrictions. Native trained checkpoints, embedding
+decisions and the browser use text.
+
+Choice values are strings and
 every question needs a unique name. See the [decision schema](../../specs/openapi/ai/decision.yaml).
 
 **Choose a stable, descriptive question name.** GLiNER2.5-Decide receives
@@ -19,7 +21,7 @@ Keep tracking IDs in the caller and map them to question names. Recheck
 thresholds on representative data whenever you rename a task.
 
 `/extract` retains entities, relations, attributes, structured records and
-ordinary classification. Standalone GLiDE, Laya, OpenDecider and EmbeddingGemma
+ordinary classification. Standalone Perplexity Decider, Laya, OpenDecider and EmbeddingGemma
 workflows use `/decisions`. The unreleased extraction decision output and
 Boolean and ordinal decision modes have been removed.
 
@@ -211,8 +213,7 @@ predicates require trained deciders. A database handle alone does not configure
 SQL providers.
 
 Validate quality, thresholds and resource limits on your workload before
-deployment. Preparation and limits are in [GLiDE](../guides/models/glide.mdx),
-[Laya](../guides/models/laya.mdx) and
+deployment. Preparation and limits are in [Laya](../guides/models/laya.mdx) and
 [EmbeddingGemma 2](../guides/models/embeddinggemma2.mdx).
 
 ## Decider cascades

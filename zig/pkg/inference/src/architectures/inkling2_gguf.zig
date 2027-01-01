@@ -57,19 +57,7 @@ const TensorView = struct {
     /// lane. The order of the 128 products in the dot reduction is unchanged.
     pub fn metalProjection(self: TensorView, a: std.mem.Allocator, width: usize) ![]const u8 {
         if (self.conversion != .q8_to_bf16) return error.UnsupportedInkling2Checkpoint;
-        if (width % 128 != 0) return self.raw;
-        if (self.raw.len % 136 != 0) return error.InvalidShape;
-        const result = try a.alloc(u8, self.raw.len);
-        var offset: usize = 0;
-        while (offset < result.len) : (offset += 136) {
-            const src = self.raw[offset..][0..136];
-            const dst = result[offset..][0..136];
-            inline for (0..4) |block| {
-                @memcpy(dst[2 * block ..][0..2], src[34 * block ..][0..2]);
-                for (0..32) |lane| dst[8 + 4 * lane + block] = src[34 * block + 2 + lane];
-            }
-        }
-        return result;
+        return interleaveQ8Blocks(a, self.raw, width);
     }
 
     fn materialize(self: TensorView, a: std.mem.Allocator) ![]const u8 {
@@ -732,6 +720,7 @@ fn splitBlock(block_data: *const [block_bytes]u8, values: *[32]u8, scales: *[4]u
 }
 
 test "Inkling GGUF projection storage accounts for packed and mixed attention groups" {
+    try built_architectures.skipUnless(.inkling2);
     var dimensions = [2]u64{ 128, 2 };
     const q8: gguf.format.TensorInfo = .{
         .name = "blk.1.attn_q.weight",
@@ -754,6 +743,7 @@ test "Inkling GGUF projection storage accounts for packed and mixed attention gr
 }
 
 test "Inkling GGUF decoder inventory rejects an unsupported expert encoding" {
+    try built_architectures.skipUnless(.inkling2);
     const platform = @import("antfly_platform");
     const dir = platform.env.getenv("ANTFLY_INKLING2_GGUF_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -772,6 +762,7 @@ test "Inkling GGUF decoder inventory rejects an unsupported expert encoding" {
 }
 
 test "Inkling GGUF vision tensor validation rejects a malformed nonterminal weight" {
+    try built_architectures.skipUnless(.inkling2);
     var name: [80]u8 = undefined;
     const spec = try visionLayerTensor(&name, 4, .q);
     var dims = [2]u64{ vision.width, vision.width };
@@ -798,6 +789,7 @@ test "Inkling GGUF vision tensor validation rejects a malformed nonterminal weig
 }
 
 test "Inkling GGUF NVFP4 split blocks retain the decoded weights" {
+    try built_architectures.skipUnless(.inkling2);
     var block_data: [block_bytes]u8 = undefined;
     block_data[0..4].* = .{ 0x01, 0x38, 0x7e, 0x7f };
     for (block_data[4..], 0..) |*byte, i| byte.* = @truncate(i * 29);
@@ -815,3 +807,24 @@ test "Inkling GGUF NVFP4 split blocks retain the decoded weights" {
     block_data[0] = 0x80;
     try std.testing.expectError(error.UnsupportedInkling2Checkpoint, splitBlock(&block_data, &values, &scales));
 }
+
+/// Four adjacent GGUF Q8_0 blocks become four scales and one char4 per SIMD
+/// lane (the Metal `interleaved_q8_0` projection layout). The order of the
+/// 128 products in the dot reduction is unchanged.
+pub fn interleaveQ8Blocks(a: std.mem.Allocator, raw: []const u8, width: usize) ![]const u8 {
+    if (width % 128 != 0) return raw;
+    if (raw.len % 136 != 0) return error.InvalidShape;
+    const result = try a.alloc(u8, raw.len);
+    var offset: usize = 0;
+    while (offset < result.len) : (offset += 136) {
+        const src = raw[offset..][0..136];
+        const dst = result[offset..][0..136];
+        inline for (0..4) |block| {
+            @memcpy(dst[2 * block ..][0..2], src[34 * block ..][0..2]);
+            for (0..32) |lane| dst[8 + 4 * lane + block] = src[34 * block + 2 + lane];
+        }
+    }
+    return result;
+}
+
+const built_architectures = @import("built.zig");

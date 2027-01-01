@@ -161,6 +161,65 @@ pub const ByteSpan = struct {
     }
 };
 
+/// A session's private temporary storage. The caller serializes uses on
+/// one stream and drains it before growth or teardown. Keep only the
+/// largest allocation, even when the ordinary cache uses exact sizes.
+/// Never publish the borrowed views as outputs or preserved model state.
+pub fn ResidentWorkspace(comptime backend: type) type {
+    return struct {
+        storage: DeviceBuffer = .{},
+
+        pub fn acquire(self: *@This(), compute: *backend.CudaCompute, bytes: usize) !DeviceBuffer {
+            if (bytes == 0) return error.InvalidShape;
+            if (bytes > self.storage.len) {
+                self.deinit(compute);
+                self.storage = try backend.allocDeviceBufferOrdinary(compute, bytes);
+            }
+            return self.storage.borrowRange(0, bytes);
+        }
+
+        pub fn deinit(self: *@This(), compute: *backend.CudaCompute) void {
+            if (self.storage.ptr != 0) backend.discardUnpublishedDeviceBuffer(compute, &self.storage);
+            self.* = .{};
+        }
+    };
+}
+
+test "CUDA command workspace rebinds smaller shapes, retires on growth and retries failure" {
+    const Fake = struct {
+        live: usize = 0,
+        calls: usize = 0,
+        pub fn allocDeviceBufferOrdinary(self: *@This(), bytes: usize) !DeviceBuffer {
+            try std.testing.expectEqual(0, self.live);
+            self.calls += 1;
+            if (self.calls == 2) return error.OutOfMemory;
+            self.live = bytes;
+            return .{ .ptr = 256, .len = bytes };
+        }
+        pub fn discardUnpublishedDeviceBuffer(self: *@This(), value: *DeviceBuffer) void {
+            std.debug.assert(!value.borrowed and self.live == value.len);
+            self.live = 0;
+        }
+    };
+    var fake = Fake{};
+    const Stub = struct {
+        pub const CudaCompute = Fake;
+        pub const allocDeviceBufferOrdinary = Fake.allocDeviceBufferOrdinary;
+        pub const discardUnpublishedDeviceBuffer = Fake.discardUnpublishedDeviceBuffer;
+    };
+    var work = ResidentWorkspace(Stub){};
+    const large = try work.acquire(&fake, 100);
+    const small = try work.acquire(&fake, 50);
+    try std.testing.expect(large.borrowed and small.borrowed);
+    try std.testing.expectEqual(50, small.len);
+    try std.testing.expectEqual(1, fake.calls);
+    try std.testing.expectError(error.OutOfMemory, work.acquire(&fake, 125));
+    try std.testing.expectEqual(0, fake.live);
+    _ = try work.acquire(&fake, 125);
+    work.deinit(&fake);
+    try std.testing.expectEqual(0, fake.live);
+}
+
 /// A fixed set of disjoint command workspace ranges. Preserve CUDA allocation
 /// alignment for consumers such as cuBLASLt, including when binding a subarena.
 pub fn WorkspaceLayout(comptime roles: anytype) type {
@@ -174,11 +233,22 @@ pub fn WorkspaceLayout(comptime roles: anytype) type {
         const Views = [count]DeviceBuffer;
 
         pub fn init(lengths: Lengths) !Self {
+            return initAligned(lengths, DeviceBuffer.allocation_alignment);
+        }
+
+        /// Compact storage for scalar and vector training products that
+        /// explicitly admit less than the full allocation alignment.
+        pub fn initAligned(lengths: Lengths, comptime alignment: usize) !Self {
+            if (comptime !std.math.isPowerOfTwo(alignment) or alignment > DeviceBuffer.allocation_alignment) @compileError("invalid workspace alignment");
             var result: Self = .{ .spans = undefined, .bytes = 0 };
             for (&result.spans, if (named) lengths.values else lengths) |*span, length| {
-                span.* = if (length == 0) .{} else try ByteSpan.append(&result.bytes, length, DeviceBuffer.allocation_alignment);
+                span.* = if (length == 0) .{} else try ByteSpan.append(&result.bytes, length, alignment);
             }
             return result;
+        }
+
+        pub fn bindNamed(self: *const Self, backing: DeviceBuffer) !std.EnumArray(roles, DeviceBuffer) {
+            return .{ .values = try self.bind(backing) };
         }
 
         pub fn bind(self: *const Self, backing: DeviceBuffer) !Views {
@@ -194,6 +264,12 @@ test "CUDA command workspace uses aligned, exact, borrowed role views" {
     const Role = enum { first, absent, last };
     const layout = try WorkspaceLayout(Role).init(.init(.{ .first = 7, .absent = 0, .last = 4 }));
     try std.testing.expectEqual(260, layout.bytes);
+    const compact = try WorkspaceLayout(Role).initAligned(.init(.{ .first = 7, .absent = 0, .last = 4 }), 16);
+    const named = try compact.bindNamed(.{ .ptr = 4096, .len = 20 });
+    try std.testing.expectEqual(4112, named.get(.last).ptr);
+    try std.testing.expect(named.get(.first).borrowed);
+    try std.testing.expectEqualDeep(DeviceBuffer{}, named.get(.absent));
+    try std.testing.expectError(error.Overflow, WorkspaceLayout(2).initAligned(.{ 9, std.math.maxInt(usize) }, 16));
     const bank: DeviceBuffer = .{ .ptr = 4096, .len = 260 };
     const views = try layout.bind(bank);
     try std.testing.expect(views[0].borrowed and views[2].borrowed);

@@ -190,6 +190,7 @@ fn jsonU32(val: std.json.Value) ?u32 {
 // -- Tests --
 
 test "parse clip vit-base-patch32 config" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "clip", "projection_dim": 512, "text_config": {"hidden_size": 512, "num_hidden_layers": 12, "num_attention_heads": 8, "intermediate_size": 2048, "max_position_embeddings": 77, "vocab_size": 49408}, "vision_config": {"hidden_size": 768, "num_hidden_layers": 12, "num_attention_heads": 12, "intermediate_size": 3072, "image_size": 224, "patch_size": 32}}
@@ -207,6 +208,7 @@ test "parse clip vit-base-patch32 config" {
 }
 
 test "parse clip vit-large-patch14 config" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "clip", "projection_dim": 768, "text_config": {"hidden_size": 768, "num_hidden_layers": 12, "num_attention_heads": 12, "intermediate_size": 3072, "max_position_embeddings": 77}, "vision_config": {"hidden_size": 1024, "num_hidden_layers": 24, "num_attention_heads": 16, "intermediate_size": 4096, "image_size": 224, "patch_size": 14}}
@@ -220,6 +222,7 @@ test "parse clip vit-large-patch14 config" {
 }
 
 test "parse siglip config" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "siglip", "projection_dim": 768, "text_config": {"hidden_size": 768, "num_hidden_layers": 12, "num_attention_heads": 12}, "vision_config": {"hidden_size": 768, "num_hidden_layers": 12, "num_attention_heads": 12, "image_size": 224, "patch_size": 16}}
@@ -229,6 +232,7 @@ test "parse siglip config" {
 }
 
 test "parse siglip text model config" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type":"siglip_text_model","projection_dim":768,"text_config":{"hidden_size":768,"num_hidden_layers":12,"num_attention_heads":12}}
@@ -238,6 +242,7 @@ test "parse siglip text model config" {
 }
 
 test "isClipModel" {
+    try built_architectures.skipUnless(.clip);
     try std.testing.expect(isClipModel("clip"));
     try std.testing.expect(isClipModel("clip_text_model"));
     try std.testing.expect(isClipModel("siglip"));
@@ -247,6 +252,7 @@ test "isClipModel" {
 }
 
 test "parse clip gguf metadata" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     const format = @import("../gguf/format.zig");
     const writer = @import("../gguf/writer.zig");
@@ -279,3 +285,5 @@ test "parse clip gguf metadata" {
     try std.testing.expectEqual(@as(u32, 768), config.vision_hidden_size);
     try std.testing.expectEqual(@as(u32, 512), config.projection_dim);
 }
+
+const built_architectures = @import("../architectures/built.zig");

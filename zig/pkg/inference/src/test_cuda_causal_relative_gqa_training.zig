@@ -186,6 +186,22 @@ fn run(ctx: *Context, module: *training.Module, root: []const u8, name: []const 
         try module.backwardContractions(&tape, inputs[6], grads);
         std.debug.print("Grouped K8 SDPA publication {s}\n", .{name});
         try check(ctx, path, "sdpa", &result_names, &results, if (fixture.deterministic_sdpa) .deterministic_tiled else .tiled);
+        // The earlier forward + streaming backward timing does not cover
+        // the grouped reverse graph. Keep its sample separate.
+        if (platform.env.getenvBool("ANTFLY_INKLING2_ATTENTION_BACKWARD_BENCHMARK")) {
+            const events = try ctx.createProfileEventPair();
+            defer ctx.destroyProfileEventPair(events);
+            var samples: [15]u64 = undefined;
+            for (&samples) |*us| {
+                try ctx.recordProfileStart(events);
+                try module.backwardContractions(&tape, inputs[6], grads);
+                try ctx.recordProfileEnd(events);
+                try ctx.synchronize();
+                us.* = try ctx.readProfileEventPairUs(events);
+            }
+            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            std.debug.print("grouped backward {s} median_us={d} scratch_bytes={d}\n", .{ name, samples[samples.len / 2], module.tensor_scratch.len });
+        }
     }
     if (fixture.keys <= training.max_single_tile_keys) {
         tape.bf16_probability_context = true;

@@ -40,6 +40,25 @@ fn packScores(comptime dim: usize, input: []const f32, sequence: usize, stride: 
     }
 }
 
+/// Packs one causal query tile whose rows sit at absolute positions
+/// `tile_start..tile_start + tile`. Rows outside the live chunk
+/// `[offset, offset + rows)` repeat its nearest live row; their scores are
+/// computed and discarded, and no other row depends on them.
+fn packQueryTile(comptime dim: usize, input: []const f32, offset: usize, rows: usize, tile_start: usize, stride: usize, dest: []Packed) void {
+    for (0..4) |r| {
+        const i = liveRow(tile_start + r * 2, offset, rows) * stride;
+        const j = liveRow(tile_start + r * 2 + 1, offset, rows) * stride;
+        for (0..dim / 4) |g| {
+            const col = g * 4;
+            dest[col + r] = pair(input[i + col ..][0..4].*, input[j + col ..][0..4].*);
+        }
+    }
+}
+
+fn liveRow(position: usize, offset: usize, rows: usize) usize {
+    return @min(position -| offset, rows - 1);
+}
+
 fn packValues(comptime dim: usize, v: []const f32, sequence: usize, stride: usize, padded: usize, vp: []Packed) void {
     // P times V uses feature pairs as the output columns and tokens as depth.
     for (0..padded / 4) |g| {
@@ -66,6 +85,10 @@ const Work = struct {
     scores: []f32,
     probs: []Packed,
     sequence: usize,
+    /// Causal only: the live query rows are absolute positions
+    /// `query_offset..query_offset + queries`; `sequence` keys start at 0.
+    query_offset: usize = 0,
+    queries: usize = 0,
     padded: usize,
     stride: usize,
     next: *std.atomic.Value(usize),
@@ -88,7 +111,11 @@ const Work = struct {
         // Group.async may run a submitted job inline when another request or
         // runtime task occupies a worker. Claim short ranges so the other
         // workers can finish the head while that submission is running.
-        const tiles = w.padded / tile;
+        // Causal query tiles sit at absolute positions (multiples of the
+        // tile), so a row has one tile, one key extent and one softmax length
+        // whichever chunk of the prompt computes it.
+        const first_tile = if (causal) w.query_offset / tile else 0;
+        const tiles = if (causal) (w.query_offset + w.queries - 1) / tile + 1 - first_tile else w.padded / tile;
         const chunk = 4;
         while (true) {
             const first = w.next.fetchAdd(chunk, .monotonic);
@@ -98,20 +125,24 @@ const Work = struct {
                 return;
             };
             for (first..@min(first + chunk, tiles)) |index| {
-                const t = if (causal) tiles - 1 - index else index;
+                const t = if (causal) first_tile + tiles - 1 - index else index;
                 const keys = if (causal) (t + 1) * tile else w.padded;
                 // Each query tile is consumed once. Pack it on the worker that
                 // computes its scores, keeping K and V shared across tiles.
                 const panel = comptime gemm.panelSize(operands, dim);
                 var query: [panel]Packed = undefined;
-                const source = w.q[t * tile * w.stride ..];
-                const rows = @min(tile, w.sequence - t * tile);
-                if (operands == .symmetric_i8) {
-                    gemm.packInt8(source, rows, dim, w.stride, &query) catch |err| {
-                        w.failure = err;
-                        return;
-                    };
-                } else packScores(dim, source, rows, w.stride, &query);
+                if (causal) {
+                    packQueryTile(dim, w.q, w.query_offset, w.queries, t * tile, w.stride, &query);
+                } else {
+                    const source = w.q[t * tile * w.stride ..];
+                    const rows = @min(tile, w.sequence - t * tile);
+                    if (operands == .symmetric_i8) {
+                        gemm.packInt8(source, rows, dim, w.stride, &query) catch |err| {
+                            w.failure = err;
+                            return;
+                        };
+                    } else packScores(dim, source, rows, w.stride, &query);
+                }
                 for (0..keys / tile) |k_tile| {
                     gemm.tileProduct(operands, 1.0 / @sqrt(@as(f32, dim)), &query, w.k[k_tile * panel ..], dim, w.scores[k_tile * tile ..], w.padded, null);
                 }
@@ -130,7 +161,13 @@ const Work = struct {
                 }
                 var result: [tile * dim]f32 = undefined;
                 for (0..dim / tile) |c| product(1, w.probs, w.v[c * w.padded ..], keys, result[c * tile ..], dim);
-                for (0..@min(tile, w.sequence - t * tile)) |r| {
+                if (causal) {
+                    const begin = @max(t * tile, w.query_offset);
+                    const end = @min(t * tile + tile, w.query_offset + w.queries);
+                    for (begin..end) |position| {
+                        @memcpy(w.output[(position - w.query_offset) * w.stride ..][0..dim], result[(position - t * tile) * dim ..][0..dim]);
+                    }
+                } else for (0..@min(tile, w.sequence - t * tile)) |r| {
                     @memcpy(w.output[(t * tile + r) * w.stride ..][0..dim], result[r * dim ..][0..dim]);
                 }
             }
@@ -153,7 +190,7 @@ pub fn unmaskedWithScores(comptime operands: gemm.Operands, a: std.mem.Allocator
     if (q.len != count or k.len != count or v.len != count) return error.InvalidAttentionShape;
     const output = try a.alloc(f32, count);
     errdefer a.free(output);
-    try compute(width, false, operands, a, io, q, k, v, sequence, heads, heads, output);
+    try compute(width, false, operands, a, io, q, k, v, sequence, 0, heads, heads, output);
     return output;
 }
 
@@ -161,12 +198,23 @@ pub fn unmaskedWithScores(comptime operands: gemm.Operands, a: std.mem.Allocator
 /// K/V panels are shared within each group. Future keys never enter softmax.
 /// The caller supplies an output buffer disjoint from the three inputs.
 pub fn causalGrouped256(a: std.mem.Allocator, io: ?std.Io, q: []const f32, k: []const f32, v: []const f32, sequence: usize, heads: usize, kv_heads: usize, output: []f32) !void {
+    return causalGrouped256Rows(a, io, q, k, v, 0, sequence, heads, kv_heads, output);
+}
+
+/// The last `queries` rows of a causal prefix: q and output hold the rows at
+/// positions `query_offset..query_offset + queries`, k and v every key from
+/// position 0 through the last query. Query tiles sit at absolute positions,
+/// so each row gets the bits of `causalGrouped256` over the whole prefix,
+/// whichever chunk computes it.
+pub fn causalGrouped256Rows(a: std.mem.Allocator, io: ?std.Io, q: []const f32, k: []const f32, v: []const f32, query_offset: usize, queries: usize, heads: usize, kv_heads: usize, output: []f32) !void {
     if (comptime !compiled) return error.UnsupportedCpu;
     if (!supported()) return error.UnsupportedCpu;
-    if (sequence == 0 or kv_heads == 0 or heads != try std.math.mul(usize, kv_heads, 4)) return error.InvalidAttentionShape;
+    if (queries == 0 or kv_heads == 0 or heads != try std.math.mul(usize, kv_heads, 4)) return error.InvalidAttentionShape;
+    const sequence = try std.math.add(usize, query_offset, queries);
+    const rows = try std.math.mul(usize, queries, 256);
     const values = try std.math.mul(usize, sequence, 256);
-    if (q.len != try std.math.mul(usize, values, heads) or k.len != try std.math.mul(usize, values, kv_heads) or v.len != k.len or output.len != q.len) return error.InvalidAttentionShape;
-    try compute(256, true, .bf16, a, io, q, k, v, sequence, heads, kv_heads, output);
+    if (q.len != try std.math.mul(usize, rows, heads) or k.len != try std.math.mul(usize, values, kv_heads) or v.len != k.len or output.len != q.len) return error.InvalidAttentionShape;
+    try compute(256, true, .bf16, a, io, q, k, v, sequence, query_offset, heads, kv_heads, output);
 }
 
 fn workerCount(tiles: usize, parallel: bool) usize {
@@ -179,13 +227,14 @@ pub fn scratchBytes(comptime dim: usize, sequence: usize, parallel: bool) !usize
     return std.math.mul(usize, tiles, per_tile);
 }
 
-fn compute(comptime dim: usize, comptime causal: bool, comptime operands: gemm.Operands, a: std.mem.Allocator, io: ?std.Io, q: []const f32, k: []const f32, v: []const f32, sequence: usize, heads: usize, kv_heads: usize, output: []f32) !void {
+fn compute(comptime dim: usize, comptime causal: bool, comptime operands: gemm.Operands, a: std.mem.Allocator, io: ?std.Io, q: []const f32, k: []const f32, v: []const f32, sequence: usize, query_offset: usize, heads: usize, kv_heads: usize, output: []f32) !void {
     const stride = heads * dim;
     const kv_stride = kv_heads * dim;
     const group = heads / kv_heads;
     const padded = std.mem.alignForward(usize, sequence, tile);
     const tiles = padded / tile;
-    const workers = workerCount(tiles, io != null);
+    const query_tiles = tiles - query_offset / tile;
+    const workers = workerCount(query_tiles, io != null);
     const packed_len = tiles * dim;
     const panels = try a.alloc(Packed, try std.math.mul(usize, packed_len, 2));
     defer a.free(panels);
@@ -225,6 +274,8 @@ fn compute(comptime dim: usize, comptime causal: bool, comptime operands: gemm.O
                 .scores = scores[i * padded * tile ..][0 .. padded * tile],
                 .probs = probs[i * padded ..][0..padded],
                 .sequence = sequence,
+                .query_offset = query_offset,
+                .queries = sequence - query_offset,
                 .padded = padded,
                 .stride = stride,
                 .next = &next,
@@ -378,4 +429,45 @@ test "BF16 causal grouped attention respects head groups, row prefixes and scrat
     };
     try std.testing.expectError(error.InvalidAttentionShape, causalGrouped256(a, null, q, k, v, n, 4, kv_heads, out));
     try std.testing.expectError(error.InvalidAttentionShape, causalGrouped256(a, null, q[1..], k, v, n, heads, kv_heads, out));
+}
+
+test "BF16 causal grouped attention gives a row the same bits whichever chunk computes it" {
+    if (comptime !compiled) return error.SkipZigTest;
+    if (!supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const heads = 8;
+    const kv_heads = 2;
+    const dim = 256;
+    const n = 75;
+    const row_width = heads * dim;
+    var rng = std.Random.DefaultPrng.init(0xb16);
+    const q = try a.alloc(f32, n * row_width);
+    defer a.free(q);
+    const k = try a.alloc(f32, n * kv_heads * dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    for ([_][]f32{ q, k, v }) |input| for (input) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    const whole = try a.alloc(f32, q.len);
+    defer a.free(whole);
+    try causalGrouped256(a, std.testing.io, q, k, v, n, heads, kv_heads, whole);
+    const chunked = try a.alloc(f32, q.len);
+    defer a.free(chunked);
+    // Cuts off the tile grid, two-row chunks and a lone last tile included.
+    const splits = [_][]const usize{ &.{ 2, 7, 9, 57 }, &.{ 24, 2, 49 }, &.{ 64, 11 }, &.{ 3, 5, 8, 16, 41, 2 } };
+    for (splits) |sizes| {
+        @memset(chunked, std.math.nan(f32));
+        var start: usize = 0;
+        for (sizes, 0..) |rows, index| {
+            const end = start + rows;
+            const io: ?std.Io = if (index % 2 == 0) std.testing.io else null;
+            try causalGrouped256Rows(a, io, q[start * row_width .. end * row_width], k[0 .. end * kv_heads * dim], v[0 .. end * kv_heads * dim], start, rows, heads, kv_heads, chunked[start * row_width .. end * row_width]);
+            start = end;
+        }
+        try std.testing.expectEqual(@as(usize, n), start);
+        try std.testing.expectEqualSlices(f32, whole, chunked);
+    }
+    try std.testing.expectError(error.InvalidAttentionShape, causalGrouped256Rows(a, null, q[0..row_width], k, v, 3, 1, heads, kv_heads, chunked[0..row_width]));
 }

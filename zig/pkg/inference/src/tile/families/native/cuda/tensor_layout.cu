@@ -626,12 +626,3 @@ extern "C" __global__ void antfly_pack_batched_bf16_matrices(
     }
     antfly_source_pack_bf16(input_packed, input, rows, width, input_bf16, flags, low, high);
 }
-// native-program:entry antfly_gather_weighted_pairs8_bf16_f32
-extern "C" __global__ void antfly_gather_weighted_pairs8_bf16_f32(
-    float* output, const float* grouped, const uint2* routes,
-    unsigned count, unsigned width) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const unsigned row = i / width, column = i - row * width;
-{{sum_weighted_rank_pairs8}}
-}

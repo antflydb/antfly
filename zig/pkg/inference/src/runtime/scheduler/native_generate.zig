@@ -104,6 +104,15 @@ pub const PrefillChunkPlan = struct {
                     remaining -= rows;
                 }
                 std.debug.assert(remaining == 0);
+                // A one-row last chunk would attend as a decode step does,
+                // not as a prompt chunk; its row takes one from the chunk
+                // before it, so every prompt row attends as a prompt row
+                // whatever the chunking (plan-execution.md, "Native CPU
+                // kernels, round 8").
+                if (chunks.len > 1 and chunks[chunks.len - 1].rows == 1 and chunks[chunks.len - 2].rows > 2) {
+                    chunks[chunks.len - 2].rows -= 1;
+                    chunks[chunks.len - 1].rows += 1;
+                }
             },
             .balanced_candidate => {
                 const base_rows = prompt_tokens / chunk_count;

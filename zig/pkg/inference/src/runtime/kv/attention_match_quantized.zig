@@ -18,6 +18,7 @@
 //! structured rotation and Gaussian Lloyd-Max codec, without a QJL correction.
 //! No public checkpoint or CUDA serving format is changed by this module.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const checkpoint = @import("attention_match_checkpoint.zig");
 const engine = @import("attention_match_engine.zig");
 const solver = @import("attention_match.zig");
@@ -473,14 +474,14 @@ fn allocationTest(allocator: std.mem.Allocator, format: Format, reject: bool) !v
 test "attention_match quantized codecs preserve metadata and exact rows with allocation rollback" {
     inline for (.{ Format.polar4, Format.turbo3, Format.rotated4 }) |format| {
         try allocationTest(std.testing.allocator, format, false);
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationTest, .{ format, false });
+        try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationTest, .{ format, false });
     }
 }
 
 test "attention_match quantized rejection retains the FP16 fit and never hides allocation failure" {
     inline for (.{ Format.polar4, Format.turbo3 }) |format| {
         try allocationTest(std.testing.allocator, format, true);
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationTest, .{ format, true });
+        try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationTest, .{ format, true });
     }
 }
 
@@ -674,5 +675,5 @@ fn sharedConsumerTest(allocator: std.mem.Allocator) !void {
 
 test "attention_match quantized end-to-end preparation validates every shared donor consumer and unwinds allocation failures" {
     try sharedConsumerTest(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, sharedConsumerTest, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sharedConsumerTest, .{});
 }

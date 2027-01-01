@@ -228,6 +228,7 @@ pub fn validate() !void {
 }
 
 test "Qwen3-Embedding artifact catalog is immutable and internally consistent" {
+    try built_architectures.skipUnless(.gpt);
     try validate();
     try std.testing.expectEqual(@as(usize, 3), bundles.len);
 
@@ -263,3 +264,5 @@ test "Qwen3-Embedding artifact catalog is immutable and internally consistent" {
     try std.testing.expectEqualStrings("profiled", profile.get("task_contract").?.string);
     try std.testing.expectEqualStrings("", profile.get("document").?.object.get("prefix").?.string);
 }
+
+const built_architectures = @import("../architectures/built.zig");

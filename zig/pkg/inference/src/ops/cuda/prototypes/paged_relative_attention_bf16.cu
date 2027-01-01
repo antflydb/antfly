@@ -13,6 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <math.h>
@@ -64,8 +70,12 @@ __device__ Chunk chunk_range(const PagedRelativeAttentionParams& p, unsigned spl
     const unsigned prefix = position + 1;
     const unsigned local_first = antfly_relative_gqa_begin(prefix, p.window);
     const unsigned first = p.replay_position ? local_first : max(p.visible_start, local_first);
-    const unsigned splits = p.replay_position ? min(p.splits, (prefix - first - 1) / 128 + 1) : p.splits;
-    const unsigned tile = p.replay_position ? (prefix - first - 1) / splits + 1 : p.key_tile;
+    // A replay, or a launch with `key_tile` zero, splits each row's keys as
+    // that row's own one-row call does; otherwise every row shares the
+    // launch's tile.
+    const bool per_row = p.replay_position || p.key_tile == 0;
+    const unsigned splits = per_row ? min(p.splits, (prefix - first - 1) / 128 + 1) : p.splits;
+    const unsigned tile = per_row ? (prefix - first - 1) / splits + 1 : p.key_tile;
     const unsigned begin = split < splits ? first + split * tile : prefix;
     return {position, begin, min(prefix, begin + tile)};
 }
@@ -120,14 +130,11 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_chunks(
         dot = antfly_row_warp_sum(dot);
         const unsigned distance = chunk.position - key_pos;
         const float score = antfly_relative_gqa_score(__shfl_sync(0xffffffffu, dot, 0), p.score_scale, rel, p.relative_extent, distance);
-        const float updated_max = fmaxf(score, maximum);
-        const float prev = expf(maximum - updated_max);
-        const float next = expf(score - updated_max);
-        denom = __fmaf_rn(denom, prev, next);
+        const float2 step = antfly_online_softmax_step(score, maximum, denom);
+        const float prev = step.x, next = step.y;
         #pragma unroll
         for (unsigned i = 0; i < 4; ++i)
             value[i] = __fmaf_rn(next, __bfloat162float(row_v[i * 32u + lane]), value[i] * prev);
-        maximum = updated_max;
     }
     float* dst = p.partials + ((size_t)query_head * p.splits + split) * partial_width;
     store_partial(dst, lane, value, maximum, denom);
@@ -180,14 +187,11 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_global_rows4_chun
             const unsigned distance = position - key_pos;
             const float bias = distance < p.relative_extent
                 ? __bfloat162float(p.relative[query_head * p.relative_extent + distance]) : 0.0f;
-            const float score = __shfl_sync(0xffffffffu, dot, 0) * p.score_scale + bias;
-            const float updated_max = fmaxf(score, maximum[r]);
-            const float prev = expf(maximum[r] - updated_max);
-            const float next = expf(score - updated_max);
-            denom[r] = __fmaf_rn(denom[r], prev, next);
+            const float score = antfly_relative_bias_score(__shfl_sync(0xffffffffu, dot, 0), p.score_scale, bias);
+            const float2 step = antfly_online_softmax_step(score, maximum[r], denom[r]);
+            const float prev = step.x, next = step.y;
             #pragma unroll
             for (unsigned i = 0; i < 4; ++i) value[r][i] = __fmaf_rn(next, val[i], value[r][i] * prev);
-            maximum[r] = updated_max;
         }
     }
     #pragma unroll
@@ -254,7 +258,7 @@ __device__ void page16_relative_chunks(const PagedRelativeAttentionParams& p) {
                 const unsigned distance = position - key_pos;
                 const float bias = distance < p.relative_extent
                     ? __bfloat162float(p.relative[query_head * p.relative_extent + distance]) : 0.0f;
-                const float score = __shfl_sync(0xffffffffu, dot, 0) * p.score_scale + bias;
+                const float score = antfly_relative_bias_score(__shfl_sync(0xffffffffu, dot, 0), p.score_scale, bias);
                 const float updated = fmaxf(score, maximum[r]);
                 // The larger term has exponent zero. Use the same negative
                 // difference for the other term and retain NaN on inf - inf.
@@ -672,8 +676,8 @@ __device__ __forceinline__ void paged_relative_tile(
                 const size_t idx = query_head[r] * head_dim + d * 8 + pair;
                 const float gate0 = __bfloat162float(p.gate[idx]);
                 const float gate1 = __bfloat162float(p.gate[idx + 1]);
-                p.output[idx] = __float2bfloat16_rn((__fmaf_rn(mass, output[d][r * 2], 0.0f) / total) / (1.0f + expf(-gate0)));
-                p.output[idx + 1] = __float2bfloat16_rn((__fmaf_rn(mass, output[d][r * 2 + 1], 0.0f) / total) / (1.0f + expf(-gate1)));
+                p.output[idx] = antfly_gated_attention_output(__fmaf_rn(mass, output[d][r * 2], 0.0f), total, gate0);
+                p.output[idx + 1] = antfly_gated_attention_output(__fmaf_rn(mass, output[d][r * 2 + 1], 0.0f), total, gate1);
             }
             continue;
         }
@@ -738,8 +742,8 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_parallel_chunks(
     const unsigned warp = threadIdx.x / 32;
     const unsigned split = blockIdx.x;
     const unsigned query_head = blockIdx.y;
-    const unsigned kv_head = query_head / (p.q_heads / p.kv_heads);
-    const Chunk chunk = chunk_range(p, split, 0);
+    const unsigned kv_head = (query_head % p.q_heads) / (p.q_heads / p.kv_heads);
+    const Chunk chunk = chunk_range(p, split, query_head / p.q_heads);
     const unsigned count = chunk.begin < chunk.end ? chunk.end - chunk.begin : 0;
     float* dst = p.partials + ((size_t)query_head * p.splits + split) * partial_width;
     float value[4] = {};
@@ -787,14 +791,11 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_parallel_chunks(
     for (unsigned i = 0; i < count; ++i) {
         if (!valid[i]) continue;
         const float score = scores[i];
-        const float updated_max = fmaxf(score, maximum);
-        const float prev = expf(maximum - updated_max);
-        const float next = expf(score - updated_max);
-        denom = __fmaf_rn(denom, prev, next);
+        const float2 step = antfly_online_softmax_step(score, maximum, denom);
+        const float prev = step.x, next = step.y;
         #pragma unroll
         for (unsigned j = 0; j < 4; ++j)
             value[j] = __fmaf_rn(next, __bfloat162float(values[i][j * 32u + lane]), value[j] * prev);
-        maximum = updated_max;
     }
     store_partial(dst, lane, value, maximum, denom);
 }
@@ -903,10 +904,117 @@ __device__ __forceinline__ void page16_shared_decode(const PagedRelativeAttentio
     }
 }
 
+// Nine loader warps fill one K/V tile while the three head warps consume
+// the previous one, so the loads overlap the serial value pass. Scores,
+// prefix-maximum weights and the ascending-key value sums are the shared
+// decode's: the partials are bit-identical, and the tile size does not
+// enter the arithmetic.
+template<unsigned tile_keys, unsigned loaders>
+__device__ __forceinline__ void page16_pipelined_decode(const PagedRelativeAttentionParams& p) {
+    constexpr unsigned heads = 3;
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned split = blockIdx.y;
+    const unsigned kv_head = blockIdx.x;
+    const unsigned first_head = kv_head * heads;
+    const Chunk chunk = chunk_range(p, split, 0);
+    const unsigned first_page = p.replay_position && p.window != 0 ?
+        (chunk.position - min(chunk.position, p.window)) / 16 : p.first_page;
+    __shared__ float scores[2][heads][tile_keys];
+    __shared__ __nv_bfloat16 values[2][tile_keys][head_dim];
+    __shared__ bool valid[2][tile_keys];
+    __shared__ float2 weights[heads][tile_keys];
+    float q[heads][4];
+    if (warp >= heads) {
+        #pragma unroll
+        for (unsigned h = 0; h < heads; ++h) {
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                q[h][i] = __bfloat162float(p.query[(first_head + h) * head_dim + i * 32 + lane]);
+        }
+    }
+    float maximum = -INFINITY, denom = 0.0f, value[4] = {};
+    const unsigned span = chunk.end > chunk.begin ? chunk.end - chunk.begin : 0;
+    const unsigned tiles = (span + tile_keys - 1) / tile_keys;
+    const auto* keys = reinterpret_cast<const uint16_t*>(p.keys);
+    const auto* vals = reinterpret_cast<const uint16_t*>(p.values);
+    for (unsigned t = 0; t <= tiles; ++t) {
+        if (warp >= heads && t < tiles) {
+            const unsigned buffer = t & 1;
+            const unsigned begin = chunk.begin + t * tile_keys;
+            const unsigned count = min(tile_keys, chunk.end - begin);
+            for (unsigned i = warp - heads; i < count; i += loaders) {
+                const unsigned key_pos = begin + i;
+                const uint32_t page = cache_page16(p, key_pos, first_page);
+                const bool present = page != UINT32_MAX;
+                if (lane == 0) valid[buffer][i] = present;
+                if (!present) continue;
+                const size_t row = (size_t(page) << 4) + (key_pos & 15u);
+                const size_t base = (row * p.kv_heads + kv_head) * head_dim;
+                float dot[heads] = {};
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const unsigned component = j * 32 + lane;
+                    const float key = __bfloat162float(__ushort_as_bfloat16(__ldcs(keys + base + component)));
+                    values[buffer][i][component] = __ushort_as_bfloat16(__ldcs(vals + base + component));
+                    #pragma unroll
+                    for (unsigned h = 0; h < heads; ++h) dot[h] = __fmaf_rn(q[h][j], key, dot[h]);
+                }
+                #pragma unroll
+                for (unsigned h = 0; h < heads; ++h) {
+                    const float sum = antfly_row_warp_sum(dot[h]);
+                    if (lane == 0) {
+                        const unsigned distance = chunk.position - key_pos;
+                        const float bias = distance < p.relative_extent ?
+                            __bfloat162float(p.relative[(first_head + h) * p.relative_extent + distance]) : 0.0f;
+                        scores[buffer][h][i] = sum * p.score_scale + bias;
+                    }
+                }
+            }
+        }
+        if (warp < heads && t > 0) {
+            const unsigned buffer = (t - 1) & 1;
+            const unsigned begin = chunk.begin + (t - 1) * tile_keys;
+            const unsigned count = min(tile_keys, chunk.end - begin);
+            constexpr unsigned full_warp = 0xffffffffu;
+            for (unsigned block = 0; block < count; block += 32u) {
+                const unsigned key = block + lane;
+                const bool present = key < count && valid[buffer][key];
+                const float score = present ? scores[buffer][warp][key] : -INFINITY;
+                float prefix = fmaxf(score, maximum);
+                #pragma unroll
+                for (unsigned distance = 1; distance < 32; distance *= 2) {
+                    const float prior = __shfl_up_sync(full_warp, prefix, distance);
+                    if (lane >= distance) prefix = fmaxf(prefix, prior);
+                }
+                const float prior = __shfl_up_sync(full_warp, prefix, 1);
+                const float before = lane == 0 ? maximum : prior;
+                if (present) weights[warp][key] = make_float2(expf(before - prefix), expf(score - prefix));
+                maximum = __shfl_sync(full_warp, prefix, 31);
+            }
+            __syncwarp();
+            #pragma unroll 4
+            for (unsigned i = 0; i < count; ++i) {
+                if (!valid[buffer][i]) continue;
+                const float2 w = weights[warp][i];
+                denom = __fmaf_rn(denom, w.x, w.y);
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j)
+                    value[j] = __fmaf_rn(w.y, __bfloat162float(values[buffer][i][j * 32 + lane]), value[j] * w.x);
+            }
+        }
+        __syncthreads();
+    }
+    if (warp < heads) {
+        float* dst = p.partials + (size_t(first_head + warp) * p.splits + split) * partial_width;
+        store_partial(dst, lane, value, maximum, denom);
+    }
+}
+
 extern "C" __global__ void antfly_paged_relative_gqa3_d128_bf16_page16_global_decode_chunks(
     const __grid_constant__ PagedRelativeAttentionParams p
 ) {
-    page16_shared_decode<48, 12, true, true>(p);
+    page16_pipelined_decode<48, 9>(p);
 }
 
 extern "C" __global__ void antfly_paged_relative_gqa3_d128_bf16_page16_sliding_decode_chunks(
@@ -940,7 +1048,7 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_reduce_sink_gate(
     for (unsigned i = 0; i < 4; ++i) {
         const size_t idx = base + i * 32u;
         const float gate = __bfloat162float(p.gate[idx]);
-        p.output[idx] = __float2bfloat16_rn((numerator[i] / denom) / (1.0f + expf(-gate)));
+        p.output[idx] = antfly_gated_attention_output(numerator[i], denom, gate);
     }
 }
 

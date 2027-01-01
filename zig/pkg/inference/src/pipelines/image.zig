@@ -19,6 +19,7 @@
 // decoded pixels through the shared resize/normalize/CHW preprocessing path.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const linalg = @import("inference_linalg");
 const antfly_image = @import("antfly_image");
 const shared = antfly_image.processing;
@@ -38,6 +39,17 @@ pub const supportsMimeEssence = antfly_image.supportsInferenceMimeEssence;
 
 pub fn mimeEssenceForEncoded(bytes: []const u8) ?[]const u8 {
     return antfly_image.inferenceMimeEssenceForFormat(antfly_image.detectFormat(bytes));
+}
+
+/// Compare a declared MIME essence with the format identified by the codec.
+pub fn validateEncodedMimeEssence(declared: []const u8, bytes: []const u8) !void {
+    try validateMimeEssence(declared, mimeEssenceForEncoded(bytes) orelse return error.InvalidInferenceMedia);
+}
+
+pub fn validateMimeEssence(declared: []const u8, physical: []const u8) !void {
+    if (!std.mem.eql(u8, declared, physical) and
+        !(std.mem.eql(u8, declared, "image/jpg") and std.mem.eql(u8, physical, "image/jpeg")))
+        return error.InvalidInferenceMedia;
 }
 
 /// Decoded image in HWC u8 format.
@@ -119,12 +131,15 @@ fn validateEncodedImageDimensions(image_bytes: []const u8) !void {
 }
 
 fn decodePng(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {
-    const decoded = antfly_image.png.decodeRgba(allocator, image_bytes) catch |err| switch (err) {
+    // RGB straight from the scanlines: a 31 Mpx RGB page skips a 125 MB
+    // RGBA image and its conversion.
+    const decoded = antfly_image.png.decodeRgb(allocator, image_bytes) catch |err| switch (err) {
         error.PngDecodeFailed, error.UnsupportedPngFormat => return error.ImageDecodeFailed,
         else => return err,
     };
-    errdefer allocator.free(decoded.rgba);
-    return try imageFromRgba(allocator, decoded.rgba, decoded.width, decoded.height);
+    errdefer allocator.free(decoded.rgb);
+    try validateImageDimensions(decoded.width, decoded.height);
+    return .{ .data = decoded.rgb, .width = decoded.width, .height = decoded.height, .channels = 3 };
 }
 
 fn decodeJpeg(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {
@@ -1335,6 +1350,10 @@ pub fn resizePillowRgb8(allocator: std.mem.Allocator, img: Image, width: usize, 
 
 pub fn resizePillowRgb8Rows(allocator: std.mem.Allocator, img: Image, width: usize, height: usize, sink: anytype) !void {
     return shared.resizePillowRgb8Rows(allocator, toSharedImage(img), width, height, sink);
+}
+
+pub fn resizePillowRgb8RowsBanded(allocator: std.mem.Allocator, img: Image, width: usize, height: usize, sink: anytype, max_bands: usize) !void {
+    return shared.resizePillowRgb8RowsBanded(allocator, toSharedImage(img), width, height, sink, max_bands);
 }
 
 pub const normalizationTable = shared.normalizationTable;
@@ -2770,7 +2789,7 @@ test "embeddinggemma2 raster rectangular bicubic matches decoded RGB and release
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "preprocessing bounded decoded RGB resize matches existing resamplers and caps scratch" {

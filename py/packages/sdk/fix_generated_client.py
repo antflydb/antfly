@@ -52,6 +52,12 @@ NDJSON_RESPONSE = "response_200 = cast(str, response.content)"
 # New optional fields must not shift the existing positional parameters of
 # these public models when the generator follows the schema's field order.
 KEYWORD_ONLY_FIELDS = {
+    "inference_generate_request": ("memory_module",),
+    "inference_generate_response": ("citations", "memory_diagnostics"),
+    "inference_models_response": ("memory_modules",),
+    "generation_step_config": ("memory_module",),
+    "research_retrieval_step_config": ("memory_module",),
+    "retrieval_agent_result": ("memory_citations",),
     "inference_read_request": ("task", "detector"),
     "document_extraction_ocr_config": (
         "caption_format",
@@ -330,6 +336,28 @@ def fix_generated_client(root: Path) -> None:
             )
             if count != 1:
                 raise RuntimeError(f"unexpected generated field in {model}: {name}")
+        if model == "inference_generate_request":
+            # Ordinary decoding defaults would request sampling options and
+            # exceed the module's output limit. Preserve explicit arguments.
+            source = "from attrs import Factory as _attrs_factory\n" + source
+            for option in (
+                "top_logprobs",
+                "max_tokens",
+                "top_p",
+                "top_k",
+                "min_p",
+                "frequency_penalty",
+                "presence_penalty",
+                "repetition_penalty",
+            ):
+                source, count = re.subn(
+                    rf"(?m)^(    {option}: [^\n]+) = ([0-9.]+)$",
+                    r"\1 = _attrs_field(default=_attrs_factory("
+                    r"lambda self: \2 if self.memory_module is UNSET else UNSET, takes_self=True))",
+                    source,
+                )
+                if count != 1:
+                    raise RuntimeError(f"unexpected generation default for {option}")
         updates[path] = source
 
     for path, source in updates.items():

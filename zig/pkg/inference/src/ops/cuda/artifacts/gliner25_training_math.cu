@@ -94,7 +94,7 @@ POSSIBILITY OF SUCH DAMAGE.
 // Build with scripts/regen-cuda-training-math.py, not the CUDA 13.2 bundle.
 // NVRTC supplies CUDA builtins; no runtime or PyTorch headers are required.
 // Reference: aten/src/ATen/native/cuda/ActivationGeluKernel.cu (v2.9.1).
-extern "C" __global__ void termite_gliner25_gelu_f32_cuda128(
+extern "C" __global__ void termite_gliner25_gelu_f32_v2(
     float* output, const float* input, const float* upstream,
     unsigned count, unsigned backward) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -113,7 +113,7 @@ extern "C" __global__ void termite_gliner25_gelu_f32_cuda128(
 
 // Reference: aten/src/ATen/native/cuda/ActivationSiluKernel.cu (v2.9.1).
 // Direct division and the fused derivative are intentional arithmetic choices.
-extern "C" __global__ void termite_gliner25_silu_f32_cuda128(
+extern "C" __global__ void termite_gliner25_silu_f32_v2(
     float* output, const float* input, const float* upstream,
     unsigned count, unsigned backward) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -130,7 +130,7 @@ extern "C" __global__ void termite_gliner25_silu_f32_cuda128(
 // PyTorch v2.9.1 UnarySpecialOpsKernel.cu and BinaryMiscBackwardOpsKernels.cu.
 // Saving the rounded output is essential at saturation. Explicit rounding
 // preserves the reference's (upstream * (1 - output)) * output order.
-extern "C" __global__ void termite_gliner25_sigmoid_f32_cuda128(
+extern "C" __global__ void termite_gliner25_sigmoid_f32_v2(
     float* output, const float* input, const float* upstream,
     unsigned count, unsigned backward) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;

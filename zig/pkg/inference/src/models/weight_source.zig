@@ -19,13 +19,14 @@
 // model architectures use to load their weights.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Tensor = @import("../backends/tensor.zig").Tensor;
 const DType = @import("../backends/tensor.zig").DType;
 const gguf_tensor_types = @import("../gguf/tensor_types.zig");
 const safetensors = @import("safetensors.zig");
 const c_file = @import("../util/c_file.zig");
 
-var panel_epoch: std.atomic.Value(u64) = .init(1);
+var panel_epoch: platform.atomic.Value(u64) = .init(1);
 fn nextPanelEpoch() u64 {
     var before = panel_epoch.load(.monotonic);
     while (true) {
@@ -208,6 +209,12 @@ pub const QuantizedStorage = struct {
         panel16,
         /// Q3_K compact K16 panel for the no-DMN CPU kernel.
         panel4_k16_no_min,
+        /// ARM Q4_0, Q4_K, Q5_K and Q6_K layer matrices repacked at load into
+        /// column pairs with their quant bytes interleaved in eight-byte
+        /// chunks (native `PairInterleaved`): the GGUF blocks' bytes in the
+        /// SMMLA operand order. It replaces the mapped blocks, whose pages
+        /// are released once copied.
+        pair_interleaved,
     };
 
     pub const PreparedQuantBuffer = struct {
@@ -284,13 +291,18 @@ pub const QuantizedStorage = struct {
     /// and has the same lifetime as the tensor store.
     raw_mmap_source_bytes: ?[]const u8 = null,
     raw_mmap_region: ?c_file.MmapRegion = null,
+    /// Descriptor of the file `raw_mmap_source_bytes` maps from offset 0,
+    /// borrowed from the same store. A layout that replaces the GGUF blocks
+    /// reads them with plain file reads, so the mapping is never faulted in
+    /// and the process holds one copy.
+    raw_file_fd: ?std.posix.fd_t = null,
     prepared: PreparedQuantCache = .{},
     prepared_group_cache: ?PreparedGroupCache = null,
     /// Cache publication/retention only; never held while a numerical program
     /// executes. Optional replacement declines while an old reader is active,
     /// preserving exact model-cache charging until the bytes actually retire.
     prepared_group_mutex: std.atomic.Mutex = .unlocked,
-    panel16_epoch: std.atomic.Value(u64) = .init(0),
+    panel16_epoch: platform.atomic.Value(u64) = .init(0),
     allocator: std.mem.Allocator,
 
     pub fn retainPreparedGroup(self: *const QuantizedStorage) ?PreparedGroupCache {
@@ -477,6 +489,30 @@ pub const LoadedWeight = struct {
         self.tensor.deinit();
     }
 };
+
+/// Canonical GGUF (llama.cpp's conversion) stores a gated delta layer's decay
+/// as `ssm_a = -exp(A_log)`; the recurrent kernels read `A_log`. Converts a
+/// loaded `ssm_a` vector in place, taking ownership of mapped data.
+pub fn ggufSsmAToALog(allocator: std.mem.Allocator, weight: *LoadedWeight, heads: usize) !void {
+    if (weight.tensor.dtype != .f32 or weight.tensor.shape.len != 1 or weight.tensor.shape[0] != (std.math.cast(i64, heads) orelse return error.InvalidTensorShape)) return error.InvalidTensorShape;
+    if (!weight.tensor.owns_data) {
+        const owned = try allocator.alignedAlloc(u8, .of(f32), weight.tensor.data.len);
+        @memcpy(owned, weight.tensor.data);
+        weight.tensor.data = owned;
+        weight.tensor.data_alignment = .of(f32);
+        weight.tensor.owns_data = true;
+        weight.tensor.mmap_source_bytes = null;
+    }
+    for (weight.tensor.asFloat32Mut()) |*value| {
+        if (!std.math.isFinite(value.*) or value.* >= 0) return error.InvalidTensorShape;
+        value.* = @log(-value.*);
+    }
+}
+
+/// A Qwen 3.5 GGUF tensor that `ggufSsmAToALog` converts on load.
+pub fn isQwen35GgufSsmA(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "blk.") and std.mem.endsWith(u8, name, ".ssm_a");
+}
 
 /// Uniform interface for loading model weights regardless of storage format.
 pub const WeightSource = struct {
@@ -698,7 +734,7 @@ test "dense weight conversion releases every partial allocation" {
             try std.testing.expectEqualSlices(f32, &.{ 1, -2, 3, -4 }, result.asFloat32());
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Check.run, .{&tensor});
+    try platform.allocator.checkAllAllocationFailures(a, Check.run, .{&tensor});
     var already_f32 = try Tensor.initFloat32(a, "unsupported", &.{1}, &.{7});
     defer already_f32.deinit();
     try std.testing.expectError(error.UnsupportedConversion, convertToF32(a, &already_f32));
@@ -901,7 +937,7 @@ fn checkConversionAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "dense conversion allocation failures release payload and shape" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkConversionAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkConversionAllocationFailures, .{});
 }
 
 test "dense conversion rejects malformed shapes and unsupported dtypes without leaking" {
@@ -917,7 +953,7 @@ test "dense conversion rejects malformed shapes and unsupported dtypes without l
     try std.testing.expectError(error.UnsupportedConversion, convertToF32(std.testing.allocator, &tensor));
 }
 
-test "GLiDE CUDA F32 checkpoint views handle unaligned and malformed payloads" {
+test "Decider CUDA F32 checkpoint views handle unaligned and malformed payloads" {
     const a = std.testing.allocator;
     var source = try Tensor.initFloat32(a, "weight", &.{2}, &.{ 1, -2 });
     defer source.deinit();
