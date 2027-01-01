@@ -201,6 +201,14 @@ def test_release_requires_pinned_envelopes_and_borrowed_sql_owners():
             "managed directory key enrollment reopens after crash and rotates only the envelope",
         ),
         (
+            "antfly-sql-command-producer-test",
+            "SQL command producer native population read cancellation retains the parent command through cold and lost replies",
+        ),
+        (
+            "antfly-sql-command-producer-test",
+            "SQL command producer native cleanup preserves one bounded live budget and an expired fallback",
+        ),
+        (
             "antfly-api-ranked-cohort-test",
             "protected owner-local statement pins survive SQL forks and release on failed admission",
         ),

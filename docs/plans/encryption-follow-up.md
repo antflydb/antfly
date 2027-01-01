@@ -694,6 +694,51 @@ finish a pending index publication. The relational fixture checks the
 crash image, reopens and drains that voter, then proves the surviving
 quorum can still read the rows before planning rewrap.
 
+### January 1 UTC ownership and local recovery
+
+On CLI `89e7e108f48d` and library `eb0d6c2d2e24` the following runs
+used disposable encrypted APFS images or loopback networking. The
+elapsed times describe correctness checks on a shared host.
+
+| Workload | Result | SHA-256 prefix |
+| --- | --- | --- |
+| Raft document and relational migrations | Both passed in 803.49 s | `97cb85286094` |
+| QuePaxa document and relational migrations | Relational passed. Document failed on connection reuse after rollback | Log `a656cef39b17` |
+| Indexed archive, secondary rotation and independent retained and live volumes | Three contract checks and all three remount tests passed in 734.65 s | Log `967dc5468e61` |
+| Raft and QuePaxa data account rotation | Both passed in 67.26 s | `06ede1dd008a` |
+| Raft mixed split, cold restart and rejoin | Passed in 131.25 s | `7250c18c4b52` |
+| Cluster relay | Passed in 87.27 s | `170601290f86` |
+| QuePaxa restore with worker replacement, quorum loss and separate three- and five-voter rosters | All four passed in 126.16 s | `e02060019a54` |
+
+The QuePaxa document reader saw the original rows during handoff and
+the replacement saw the new rows. The next SELECT on the original
+connection returned SQLSTATE `40003` after ROLLBACK. Preserve that
+failure and never replay an unconfirmed command. The change in
+`387fec00b8` keeps the execution lock from read retirement until the
+connection detaches. The coordinator checks the registry and transaction
+before reusing the lock. `edf5ec36fb` bounds the wait for the mutation
+lock and durable write after a disconnect. Both changes need native and
+packaged verification.
+
+The first split run stopped at the new publication preflight. Its
+fixture still expected the later journal decoder to reject the file.
+The fixture now checks the exact staged path, the original index and
+both unfinished writes before reopening the native writer. All 78
+mixed-index fixture and replication coverage checks passed (log
+`727580a52b66`). The offline provider and lifecycle run passed 3,691
+tests and 345 subtests (log `aedc806c75e0`). Its three skipped volume
+cases ran separately on real disposable mounts above.
+
+After registering the portable-copy helper and the disposable rewrap
+writes, all 9,425 checks in the architecture and recovery run passed in
+615.72 s (log `68e1e3dda825`). This run began before the two SQL cleanup
+requirements were added to the release contract. With those
+requirements in place, all 2,370 offline release and
+transport tests passed (log `6d6f9665ee38`). The additional CI selection
+passed all 294 fixture cases with process creation and network activity
+blocked. The CI step selects these tests independently of the live
+drills.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -718,7 +763,9 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-266 engine regressions and ten packaged drills. The statement tests
+268 engine regressions and ten packaged drills. These include native
+read retirement under the original execution lease and the bounded
+connection edit after a disconnect. The statement tests
 cover both a single transient miss and a stalled prefix that requires a
 new admission. A denial on that admission must release all earlier pins.
 The ladder records the installed CLI's SHA-256 on the last line of

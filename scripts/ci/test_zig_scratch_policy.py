@@ -6291,13 +6291,17 @@ class HybridProofPolicy(unittest.TestCase):
                 )
 
 
-def function_flow(source, name):
-    """Read a named Zig function through its closing brace, ignoring comments."""
-    start = source.index(f"fn {name}(")
+def declaration_flow(source, signature):
+    """Read one formatted Zig function or test, including nested declarations."""
+    start = source.index(signature)
     # Limit lexing for the large storage and HTTP modules.
     indent = source[source.rfind("\n", 0, start) + 1 : start].removesuffix("pub ")
     end = source.index("\n" + indent + "}", start) + len(indent) + 2
     return "".join(token.value for token in tokens(source[start:end]))
+
+
+def function_flow(source, name):
+    return declaration_flow(source, f"fn {name}(")
 
 
 class EncryptionQualificationPolicy(unittest.TestCase):
@@ -6325,9 +6329,24 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         )
         release = function_flow(source, "retireReadLocks")
         self.assertIn("Adapter.admissionFor(self.session.owner,id)", release)
-        self.assertIn("self.coordinator.context,guard)", release)
+        # One execution lease must survive the private native decision and
+        # the durable connection detach. Reacquisition can race maintenance.
+        acquire = release.index("tryself.coordinator.acquireRollbackExecution(id)")
+        borrow = release.index("self.coordinator.borrowed_execution=&lease;")
+        seal_read = release.index("&lease,self.coordinator.context,guard)")
+        detach = release.index("tryself.finishRetiredRead(id,previous_outcome);")
+        self.assertLess(acquire, borrow)
+        self.assertLess(borrow, seal_read)
+        self.assertLess(seal_read, detach)
+        self.assertIn("deferlease.release();", release[acquire:borrow])
+        self.assertIn(
+            "deferself.coordinator.borrowed_execution=null;", release[borrow:seal_read]
+        )
+        self.assertEqual(release.count("lease.release()"), 1)
         coordinator = (root / "session/prepared_coordinator.zig").read_text()
         retire = function_flow(coordinator, "retireReadLocks")
+        self.assertIn("lease.matches(&server.txn_sessions,id)", retire)
+        self.assertNotIn("tryAcquireCommitExecution(", retire)
         self.assertIn("tryexecution.Adapter.hasOnlyReadLocks(", retire)
         self.assertIn(
             "completeScoped(server,user,context,id,&.{},.retire_read,guard)", retire
@@ -6849,24 +6868,24 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         owner = (src / "storage/kernel_owner_test.zig").read_text()
         standby = (src / "api/standby_reader_test.zig").read_text()
         fixture = (src / "storage/retained_grant_fixture.zig").read_text()
+
         # Process tests can observe rows and policy failures, but only the
         # retained owner can prove the original key generation stayed pinned.
         for backend, heading, helper, prefix in (
             (
                 "raft",
-                "opaque protected Raft snapshot authenticates",
+                "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient",
                 "checkRaftEnrollment",
                 "",
             ),
             (
                 "quepaxa",
-                "opaque protected QuePaxa encrypted readers survive",
+                "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment",
                 "checkQuePaxaEnrollment",
                 "true,",
             ),
         ):
-            body = owner.split(f'test "{heading}', 1)[1].split("\n}", 1)[0]
-            calls = "".join(token.value for token in tokens(body[body.index("{") :]))
+            calls = declaration_flow(owner, f'test "{heading}"')
             for mode in ("document", "relational"):
                 self.assertIn(f"try{helper}({prefix}.{mode});", calls)
             flow = function_flow(owner, helper)
@@ -6888,6 +6907,22 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         self.assertIn("self.provider.readStats()", stats)
         self.assertIn("expectEqual(self.store_id,stats.store_id)", stats)
         self.assertIn("expectEqual(count,stats.retained_snapshots)", stats)
+        calls = declaration_flow(
+            (src / "api/table_reads.zig").read_text(),
+            'test "protected owner-local statement pins across storage.hot_standby replay and promotion"',
+        )
+        setup, run, checks = calls.partition(
+            'try@import("standby_reader_test.zig").run(&routed);'
+        )
+        self.assertIn(".prepare_for_read=tracker.iface()", setup)
+        self.assertTrue(
+            run, "standby reader fixture is disconnected from its release test"
+        )
+        self.assertIn("trystd.testing.expect(tracker.begins>0);", checks)
+        self.assertIn("trystd.testing.expectEqual(0,tracker.active);", checks)
+        self.assertIn(
+            "trystd.testing.expectEqual(tracker.begins,tracker.ends);", checks
+        )
         for mode in ("document", "relational"):
             self.assertIn(f"tryrunMode(route,.{mode});", function_flow(standby, "run"))
         promotion = function_flow(standby, "runMode")
@@ -18392,12 +18427,13 @@ class DatabaseFilePolicy(unittest.TestCase):
             for method in methods
         )
         actual = Counter(storage_io_sites(ROOT))
-        self.assertEqual(
-            actual,
-            expected,
-            "Review inheritance of storage, staging and key dependencies. "
-            f"New I/O {actual - expected}. Removed {expected - actual}",
-        )
+        # A diff of both complete inventories can hide the changed sites
+        # when CI truncates the failure. Preserve the count at each site.
+        if actual != expected:
+            self.fail(
+                "Review inheritance of storage, staging and key dependencies. "
+                f"New I/O {actual - expected}. Removed {expected - actual}"
+            )
 
     def test_leann_statement_pin_preserves_generation_and_protection(self):
         graph = (ROOT / "antfly-embedded/src/storage/leann_store.zig").read_text()

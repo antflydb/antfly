@@ -111,6 +111,8 @@ STORAGE_TESTS = (
     "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",
     "managed directory key enrollment reopens after crash and rotates only the envelope",
     "protected owner-local statement pins survive SQL forks and release on failed admission",
+    "SQL command producer native population read cancellation retains the parent command through cold and lost replies",
+    "SQL command producer native cleanup preserves one bounded live budget and an expired fallback",
     "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry",
     "data runtime managed source worker issues its configured grant and retires after replica removal",
     "data runtime native reset generation two births a real owner under the current recovering Boot",
