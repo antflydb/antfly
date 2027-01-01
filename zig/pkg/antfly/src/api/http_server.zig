@@ -25297,12 +25297,14 @@ pub const ApiHttpServer = struct {
         const ca = catalog_arena.allocator();
         var catalog_names = RestoreCatalogNames{ .source = self.source, .arena = ca };
         trace.enter(.table_selection);
-        const table_names: [][]u8 = if (req.table_names) |values| blk: {
+        // Explicit selections borrow request or catalog-arena storage until
+        // the final synchronous export and any heartbeat have finished.
+        const table_names: []const []const u8 = if (req.table_names) |values| blk: {
             // Single-table backup has already bound its authorized route to
             // an immutable physical identity. Never resolve that identity as
             // a new public name (including literal names beginning "table:").
             if (req.single_table_manifest_id != null)
-                break :blk cloneTableNamesAlloc(op_alloc, values) catch |err| return trace.internal(err);
+                break :blk values;
             const physical_names = ca.alloc([]const u8, values.len) catch |err| return trace.internal(err);
             var identity: ?AuthenticatedIdentity = null;
             for (values, physical_names) |logical, *physical| {
@@ -25311,9 +25313,8 @@ pub const ApiHttpServer = struct {
                     else => return trace.internal(err),
                 };
             }
-            break :blk cloneTableNamesAlloc(op_alloc, physical_names) catch |err| return trace.internal(err);
-        } else tableNamesFromAdminSnapshotAlloc(op_alloc, &authoritative_snapshot) catch |err| return trace.internal(err);
-        defer freeOwnedTableNames(op_alloc, table_names);
+            break :blk physical_names;
+        } else tableNamesFromAdminSnapshotAlloc(ca, &authoritative_snapshot) catch |err| return trace.internal(err);
         // Session-owned relations are never database-backup objects. Check
         // explicit selections before creating markers, fences or artifacts.
         @import("sql/execution/relation_backup.zig").requireSelection(authoritative_snapshot.tables, table_names) catch |err| return trace.internal(err);
@@ -25354,25 +25355,24 @@ pub const ApiHttpServer = struct {
             entry.requireServing(stamp.value.generation, stamp.value.catalog_epoch) catch return error.TenantPolicyBackupConflict;
             policy_pins.put(op_alloc, record.table_id, .{ .generation = stamp.value.generation, .catalog_epoch = stamp.value.catalog_epoch }) catch return error.InternalFailure;
         };
-        const statuses = op_alloc.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
+        // Keep the common single-table operation inline. The journal IDs
+        // and catalog targets stay live until the manifest copies them.
+        var one: struct {
+            status: [1]backups_api.ClusterTableBackupStatus,
+            entry: [1]backups_api.ClusterTableBackupEntry,
+            attempt: [1]backups_api.ClusterBackupAttemptTable,
+        } = undefined;
+        const single = table_names.len == 1;
+        const statuses = if (single) one.status[0..] else ca.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
             return trace.internal(err);
         var status_name_count: usize = 0;
-        defer {
-            for (statuses[0..status_name_count]) |status| op_alloc.free(status.name);
-            op_alloc.free(statuses);
-        }
-        // Borrow immutable journal IDs and catalog-arena targets until
-        // createClusterManifestWithExtensions makes its owned copy.
-        var single_entry: [1]backups_api.ClusterTableBackupEntry = undefined;
-        const entries = if (table_names.len == 1)
-            single_entry[0..]
-        else
-            op_alloc.alloc(backups_api.ClusterTableBackupEntry, table_names.len) catch |err| return trace.internal(err);
-        defer if (table_names.len != 1) op_alloc.free(entries);
+        defer for (statuses[0..status_name_count]) |status| op_alloc.free(status.name);
+        const entries = if (single) one.entry[0..] else ca.alloc(backups_api.ClusterTableBackupEntry, table_names.len) catch |err|
+            return trace.internal(err);
         trace.enter(.attempt_prepare);
         const attempt_id = self.backupGenerationIdAlloc() catch |err| return trace.internal(err);
         defer op_alloc.free(attempt_id);
-        const attempt_tables = op_alloc.alloc(backups_api.ClusterBackupAttemptTable, table_names.len) catch |err|
+        const attempt_tables = if (single) one.attempt[0..] else ca.alloc(backups_api.ClusterBackupAttemptTable, table_names.len) catch |err|
             return trace.internal(err);
         var initialized_attempt_tables: usize = 0;
         defer {
@@ -25380,7 +25380,6 @@ pub const ApiHttpServer = struct {
                 op_alloc.free(@constCast(table.table_backup_id));
                 op_alloc.free(@constCast(table.artifact_backup_id));
             }
-            op_alloc.free(attempt_tables);
         }
         for (table_names, 0..) |table_name, i| {
             const table_backup_id = if (req.single_table_manifest_id) |id| op_alloc.dupe(u8, id) catch |err| return trace.internal(err) else std.fmt.allocPrint(op_alloc, "{s}-t-{d}", .{

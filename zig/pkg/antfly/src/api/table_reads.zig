@@ -15892,8 +15892,10 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
     }
     const results = try alloc.alloc(db_mod.types.SearchResult, group_ids.len);
     defer alloc.free(results);
-    const identities = try alloc.alloc(?u64, group_ids.len);
-    defer alloc.free(identities);
+    // Capture each generation at the read boundary, directly into the
+    // final receipts. Transfer them only after every check has passed.
+    const identities = try alloc.alloc(db_mod.types.ShardIdentityReadGeneration, group_ids.len);
+    errdefer alloc.free(identities);
     var used: usize = 0;
     defer for (results[0..used]) |*result| result.deinit();
     const aggregate = req.aggregations_json.len != 0;
@@ -15913,7 +15915,8 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
         request: *const db_mod.types.SearchRequest,
         terms: []const Stats,
         results: []db_mod.types.SearchResult,
-        identities: []?u64,
+        identities: []db_mod.types.ShardIdentityReadGeneration,
+        missing_identity: bool = false,
         used: *usize,
         owners: *RankedOwners,
         units: bool,
@@ -15939,7 +15942,10 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
             defer if (work) |sample| sample.finish(ctx.statement_id.stats.?, ctx.group_ids[i], failed);
             errdefer failed = true;
             const pin = &entry.value;
-            ctx.identities[i] = pin.identity();
+            const generation: ?u64 = pin.identity();
+            if (generation) |value| {
+                ctx.identities[i] = .{ .group_id = ctx.group_ids[i], .generation = value };
+            } else ctx.missing_identity = true;
             const page = try pin.searchShard(ctx.alloc, ctx.terms);
             ctx.results[i] = page.result;
             ctx.used.* += 1;
@@ -16099,7 +16105,7 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
     if (results.len != 0 and merged.read_projection == null) {
         if (results[0].read_projection) |projection| merged.read_projection = try alloc.dupe(u8, projection);
     }
-    try attachDistributedIdentityGenerations(alloc, &merged, group_ids, identities);
+    if (shards.missing_identity) return error.InvalidQueryRequest;
     const reads = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, group_ids.len);
     for (reads, group_ids, results) |*observation, id, result| {
         observation.* = .{ .group_id = id, .read_revision = result.read_revision.?, .target_revision = result.target_revision.? };
@@ -16110,6 +16116,7 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
     out.shard_reads = reads;
     out.aggregation_execution = meta.aggregation_execution;
     out.aggregation_results = meta.aggregation_results;
+    merged.shard_identity_read_generations = identities;
     return merged;
 }
 
@@ -42182,6 +42189,11 @@ fn implementationTests() type {
                 defer result.deinit();
                 try validateStatementDelivery(a, &readers, req);
                 try std.testing.expectEqual(2, meta.shard_reads.len);
+                try std.testing.expectEqual(groups.len, result.shard_identity_read_generations.len);
+                for (result.shard_identity_read_generations, &readers, groups) |receipt, *reader, id| {
+                    try std.testing.expectEqual(id, receipt.group_id);
+                    try std.testing.expectEqual(reader.value.identity(), receipt.generation);
+                }
                 try std.testing.expectEqual(0, result.hits.len);
                 try std.testing.expect(result.total_hits_relation == .exact);
                 try std.testing.expectEqual(@as(u32, if (count_only) 24 else 23), result.total_hits);
