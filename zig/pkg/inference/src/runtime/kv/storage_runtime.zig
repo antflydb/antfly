@@ -190,14 +190,26 @@ pub fn knownSequenceTokens(prompt_tokens: usize, output_tokens: usize) usize {
     return prompt_tokens +| @min(output_tokens, @max(prompt_tokens / 8, 1024));
 }
 
+/// Tokens a sized-once full-history plane is rounded up to. A served request
+/// that follows another over the same prompt with a few more output tokens
+/// then fits the planes it left: with page-exact sizes, a 1-token request
+/// and then a 65-token one over 130,891 tokens made E2B allocate six new
+/// 128 MB planes before retiring the old ones (peak 1,520 to 2,252 MB).
+/// 1,024 tokens of global KV is 6 MB on E2B.
+pub const known_backing_bucket_tokens: usize = 1024;
+
 /// Page-aligned capacity of a full-history plane sized once for a sequence
 /// whose final token count is known. Two pages of slack hold the page a
-/// decode step maps ahead.
+/// decode step maps ahead; the result is rounded up to whole
+/// `known_backing_bucket_tokens` buckets (of whole pages).
 pub fn knownSequenceBackingTokens(known_tokens: usize, page_size_tokens: usize) ?usize {
     if (known_tokens == 0 or page_size_tokens == 0) return null;
     const pages = std.math.divCeil(usize, known_tokens, page_size_tokens) catch return null;
     const padded = std.math.add(usize, pages, 2) catch return null;
-    return std.math.mul(usize, padded, page_size_tokens) catch null;
+    const bucket_pages = @max(1, known_backing_bucket_tokens / page_size_tokens);
+    const buckets = std.math.divCeil(usize, padded, bucket_pages) catch return null;
+    const bucketed = std.math.mul(usize, buckets, bucket_pages) catch return null;
+    return std.math.mul(usize, bucketed, page_size_tokens) catch null;
 }
 
 /// Capacity a full-history plane ends at when it was sized once for the
@@ -211,11 +223,14 @@ pub fn sizedOnceKvTokenCapacity(prompt_tokens: usize, output_tokens: usize, page
 }
 
 test "a plane sized once ends at its reservation or at the growth steps past it" {
-    try std.testing.expectEqual(@as(usize, 262_144 + 32), try sizedOnceKvTokenCapacity(262_080, 64, 16));
-    try std.testing.expectEqual(@as(usize, 2_112 + 32), try sizedOnceKvTokenCapacity(2_000, 100, 16));
-    // 20 + 1,024 known tokens reserve 1,088; 32,768 more grow it by halves.
+    try std.testing.expectEqual(@as(usize, 263_168), try sizedOnceKvTokenCapacity(262_080, 64, 16));
+    try std.testing.expectEqual(@as(usize, 3_072), try sizedOnceKvTokenCapacity(2_000, 100, 16));
+    // 20 + 1,024 known tokens reserve 2,048; 32,768 more grow it by halves.
     const grown = try sizedOnceKvTokenCapacity(20, 32_768, 16);
-    try std.testing.expect(grown >= 32_788 and grown < 32_788 * 3 / 2 + 32);
+    try std.testing.expect(grown >= 32_788 and grown < 32_788 * 3 / 2 + 1024);
+    // A request after a shorter one over the same prompt fits its planes.
+    const first = knownSequenceBackingTokens(knownSequenceTokens(130_891, 1), 16).?;
+    try std.testing.expect(first >= knownSequenceTokens(130_891, 65) + 32);
     try std.testing.expectEqual(@as(?usize, null), knownSequenceBackingTokens(0, 16));
 }
 
