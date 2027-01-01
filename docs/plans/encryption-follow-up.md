@@ -543,6 +543,63 @@ in bundle `eb732e4a17d5`. Discovery matched 358 of 358 selections
 (`b31bf8095c33`). The combined transport suite collected the expected
 92 server and 19 embedded cases. Collection does not establish a live pass.
 
+### QuePaxa recovery and the latest main merge
+
+The [pre-merge replica run](../../zig/e2e/antfly/test_backup_restore.py)
+on CLI `e96cfb2468e1` passed 79 of 86 cases in 7,102.68 s (log
+`adebe7541fed`). The Raft source proof case and six QuePaxa cases
+failed. They covered mixed split, split before rejoin, sparse merge,
+split before grant checks, volume loss and setup for chained replacement.
+The isolated passes above do not replace a complete run.
+
+A stripped Debug build at `51ab2838cc` passed all 367 build steps and
+2,424 tests with seven skips (log `511693e8dea5`, CLI `35ecea8a23f9`).
+The standby diagnostic test passed. The [evidence verifier](../../scripts/recovery/zig_evidence.py)
+found only 11 of 12 targeted results. The default data-runtime filter
+omitted the new direct visibility test. [The correction](https://github.com/antflydb/antfly/commit/6488bb8161)
+selects the test in both the default suite and the release ladder.
+
+The draft integrated [#2356](https://github.com/antflydb/antfly/pull/2356)
+at `99c918ac3a` and [#2350](https://github.com/antflydb/antfly/pull/2350)
+at `57136cf256`. Recovery of an interrupted QuePaxa row now checks
+the applied result at the exact proposed slot. The release list requires
+both statement and ordinary receipt cases, writer cancellation and
+bounded route discovery. These four additions bring the gate to 367
+named results. This count is independent of Zig's build step count.
+
+The fixture bundle at `6488bb8161` matched all 661 source pins and
+eight public v0.3.12 inputs on the second Mac (bundle `3caa9f21ea0c`).
+Discovery matched 358 selected cases. The isolated fixture suite passed
+472 tests (log `f745a3a84008`). The stripped Go SDK probe `f936358b5ad7`
+built from the updated generated client passed 409 top-level tests.
+It skipped 12 tenant cases and one ingress case that require running
+fixtures (log `3f58d2e177ec`).
+
+[The new interruption case](https://github.com/antflydb/antfly/commit/c8b4adc6b4)
+stages an incomplete checkpoint pointer alongside serving and retired
+WALs. Removing the temporary pointer alone must leave recovery pending.
+[The updated architecture checks](https://github.com/antflydb/antfly/commit/6cb0bd3e3b)
+cover slot-bound barriers, the local and both remote capability checks,
+terminal missing credentials and the budget on routed artifact reads.
+The first run after the merges passed 3,073 cases and failed five checks
+which still referenced the previous entry points (log `043598fc8ff8`).
+The rerun passed all 3,078 checks in 290.41 s (log `00f61109c616`).
+
+The [generated error list](https://github.com/antflydb/antfly/commit/6aa820fed1)
+needed ten more names after the merges. With the pinned compiler, the
+name check, C header, TLS patch, control catalog, MCP schema and all ten
+schema tests passed (log `407700ecd24d`). The new fixture archive
+`5b67a472bcbf` matched 661 source files, eight public v0.3.12 inputs
+and all 358 expected cases on the second Mac.
+
+The three [clustered SQL cases](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed on the earlier CLI `35ecea8a23f9` in 910.48 s (APFS receipt
+`29073d38336c`). Both role configurations passed replacement. The
+prepared query grouped by a protected column and returned only counts.
+After revocation, both a matching and an empty selection required SQLSTATE
+`42501`. Public reads stayed available. The separate `hidden-group-grants`
+receipt covers the repeated decision after election.
+
 ### Component checks for CLI `39347131ab42`
 
 The stripped Debug [build](https://github.com/antflydb/antfly/commit/ed50866479)
