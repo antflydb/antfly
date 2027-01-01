@@ -12146,6 +12146,31 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
         request.dense_f16_bytes
     else
         @as(?[]const u8, null);
+    const dense_f16_round_source: ?[]const f32 = if (@hasField(@TypeOf(request), "dense_f16_round_source"))
+        request.dense_f16_round_source
+    else
+        @as(?[]const f32, null);
+    if (dense_f16_round_source) |source| {
+        const expected_elements = std.math.mul(usize, request.in_dim, request.out_dim) catch return false;
+        if (source.len != expected_elements) return false;
+        var rounding = F16Rounding{ .source = source };
+        if (antfly_metal_decode_runtime_prepare_linear_f16_filled(
+            runtime,
+            request.slot,
+            bias_base,
+            request.in_dim,
+            request.out_dim,
+            &rounding,
+            F16Rounding.fill,
+        ) != 0) return false;
+        stats.decoder_runtime_prepare_linear_calls += 1;
+        self.raw_linear_slots_prepared[request.slot] = true;
+        if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.linear, request.slot);
+        self.raw_linear_slot_kinds[request.slot] = .dense;
+        self.raw_linear_slot_in_dims[request.slot] = request.in_dim;
+        self.raw_linear_slot_out_dims[request.slot] = request.out_dim;
+        return true;
+    }
     if (dense_f16_bytes) |bytes| {
         const expected_elements = std.math.mul(usize, request.in_dim, request.out_dim) catch return false;
         const expected_bytes = std.math.mul(usize, expected_elements, @sizeOf(u16)) catch return false;
@@ -21906,6 +21931,49 @@ pub extern fn antfly_metal_decode_runtime_prepare_linear_owned_shared(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
+pub extern fn antfly_metal_decode_runtime_prepare_linear_f16_filled(runtime: ?*RawMetalDecodeRuntime, slot: usize, bias: [*c]const f32, in_dim: usize, out_dim: usize, context: ?*anyopaque, fill: *const fn (?*anyopaque, [*c]u16, usize) callconv(.c) c_int) c_int;
+
+/// Round an F32 matrix to F16 (to nearest, ties to even, as `@floatCast`)
+/// into a slot's buffer, a vector at a time.
+pub const F16Rounding = struct {
+    source: []const f32,
+
+    fn fill(context: ?*anyopaque, destination: [*c]u16, count: usize) callconv(.c) c_int {
+        const self: *F16Rounding = @ptrCast(@alignCast(context orelse return -1));
+        if (count != self.source.len) return -1;
+        roundF16(self.source, @as([*]f16, @ptrCast(destination))[0..count]);
+        return 0;
+    }
+};
+
+pub fn roundF16(source: []const f32, destination: []f16) void {
+    const lanes = 16;
+    var i: usize = 0;
+    while (i + lanes <= source.len) : (i += lanes) {
+        const wide: @Vector(lanes, f32) = source[i..][0..lanes].*;
+        destination[i..][0..lanes].* = @as(@Vector(lanes, f16), @floatCast(wide));
+    }
+    while (i < source.len) : (i += 1) destination[i] = @floatCast(source[i]);
+}
+
+test "vector F16 rounding matches the scalar cast bit for bit" {
+    var source: [1037]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (&source, 0..) |*value, index| value.* = switch (index % 5) {
+        0 => (prng.random().float(f32) - 0.5) * 131072.0,
+        1 => (prng.random().float(f32) - 0.5) * 1e-5,
+        2 => @bitCast(prng.random().int(u32) & 0x7f7fffff),
+        3 => 65520.0,
+        else => prng.random().floatNorm(f32),
+    };
+    var vector: [source.len]f16 = undefined;
+    roundF16(&source, &vector);
+    for (source, vector) |value, half| {
+        const scalar: f16 = @floatCast(value);
+        try std.testing.expectEqual(@as(u16, @bitCast(scalar)), @as(u16, @bitCast(half)));
+    }
+}
+
 pub extern fn antfly_metal_decode_runtime_prepare_linear_f16(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
@@ -50960,6 +51028,51 @@ test "metal float16 projection over speech encoder widths matches the host produ
             }
         }
     }
+}
+
+test "metal F16 slot rounded from F32 into its own buffer matches the slot copied from rounded bytes" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const rows: usize = 75;
+    const in_dim: usize = 1024;
+    const out_dim: usize = 4096;
+    const source = try allocator.alloc(f32, out_dim * in_dim);
+    defer allocator.free(source);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (source) |*value| value.* = prng.random().floatNorm(f32) * 0.05;
+    const rounded = try allocator.alloc(f16, source.len);
+    defer allocator.free(rounded);
+    for (source, rounded) |value, *half| half.* = @floatCast(value);
+    const bias = try allocator.alloc(f32, out_dim);
+    defer allocator.free(bias);
+    for (bias, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
+    const bytes = std.mem.sliceAsBytes(rounded);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_f16(runtime, 0, bytes.ptr, bytes.len, bias.ptr, in_dim, out_dim));
+    var rounding = F16Rounding{ .source = source };
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_f16_filled(runtime, 1, bias.ptr, in_dim, out_dim, &rounding, F16Rounding.fill));
+
+    const input_data = try allocator.alloc(f32, rows * in_dim);
+    defer allocator.free(input_data);
+    for (input_data) |*value| value.* = prng.random().floatNorm(f32);
+    const input_shape = [_]i32{ @intCast(rows), @intCast(in_dim) };
+    const output_shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
+    var input = try testDeviceTensorFromSlice(runtime, input_data, &input_shape);
+    defer input.deinit();
+    var outputs: [2][]f32 = undefined;
+    for (0..2) |slot| {
+        var output = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &output_shape);
+        defer output.deinit();
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_multi_row_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset()));
+        outputs[slot] = try allocator.dupe(f32, try output.toHostSlice());
+    }
+    defer for (outputs) |values| allocator.free(values);
+    try std.testing.expectEqualSlices(u32, @ptrCast(outputs[0]), @ptrCast(outputs[1]));
 }
 
 test "metal float16 row projection with the GELU in its store matches the projection then the activation kernel" {

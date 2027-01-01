@@ -52929,6 +52929,59 @@ int antfly_metal_decode_runtime_prepare_linear_f16(
     }
 }
 
+// An F16 dense slot whose weight the caller writes straight into the slot's
+// own buffer (a backend rounding an F32 matrix at load), so neither a host
+// F16 copy nor an upload staging buffer sits beside it. Shared storage on
+// unified memory; elsewhere the filled buffer is the staging of a private one.
+int antfly_metal_decode_runtime_prepare_linear_f16_filled(
+    antfly_metal_decode_runtime *runtime, size_t slot, const float *bias,
+    size_t in_dim, size_t out_dim, void *context,
+    int (*fill)(void *, uint16_t *, size_t)
+) {
+    if (runtime == NULL || bias == NULL || fill == NULL) return -1;
+    if (runtime->device == nil || runtime->queue == nil || runtime->library == nil) return -2;
+    if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || in_dim == 0 || out_dim == 0) return -3;
+    size_t weight_bytes = 0;
+    size_t bias_bytes = 0;
+    if (!antfly_metal_size_mul3(in_dim, out_dim, sizeof(uint16_t), &weight_bytes) ||
+        !antfly_metal_size_mul(out_dim, sizeof(float), &bias_bytes) ||
+        weight_bytes > runtime->device.maxBufferLength) return -4;
+    @autoreleasepool {
+        const bool use_shared = runtime->device.hasUnifiedMemory;
+        id<MTLBuffer> weight_buffer = antfly_observe_metal_buffer_purpose([runtime->device newBufferWithLength:weight_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED, use_shared ? ANTFLY_PURPOSE_MODEL_CACHE : ANTFLY_PURPOSE_COMMAND_WORKSPACE);
+        if (weight_buffer == nil || weight_buffer.contents == NULL) return -5;
+        if (fill(context, (uint16_t *)weight_buffer.contents, weight_bytes / sizeof(uint16_t)) != 0) return -5;
+        if (!use_shared) {
+            weight_buffer = antfly_metal_make_private_buffer_from_staging(runtime->device, runtime->queue, weight_buffer, weight_bytes);
+            if (weight_buffer == nil) return -5;
+        }
+        antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_INITIALIZATION_BYTES, weight_bytes);
+        antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_INITIALIZATION_CALLS, 1);
+        id<MTLBuffer> bias_buffer = antfly_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bias_bytes);
+        if (bias_buffer == nil) return -5;
+        if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
+        antfly_metal_binding_generation_advance(runtime,1,slot);
+        runtime->linear_weight_buffers[slot] = weight_buffer;
+        runtime->linear_weight_offsets[slot] = 0;
+        antfly_metal_ocr_residency_track(runtime,slot,weight_buffer);
+        antfly_metal_binding_generation_advance(runtime,1,slot);
+        runtime->linear_bias_buffers[slot] = bias_buffer;
+        runtime->linear_in_dims[slot] = in_dim;
+        runtime->linear_out_dims[slot] = out_dim;
+        antfly_metal_binding_generation_advance(runtime,1,slot);
+        runtime->linear_slot_prepared[slot] = 1;
+        runtime->linear_weight_dtypes[slot] = ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16;
+        antfly_metal_clear_linear_mps_plans(runtime, slot);
+        runtime->linear_mps_mm_rows[slot] = 0;
+        antfly_metal_decode_runtime_invalidate_linear_mps_matrices(runtime, slot);
+        antfly_metal_decode_runtime_invalidate_dense_qkv_pack_slot(runtime, slot);
+        antfly_metal_decode_runtime_invalidate_q8_qkv_pack_slot(runtime, slot);
+        antfly_metal_decode_runtime_invalidate_dense_pair_pack_slot(runtime, slot);
+        antfly_metal_decode_runtime_clear_quant_linear_descriptor(runtime, slot);
+        return 0;
+    }
+}
+
 int antfly_metal_decode_runtime_prepare_linear_bf16(
     antfly_metal_decode_runtime *runtime,
     size_t slot,
