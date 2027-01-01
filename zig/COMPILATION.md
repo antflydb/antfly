@@ -371,8 +371,27 @@ check that measured storage/inference compilations fit together and that
 unmeasured hosts, CPU features, targets, modes, backend settings, and sanitizer
 settings retain conservative reservations.
 
-The release workflow links the server with symbols, preserves that exact
-binary for symbolication, and strips the distributed copy. The successful
+Use `-Dmemory-overrides=antfly-runtime-serverless=7GiB,inference=14GiB`
+to override individual compiler reservations. The archive builder accepts
+the same list via `--memory-overrides`. Use the compiler names in
+`--summary all`. The alias `inference` selects `antfly-inference-core`.
+Each name must resolve to exactly one compiler. Unknown, ambiguous and
+duplicate names fail during configuration. The total `--maxrss` budget
+still controls how many steps can run together.
+
+Archive builds use `-Dstrip=true -Dserver-link-map=true` to compile the
+server and shared providers without debug information. The final linker
+writes the private function map for the executable that ships. On Darwin
+the build requests a map from Apple ld or ld64.lld. On Linux the build
+enables function sections so that LLD can identify private Zig functions.
+Zig 0.17 does not forward the ELF map option. A preliminary stripped link
+resolves the target CRT and libraries, then the bundled LLD links the same
+objects with map output enabled. This adds a link pass without recompiling
+the server. Staging checks the executable digest and requires internal
+storage names. See [release symbolication](../RELEASE.md) for lookup.
+
+The following measurements predate compile-time stripping of the server.
+The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
 recorded the following compiler peaks for the unstripped fast build.
 

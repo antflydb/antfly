@@ -430,21 +430,29 @@ fn forcePublicSymbols(b: *std.Build, artifact: *std.Build.Step.Compile) void {
 /// again confuses the Mach-O linker. Clone rather than mutating shared modules.
 pub fn storageConsumerModule(b: *std.Build, original: *std.Build.Module) *std.Build.Module {
     var copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
-    return cloneStorageConsumer(b, original, &copies);
+    return cloneStorageConsumer(b, original, &copies, false);
 }
-fn cloneStorageConsumer(b: *std.Build, original: *std.Build.Module, copies: *std.AutoHashMap(*std.Build.Module, *std.Build.Module)) *std.Build.Module {
+/// A relocatable entry object must not partially link provider archives.
+/// Their original graph is supplied separately to addNativeExecutableLinks.
+/// Keep compile-time imports/includes, but leave all physical link inputs to
+/// the final native linker; Zig's Mach-O -r path cannot preserve ObjC metadata.
+pub fn nativeExecutableEntryModule(b: *std.Build, original: *std.Build.Module) *std.Build.Module {
+    var copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
+    return cloneStorageConsumer(b, original, &copies, true);
+}
+fn cloneStorageConsumer(b: *std.Build, original: *std.Build.Module, copies: *std.AutoHashMap(*std.Build.Module, *std.Build.Module), native_entry: bool) *std.Build.Module {
     if (copies.get(original)) |existing| return existing;
     const copy = @import("source_owner.zig").cloneModule(b, original);
     copy.import_table = .empty;
     copy.link_objects = .empty;
     copy.cached_graph = .{ .modules = &.{}, .names = &.{} };
     copies.put(original, copy) catch @panic("OOM");
-    for (original.link_objects.items) |input| switch (input) {
+    if (!native_entry) for (original.link_objects.items) |input| switch (input) {
         .c_source_file, .c_source_files, .assembly_file => {},
         else => copy.link_objects.append(b.allocator, input) catch @panic("OOM"),
     };
     for (original.import_table.keys(), original.import_table.values()) |name, imported|
-        copy.addImport(name, cloneStorageConsumer(b, imported, copies));
+        copy.addImport(name, cloneStorageConsumer(b, imported, copies, native_entry));
     @import("source_owner.zig").adopt(copy);
     return copy;
 }
@@ -476,12 +484,34 @@ pub fn addStorageProbe(b: *std.Build, module: *std.Build.Module, name: []const u
 pub const NativeExecutable = struct {
     link: *std.Build.Step.Run,
     binary: std.Build.LazyPath,
+    map: ?std.Build.LazyPath = null,
+    runtime: ?std.Build.LazyPath = null,
 };
 
 pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8) NativeExecutable {
-    const target = object.root_module.resolved_target.?.result;
+    return executableLink(b, object, name, false);
+}
+
+pub fn executableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8, emit_map: bool) NativeExecutable {
+    const resolved = object.root_module.resolved_target.?;
+    const target = resolved.result;
+    if (target.os.tag == .linux) {
+        const link = b.addSystemCommand(&.{"python3"});
+        link.addFileArg(b.path("tools/linux_executable_link.py"));
+        link.addFileInput(b.path("tools/server_link_map.py"));
+        link.addFileArg(.zig_exe);
+        link.addArg(resolved.query.zigTriple(b.allocator) catch @panic("OOM"));
+        link.addArg(@tagName(object.root_module.optimize.?));
+        const binary = link.addOutputFileArg(name);
+        const map = link.addOutputFileArg("antfly.map");
+        link.addFileArg(object.getEmittedBin());
+        link.step.max_rss = 7 * 1024 * 1024 * 1024;
+        return .{ .link = link, .binary = binary, .map = map };
+    }
+    std.debug.assert(target.os.tag == .macos);
     const link = b.addSystemCommand(&.{"python3"});
     link.addFileArg(b.path("tools/native_executable_link.py"));
+    link.addFileInput(b.path("tools/server_link_map.py"));
     link.addFileInput(b.path("tools/macho_merged_globals.py"));
     const deployment = target.os.version_range.semver.min;
     link.addArgs(&.{ "--arch", if (target.cpu.arch == .aarch64) "arm64" else "x86_64", "--deployment", b.fmt("{d}.{d}.{d}", .{ deployment.major, deployment.minor, deployment.patch }), "--sdk" });
@@ -490,6 +520,11 @@ pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name
     link.addFileArg(object.getEmittedBin());
     link.addArg("--output");
     const binary = link.addOutputFileArg(name);
+    const map = if (emit_map) blk: {
+        link.addArgs(&.{ "--linker", macosLinker(b), "--map" });
+        link.step.max_rss = 6 * 1024 * 1024 * 1024;
+        break :blk link.addOutputFileArg("antfly.map");
+    } else null;
     link.addArg("--");
     // Relocatable Mach-O entry objects localize bundled private runtime
     // symbols. Keep the toolchain's runtimes in a separate archive so Debug
@@ -506,6 +541,9 @@ pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name
     });
     runtime.bundle_compiler_rt = true;
     runtime.bundle_ubsan_rt = false; // The root already defines the handlers.
+    // Providers may already supply UBSan. Search the fallback archive last
+    // so ld64.lld does not pull a second definition into the mapped server.
+    if (emit_map) return .{ .link = link, .binary = binary, .map = map, .runtime = runtime.getEmittedBin() };
     link.addFileArg(runtime.getEmittedBin());
     return .{ .link = link, .binary = binary };
 }
@@ -518,6 +556,7 @@ pub fn addNativeExecutableLinks(b: *std.Build, image: NativeExecutable, object: 
     libraries.put(object, {}) catch @panic("OOM");
     addLinks(b, image.link, object.root_module, &modules, &libraries, null);
     addLinks(b, image.link, module, &modules, &libraries, null);
+    if (image.runtime) |runtime| image.link.addFileArg(runtime);
 }
 
 pub fn setStripRecursively(module: *std.Build.Module, visited: *std.AutoHashMap(*std.Build.Module, void)) void {

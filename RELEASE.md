@@ -116,10 +116,27 @@ servers, model weights, or the repository-wide Latest release. See
 ## Release Artifacts
 
 The archive workflow retains a separate `release-symbols-<platform artifact name>`
-Actions artifact for each server build. It contains the unstripped executable
-from the same link as the distributed server. Match `antfly.sha256` to the
-executable extracted from the release archive. On macOS, match `uuid.txt` to
-the crash report before looking up addresses in the retained executable.
+Actions artifact for each server build. Current releases compile both server
+and embedded library with `-Dstrip=true`. The server's final link produces
+a private `antfly.map` containing live function ranges. The archive builder rejects
+`--strip false`. Only controller replays of historical sources without map
+support retain the original unstripped server and strip the shipping copy.
+
+Verify the extracted server against `antfly.sha256` before resolving addresses.
+On macOS also match `uuid.txt` to the image UUID in the crash report.
+Subtract the image slide from the runtime PC to get the link-time PC.
+For a fixed-address ELF executable use the reported PC directly. From
+the repository root, run the following with the link-time PC in hex.
+
+```sh
+python3 zig/tools/server_link_map.py /path/to/antfly.map 0x1008c376c
+```
+
+The map uses hexadecimal start and exclusive end addresses followed by the
+function or section name. Lookup reports the name and byte offset. Optimized
+or inlined functions can share code, and some code has no named range.
+The map cannot recover source lines or inlined frames.
+
 The retention window is 90 days for stable builds and 14 days otherwise.
 The symbol files stay outside package archives and release assets.
 
@@ -571,8 +588,25 @@ the fixture directories and server logs are retained as release artifacts.
 This gate covers v0.2.5; other 0.2 patches and the harness's optional managed,
 swarm, HA, and schema suites still require separate qualification.
 
-All archive targets use the bounded runner's detected memory budget (80% of the
-container limit by default), including Linux on the larger release builders.
+The bounded runner uses `ANTFLY_ZIG_MAX_RSS` when set. The release pools
+set a 36 GiB scheduling budget on 48 GiB runners. Elsewhere the default
+is 80% of the detected memory limit. Zig also checks each compiler's peak
+against its individual reservation. Zig 0.17 can print `failure` and
+`exceeding the declared upper bound` even when the compiler succeeds.
+Check the final build summary and exit status before restarting a release.
+Investigate overruns even on a green build because the scheduler can admit
+too many compilers. See [compiler memory](zig/COMPILATION.md) for the
+measurements and overlap tests.
+
+For an individual compiler overrun before sealing, check that the tagged
+source supports `-Dmemory-overrides` via `zig/build_support/compile_memory.zig`.
+The schema 7 controller can pass a reviewed `--memory-overrides` list
+to `scripts/packaging/build_zig_release_archive.sh`. Scope the change to
+the affected version, target and product in the pinned controller on
+`main`, then rerun the original **Release request**. Keep the same tag.
+Older tags without that build option require a source fix and a new RC.
+Update the source defaults for subsequent releases.
+
 Project objects share the checkout's `.zig-cache/release` across server, embedded,
 and standalone inference builds. Product install/staging directories are still
 reset before assembly; the shared cache is retained and Zig invalidates entries

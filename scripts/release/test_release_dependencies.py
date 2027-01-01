@@ -18,7 +18,6 @@
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -26,6 +25,8 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+from itertools import product
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github/workflows/antfly-artifact-build.yml").read_text()
@@ -141,27 +142,37 @@ class ReleaseDependencyTests(unittest.TestCase):
                 "assert 'ANTFLY_ZIG_MIRROR_TOKEN' not in os.environ\n"
                 "cache = pathlib.Path(os.environ['ZIG_GLOBAL_CACHE_DIR'])\n"
                 "assert (cache / 'p/fixture-package.tar.gz').is_file(), str(cache)\n"
+                "native_release = '-Dtarget=aarch64-linux-gnu.2.28' in sys.argv\n"
+                "assert ('-Dmemory-overrides=inference=36GiB' in sys.argv) == native_release\n"
                 "print('prepared package reached compiler', flush=True)\n"
                 "sys.exit(42)\n"
             )
             env.pop("ANTFLY_ZIG_MIRROR_TOKEN", None)
-            for product in ("server", "embedded"):
-                with self.subTest(product=product):
+            for runtime, target in product(
+                ("server", "embedded"), ("aarch64-linux-musl", "aarch64-linux-gnu.2.28")
+            ):
+                with self.subTest(product=runtime, target=target):
                     result = subprocess.run(
                         [
                             "bash",
                             str(packaging),
                             "--product",
-                            product,
+                            runtime,
                             "--version",
                             "test",
                             "--target",
-                            "aarch64-linux-musl",
+                            target,
+                            *(
+                                ["--memory-overrides", "inference=36GiB"]
+                                if target == "aarch64-linux-gnu.2.28"
+                                else []
+                            ),
                             "--archive-name",
                             "test.tar.gz",
                             "--out-dir",
                             str(root / "out"),
                         ],
+                        check=False,
                         cwd=root,
                         env=env,
                         capture_output=True,

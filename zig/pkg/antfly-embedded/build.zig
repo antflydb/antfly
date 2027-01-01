@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const composition = b.dependency("composition", .{
         .@"embedded-only" = true,
+        .@"memory-overrides" = b.option([]const u8, "memory-overrides", "Override named compiler reservations, e.g. inference=36GiB"),
         .target = target,
         .optimize = optimize,
         .@"apple-providers" = b.option(bool, "apple-providers", "Enable Apple OCR, transcription and generation (default on macOS)"),
