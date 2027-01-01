@@ -32,6 +32,14 @@ import (
 
 const ScopedMergeContentType = "application/vnd.antfly.scoped-merge.v1+json"
 
+// ContentMergeSyncLevel confirms durable application. Search visibility is
+// verified separately before a publication can advance.
+const ContentMergeSyncLevel = "write"
+
+// PendingForField identifies the previous publication that must exclude a
+// changed row until the inventory has been verified and published.
+const PendingForField = "source_pending_for"
+
 // RecordKey separates the provider's identity from the destination key. Every
 // provider belonging to one logical source shares a single exclusive key range.
 //
@@ -156,13 +164,14 @@ type ScopedMergeRequest struct {
 	ScopedMerge ScopedMergePage `json:"scoped_merge"`
 }
 type MergeResult struct {
-	Status     string            `json:"status"`
-	Upserted   int               `json:"upserted"`
-	Deleted    int               `json:"deleted"`
-	Skipped    int               `json:"skipped"`
-	NextCursor string            `json:"next_cursor"`
-	KeyRange   KeyRange          `json:"key_range"`
-	Failed     []json.RawMessage `json:"failed"`
+	Status      string            `json:"status"`
+	Upserted    int               `json:"upserted"`
+	Deleted     int               `json:"deleted"`
+	Skipped     int               `json:"skipped"`
+	KeysScanned int               `json:"keys_scanned"`
+	NextCursor  string            `json:"next_cursor"`
+	KeyRange    KeyRange          `json:"key_range"`
+	Failed      []json.RawMessage `json:"failed"`
 }
 
 type SyncClient interface {
@@ -187,8 +196,11 @@ type SyncWriter struct {
 	client                          SyncClient
 	table, sourceID, namespace      string
 	bounds                          KeyRange
-	inventory, verified             map[string]bool
+	inventory                       map[string]bool
+	verified                        map[string][32]byte
 	publicationProofs               map[string]string
+	pending                         map[string][32]byte
+	options                         *WriteOptions
 	authoritative, finished, failed bool
 }
 
@@ -218,7 +230,7 @@ func NewSyncWriterWithIdentity(client SyncClient, table, sourceID, namespace str
 	if client == nil || table == "" || !canonicalID(sourceID) || len(items) > maxCollaborationSourceObjects {
 		return nil, fmt.Errorf("invalid source sync configuration")
 	}
-	w := &SyncWriter{client: client, table: table, sourceID: sourceID, namespace: namespace, bounds: recordRange(sourceID), inventory: map[string]bool{}, verified: map[string]bool{}, authoritative: authoritative}
+	w := &SyncWriter{client: client, table: table, sourceID: sourceID, namespace: namespace, bounds: recordRange(sourceID), inventory: map[string]bool{}, verified: map[string][32]byte{}, authoritative: authoritative}
 	for _, item := range items {
 		key, err := item.RecordKey(sourceID, namespace)
 		if err != nil {
@@ -236,16 +248,38 @@ func NewSyncWriterWithIdentity(client SyncClient, table, sourceID, namespace str
 // same ID read before reusing a row or accepting a checkpoint.
 func publicationFields() []string { return append(sourceRowFields(), "content.text") }
 
-// Upsert verifies unchanged rows against a fresh complete normalized projection.
-// Only changed rows are submitted to scoped LinearMerge.
-// documents is updated with the exact projection verified by the shared barrier.
-// Skipped includes fresh query proofs; read-only no-ops have no merge cursor/range.
-// Invalid input closes the writer so earlier proofs cannot authorize cleanup.
+// Upsert is the synchronous form of Write. On return every submitted
+// document has the expected query-visible projection.
 func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) (MergeResult, error) {
-	if w.finished || w.failed || len(documents) == 0 || len(documents) > 1000 {
+	result, err := w.Write(ctx, documents, WriteOptions{})
+	if err != nil {
+		return result, err
+	}
+	if err := w.Verify(ctx); err != nil {
+		w.failed = true
+		return result, err
+	}
+	return result, nil
+}
+
+type WriteOptions struct {
+	// PendingFor is the currently published run, when the caller enforces
+	// PendingForField on every read of that publication. The tag lives on
+	// the outer row, outside provider metadata and the normalized digest.
+	PendingFor string
+}
+
+// Write upserts a non-destructive page into an exclusive source range.
+// It returns after durable acknowledgment. A checkpoint records the expected
+// projections and must be revalidated on resume. Verify or Finish checks them
+// in bounded batches before the caller publishes the inventory.
+func (w *SyncWriter) Write(ctx context.Context, documents map[string]Document, options WriteOptions) (MergeResult, error) {
+	if w.finished || w.failed || len(documents) == 0 || len(documents) > 1000 ||
+		options.PendingFor != "" && !canonicalID(options.PendingFor) || w.options != nil && *w.options != options {
 		w.failed = true
 		return MergeResult{}, fmt.Errorf("invalid source merge page")
 	}
+	w.options = &options
 	ids := make([]string, 0, len(documents))
 	for id, doc := range documents {
 		if _, present := doc.Metadata["relative_key"].(string); w.namespace != "" && !present {
@@ -257,6 +291,10 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 			w.failed = true
 			return MergeResult{}, fmt.Errorf("record outside pinned source inventory")
 		}
+		if doc.URI == "" || doc.Path == "" || doc.Revision == "" {
+			w.failed = true
+			return MergeResult{}, fmt.Errorf("invalid canonical source readiness record")
+		}
 		if err := validateDocumentContent(doc); err != nil {
 			w.failed = true
 			return MergeResult{}, err
@@ -267,20 +305,17 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 	sort.Strings(ids)
 	for _, id := range ids {
 		delete(w.verified, id)
+		delete(w.pending, id)
+		delete(w.publicationProofs, id)
 	}
-	seen := map[string]bool{}
-	unchanged := map[string]bool{}
+	unchanged := map[string]string{}
 	for page := (idReadPages{ids: ids, limit: 64}); len(page.ids) > 0; {
 		_, hits, err := page.next(ctx, w.client.Query, w.table, publicationFields())
 		if err != nil {
 			return MergeResult{}, fmt.Errorf("source merge preflight: %w", err)
 		}
 		for _, hit := range hits {
-			doc, ok := documents[hit.ID]
-			if !ok || seen[hit.ID] {
-				return MergeResult{}, fmt.Errorf("unexpected source metadata identity")
-			}
-			seen[hit.ID] = true
+			doc := documents[hit.ID]
 			before, after := hit.Source.Document, doc
 			before.IndexedAt, after.IndexedAt = 0, 0
 			a, err := projectionDigest(before)
@@ -294,31 +329,33 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 			if a == b && before.Content == after.Content && sourceRowMatches(hit, w.sourceID) {
 				doc.IndexedAt = hit.Source.Document.IndexedAt
 				documents[hit.ID] = doc
-				unchanged[hit.ID] = true
+				unchanged[hit.ID] = hit.Source.PendingFor
 			}
 		}
 	}
 	var err error
 	rows := make(map[string]any, len(documents)-len(unchanged))
-	changed := map[string]Document{}
 	changedIDs := []string{}
 	for _, id := range ids {
-		if unchanged[id] {
+		if _, ok := unchanged[id]; ok {
 			continue
 		}
 		doc := documents[id]
-		changed[id] = doc
 		changedIDs = append(changedIDs, id)
-		rows[id], err = SourceRow(id, w.sourceID, w.namespace, doc)
+		row, err := SourceRow(id, w.sourceID, w.namespace, doc)
 		if err != nil {
 			return MergeResult{}, err
 		}
+		if options.PendingFor != "" {
+			row[PendingForField] = options.PendingFor
+		}
+		rows[id] = row
 	}
 	result := MergeResult{Status: "success", Skipped: len(unchanged)}
 	if len(changedIDs) > 0 {
 		// Deletes are disabled: excluding unchanged rows cannot remove gap records.
 		cursor := changedIDs[0][:len(changedIDs[0])-1]
-		result, err = w.merge(ctx, ScopedMergePage{KeyRange: w.bounds, Records: rows, LastMergedID: cursor, SyncLevel: "write"}, changedIDs[len(changedIDs)-1], len(changedIDs))
+		result, err = w.merge(ctx, ScopedMergePage{KeyRange: w.bounds, Records: rows, LastMergedID: cursor, SyncLevel: ContentMergeSyncLevel}, changedIDs[len(changedIDs)-1], len(changedIDs))
 		if err != nil {
 			return result, err
 		}
@@ -326,28 +363,70 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 			w.failed = true
 			return result, fmt.Errorf("non-destructive source merge reported deletions")
 		}
-		if err := waitForDocuments(ctx, w.client.Query, w.table, changed, true); err != nil {
-			w.failed = true
-			return result, fmt.Errorf("source merge visibility: %w", err)
-		}
 		result.Skipped += len(unchanged)
 	}
 	for id, doc := range documents {
+		pendingFor, matched := unchanged[id]
+		if !matched {
+			pendingFor = options.PendingFor
+		}
+		digest, err := rowProjectionDigest(doc, pendingFor)
+		if err != nil {
+			w.failed = true
+			return MergeResult{}, err
+		}
 		if w.publicationProofs != nil {
-			digest, err := projectionDigest(doc)
-			if err != nil {
-				w.failed = true
-				return MergeResult{}, err
-			}
 			w.publicationProofs[id] = hex.EncodeToString(digest[:])
 		}
-		w.verified[id] = true
+		if matched {
+			w.verified[id] = digest
+		} else {
+			if w.pending == nil {
+				w.pending = make(map[string][32]byte)
+			}
+			w.pending[id] = digest
+		}
 	}
 	return result, nil
 }
 
-// TrackPublicationProofs enables durable checkpoints for this writer. The
-// caller stores the proof map together with its pinned acquisition manifest.
+// Verify waits only for outstanding projections, keeping hashes instead of
+// retaining file contents between pages. A failed read leaves them pending.
+// Retrying verification never repeats a write.
+func (w *SyncWriter) Verify(ctx context.Context) error {
+	if w.finished || w.failed {
+		return fmt.Errorf("source sync writer is finished or failed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(w.pending) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(w.pending))
+	for id := range w.pending {
+		keys = append(keys, id)
+	}
+	sort.Strings(keys)
+	// Use the same bounded visibility window as WaitForDocuments per
+	// batch. The caller's deadline always caps the complete inventory.
+	for len(keys) > 0 {
+		batch := keys[:min(1000, len(keys))]
+		if err := waitForProjections(ctx, w.client.Query, w.table, batch, w.pending, w.sourceID); err != nil {
+			return fmt.Errorf("source merge visibility: %w", err)
+		}
+		for _, id := range batch {
+			w.verified[id] = w.pending[id]
+			delete(w.pending, id)
+		}
+		keys = keys[len(batch):]
+	}
+	return nil
+}
+
+// TrackPublicationProofs records the expected digest of each acknowledged
+// document. Store the map with its pinned manifest. It does not by itself
+// establish query visibility, authority, or completion.
 func (w *SyncWriter) TrackPublicationProofs() {
 	w.publicationProofs = make(map[string]string, len(w.inventory))
 }
@@ -391,8 +470,16 @@ func (w *SyncWriter) restorePublicationProofs(ctx context.Context, proofs map[st
 }
 
 func (w *SyncWriter) markPublicationVerified(proofs map[string]string) {
-	for id := range proofs {
-		w.verified[id] = true
+	for id, proof := range proofs {
+		if _, ok := w.pending[id]; ok || !w.inventory[id] {
+			continue
+		}
+		var digest [32]byte
+		if len(proof) == hex.EncodedLen(len(digest)) {
+			if _, err := hex.Decode(digest[:], []byte(proof)); err == nil {
+				w.verified[id] = digest
+			}
+		}
 	}
 }
 
@@ -435,21 +522,16 @@ func (w *SyncWriter) readPublication(ctx context.Context, proofs map[string]stri
 	remaining := maxPublisherResponseBytes
 	matched := make(map[string]string, len(proofs))
 	for page := (idReadPages{ids: ids, limit: 64}); len(page.ids) > 0; {
-		_, hits, err := page.next(ctx, w.client.Query, w.table, fields)
+		_, hits, err := page.nextExpected(ctx, w.client.Query, w.table, fields)
 		if err != nil {
 			return nil, fmt.Errorf("source checkpoint verification: %w", err)
 		}
-		seen := make(map[string]bool, len(hits))
 		for _, hit := range hits {
-			if seen[hit.ID] {
-				return nil, fmt.Errorf("duplicate source publication proof identity")
-			}
-			seen[hit.ID] = true
 			doc := hit.Source.Document
 			if !sourceRowMatches(hit, w.sourceID) || validateSourceIdentity(hit.ID, w.sourceID, w.namespace, doc) != nil {
 				continue
 			}
-			digest, err := projectionDigest(doc)
+			digest, err := rowProjectionDigest(doc, hit.Source.PendingFor)
 			if err != nil {
 				return nil, err
 			}
@@ -474,11 +556,12 @@ func (w *SyncWriter) readPublication(ctx context.Context, proofs map[string]stri
 	return matched, nil
 }
 
-// Finish never removes missing rows for partial inventories or repairs. A full
-// run retains only already verified IDs, avoiding a second upload of all text.
+// Finish reconciles only a complete, verified inventory. The scoped primary
+// scan validates every retained ID before any deletion. A prefix count cannot
+// prove membership. It only selects whether to ask for a read-only scan first.
 func (w *SyncWriter) Finish(ctx context.Context) (MergeResult, error) {
-	if w.finished || w.failed {
-		return MergeResult{}, fmt.Errorf("source sync writer is finished or failed; resume the durable source run")
+	if err := w.Verify(ctx); err != nil {
+		return MergeResult{}, err
 	}
 	if !w.authoritative {
 		return MergeResult{}, nil
@@ -491,40 +574,55 @@ func (w *SyncWriter) Finish(ctx context.Context) (MergeResult, error) {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	// A fresh absence proof avoids replaying an already committed cleanup when
-	// a prior run lost its acknowledgement. Retained snapshots let no-op syncs
-	// avoid a merge; live reads require primary-store reconciliation below.
-	clean, view, err := w.rangeIsClean(ctx, ids)
+	count, err := w.rangeCount(ctx)
 	if err != nil {
 		return MergeResult{}, err
 	}
-	if clean && view.Snapshot != "" {
-		// The absence proof and the existence checks must describe the same range.
-		if err := w.verifyRetainedIDs(ctx, ids, view); err != nil {
+	page := ScopedMergePage{KeyRange: w.bounds, Records: map[string]any{}, RetainIDs: ids, LastMergedID: w.bounds.From, SyncLevel: ContentMergeSyncLevel}
+	var result MergeResult
+	if count < len(ids) {
+		// A bulk view can lag the last point lookup. Never authorize
+		// reconciliation until the retained inventory is accounted for.
+		if err := waitForProjectionPoll(ctx); err != nil {
 			return MergeResult{}, err
 		}
-		w.finished = true
-		return MergeResult{Status: "success", Skipped: len(ids)}, nil
+		count, err = w.rangeCount(ctx)
+		if err != nil {
+			return MergeResult{}, err
+		}
+		if count < len(ids) {
+			return MergeResult{}, fmt.Errorf("verified source records are no longer query-visible; refusing completion")
+		}
 	}
-	// A lagging live index cannot prove absence. Reconcile against
-	// primary storage even when its query is empty, and wait for index visibility
-	// before using a subsequent live read to confirm the cleanup.
-	page := ScopedMergePage{KeyRange: w.bounds, Records: map[string]any{}, RetainIDs: ids, LastMergedID: w.bounds.From, DeleteMissing: true, SyncLevel: "full_index"}
-	result, err := w.merge(ctx, page, w.bounds.To, len(ids))
-	if err != nil {
-		return result, err
+	if count == len(ids) {
+		// A previous cleanup may have committed before losing its reply.
+		// With deletion disabled the server checks keys without changing any.
+		result, err = w.merge(ctx, page, w.bounds.To, len(ids))
+		if err != nil {
+			return result, err
+		}
 	}
-	if result.Upserted != 0 || result.Skipped != len(ids) {
-		w.failed = true
-		return result, fmt.Errorf("source reconciliation did not retain every verified record")
+	if count != len(ids) || result.KeysScanned > len(ids) {
+		page.DeleteMissing = true
+		result, err = w.merge(ctx, page, w.bounds.To, len(ids))
+		if err != nil {
+			return result, err
+		}
+		if err = w.waitForRangeCount(ctx, len(ids)); err != nil {
+			w.failed = true
+			return result, err
+		}
 	}
-	if err := w.waitForCleanRange(ctx, ids); err != nil {
+	// Equal counts can hide a different key, or an interrupted writer may
+	// have changed the same key. Check the actual retained projections.
+	if err = w.verifyRetainedRows(ctx, ids); err != nil {
 		w.failed = true
 		return result, err
 	}
 	w.finished = true
 	return result, nil
 }
+
 func (w *SyncWriter) merge(ctx context.Context, page ScopedMergePage, expectedTo string, count int) (result MergeResult, err error) {
 	body, err := json.Marshal(ScopedMergeRequest{ScopedMerge: page})
 	if err != nil {
@@ -549,18 +647,35 @@ func (w *SyncWriter) merge(ctx context.Context, page ScopedMergePage, expectedTo
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return MergeResult{}, err
+	}
 	raw, err := w.client.Merge(ctx, w.table, body)
 	if err != nil {
 		return MergeResult{}, err
 	}
-	if err := decodeSyncJSON(raw, &result); err != nil {
+	// Missing or null counters must not decode as an acknowledged zero.
+	result.Upserted, result.Skipped, result.Deleted, result.KeysScanned = -1, -1, -1, -1
+	ack := struct {
+		*MergeResult
+		DeletedIDs json.RawMessage `json:"deleted_ids"`
+		Message    json.RawMessage `json:"message"`
+	}{MergeResult: &result}
+	if err := decodeSyncJSON(raw, &ack); err != nil {
 		return result, err
 	}
 	cursor := expectedTo
 	if len(page.Records) == 0 {
 		cursor = page.LastMergedID
 	}
-	if result.Status != "success" || len(result.Failed) != 0 || result.Upserted < 0 || result.Skipped < 0 || result.Deleted < 0 || result.Upserted+result.Skipped != count || result.NextCursor != cursor || result.KeyRange.From != page.LastMergedID || result.KeyRange.To != expectedTo {
+	if result.Status != "success" || result.Failed == nil || len(result.Failed) != 0 ||
+		len(ack.DeletedIDs) > 0 || len(ack.Message) > 0 ||
+		result.Upserted < 0 || result.Skipped < 0 || result.Deleted < 0 ||
+		result.Skipped != count-result.Upserted || result.KeysScanned < result.Skipped ||
+		result.NextCursor != cursor || result.KeyRange.From != page.LastMergedID || result.KeyRange.To != expectedTo ||
+		!page.DeleteMissing && result.Deleted != 0 ||
+		len(page.Records) == 0 && result.Upserted != 0 ||
+		page.DeleteMissing && result.Deleted != result.KeysScanned-result.Skipped {
 		return result, fmt.Errorf("runtime did not acknowledge a complete bounded source merge")
 	}
 	return result, nil
@@ -568,13 +683,13 @@ func (w *SyncWriter) merge(ctx context.Context, page ScopedMergePage, expectedTo
 
 // idReadPages is only for independent positive identity checks. A negative
 // cleanup predicate, a ranked page or a mutation cannot be partitioned this way.
-// One pass owns its read source. Sorted first pages on older servers can
-// capture a durable table snapshot, even for a single ID. Reuse that view
-// across independent ID batches, never across writes or visibility polls.
+// An ID set already bounds the result, so ordinary batches do not request
+// sorted pagination. Sorting would retain a whole table just to read a few
+// keys. Only replay a snapshot supplied by the server during this pass.
 type idReadPages struct {
 	ids   []string
 	limit int
-	view  queryFreshness
+	view  *queryFreshness // nil until the first successful batch
 }
 
 func (p *idReadPages) next(ctx context.Context, query func(context.Context, string, []byte) ([]byte, error), table string, fields []string) ([]string, []syncHit, error) {
@@ -583,34 +698,30 @@ func (p *idReadPages) next(ctx context.Context, query func(context.Context, stri
 			return nil, nil, err
 		}
 		keys := p.ids[:min(p.limit, len(p.ids))]
-		request := map[string]any{"query": documentIDsQuery(keys), "fields": fields, "limit": len(keys), "order_by": []any{map[string]any{"field": "_id", "desc": false}}}
-		if p.view.Snapshot != "" {
+		request := map[string]any{"query": documentIDsQuery(keys), "fields": fields, "limit": len(keys)}
+		if p.view != nil && p.view.Snapshot != "" {
+			request["order_by"] = []any{map[string]any{"field": "_id", "desc": false}}
 			request["remote_snapshot"] = p.view.Snapshot
 		}
 		body, err := json.Marshal(request)
 		if err != nil {
 			return nil, nil, err
 		}
-		raw, err := query(ctx, table, body)
-		if err == nil && len(raw) > maxPublisherResponseBytes {
-			err = &ResponseBudgetError{LimitBytes: maxPublisherResponseBytes}
-		}
+		r, view, err := readSyncEvidence(ctx, query, table, body)
 		if err != nil {
 			var response interface{ AntflyResponseBudgetExceeded() bool }
-			var candidate interface{ AntflyCandidateBudgetExceeded() bool }
-			tooLarge := errors.As(err, &response) && response.AntflyResponseBudgetExceeded() ||
-				errors.As(err, &candidate) && candidate.AntflyCandidateBudgetExceeded()
+			tooLarge := errors.As(err, &response) && response.AntflyResponseBudgetExceeded() || candidateBudgetExceeded(err)
 			if len(keys) > 1 && tooLarge {
 				p.limit = len(keys) / 2
 				continue
 			}
 			return nil, nil, err
 		}
-		hits, view, err := decodeSyncPage(raw)
+		hits, _, err := r.readHits(view, positiveIDRead)
 		if err != nil {
 			return nil, nil, err
 		}
-		if p.view.readable() && p.view != view {
+		if p.view != nil && *p.view != view {
 			return nil, nil, fmt.Errorf("source identity read changed views during verification")
 		}
 
@@ -620,23 +731,71 @@ func (p *idReadPages) next(ctx context.Context, query func(context.Context, stri
 		}
 		for _, hit := range hits {
 			if _, ok := allowed[hit.ID]; !ok {
-				return nil, nil, fmt.Errorf("unexpected canonical readiness identity outside requested page")
+				return nil, nil, fmt.Errorf("unexpected canonical readiness identity outside requested page or duplicate")
 			}
+			delete(allowed, hit.ID)
 		}
-		p.view = view
+		p.view = &view
 		p.ids = p.ids[len(keys):]
 		return keys, hits, nil
 	}
 	return nil, nil, fmt.Errorf("empty source identity page")
 }
 
+// A point read can see a committed replacement before a multi-ID index
+// scan sees it. For an existing receipt, give only omitted keys one more
+// independent lookup. A normal preflight expects misses, and a retained
+// view cannot be advanced. Neither path uses this recovery read.
+func (p *idReadPages) nextExpected(ctx context.Context, query func(context.Context, string, []byte) ([]byte, error), table string, fields []string) ([]string, []syncHit, error) {
+	keys, hits, err := p.next(ctx, query, table, fields)
+	if err != nil || len(hits) == len(keys) || p.view.Snapshot != "" {
+		return keys, hits, err
+	}
+	seen := make(map[string]bool, len(hits))
+	for _, hit := range hits {
+		seen[hit.ID] = true
+	}
+	missing := make([]string, 0, len(keys)-len(hits))
+	for _, key := range keys {
+		if !seen[key] {
+			missing = append(missing, key)
+		}
+	}
+	if err := waitForProjectionPoll(ctx); err != nil {
+		return nil, nil, err
+	}
+	for retry := (idReadPages{ids: missing, limit: p.limit, view: p.view}); len(retry.ids) > 0; {
+		_, more, err := retry.next(ctx, query, table, fields)
+		if err != nil {
+			return nil, nil, err
+		}
+		hits = append(hits, more...)
+	}
+	return keys, hits, nil
+}
+
+func waitForProjectionPoll(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(100 * time.Millisecond):
+		return nil
+	}
+}
+
+func candidateBudgetExceeded(err error) bool {
+	var candidate interface{ AntflyCandidateBudgetExceeded() bool }
+	return errors.As(err, &candidate) && candidate.AntflyCandidateBudgetExceeded()
+}
+
 type syncHit struct {
 	ID     string `json:"_id"`
 	Source struct {
-		ID       string   `json:"id"`
-		SourceID string   `json:"source_id"`
-		DocType  string   `json:"doc_type"`
-		Document Document `json:"-"`
+		ID         string   `json:"id"`
+		SourceID   string   `json:"source_id"`
+		DocType    string   `json:"doc_type"`
+		PendingFor string   `json:"source_pending_for"`
+		Document   Document `json:"-"`
 	} `json:"_source"`
 }
 
@@ -659,89 +818,239 @@ func decodeSyncHits(raw []byte) ([]syncHit, error) {
 	return hits, err
 }
 
+// Ordered pages require an explicit live-read marker or a retained snapshot.
 func decodeSyncPage(raw []byte) ([]syncHit, queryFreshness, error) {
-	var result struct {
-		Responses []struct {
-			Status int             `json:"status"`
-			Error  json.RawMessage `json:"error"`
-			queryFreshness
-			Hits struct {
-				Hits []syncHit `json:"hits"`
-			} `json:"hits"`
-		} `json:"responses"`
+	r, view, err := decodeSyncResult(raw)
+	if err != nil {
+		return nil, view, err
 	}
-	if err := decodeSyncJSON(raw, &result); err != nil {
-		return nil, queryFreshness{}, err
-	}
-	if len(result.Responses) != 1 || result.Responses[0].Status != 200 || !result.Responses[0].readable() || len(result.Responses[0].Error) > 0 && string(result.Responses[0].Error) != "null" {
-		return nil, queryFreshness{}, fmt.Errorf("source sync requires a successful query with an explicit read source")
-	}
-	return result.Responses[0].Hits.Hits, result.Responses[0].queryFreshness, nil
+	return r.readHits(view, orderedRead)
 }
 
-// A no-op cleanup still needs the retained-ID existence guard ordinarily
-// supplied atomically by scoped merge. Recheck bounded batches before finishing.
-func (w *SyncWriter) verifyRetainedIDs(ctx context.Context, ids []string, view queryFreshness) error {
-	for page := (idReadPages{ids: ids, limit: 1000, view: view}); len(page.ids) > 0; {
-		keys, hits, err := page.next(ctx, w.client.Query, w.table, []string{"_id"})
+type syncReadKind uint8
+
+const (
+	orderedRead syncReadKind = iota
+	positiveIDRead
+)
+
+type syncQueryResult struct {
+	Proof     json.RawMessage `json:"consistency"`
+	Freshness json.RawMessage `json:"freshness"`
+	Shards    json.RawMessage `json:"shard_reads"`
+	Status    int             `json:"status"`
+	Error     json.RawMessage `json:"error"`
+	Partial   bool            `json:"partial"`
+	TimedOut  bool            `json:"timed_out"`
+	Snapshot  json.RawMessage `json:"remote_snapshot"`
+	LiveRead  json.RawMessage `json:"live_read"`
+	Hits      struct {
+		Total *struct {
+			Value    *int   `json:"value"`
+			Relation string `json:"relation"`
+		} `json:"total"`
+		Hits []syncHit `json:"hits"`
+	} `json:"hits"`
+}
+
+func (r *syncQueryResult) exactTotal() (int, bool) {
+	total := r.Hits.Total
+	if total == nil || total.Value == nil || *total.Value < 0 || (total.Relation != "exact" && total.Relation != "eq") {
+		return 0, false
+	}
+	return *total.Value, true
+}
+
+func decodeSyncResult(raw []byte) (*syncQueryResult, queryFreshness, error) {
+	var result struct {
+		Status    *int              `json:"status"`
+		Error     json.RawMessage   `json:"error"`
+		Partial   bool              `json:"partial"`
+		TimedOut  bool              `json:"timed_out"`
+		Responses []syncQueryResult `json:"responses"`
+	}
+	var view queryFreshness
+	if err := decodeSyncJSON(raw, &result); err != nil {
+		return nil, view, err
+	}
+	if result.Partial || result.TimedOut || len(result.Responses) != 1 ||
+		result.Status != nil && *result.Status != 200 || len(result.Error) > 0 && string(result.Error) != "null" {
+		return nil, view, fmt.Errorf("source sync requires one complete query result")
+	}
+	r := &result.Responses[0]
+	if r.Status != 200 || r.Partial || r.TimedOut || len(r.Error) > 0 && string(r.Error) != "null" || r.Hits.Hits == nil {
+		return nil, view, fmt.Errorf("source sync requires a successful query")
+	}
+	if len(r.Snapshot) > 0 || len(r.LiveRead) > 0 {
+		if len(r.Snapshot) > 0 && (json.Unmarshal(r.Snapshot, &view.Snapshot) != nil || view.Snapshot == "") ||
+			len(r.LiveRead) > 0 && (json.Unmarshal(r.LiveRead, &view.LiveRead) != nil || !view.LiveRead) || !view.readable() {
+			return nil, queryFreshness{}, fmt.Errorf("invalid source query read marker")
+		}
+	}
+	return r, view, nil
+}
+
+// A published index can legitimately be behind the primary. A hit from
+// that view is useful for search, but cannot establish that a previous,
+// interrupted merge left the same row in storage. For source verification
+// only, wait for the target observed on the first read of this exact request.
+// Later unrelated writes must not move that target. Older primary-only ID
+// reads have no index observation and still require a complete response.
+func readSyncEvidence(ctx context.Context, query func(context.Context, string, []byte) ([]byte, error), table string, body []byte) (*syncQueryResult, queryFreshness, error) {
+	var floor map[uint64]uint64
+	var empty queryFreshness
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, empty, err
+		}
+		raw, err := query(ctx, table, body)
+		if err != nil {
+			return nil, empty, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, empty, err
+		}
+		if len(raw) > maxPublisherResponseBytes {
+			return nil, empty, &ResponseBudgetError{LimitBytes: maxPublisherResponseBytes}
+		}
+		r, view, err := decodeSyncResult(raw)
+		if err != nil {
+			return nil, empty, err
+		}
+		next, err := r.pendingEvidence(floor)
+		if err != nil {
+			return nil, empty, err
+		}
+		if next == nil {
+			return r, view, nil
+		}
+		if view.Snapshot != "" {
+			return nil, empty, fmt.Errorf("retained source evidence predates the required projection")
+		}
+		if floor == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			floor = next
+		}
+		if err := waitForProjectionPoll(ctx); err != nil {
+			return nil, empty, fmt.Errorf("source verification is behind the observed target: %w", err)
+		}
+	}
+}
+
+func (r *syncQueryResult) pendingEvidence(floor map[uint64]uint64) (map[uint64]uint64, error) {
+	invalid := errors.New("missing or incompatible source verification evidence")
+	var reads []publishedObservation
+	switch {
+	case r.Shards != nil:
+		if r.Proof != nil || r.Freshness != nil || json.Unmarshal(r.Shards, &reads) != nil || len(reads) == 0 {
+			return nil, invalid
+		}
+	case r.Proof != nil || r.Freshness != nil:
+		var single publishedObservation
+		if json.Unmarshal(r.Proof, &single.Proof) != nil || json.Unmarshal(r.Freshness, &single.Freshness) != nil {
+			return nil, invalid
+		}
+		reads = []publishedObservation{single}
+	case floor == nil:
+		return nil, nil
+	}
+	if floor != nil && len(reads) != len(floor) {
+		return nil, invalid
+	}
+	targets := make(map[uint64]uint64, len(reads))
+	pending := false
+	for _, o := range reads {
+		if _, seen := targets[o.GroupID]; seen || r.Shards != nil && o.GroupID == 0 || !o.validRevisions() {
+			return nil, invalid
+		}
+		target := *o.Freshness.Target
+		if floor != nil {
+			var ok bool
+			if target, ok = floor[o.GroupID]; !ok {
+				return nil, invalid
+			}
+		}
+		targets[o.GroupID] = target
+		pending = pending || *o.Proof.Read < target
+	}
+	if !pending {
+		return nil, nil
+	}
+	return targets, nil
+}
+
+func (r *syncQueryResult) readHits(view queryFreshness, kind syncReadKind) ([]syncHit, queryFreshness, error) {
+	if kind == orderedRead && !view.readable() {
+		return nil, view, fmt.Errorf("source sync requires an explicit read source")
+	}
+	n := len(r.Hits.Hits)
+	if !view.readable() || r.Hits.Total != nil {
+		total, exact := r.exactTotal()
+		// Sorted cursors can return a single page of a larger query.
+		t := r.Hits.Total
+		paged := kind == orderedRead && n > 0 && t != nil && t.Value != nil && *t.Value >= n && (exact || t.Relation == "gte")
+		if !paged && (!exact || total != n) {
+			return nil, view, fmt.Errorf("incomplete source lookup results")
+		}
+	}
+	return r.Hits.Hits, view, nil
+}
+
+func (w *SyncWriter) verifyRetainedRows(ctx context.Context, ids []string) error {
+	for page := (idReadPages{ids: ids, limit: 1000}); len(page.ids) > 0; {
+		keys, hits, err := page.nextExpected(ctx, w.client.Query, w.table, sourceRowFields())
 		if err != nil {
 			return fmt.Errorf("source retained ID verification: %w", err)
 		}
-		expected := make(map[string]bool, len(keys))
-		for _, id := range keys {
-			expected[id] = true
-		}
-		for _, hit := range hits {
-			if !expected[hit.ID] {
-				return fmt.Errorf("unexpected retained source identity")
-			}
-			delete(expected, hit.ID)
-		}
-		if len(expected) > 0 {
+		if len(hits) != len(keys) {
 			return fmt.Errorf("verified source records are no longer query-visible; refusing completion")
 		}
-	}
-	return nil
-}
-
-func (w *SyncWriter) rangeIsClean(ctx context.Context, ids []string) (bool, queryFreshness, error) {
-	query := map[string]any{"match_all": map[string]any{}}
-	if len(ids) > 0 {
-		query = map[string]any{"bool": map[string]any{"must_not": []any{documentIDsQuery(ids)}}}
-	}
-	body, _ := json.Marshal(map[string]any{"filter_prefix": RecordPrefix(w.sourceID), "query": query, "fields": []string{"_id"}, "limit": 1, "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
-	raw, err := w.client.Query(ctx, w.table, body)
-	if err != nil {
-		return false, queryFreshness{}, fmt.Errorf("source cleanup range: %w", err)
-	}
-	hits, freshness, err := decodeSyncPage(raw)
-	if err != nil {
-		return false, queryFreshness{}, err
-	}
-	for _, hit := range hits {
-		if !strings.HasPrefix(hit.ID, RecordPrefix(w.sourceID)) {
-			return false, queryFreshness{}, fmt.Errorf("source range query returned foreign identity")
+		for _, hit := range hits {
+			got, err := rowProjectionDigest(hit.Source.Document, hit.Source.PendingFor)
+			if err != nil {
+				return err
+			}
+			if !sourceRowMatches(hit, w.sourceID) || got != w.verified[hit.ID] {
+				return fmt.Errorf("verified source projection changed during reconciliation; refusing completion")
+			}
 		}
 	}
-	return len(hits) == 0, freshness, nil
+	return ctx.Err()
 }
-func (w *SyncWriter) waitForCleanRange(ctx context.Context, ids []string) error {
+
+// Count only this writer's exclusive prefix. Neither the query tree nor a
+// retained cursor grows with the size of the inventory.
+func (w *SyncWriter) rangeCount(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	body, _ := json.Marshal(map[string]any{"filter_prefix": w.bounds.From, "count": true, "query": map[string]any{"match_all": map[string]any{}}, "fields": []string{"_id"}, "limit": 1})
+	r, _, err := readSyncEvidence(ctx, w.client.Query, w.table, body)
+	if err != nil {
+		return 0, fmt.Errorf("source cleanup range: %w", err)
+	}
+	n, ok := r.exactTotal()
+	if !ok || len(r.Hits.Hits) != 0 {
+		return 0, fmt.Errorf("source cleanup requires an exact prefix count")
+	}
+	return n, nil
+}
+
+func (w *SyncWriter) waitForRangeCount(ctx context.Context, expected int) error {
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
-		clean, _, err := w.rangeIsClean(wait, ids)
+		n, err := w.rangeCount(wait)
 		if err != nil {
 			return err
 		}
-		if clean {
+		if n == expected {
 			return nil
 		}
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-wait.Done():
-			timer.Stop()
-			return fmt.Errorf("source reconciliation is not query-visible: %w", wait.Err())
-		case <-timer.C:
+		if err := waitForProjectionPoll(wait); err != nil {
+			return fmt.Errorf("source reconciliation is not query-visible: %w", err)
 		}
 	}
 }

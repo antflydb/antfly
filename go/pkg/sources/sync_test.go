@@ -59,7 +59,12 @@ func fixtureScopedMerge(records map[string]map[string]any, page ScopedMergePage)
 			keep[id] = true
 		}
 	}
-	result := MergeResult{Status: "success", NextCursor: cursor, KeyRange: KeyRange{From: cursor, To: end}}
+	result := MergeResult{Status: "success", NextCursor: cursor, KeyRange: KeyRange{From: cursor, To: end}, Failed: []json.RawMessage{}}
+	for id := range records {
+		if id > cursor && (id < end || len(keys) > 0 && id == end) {
+			result.KeysScanned++
+		}
+	}
 	if len(keys) > 0 {
 		result.NextCursor = end
 	} else {
