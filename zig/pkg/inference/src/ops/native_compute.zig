@@ -39305,6 +39305,7 @@ fn tryGqaTiledPagedPrefill(
         attention.kv_position_offset > attention.total_sequence_len or live_keys > attention.total_sequence_len - attention.kv_position_offset or
         (pool.config.dtype != .f16 and pool.config.dtype != .f32)) return false;
     const live_query_offset = attention.total_sequence_len - live_queries;
+    if (try tryBf16CausalPagedPrefill(self, pool, block_ids, layer_index, query, attention, heads, kv_heads, head_dim, output)) return true;
     const span = CausalWindow.keySpan(live_query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
     if (span.begin == span.end) return false;
     // Fixed tiles at fixed positions: a prompt row's attention is the same
@@ -39337,15 +39338,6 @@ fn tryGqaTiledPagedPrefill(
     const max_scratch = 64 * 1024 * 1024;
     if (packed_elements > max_scratch / @sizeOf(f32)) return false;
     const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
-    // The BF16 schedule admits only the full causal prefix. Offsets,
-    // visibility overrides and clipped windows retain their F32 semantics.
-    const bf16_elements = if (!aligned and self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
-        queries == keys and query_offset == 0 and key_offset == 0 and attention.attn_or_mask == null and
-        (attention.sliding_window == 0 or attention.sliding_window >= keys) and
-        self.quantized_activation_policy != .strict_f32 and linalg.attention_bf16.supported())
-        (try linalg.attention_bf16.scratchBytes(256, keys, self.io != null)) / @sizeOf(f32)
-    else
-        0;
     // The F32 schedule's query blocks run on lanes of the kernel pool, each
     // with its own workspace (`flashCausalAttentionHostIntoParallelWithGemm`).
     const lane_plan = try linalg.FlashCausalWorkspace.init(queries, keys, head_dim);
@@ -39355,9 +39347,8 @@ fn tryGqaTiledPagedPrefill(
     // values are the same, only slower.
     const f32_elements = if (wanted_lanes == 1) lane_plan.floats else try std.math.mul(usize, lane_stride, wanted_lanes);
     const one_lane_elements = if (wanted_lanes > 1) lane_plan.floats else 0;
-    var use_bf16 = false;
     var lanes: usize = wanted_lanes;
-    const scratch = for ([_]usize{ bf16_elements, f32_elements, one_lane_elements }, 0..) |workspace, index| {
+    const scratch = for ([_]usize{ f32_elements, one_lane_elements }, 0..) |workspace, index| {
         if (workspace == 0 or workspace > max_scratch / @sizeOf(f32) - workspace_offset) continue;
         const elements = workspace_offset + workspace;
         const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
@@ -39366,8 +39357,7 @@ fn tryGqaTiledPagedPrefill(
             if (self.run_budget) |budget| budget.releaseEstimate(estimate);
             continue;
         };
-        use_bf16 = index == 0;
-        if (index == 2) lanes = 1;
+        if (index == 1) lanes = 1;
         break memory;
     } else return false;
     defer if (self.run_budget) |budget| budget.releaseEstimate(NativeCompute.scratchEstimate(scratch.len * @sizeOf(f32)));
@@ -39391,11 +39381,6 @@ fn tryGqaTiledPagedPrefill(
         @memcpy(v[index * width ..][0..width], row.v[0..width]);
     }
 
-    if (use_bf16) {
-        var storage = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(scratch[workspace_offset..]));
-        try linalg.attention_bf16.causalGrouped256(storage.allocator(), self.io, query, k, v, keys, heads, kv_heads, output);
-        return true;
-    }
     var workspaces: [linalg.attention.flash_causal_max_lanes][]align(64) f32 = undefined;
     for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[workspace_offset + lane * lane_stride ..][0..lane_plan.floats]);
     if (!aligned) {
@@ -39403,6 +39388,57 @@ fn tryGqaTiledPagedPrefill(
         return true;
     }
     try linalg.attention.flashCausalAttentionAlignedRowsParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, attention.sliding_window, queries, lead_rows, live_queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
+    return true;
+}
+
+/// BF16 operands over the whole causal prefix for decoders that opt into BF16
+/// prefill (width-256 heads, four query heads per KV head). Its query tiles
+/// sit at absolute positions and every row attends keys from position 0
+/// (`attention_bf16.causalGrouped256Rows`), so a prompt row gets the same bits
+/// whichever chunk computes it, as on the F32 schedule's fixed blocks.
+/// Admission depends only on the layer's shape, its window and the policy,
+/// never on the chunk: offsets, visibility overrides and windows keep the F32
+/// schedule for every chunk.
+fn tryBf16CausalPagedPrefill(
+    self: *NativeCompute,
+    pool: *runtime.kv.storage.KvStorage,
+    block_ids: []const runtime.kv.block.KvBlockId,
+    layer_index: usize,
+    query: []const f32,
+    attention: AttentionContext,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+) !bool {
+    if (!self.bf16_decoder_prefill or heads != 8 or kv_heads != 2 or head_dim != 256 or attention.attn_or_mask != null or
+        attention.sliding_window != 0 or attention.kv_position_offset != 0 or attention.kv_sequence_len != attention.total_sequence_len or
+        self.quantized_activation_policy == .strict_f32 or !linalg.attention_bf16.supported()) return false;
+    const keys = attention.total_sequence_len;
+    const queries = attention.query_sequence_len;
+    const width = kv_heads * head_dim;
+    const key_values = try std.math.mul(usize, keys, width);
+    const workspace_offset = std.mem.alignForward(usize, 2 * key_values, 64 / @sizeOf(f32));
+    const elements = workspace_offset + (try linalg.attention_bf16.scratchBytes(256, keys, self.io != null)) / @sizeOf(f32);
+    const max_scratch = 64 * 1024 * 1024;
+    if (elements > max_scratch / @sizeOf(f32)) return false;
+    const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
+    if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch return false;
+    defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
+    const scratch = self.allocator.alignedAlloc(f32, .@"64", elements) catch return false;
+    defer self.allocator.free(scratch);
+    const k = scratch[0..key_values];
+    const v = scratch[key_values..][0..key_values];
+    for (0..keys) |index| {
+        const page = index / pool.config.page_size_tokens;
+        if (page >= block_ids.len) return error.InvalidPagedKvState;
+        const row = try pool.readToken(block_ids[page], layer_index, index % pool.config.page_size_tokens);
+        if (row.k.len < width or row.v.len < width) return error.InvalidPagedKvState;
+        @memcpy(k[index * width ..][0..width], row.k[0..width]);
+        @memcpy(v[index * width ..][0..width], row.v[0..width]);
+    }
+    var storage = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(scratch[workspace_offset..]));
+    try linalg.attention_bf16.causalGrouped256Rows(storage.allocator(), self.io, query, k, v, keys - queries, queries, heads, kv_heads, output);
     return true;
 }
 
@@ -40164,6 +40200,63 @@ test "Native paged prefill gives a prompt row the same bits whichever chunk comp
             if (arm != 0) try std.testing.expectEqualSlices(f32, whole, chunked);
         }
     }
+}
+
+test "Native BF16 paged prefill gives a prompt row the same bits whichever chunk computes it" {
+    if (!linalg.attention_bf16.supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const total = 300;
+    const heads = 8;
+    const kv_heads = 2;
+    const head_dim = 256;
+    const width = heads * head_dim;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = kv_heads, .head_dim = head_dim });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, total);
+    const k = try a.alloc(f32, total * kv_heads * head_dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    const query = try a.alloc(f32, total * width);
+    defer a.free(query);
+    var rng = std.Random.DefaultPrng.init(0xbf16);
+    for ([_][]f32{ k, v, query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, total, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const block_ids = manager.blockTable(sequence).?.blocks.items;
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    compute.bf16_decoder_prefill = true;
+    const whole = try a.alloc(f32, total * width);
+    defer a.free(whole);
+    const chunked = try a.alloc(f32, total * width);
+    defer a.free(chunked);
+    const one = [_]usize{total};
+    const splits = [_][]const usize{ &.{ 64, 64, 64, 64, 44 }, &.{ 24, 2, 128, 146 }, &.{ 37, 101, 162 }, &.{ 256, 44 } };
+    for ([_][]const usize{&one} ++ splits, 0..) |sizes, arm| {
+        const out = if (arm == 0) whole else chunked;
+        var start: usize = 0;
+        for (sizes) |rows| {
+            const end = start + rows;
+            const attention: AttentionContext = .{ .mode = .paged_prefill, .total_sequence_len = end, .query_sequence_len = rows, .kv_sequence_len = end, .layer_index = 0 };
+            try std.testing.expect(try tryBf16CausalPagedPrefill(&compute, pool, block_ids, 0, query[start * width .. end * width], attention, heads, kv_heads, head_dim, out[start * width .. end * width]));
+            start = end;
+        }
+        if (arm != 0) try std.testing.expectEqualSlices(f32, whole, chunked);
+    }
+    // The tiled entry selects the BF16 schedule for a two-row chunk too.
+    const first: AttentionContext = .{ .mode = .paged_prefill, .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2, .layer_index = 0 };
+    try std.testing.expect(try tryGqaTiledPagedPrefill(&compute, pool, block_ids, 0, query[0 .. 2 * width], first, heads, kv_heads, head_dim, chunked[0 .. 2 * width]));
+    try std.testing.expectEqualSlices(f32, whole[0 .. 2 * width], chunked[0 .. 2 * width]);
+    // A window keeps the F32 schedule for every chunk.
+    var windowed = first;
+    windowed.sliding_window = 64;
+    try std.testing.expect(!try tryBf16CausalPagedPrefill(&compute, pool, block_ids, 0, query[0 .. 2 * width], windowed, heads, kv_heads, head_dim, chunked[0 .. 2 * width]));
 }
 
 test "Native tiled paged prefill selects strict F32 or a smaller workspace when required" {
