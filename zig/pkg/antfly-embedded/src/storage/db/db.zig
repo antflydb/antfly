@@ -25763,6 +25763,33 @@ pub const DB = struct {
     const SourceRecoverySweep = struct {
         cursor: usize = 0,
         remaining: ?usize = null,
+        cut: ?Cut = null,
+        invalidated: bool = false,
+
+        // The resident owner can swap-remove an inspected entry and move
+        // unvisited work behind our cursor. Compare both revisions under
+        // the scheduler mutex. The durable revision covers committed edits,
+        // the resident revision also covers a rebuilt projection.
+        const Cut = struct {
+            control: u64,
+            resident: u64,
+
+            fn capture(ctx: *AsyncContext) Cut {
+                return .{
+                    .control = ctx.index_repair_scheduler.control_revision,
+                    .resident = ctx.index_repair_scheduler_revision.load(.acquire),
+                };
+            }
+        };
+
+        fn begin(self: *@This(), ctx: *AsyncContext) void {
+            if (self.remaining == null) self.cut = Cut.capture(ctx);
+        }
+
+        fn recheck(self: *@This(), ctx: *AsyncContext) void {
+            self.invalidated = !ctx.index_repair_scheduler.initialized or
+                !std.meta.eql(self.cut.?, Cut.capture(ctx));
+        }
 
         fn window(self: *const @This(), count: usize, limit: usize) IndexRepairInspectionWindow {
             var result = indexRepairInspectionWindow(count, limit, @intCast(self.cursor));
@@ -25791,6 +25818,7 @@ pub const DB = struct {
         lockAtomic(&self.async_context.index_repair_scheduler_mutex);
         defer self.async_context.index_repair_scheduler_mutex.unlock();
         const directory = &self.async_context.index_repair_scheduler;
+        if (sweep) |pass| pass.begin(self.async_context);
         if (source_replay_only and directory.sourceRecoveryCountForIndex(target_index_name) == 0) return selection;
         const summary = directory.summaryForIndex(target_index_name);
         selection.terminal = if (source_replay_only) 0 else summary.terminal;
@@ -25932,6 +25960,7 @@ pub const DB = struct {
         result.remaining = if (options.source_replay_only) directory.sourceRecoveryCountForIndex(options.target_index_name) else summary.runnable + summary.paused + summary.terminal;
         result.wake = if (options.source_replay_only) (if (result.remaining != 0) .immediate else .empty) else summary.wake;
         result.next_retry_at_ms = result.wake.retryAtMs();
+        if (sweep) |pass| pass.recheck(self.async_context);
         self.async_context.index_repair_scheduler_mutex.unlock();
         return result;
     }
@@ -53290,7 +53319,9 @@ pub const DB = struct {
     /// immediately after a successful drain. Never drive ordered producers,
     /// borrowed background quanta or detached snapshots here.
     fn drainLocalSourceRecoveryForIdle(self: *DB, options: ReplayDrainOptions) !void {
-        if (builtin.os.tag == .freestanding or !options.explicit_idle or self.open_mode != .writer or
+        // An unpublished restore may have no enrichment driver. Leave new
+        // source audits to a capable owner, preserving all existing gates.
+        if (builtin.os.tag == .freestanding or !options.explicit_idle or self.open_mode != .writer or self.enrichment_runtime == null or
             self.local_execution.replication_write_gate != null or self.async_context.replay_publication != null or
             !self.core.hasGeneratedEnrichmentTargets()) return;
 
@@ -53333,11 +53364,11 @@ pub const DB = struct {
                 try self.drainReplayStagesUntilStableWithOptions(options);
                 try self.flushAppliedSequencesForIdle();
             }
-            if (result.remaining == 0 or result.wake != .immediate) return;
+            if (!sweep.invalidated and (result.remaining == 0 or result.wake != .immediate)) return;
             if (result.checkpoint_advanced or result.repaired != 0) {
                 sweep.remaining = null;
                 stalled = 0;
-            } else if (result.busy != 0) {
+            } else if (result.busy != 0 or sweep.invalidated) {
                 sweep.remaining = null;
                 stalled += 1;
                 sleepNs(@min(stalled, 8) * std.time.ns_per_ms);
@@ -160389,6 +160420,75 @@ test "producer readiness local receipt migration ignores a retired scheduler sel
     try std.testing.expectError(error.IndexRepairIntentNotFound, db.advanceIndexRepairIntent(a, id, .{}));
 }
 
+fn seedTestSourceDirectory(db: *DB, paused: usize, runnable_tail: bool) !void {
+    const a = std.testing.allocator;
+    _ = try db.indexRepairIntentSummary(a);
+    lockAtomic(&db.async_context.index_repair_scheduler_mutex);
+    defer db.async_context.index_repair_scheduler_mutex.unlock();
+    const count = if (runnable_tail) paused + 1 else paused;
+    for (0..count) |i| {
+        var intent = index_repair_state.IndexRepairIntent{
+            .repair_id = i + 1,
+            .db_identity = 1,
+            .group_id = 1,
+            .replica_id = 1,
+            .root_generation = 1,
+            .index_name = try std.fmt.allocPrint(a, "source-{d}", .{i}),
+            .kind = .graph,
+            .config_hash = 1,
+            .trigger = .replay_artifact_unavailable,
+            .work_class = .initial_build,
+            .source_replay_state = .pending,
+            .detected_sequence = 1,
+            .target_sequence = 1,
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+            .owner_epoch = 0,
+            .automation = if (i == paused) .enabled else .paused,
+        };
+        defer intent.deinit(a);
+        try db.async_context.index_repair_scheduler.upsert(db.async_context.alloc, intent, 1);
+    }
+}
+
+test "producer readiness local receipt migration rescans a job moved behind the cursor" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("moved-source-selection");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const ctx = db.async_context;
+    defer DB.invalidateIndexRepairSchedulerDirectory(ctx);
+    const limit = 8;
+    const paused = limit * DB.index_repair_inspections_per_execution_slot;
+    try seedTestSourceDirectory(&db, paused, true);
+
+    var sweep: DB.SourceRecoverySweep = .{};
+    const first = try db.runStartupIndexRepairQuantum(a, limit, .{ .source_replay_only = true }, &sweep);
+    try std.testing.expectEqual(@as(usize, paused), first.inspected);
+    try std.testing.expect(!sweep.invalidated);
+    try std.testing.expectEqual(@as(usize, 1), sweep.remaining.?);
+
+    // The resident owner's removal puts the last, runnable entry into a
+    // slot that this pass already visited. One final position cannot prove
+    // that the new projection was fully scanned.
+    const directory = &ctx.index_repair_scheduler;
+    DB.noteIndexRepairSchedulerRemove(ctx, directory.identity.?, 8, directory.control_revision + 1);
+    const last = try db.runStartupIndexRepairQuantum(a, limit, .{ .source_replay_only = true }, &sweep);
+    try std.testing.expectEqual(@as(usize, 1), last.inspected);
+    try std.testing.expectEqual(@as(usize, 0), last.attempted);
+    try std.testing.expect(sweep.invalidated);
+    sweep.remaining = null;
+    var next = try db.selectIndexRepairSchedulerQuantumScoped(a, limit, null, true, &sweep);
+    defer next.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), next.repairs.items.len);
+    try std.testing.expectEqual(@as(u128, paused + 1), next.repairs.items[0].repair_id);
+}
+
 test "producer readiness local receipt migration finishes graph admission before explicit idle returns" {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("graph-source-drain");
@@ -160435,6 +160535,17 @@ test "producer readiness local receipt migration finishes graph admission before
     try db.core.store.delete(key);
     manager.invalidateWritePlanSnapshot();
     {
+        // Staging a restored projection can open it without a producer.
+        // No new pending replay or audit acknowledgement is possible then.
+        const runtime = db.enrichment_runtime.?;
+        db.enrichment_runtime = null;
+        defer db.enrichment_runtime = runtime;
+        try db.drainLocalSourceRecoveryForIdle(.{ .explicit_idle = true });
+        try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+        try std.testing.expect(db.local_source_completion_audit_generation != manager.writePlanGeneration());
+        try std.testing.expect(try db.indexRepairIdForIndex(a, "knowledge") == null);
+    }
+    {
         // Waiting behind a resident audit must honor cancellation without
         // spending its wake request or claiming this generation as audited.
         const producer = &db.artifact_producer_scheduler;
@@ -160451,35 +160562,8 @@ test "producer readiness local receipt migration finishes graph admission before
     }
     // A repair catalog can have a whole inspection page of paused jobs
     // before a newly admitted consumer. Leave the resident cursor alone.
-    _ = try db.indexRepairIntentSummary(a);
     const paused = 8 * DB.index_repair_inspections_per_execution_slot;
-    {
-        lockAtomic(&db.async_context.index_repair_scheduler_mutex);
-        defer db.async_context.index_repair_scheduler_mutex.unlock();
-        for (0..paused) |i| {
-            var intent = index_repair_state.IndexRepairIntent{
-                .repair_id = i + 1,
-                .db_identity = 1,
-                .group_id = 1,
-                .replica_id = 1,
-                .root_generation = 1,
-                .index_name = try std.fmt.allocPrint(a, "paused-{d}", .{i}),
-                .kind = .graph,
-                .config_hash = 1,
-                .trigger = .replay_artifact_unavailable,
-                .work_class = .initial_build,
-                .source_replay_state = .pending,
-                .detected_sequence = 1,
-                .target_sequence = 1,
-                .started_at_ms = 1,
-                .updated_at_ms = 1,
-                .owner_epoch = 0,
-                .automation = .paused,
-            };
-            defer intent.deinit(a);
-            try db.async_context.index_repair_scheduler.upsert(db.async_context.alloc, intent, 1);
-        }
-    }
+    try seedTestSourceDirectory(&db, paused, false);
     try db.runUntilIdle();
     try std.testing.expectEqual(@as(usize, paused), (try db.indexRepairIntentSummary(a)).paused);
 
