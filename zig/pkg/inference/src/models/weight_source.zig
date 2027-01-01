@@ -26,7 +26,7 @@ const gguf_tensor_types = @import("../gguf/tensor_types.zig");
 const safetensors = @import("safetensors.zig");
 const c_file = @import("../util/c_file.zig");
 
-var panel_epoch: std.atomic.Value(u64) = .init(1);
+var panel_epoch: platform.atomic.Value(u64) = .init(1);
 fn nextPanelEpoch() u64 {
     var before = panel_epoch.load(.monotonic);
     while (true) {
@@ -291,7 +291,7 @@ pub const QuantizedStorage = struct {
     /// executes. Optional replacement declines while an old reader is active,
     /// preserving exact model-cache charging until the bytes actually retire.
     prepared_group_mutex: std.atomic.Mutex = .unlocked,
-    panel16_epoch: std.atomic.Value(u64) = .init(0),
+    panel16_epoch: platform.atomic.Value(u64) = .init(0),
     allocator: std.mem.Allocator,
 
     pub fn retainPreparedGroup(self: *const QuantizedStorage) ?PreparedGroupCache {
