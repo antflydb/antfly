@@ -1067,6 +1067,7 @@ jobs:
             test_backup_restore.py::test_archive_diagnostics_only_read_the_current_attempt
             test_backup_restore.py::test_quepaxa_enrollment_observes_other_gateways_without_resubmitting
             test_standalone_harness.py::test_root_enrollment_observes_exact_identity_without_replaying
+            test_standalone_harness.py::test_root_enrollment_status_shares_one_deadline_across_gateways
             test_standalone_harness.py::test_root_enrollment_requires_a_retryable_outcome_marker
             test_standalone_harness.py::test_root_enrollment_requires_direct_completed_receipts
             test_standalone_harness.py::test_root_enrollment_records_only_known_status_failures
@@ -1138,6 +1139,8 @@ jobs:
             test_managed_enrollment.py::test_managed_document_get_preserves_the_first_access_decision
             test_managed_enrollment.py::test_managed_document_get_caps_cold_reads_by_the_remaining_window
             test_managed_enrollment.py::test_managed_document_batch_never_retries_an_ambiguous_reply
+            test_managed_enrollment.py::test_managed_enrollment_sql_observes_one_ticket_across_response_loss
+            test_managed_enrollment.py::test_managed_intent_denial_requires_a_direct_refusal_and_unchanged_ticket
             test_managed_enrollment.py::test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe
             test_managed_enrollment.py::test_checkpoint_data_leader_surfaces_failed_authorization
             test_managed_enrollment.py::test_checkpoint_reopen_refreshes_reports_and_requires_a_new_term

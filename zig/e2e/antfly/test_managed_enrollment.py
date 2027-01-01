@@ -362,6 +362,271 @@ def test_managed_document_get_caps_cold_reads_by_the_remaining_window(monkeypatc
     assert 0 < last.read_timeout <= 2
 
 
+def _managed_enrollment_sql(
+    post,
+    url,
+    auth,
+    action,
+    statement,
+    parameters,
+    ticket=None,
+    expected=200,
+    prepared_id=None,
+):
+    """Only an identical, authenticated ticket can recover a lost completion."""
+    if action not in ("prepare", "observe", "execute") or (
+        action != "prepare" and not ticket
+    ):
+        raise AssertionError("invalid managed SQL request")
+    if expected != 200 and (action != "observe" or expected != 403):
+        raise AssertionError("negative executions require the single-shot denial probe")
+    request = {"parameters": parameters}
+    if prepared_id is None:
+        request["statement"] = statement
+    else:
+        url += f"/prepared/{prepared_id}/execute"
+    managed = {} if ticket is None else {"ticket": ticket}
+    attempts = Counter()
+    deadline = time.monotonic() + 60
+    attempt = action
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = post(
+                url,
+                json={**request, "managed_write": {**managed, "action": attempt}},
+                auth=auth,
+                timeout=Timeout(total=remaining, connect=5, read=25),
+                allow_redirects=False,
+            )
+        except (requests.ConnectionError, requests.Timeout) as error:
+            attempts[attempt, type(error).__name__] += 1
+        else:
+            if time.monotonic() > deadline:
+                break
+            status = response.status_code
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            code = body.get("code") if isinstance(body, dict) else None
+            if not isinstance(code, str) or not re.fullmatch(r"[0-9A-Z]{5}", code):
+                code = None
+            if (
+                status in (503, 504)
+                or (status, code) == (409, "40003")
+                or (action == "execute" and (status, code) == (400, "57014"))
+            ):
+                attempts[attempt, status, code] += 1
+            else:
+                required = 200 if attempt != action else expected
+                if (
+                    status != required
+                    or response.headers.get("Cache-Control") != "no-store"
+                ):
+                    raise AssertionError(
+                        f"managed SQL {attempt} HTTP {status} code={code}"
+                    )
+                if not isinstance(body, dict):
+                    raise AssertionError("invalid managed SQL response")
+                if attempt == action:
+                    return body
+                # A successful observation is not the EXECUTE completion.
+                # Reuse the original ticket, including when it is committed.
+                observed = body.get("managed_write")
+                if not isinstance(observed, dict) or observed.get("state") not in (
+                    "unknown",
+                    "committed",
+                ):
+                    raise AssertionError("unusable managed SQL ticket observation")
+                attempts[attempt, observed["state"]] += 1
+                attempt = action
+                continue
+        # An uncertain execution always goes through OBSERVE. Unavailable
+        # observations stay in this state and never reissue a mutation.
+        if action == "execute":
+            attempt = "observe"
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    raise AssertionError(f"managed SQL unavailable: {dict(attempts)}")
+
+
+def test_managed_enrollment_sql_observes_one_ticket_across_response_loss(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+
+    def reply(status, body):
+        response = Mock(status_code=status, headers={"Cache-Control": "no-store"})
+        response.json.return_value = body
+        return response
+
+    def run(post, action="execute", expected=200):
+        return _managed_enrollment_sql(
+            post,
+            "http://owner/sql",
+            ("user", "private"),
+            action,
+            None,
+            [24],
+            "original",
+            expected,
+            prepared_id="session",
+        )
+
+    ok = reply(200, {"rows_affected": 1})
+    denied = reply(403, {"code": "42501", "message": "private"})
+    for state in ("unknown", "committed"):
+        observed = reply(200, {"managed_write": {"state": state}})
+        post = Mock(
+            side_effect=[requests.ReadTimeout(), reply(503, None), observed, ok]
+        )
+        assert run(post) == {"rows_affected": 1}
+        assert post.call_count == 4
+        for item, action in zip(
+            post.call_args_list,
+            ("execute", "observe", "observe", "execute"),
+            strict=True,
+        ):
+            assert item.args == ("http://owner/sql/prepared/session/execute",)
+            assert item.kwargs["allow_redirects"] is False
+            assert item.kwargs["timeout"].connect_timeout == 5
+            assert item.kwargs["json"] == {
+                "parameters": [24],
+                "managed_write": {"action": action, "ticket": "original"},
+            }
+
+    for history in (
+        [denied],
+        [reply(307, None)],
+        [requests.ReadTimeout(), denied],
+        [
+            reply(409, {"code": "40003"}),
+            reply(200, {"managed_write": {"state": "expired"}}),
+        ],
+    ):
+        post = Mock(side_effect=history)
+        with pytest.raises(AssertionError) as failure:
+            run(post)
+        assert "private" not in str(failure.value)
+        assert post.call_count == len(history)
+
+    post = Mock(return_value=denied)
+    assert run(post, "observe", 403)["code"] == "42501"
+    with pytest.raises(AssertionError, match="single-shot"):
+        run(post, expected=403)
+    post.assert_called_once()
+
+    def blocked(*_args, **kwargs):
+        now[0] += min(25, kwargs["timeout"].total)
+        raise requests.ReadTimeout("private")
+
+    post = Mock(side_effect=blocked)
+    with pytest.raises(AssertionError, match="managed SQL unavailable"):
+        run(post)
+    assert [
+        p.kwargs["json"]["managed_write"]["action"] for p in post.call_args_list
+    ] == ["execute", "observe", "observe"]
+    assert post.call_args_list[-1].kwargs["timeout"].total == 9.5
+
+
+def _require_managed_intent_denial(
+    post, url, *, auth, statement, changed_parameters, ticket, observe_original
+):
+    """A denial of OBSERVE cannot stand in for a denial of EXECUTE."""
+
+    def uncommitted():
+        if observe_original()["managed_write"] != {"state": "unknown"}:
+            raise AssertionError("original ticket changed during intent denial")
+
+    uncommitted()
+    try:
+        response = post(
+            url,
+            auth=auth,
+            json={
+                "statement": statement,
+                "parameters": changed_parameters,
+                "managed_write": {"action": "execute", "ticket": ticket},
+            },
+            timeout=Timeout(total=30, connect=5, read=30),
+            allow_redirects=False,
+        )
+    except (requests.ConnectionError, requests.Timeout):
+        # A lost denial is not proof. Read only the original authorized
+        # tuple, never replay the changed request or print its contents.
+        uncommitted()
+        raise AssertionError("missing direct managed EXECUTE denial") from None
+    uncommitted()
+    if (
+        response.status_code != 403
+        or response.headers.get("Cache-Control") != "no-store"
+    ):
+        raise AssertionError(
+            f"expected no-store EXECUTE denial, got HTTP {response.status_code}"
+        )
+    try:
+        denied = response.json().get("code") == "42501"
+    except (ValueError, AttributeError):
+        denied = False
+    if not denied:
+        raise AssertionError("expected SQLSTATE 42501 for mismatched intent")
+
+
+def test_managed_intent_denial_requires_a_direct_refusal_and_unchanged_ticket():
+    def reply(status=403, code="42501", cache="no-store"):
+        response = Mock(status_code=status, headers={"Cache-Control": cache})
+        response.json.return_value = {"code": code, "message": "private"}
+        return response
+
+    def probe(post, observe):
+        _require_managed_intent_denial(
+            post,
+            "http://owner/sql",
+            auth=("writer", "private"),
+            statement="INSERT",
+            changed_parameters=[25],
+            ticket="original",
+            observe_original=observe,
+        )
+
+    pending = {"managed_write": {"state": "unknown"}}
+    committed = {"managed_write": {"state": "committed"}}
+    for result, expected in (
+        (reply(), None),
+        (reply(200), "EXECUTE denial"),
+        (reply(307), "EXECUTE denial"),
+        (reply(503), "EXECUTE denial"),
+        (reply(code="40003"), "42501"),
+        (reply(cache="public"), "no-store"),
+        (requests.ReadTimeout("private"), "missing direct"),
+        (requests.ConnectionError("private"), "missing direct"),
+    ):
+        observe = Mock(return_value=pending)
+        post = Mock(side_effect=[result])
+        if expected is None:
+            probe(post, observe)
+        else:
+            with pytest.raises(AssertionError, match=expected) as failure:
+                probe(post, observe)
+            assert "private" not in str(failure.value)
+        assert observe.call_count == 2
+        post.assert_called_once()
+        sent = post.call_args.kwargs
+        assert sent["allow_redirects"] is False
+        assert sent["timeout"].total == 30 and sent["timeout"].connect_timeout == 5
+        assert sent["json"]["parameters"] == [25]
+        assert sent["json"]["managed_write"] == {
+            "action": "execute",
+            "ticket": "original",
+        }
+    for observations in ([committed], [pending, committed]):
+        post = Mock(return_value=reply())
+        with pytest.raises(AssertionError, match="original ticket changed"):
+            probe(post, Mock(side_effect=observations))
+        assert post.call_count == len(observations) - 1
+
+
 def _submit_document_batch(send, *, timeout_s):
     # This fixture talks directly to the gateway. Only its explicit
     # pre-admission 503 can be retried. requests.Response is falsey for
@@ -1777,7 +2042,7 @@ def _managed_error_classes(offsets):
                     rb"stage=(?:preparation|connection|admission|binding|receipt|execution|completion) "
                     rb"request=(?:signaled|expired|active) err="
                     rb"(?=(?:Canceled|Cancelled|QueryCanceled|DeadlineExceeded|Timeout)(?:\s|$))|"
-                    rb"pgwire statement failed internally err=|managed checkpoint "
+                    rb"pgwire (?:startup|statement) failed internally err=|managed checkpoint "
                     rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
                     rb"managed SQL (?:failed|deferred) action=(?:prepare|execute|observe) stage=[a-z_]+ err=|"
                     rb"SQL command busy stage=[a-z_]+ phase=[a-z_]+ pending=|"
@@ -1809,6 +2074,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         + b"managed SQL deferred action=prepare stage=admission err=SqlConnectionBusy ticket=private\n"
         + b"pgwire enrollment unresolved phase=notification class=DeadlineExceeded principal=private\n"
         + b"pgwire enrollment unresolved phase=other class=private\n"
+        + b"pgwire startup failed internally err=StartupTimeout detail=private\n"
         + b"pgwire statement stopped job=execute stage=execution request=active err=Timeout sql=private\n"
         + b"pgwire statement stopped job=probe stage=preparation request=expired err=QueryCanceled catalog=private\n"
         + b"pgwire statement stopped job=private stage=preparation request=expired err=Timeout\n"
@@ -1826,6 +2092,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "metadata-2" in result and "data-4" in result and "-9" in result
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
     assert "phase=notification class=DeadlineExceeded" in result
+    assert "pgwire startup failed internally err=StartupTimeout" in result
     assert "delivery unconfirmed group=7 err=Timeout" in result
     assert "term=1 index=93 budget_ms=5900 err=DeadlineExceeded" in result
     assert "job=execute stage=execution request=active err=Timeout" in result
@@ -6163,12 +6430,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
     def connect(node_id, user="admin", password=AUTH_BOOTSTRAP_PASSWORD):
         offsets = _managed_log_offsets(cluster)
+        started = time.monotonic()
         try:
             return _connect_after_publication(open_session, node_id, user, password)
         except psycopg.OperationalError as exc:
             # The encrypted volume is detached at teardown. Keep the phase
             # and error class without copying credentials or signed tickets.
-            exc.add_note(_managed_checkpoint_diagnostics(cluster, offsets))
+            exc.add_note(
+                f"pgwire startup metadata={node_id} elapsed_s={time.monotonic() - started:.2f} "
+                + _managed_checkpoint_diagnostics(cluster, offsets)
+            )
             raise
 
     origin = cluster.current_metadata_worker_id()
@@ -6393,82 +6664,17 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         def managed_sql(
             action, statement, parameters, ticket=None, expected=200, prepared_id=None
         ):
-            managed = {"action": action}
-            if ticket is not None:
-                managed["ticket"] = ticket
-            request = {"parameters": parameters, "managed_write": managed}
-            if prepared_id is None:
-                url = http_sql_url
-                request["statement"] = statement
-            else:
-                url = http_sql_url + f"/prepared/{prepared_id}/execute"
-
-            reconcile = False
-            attempts = Counter()
-
-            def call():
-                nonlocal reconcile
-                attempt = "observe" if reconcile else action
-                payload = {**request, "managed_write": {**managed, "action": attempt}}
-                try:
-                    response = requests.post(
-                        url,
-                        json=payload,
-                        auth=(writer, password),
-                        timeout=5,
-                    )
-                except (requests.ConnectionError, requests.Timeout) as error:
-                    attempts[attempt, type(error).__name__] += 1
-                    reconcile = action == "execute"
-                    return None
-                if (
-                    response.status_code in (503, 504)
-                    or (
-                        response.status_code == 409
-                        and response.json().get("code") == "40003"
-                    )
-                    or (
-                        action == "execute"
-                        and ticket is not None
-                        and expected == 200
-                        and response.status_code == 400
-                        and response.json().get("code") == "57014"
-                    )
-                ):
-                    # Do not include ticket bytes, SQL parameters or response
-                    # bodies in the retry diagnostics.
-                    try:
-                        code = response.json().get("code")
-                    except (ValueError, AttributeError):
-                        code = None
-                    if not isinstance(code, str) or len(code) != 5:
-                        code = None
-                    attempts[attempt, response.status_code, code] += 1
-                    # Observe the original ticket before retrying an execution
-                    # whose completion may have been lost at the deadline.
-                    reconcile = action == "execute"
-                    return None
-                if reconcile:
-                    assert response.status_code == 200, response.text
-                    state = response.json()["managed_write"]["state"]
-                    assert state in ("unknown", "committed"), state
-                    attempts[attempt, state] += 1
-                    # Reissue the same ticket to check the original SQL
-                    # completion, including when OBSERVE found its receipt.
-                    reconcile = False
-                    return None
-                return response
-
-            response = wait_until(
-                call,
-                timeout_s=20,
-                interval_s=0.25,
-                ready_when=lambda result: result is not None,
+            return _managed_enrollment_sql(
+                requests.post,
+                http_sql_url,
+                (writer, password),
+                action,
+                statement,
+                parameters,
+                ticket,
+                expected,
+                prepared_id,
             )
-            assert response is not None, (dict(attempts), cluster.debug_logs())
-            assert response.status_code == expected, response.text
-            assert response.headers.get("Cache-Control") == "no-store"
-            return response.json()
 
         with ExitStack() as sql_connections:
             reader_conn = sql_connections.enter_context(
@@ -6567,12 +6773,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             insert_ticket = managed_sql("prepare", http_insert, insert_parameters)[
                 "managed_write"
             ]["ticket"]
-            managed_sql(
-                "execute",
-                http_insert,
-                [http_key, 25, insert_parameters[2]],
-                insert_ticket,
-                expected=403,
+            _require_managed_intent_denial(
+                requests.post,
+                http_sql_url,
+                auth=(writer, password),
+                statement=http_insert,
+                changed_parameters=[http_key, 25, insert_parameters[2]],
+                ticket=insert_ticket,
+                observe_original=lambda: managed_sql(
+                    "observe", http_insert, insert_parameters, insert_ticket
+                ),
             )
             assert (
                 managed_sql("execute", http_insert, insert_parameters, insert_ticket)[

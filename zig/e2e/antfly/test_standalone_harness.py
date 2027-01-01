@@ -1843,6 +1843,70 @@ def test_root_enrollment_observes_exact_identity_without_replaying(
     assert clock.now <= 3
 
 
+@pytest.mark.parametrize("decision", [200, 401, 403, 409])
+def test_root_enrollment_status_shares_one_deadline_across_gateways(
+    monkeypatch, decision
+):
+    import store_root_fixture
+    import urllib3.util.timeout
+
+    clock = SimpleNamespace(now=0.0)
+    timer = SimpleNamespace(
+        monotonic=lambda: clock.now,
+        sleep=lambda delay: setattr(clock, "now", clock.now + delay),
+    )
+    monkeypatch.setattr(store_root_fixture, "time", timer)
+    monkeypatch.setattr(urllib3.util.timeout, "time", timer)
+    identity = {"node_id": 5}
+    proof = {"identity": identity, "signature": "private"}
+    routes = [f"http://gateway:{port}/db/v1" for port in range(1111, 1117)]
+    calls = []
+
+    def resolve(remaining):
+        assert remaining == 30 - clock.now
+        return routes[len(calls)]
+
+    def post(url, *, json, timeout, allow_redirects, **kwargs):
+        calls.append(url)
+        assert allow_redirects is False
+        if len(calls) == 1:
+            assert json == proof and timeout == 5
+            clock.now += timeout
+            raise requests.ReadTimeout("unconfirmed enrollment")
+
+        assert json == identity
+        assert timeout.total == 30 - clock.now
+        assert timeout.connect_timeout == 5
+        timeout.start_connect()
+        clock.now += 0.25
+        if len(calls) == 2:
+            assert timeout.read_timeout == 13
+            clock.now += timeout.read_timeout
+            raise requests.ReadTimeout("slow gateway")
+        assert timeout.read_timeout == pytest.approx(30 - clock.now)
+        reply = requests.Response()
+        reply.status_code = (503, 504, 404, decision)[len(calls) - 3]
+        reply._content = b'{"node_id":5}'
+        if len(calls) == len(routes):
+            clock.now += 10
+        return reply
+
+    def enroll():
+        store_root_fixture.enroll_store_root_once(
+            SimpleNamespace(post=post), None, proof, resolve_api_url=resolve
+        )
+
+    if decision == 200:
+        enroll()
+    else:
+        with pytest.raises(AssertionError, match=f"status@1116={decision}"):
+            enroll()
+    assert calls == [routes[0] + "/store-roots/enroll"] + [
+        route + "/store-roots/enrollment-status" for route in routes[1:]
+    ]
+    assert clock.now < 30
+
+
 @pytest.mark.parametrize(
     "status, body",
     [
@@ -1934,7 +1998,7 @@ def test_root_enrollment_records_only_known_status_failures(monkeypatch):
         response.headers["X-Antfly-Raft-Mutation-Outcome"] = "private"
         response._content = replies.pop(0)
         if not replies:
-            now[0] += kwargs["timeout"]
+            now[0] += kwargs["timeout"].total
         return response
 
     with pytest.raises(AssertionError) as exc:
@@ -1972,7 +2036,7 @@ def test_root_enrollment_reports_both_phases_without_disclosing_the_proof(monkey
             response.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
             response._content = b'{"error":"MetadataMutationOutcomeUnknown"}'
             return response
-        clock.now += kwargs["timeout"]
+        clock.now += kwargs["timeout"].total
         raise requests.ReadTimeout("sensitive details")
 
     with pytest.raises(AssertionError) as exc:
@@ -2155,15 +2219,17 @@ def test_root_enrollment_observation_follows_leader_without_replaying(monkeypatc
         return "http://old/db/v1" if len(budgets) <= 2 else "http://new/db/v1"
 
     def post(url, **kwargs):
-        assert 0 < kwargs["timeout"] <= 1 - now[0]
+        timeout = kwargs["timeout"]
         result = requests.Response()
         if url.endswith("/enroll"):
+            assert 0 < timeout <= 1 - now[0]
             writes.append(url)
             result.status_code = 503
             result._content = json.dumps(
                 {"error": "MetadataMutationOutcomeUnknown"}
             ).encode()
         else:
+            assert 0 < timeout.connect_timeout == timeout.total <= 1 - now[0]
             reads.append(url)
             assert kwargs["json"] == identity
             result.status_code = 503 if len(reads) == 1 else 200
