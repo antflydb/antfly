@@ -145,7 +145,16 @@ pub fn Session(comptime Source: type) type {
         /// Wait only on the exact predecessor (absence for a new job).
         /// An interrupted observation cannot turn a lost reply into a
         /// definite rejection, even if the worker is no longer assigned.
-        fn observe(source: Source, alloc: std.mem.Allocator, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64, prior: ?*const Self, failure: anyerror) !Self {
+        fn observe(source: Source, alloc: std.mem.Allocator, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64, prior: ?*const Self, write_error: ?anyerror) !Self {
+            const failure = write_error orelse error.MetadataMutationOutcomeUnknown;
+            // Distinguish a missing checkpoint after an acknowledged write
+            // from a lost reply. These diagnostics never authorize resubmission.
+            var last_read: []const u8 = "NotRead";
+            errdefer if (prior == null and diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs())) {
+                std.log.warn("backup admission unresolved reply={s} observation={s}", .{
+                    if (write_error) |err| @errorName(err) else "Acknowledged", last_read,
+                });
+            };
             for ([_]u32{ 0, 10, 25, 50, 100, 200, 250 }) |delay_ms| {
                 if (delay_ms > 0) {
                     if (failure != error.MetadataMutationOutcomeUnknown) return failure;
@@ -155,6 +164,7 @@ pub fn Session(comptime Source: type) type {
                 }
                 request.ensureActive() catch return failure;
                 var current = (load(alloc, source, read, write, request, id) catch |err| {
+                    last_read = @errorName(err);
                     // The successor may have the checkpoint before its read
                     // barrier is ready. Only repeat the observation. A corrupt
                     // record or a lost grant must never authorize another CAS.
@@ -164,6 +174,7 @@ pub fn Session(comptime Source: type) type {
                         else => return failure,
                     }
                 }) orelse {
+                    last_read = "Absent";
                     if (prior == null) continue;
                     return failure;
                 };
@@ -254,7 +265,7 @@ pub fn Session(comptime Source: type) type {
             };
             // Even an acknowledged admission needs the current progress, which
             // may be served by another voter. Keep the original attempt identity.
-            var current = try observe(source, alloc, read, write, request, job.id, null, failure orelse error.MetadataMutationOutcomeUnknown);
+            var current = try observe(source, alloc, read, write, request, job.id, null, failure);
             errdefer current.deinit();
             if (!std.mem.eql(u8, &current.plan_digest, &digest)) return failure orelse error.BackupCohortChanged;
             return current;

@@ -104,6 +104,8 @@ from recovery_files import (
     contains_marker,
     embedded_markers,
     file_sha256,
+    log_positions,
+    recent_log_blocks,
 )
 from replication_coverage import assert_catalog_outcome
 from replication_recovery_workload import (
@@ -1545,9 +1547,11 @@ def _create_native_archive(cluster, session, payload):
     # the reservation. Never replay a timeout or an ambiguous write.
     deadline = time.monotonic() + 30
     while True:
-        response = session.post(
-            f"{cluster.backup_url(timeout_s=30)}/backup", json=payload, timeout=60
+        url = f"{cluster.backup_url(timeout_s=30)}/backup"
+        positions = tuple(
+            log_positions((*cluster.metadata_log_paths, *cluster.data_log_paths))
         )
+        response = session.post(url, json=payload, timeout=60)
         if (
             response.status_code != 503
             or response.json().get("code") != "backup_decoder_unavailable"
@@ -1556,17 +1560,16 @@ def _create_native_archive(cluster, session, payload):
             try:
                 return _check_response(response)
             except AssertionError as exc:
-                # Extract only the last phase and error class on each voter.
-                for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
-                    last = None
-                    with log.open(errors="replace") as lines:
-                        for line in lines:
-                            if match := re.search(
-                                r"backup failed phase=\w+ class=\w+", line
-                            ):
-                                last = match.group()
-                    if last:
-                        exc.add_note(f"{log.name}: {last}")
+                # Include only this request's diagnostic categories, never
+                # repository names, row values or lines from a prior attempt.
+                for log, block in recent_log_blocks(positions):
+                    for pattern in (
+                        rb"backup admission unresolved reply=[A-Z][A-Za-z0-9_]{0,79} observation=[A-Z][A-Za-z0-9_]{0,79}",
+                        rb"backup failed phase=[a-z_]{1,64} class=[A-Z][A-Za-z0-9_]{0,79}",
+                    ):
+                        hits = re.findall(pattern + rb'(?=\r?\n|"|\x1b\[0m)', block)
+                        if hits:
+                            exc.add_note(f"{log.name}: {hits[-1].decode('ascii')}")
                 raise
         time.sleep(0.5)
 
@@ -5640,6 +5643,49 @@ def test_native_archive_retries_only_rejected_preparation(status, code, retry):
         with pytest.raises(AssertionError, match="POST .* failed"):
             _create_native_archive(cluster, session, payload)
         assert session.post.call_count == 1
+
+
+def test_archive_diagnostics_only_read_the_current_attempt(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    live, rotated = tmp_path / "data-4.log", tmp_path / "metadata-1.log"
+    old = b"backup failed phase=cohort_preparation class=InvalidBackupCohort\n"
+    live.write_bytes(old)
+    rotated.touch()
+    cluster = SimpleNamespace(
+        backup_url=lambda timeout_s: "http://fixture",
+        metadata_log_paths=[rotated],
+        data_log_paths=[live],
+    )
+
+    def reject(url, **kwargs):
+        rotated.rename(tmp_path / "previous.log")
+        rotated.write_bytes(old)
+        with live.open("ab") as stream:
+            stream.write(b"private repository /do-not-report\n")
+            stream.write(
+                b"backup admission unresolved reply=Acknowledged observation=Absent\n"
+            )
+            stream.write(
+                b"backup failed phase=cohort_admission class=MetadataMutationOutcomeUnknown\n"
+            )
+            stream.write(b"backup failed phase=cohort_admission class=Truncated")
+        response = requests.Response()
+        response.status_code = 409
+        response.request = requests.Request("POST", url).prepare()
+        response._content = b'{"code":"backup_outcome_ambiguous"}'
+        return response
+
+    session = Mock()
+    session.post.side_effect = reject
+    with pytest.raises(AssertionError, match="POST .* failed") as failure:
+        _create_native_archive(cluster, session, {"backup_id": "original"})
+    session.post.assert_called_once()
+    assert failure.value.__notes__ == [
+        "data-4.log: backup admission unresolved reply=Acknowledged observation=Absent",
+        "data-4.log: backup failed phase=cohort_admission class=MetadataMutationOutcomeUnknown",
+    ]
 
 
 @pytest.mark.parametrize(

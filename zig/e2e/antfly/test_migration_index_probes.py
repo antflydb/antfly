@@ -27,6 +27,7 @@ import pytest
 from blake3 import blake3
 
 import encryption_qualification as migration
+from recovery_files import log_positions
 from recovery import operation_control
 from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
@@ -1141,11 +1142,11 @@ def test_voter_sql_diagnostic_only_discloses_recognized_categories(message, cate
 
 
 def test_voter_cancellation_reports_only_new_complete_stage_markers(tmp_path):
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     log = tmp_path / "log"
     log.write_bytes(b"warning: managed_read_failure stage=owner class=Timeout\n")
-    start = tuple(_log_positions([log]))
+    start = tuple(log_positions([log]))
     with log.open("ab") as stream:
         stream.write(b"warning: managed_read_failure stage=endpoint class=Timeout\n")
         stream.write(b"managed_read_failure stage=admission class=DeadlineExceeded\r\n")
@@ -1213,7 +1214,7 @@ def test_voter_uncertain_outcome_is_terminal_and_sanitized(message, category):
 def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
     from datetime import timedelta
 
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     response = SimpleNamespace(
         elapsed=timedelta(milliseconds=753),
@@ -1228,7 +1229,7 @@ def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
     log = tmp_path / "log"
     marker = b"implicit SQL failure stage="
     log.write_bytes(marker + b"commit phase=active mutation=false err=Stale\n")
-    start = tuple(_log_positions([log]))
+    start = tuple(log_positions([log]))
     with log.open("ab") as file:
         file.write(
             marker + b"commit phase=deciding mutation=false err=DeadlineExceeded\n"
@@ -1250,7 +1251,7 @@ def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
 def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
     tmp_path,
 ):
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     response = SimpleNamespace(
         status_code=409,
@@ -1259,7 +1260,7 @@ def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
     marker = b"scoped SQL admission failure stage="
     path = tmp_path / "log"
     path.write_bytes(marker + b"admit err=TooOld\n")
-    start = tuple(_log_positions([path]))
+    start = tuple(log_positions([path]))
     with path.open("ab") as stream:
         stream.write(marker + b"session err=DeadlineExceeded\r\n")
         stream.write(marker + b"session err=DeadlineExceeded\n")
@@ -1289,7 +1290,7 @@ def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
 
 
 def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
-    from retained_statement_qualification import _StatementFailure, _log_positions
+    from retained_statement_qualification import _StatementFailure
 
     response = SimpleNamespace(
         status_code=409,
@@ -1301,7 +1302,7 @@ def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
     paths = (file, rotated)
     for path in paths:
         path.write_bytes(marker + b"Stale cleanup=Private\n")
-    start = tuple(_log_positions(paths))
+    start = tuple(log_positions(paths))
     rotated.rename(tmp_path / "old")
     rotated.write_bytes(marker + b"Rotated cleanup=Private\n" * 10)
     with file.open("ab") as stream:
