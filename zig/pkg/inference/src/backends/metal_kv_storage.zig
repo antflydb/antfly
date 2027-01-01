@@ -407,6 +407,7 @@ pub const MetalKvStorage = struct {
         ring_page_count: usize,
         key_row_bytes: usize,
         v_row_stride: usize,
+        preserve_rows: bool,
     ) !void {
         if (self.cold_bank) |bank| {
             if (!bank.adopted or ring_page_count != 0 or page_size_tokens != bank.window.page_size) return error.DeviceWriteFallback;
@@ -422,10 +423,13 @@ pub const MetalKvStorage = struct {
         if (required_tokens <= current) return;
         if (self.capacity_owners[slot][0] != null or self.capacity_owners[slot][1] != null) return error.DeviceKvCapacityAdmissionRequired;
         self.capacity_epoch = try std.math.add(u64, self.capacity_epoch, 1);
+        // Without live rows the runtime retires a growing plane before it
+        // allocates the replacement, so the slot's planes are gone from here.
+        if (!preserve_rows) self.slot_buffer_capacity_tokens[slot] = 0;
         const exact = ring_page_count > 0;
         if (!exact) if (requestBackingCapacity(self.prefill_backing_capacity, required_tokens, page_size_tokens)) |known| {
             // A refusal leaves the ordinary growth step below in charge.
-            if (metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(self.runtime, slot, @backingInt(self.format), known, key_row_bytes, v_row_stride) == 0) {
+            if (metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(self.runtime, slot, @backingInt(self.format), known, key_row_bytes, v_row_stride, preserve_rows) == 0) {
                 self.slot_buffer_capacity_tokens[slot] = known;
                 return;
             }
@@ -441,6 +445,7 @@ pub const MetalKvStorage = struct {
             target,
             key_row_bytes,
             v_row_stride,
+            preserve_rows,
         );
         if (rc != 0) return error.DeviceWriteFallback;
         self.slot_buffer_capacity_tokens[slot] = target;
@@ -804,6 +809,7 @@ pub const MetalKvStorage = struct {
                 0,
                 key_row_bytes,
                 v_row_stride,
+                true,
             );
             const selected_rc = metal_runtime.antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
                 self.runtime,
@@ -867,6 +873,7 @@ pub const MetalKvStorage = struct {
                 ring_page_count,
                 key_row_bytes,
                 v_row_stride,
+                !write.no_live_rows,
             ) catch break :paged -9999;
             binding.physical_base_tokens = if (ring_page_count > 0) 0 else block_offsets[0];
             binding.logical_contiguous = extent.contiguous;
@@ -915,6 +922,7 @@ pub const MetalKvStorage = struct {
                 ring_page_count,
                 key_row_bytes,
                 v_row_stride,
+                !write.no_live_rows,
             ) catch break :blk -9999;
             break :blk metal_runtime.antfly_metal_decode_runtime_update_attention_span_from_f32_key_device_slot(
                 self.runtime,
@@ -1035,6 +1043,7 @@ pub const MetalKvStorage = struct {
             ring_page_count,
             layout.key_row_bytes,
             layout.v_row_stride,
+            !reserve.no_live_rows,
         );
     }
 
@@ -1238,6 +1247,7 @@ pub const MetalKvStorage = struct {
             destination_capacity,
             layout.key_row_bytes,
             layout.v_row_stride,
+            true,
         );
         if (reserve_rc != 0) return error.DeviceWriteFallback;
         self.slot_buffer_capacity_tokens[destination_slot] = destination_capacity;
@@ -1431,7 +1441,7 @@ pub const MetalKvStorage = struct {
             const planes = try source.exactPlaneLayout(original, request.tokens, donor.heads, donor.dim);
             const width = @as(usize, donor.heads) * donor.dim;
             const binding = try destination.acquireBinding(.{ .sequence_id = request.destination_sequence, .layer_index = donor.layer }, 0, true, false);
-            try destination.reserveSlotCapacity(binding.slot, request.capacity, request.page_size, 0, planes.key_row_bytes, width);
+            try destination.reserveSlotCapacity(binding.slot, request.capacity, request.page_size, 0, planes.key_row_bytes, width, true);
             const target = try destination.slotInfo(binding.slot);
             const bytes = try std.math.mul(usize, request.tokens, planes.key_row_bytes);
             if (target.encoded_key_handle == null or target.v_handle == null or bytes > target.encoded_key_capacity or bytes > target.v_capacity) return error.DeviceKvCloneUnsupported;
@@ -2276,6 +2286,7 @@ test "selected Metal GPU scorer matches decoded-key oracle before and after repa
                 rows,
                 layout.key_row_bytes,
                 layout.v_row_stride,
+                true,
             ));
             break :blk try owned.slotInfo(binding.slot);
         } else null;
@@ -2649,6 +2660,7 @@ test "Metal compressed cyclic append writes only the newest physical rows" {
             2 * ring_tokens,
             info.key_row_bytes,
             width,
+            true,
         ));
         const counters = growth.snapshot();
         try std.testing.expectEqual(@as(u64, 1), counters.metal_command_submissions);
@@ -2668,6 +2680,28 @@ test "Metal compressed cyclic append writes only the newest physical rows" {
         try std.testing.expectApproxEqAbs(expected / 127, scale, 0.000001);
         for (keys[4..]) |key| try std.testing.expectEqual(@as(u8, 127), key);
     }
+
+    // Dead rows: the growing planes are replaced with no copy submitted.
+    {
+        var growth = @import("../execution/runtime_observation.zig").Scope.init();
+        defer growth.deinit();
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
+            metal,
+            binding.slot,
+            @backingInt(owner.format),
+            4 * ring_tokens,
+            info.key_row_bytes,
+            width,
+            false,
+        ));
+        const counters = growth.snapshot();
+        try std.testing.expectEqual(@as(u64, 0), counters.metal_command_submissions);
+    }
+    const replaced = try owner.slotInfo(binding.slot);
+    try std.testing.expect(replaced.encoded_key_handle != grown.encoded_key_handle);
+    try std.testing.expect(replaced.v_handle != grown.v_handle);
+    try std.testing.expectEqual(4 * ring_tokens * info.key_row_bytes, replaced.encoded_key_capacity);
+    try std.testing.expectEqual(4 * ring_tokens * width * @sizeOf(f32), replaced.v_capacity);
 }
 
 test "Metal paged KV reuses only the exact physical mapping after a suffix write" {
@@ -2813,78 +2847,6 @@ test "Metal paged KV keeps layer-global pages across source sequence release" {
     try storage.releaseSequence(derived_id);
 }
 
-test "Metal fused head write exposes physical pages for reserved prefill rows" {
-    if (comptime !build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
-    if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
-    const raw = metal_runtime.antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer metal_runtime.antfly_metal_decode_runtime_destroy(raw);
-    const previous = metal_runtime.antfly_metal_set_resident_decode_request(true);
-    defer _ = metal_runtime.antfly_metal_set_resident_decode_request(previous);
-
-    const a = std.testing.allocator;
-    const width = 256;
-    const cols = 8 * width;
-    var storage = try storage_runtime.KvStorageRuntime.init(a, .{ .backend = .metal, .dtype = .f16, .page_size_tokens = 2, .num_layers_packed = 1, .num_kv_heads = 8, .head_dim = width, .store_cpu_bytes = false });
-    defer storage.deinit();
-    const owner = try MetalKvStorage.create(a, raw, .f16, 8, width, 2);
-    storage.setDeviceWriteHook(owner.deviceWriteHook());
-    const sequence = try storage.attachSequence(storage.poolId());
-    try storage.reserveTokenCapacity(sequence, 4);
-    try std.testing.expectEqual(@as(usize, 0), storage.blockTable(sequence).?.blocks.items.len);
-
-    const rows = 3;
-    var input: [rows * 16 * width]f32 = undefined;
-    @memset(&input, 1);
-    const size = @sizeOf(@TypeOf(input));
-    const src = metal_runtime.antfly_metal_buffer_alloc(raw, size, 0) orelse return error.MetalBufferAllocFailed;
-    defer metal_runtime.antfly_metal_buffer_release(src);
-    const dst = metal_runtime.antfly_metal_buffer_alloc(raw, size, 0) orelse return error.MetalBufferAllocFailed;
-    defer metal_runtime.antfly_metal_buffer_release(dst);
-    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_buffer_upload(raw, src, 0, &input, size));
-    const source = metal_runtime.HeadBufferView{ .handle = src, .offset = 0, .bytes = size };
-    const kv = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = 0, .byte_len = rows * cols * 4 };
-    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_begin_frame(raw));
-    errdefer _ = metal_runtime.antfly_metal_decode_runtime_cancel_frame(raw);
-    if (!metal_runtime.antfly_metal_prefill_heads_pages_available(raw)) return error.SkipZigTest;
-    const write: storage_runtime.KvSuffixWrite = .{
-        .sequence_id = sequence,
-        .layer_index = 0,
-        .total_token_count = rows,
-        .suffix_token_count = rows,
-        .position_offset = 0,
-        .num_kv_heads = 8,
-        .head_dim = width,
-    };
-    var missing_prefix = write;
-    missing_prefix.total_token_count += 1;
-    try std.testing.expect(MetalKvStorage.prefillHeadOwner(&storage, raw, missing_prefix) == null);
-    try std.testing.expectEqual(owner, MetalKvStorage.prefillHeadOwner(&storage, raw, write).?);
-    const pages = (try owner.tryWritePrefillHeads(&storage, write, kv, kv, &.{
-        .query = source,
-        .query_weight = source,
-        .key_weight = source,
-        .query_output = .{ .handle = dst, .offset = 0, .bytes = size },
-        .rotary_width = width,
-        .position = 0,
-        .theta = 10000,
-        .freq_scale = 1,
-        .eps = 0.000001,
-        .query_scale = 1,
-    })) orelse return error.ExpectedFusedPrefill;
-    defer pages.deinit();
-    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_submit_frame(raw));
-    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_wait_frame(raw));
-    const ids = try storage.logicalBlocksWithReservations(sequence);
-    try std.testing.expectEqual(@as(usize, 2), pages.offsets.values().len);
-    const info = try owner.slotInfo(pages.slot);
-    for (ids, pages.offsets.values()) |id, offset| {
-        try std.testing.expectEqual(id * 2, offset);
-        var value: f16 = 0;
-        try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_buffer_download(raw, info.v_handle, @as(usize, offset) * cols * 2, &value, 2));
-        try std.testing.expectEqual(@as(f16, 1), value);
-    }
-}
-
 test "Metal grouped F16 KV append preserves scalar rows, private COW targets and source offsets" {
     if (comptime !build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
@@ -2924,7 +2886,7 @@ test "Metal grouped F16 KV append preserves scalar rows, private COW targets and
     _ = try storage.truncateSequence(original, 1);
     const old_id = storage.blockTable(shared).?.last().?;
     try storage.reserveTokenCapacity(original, 4);
-    for (0..2) |layer| try owner.reserveSlotCapacity(owner.global_layer_slots.get(@intCast(layer)).?, 2 * (n + 3), 2, 0, width * 2, width);
+    for (0..2) |layer| try owner.reserveSlotCapacity(owner.global_layer_slots.get(@intCast(layer)).?, 2 * (n + 3), 2, 0, width * 2, width, true);
     for (views) |view| try storage.appendTokens(view.kv_cache.sequence_id, 1);
     try std.testing.expect(old_id != storage.blockTable(original).?.last().?);
     const k = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = 16, .byte_len = n * width * 4 };
@@ -3030,7 +2992,7 @@ test "Metal zero-growth encoded KV COW fences all planes once and preserves exac
         for (0..2) |index| {
             const slot = owner.global_layer_slots.get(@intCast(index)).?;
             const before = try owner.slotInfo(slot);
-            try owner.reserveSlotCapacity(slot, 8, 2, 0, before.key_row_bytes, before.v_row_stride);
+            try owner.reserveSlotCapacity(slot, 8, 2, 0, before.key_row_bytes, before.v_row_stride, true);
             const prepared = try owner.slotInfo(slot);
             handles[index] = .{ prepared.encoded_key_handle.?, prepared.v_handle.? };
         }

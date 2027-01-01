@@ -38,7 +38,6 @@ const turboquant = @import("../runtime/kv/turboquant.zig");
 const io_compat = @import("../io/compat.zig");
 const kernel_jit_profile_output = @import("../kernel_jit_profile_output.zig");
 const workload_profile_policy = @import("../workload_profile_policy.zig");
-const resident_experts = @import("../util/resident_experts.zig");
 
 // Qualification evidence is valid only for the exact generated candidate,
 // handwritten baseline, and backend-specific qualification implementation.
@@ -3293,7 +3292,6 @@ pub const PrefillSplitHeads = extern struct {
     eps: f32,
     query_scale: f32,
 };
-pub extern fn antfly_metal_prefill_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
 pub extern fn antfly_metal_qkv_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
 extern fn antfly_metal_rms_norm_slot_buffer(runtime: ?*RawMetalDecodeRuntime, slot: usize, handle: *?*anyopaque, bytes: *usize) bool;
 
@@ -15259,7 +15257,6 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 }
 
 pub extern fn antfly_metal_device_available() c_int;
-pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
 pub extern fn antfly_metal_decode_runtime_set_resident_experts(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
 pub extern fn antfly_metal_decode_runtime_set_routed_experts_shared_ffn(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
 /// Apple MPS picks its internal contraction per GPU. Callers that reproduce
@@ -24508,6 +24505,7 @@ pub extern fn antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
     token_capacity: usize,
     key_row_bytes: usize,
     v_row_stride: usize,
+    preserve_rows: bool,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_compact_attention_span_slot(
     runtime: ?*RawMetalDecodeRuntime,
@@ -27114,8 +27112,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     // as one Metal allocation. Every packed expert slot then binds an offset
     // into that allocation, preserving the mmap as the only source of truth.
     // Only residency follows from it: the kernels are the same either way.
-    const model_buffer_requested = experts_resident or resident_experts.resident_decode_request;
-    if (model_buffer_requested and !self.raw_model_mapped_buffer_prepared) {
+    if (experts_resident and !self.raw_model_mapped_buffer_prepared) {
         const source = storage.raw_mmap_source_bytes orelse return null;
         if (source.len == 0 or antfly_metal_decode_runtime_prepare_model_mapped_buffer(
             runtime,
@@ -27126,7 +27123,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     }
 
     if (prepared) {
-        if (model_buffer_requested and !self.raw_linear_slot_model_buffer_bound[slot]) {
+        if (experts_resident and !self.raw_linear_slot_model_buffer_bound[slot]) {
             if (antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
                 runtime,
                 @backingInt(format),
@@ -27172,7 +27169,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     self.raw_linear_slot_runtime_prepared_kind[slot] = kind;
     self.raw_linear_slot_runtime_prepared_modes[slot] = .mapped_shared;
     self.raw_linear_slot_disable_mapped_quant_weight[slot] = false;
-    self.raw_linear_slot_model_buffer_bound[slot] = model_buffer_requested;
+    self.raw_linear_slot_model_buffer_bound[slot] = experts_resident;
     return descriptor;
 }
 
