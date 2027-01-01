@@ -26,10 +26,11 @@ import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -48,6 +49,48 @@ from test_managed_enrollment import (
     _check_manifest_policy,
     _write_keyring,
 )
+
+
+@pytest.mark.parametrize(
+    "case", ["complete", "eof", "early", "rejected", "interrupted"]
+)
+def test_signer_requires_a_live_publication_for_the_complete_post(case, monkeypatch):
+    endpoint = object.__new__(StrictEndpoint)
+    publication = Future()
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", 0) as sink:
+        endpoint.process = SimpleNamespace(stdout=source)
+        post = b"POST /sign HTTP/1.1\r\nContent-Length: 4\r\n\r\ntest"
+        if case == "interrupted":
+            # Deliver only part of the POST before the publisher fails.
+            sink.write(post[:-1])
+            select_fd = select.select
+
+            def interrupt(*args):
+                ready = select_fd(*args)
+                publication.set_exception(ConnectionError("publisher disconnected"))
+                return ready
+
+            monkeypatch.setattr(select, "select", interrupt)
+            with pytest.raises(ConnectionError, match="publisher disconnected"):
+                endpoint.read_post(b"/sign", publication)
+        elif case == "eof":
+            sink.write(post[:-1])
+            sink.close()
+            with pytest.raises(pytest.fail.Exception, match="did not receive"):
+                endpoint.read_post(b"/sign", publication)
+        elif case == "complete":
+            sink.write(post)
+            _, body = endpoint.read_post(b"/sign", publication)
+            assert body == b"test" and not publication.done()
+        else:
+            status = 201 if case == "early" else 503
+            publication.set_result(SimpleNamespace(status_code=status, text="private"))
+            with pytest.raises(
+                pytest.fail.Exception, match=f"HTTP {status}"
+            ) as failure:
+                endpoint.read_post(b"/sign", publication)
+            assert "private" not in str(failure.value)
 
 
 def _resume_with_offline_donor(command, repository, destination, names):
@@ -522,7 +565,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         catalog.write_text(json.dumps(ring))
                         with ThreadPoolExecutor(max_workers=1) as callers:
                             request = callers.submit(publish, "kms-outage")
-                            assert kms.refuse_wrap() == ("TrentService.Encrypt", arn)
+                            assert kms.refuse_wrap(request) == (
+                                "TrentService.Encrypt",
+                                arn,
+                            )
                             refused = request.result(timeout=50)
                         assert refused.status_code >= 400, refused.text
                         assert not (repository / "refs" / "kms-outage").exists()
@@ -546,7 +592,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             try:
                 with ThreadPoolExecutor(max_workers=1) as callers:
                     request = callers.submit(publish, "missing-slhdsa")
-                    mldsa.serve()
+                    mldsa.serve(request)
                     missing_slhdsa = request.result(timeout=50)
             finally:
                 mldsa.close()

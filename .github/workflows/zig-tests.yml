@@ -1111,6 +1111,7 @@ jobs:
             test_backup_restore.py::test_replay_observation_excludes_old_attempts_and_private_data
             test_backup_restore.py::test_vector_writer_progress_requires_each_checkpoint_before_reaudit
             test_backup_restore.py::test_handoff_audits_all_recovered_index_writers
+            test_hosted_backup_signers.py::test_signer_requires_a_live_publication_for_the_complete_post
             test_backup_restore.py::test_rolling_rewrap_requires_a_verified_writer_cut
             test_backup_restore.py::test_relocation_observation_excludes_other_groups_and_private_fields
             test_backup_restore.py::test_membership_observation_keeps_endpoint_and_voter_gaps_separate
