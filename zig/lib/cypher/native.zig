@@ -109,6 +109,7 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             prepare_metadata: ?*const fn (*anyopaque, A, []const u8) anyerror!root.read_fields.PreparedMetadata = null,
             project_relationship: *const fn (*anyopaque, A, *const v.Relationship) anyerror!?*const v.Relationship,
             search: ?*const fn (*anyopaque, A, []const u8, b.SearchInput) anyerror!b.SearchPage = null,
+            search_stats: ?*const fn (*anyopaque, A, []const u8, b.SearchInput) anyerror!?[]const u8 = null,
             /// Every authorized node of the table whose stored property may
             /// equal the string, read from a secondary index captured with the
             /// statement cut. Null when no index proves complete coverage or
@@ -138,7 +139,7 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
         read_demand: ?root.read_fields.Demand = null,
 
         pub fn backend(self: *Self) b.Backend {
-            return .{ .ptr = self, .vtable = &.{ .prefer_count_nodes = false, .adjacency_routes = adjacencyRoutes, .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .probe_where = probeWhere, .count_nodes = countNodes, .expand_many = expandMany, .planned_domains = if (@hasDecl(DB, "RelationalReadSession")) @hasDecl(DB.RelationalReadSession, "seekPrefix") else false, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .expand = expand, .expand_between = expandBetween, .search = search, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand } };
+            return .{ .ptr = self, .vtable = &.{ .prefer_count_nodes = false, .adjacency_routes = adjacencyRoutes, .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .probe_where = probeWhere, .count_nodes = countNodes, .expand_many = expandMany, .row_filtered = rowFiltered, .present_many = if (@hasDecl(DB, "cypherDocumentsPresent")) presentMany else null, .planned_domains = if (@hasDecl(DB, "RelationalReadSession")) @hasDecl(DB.RelationalReadSession, "seekPrefix") else false, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .expand = expand, .expand_between = expandBetween, .search = search, .search_stats = searchStats, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand } };
         }
         fn setReadDemand(ptr: *anyopaque, demand: ?root.read_fields.Demand) void {
             cast(ptr).read_demand = demand;
@@ -272,6 +273,13 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             try checkpoint(ptr);
             _ = try self.selected(table);
             const callback = self.authority.search orelse return error.CypherSearchUnavailable;
+            return callback(self.authority.ptr, a, table, input);
+        }
+        fn searchStats(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !?[]const u8 {
+            const self = cast(ptr);
+            try checkpoint(ptr);
+            _ = try self.selected(table);
+            const callback = self.authority.search_stats orelse return null;
             return callback(self.authority.ptr, a, table, input);
         }
         fn selected(self: *Self, name: []const u8) !*DB {
@@ -1717,6 +1725,45 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                 try checkpoint(ptr);
             }
             return nodes;
+        }
+        fn rowFiltered(ptr: *anyopaque, a: A, table: []const u8) !bool {
+            const self = cast(ptr);
+            var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
+            defer scratch.deinit();
+            return (try self.readAuthorization(scratch.allocator(), table)).proof.len != 0;
+        }
+        /// Presence for layer resolution. The storage read verifies the
+        /// principal and honors expiry, but skips the row policy predicate.
+        fn presentMany(ptr: *anyopaque, a: A, identities: []const v.Identity) ![]const bool {
+            if (identities.len > 128) return error.CypherOwnerBudgetExceeded;
+            const self = cast(ptr);
+            const held = try a.alloc(bool, identities.len);
+            @memset(held, false);
+            var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
+            defer scratch.deinit();
+            const temporary = scratch.allocator();
+            for (self.tables) |table| {
+                var keys: [128][]const u8 = undefined;
+                var positions: [128]usize = undefined;
+                var count: usize = 0;
+                for (identities, 0..) |identity, i| {
+                    if (!std.mem.eql(u8, identity.table, table.name)) continue;
+                    if (self.work) |work| try work.charge(work.ptr, 1);
+                    if (comptime @hasDecl(DB, "cypherDocumentKeyAllowed")) if (!DB.cypherDocumentKeyAllowed(identity.key)) continue;
+                    keys[count] = identity.key;
+                    positions[count] = i;
+                    count += 1;
+                }
+                if (count == 0) continue;
+                try checkpoint(ptr);
+                const authorization = try self.readAuthorization(temporary, table.name);
+                const opts = try self.scanOptions(temporary, table.db, table.name, try scanReadOptions(.{ .include_documents = false, .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization));
+                const present = try table.db.cypherDocumentsPresent(temporary, keys[0..count], opts, self.ttl_now_ns);
+                if (present.len != count) return error.CypherInvalidBackendPage;
+                for (present, positions[0..count]) |value, position| held[position] = value;
+                try checkpoint(ptr);
+            }
+            return held;
         }
         fn get(ptr: *anyopaque, a: A, identity: v.Identity) !?*const v.Node {
             const self = cast(ptr);

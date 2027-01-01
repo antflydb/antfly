@@ -93,8 +93,7 @@ pub fn build(a: A, graph: root.catalog.Graph, overlay: *root.transaction.Overlay
             // Never encode an active edge whose endpoint was removed in this
             // statement, even if a delete already supplies the source intent.
             for ([_]v.Identity{ relationship.source, relationship.target }) |identity| {
-                const position = overlay.node_positions.get(identity) orelse return error.CypherDeletedEntity;
-                if (overlay.nodes.items[position].deleted) return error.CypherDeletedEntity;
+                if (!overlay.liveEndpoint(identity)) return error.CypherDeletedEntity;
             }
             try overlay.chargeValue(.{ .map = relationship.properties });
             try v.validatePropertyValue(.{ .map = relationship.properties });

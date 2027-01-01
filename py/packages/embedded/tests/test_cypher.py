@@ -1440,8 +1440,30 @@ def test_overlay_label_reads_the_top_version_in_cypher_and_graph_table(require_n
         with pytest.raises(af.GraphError) as named:
             database.cypher_json("view", {"query": "MATCH (n:Branch) RETURN n.id"})
         assert named.value.graph_code == "UnknownGraphLabel"
-        with pytest.raises(af.GraphError) as write:
-            database.cypher_json(
-                "view", {"query": "MATCH (n:Document {id:'b'}) SET n.title='x'", "write_request_id": uuid.uuid4().hex}
-            )
-        assert write.value.graph_code == "CypherMutationsUnavailable"
+        assert rows("MATCH (n:Document) RETURN n.title ORDER BY n.title LIMIT 2") == [["Alpha2"], ["Beta"]]
+
+        def write(query):
+            database.cypher_json("view", {"query": query, "write_request_id": uuid.uuid4().hex})
+
+        callers = "MATCH (x:Document)-[:KNOWS]->(y:Document {id:'b'}) RETURN x.id ORDER BY x.id"
+        # Writes land in the overlay table. An update copies the document up
+        # with the relationships it owns.
+        write("MATCH (n:Document {id:'c'}) SET n.title='Gamma2'")
+        assert rows("MATCH (n:Document {id:'c'}) RETURN n.title") == [["Gamma2"]]
+        assert rows(callers) == [["c"], ["e"]]
+        assert database.sql("SELECT title FROM docs WHERE id='c'")["rows"] == [["Gamma"]]
+        assert database.sql("SELECT title FROM docs_branch WHERE id='c'")["rows"] == [["Gamma2"]]
+        write("MATCH (y:Document {id:'b'}) CREATE (x:Document {id:'f',title:'Zeta'})-[:KNOWS]->(y)")
+        assert rows(callers) == [["c"], ["e"], ["f"]]
+        # A document the base holds is hidden by a tombstone; one only the
+        # overlay holds is deleted.
+        write("MATCH (n:Document {id:'b'}) DETACH DELETE n")
+        write("MATCH (n:Document {id:'f'}) DETACH DELETE n")
+        assert rows("MATCH (n:Document) RETURN n.id,n.title ORDER BY n.id") == [
+            ["a", "Alpha2"],
+            ["c", "Gamma2"],
+            ["e", "Epsilon"],
+        ]
+        assert rows("MATCH (x:Document)-[:KNOWS]->(y:Document) RETURN x.id,y.id ORDER BY x.id") == [["a", "c"]]
+        assert database.sql("SELECT id FROM docs ORDER BY id")["rows"] == [["a"], ["b"], ["c"], ["d"]]
+        assert database.sql("SELECT id FROM docs_branch WHERE deleted ORDER BY id")["rows"] == [["b"], ["d"]]

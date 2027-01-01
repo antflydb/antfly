@@ -42,6 +42,7 @@ pub const snapshot = @import("snapshot.zig");
 pub const producer_visibility = @import("producer_visibility.zig");
 pub const mutations = @import("mutations.zig");
 pub const layers = @import("layers.zig");
+pub const text_stats = @import("text_stats.zig");
 test {
     _ = producer_visibility;
     _ = @import("fanout_test.zig");
@@ -62,6 +63,7 @@ test {
     _ = @import("mutation_test.zig");
     _ = @import("native_test.zig");
     _ = @import("layers_test.zig");
+    _ = @import("text_stats.zig");
     _ = @import("sparse_seek.zig");
     _ = @import("postimage_policy_test.zig");
     _ = @import("request.zig");

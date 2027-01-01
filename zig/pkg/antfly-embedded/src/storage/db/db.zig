@@ -46010,6 +46010,23 @@ pub const DB = struct {
         fence.release();
         return @import("cypher_pinned_read.zig").getMany(self, alloc, &cut, keys, opts);
     }
+    /// Presence for overlay layer resolution: which keys the statement's cut
+    /// holds, ignoring the row policy. See `cypher_pinned_read.presentMany`.
+    pub fn cypherDocumentsPresent(self: *DB, alloc: Allocator, keys: []const []const u8, opts: types.ScanOptions, now: u64) ![]bool {
+        if (comptime storage_engine.enabled) return storage_engine.call("cypherDocumentsPresent", .{ self, alloc, keys, opts, now });
+        if (keys.len > 128) return error.CypherOwnerBudgetExceeded;
+        if (!self.hasRetainedQueryCut() or now == 0) return error.CypherSnapshotRequired;
+        var fence = (try self.tryStatementReadFence()) orelse return error.CypherSnapshotNotReady;
+        defer fence.release();
+        var cut = try @import("cypher_pinned_read.zig").captureSelected(self, alloc, &fence, &.{}, now);
+        defer cut.deinit();
+        fence.release();
+        return @import("cypher_pinned_read.zig").presentMany(self, alloc, &cut, keys, opts);
+    }
+    pub fn cypherPinnedDocumentsPresent(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, keys: []const []const u8, opts: types.ScanOptions) ![]bool {
+        if (comptime storage_engine.enabled) return storage_engine.call("cypherPinnedDocumentsPresent", .{ self, alloc, cut, keys, opts });
+        return @import("cypher_pinned_read.zig").presentMany(self, alloc, cut, keys, opts);
+    }
     pub fn getCypherPinnedDocuments(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, keys: []const []const u8, opts: types.ScanOptions) ![]?types.LookupResult {
         if (comptime storage_engine.enabled) return storage_engine.call("getCypherPinnedDocuments", .{ self, alloc, cut, keys, opts });
         return @import("cypher_pinned_read.zig").getMany(self, alloc, cut, keys, opts);
@@ -62852,11 +62869,25 @@ pub const DB = struct {
         };
         var control: Control = .{ .lease = &lease, .request = scoped };
         try Control.check(&control);
-        const corpus_stats = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.check } });
-        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, corpus_stats);
+        // Statistics summed over the other owners and layers of the label
+        // arrive with the request; otherwise this owner ranks with its own.
+        const shared = scoped.distributed_text_stats.len != 0;
+        const corpus_stats = if (shared) scoped.distributed_text_stats else try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.check } });
+        defer if (!shared) @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, corpus_stats);
         scoped.distributed_text_stats = corpus_stats;
         try Control.check(&control);
         return self.searchLockedWithExecutionContext(alloc, scoped, .{});
+    }
+    /// The text statistics `searchCypherCut` would rank this request with,
+    /// for a coordinator to sum over the owners and layers of a label.
+    pub fn cypherSearchStats(self: *DB, alloc: Allocator, req: types.SearchRequest, proof: []const u8, database: []const u8) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
+        if (comptime storage_engine.enabled) return storage_engine.call("cypherSearchStats", .{ self, alloc, req, proof, database });
+        if (!self.hasRetainedQueryCut()) return error.CypherSnapshotRequired;
+        var lease = try self.acquireCypherReadAuthority(alloc, proof, database);
+        defer lease.release();
+        try self.enforcePortableRuntimeGate();
+        const scoped = try self.searchRequestAtCurrentIdentityGeneration(req);
+        return db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback });
     }
 
     pub fn searchWithExecutionContext(

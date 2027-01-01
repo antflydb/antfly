@@ -362,12 +362,27 @@ pub const Overlay = struct {
             return !self.from_base or self.dirty or self.created;
         }
     };
-    const plain_vtable: b.Backend.VTable = .{ .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .probe_where = probeWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .get_relationship = getRelationship, .expand = expand, .expand_between = expandBetween, .search = search, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand, .begin = begin, .startup_work = startupWork, .mutate = mutate, .commit = commit, .rollback = rollback, .new_identity = newIdentity };
+    const plain_vtable: b.Backend.VTable = .{ .row_filtered = rowFiltered, .present_many = presentMany, .search_stats = searchStats, .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .probe_where = probeWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .get_relationship = getRelationship, .expand = expand, .expand_between = expandBetween, .search = search, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand, .begin = begin, .startup_work = startupWork, .mutate = mutate, .commit = commit, .rollback = rollback, .new_identity = newIdentity };
     const projecting_vtable: b.Backend.VTable = projected: {
         var value = plain_vtable;
         value.project_node = projectNode;
         break :projected value;
     };
+    fn searchStats(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !?[]const u8 {
+        const self = cast(ptr);
+        const report = self.base.vtable.search_stats orelse return null;
+        return report(self.base.ptr, a, table, input);
+    }
+    fn rowFiltered(ptr: *anyopaque, a: A, table: []const u8) !bool {
+        const self = cast(ptr);
+        const ask = self.base.vtable.row_filtered orelse return false;
+        return ask(self.base.ptr, a, table);
+    }
+    fn presentMany(ptr: *anyopaque, a: A, identities: []const v.Identity) ![]const bool {
+        const self = cast(ptr);
+        const probe = self.base.vtable.present_many orelse return error.CypherOverlayRowPolicyUnsupported;
+        return probe(self.base.ptr, a, identities);
+    }
     pub fn backend(self: *Overlay) b.Backend {
         return .{ .index_attribution = self.base.index_attribution, .ptr = self, .vtable = if (self.base.vtable.project_postimage != null or self.base.vtable.project_node != null) &projecting_vtable else &plain_vtable };
     }
@@ -1036,6 +1051,28 @@ pub const Overlay = struct {
             try self.appendRelationship(a, .{ .value = copy });
         }
     }
+    /// The commit-time form of `endpoint`: loaded and not deleted.
+    pub fn liveEndpoint(self: *Overlay, identity: v.Identity) bool {
+        if (self.node_positions.get(identity)) |position| if (!self.nodes.items[position].deleted) return true;
+        const graph = self.graph orelse return false;
+        for (graph.labels) |layer| {
+            if (layer.overlay_of.len == 0 or !std.mem.eql(u8, graph.label(layer.overlay_of).?.table, identity.table)) continue;
+            if (self.node_positions.get(.{ .table = layer.table, .key = identity.key })) |position| if (!self.nodes.items[position].deleted) return true;
+        }
+        return false;
+    }
+    /// A relationship endpoint names its label's own table. Under an overlay
+    /// label the document may instead live in one of that table's layers;
+    /// the layer adapter above has already checked the merged view.
+    fn endpoint(self: *Overlay, a: A, identity: v.Identity) !bool {
+        if (try self.ensureNode(a, identity)) |node| if (!node.deleted) return true;
+        const graph = self.graph orelse return false;
+        for (graph.labels) |layer| {
+            if (layer.overlay_of.len == 0 or !std.mem.eql(u8, graph.label(layer.overlay_of).?.table, identity.table)) continue;
+            if (try self.ensureNode(a, .{ .table = layer.table, .key = identity.key })) |node| if (!node.deleted) return true;
+        }
+        return false;
+    }
     fn mutate(ptr: *anyopaque, a: A, mutation: b.Mutation) !void {
         const self = cast(ptr);
         try checkpoint(ptr);
@@ -1059,8 +1096,7 @@ pub const Overlay = struct {
             },
             .create_relationship => |relationship| {
                 for ([_]v.Identity{ relationship.source, relationship.target }) |identity| {
-                    const endpoint = (try self.ensureNode(a, identity)) orelse return error.CypherDeletedEntity;
-                    if (endpoint.deleted) return error.CypherDeletedEntity;
+                    if (!try self.endpoint(a, identity)) return error.CypherDeletedEntity;
                 }
                 if (self.findRelationship(.{ .identity = relationship.identity, .index = relationship.index }) != null) return error.CypherDuplicateIdentity;
                 try self.capacity();

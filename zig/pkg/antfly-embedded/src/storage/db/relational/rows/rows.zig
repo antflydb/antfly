@@ -880,6 +880,39 @@ pub const Reader = struct {
         }
     }
 
+    /// Primary presence at the pinned snapshot. The session's principal was
+    /// verified at open; the row policy predicate and query conditions are
+    /// deliberately not applied, and nothing of the row is returned.
+    fn presentBatch(self: *Reader, documents: []const []const u8, out: []bool) !void {
+        if (self.index != null or documents.len == 0 or documents.len > 64 or out.len != documents.len) return error.InvalidRelationalRowsRequest;
+        if (self.row_policy_lease) |*lease| try lease.checkAt(@intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s)));
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const Entry = struct { key: []const u8, ordinal: usize };
+        var entries: [64]Entry = undefined;
+        for (documents, 0..) |document, i| entries[i] = .{ .key = try internal.relationalRowKeyAlloc(a, document), .ordinal = i };
+        Source.stable_sort.sort(Entry, entries[0..documents.len], {}, struct {
+            fn less(_: void, left: Entry, right: Entry) bool {
+                return std.mem.order(u8, left.key, right.key) == .lt;
+            }
+        }.less);
+        var keys: [64][]const u8 = undefined;
+        var sorted: [64]?[]const u8 = undefined;
+        for (entries[0..documents.len], 0..) |entry, i| keys[i] = entry.key;
+        var scope = try self.read.openReadScope(a);
+        defer scope.close();
+        try scope.getManySorted(keys[0..documents.len], sorted[0..documents.len]);
+        const duration = self.active.visibilityTtlDurationNs();
+        for (entries[0..documents.len], sorted[0..documents.len]) |entry, value| {
+            out[entry.ordinal] = false;
+            if (std.mem.order(u8, entry.key, self.lower) == .lt or std.mem.order(u8, entry.key, self.upper) != .lt) continue;
+            const row = try self.rowView(value orelse continue);
+            if (duration != 0 and row.writeTimestampNs() != 0 and ttl.isExpired(row.writeTimestampNs(), duration, self.now_ns)) continue;
+            out[entry.ordinal] = true;
+        }
+    }
+
     fn lookupRowFormat(self: *Reader, alloc: Allocator, document: []const u8, native_cells: bool, shared: ?*?*const Source.catalog.Row.TypedLayout) !?Row {
         if (self.nullability_projection != null) return error.InvalidNullabilityProjection;
         if (self.index != null) return error.InvalidRelationalRowsRequest;
@@ -1360,6 +1393,12 @@ pub const Reader = struct {
 /// never an additional consumer Reader method or a cross-runtime callback.
 pub fn lookupCypherBatch(reader: *Reader, alloc: Allocator, documents: []const []const u8, max_bytes: usize) anyerror!Reader.Hydrated {
     return reader.lookupBatchFormat(alloc, documents, max_bytes, false, null);
+}
+
+/// Owner-only presence behind DB.cypherDocumentsPresent, for resolving which
+/// layer of an overlay graph holds a key. Never a substitute for a read.
+pub fn presentCypherBatch(reader: *Reader, documents: []const []const u8, out: []bool) anyerror!void {
+    return reader.presentBatch(documents, out);
 }
 
 /// Owner-only synchronous consumption: page and primary borrows never cross the

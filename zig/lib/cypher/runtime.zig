@@ -122,9 +122,9 @@ pub fn execute(backing: A, backend: backend_mod.Backend, graph: catalog.Graph, c
 pub fn executeWithWork(backing: A, backend: backend_mod.Backend, graph: catalog.Graph, compiled: *const compiler.Compiled, parameters: []const v.Entry, limits: Limits, parent_work: ?backend_mod.Work) !Result {
     try graph.validate();
     if (graph.layered()) {
-        // Statements bind the definition without overlay labels and read
-        // every host's backend through the layer adapter.
-        if (queryHasWrites(compiled.query) and !compiled.query.explain) return error.CypherMutationsUnavailable;
+        // Statements bind the definition without overlay labels and reach
+        // every host's backend through the layer adapter, which stages
+        // writes in the top overlay of each label.
         var scratch = std.heap.ArenaAllocator.init(backing);
         defer scratch.deinit();
         var merged: @import("layers.zig").Layers = .{ .base = backend, .graph = graph };
@@ -1952,6 +1952,87 @@ pub fn ownerCountFilters(a: A, backend: backend_mod.Backend, graph: catalog.Grap
 pub const OwnerCountEvaluator = struct {
     engine: Engine,
     input: backend_mod.CountInput,
+    /// The whole match condition as scalar tests, when it is nothing else.
+    tests: ?[]const ScalarTest = null,
+    /// One comparison of a node property with a statement constant.
+    const ScalarTest = struct { property: []const u8, op: ast.Binary, constant: v.Value };
+    fn constant(self: *OwnerCountEvaluator, expression: *const ast.Expr) ?v.Value {
+        const value: v.Value = switch (expression.value) {
+            .literal => |literal| switch (literal) {
+                .boolean => |flag| .{ .boolean = flag },
+                .integer => |number| .{ .integer = number },
+                .string => |text| .{ .string = text },
+                else => return null,
+            },
+            .parameter => |name| lookup(self.input.parameters, name) orelse return null,
+            else => return null,
+        };
+        return switch (value) {
+            .boolean, .integer => value,
+            .string => |text| if (text.len <= 256) value else null,
+            else => null,
+        };
+    }
+    fn conjuncts(self: *OwnerCountEvaluator, a: A, expression: *const ast.Expr, out: *std.ArrayList(ScalarTest)) !bool {
+        // A chained comparison is its own node and stays interpreted.
+        if (expression.value != .binary) return false;
+        const node = expression.value.binary;
+        if (node.op == .@"and") return try self.conjuncts(a, node.left, out) and try self.conjuncts(a, node.right, out);
+        const alias = self.input.node.alias orelse return false;
+        for ([_]bool{ false, true }) |mirrored| {
+            const side = if (mirrored) node.right else node.left;
+            const value = self.constant(if (mirrored) node.left else node.right) orelse continue;
+            if (side.value != .property or side.value.property.base.value != .variable or !std.mem.eql(u8, side.value.property.base.value.variable, alias)) continue;
+            // Reserved names carry owner metadata, not stored scalars.
+            if (std.mem.startsWith(u8, side.value.property.name, "_")) return false;
+            const op: ast.Binary = switch (node.op) {
+                .eq, .neq => |same| same,
+                .lt => if (mirrored) .gt else .lt,
+                .lte => if (mirrored) .gte else .lte,
+                .gt => if (mirrored) .lt else .gt,
+                .gte => if (mirrored) .lte else .gte,
+                else => return false,
+            };
+            try out.append(a, .{ .property = side.value.property.name, .op = op, .constant = value });
+            return true;
+        }
+        return false;
+    }
+    /// A conjunction of comparisons between stored scalars and constants
+    /// needs no interpreter: a folded scan pays one unit for each row it
+    /// examines, and a bounded comparison of a value already decoded for
+    /// that row is part of examining it. Anything else stays interpreted.
+    fn specialize(self: *OwnerCountEvaluator, a: A) !void {
+        var tests: std.ArrayList(ScalarTest) = .empty;
+        for (self.input.node.properties) |property| {
+            if (std.mem.startsWith(u8, property.name, "_")) return;
+            try tests.append(a, .{ .property = property.name, .op = .eq, .constant = self.constant(property.value) orelse return });
+        }
+        if (self.input.predicate) |predicate| if (!try self.conjuncts(a, predicate, &tests)) return;
+        if (tests.items.len == 0 or tests.items.len > 8) return;
+        self.tests = tests.items;
+    }
+    /// True or false when the stored value and the constant have the same
+    /// scalar type; null leaves the row to the interpreter.
+    fn decide(actual: v.Value, check: ScalarTest) ?bool {
+        // A comparison with NULL is NULL, and only TRUE admits a row.
+        if (actual == .null) return false;
+        const order: std.math.Order = switch (check.constant) {
+            .integer => |right| if (actual == .integer) std.math.order(actual.integer, right) else return null,
+            .string => |right| if (actual == .string and (check.op == .eq or check.op == .neq)) (if (std.mem.eql(u8, actual.string, right)) .eq else .lt) else return null,
+            .boolean => |right| if (actual == .boolean and (check.op == .eq or check.op == .neq)) (if (actual.boolean == right) .eq else .lt) else return null,
+            else => return null,
+        };
+        return switch (check.op) {
+            .eq => order == .eq,
+            .neq => order != .eq,
+            .lt => order == .lt,
+            .lte => order != .gt,
+            .gt => order == .gt,
+            .gte => order != .lt,
+            else => null,
+        };
+    }
     pub fn create(a: A, backing: A, backend: backend_mod.Backend, graph: catalog.Graph, input: backend_mod.CountInput, work: ?backend_mod.Work) !*OwnerCountEvaluator {
         const scope = try reduction_plan.specializeInvocation(a, .{ .node = input.node, .predicate = input.predicate }, input.parameters);
         const self = try a.create(OwnerCountEvaluator);
@@ -1962,6 +2043,7 @@ pub const OwnerCountEvaluator = struct {
         self.engine.scratch_allocator = backing;
         self.engine.values = .{ .a = a, .ptr = &self.engine, .charge = Engine.chargeWork };
         self.engine.strings = self.engine.newStringWork(a);
+        try self.specialize(a);
         return self;
     }
     pub fn deinit(self: *OwnerCountEvaluator) void {
@@ -1973,6 +2055,12 @@ pub const OwnerCountEvaluator = struct {
     }
     pub fn matches(self: *OwnerCountEvaluator, a: A, node: *const v.Node) !bool {
         if (self.input.node.properties.len == 0 and self.input.predicate == null) return true;
+        if (self.tests) |tests| decided: {
+            for (tests) |check| {
+                if (!(decide((v.Value{ .node = node }).property(check.property), check) orelse break :decided)) return false;
+            }
+            return true;
+        }
         const engine = &self.engine;
         const frame = Engine.EvalScope.enter(engine, a);
         defer frame.leave(engine);

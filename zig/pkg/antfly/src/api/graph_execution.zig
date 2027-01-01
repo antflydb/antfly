@@ -158,10 +158,6 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
             try receipt_names.put(scratch, table.physical_name, try target.resourceNameAlloc(scratch));
         if (!duplicate) try tables.append(scratch, .{ .name = table.physical_name, .table_id = table.id, .schema_version = table.schema_version, .principal_proof = (try sql.rowPolicyProof(scratch, table)) orelse "", .database = target.database, .filter_query_json = (try server_mod.resolveEffectiveRowFilterJson(scratch, identity.*, table.physical_name)) orelse "" });
     }
-    if (graph.layered()) {
-        if (writes and !compiled.query.explain) return error.CypherMutationsUnavailable;
-        try overlayPolicies(graph, tables.items);
-    }
     try cypher.binder.validate(scratch, graph, compiled.query);
     var metadata: Metadata = .{ .context = context };
     var provider = metadata.backend();
@@ -194,7 +190,7 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
         }
         read = try source.openCypherStatement(a, .{ .catalog_json = try std.json.Stringify.valueAlloc(scratch, resolved_record, .{}), .tables = read_tables.items, .partial_graph = needed != null, .cut_id = std.fmt.bytesToHex(nonce, .lower), .expires_ms = now / std.time.ns_per_ms + 30_000, .ttl_now_ns = now, .deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
         channel.read = &read.?;
-        client = .{ .channel = channel.rpcChannel(), .incarnation = graph.incarnation, .revision = graph.revision };
+        client = .{ .channel = channel.rpcChannel(), .incarnation = graph.incarnation, .revision = graph.revision, .row_filtered = try policedTables(scratch, tables.items) };
         provider = client.backend();
     }
     provider.index_attribution = .{ .ptr = &channel, .snapshot = AuthorityChannel.indexSnapshot };
@@ -244,14 +240,13 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
     return .{ .body = encoded };
 }
 
-/// An owner answers a key its row policy hides exactly as it answers a key
-/// it does not hold, and the layer adapter would then read the version in
-/// the table below. Until owners report presence apart from visibility, a
-/// statement is refused when a policy applies to one of its overlay tables.
-pub fn overlayPolicies(graph: cypher.catalog.Graph, tables: []const port.GraphTable) !void {
-    for (tables) |table| {
-        if (table.principal_proof.len != 0 and !std.mem.eql(u8, cypher.layers.baseTable(graph, table.name), table.name)) return error.CypherOverlayRowPolicyUnsupported;
-    }
+/// Tables whose row policy applies to the statement's principal. An owner
+/// answers a key its policy hides exactly as a key it does not hold, so the
+/// layer adapter asks these tables for presence before reading a lower layer.
+pub fn policedTables(a: std.mem.Allocator, tables: []const port.GraphTable) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (tables) |table| if (table.principal_proof.len != 0) try names.append(a, table.name);
+    return names.toOwnedSlice(a);
 }
 
 /// Only a single primary node may supply members. A nested path or procedure

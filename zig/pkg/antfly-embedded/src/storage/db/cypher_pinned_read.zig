@@ -320,6 +320,77 @@ pub fn getMany(db: anytype, a: A, cut: *Snapshot, keys: []const []const u8, inpu
     try checkBatch(&authority, opts);
     return results;
 }
+/// Which keys the pinned snapshot holds, for the verified principal but
+/// without its row policy. Expired rows and rows outside the range are absent.
+pub fn presentMany(db: anytype, a: A, cut: *Snapshot, keys: []const []const u8, input: types.ScanOptions) ![]bool {
+    if (keys.len > 128) return error.CypherOwnerBudgetExceeded;
+    var scratch = std.heap.ArenaAllocator.init(cypher.backend.reclaimingAllocator(a));
+    defer scratch.deinit();
+    const temporary = scratch.allocator();
+    var schema = db.core.acquireSchemaView();
+    defer if (schema) |*view| view.release();
+    if ((if (schema) |view| view.version() else 0) != cut.schema_version) return error.SchemaVersionChanged;
+    const results = try a.alloc(bool, keys.len);
+    errdefer a.free(results);
+    @memset(results, false);
+    const opts = if (input.relational_query != null) input else try db.cypherDocumentScanOptions(temporary, input);
+    if (schema) |view| if (view.storageMode() == .relational) {
+        var facade: Database(@TypeOf(db.*)) = .{ .source = db, .core = db.core, .cut = cut.* };
+        const session = try facade.openRelationalReadSession(cypher.backend.reclaimingAllocator(a), "", "", opts);
+        defer session.deinit();
+        var start: usize = 0;
+        while (start < keys.len) : (start += 64) {
+            const end = @min(keys.len, start + 64);
+            var selected: [64][]const u8 = undefined;
+            var positions: [64]usize = undefined;
+            var count: usize = 0;
+            for (keys[start..end], start..) |key, i| {
+                if (!cut.byte_range.contains(key) or @import("group_source_identity.zig").isAnchor(key)) continue;
+                selected[count] = key;
+                positions[count] = i;
+                count += 1;
+            }
+            if (count == 0) continue;
+            try session.checkpoint();
+            var held: [64]bool = undefined;
+            try @import("read_session_backend").RelationalRows.presentCypherBatch(&session.reader, selected[0..count], held[0..count]);
+            for (held[0..count], positions[0..count]) |present, position| results[position] = present;
+        }
+        try session.checkpoint();
+        return results;
+    };
+    var authority = try db.acquireCypherReadAuthority(temporary, opts.row_policy_principal_proof, opts.row_policy_database);
+    defer authority.release();
+    var read = try cut.primary.forkRead();
+    defer read.abort();
+    const internal = @import("../internal_keys.zig");
+    const duration = if (schema) |view| view.visibilityTtlDurationNs() else 0;
+    for (keys, results) |key, *out| {
+        try checkBatch(&authority, opts);
+        if (!cut.byte_range.contains(key) or @import("group_source_identity.zig").isAnchor(key)) continue;
+        const store_key = try internal.documentKeyAlloc(temporary, key);
+        defer temporary.free(store_key);
+        _ = read.getLeased(store_key) catch |err| switch (err) {
+            error.NotFound => continue,
+            else => return err,
+        };
+        if (duration != 0) {
+            const timestamp_key = try internal.ttlKeyAlloc(temporary, key);
+            defer temporary.free(timestamp_key);
+            const timestamp = read.get(timestamp_key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (timestamp) |bytes| {
+                const metadata = @import("../ttl.zig").decodeTimestamp(bytes) orelse return error.InvalidData;
+                if (@import("../ttl.zig").isExpired(metadata.source, duration, cut.now)) continue;
+            }
+        }
+        out.* = true;
+    }
+    try checkBatch(&authority, opts);
+    return results;
+}
 fn checkBatch(authority: anytype, opts: types.ScanOptions) !void {
     const time = @import("antfly_platform").time;
     try authority.checkAt(@intCast(time.realtimeNs() / std.time.ns_per_s));
@@ -394,6 +465,9 @@ pub fn Database(comptime DB: type) type {
         pub fn searchCypherCut(_: *@This(), _: A, _: types.SearchRequest, _: []const u8, _: []const u8) !types.SearchResult {
             return error.CypherSnapshotRequired;
         }
+        pub fn cypherSearchStats(_: *@This(), _: A, _: types.SearchRequest, _: []const u8, _: []const u8) ![]const @import("../../search/distributed_stats.zig").TextFieldStats {
+            return error.CypherSnapshotRequired;
+        }
         pub fn listIndexes(self: *@This(), a: A) @TypeOf(self.source.listIndexes(a)) {
             return self.source.listIndexes(a);
         }
@@ -451,6 +525,9 @@ pub fn Database(comptime DB: type) type {
             return self.source.openCypherPinnedRelationalSession(a, &self.cut, from, to, opts);
         }
 
+        pub fn cypherDocumentsPresent(self: *@This(), a: A, keys: []const []const u8, opts: types.ScanOptions, _: u64) ![]bool {
+            return self.source.cypherPinnedDocumentsPresent(a, &self.cut, keys, opts);
+        }
         pub fn getCypherDocuments(self: *@This(), a: A, keys: []const []const u8, opts: types.ScanOptions, _: u64) ![]?types.LookupResult {
             return self.source.getCypherPinnedDocuments(a, &self.cut, keys, opts);
         }

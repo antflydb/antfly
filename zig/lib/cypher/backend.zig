@@ -140,7 +140,9 @@ pub const PropertyOrder = struct {
 };
 pub const Seed = struct { node: *const v.Node, score: f64 };
 pub const SearchUsage = struct { examined: ?usize = null };
-pub const SearchInput = struct { usage: ?*SearchUsage = null, parameters: v.Value, prepared_json: []const u8 = "", max_examined: usize = 1_000_000 };
+/// `statistics` is a merged `text_stats` report the owner must rank with in
+/// place of its own; empty means the owner ranks alone.
+pub const SearchInput = struct { usage: ?*SearchUsage = null, parameters: v.Value, prepared_json: []const u8 = "", statistics: []const u8 = "", max_examined: usize = 1_000_000 };
 pub const SearchPage = struct { seeds: []const Seed, examined: usize = 0, approximate: bool = false };
 pub const StartupWork = struct { scanned_anchors: usize = 0, explored_edges: usize = 0, intermediate_states: usize = 0 };
 /// Statement-owned execution accounting. Adapters may retain this capability
@@ -272,6 +274,14 @@ pub const Backend = struct {
         /// Aligned, authorized lookups within the same retained cut. Calls are
         /// bounded to 128 identities; null entries preserve hidden/missing rows.
         get_many: ?*const fn (*anyopaque, std.mem.Allocator, []const v.Identity) anyerror![]const ?*const v.Node = null,
+        /// True when a row policy can hide rows of the table from this
+        /// statement, so a missing lookup result does not prove absence.
+        row_filtered: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!bool = null,
+        /// Aligned presence at the retained cut, for the statement's verified
+        /// principal but without applying its row policy. Expired and reserved
+        /// rows are absent. Bounded to 128 identities. Reveals that a hidden
+        /// key exists and nothing else; only layer resolution may call it.
+        present_many: ?*const fn (*anyopaque, std.mem.Allocator, []const v.Identity) anyerror![]const bool = null,
         /// Resolve the current statement postimage of a retained relationship
         /// alias. Mutable adapters provide this even without read projection.
         get_relationship: ?*const fn (*anyopaque, std.mem.Allocator, v.RelationshipIdentity) anyerror!?*const v.Relationship = null,
@@ -280,6 +290,10 @@ pub const Backend = struct {
         /// endpoints. Properties are conservative hints; residuals remain mandatory.
         expand_between: ?*const fn (*anyopaque, std.mem.Allocator, catalog.Relationship, v.Identity, v.Identity, ast.Direction, []const PropertyFilter, ?[]const u8, usize, usize) anyerror!Page(*const v.Relationship) = null,
         search: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, SearchInput) anyerror!SearchPage = null,
+        /// The table's text ranking statistics for a prepared search, in the
+        /// form `text_stats` merges; null when the search scores no text or
+        /// the owner cannot report them.
+        search_stats: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, SearchInput) anyerror!?[]const u8 = null,
         normalize_node: ?*const fn (*anyopaque, std.mem.Allocator, *const v.Node, bool) anyerror!*const v.Node = null,
         /// Mutable adapters retain full postimages for commit. Reads project
         /// them separately so WITH CHECK cannot grant USING visibility.

@@ -99,6 +99,10 @@ pub const Request = struct {
     identity: ?v.Identity = null,
     peer: ?v.Identity = null,
     identities: []const v.Identity = &.{},
+    /// With get_many: report presence without applying row policy.
+    presence: bool = false,
+    /// With search: report the table's ranking statistics instead of hits.
+    statistics: bool = false,
     relationship: []const u8 = "",
     direction: ast.Direction = .out,
     filters: []const Filter = &.{},
@@ -108,6 +112,8 @@ pub const Request = struct {
     limit: usize = 128,
     search: ?std.json.Value = null,
     prepared_search_json: []const u8 = "",
+    /// Merged ranking statistics the owner scores the search with.
+    search_statistics: []const u8 = "",
     max_examined: usize = 1_000_000,
     max_work: usize = 1_000_000,
     read_fields: ?[]const []const u8 = null,
@@ -143,6 +149,7 @@ pub const Reply = struct {
     examined: ?usize = null,
     scores: []const f64 = &.{},
     approximate: bool = false,
+    statistics: ?[]const u8 = null,
     /// Copy only reply data across a runtime boundary, after owner-local
     /// scratch (including per-document decoding) has been reclaimed.
     pub fn clone(self: Reply, a: A) !Reply {
@@ -171,6 +178,7 @@ pub const Reply = struct {
         out.relationships = relationships;
         out.scores = try a.dupe(f64, self.scores);
         if (self.next) |next| out.next = try a.dupe(u8, next);
+        if (self.statistics) |text| out.statistics = try a.dupe(u8, text);
         if (self.encounter_owners) |owners| out.encounter_owners = try a.dupe(usize, owners);
         if (self.cursors) |cursors| {
             const copied = try a.dupe(?[]const u8, cursors);
@@ -202,8 +210,11 @@ pub const Client = struct {
     work: ?b.Work = null,
     read_fields: ?[]const []const u8 = null,
     read_demand: ?@import("read_fields.zig").Demand = null,
+    /// Tables whose row policy applies to this statement's principal, as the
+    /// host resolved them at admission.
+    row_filtered: []const []const u8 = &.{},
     pub fn backend(self: *Client) b.Backend {
-        return .{ .ptr = self, .vtable = &.{ .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .probe_where = probeWhere, .count_nodes = countNodes, .expand_many = expandMany, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .expand = expand, .expand_between = expandBetween, .search = search, .normalize_node = normalizeNode, .project_postimage = projectPostimage, .document_relationships = documentRelationships, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand } };
+        return .{ .ptr = self, .vtable = &.{ .row_filtered = rowFiltered, .present_many = presentMany, .search_stats = searchStats, .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .probe_where = probeWhere, .count_nodes = countNodes, .expand_many = expandMany, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .expand = expand, .expand_between = expandBetween, .search = search, .normalize_node = normalizeNode, .project_postimage = projectPostimage, .document_relationships = documentRelationships, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand } };
     }
     fn setReadDemand(ptr: *anyopaque, demand: ?@import("read_fields.zig").Demand) void {
         cast(ptr).read_demand = demand;
@@ -472,6 +483,24 @@ pub const Client = struct {
         if (value != .node or !value.node.identity.eql(identity)) return error.CypherInvalidBackendPage;
         return value.node;
     }
+    fn rowFiltered(ptr: *anyopaque, _: A, table: []const u8) !bool {
+        for (cast(ptr).row_filtered) |name| if (std.mem.eql(u8, name, table)) return true;
+        return false;
+    }
+    fn presentMany(ptr: *anyopaque, a: A, identities: []const v.Identity) ![]const bool {
+        if (identities.len > 128) return error.CypherOwnerBudgetExceeded;
+        const self = cast(ptr);
+        var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
+        defer scratch.deinit();
+        const reply = try self.invoke(scratch.allocator(), .{ .operation = .get_many, .presence = true, .graph_incarnation = self.incarnation, .graph_revision = self.revision, .identities = identities });
+        if (reply.values.len != identities.len) return error.CypherInvalidBackendPage;
+        const held = try a.alloc(bool, identities.len);
+        for (reply.values, held) |input, *out| {
+            if (input.value != .boolean) return error.CypherInvalidBackendPage;
+            out.* = input.value.boolean;
+        }
+        return held;
+    }
     fn getMany(ptr: *anyopaque, a: A, identities: []const v.Identity) ![]const ?*const v.Node {
         if (identities.len > 128) return error.CypherOwnerBudgetExceeded;
         const self = cast(ptr);
@@ -492,6 +521,17 @@ pub const Client = struct {
         }
         return nodes;
     }
+    fn searchStats(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !?[]const u8 {
+        const self = cast(ptr);
+        var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
+        defer scratch.deinit();
+        const temporary = scratch.allocator();
+        if (input.parameters != .map) return error.CypherTypeMismatch;
+        const encoded = try std.json.parseFromSliceLeaky(std.json.Value, temporary, try std.json.Stringify.valueAlloc(temporary, wire.Value{ .value = input.parameters }, .{}), .{});
+        const reply = try self.invoke(temporary, .{ .operation = .search, .statistics = true, .graph_incarnation = self.incarnation, .graph_revision = self.revision, .table = table, .search = encoded, .prepared_search_json = input.prepared_json, .max_examined = input.max_examined });
+        if (reply.values.len != 0 or reply.scores.len != 0 or reply.next != null) return error.CypherInvalidBackendPage;
+        return if (reply.statistics) |text| try a.dupe(u8, text) else null;
+    }
     fn search(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !b.SearchPage {
         const self = cast(ptr);
         var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
@@ -500,7 +540,7 @@ pub const Client = struct {
         const request = input.parameters;
         if (request != .map) return error.CypherTypeMismatch;
         const encoded = try std.json.parseFromSliceLeaky(std.json.Value, temporary, try std.json.Stringify.valueAlloc(temporary, wire.Value{ .value = request }, .{}), .{});
-        const reply = try self.invoke(temporary, .{ .operation = .search, .graph_incarnation = self.incarnation, .graph_revision = self.revision, .table = table, .search = encoded, .prepared_search_json = input.prepared_json, .max_examined = input.max_examined });
+        const reply = try self.invoke(temporary, .{ .operation = .search, .graph_incarnation = self.incarnation, .graph_revision = self.revision, .table = table, .search = encoded, .prepared_search_json = input.prepared_json, .search_statistics = input.statistics, .max_examined = input.max_examined });
         if (input.usage) |usage| usage.examined = reply.examined;
         if (reply.examined) |examined| if (examined > input.max_examined) return error.CypherInvalidSearchResult;
         if (reply.search_failure) |failure| {
@@ -701,7 +741,12 @@ pub const Owner = struct {
             .get_many => {
                 if (request.identities.len > 128) return error.CypherOwnerBudgetExceeded;
                 for (request.identities) |identity| if (!self.permitsTable(identity.table)) return error.Forbidden;
-                if (self.backend.vtable.get_many) |get_many| {
+                if (request.presence) {
+                    const probe = self.backend.vtable.present_many orelse return error.CypherOverlayRowPolicyUnsupported;
+                    const held = probe(self.backend.ptr, scratch, request.identities) catch |err| return self.readFailure(meter.units, err);
+                    if (held.len != request.identities.len) return error.CypherInvalidBackendPage;
+                    for (held) |present| try values.append(scratch, .{ .value = .{ .boolean = present } });
+                } else if (self.backend.vtable.get_many) |get_many| {
                     const nodes = get_many(self.backend.ptr, scratch, request.identities) catch |err| return self.readFailure(meter.units, err);
                     if (nodes.len != request.identities.len) return error.CypherInvalidBackendPage;
                     for (nodes) |node| try values.append(scratch, .{ .value = if (node) |item| .{ .node = item } else .null });
@@ -729,8 +774,14 @@ pub const Owner = struct {
                 const search_fn = self.backend.vtable.search orelse return error.CypherSearchUnavailable;
                 const parameters = try wire.parameter(scratch, request.search orelse return error.InvalidCypherWireValue);
                 if (parameters != .map) return error.CypherTypeMismatch;
+                if (request.statistics) {
+                    const report = self.backend.vtable.search_stats orelse return .{ .work = meter.units };
+                    const statistics = try report(self.backend.ptr, scratch, request.table, .{ .parameters = parameters, .prepared_json = request.prepared_search_json, .max_examined = request.max_examined });
+                    try self.backend.vtable.checkpoint(self.backend.ptr);
+                    return .{ .work = meter.units, .statistics = statistics };
+                }
                 var usage: b.SearchUsage = .{};
-                const page = search_fn(self.backend.ptr, scratch, request.table, .{ .parameters = parameters, .prepared_json = request.prepared_search_json, .max_examined = request.max_examined, .usage = &usage }) catch |err| {
+                const page = search_fn(self.backend.ptr, scratch, request.table, .{ .parameters = parameters, .prepared_json = request.prepared_search_json, .statistics = request.search_statistics, .max_examined = request.max_examined, .usage = &usage }) catch |err| {
                     const failure: @typeInfo(@FieldType(Reply, "search_failure")).optional.child = switch (err) {
                         error.CypherStateBudgetExceeded => .work,
                         error.CypherAnchorBudgetExceeded => .anchors,

@@ -4227,9 +4227,6 @@ pub const Adapter = struct {
         }
         const inputs = try owned.alloc(port.GraphTable, tables.items.len);
         for (tables.items, inputs) |table, *input| input.* = .{ .name = table.physical_name, .table_id = table.id, .schema_version = table.schema_version, .principal_proof = (try self.rowPolicyProof(owned, table)) orelse "", .database = table.scope.?.database, .filter_query_json = (try http_server.resolveEffectiveRowFilterJson(owned, self.identity.*, table.physical_name)) orelse "" };
-        for (requests) |request| if (request.table.graph) |binding| {
-            if (binding.graph.layered()) try @import("../../graph_execution.zig").overlayPolicies(binding.graph, inputs);
-        };
         for (inputs) |*input| {
             if (!prune_cohort or staged_tables.contains(input.name)) {
                 input.indexes = null;
@@ -4324,7 +4321,7 @@ pub const Adapter = struct {
         owner.authority = .{ .server = self.server, .identity = self.identity, .context = self.context, .name = graph.graph.name, .record_id = graph.graph.incarnation, .index_catalogs = tables.items, .attribution_sink = self.index_attribution_sink, .attribution_allocator = owned, .tables = inputs, .writes = false, .read = &owner.read, .role_revision = role_revision };
         owner.authority.catalog_guard = .{ .ptr = owner, .call = GraphStatement.validateCatalog };
         const authority = &owner.authority;
-        var client: cypher.rpc.Client = .{ .channel = authority.rpcChannel(), .incarnation = graph.graph.incarnation, .revision = graph.graph.revision };
+        var client: cypher.rpc.Client = .{ .channel = authority.rpcChannel(), .incarnation = graph.graph.incarnation, .revision = graph.graph.revision, .row_filtered = try @import("../../graph_execution.zig").policedTables(owned, inputs) };
         if (self.range_reads) |observed| {
             const body = try std.json.Stringify.valueAlloc(owned, cypher.rpc.Request{ .operation = .observe_ranges, .graph_incarnation = graph.graph.incarnation, .graph_revision = graph.graph.revision }, .{});
             const bytes = try client.channel.call(client.channel.ptr, owned, body);

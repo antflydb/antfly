@@ -63,9 +63,44 @@ above it, never by the pushed filter, because the replacing version may no
 longer match. Outgoing edges are read from the layer that holds the source;
 incoming edges are read from every layer and dropped when a higher layer holds
 their source. `antfly.search` queries each layer, drops replaced and
-tombstoned hits and orders the rest by score; each layer scores with its own
-statistics, so the result is marked approximate. Estimates and population
-bounds are sums over the layers.
+tombstoned hits and orders the rest by score. Before that it asks every layer
+for its text statistics (`search_stats`: document count, total field length
+and the document frequency of each query term), sums them (`text_stats.zig`)
+and sends the sums with each layer's search (`SearchInput.statistics`). The
+owner puts them in the prepared request's `_distributed_text_stats` field, the
+one shards of a table already share statistics through, so every layer ranks
+with the same weights.
+The sums count the versions an overlay replaces or hides, so they differ from
+one table of the visible documents by at most the overlay's size. When a layer
+cannot report statistics (vector and hybrid modes, or a filtered request the
+collector declines) each layer ranks alone and the page is marked approximate.
+Estimates and population bounds are sums over the layers.
+
+A scan in index order merges the layers' ordered scans: each layer is probed
+as the owner merge in `distributed.zig` probes an owner, the heads are compared
+by the order keys, a tie goes to the higher layer, and a head whose key a
+higher layer holds is dropped. It is used only when every layer has the order
+with stable ties; otherwise the runtime sorts. Pages carry per-item cursors.
+
+Row policies apply per layer. An owner answers a key its policy hides as an
+absent one, so on a miss in a policed overlay table the merge asks whether the
+key is present there regardless of policy (`present_many`, a read at the
+statement's cut under its authority lease that returns booleans only). A key
+that is present but hidden stays hidden: the version below is not shown in its
+place. Counts over a policed overlay are done by scanning.
+
+Writes go to the top overlay and never to a table below it. `CREATE` adds the
+document there, lifting a tombstone if one hides the key. `SET` and `REMOVE`
+on a document held below copy it up first with its stored relationships, and
+a relationship write does the same for its source, because relationships are
+stored on their source document. `DELETE` removes a document that exists only
+in the top overlay and otherwise leaves a tombstone, so the label needs a
+`tombstone` property to delete a document held below
+(`CypherMutationsUnavailable` without one). `DETACH DELETE` also copies up the
+sources of incoming relationships without those relationships. The rewritten
+mutations pass through the host's ordinary plan (`mutations.build`), so the
+overlay table's normalization, `WITH CHECK` and constraints apply to each
+copy. New nodes can carry only the overlaid label.
 
 Pair seeks and batched expansion take the same steps as single expansion.
 A count is the count of the table below, minus the documents an overlay
@@ -86,27 +121,20 @@ the fence. Key lookups and unfiltered scans keep the primary-only admission.
 
 What overlay graphs do not do:
 
-- Writes. A write has to go to the top overlay: a delete becomes a
-  tombstone, and changing a document held below copies it up first with all
-  its outgoing relationships. The copy has to pass the overlay table's
-  normalization, its `WITH CHECK` projection and the rebuild of
-  document-owned relationships (`normalize_node`, `project_postimage`,
-  `document_relationships`), each of which is bound to one table today.
-  The rewrite belongs in `mutations.build`, under `transaction.Overlay`.
-- Ordered scans. The runtime sorts instead. A layered ordered scan is the
-  owner merge in `distributed.zig` (`scanOrdered`) with layers as extra
-  heads and the shadow test applied to each head; it needs the same
-  per-item cursors and tie certificates.
-- Row policies on overlay tables. The server refuses the statement
-  (`CypherOverlayRowPolicyUnsupported`): an owner answers a hidden key as
-  an absent one, and the merge would read the version below. Allowing it
-  needs an owner read that reports presence without applying the policy,
-  under the statement's existing authority lease. Embedded Lite has no
-  row policies.
-- Exact search ranking. Each layer scores with its own term statistics, so
-  `antfly.search` marks the merged result approximate. Exact ranking needs
-  the layers' statistics combined before scoring, as
-  `distributed_text_stats` does for shards.
+- Exact statistics after replacement. Shared search statistics and estimates
+  count replaced and hidden versions (see above).
+- Writes below the top overlay. Folding an overlay into its base is a table
+  copy done by the caller, not a statement.
+- Vector and hybrid ranking across layers with one scale. Each layer ranks
+  alone and the result is marked approximate.
+
+An owner count (`RETURN count(...)` over one node pattern) tests a conjunction
+of comparisons between stored scalars and constants (`=`, `<>` on strings,
+booleans and integers; `<`, `<=`, `>`, `>=` on integers) without the
+interpreter. The scan already pays one unit for each row it examines; the
+interpreter's per-row work is what used to exhaust `intermediate_states` at
+about eleven thousand rows. Other predicates, and rows whose stored value has
+another type than the constant, are still interpreted and charged.
 
 Retained results and temporary pages share one quota, backed by a reclaiming
 allocator even when the host supplies a request arena. Releasing a page frees

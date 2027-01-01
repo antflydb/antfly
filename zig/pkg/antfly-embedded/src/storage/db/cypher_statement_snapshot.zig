@@ -110,7 +110,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             for (graphs, guards) |entry, *guard| guard.* = try cypher.catalog_guard.Guard.init(owned, entry, copied.table);
             self.* = .{ .catalog_guards = guards, .a = a, .arena = arena, .source = db, .db = readonly, .population_upper_bound = population, .input = copied, .graph = graph, .graphs = graphs, .policy = authority, .tables = undefined, .adapter = undefined };
             self.tables = .{.{ .name = self.input.table, .db = &self.db }};
-            self.adapter = .{ .tables = &self.tables, .ttl_now_ns = copied.ttl_now_ns, .partitioned = true, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_stored = projectStored, .project_relationship = projectRelationship, .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata, .read_authorization = readAuthorization, .population_upper_bound = populationUpperBound, .search = search, .term_anchor = termAnchor, .storage_projection = true, .ordered_projection = true } };
+            self.adapter = .{ .tables = &self.tables, .ttl_now_ns = copied.ttl_now_ns, .partitioned = true, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_stored = projectStored, .project_relationship = projectRelationship, .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata, .read_authorization = readAuthorization, .population_upper_bound = populationUpperBound, .search = search, .search_stats = searchStats, .term_anchor = termAnchor, .storage_projection = true, .ordered_projection = true } };
             const backend = self.adapter.backend();
             stage = "bind";
             // Every allowed immutable binding is checked once. Switching an
@@ -240,6 +240,39 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 return allowed;
             }
         };
+        /// This owner's ranking statistics for a prepared search, as JSON in
+        /// the request's own statistics form. Null when it scores no text.
+        fn searchStats(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, input: cypher.backend.SearchInput) !?[]const u8 {
+            const self = cast(ptr);
+            if (!std.mem.eql(u8, table, self.input.table)) return error.Forbidden;
+            if (input.prepared_json.len == 0) return null;
+            try checkpoint(ptr);
+            const authorization = try readAuthorization(ptr, a, table);
+            var parsed = try @import("../../api/query_contract.zig").parseQueryRequestWithDeadline(a, null, table, input.prepared_json, authorization.deadline_ns);
+            defer parsed.deinit(a);
+            var request = parsed.req;
+            if (request.dense != null or request.dense_queries.len != 0 or request.query == .dense_knn) return null;
+            request.privacy_policy_version = self.input.privacy_policy_version;
+            const stats = self.db.cypherSearchStats(a, request, authorization.proof, authorization.database) catch |err| {
+                // The database types behind this callback have different error sets.
+                const name = @errorName(err);
+                if (std.mem.eql(u8, name, "UnsupportedQueryRequest") or std.mem.eql(u8, name, "CypherSnapshotRequired")) return null;
+                return err;
+            };
+            defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+            try checkpoint(ptr);
+            if (stats.len == 0) return null;
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer out.deinit(a);
+            try out.append(a, '{');
+            var first = true;
+            try @import("../../api/query_execution_contract.zig").appendDistributedTextStatsField(a, &out, &first, stats);
+            // The report is the array alone.
+            const start = std.mem.indexOfScalar(u8, out.items, '[') orelse return error.InvalidResponse;
+            const report = try a.dupe(u8, out.items[start..]);
+            out.deinit(a);
+            return report;
+        }
         fn search(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, input: cypher.backend.SearchInput) !cypher.backend.SearchPage {
             if (input.usage) |usage| usage.examined = 0;
             const self = cast(ptr);
@@ -263,7 +296,11 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 } else return error.CatalogGenerationChanged;
                 if (pinned.kind != live.kind or pinned.coverage_generation != live.coverage_generation or pinned.coverage_config_fingerprint != live.coverage_config_fingerprint or !std.mem.eql(u8, pinned.config_json, live.config_json)) return error.CatalogGenerationChanged;
             }
-            var parsed = try @import("../../api/query_contract.zig").parseQueryRequestWithDeadline(a, null, table, input.prepared_json, authorization.deadline_ns);
+            // Statistics summed over the label's other layers replace this
+            // owner's own in the request's ordinary statistics field.
+            const prepared = if (input.statistics.len == 0) input.prepared_json else try cypher.text_stats.inject(a, input.prepared_json, input.statistics);
+            defer if (input.statistics.len != 0) a.free(prepared);
+            var parsed = try @import("../../api/query_contract.zig").parseQueryRequestWithDeadline(a, null, table, prepared, authorization.deadline_ns);
             defer parsed.deinit(a);
             var request = parsed.req;
             if (request.limit == 0 or request.limit > 1024 or request.offset != 0) return error.CypherInvalidSearchLimit;

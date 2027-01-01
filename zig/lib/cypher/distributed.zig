@@ -242,7 +242,7 @@ pub const ReadSet = struct {
         self.* = undefined;
     }
     pub fn backend(self: *ReadSet) b.Backend {
-        return .{ .ptr = self, .vtable = &.{ .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .probe_where = probeWhere, .count_nodes = countNodes, .expand_many = expandMany, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .expand = expand, .expand_between = expandBetween, .search = search, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand } };
+        return .{ .ptr = self, .vtable = &.{ .row_filtered = rowFiltered, .present_many = presentMany, .search_stats = searchStats, .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .probe_where = probeWhere, .count_nodes = countNodes, .expand_many = expandMany, .scan_ordered = scanOrdered, .estimate_where = estimateWhere, .population_upper_bound = populationUpperBound, .get = get, .get_many = getMany, .expand = expand, .expand_between = expandBetween, .search = search, .set_work = setWork, .set_read_fields = setReadFields, .set_read_demand = setReadDemand } };
     }
     fn setReadDemand(ptr: *anyopaque, demand: ?@import("read_fields.zig").Demand) void {
         for (cast(ptr).snapshots) |snapshot| if (snapshot.backend.vtable.set_read_demand) |configure| configure(snapshot.backend.ptr, demand);
@@ -963,6 +963,57 @@ pub const ReadSet = struct {
                 if (result != null) return error.CypherOverlappingOwners;
                 result = node;
             }
+        }
+        try checkpoint(ptr);
+        return result;
+    }
+    /// The statistics of every owner of the table, as one report.
+    fn searchStats(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !?[]const u8 {
+        const self = cast(ptr);
+        var parts: std.ArrayList([]const u8) = .empty;
+        for (self.targets, self.snapshots) |target, snapshot| {
+            if (!std.mem.eql(u8, target.table, table)) continue;
+            try checkpoint(ptr);
+            const report = snapshot.backend.vtable.search_stats orelse return null;
+            try parts.append(a, try report(snapshot.backend.ptr, a, table, input) orelse return null);
+        }
+        try checkpoint(ptr);
+        return @import("text_stats.zig").merge(a, parts.items);
+    }
+    fn rowFiltered(ptr: *anyopaque, a: A, table: []const u8) !bool {
+        const self = cast(ptr);
+        for (self.targets, self.snapshots) |target, snapshot| {
+            if (!std.mem.eql(u8, target.table, table)) continue;
+            const ask = snapshot.backend.vtable.row_filtered orelse continue;
+            if (try ask(snapshot.backend.ptr, a, table)) return true;
+        }
+        return false;
+    }
+    /// One owner at a time: only layer resolution under a row policy asks.
+    fn presentMany(ptr: *anyopaque, a: A, identities: []const v.Identity) ![]const bool {
+        const self = cast(ptr);
+        if (identities.len > 128) return error.CypherOwnerBudgetExceeded;
+        const result = try a.alloc(bool, identities.len);
+        @memset(result, false);
+        var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
+        defer scratch.deinit();
+        const temporary = scratch.allocator();
+        for (try self.readOwners(temporary, null)) |owner| {
+            var ids: std.ArrayList(v.Identity) = .empty;
+            var positions: std.ArrayList(usize) = .empty;
+            for (identities, 0..) |identity, index| if (self.targets[owner].owns(identity)) {
+                try ids.append(temporary, identity);
+                try positions.append(temporary, index);
+            };
+            if (ids.items.len == 0) continue;
+            try checkpoint(ptr);
+            const source = self.snapshots[owner].backend;
+            const probe = source.vtable.present_many orelse return error.CypherOverlayRowPolicyUnsupported;
+            const held = try probe(source.ptr, temporary, ids.items);
+            if (held.len != ids.items.len) return error.CypherInvalidBackendPage;
+            for (held, positions.items) |present, index| if (present) {
+                result[index] = true;
+            };
         }
         try checkpoint(ptr);
         return result;

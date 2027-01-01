@@ -41,6 +41,16 @@ const Fixture = struct {
     pair_seeks: usize = 0,
     batches: usize = 0,
     counts: usize = 0,
+    /// Versions a row policy hides from the statement's principal.
+    hidden: []const v.Identity = &.{},
+    presence_probes: usize = 0,
+    /// Offer index-ordered scans, with or without a cursor after each item.
+    ordered: bool = false,
+    item_cursors: bool = false,
+    ordered_scans: usize = 0,
+    /// Offer text search, and each table's statistics for it.
+    searchable: bool = false,
+    reports: bool = true,
     vtable: b.Backend.VTable = undefined,
 
     fn cast(ptr: *anyopaque) *Fixture {
@@ -67,7 +77,7 @@ const Fixture = struct {
         if (filters.len != 0) self.filtered_scans += 1;
         var out: std.ArrayList(*const v.Node) = .empty;
         next: for (self.nodes) |*node| {
-            if (!std.mem.eql(u8, node.identity.table, table)) continue;
+            if (!std.mem.eql(u8, node.identity.table, table) or self.conceals(node.identity)) continue;
             for (filters) |filter| {
                 const value = (v.Value{ .node = node }).property(filter.property);
                 // Other filters stay candidate restrictions the runtime rechecks.
@@ -78,9 +88,83 @@ const Fixture = struct {
         }
         return page(*const v.Node, a, try out.toOwnedSlice(a), after);
     }
+    const Sort = struct {
+        order: []const b.PropertyOrder,
+        fn before(self: @This(), left: *const v.Node, right: *const v.Node) bool {
+            for (self.order) |item| {
+                const l = (v.Value{ .node = left }).property(item.property);
+                const r = (v.Value{ .node = right }).property(item.property);
+                // Ascending Cypher order puts NULL last.
+                const comparison: std.math.Order = if (l != .string and r != .string) .eq else if (l != .string) .gt else if (r != .string) .lt else std.mem.order(u8, l.string, r.string);
+                if (comparison != .eq) return if (item.descending) comparison == .gt else comparison == .lt;
+            }
+            return false;
+        }
+    };
+    fn scanOrdered(ptr: *anyopaque, a: A, table: []const u8, filters: []const b.PropertyFilter, order: []const b.PropertyOrder, after: ?[]const u8, limit: usize, _: usize) !?b.Page(*const v.Node) {
+        const self = cast(ptr);
+        if (limit == 0) return .{ .items = &.{}, .examined = 0, .next = "0", .cursors = if (self.item_cursors) &.{} else null };
+        self.ordered_scans += 1;
+        var all: std.ArrayList(*const v.Node) = .empty;
+        var cursor: ?[]const u8 = null;
+        while (true) {
+            const part = try scanWhere(ptr, a, table, filters, cursor, 0);
+            try all.appendSlice(a, part.items);
+            cursor = part.next orelse break;
+        }
+        std.mem.sort(*const v.Node, all.items, Sort{ .order = order }, Sort.before);
+        const start = try offset(after);
+        const end = @min(all.items.len, start + if (self.item_cursors) limit else 1);
+        const cursors = try a.alloc(?[]const u8, end - start);
+        for (cursors, start + 1..) |*out, next| out.* = if (next < all.items.len) try std.fmt.allocPrint(a, "{d}", .{next}) else null;
+        return .{ .items = all.items[start..end], .examined = end - start, .cursors = if (self.item_cursors) cursors else null, .next = if (end < all.items.len) try std.fmt.allocPrint(a, "{d}", .{end}) else null };
+    }
+    fn conceals(self: *Fixture, identity: v.Identity) bool {
+        for (self.hidden) |item| if (item.eql(identity)) return true;
+        return false;
+    }
     fn get(ptr: *anyopaque, _: A, identity: v.Identity) !?*const v.Node {
+        if (cast(ptr).conceals(identity)) return null;
         for (cast(ptr).nodes) |*node| if (node.identity.eql(identity)) return node;
         return null;
+    }
+    fn population(self: *Fixture, table: []const u8) u32 {
+        var count: u32 = 0;
+        for (self.nodes) |node| count += @intFromBool(std.mem.eql(u8, node.identity.table, table));
+        return count;
+    }
+    fn searchStats(ptr: *anyopaque, a: A, table: []const u8, _: b.SearchInput) !?[]const u8 {
+        const self = cast(ptr);
+        if (!self.reports) return null;
+        return try std.fmt.allocPrint(a, "[{{\"field\":\"name\",\"global_doc_count\":{d},\"global_total_field_len\":{d},\"term_doc_freqs\":[{{\"term\":\"x\",\"doc_freq\":1}}]}}]", .{ self.population(table), self.population(table) });
+    }
+    /// Every document of the table, scored with the document count the
+    /// owner ranks with: the shared one when given, else its own.
+    fn search(ptr: *anyopaque, a: A, table: []const u8, input: b.SearchInput) !b.SearchPage {
+        const self = cast(ptr);
+        var count: f64 = @floatFromInt(self.population(table));
+        if (input.statistics.len != 0) {
+            const fields = try std.json.parseFromSliceLeaky([]const root.text_stats.Field, a, input.statistics, .{});
+            count = @floatFromInt(fields[0].global_doc_count);
+        }
+        var seeds: std.ArrayList(b.Seed) = .empty;
+        for (self.nodes) |*node| if (std.mem.eql(u8, node.identity.table, table)) try seeds.append(a, .{ .node = node, .score = count });
+        return .{ .seeds = seeds.items, .examined = seeds.items.len };
+    }
+    fn rowFiltered(ptr: *anyopaque, _: A, table: []const u8) !bool {
+        for (cast(ptr).hidden) |item| if (std.mem.eql(u8, item.table, table)) return true;
+        return false;
+    }
+    fn presentMany(ptr: *anyopaque, a: A, identities: []const v.Identity) ![]const bool {
+        const self = cast(ptr);
+        self.presence_probes += 1;
+        const out = try a.alloc(bool, identities.len);
+        for (identities, out) |identity, *held| {
+            held.* = for (self.nodes) |node| {
+                if (node.identity.eql(identity)) break true;
+            } else false;
+        }
+        return out;
     }
     fn expand(ptr: *anyopaque, a: A, mapping: root.catalog.Relationship, identity: v.Identity, direction: root.ast.Direction, after: ?[]const u8, _: usize) !b.Page(*const v.Relationship) {
         const self = cast(ptr);
@@ -93,7 +177,7 @@ const Fixture = struct {
             const incoming = direction != .out and std.mem.eql(u8, identity.table, target_table) and std.mem.eql(u8, identity.key, edge.target);
             if (!outgoing and !incoming) continue;
             const relationship = try a.create(v.Relationship);
-            relationship.* = .{ .identity = .{ .table = source_table, .key = try std.fmt.allocPrint(a, "{s}>{s}", .{ edge.source, edge.target }) }, .index = mapping.index, .type = mapping.name, .source = .{ .table = source_table, .key = edge.source }, .target = .{ .table = target_table, .key = edge.target } };
+            relationship.* = .{ .identity = .{ .table = source_table, .key = try std.fmt.allocPrint(a, "cypher:{s}>{s}", .{ edge.source, edge.target }) }, .index = mapping.index, .type = mapping.name, .source = .{ .table = source_table, .key = edge.source }, .target = .{ .table = target_table, .key = edge.target } };
             try out.append(a, relationship);
         }
         return page(*const v.Relationship, a, try out.toOwnedSlice(a), after);
@@ -133,6 +217,15 @@ const Fixture = struct {
     }
     fn backend(self: *Fixture) b.Backend {
         self.vtable = .{ .bind = bind, .checkpoint = checkpoint, .scan = scan, .scan_where = scanWhere, .get = get, .expand = expand };
+        if (self.ordered) self.vtable.scan_ordered = scanOrdered;
+        if (self.searchable) {
+            self.vtable.search = search;
+            self.vtable.search_stats = searchStats;
+        }
+        if (self.hidden.len != 0) {
+            self.vtable.row_filtered = rowFiltered;
+            self.vtable.present_many = presentMany;
+        }
         if (self.rich) {
             self.vtable.expand_between = expandBetween;
             self.vtable.expand_many = expandMany;
@@ -297,4 +390,278 @@ test "overlay definitions must map every stored relationship of the label they o
     // Overlays do not stack on overlays, and a layer's table has one label.
     try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, labels ++ ",{\"name\":\"B\",\"table\":\"y\",\"overlay_of\":\"NodeBranch\"}]}"));
     try std.testing.expectError(error.InvalidGraphDefinition, parse(a, "g", 1, 1, labels ++ ",{\"name\":\"Other\",\"table\":\"base\"}]}"));
+}
+
+test "an overlay version hidden by row policy keeps the versions below hidden" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{
+        .graph = try root.catalog.parseDefinition(a, "code", 1, 1, definition),
+        .nodes = &.{
+            try doc(a, "base", "a", "a"),
+            try doc(a, "base", "b", "b"),
+            try doc(a, "base", "c", "c"),
+            try doc(a, "base", "d", "d"),
+            try doc(a, "branch", "a", "a2"),
+            .{ .identity = .{ .table = "branch", .key = "d" }, .labels = &.{"NodeBranch"}, .properties = &.{.{ .name = "deleted", .value = .{ .boolean = true } }} },
+            try doc(a, "branch", "e", "e"),
+        },
+        .edges = &.{
+            .{ .table = "base", .source = "a", .target = "b" },
+            .{ .table = "base", .source = "c", .target = "b" },
+            .{ .table = "base", .source = "d", .target = "b" },
+            .{ .table = "branch", .source = "a", .target = "c" },
+            .{ .table = "branch", .source = "e", .target = "b" },
+        },
+        // The principal may not see the branch's a, nor its tombstone of d.
+        .hidden = &.{ .{ .table = "branch", .key = "a" }, .{ .table = "branch", .key = "d" } },
+    };
+    // Neither the hidden versions nor the base versions they replace.
+    try expectNames(&fixture, "MATCH (n:Node) RETURN n.name ORDER BY n.name", &.{ "b", "c", "e" });
+    try expectNames(&fixture, "MATCH (n:Node {name:'a'}) RETURN n.name", &.{});
+    try expectNames(&fixture, "MATCH (n:Node {name:'d'}) RETURN n.name", &.{});
+    try expectCount(&fixture, "MATCH (n:Node) RETURN count(*)", 3);
+    try expectNames(&fixture, "MATCH (x:Node)-[:CALLS]->(:Node {name:'b'}) RETURN x.name ORDER BY x.name", &.{ "c", "e" });
+    try expectNames(&fixture, "MATCH (:Node {name:'c'})<-[:CALLS]-(x:Node) RETURN x.name", &.{});
+    try std.testing.expect(fixture.presence_probes != 0);
+    // A policy without a presence probe must refuse, never fall through.
+    fixture.rich = false;
+    _ = fixture.backend();
+    fixture.vtable.present_many = null;
+    var diagnostic: root.compiler.Diagnostic = .{};
+    var compiled = try root.compiler.compile(std.testing.allocator, "MATCH (n:Node) RETURN n.name", .{}, &diagnostic);
+    defer compiled.deinit();
+    try std.testing.expectError(error.CypherOverlayRowPolicyUnsupported, root.runtime.execute(std.testing.allocator, .{ .ptr = &fixture, .vtable = &fixture.vtable }, fixture.graph, &compiled, &.{}, .{}));
+}
+
+test "index order is merged across layers without sorting the label" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{
+        .graph = try root.catalog.parseDefinition(a, "code", 1, 1, definition),
+        .nodes = &.{
+            try doc(a, "base", "a", "m"),
+            try doc(a, "base", "b", "b"),
+            try doc(a, "base", "c", "x"),
+            try doc(a, "base", "d", "d"),
+            try doc(a, "base", "f", "f"),
+            // The branch renames a to sort first, deletes d, adds e and g.
+            try doc(a, "branch", "a", "a2"),
+            .{ .identity = .{ .table = "branch", .key = "d" }, .labels = &.{"NodeBranch"}, .properties = &.{.{ .name = "deleted", .value = .{ .boolean = true } }} },
+            try doc(a, "branch", "e", "e"),
+            try doc(a, "branch", "g", "z"),
+        },
+        .edges = &.{},
+        .ordered = true,
+    };
+    for ([_]bool{ false, true }) |item_cursors| {
+        fixture.item_cursors = item_cursors;
+        fixture.ordered_scans = 0;
+        try expectNames(&fixture, "MATCH (n:Node) RETURN n.name ORDER BY n.name LIMIT 3", &.{ "a2", "b", "e" });
+        try expectNames(&fixture, "MATCH (n:Node) RETURN n.name ORDER BY n.name DESC LIMIT 3", &.{ "z", "x", "f" });
+        try expectNames(&fixture, "MATCH (n:Node) RETURN n.name ORDER BY n.name SKIP 2 LIMIT 3", &.{ "e", "f", "x" });
+        try expectNames(&fixture, "MATCH (n:Node) RETURN n.name ORDER BY n.name", &.{ "a2", "b", "e", "f", "x", "z" });
+        try std.testing.expect(fixture.ordered_scans != 0);
+    }
+    // The adapter itself: pages of one, resumed from each returned cursor.
+    var merged: root.layers.Layers = .{ .base = fixture.backend(), .graph = fixture.graph };
+    const backend = merged.backend();
+    const order = [_]b.PropertyOrder{.{ .property = "name" }};
+    const proof = (try backend.vtable.scan_ordered.?(backend.ptr, a, "base", &.{}, &order, null, 0, 0)).?;
+    var cursor = proof.next;
+    var names: std.ArrayList([]const u8) = .empty;
+    while (cursor != null) {
+        const page = (try backend.vtable.scan_ordered.?(backend.ptr, a, "base", &.{}, &order, cursor, 1, 100)).?;
+        for (page.items) |node| {
+            try std.testing.expectEqualStrings("base", node.identity.table);
+            try names.append(a, (v.Value{ .node = node }).property("name").string);
+        }
+        if (page.items.len != 0) try std.testing.expectEqual(page.next == null, page.cursors.?[0] == null);
+        cursor = page.next;
+    }
+    try std.testing.expectEqual(@as(usize, 6), names.items.len);
+    for ([_][]const u8{ "a2", "b", "e", "f", "x", "z" }, names.items) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+}
+
+/// A host that applies each committed statement to the fixture's tables, as
+/// a storage owner applies the write plans of a statement.
+const Writer = struct {
+    fixture: *Fixture,
+    a: A,
+    overlay: *root.transaction.Overlay = undefined,
+    next: usize = 100,
+    touched_base: bool = false,
+    fn identity(ptr: *anyopaque, a: A, table: []const u8, _: bool) !v.Identity {
+        const self: *Writer = @ptrCast(@alignCast(ptr));
+        defer self.next += 1;
+        return .{ .table = table, .key = try std.fmt.allocPrint(a, "k{d}", .{self.next}) };
+    }
+    fn commit(ptr: *anyopaque, scratch: A, _: []const b.Mutation) !void {
+        const self: *Writer = @ptrCast(@alignCast(ptr));
+        const a = self.a;
+        var nodes: std.ArrayList(v.Node) = .empty;
+        try nodes.appendSlice(a, self.fixture.nodes);
+        var edges: std.ArrayList(Fixture.Edge) = .empty;
+        try edges.appendSlice(a, self.fixture.edges);
+        for (try root.mutations.build(scratch, self.fixture.graph, self.overlay)) |plan| {
+            const changed = plan.writes.items.len + plan.deletes.items.len + plan.edges.items.len + plan.removed_edges.items.len;
+            if (changed != 0 and std.mem.eql(u8, plan.table, "base")) self.touched_base = true;
+            for (plan.deletes.items) |key| {
+                for (nodes.items, 0..) |node, index| if (node.identity.eql(.{ .table = plan.table, .key = key })) {
+                    _ = nodes.orderedRemove(index);
+                    break;
+                };
+            }
+            for (plan.writes.items) |write| {
+                const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, write.value, .{});
+                var properties: std.ArrayList(v.Entry) = .empty;
+                var fields = parsed.object.iterator();
+                while (fields.next()) |field| try properties.append(a, .{ .name = field.key_ptr.*, .value = switch (field.value_ptr.*) {
+                    .string => |text| .{ .string = text },
+                    .bool => |flag| .{ .boolean = flag },
+                    else => return error.TestUnexpectedResult,
+                } });
+                const node: v.Node = .{ .identity = .{ .table = try a.dupe(u8, plan.table), .key = try a.dupe(u8, write.key) }, .labels = try a.dupe([]const u8, &.{if (std.mem.eql(u8, plan.table, "base")) "Node" else "NodeBranch"}), .properties = properties.items };
+                const existing = for (nodes.items, 0..) |item, index| {
+                    if (item.identity.eql(node.identity)) break index;
+                } else null;
+                if (existing) |index| nodes.items[index] = node else try nodes.append(a, node);
+            }
+            for (plan.removed_edges.items) |edge| {
+                for (edges.items, 0..) |item, index| if (std.mem.eql(u8, item.table, plan.table) and std.mem.eql(u8, item.source, edge.source) and std.mem.eql(u8, item.target, edge.target)) {
+                    _ = edges.orderedRemove(index);
+                    break;
+                };
+            }
+            for (plan.edges.items) |edge| try edges.append(a, .{ .table = try a.dupe(u8, plan.table), .source = try a.dupe(u8, edge.source), .target = try a.dupe(u8, edge.target) });
+        }
+        self.fixture.nodes = nodes.items;
+        self.fixture.edges = edges.items;
+    }
+    fn run(self: *Writer, text: []const u8) !void {
+        var diagnostic: root.compiler.Diagnostic = .{};
+        var compiled = try root.compiler.compile(std.testing.allocator, text, .{}, &diagnostic);
+        defer compiled.deinit();
+        self.fixture.rich = false;
+        var overlay: root.transaction.Overlay = .{ .lazy = true, .retain_scan_preimages = true, .base = self.fixture.backend(), .host = .{ .ptr = self, .new_identity = identity, .commit = commit } };
+        self.overlay = &overlay;
+        var result = try root.runtime.execute(std.testing.allocator, overlay.backend(), self.fixture.graph, &compiled, &.{}, .{});
+        result.deinit();
+    }
+};
+
+test "writes to an overlay graph land in the top overlay and never in the table below" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{
+        .graph = try root.catalog.parseDefinition(a, "code", 1, 1, definition),
+        .nodes = &.{ try doc(a, "base", "a", "a"), try doc(a, "base", "b", "b"), try doc(a, "base", "c", "c"), try doc(a, "base", "d", "d") },
+        .edges = &.{
+            .{ .table = "base", .source = "a", .target = "b" },
+            .{ .table = "base", .source = "a", .target = "c" },
+            .{ .table = "base", .source = "c", .target = "b" },
+            .{ .table = "base", .source = "d", .target = "b" },
+        },
+    };
+    var writer: Writer = .{ .fixture = &fixture, .a = a };
+    const everyone = "MATCH (n:Node) RETURN n.name ORDER BY n.name";
+    const callers = "MATCH (x:Node)-[:CALLS]->(:Node {name:'b'}) RETURN x.name ORDER BY x.name";
+
+    // An update copies the document up with the relationships it owns.
+    try writer.run("MATCH (n:Node {name:'a'}) SET n.name='a2'");
+    try expectNames(&fixture, everyone, &.{ "a2", "b", "c", "d" });
+    try expectNames(&fixture, callers, &.{ "a2", "c", "d" });
+    try expectNames(&fixture, "MATCH (:Node {name:'a2'})-[:CALLS]->(y:Node) RETURN y.name ORDER BY y.name", &.{ "b", "c" });
+
+    try writer.run("CREATE (:Node {name:'e'})");
+    try expectNames(&fixture, everyone, &.{ "a2", "b", "c", "d", "e" });
+
+    // A document the base still holds is hidden by a tombstone.
+    try writer.run("MATCH (n:Node {name:'d'}) DETACH DELETE n");
+    try expectNames(&fixture, everyone, &.{ "a2", "b", "c", "e" });
+    try expectNames(&fixture, callers, &.{ "a2", "c" });
+
+    // Deleting a base relationship copies its source up without it.
+    try writer.run("MATCH (:Node {name:'c'})-[r:CALLS]->(:Node {name:'b'}) DELETE r");
+    try expectNames(&fixture, callers, &.{"a2"});
+
+    try writer.run("MATCH (x:Node {name:'e'}),(y:Node {name:'b'}) CREATE (x)-[:CALLS]->(y)");
+    try expectNames(&fixture, callers, &.{ "a2", "e" });
+
+    // The deleted node's callers live in the overlay; they lose the edge.
+    try writer.run("MATCH (n:Node {name:'b'}) DETACH DELETE n");
+    try expectNames(&fixture, everyone, &.{ "a2", "c", "e" });
+    try expectNames(&fixture, "MATCH (x:Node)-[:CALLS]->(y:Node) RETURN y.name ORDER BY y.name", &.{"c"});
+
+    // A document only the overlay holds is simply deleted.
+    try writer.run("MATCH (n:Node {name:'e'}) DELETE n");
+    try expectNames(&fixture, everyone, &.{ "a2", "c" });
+    try std.testing.expect(!writer.touched_base);
+    var base_rows: usize = 0;
+    for (fixture.nodes) |node| if (std.mem.eql(u8, node.identity.table, "base")) {
+        base_rows += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 4), base_rows);
+}
+
+test "a count with a scalar predicate needs no interpreter work per row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const graph = try root.catalog.parseDefinition(a, "code", 1, 1, "{\"labels\":[{\"name\":\"Node\",\"table\":\"base\"}]}");
+    var fixture: Fixture = .{ .graph = graph, .nodes = &.{.{ .identity = .{ .table = "base", .key = "a" }, .labels = &.{"Node"}, .properties = &.{ .{ .name = "name", .value = .{ .string = "a" } }, .{ .name = "line", .value = .{ .integer = 7 } }, .{ .name = "ratio", .value = .{ .number = 0.5 } } } }}, .edges = &.{} };
+    const Case = struct { text: []const u8, expected: bool, native: bool };
+    for ([_]Case{
+        .{ .text = "MATCH (n:Node) WHERE n.name='a' RETURN count(n)", .expected = true, .native = true },
+        .{ .text = "MATCH (n:Node {name:'a'}) WHERE 5 < n.line AND n.line <= 7 RETURN count(n)", .expected = true, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.name<>'a' RETURN count(n)", .expected = false, .native = true },
+        .{ .text = "MATCH (n:Node) WHERE n.missing=1 RETURN count(n)", .expected = false, .native = true },
+        // Mixed numeric types, string order and other operators stay interpreted.
+        .{ .text = "MATCH (n:Node) WHERE n.ratio<1 RETURN count(n)", .expected = true, .native = false },
+        .{ .text = "MATCH (n:Node) WHERE n.name > 'Z' RETURN count(n)", .expected = true, .native = false },
+        .{ .text = "MATCH (n:Node) WHERE n.name='a' OR n.line=1 RETURN count(n)", .expected = true, .native = false },
+    }) |case| {
+        var diagnostic: root.compiler.Diagnostic = .{};
+        var compiled = try root.compiler.compile(a, case.text, .{}, &diagnostic);
+        defer compiled.deinit();
+        const match = compiled.query.clauses[0].operation.match;
+        var meter: b.Meter = .{ .a = a, .backend = fixture.backend() };
+        const input: b.CountInput = .{ .node = match.paths[0].nodes[0], .predicate = match.predicate, .source = compiled.query.source };
+        const evaluator = try root.runtime.OwnerCountEvaluator.create(a, std.testing.allocator, fixture.backend(), graph, input, meter.work());
+        defer evaluator.deinit();
+        const before = meter.units;
+        for (0..10) |_| try std.testing.expectEqual(case.expected, try evaluator.matches(a, &fixture.nodes[0]));
+        try std.testing.expectEqual(case.native, meter.units == before);
+    }
+}
+
+test "search ranks every layer with the statistics of all of them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{
+        .graph = try root.catalog.parseDefinition(a, "code", 1, 1, definition),
+        .nodes = &.{ try doc(a, "base", "a", "a"), try doc(a, "base", "b", "b"), try doc(a, "base", "c", "c"), try doc(a, "branch", "a", "a2"), try doc(a, "branch", "e", "e") },
+        .edges = &.{},
+        .searchable = true,
+    };
+    for ([_]bool{ true, false }) |reports| {
+        fixture.reports = reports;
+        var merged: root.layers.Layers = .{ .base = fixture.backend(), .graph = fixture.graph };
+        const backend = merged.backend();
+        const page = try backend.vtable.search.?(backend.ptr, a, "base", .{ .parameters = .{ .map = &.{} } });
+        // The replaced version of `a` is dropped; four documents remain.
+        try std.testing.expectEqual(@as(usize, 4), page.seeds.len);
+        try std.testing.expectEqual(!reports, page.approximate);
+        for (page.seeds) |seed| {
+            try std.testing.expectEqualStrings("base", seed.node.identity.table);
+            const own: f64 = if (std.mem.eql(u8, seed.node.identity.key, "b") or std.mem.eql(u8, seed.node.identity.key, "c")) 3 else 2;
+            try std.testing.expectEqual(if (reports) @as(f64, 5) else own, seed.score);
+        }
+        const report = try backend.vtable.search_stats.?(backend.ptr, a, "base", .{ .parameters = .{ .map = &.{} } });
+        try std.testing.expectEqual(reports, report != null);
+    }
 }
