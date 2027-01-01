@@ -26256,7 +26256,7 @@ same prompts:
 | Prefill logits, 3,486-token prompt (896-row chunks) | differ | bit-identical |
 | Prefill logits, invoice image (291 tokens) | differ | bit-identical |
 | Resident prefill logits against the base | | bit-identical (all three) |
-| Greedy ids at 256 tokens, resident = streamed | 14/18 | 14/18 |
+| Greedy ids at 256 tokens, resident = streamed | 14/18 | 18/18 (see below) |
 | Resident ids against the base | | 18/18 |
 | E2B / E4B ids, 6 prompts at 64 tokens, against the base | | 6/6 and 6/6 |
 | Streamed prefill, short prompts, median ms | ~320 | ~295 |
@@ -26273,19 +26273,21 @@ expert banks without the resident lane's residency set.
 
 Still not done:
 
-- Greedy decode still parts on the same four prompts, at tokens 141,
-  160, 199 and 33. The decode kernel counters of the two lanes now match
-  (fused gate/up, down and reduce dispatches, route select, pair GEMV
-  variants), and so does the one-encoder token scope (`97c5c3264f`).
-  Prefill logits are bit-identical. What is left is decode-only and was
-  not found. The candidates are the frame scratch retention (resident
-  keeps 512 MB of released scratch; a kernel that reads reused scratch
-  would show up as exactly this) and the streamed route-miss and
-  checkpoint repair around device route select. Finding it needs a
-  per-step decode logits dump, which the CLI does not have.
-- The filtered Metal test of the rewritten route test ("A4B device
-  routes serve both residencies") was queued on stinkbug and had not run
-  at hand-back.
+- **Greedy decode is identical across the lanes.** The four prompts that
+  seemed to part (at tokens 141, 160, 199 and 33) were measured with the
+  base binary in both arms: the lane script hard-coded the base CLI and
+  ignored the binary it was given. Rerun with the new build (`97c5c3264f`,
+  which plan-2106 `67cc5cedc1` contains), all 18 prompts give the same 256
+  greedy ids in the resident and streamed lanes, and the resident ids equal
+  the base build's on all 18. p13 at 64 tokens and p0 at 160 tokens gave
+  the same ids in two runs of each lane. The per-step decode logits dump
+  was not needed and was not added.
+- The filtered Metal test of the rewritten route test ("A4B device routes
+  serve both residencies") passes on stinkbug (pruned `gpt` Debug test
+  binary, filter `A4B`: 64 passed, 4 skipped, 2 failed). The two failures
+  were source-text tests that still expected the deleted
+  `ANTFLY_A4B_SCHEDULE_OFF` names (`"specialized_id"`,
+  `"flash_prefill_hd256"`); they now check only the geometry gates.
 
 **The streamed server's 5 GB peak.** It did not reproduce. A4B was loaded
 streamed through a preload entry (`residency_mode: "streamed"`,
@@ -26308,8 +26310,8 @@ cut against the reference.
 
 - A video oracle, which needs a working video decoder for transformers
   on the host.
-- The A4B Metal lane work (streamed against resident arithmetic, the
-  streamed server's 5 GB peak) continues on its own branch.
+- The A4B Metal lanes are done: one schedule, bit-identical prefill logits
+  and identical greedy ids in both residencies, and no 5 GB streamed peak.
 
 
 ## Gemma 4 26B-A4B Metal prefill against llama.cpp, re-measured, 2026-12-31
