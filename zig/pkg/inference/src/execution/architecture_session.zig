@@ -22644,12 +22644,13 @@ test "BERT on Metal and CUDA runs only through plans and matches the direct forw
     };
     defer for (&inputs) |*tensor| tensor.deinit();
     // Hidden states (`archRunImpl`) and the resident encoder both plan.
-    const planned = try session.run(&inputs, a);
+    const control = InferenceExecutionControl{ .native_call_policy = .in_process };
+    const planned = try archRunImpl(self, &inputs, a, control);
     defer {
         for (planned) |*tensor| tensor.deinit();
         a.free(planned);
     }
-    var resident = (try session.runResident(&inputs, a)) orelse return error.TestUnexpectedResult;
+    var resident = (try archRunResident(self, &inputs, a)) orelse return error.TestUnexpectedResult;
     defer resident.deinit();
     const resident_values = try resident.backend.toFloat32(resident.outputs[0], a);
     defer a.free(resident_values);
