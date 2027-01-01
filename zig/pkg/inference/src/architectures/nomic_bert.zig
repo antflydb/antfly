@@ -241,29 +241,7 @@ pub fn forwardCT(
         error.NomicBertEncoderUnavailable;
 }
 
-/// Exact Nomic v1.5 resident route that appends mean pooling and optional L2
-/// normalization before submitting the encoder frame. Null is returned only
-/// before any frame work is encoded; later failures abort the frame.
-pub fn forwardEmbeddingCT(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    input_ids: []const i64,
-    attention_mask: []const i64,
-    token_type_ids: ?[]const i64,
-    batch: usize,
-    seq_len: usize,
-    normalize: bool,
-) !?CT {
-    // Decline before opening the encoder frame so the benchmark and production
-    // rollback switch can safely use the established resident composition.
-    if (!metalEncoderLayerExecutorEnabled() or
-        !metalPoolNormalizeEnabled() or
-        !isOptimizedV15Geometry(config)) return null;
-    return forwardCTImpl(cb, allocator, config, input_ids, attention_mask, token_type_ids, batch, seq_len, normalize);
-}
-
-/// `forwardEmbeddingCT` with the encoder through a plan over `cb` (regions
+/// The Nomic v1.5 embedding with the encoder through a plan over `cb` (regions
 /// hidden, so the layers are plain ops and every call plans), its rows
 /// detached back to `cb`, then the backend's masked mean and L2 norm over
 /// them. Null when the forward reached an entry plans cannot represent or

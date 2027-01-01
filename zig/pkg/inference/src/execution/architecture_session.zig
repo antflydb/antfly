@@ -4772,26 +4772,13 @@ fn archRunResidentTextEmbeddingImpl(
     cb.* = try makeComputeBackend(self, allocator, null);
     errdefer cb.deinit();
 
-    // The encoder plans (`planEnabled`), then the masked mean runs on `cb`.
-    const planned = if (planEnabled(self)) planned: {
-        if (try nomic_bert_arch.forwardEmbeddingPlanned(
-            cb,
-            allocator,
-            try planCache(self),
-            cfg,
-            bert_inputs.input_ids,
-            bert_inputs.attention_mask,
-            bert_inputs.token_type_ids,
-            bert_inputs.batch,
-            bert_inputs.seq_len,
-            request.normalize,
-        )) |embedding| break :planned embedding;
-        self.plans_unsupported.store(true, .monotonic);
-        break :planned null;
-    } else null;
-    const embedding = planned orelse (try nomic_bert_arch.forwardEmbeddingCT(
+    // The encoder runs only through its plan (NomicBERT is plan-safe on
+    // Metal), then the masked mean runs on `cb`.
+    const cache = try planCache(self);
+    const embedding = try plan_mod.requireSupported(cache, "the NomicBERT encoder", try nomic_bert_arch.forwardEmbeddingPlanned(
         cb,
         allocator,
+        cache,
         cfg,
         bert_inputs.input_ids,
         bert_inputs.attention_mask,
@@ -4799,11 +4786,7 @@ fn archRunResidentTextEmbeddingImpl(
         bert_inputs.batch,
         bert_inputs.seq_len,
         request.normalize,
-    )) orelse {
-        cb.deinit();
-        allocator.destroy(cb);
-        return null;
-    };
+    ));
     errdefer cb.free(embedding);
     const outputs = try allocator.alloc(ops.CT, 1);
     errdefer allocator.free(outputs);
