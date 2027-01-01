@@ -370,6 +370,13 @@ def merge_corpus(binary, inputs, output, retained=None, *, timeout=6600):
         write_json(output / "merge.json", progress)
 
 
+REPLICATED_SCENARIOS = tuple(
+    f"replicated-{workload}-{engine}"
+    for workload in ("transaction", "topology", "recovery", "worker")
+    for engine in ("raft", "quepaxa")
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -377,7 +384,14 @@ def main():
     run = commands.add_parser("run")
     run.add_argument(
         "--scenario",
-        choices=("standby", "raft", "distributed-data", "standby-scaling", "secrets"),
+        choices=(
+            "standby",
+            "raft",
+            "distributed-data",
+            "standby-scaling",
+            "secrets",
+            *REPLICATED_SCENARIOS,
+        ),
         required=True,
     )
     run.add_argument("--seed", type=lambda value: int(value, 0), required=True)

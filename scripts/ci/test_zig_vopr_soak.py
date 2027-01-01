@@ -25,10 +25,76 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import zig_vopr_qualification as qualification
 import zig_vopr_soak as soak
 
 
 class SoakTests(unittest.TestCase):
+    def test_replicated_campaign_replay_preserves_engine_and_history(self):
+        def generate(command, *, stdout, timeout):
+            trace = Path(command[-1])
+            if command[1] == "run":
+                scenario = command[command.index("--scenario") + 1]
+                engine = scenario.rsplit("-", 1)[1]
+                is_qp = engine == "quepaxa"
+                workload = scenario.rsplit("-", 1)[0]
+                if case == "swapped":
+                    engine = "raft" if is_qp else "quepaxa"
+                if case == "identity":
+                    engine = "raft"
+                ids = [1, qualification.consensus_id(engine)]
+                if case == "mixed":
+                    ids.append(qualification.consensus_id("quepaxa"))
+                records = [
+                    {
+                        "type": "header",
+                        "scenario": "different" if case == "workload" else workload,
+                    },
+                    {
+                        "type": "config",
+                        "seed": 42,
+                        "backend_ids": sorted(ids),
+                    },
+                    {"type": "transition"},
+                    {
+                        "type": "observation",
+                        "digest": int(is_qp and case == "divergence"),
+                    },
+                    {
+                        "type": "summary",
+                        "transitions": 2 if case == "truncated" else 1,
+                        "property_failures": int(case == "failed"),
+                    },
+                ]
+                trace.write_text("".join(json.dumps(line) + "\n" for line in records))
+            else:
+                self.assertEqual(command[1], "replay")
+                self.assertTrue(trace.exists())
+                if case == "interrupted":
+                    return subprocess.CompletedProcess(command, 1)
+            return subprocess.CompletedProcess(command, 0)
+
+        for case in (
+            "clean",
+            "identity",
+            "swapped",
+            "mixed",
+            "workload",
+            "truncated",
+            "divergence",
+            "failed",
+            "interrupted",
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "paired"
+                with patch.object(soak, "run_process", side_effect=generate) as invoke:
+                    if case == "clean":
+                        qualification.qualify_replicated(Path("vopr"), output)
+                        self.assertEqual(invoke.call_count, 16)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            qualification.qualify_replicated(Path("vopr"), output)
+
     def test_batched_campaign_runs_both_shards_after_a_failure(self):
         workflow = (
             Path(__file__).resolve().parents[2] / ".github/workflows/zig-vopr-soak.yml"

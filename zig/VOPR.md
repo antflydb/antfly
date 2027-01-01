@@ -644,6 +644,62 @@ acknowledgement, and repair; its oracle reads production transaction records
 and visible values. Gates: `transaction-vopr-test`,
 `distributed-transaction-vopr-test`.
 
+### Paired Raft and QuePaxa campaigns
+
+Run from `zig/`. The main `vopr-test` gate includes both focused steps.
+
+```sh
+zig build quepaxa-vopr-test replicated-cluster-vopr-test -Dstrip=true -Dlocal-inference=false
+zig build replicated-cluster-vopr-test -Dconsensus-vopr-seed=947 -Dstrip=true -Dlocal-inference=false
+```
+
+The first step replays 256 timed independent-proposer schedules, 16 arbitrary
+packet orders, and 32 ordered recovery histories at each of three and five
+voters. It also checks recovery of an acknowledged but unannounced decision.
+The second step drives the same application history through three Raft
+`RawNode` voters and three QuePaxa `ReplicaLog` voters. Each voter consumes
+its own committed bytes. Every seed replays in a fresh world on each engine.
+The two canonical application traces must then agree after excluding the
+consensus backend identity.
+
+| CLI workload | Seeds per engine | Required observations |
+| --- | ---: | --- |
+| `transaction` | 64 | The coordinator and both participants reopen independent transaction stores. Every voter agrees on the outcome and exposes exactly the committed documents. |
+| `topology` | 512 | Use the distributed-data fault schedule and public batches. Check range coverage, the split key itself, and all five acknowledged documents after split, merge and reconstruction. |
+| `recovery` | 64 | Lose a majority or lose a reply, replace the proposer with a surviving voter, retry the same identity, heal and rebuild from independent logs. Count the effect once. |
+| `worker` | 1,024 | Pause a worker, transfer authority, and return it to the original node. Reject stale and wrong-scope publications. Reconcile an interrupted publication without duplicating its effect. |
+
+The test prints the reproducing seed on failure. Supply it to either focused
+step using `-Dconsensus-vopr-seed`. Whole-campaign coverage checks apply to
+the default seed sets. On a property violation the harness replays the failed
+trace before reporting failure. A scenario error must repeat with the same
+error and exact recorded prefix. A successful rerun of a failing attempt
+counts as replay divergence.
+
+Each group's private protocol randomness derives from its group ID and the
+recorded seed. Scheduler choices remain independent of protocol traffic.
+The default gate checks all 24 transport/split/merge combinations, all eight
+recovery schedules, and all 96 worker schedules including the 24 orderings
+of delayed publication attempts. A single-seed replay skips aggregate
+coverage checks while retaining every per-history assertion.
+
+For a saved application trace, choose a workload from the table and append
+`-raft` or `-quepaxa`. Each artifact records its consensus engine. The CLI
+uses that identity when replaying or reducing it. The following example
+runs after `zig build vopr-build -Dstrip=true -Dlocal-inference=false`.
+
+```sh
+zig-out/bin/vopr run --scenario replicated-recovery-quepaxa --seed 947 --trace-out zig-out/recovery.voprtrace
+zig-out/bin/vopr replay --trace zig-out/recovery.voprtrace
+```
+
+The paired topology driver uses the production table manager, range routing,
+batch decoder and in-memory document stores. The existing distributed-data
+HTTP driver retains its modeled LSM, public text-index and query assertions.
+Keep real server tests for filesystem faults, TLS, upgrades, cross-process
+ownership and performance. A successful in-memory replay alone cannot
+qualify those behaviors.
+
 ### Raft
 
 The real `RawNode` cluster exposes message delivery/drop, deferred persistence

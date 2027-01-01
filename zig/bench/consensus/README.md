@@ -684,6 +684,12 @@ trace replay. A crash test preserves one surviving recorder's copy of a
 fast-path proposal and checks that the survivors recover the client's
 acknowledged value even when the original proposer never announces it.
 
+Run `zig build quepaxa-vopr-test -Dstrip=true -Dlocal-inference=false` to
+exercise the agreement and ordered recovery cases independently of the timed
+benchmark report. The [shared VOPR suite](../../VOPR.md#paired-raft-and-quepaxa-campaigns)
+also compares transaction, topology, recovery and worker histories across
+both engines. Use `-Dconsensus-vopr-seed` to reproduce one failing seed.
+
 ### Production shard worker handoff
 
 Run from `zig/` with a combined server binary. Each run uses the selected

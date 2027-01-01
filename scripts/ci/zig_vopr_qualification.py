@@ -29,8 +29,74 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def consensus_id(engine):
+    """Compute the stable backend ID independently of the CLI's registry."""
+    value = 0xCBF29CE484222325
+    for byte in f"backend\0{engine}.memory".encode("ascii"):
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def qualify_replicated(binary, output):
+    """Replay in fresh processes and compare every record except engine identity."""
+    output.mkdir(parents=True, exist_ok=False)
+    pairs = {}
+    for scenario in soak.REPLICATED_SCENARIOS:
+        trace = output / f"{scenario}.voprtrace"
+        with (output / f"{scenario}.log").open("w") as log:
+            for args in (
+                (
+                    "run",
+                    "--scenario",
+                    scenario,
+                    "--seed",
+                    "42",
+                    "--trace-out",
+                    str(trace),
+                ),
+                ("replay", "--trace", str(trace)),
+            ):
+                result = soak.run_process([str(binary), *args], stdout=log, timeout=120)
+                require(result.returncode == 0, f"{scenario} {args[0]} failed")
+        records = [json.loads(line) for line in trace.read_text().splitlines()]
+        workload, engine = scenario.rsplit("-", 1)
+        transitions = sum(row["type"] == "transition" for row in records)
+        require(
+            transitions > 0
+            and records[0]["type"] == "header"
+            and records[0]["scenario"] == workload
+            and records[1]["type"] == "config"
+            and records[1]["seed"] == 42
+            and records[-1]["type"] == "summary"
+            and records[-1]["transitions"] == transitions
+            and records[-1]["property_failures"] == 0
+            and all(item["type"] != "failure" for item in records),
+            f"{scenario} did not complete a clean history",
+        )
+        ids = records[1]["backend_ids"]
+        expected = consensus_id(engine)
+        require(
+            ids == sorted(set(ids))
+            and set(ids) & {consensus_id("raft"), consensus_id("quepaxa")}
+            == {expected},
+            f"{scenario} did not identify its requested consensus engine",
+        )
+        ids.remove(expected)
+        group = pairs.setdefault(workload, {})
+        require(engine not in group, f"duplicate scenario {scenario}")
+        group[engine] = records
+    require(len(pairs) == 4, "missing replicated VOPR campaign")
+    for workload, engines in pairs.items():
+        require(set(engines) == {"raft", "quepaxa"}, f"incomplete pair for {workload}")
+        require(
+            engines["raft"] == engines["quepaxa"],
+            f"{workload} diverged across engines",
+        )
+
+
 def qualify(binary, output):
     output.mkdir(parents=True, exist_ok=False)
+    qualify_replicated(binary, output / "replicated")
     first, merged, retained = (
         output / name for name in ("first", "merged", "retained")
     )
