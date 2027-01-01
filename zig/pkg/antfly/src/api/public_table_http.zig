@@ -1144,6 +1144,7 @@ pub const schema_authority_unavailable_message = "The metadata service is tempor
 /// Only for reads known to precede *every* mutation attempt. This code
 /// authorizes replay, including by callers without an idempotency key.
 pub fn precommitReadUnavailable(alloc: std.mem.Allocator, comptime read: enum { routing, integrity }) !OwnedResponse {
+    if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_batch phase=precommit_read_unavailable stage={s} at_ns={d}", .{ @tagName(read), @import("antfly_platform").time.monotonicNs() });
     const message = switch (read) {
         .routing => "Table routing is unavailable. No mutation was admitted.",
         .integrity => "a required integrity read is unavailable; no mutation was admitted",
@@ -4214,6 +4215,7 @@ test "public table batch handler returns actionable descriptor pressure" {
     try std.testing.expectEqual(@as(u16, 503), resp.status);
     try std.testing.expect(resp.json);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "storage_descriptor_pressure") != null);
+    try std.testing.expectEqualStrings("storage_descriptor_pressure", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, resp.status, resp.body));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "RLIMIT_NOFILE") != null);
     try std.testing.expectEqual(@as(?u32, 1), resp.retry_after_seconds);
 }
@@ -4343,6 +4345,27 @@ test "public table batch handler maps write unavailable errors" {
         try std.testing.expectEqualStrings(tc.body, resp.body);
         try std.testing.expectEqual(tc.json, resp.json);
         try std.testing.expectEqual(tc.retry_after_seconds, resp.retry_after_seconds);
+        if (resp.status == 503) {
+            const cause: []const u8 = switch (tc.err) {
+                error.GraphConstraintCapacity => "graph_constraint_capacity",
+                error.GraphConstraintNotReady => "graph_constraint_not_ready",
+                error.WriteUnavailable => "write_unavailable",
+                error.WritePrecommitReadUnavailable => "transaction_precommit_read_unavailable",
+                error.ConstraintActivationUnavailable => "constraint_activation_pending",
+                error.WriteDefinitelyAbortedUnavailable => "transaction_precommit_aborted",
+                else => return error.UnexpectedWriteAvailabilityFailure,
+            };
+            try std.testing.expectEqualStrings(cause, query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, resp.status, resp.body));
+        }
+    }
+    var routing = try precommitReadUnavailable(std.testing.allocator, .routing);
+    defer routing.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("transaction_precommit_read_unavailable", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, routing.status, routing.body));
+    inline for (.{ "transaction_precommit_read_unavailable", "constraint_activation_pending", "storage_descriptor_pressure" }) |name| {
+        inline for (.{ "code", "error" }) |field| {
+            const private = "{\"" ++ field ++ "\":\"" ++ name ++ "_private\",\"message\":\"secret\"}";
+            try std.testing.expectEqualStrings("unclassified_unavailable", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, 503, private));
+        }
     }
 
     // Rejecting today's attempt says nothing about an earlier submission
@@ -4546,6 +4569,7 @@ test "public table batch handler exposes pending HA durability without claiming 
         "write committed locally; standby durability acknowledgment pending",
         resp.body,
     );
+    try std.testing.expectEqualStrings("standby_durability_pending", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, resp.status, resp.body));
 }
 
 test "public table batch handler maps doc identity unavailable errors" {
