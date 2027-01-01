@@ -53,8 +53,29 @@ the original ticket before and after the denial. Enrollment status reads
 can use 13 seconds within the original 30-second budget. Startup retries
 require an isolated timeout or a single explicit admission refusal.
 Do not resubmit a write or retry an unknown enrollment outcome.
-All 419 offline fixture cases passed with network and process creation
-disabled (log `bf2c53b5e57b`). These changes still need a live run.
+The [startup checks](https://github.com/antflydb/antfly/commit/420e72ba3a)
+match SQLSTATE when the client supplies one. The [DDL check](https://github.com/antflydb/antfly/commit/45171ae1f1)
+requires an idle autocommit session, a complete refusal and one unambiguous
+retry flag. All 426 offline fixture cases passed with network and process
+creation disabled (log `5dd7a7873318`).
+
+The same encrypted run on CLI `83bf18629f8b` finished with 12 passes,
+five failures and one setup error in 9,955.15 s (log `e1575f91778c`).
+In the Raft replacement case, a survivor reported `NotLeader` during a
+status read. The [checkpoint client](../../zig/pkg/antfly/src/metadata/managed_checkpoint_client.zig)
+can repeat an unpinned internal roster inspection once within its original
+deadline. Operator requests and replacement writes do not get this retry.
+Three architecture checks and 56 subtests passed. Live qualification of
+the revised package is pending.
+
+The [updated archive benchmark](https://github.com/antflydb/antfly/commit/401d4102f5)
+preserves the staged manifest digest across a QuePaxa owner handoff,
+checks the restore job identity and verifies each injected crash.
+All 122 offline benchmark tests passed on both Macs (logs `b0326a34f1f9`
+and `5b97a011413d`). The second host matched 660 recovery inputs and
+eight v0.3.12 public proof files in bundle `cea8932a82fe`. Discovery
+matched the 268 expected case names (digest `2b63837e48c0`). The earlier
+live archive runs below predate these checks.
 
 ### Results before #2358
 
