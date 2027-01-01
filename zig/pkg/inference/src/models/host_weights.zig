@@ -2216,20 +2216,7 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
         errdefer weight.deinit();
         if (store.kind() == .gguf and arch_config == .gpt and arch_config.gpt.isQwen35() and std.mem.endsWith(u8, full_name, ".ssm_a")) {
             // Canonical GGUF stores -exp(A_log). The recurrent kernel consumes A_log.
-            if (weight.tensor.dtype != .f32 or weight.tensor.shape.len != 1 or
-                weight.tensor.shape[0] != arch_config.gpt.qwen35_linear_num_value_heads) return error.InvalidTensorShape;
-            if (!weight.tensor.owns_data) {
-                const owned = try allocator.alignedAlloc(u8, .of(f32), weight.tensor.data.len);
-                @memcpy(owned, weight.tensor.data);
-                weight.tensor.data = owned;
-                weight.tensor.data_alignment = .of(f32);
-                weight.tensor.owns_data = true;
-                weight.tensor.mmap_source_bytes = null;
-            }
-            for (weight.tensor.asFloat32Mut()) |*value| {
-                if (!std.math.isFinite(value.*) or value.* >= 0) return error.InvalidTensorShape;
-                value.* = @log(-value.*);
-            }
+            try @import("weight_source.zig").ggufSsmAToALog(allocator, &weight, arch_config.gpt.qwen35_linear_num_value_heads);
         }
         if (!direct_quant_enabled) {
             if (weight.quantized_storage) |*storage| {

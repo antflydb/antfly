@@ -29964,3 +29964,140 @@ moved this round.
   "tensor store", "mmap", "native origin", "packed quantized groups",
   "shared packed projection". All passed except the CUDA image failure above
   and "weight source" (`ArchitectureNotBuilt` in the pruned binary).
+
+## LightOnOCR-3: the Metal Q8_0 repetition was an unconverted GGUF decay, 2027-01-01 (round 7)
+
+### Cause
+
+The Metal Q8_0 route repeated to the 8,192-token limit on all four dense
+4,096-row pages; the BF16 route and llama.cpp's Q8_0 stopped at the
+reference lengths. It was not the planned step (the eager decode repeated
+too) and not the Q8_0 projection kernels. llama.cpp's converter stores a
+gated delta layer's decay as `ssm_a = -exp(A_log)`; our recurrent kernels
+read `A_log`. The host loader (`host_weights.zig`) converts it with
+`log(-ssm_a)` when it loads a Qwen 3.5 GGUF, so the native CPU route was
+right. The Metal session loads its weights through `device_weights.zig`,
+which lists every GGUF tensor as a lazy entry, and the lazy load
+(`gpu_hosted_store.ensureHostLazyWeightLoadedSimple`) read `ssm_a` as it is
+stored. Every recurrent head on Metal therefore decayed its state at the
+rate `exp(ssm_a) = exp(-exp(A_log))` instead of `exp(A_log)` (per unit of
+the softplus gate): layer 0's head 0 at 0.27 instead of 1.30 (it forgot
+too slowly), head 1 at 0.88 instead of 0.13 (too fast). Short pages were
+nearly right (the 1,024-row page lost only its last sentence); on dense
+pages the recurrent memory went wrong and the decode looped.
+
+How it was found (stinkbug, Debug, the Q8_0 GGUF on a 60-token text
+prompt):
+
+| Comparison (last prompt row's logits over 248,320 entries) | Mean abs diff | Max abs diff |
+|---|---|---|
+| BF16 checkpoint, Metal against native CPU | 0.0007 | 0.003 |
+| Q8_0 GGUF native CPU against BF16 native CPU (quantization) | 0.053 | 0.33 |
+| Q8_0 GGUF, Metal against native CPU (before) | 0.574 | 3.15 |
+
+`antfly-inference-dev compare ... --activation-trace` (Metal Q8_0 against
+native Q8_0) put the first divergence at layer 0's output (cosine 0.974,
+after an identical `attn_norm`), a recurrent layer. Printing the layer's
+operands on both backends (a temporary patch) showed every projection
+(mixed, z, beta, a) and `dt_bias` and the gated norm weight equal to four or
+more digits, and `A_log` different: Metal `-1.2966 -0.1312 -0.1194 -0.5698`,
+native `0.2598 -2.0313 -2.1250 -0.5625`, with `-exp(0.2598) = -1.2966`.
+
+The native CPU Q8_0 route reads dense page 0 to completion (glowworm,
+ReleaseFast, 5 min 33 s, 29,502 characters, as the Metal BF16 route).
+
+### Fix
+
+`weight_source.ggufSsmAToALog` is the one conversion; the host loader calls
+it, and a GPU-hosted lazy entry of a Qwen 3.5 GGUF `blk.N.ssm_a` carries
+`gguf_ssm_a_heads`, so every load of it (including a reload after
+eviction) converts it too. `backend_compatibility.zig` admits LightOnOCR-3
+GGUF bundles on Metal again (the native-only guard is reverted).
+
+Tests: "Qwen 3.5 GGUF ssm_a loads as A_log on the GPU-hosted lazy path"
+(the entry flag for GGUF `ssm_a` only; the conversion leaves the mapped
+source untouched, so a reload converts again) and "metal_compute: GGUF Q8_0
+linearNoBias matches the dequantized weights at step, prompt and narrow
+widths" (1, 3, 60 and 257 rows at widths 16, 2,048 and 6,144 against an F64
+reference on the dequantized blocks; it ruled out the projections).
+
+### Metal, 0.8B Q8_0, against llama.cpp after the fix
+
+stinkbug (M4 Max), ReleaseFast, warm servers, ours and llama.cpp v1.2.0
+(same Q8_0 GGUF and F16 mmproj) interleaved twice under the host's GPU lock
+and the timing slot. Ours is planned throughout. Footprint is
+`phys_footprint_peak` summed over the server's processes (the server forks
+a worker that holds the model; the parent is 9.5 MB).
+
+| 0.8B Q8_0 | Ours | llama.cpp |
+|---|---|---|
+| 1,024 rows, full read (warm) | 2.83 to 2.84 s, 540 tokens | 2.69 to 2.76 s, 527 tokens |
+| dense 4,096 rows, first token | 2.02 to 2.04 s | 2.35 to 2.39 s |
+| dense page 0, full read | 39.3 to 40.3 s, 7,211 tokens | 35.0 to 35.1 s, 7,214 tokens |
+| dense page 1, full read | 38.2 to 40.1 s, 7,165 tokens | 34.8 to 36.3 s, 7,182 tokens |
+| dense pages 2 and 3, full read | 40.3 / 40.6 s, 7,200 / 7,251 tokens | – |
+| peak footprint | 1,978 to 2,016 MB | 1,875 to 1,881 MB |
+
+All four dense pages now finish at the BF16 route's token counts (7,211,
+7,165, 7,200, 7,251), and pages 0 and 1 give the BF16 route's exact text
+(sha256 `add74511b0cb`, `aea493082857`); the 1,024-row page gives 540
+tokens, as BF16 does (before the fix: 533, without the last sentence).
+
+- First token is ahead of llama.cpp (14% on the dense page).
+- Memory is within the bar: 5 to 7% above llama.cpp. Round 6's
+  "4.5 GB" was not this route's footprint on these pages (that server also
+  read the 16 Mpx page, which llama.cpp refuses); it is not comparable.
+- Decode is behind: 189 tokens/s against llama.cpp's 211 to 224, so the
+  dense full read is 12 to 14% slower, and the 1,024-row full read 3%
+  slower. The BF16 route has the same gap (round 6: 62 eager calls a step
+  inside one submitted frame). Not addressed this round.
+
+### CUDA memory against vLLM's fair figure (task 3)
+
+vLLM's fair figure is its start-up log's weights + non-torch + peak
+activation + CUDA graphs, plus the KV it used for the page. From the 4B
+full-size-page log of 2026-12-30 (vLLM 0.35.0, `--max-model-len 24576`):
+10.09 GiB weights and non-torch, 1.59 GiB peak activation, 0.08 GiB graphs
+and 2.6% of its 17.61 GiB KV pool at the end of the 16 Mpx read (0.46 GiB):
+12.22 GiB, 12,513 MiB (inferred from that log, not rerun).
+
+| Device peak, 16 Mpx pages | Ours | vLLM fair | Ours / fair |
+|---|---|---|---|
+| 4B, base (round 6) | 12,113 to 12,163 MiB | 12,513 MiB | 0.97 |
+| 4B, with the cross-request carry (round 6) | 13,577 MiB | 12,513 MiB | 1.085 |
+| 0.8B (round 6) | 5,088 MiB | 4,180 MiB (2026-12-27) | 1.22 |
+
+The 4B is below vLLM's fair figure, and even the unbounded carry
+(1.5 s faster on repeated 16 Mpx first tokens) stays inside the 10 to 15%
+bar. The 0.8B is 22% above it, outside the bar.
+
+### Not done
+
+- **Metal decode** is 12 to 14% behind llama.cpp on dense full reads
+  (189 against 211 to 224 tokens/s), on both the Q8_0 and BF16 routes.
+- **CUDA 4B first token** (11.4 s against vLLM's 8.1 to 8.3 s at 16 Mpx)
+  was not worked on. Round 6's sync-after-launch profile puts 8.3 s in
+  kernels for a 16 Mpx request: the tower's attention 5.24 s (about
+  80 TFLOP/s on 24 layers of 65,536 rows, close to cuBLASLt's BF16 rate on
+  this GPU, so little is left there), cuBLASLt about 1.9 s, the recurrence
+  and convolution 1.3 s before the parallel prefix, the F32-to-BF16 casts
+  0.26 s. Served, the tower's blocks take 7.2 to 7.7 s against about 6.2 s
+  of tower kernels: the rest is allocation, which the cross-request carry
+  removes on repeated pages (1.5 s) at +1.4 GB, inside the memory bar
+  (table above). A bounded carry (tower planes released before the prompt
+  chunks allocate) cannot keep the planes for the next page; keeping them
+  without the extra peak needs the chunks and the KV to draw from the same
+  retained memory (a stream-ordered pool with a release threshold and a
+  trim), not tried. Most of the casts are `rmsNormWithDestination`'s BF16
+  mirror (`q8_bf16_projections`): the fused `antfly_rms_norm_f32_bf16`
+  reduces in another order than the 4B's register-2560 schedule, so a
+  BF16 epilogue on the register schedule is the way to drop them.
+- **0.8B CUDA device peak** is 22% above vLLM's fair figure.
+- **Throughput profile and admission**: not changed, not measured. A read
+  reserves `ceil(max_tokens / 256)` work units (16 at 4,096), and
+  `--max-concurrent-requests N` also sets the work-unit capacity to N when
+  `--max-work-units` is not given, so at N = 8 every read took the whole
+  capacity and the rest were answered 503. The default server (32 units)
+  admits two such reads; `--max-work-units 128` admits eight. The switch
+  and the non-plan batched reader stay.
+- **Concurrent page batching on CUDA**: not tried.
