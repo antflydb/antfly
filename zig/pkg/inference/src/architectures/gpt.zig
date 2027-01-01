@@ -727,6 +727,9 @@ pub const PlainKvCache = struct {
     kv_width: usize,
     /// Rows written so far; the driver advances it after each forward.
     positions: usize = 0,
+    /// How far a row-batched step's rotary position runs ahead of its cache
+    /// row (`plain_kv_batch`): the rows a trim or compaction dropped.
+    rope_shift: usize = 0,
     /// At most this many rows for a layer that reads another's
     /// (`skip_write`): a speculative draft queries the newest token's
     /// position over the rows before it, which the verify writes next.
@@ -1520,6 +1523,83 @@ fn checkPlainKvBatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
         }
         if (plan) |p| try std.testing.expect(p.stats.guided_forwards >= 1);
     }
+}
+
+test "GPT plain KV batch rows rotate ahead of their cache rows by the rows a trim dropped" {
+    try built_architectures.skipUnless(.gpt);
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchShiftedSteps);
+}
+
+/// A row-batched step whose second sequence's rotary positions run three
+/// rows ahead of its cache rows (`rope_shift`, a trimmed view) gives that
+/// sequence the logits of its single planned step at the same shift
+/// (`position_delta`), and the unshifted sequence its own.
+fn checkPlainKvBatchShiftedSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    const histories = [_][]const i64{ &.{ 1, 0, 0, 1, 1, 0, 1 }, &.{ 0, 1, 1, 0, 0, 1, 1, 0, 1, 0 } };
+    const prompts = [_]usize{ 2, 5 };
+    const shifts = [_]usize{ 0, 3 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    var caches: [2]PlainKvCache = undefined;
+    var solo: [2]PlainKvCache = undefined;
+    var made: usize = 0;
+    defer for (caches[0..made], solo[0..made]) |*cache, *single| {
+        cache.deinit(&cb);
+        single.deinit(&cb);
+    };
+    while (made < caches.len) : (made += 1) {
+        caches[made] = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        solo[made] = PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width) catch |err| {
+            caches[made].deinit(&cb);
+            return err;
+        };
+    }
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(a, cb, options);
+    defer plan.destroy();
+    const forward_cb = plan.backend();
+    for (&caches, &solo, histories, prompts, shifts) |*cache, *single, history, rows, shift| {
+        for ([_]*PlainKvCache{ cache, single }) |target| {
+            const ctx = DecodeContext{ .total_sequence_len = rows, .query_sequence_len = rows, .kv_sequence_len = rows, .plain_kv = target, .position_delta = @intCast(shift) };
+            const logits = try forward(&cb, a, cfg, history[0..rows], 1, rows, &ctx);
+            a.free(logits);
+            target.positions = rows;
+        }
+    }
+    const steps = histories[0].len - prompts[0];
+    for (0..steps) |_| {
+        var ids: [2]i64 = undefined;
+        for (&ids, histories, &caches) |*id, history, *cache| id.* = history[cache.positions];
+        var dynamic: [4]u64 = undefined;
+        for (&caches, shifts, 0..) |*cache, shift, row| {
+            cache.rope_shift = shift;
+            dynamic[row] = cache.positions;
+            dynamic[2 + row] = cache.positions + shift;
+        }
+        const views = [_]*const PlainKvCache{ &caches[0], &caches[1] };
+        const ctx = DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
+        plan.beginDynamic(plan_mod.key("gpt-batch-shifted-step", &.{2}), &dynamic);
+        const logits = try forward(&forward_cb, a, cfg, &ids, 2, 1, &ctx);
+        defer a.free(logits);
+        try plan.end();
+        for (&solo, shifts, ids, 0..) |*single, shift, id, row| {
+            const length = single.positions + 1;
+            const single_ctx = DecodeContext{ .total_sequence_len = length, .query_sequence_len = 1, .kv_sequence_len = length, .plain_kv = single, .position_delta = @intCast(shift) };
+            const want = try forward(&cb, a, cfg, &.{id}, 1, 1, &single_ctx);
+            defer a.free(want);
+            single.positions = length;
+            const got = logits[row * cfg.vocab_size ..][0..cfg.vocab_size];
+            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+        }
+        for (&caches) |*cache| cache.positions += 1;
+    }
+    try std.testing.expect(plan.stats.guided_forwards >= 1);
 }
 
 fn populateHeadNorm(store: *native_compute_mod.WeightStore) !void {
@@ -12923,13 +13003,17 @@ fn plainKvBatchAttention(
     cleanup: ?*const @import("../execution/cleanup_context.zig").Context,
 ) !CT {
     const allocator = caches[0].allocator;
-    const rows = try allocator.alloc(usize, caches.len * 2);
+    const rows = try allocator.alloc(usize, caches.len * 3);
     defer allocator.free(rows);
     const lengths = rows[0..caches.len];
-    const positions = rows[caches.len..];
+    const positions = rows[caches.len..][0..caches.len];
+    const rope_positions = rows[2 * caches.len ..];
     @memset(lengths, 1);
-    for (caches, positions) |cache, *position| position.* = cache.positions;
-    const q_rotated = try cb.ropePerItem(Q, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, positions, consecutive_pairs);
+    for (caches, positions, rope_positions) |cache, *position, *rope_position| {
+        position.* = cache.positions;
+        rope_position.* = cache.positions + cache.rope_shift;
+    }
+    const q_rotated = try cb.ropePerItem(Q, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, rope_positions, consecutive_pairs);
     defer freeTensorWithCleanup(cb, q_rotated, cleanup);
     const q_scaled: ?CT = if (attentionQueryRopeScale(config.global_head_dim, head_dim)) |scale| blk: {
         if (try cb.multiplyScalar(q_rotated, scale)) |scaled| break :blk scaled;
@@ -12940,7 +13024,7 @@ fn plainKvBatchAttention(
     defer if (q_scaled) |scaled| freeTensorWithCleanup(cb, scaled, cleanup);
     const queries = q_scaled orelse q_rotated;
     // A layer reading another's rows has none of its own to rotate.
-    const keys: ?CT = if (skip_kv_write) null else try cb.ropePerItem(K, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, positions, consecutive_pairs);
+    const keys: ?CT = if (skip_kv_write) null else try cb.ropePerItem(K, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, rope_positions, consecutive_pairs);
     defer if (keys) |rotated| freeTensorWithCleanup(cb, rotated, cleanup);
     const views = try allocator.alloc(CT, caches.len * 2);
     defer allocator.free(views);
