@@ -39380,23 +39380,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             var active = true;
             self.cancelDecoderRuntimeFrame(runtime, &active);
         }
-        if (routedExpertsSharedFfn(self)) {
-            const config = self.data.a4b_inference orelse return owns_frame;
-            if (config.residency_mode == .resident and
-                @as(u16, config.expert_cache_slots) == config.geometry.expert_count)
-            {
-                // The resident A4B path owns one serial compute encoder for the
-                // whole token. Metal documents compute barriers on serial
-                // encoders as ignored, so suppress the Objective-C calls too.
-                // Concurrent planned dispatch overrides suppression in the
-                // native runtime and retains its required hazard barriers.
-                try metal_runtime.pushPlannedComputeBarrierSuppression(runtime);
-                try metal_runtime.beginPlannedComputeScope(
-                    runtime,
-                    @backingInt(metal_runtime.ComputeSource.layer),
-                    .layer,
-                );
-            }
+        if (routedExpertsSharedFfn(self) and self.data.a4b_inference != null) {
+            // The A4B routed-expert schedule (either residency) owns one
+            // serial compute encoder for the whole token. Metal documents
+            // compute barriers on serial encoders as ignored, so suppress the
+            // Objective-C calls too. Concurrent planned dispatch overrides
+            // suppression in the native runtime and retains its required
+            // hazard barriers.
+            try metal_runtime.pushPlannedComputeBarrierSuppression(runtime);
+            try metal_runtime.beginPlannedComputeScope(
+                runtime,
+                @backingInt(metal_runtime.ComputeSource.layer),
+                .layer,
+            );
         }
         return owns_frame;
     }

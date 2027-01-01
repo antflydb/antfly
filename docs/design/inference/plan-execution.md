@@ -25907,8 +25907,8 @@ served 128 rows and more); its 1.7 ms is run-to-run spread. Device
 memory is now 2.6% under llama.cpp.
 
 E2B and E4B don't take the A4B switch (`q4_0I8TilesMinRows` was 2 for
-them already); their bit-for-bit comparison with the previous build is
-still running (below).
+them already); their logits equal the previous build's bit for bit
+(below).
 
 ### A4B images: sliding-layer image attention is settled
 
@@ -25966,11 +25966,22 @@ The same 16 short prompts, 256 positions:
 |---|---|---|---|---|
 | E2B | int8 tiles (default) | 0.04459 | 0.0190 | 245/256 |
 | E2B | llama.cpp | 0.04368 | 0.0185 | 245/256 |
+| E4B | int8 tiles (default) | 0.04413 | 0.0176 | 243/256 |
+| E4B | llama.cpp | 0.04421 | 0.0178 | 238/256 |
 
-E2B's tiles are as close to the oracle as llama.cpp, with the same top-1
-count. Still running: E4B, the vendor-GEMM arm
-(`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) for both, and the previous
-build's tiles arm for the bit-for-bit check.
+| Paired difference | TVD, 95% interval | KL, 95% interval | prompts worse |
+|---|---|---|---|
+| E2B tiles − llama.cpp | +0.00091 [−0.00070, +0.00240] | +0.0005 [−0.0012, +0.0020] | 11/16 |
+| E4B tiles − llama.cpp | −0.00008 [−0.00122, +0.00106] | −0.0002 [−0.0010, +0.0005] | 7/16 |
+
+Both models' tiles are as close to the oracle as llama.cpp; E4B has five
+more top-1 agreements. The previous build's tiles arm and this head's give
+identical files at all 257 logit dumps a model (`cmp`, E2B and E4B), so
+removing the A4B tensor-core route left E2B and E4B untouched. The planned
+"vendor GEMM" arm (`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) was also
+bit-identical to the default: that variable is no longer read (the field
+`q4_0_i8_tiles` has no runtime switch; its stale comment is fixed), so
+there is no vendor-GEMM arm to compare on these models.
 
 ### Not done
 
