@@ -29750,25 +29750,37 @@ const Q4_0Pairs = struct {
         while (p < end) : (p += 1) pairsAt(1, qx, sx, x.row_blocks, rep, bias, output, p);
     }
 
+    /// `n` column pairs (even `n`, or one) of one row. Two pairs' dots fold
+    /// into one vector [p c, p c+1, p+1 c, p+1 c+1] and take the float steps
+    /// together: each lane is `Q4_0Raw`'s `fma(sx * d, dot, acc)`.
     inline fn pairsAt(comptime n: usize, qx: []const u8, sx: []const f32, row_blocks: usize, rep: []const u8, bias: ?[]const f32, output: []f32, p0: usize) void {
-        var acc: [n][2]f32 = @splat(.{ 0, 0 });
+        const lanes = (n + 1) / 2;
+        var acc: [lanes]F32x4 = @splat(@splat(0));
         for (0..row_blocks) |b| {
             const xb = qx[b * 32 ..][0..32];
             const xd = [4]U8x16{ dupChunk(xb, 0), dupChunk(xb, 1), dupChunk(xb, 2), dupChunk(xb, 3) };
+            var dot: [2 * lanes]I32x4 = @splat(@splat(0));
+            var half: [2 * lanes]@Vector(2, u16) = @splat(@splat(0));
             inline for (0..n) |i| {
                 const pb = pairBlock(rep, row_blocks, p0 + i, b);
                 const w = operands(pb);
-                var dot: I32x4 = @splat(0);
-                inline for (0..4) |j| dot = kRawDot16(dot, xd[j], w[j]);
-                const d0 = decodeFp16Le(pb[0], pb[1]);
-                const d1 = decodeFp16Le(pb[2], pb[3]);
-                acc[i][0] = @mulAdd(f32, sx[b] * d0, @as(f32, @floatFromInt(dot[0] + dot[1])), acc[i][0]);
-                acc[i][1] = @mulAdd(f32, sx[b] * d1, @as(f32, @floatFromInt(dot[2] + dot[3])), acc[i][1]);
+                inline for (0..4) |j| dot[i] = kRawDot16(dot[i], xd[j], w[j]);
+                half[i] = .{ std.mem.readInt(u16, pb[0..2], .little), std.mem.readInt(u16, pb[2..4], .little) };
+            }
+            const sxb: F32x4 = @splat(sx[b]);
+            inline for (0..lanes) |l| {
+                const a = dot[2 * l];
+                const c = dot[2 * l + 1];
+                const folded = @shuffle(i32, a, c, [4]i32{ 0, 2, -1, -3 }) + @shuffle(i32, a, c, [4]i32{ 1, 3, -2, -4 });
+                const bits: @Vector(4, u16) = @shuffle(u16, half[2 * l], half[2 * l + 1], [4]i32{ 0, 1, -1, -2 });
+                const d: F32x4 = @floatCast(@as(@Vector(4, f16), @bitCast(bits)));
+                acc[l] = @mulAdd(F32x4, sxb * d, @as(F32x4, @floatFromInt(folded)), acc[l]);
             }
         }
         inline for (0..n) |i| inline for (0..2) |c| {
             const o = 2 * (p0 + i) + c;
-            output[o] = if (bias) |values| acc[i][c] + values[o] else acc[i][c];
+            const v = acc[i / 2][(i % 2) * 2 + c];
+            output[o] = if (bias) |values| v + values[o] else v;
         };
     }
 
