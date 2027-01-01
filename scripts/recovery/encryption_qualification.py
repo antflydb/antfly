@@ -83,7 +83,20 @@ PROOF_TESTS = {
     "raft": "statement hybrid scale authenticates 4096 placements across a cold checkpoint",
     "quepaxa": "statement hybrid scale authenticates 4096 placements across a cold QuePaxa checkpoint",
 }
+# A successful restore cannot establish whether a refused or unconfirmed
+# metadata write was replayed. Require transport and state-machine evidence.
+BACKUP_ADMISSION_TESTS = (
+    "SQL pgwire native metadata system catalog mutation distinguishes pre-dispatch rejection from an ambiguous response",
+    "SQL pgwire native metadata RPC preserves explicit submission evidence",
+    "backup preparation preserves interruption errors",
+    "backup cohort admission waits for producer drain without advancing or replaying unknown outcomes",
+    "backup cohort discovery pins the repository and plan across concurrent progress",
+    "backup cohort recovery binds published owner seals and retained artifacts before reclamation",
+    "backup cohort recovery binds published owner seals to the exact attempt marker for a public alias",
+    "backup cohort ambiguous publication requires exact durable state without resubmission",
+)
 CATALOG_RECOVERY_TESTS = (
+    *BACKUP_ADMISSION_TESTS,
     "file checkpoint preserves metadata snapshot encoding and authenticates the mapped payload",
     "file checkpoint preserves metadata snapshot cut and witness checks in streaming inspection",
     "file checkpoint preserves metadata snapshot authority across compacted and rebuilt catalog rewrap",

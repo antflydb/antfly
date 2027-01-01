@@ -789,9 +789,11 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-268 engine regressions and ten packaged drills. These include native
-read retirement under the original execution lease and the bounded
-connection edit after a disconnect. The statement tests
+276 engine regressions and ten packaged drills. Eight backup admission
+checks cover explicit metadata refusals, unresolved write outcomes,
+owner seals and exact recovery after a lost reply. The SQL checks
+include native read retirement under the original execution lease and
+the bounded connection edit after a disconnect. The statement tests
 cover both a single transient miss and a stalled prefix that requires a
 new admission. A denial on that admission must release all earlier pins.
 The ladder records the installed CLI's SHA-256 on the last line of

@@ -281,6 +281,18 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
             )
 
 
+@pytest.mark.parametrize("name", migration.BACKUP_ADMISSION_TESTS)
+def test_release_requires_each_backup_admission_outcome(name):
+    checks = _engine_results()
+    assert name in checks
+    assert name in migration.CATALOG_RECOVERY_TESTS
+    incomplete = "".join(line for test, line in checks.items() if test != name)
+    with pytest.raises(ValueError, match=name):
+        gate.engine_checks(
+            (incomplete + "Build Summary: 61/61 steps succeeded\n").splitlines()
+        )
+
+
 def test_native_retirement_requires_each_retained_proof_in_catalog_and_release():
     required = (
         "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history",
