@@ -22289,7 +22289,11 @@ pub const IndexManager = struct {
         else
             null;
         const resolved = entry orelse return false;
-        return textEntryHasExplicitArtifactSources(resolved) or self.cached_default_text_members.load(.acquire);
+        return self.textEntryIsChunkBacked(resolved);
+    }
+
+    pub fn textEntryIsChunkBacked(self: *const IndexManager, entry: *const TextIndex) bool {
+        return textEntryHasExplicitArtifactSources(entry) or self.cached_default_text_members.load(.acquire);
     }
 
     fn assetGroupRoot(self: *const IndexManager, name: []const u8) []const u8 {

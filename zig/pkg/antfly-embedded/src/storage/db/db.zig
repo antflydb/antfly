@@ -73792,7 +73792,7 @@ pub const DB = struct {
         const name = ranked.config.name;
         const unit = req.hierarchy_group_level == .unit;
         if (unit and !self.core.textIndexSupportsUnitGrouping(name)) return error.UnsupportedHierarchyGrouping;
-        if (!try self.core.textIndexIsChunkBacked(a, name)) {
+        if (!self.core.index_manager.textEntryIsChunkBacked(ranked)) {
             if ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or (req.order_by.len != 0 and term == .match_all)) and
                 (!ranked.coversPrimaryDocuments() or ranked.isPrivacyProjection())) return error.UnsupportedQueryRequest;
             const primary = req.primary_text_index_name orelse return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
@@ -73914,7 +73914,7 @@ pub const DB = struct {
     fn bindStatementParentLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, statement: *TextStatement, primary: []const u8) !void {
         if (primary.len == 0) return error.UnsupportedQueryRequest;
         const entry = self.core.textIndexEntry(primary) orelse return error.UnsupportedQueryRequest;
-        if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or try self.core.textIndexIsChunkBacked(a, entry.config.name)) return error.UnsupportedQueryRequest;
+        if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or self.core.index_manager.textEntryIsChunkBacked(entry)) return error.UnsupportedQueryRequest;
         // Ordinary document readers can apply the identity visibility mask.
         // Generated postings additionally require the exact enriched prefix.
         const frontier: TextReaderFrontier = if (statement.asset == null) .primary else .{ .parent = statement.revision };
@@ -74122,6 +74122,12 @@ pub const DB = struct {
                     ((try range_cardinality.loadFromTxn(&txn)) orelse return error.UnsupportedQueryRequest) != pinned.live_ordinals or
                     !try pin.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
             }
+            // Fresh and cached cuts have both proved textCutCovered in
+            // their paired primary transaction. A partial, private or
+            // generated projection still needs actual field postings.
+            if ((frontier == .primary or frontier == .parent) and entry.coversPrimaryDocuments() and
+                !entry.isPrivacyProjection() and !self.core.index_manager.textEntryIsChunkBacked(entry))
+                pin.predicate_coverage = .complete_projection;
             if (entry.runtime_schema) |runtime| {
                 if (schema != null and runtime.version == schema.?.version()) {
                     pin.runtime_schema = schema.?.tableSchema().*;
@@ -116716,6 +116722,31 @@ test "storage.db snapshot admission binds sparse document embeddings to one prod
     excluded.exclusion_query_json = seed.filter_query_json;
     var blocked = try TestSparseStatement.capture(&db, excluded);
     defer blocked.deinit();
+    // Another shard can have documents but no value for this field.
+    // Match and exclusion must still produce exact, complementary results.
+    const absent = "{\"match\":{\"field\":\"elsewhere\",\"text\":\"topaz\"}}";
+    {
+        var other = seed;
+        other.filter_query_json = absent;
+        var reader = try TestSparseStatement.capture(&db, other);
+        defer reader.deinit();
+        var missing = try reader.searchShard(a, &.{});
+        defer missing.result.deinit();
+        try t.expectEqual(0, missing.result.total_hits);
+        var unproven = reader.reader.parent_source.?;
+        unproven.predicate_coverage = .require_postings;
+        try t.expectError(error.UnsupportedQueryRequest, db_query_search.pinnedParentOrdinals(a, other, &unproven, absent));
+    }
+    {
+        var other = seed;
+        other.exclusion_query_json = absent;
+        var reader = try TestSparseStatement.capture(&db, other);
+        defer reader.deinit();
+        var included = try reader.searchShard(a, &.{});
+        defer included.result.deinit();
+        try t.expectEqual(1, included.result.hits.len);
+        try t.expectEqualStrings("parent", included.result.hits[0].id);
+    }
     // A graph rewrite cannot discard a grant that independently requires
     // the parent postings. The only matching title has no sparse member.
     var grant = seed;
