@@ -1493,7 +1493,9 @@ pub fn prepare(
         if (backend_type != .metal or gpu_jina_lora_adapter != null) break :reader 0;
         break :reader try prepareMetalReaderPageSources(&mf, arch_config, tensor_store, &lazy_weights, cache);
     } else 0;
-    const projector_path = if (arch_config == .gpt and arch_config.gpt.family == .qwen3_vl and mf.hasQwen3VlGgufProjector())
+    // A LightOnOCR-3 GGUF bundle's F16 projector is loaded once beside the
+    // decoder (`SharedGgufWeights`), as on the CPU.
+    const projector_path = if (arch_config == .gpt and ((arch_config.gpt.family == .qwen3_vl and mf.hasQwen3VlGgufProjector()) or mf.hasLightOnOcr3GgufProjector()))
         try allocator.dupe(u8, mf.gguf_projector_path.?)
     else
         null;

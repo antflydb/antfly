@@ -934,6 +934,25 @@ pub const SharedGgufWeights = struct {
     }
 };
 
+test "LightOnOCR-3 resident tower reads the session's GGUF projector when the session has one" {
+    try built_architectures.skipUnless(.gpt);
+    const a = std.testing.allocator;
+    const config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    const cfg = try configFromResidentModel(config);
+    var shared = SharedGgufWeights{ .allocator = a, .config = cfg };
+    defer shared.weights.deinit(a);
+    var cb: ComputeBackend = undefined;
+    cb.session_projector = null;
+    var resident = WeightCache.initResident(a, &cb, cfg);
+    defer resident.deinit();
+    try std.testing.expect(resident.source == .resident);
+    cb.session_projector = &shared;
+    var gguf = WeightCache.initResident(a, &cb, cfg);
+    defer gguf.deinit();
+    try std.testing.expect(gguf.source == .shared_gguf);
+    try std.testing.expectEqual(&shared, gguf.source.shared_gguf);
+}
+
 test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves vision output" {
     try built_architectures.skipUnless(.gpt);
     const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
@@ -1102,6 +1121,9 @@ const WeightCache = struct {
         cb: *const ComputeBackend,
         config: Config,
     ) WeightCache {
+        // A GGUF bundle's tower reads the session's external projector
+        // (`SharedGgufWeights`) under the same logical names.
+        if (cb.session_projector) |shared| return .{ .allocator = allocator, .cb = cb, .source = .{ .shared_gguf = shared } };
         return .{ .allocator = allocator, .cb = cb, .source = .{ .resident = config } };
     }
 
@@ -2494,7 +2516,7 @@ pub fn patchTensorGeometryWithLimit(config: gpt_config.Config, grid: []const i64
 pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
     const cfg = try configFromResidentModel(config);
     if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
-    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    var weights = WeightCache.initResident(a, cb, cfg);
     defer weights.deinit();
     const hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry);
     defer cb.free(hidden);
@@ -2506,7 +2528,7 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
 /// Share the frozen patch stem and interpolated offsets with vision training.
 pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
     const cfg = try configFromResidentModel(config);
-    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    var weights = WeightCache.initResident(a, cb, cfg);
     defer weights.deinit();
     return embedPatches(cb, a, &weights, cfg, patches, geometry);
 }
@@ -2579,7 +2601,7 @@ fn encodePreparedSingleImage(
     publication: FeaturePublication,
 ) !EncodedImage {
     // This is a publication policy, not a different numerical program.
-    if (publication == .device and (collect_preprocess_evidence or cfg.deepstack_len != 0 or weights.source != .resident or (cb.kind() != .cuda and cb.kind() != .metal)))
+    if (publication == .device and (collect_preprocess_evidence or cfg.deepstack_len != 0 or weights.source == .gguf or (cb.kind() != .cuda and cb.kind() != .metal)))
         return error.UnsupportedResidentQwenVision;
     const phase_timer = @import("antfly_platform").document_pipeline_metrics.start(.vision);
     defer phase_timer.finish();
