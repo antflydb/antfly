@@ -21,6 +21,7 @@
 //! objects after a successful deletion receipt has been emitted.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const object_storage = @import("antfly_local_sources").storage_object_storage;
 
@@ -100,7 +101,7 @@ pub fn acquirePublish(alloc: Allocator, store: Store, binding: Binding, owner: [
     };
     defer current.deinit(alloc);
     const etag = current.metadata.etag orelse return error.SeedNamespaceControlMissingEtag;
-    var parsed = std.json.parseFromSlice(State, alloc, current.body, .{ .ignore_unknown_fields = false }) catch
+    var parsed = record_reader.parseFromSlice(State, alloc, current.body, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidSeedNamespaceControl;
     defer parsed.deinit();
     const state = parsed.value;
@@ -164,7 +165,7 @@ pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []
     };
     defer current.deinit(alloc);
     const etag = current.metadata.etag orelse return error.SeedNamespaceControlMissingEtag;
-    var parsed = std.json.parseFromSlice(State, alloc, current.body, .{ .ignore_unknown_fields = false }) catch
+    var parsed = record_reader.parseFromSlice(State, alloc, current.body, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidSeedNamespaceControl;
     defer parsed.deinit();
     const state = parsed.value;

@@ -17,6 +17,7 @@
 //! bound to immutable principal incarnations and immutable catalog objects.
 //! The catalog commits an entire validated delta, including cascading removals.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_grants = 65536;
 pub const max_principals = 4096;
@@ -463,7 +464,7 @@ pub fn resourceOwner(a: A, resource: anytype) !?Principal {
         else => return null,
     }
     if (resource.source_json.len == 0 or std.mem.eql(u8, resource.source_json, "null")) return null;
-    var parsed = try std.json.parseFromSlice(struct { owner: ?@import("owners.zig").Owner = null }, a, resource.source_json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { owner: ?@import("owners.zig").Owner = null }, a, resource.source_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const owner = parsed.value.owner orelse return null;
     return switch (owner) {

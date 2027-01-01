@@ -16,6 +16,7 @@
 //! Inspection status contains no original or matched values. Storage callers
 //! bind it to accepted producer provenance in the same transaction as source.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("contract.zig");
 const A = std.mem.Allocator;
 
@@ -157,7 +158,7 @@ pub fn inspectPrepared(a: A, prepared: contract.PreparedPolicy, source: []const 
             const value = original.object.get(name) orelse .null;
             if (value != .string and value != .null) return error.InvalidPrivacyFieldType;
             const text = if (value == .string) value.string else "";
-            const proof = try std.json.parseFromValue(contract.Receipt, scratch, field.object.get("receipt") orelse return error.InvalidPrivacyReceipt, .{});
+            const proof = try record_reader.parseFromValue(contract.Receipt, scratch, field.object.get("receipt") orelse return error.InvalidPrivacyReceipt, .{});
             if (!proof.value.current(version, text, prepared.revision)) {
                 observation.deinit(a);
                 return .{};
@@ -170,7 +171,7 @@ pub fn inspectPrepared(a: A, prepared: contract.PreparedPolicy, source: []const 
                 return err;
             };
             for (findings.array.items) |finding| {
-                const parsed = try std.json.parseFromValue(contract.Finding, scratch, finding, .{});
+                const parsed = try record_reader.parseFromValue(contract.Finding, scratch, finding, .{});
                 try parsed.value.validate(text, null);
                 if (!std.mem.eql(u8, parsed.value.field, name)) return error.InvalidPrivacyReceipt;
                 for (labels) |label| {

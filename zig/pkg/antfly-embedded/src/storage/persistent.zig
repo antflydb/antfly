@@ -37,6 +37,7 @@
 //!   4. WAL.truncate(LSN)
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const platform_sync = @import("antfly_platform").sync;
 const projection_seal = @import("projection_seal.zig");
 const builtin = @import("builtin");
@@ -435,6 +436,33 @@ const SegmentFileStore = struct {
         };
     }
 
+    // Only the recovered native writer can prove that no builder owns a
+    // staging name. Never infer a published segment from uncommitted bytes.
+    fn discardInterruptedPublications(self: *SegmentFileStore, io: std.Io) !void {
+        if (comptime builtin.os.tag == .freestanding) return;
+        const owner = self.storage_owner orelse return;
+        var removed = false;
+        {
+            var permit = try owner.acquireFdPermit();
+            defer permit.release();
+            const dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{ .iterate = true, .follow_symlinks = false });
+            defer dir.close(io);
+            var iter = dir.iterate();
+            while (try iter.next(io)) |entry| {
+                if (entry.kind != .file) continue;
+                const base = storage_io.atomicSiblingTarget(entry.name) orelse continue;
+                if (@import("generation_publication.zig").fileGeneration(base, "", ".seg", 1) == null) continue;
+                dir.deleteFile(io, entry.name) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                removed = true;
+            }
+        }
+        // Release the directory permit before acquiring one to persist it.
+        if (removed) try self.syncDeletes();
+    }
+
     fn syncDeletes(self: *SegmentFileStore) !void {
         // All segment files share one parent. Passing any child path asks the
         // storage implementation to persist that directory's namespace state.
@@ -490,6 +518,14 @@ const RetiredSegmentFileDeleter = struct {
     // budget. Inspection is memory-only; attempts may issue filesystem calls.
     const retry_attempts_per_boundary: usize = 8;
     const retry_inspections_per_boundary: usize = 64;
+    const ready_capacity = 256;
+    const Page = struct {
+        ids: [ready_capacity]u64 = undefined,
+        next: ?*Page = null,
+        start: usize = 0,
+        end: usize = 0,
+    };
+    const ready_per_boundary = 8;
     const completed_markers_per_boundary: usize = 64;
     const retry_base_delay_ns: u64 = 10 * std.time.ns_per_ms;
     const retry_max_delay_ns: u64 = 5 * std.time.ns_per_s;
@@ -499,6 +535,20 @@ const RetiredSegmentFileDeleter = struct {
     storage: storage_io.Storage,
     native_storage_lease: ?storage_io.NativeStorage.Lease = null,
     refs: std.atomic.Value(usize) = .init(1),
+    // The last segment reader may be an interactive statement. Transfer
+    // ownership to the existing maintenance lane without allocating or
+    // contending on the I/O lock. Only final releases enter this FIFO.
+    ready_mu: std.atomic.Mutex = .unlocked,
+    ready_head: ?*Page = null,
+    ready_tail: ?*Page = null,
+    spare: ?*Page = null,
+    // Available counts unused tail slots and spare pages. Reserved counts
+    // both prepared retirements and outstanding physical segment pins.
+    available: usize = 0,
+    reserved: usize = 0,
+    ready_len: std.atomic.Value(usize) = .init(0),
+    ready_state: enum { accepting, closed, disarmed } = .accepting,
+    drain_mu: std.atomic.Mutex = .unlocked,
     delete_mu: std.atomic.Mutex = .unlocked,
     delete_enabled: bool = true,
     completed_ids: std.ArrayListUnmanaged(u64) = .empty,
@@ -533,6 +583,8 @@ const RetiredSegmentFileDeleter = struct {
     fn release(self: *RetiredSegmentFileDeleter) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const allocator = self.allocator;
+        freePages(allocator, self.ready_head);
+        freePages(allocator, self.spare);
         self.completed_ids.deinit(allocator);
         self.completed_positions.deinit(allocator);
         self.retry_entries.deinit(allocator);
@@ -552,6 +604,11 @@ const RetiredSegmentFileDeleter = struct {
     /// unlink files from the restored generation, even if a snapshot is
     /// released concurrently with teardown.
     fn disarm(self: *RetiredSegmentFileDeleter) void {
+        platform_sync.lockYielding(&self.ready_mu);
+        self.ready_state = .disarmed;
+        self.ready_len.store(0, .release);
+        self.ready_mu.unlock();
+        // Fence a delete that was already transferred to the consumer.
         platform_sync.lockYielding(&self.delete_mu);
         defer self.delete_mu.unlock();
         self.delete_enabled = false;
@@ -730,6 +787,8 @@ const RetiredSegmentFileDeleter = struct {
         return .{
             .ptr = self,
             .delete = delete,
+            .reserve = reserve,
+            .cancel = cancel,
             .retain_context = retain,
             .release_context = releaseContext,
         };
@@ -739,8 +798,143 @@ const RetiredSegmentFileDeleter = struct {
         return try std.fmt.allocPrint(self.allocator, "{s}/{d}.seg", .{ self.root_dir, seg_id });
     }
 
+    fn freePages(a: Allocator, head: ?*Page) void {
+        var next = head;
+        while (next) |page| {
+            next = page.next;
+            a.destroy(page);
+        }
+    }
+
+    fn reserve(ptr: *anyopaque, count: usize) !void {
+        const self: *RetiredSegmentFileDeleter = @ptrCast(@alignCast(ptr));
+        // Grow outside the producer mutex. A concurrent admission can move
+        // the target, so recheck capacity after every allocation.
+        var pages: ?*Page = null;
+        var last: ?*Page = null;
+        var added: usize = 0;
+        errdefer freePages(self.allocator, pages);
+        while (true) {
+            platform_sync.lockYielding(&self.ready_mu);
+            if (self.ready_state != .accepting) {
+                self.ready_mu.unlock();
+                return error.IndexClosed;
+            }
+            const deficit = count -| (self.available - self.reserved);
+            if (deficit <= added) {
+                if (last) |end| {
+                    end.next = self.spare;
+                    self.spare = pages;
+                    self.available += added;
+                }
+                self.reserved += count;
+                self.ready_mu.unlock();
+                return;
+            }
+            self.ready_mu.unlock();
+            while (added < deficit) {
+                const page = try self.allocator.create(Page);
+                page.* = .{ .next = pages };
+                if (last == null) last = page;
+                pages = page;
+                added += ready_capacity;
+            }
+        }
+    }
+
+    fn cancel(ptr: *anyopaque, count: usize) void {
+        const self: *RetiredSegmentFileDeleter = @ptrCast(@alignCast(ptr));
+        platform_sync.lockYielding(&self.ready_mu);
+        self.reserved -= count;
+        self.ready_mu.unlock();
+        self.trimSpare();
+    }
+
+    fn trimSpare(self: *RetiredSegmentFileDeleter) void {
+        while (true) {
+            platform_sync.lockYielding(&self.ready_mu);
+            if (self.spare == null or self.available - self.reserved < 2 * ready_capacity) {
+                self.ready_mu.unlock();
+                return;
+            }
+            const page = self.spare.?;
+            self.spare = page.next;
+            self.available -= ready_capacity;
+            self.ready_mu.unlock();
+            self.allocator.destroy(page);
+        }
+    }
+
     fn delete(ptr: *anyopaque, seg_id: u64) void {
         const self: *RetiredSegmentFileDeleter = @ptrCast(@alignCast(ptr));
+        platform_sync.lockYielding(&self.ready_mu);
+        self.reserved -= 1;
+        switch (self.ready_state) {
+            .accepting => {
+                if (self.ready_tail == null or self.ready_tail.?.end == ready_capacity) {
+                    const page = self.spare.?;
+                    self.spare = page.next;
+                    page.next = null;
+                    if (self.ready_tail) |tail| tail.next = page else self.ready_head = page;
+                    self.ready_tail = page;
+                }
+                const tail = self.ready_tail.?;
+                tail.ids[tail.end] = seg_id;
+                tail.end += 1;
+                self.available -= 1;
+                _ = self.ready_len.fetchAdd(1, .release);
+                self.ready_mu.unlock();
+            },
+            .closed => {
+                self.ready_mu.unlock();
+                // Only a retained native lease outlives its storage owner.
+                if (self.native_storage_lease != null) self.unlinkRetired(seg_id);
+            },
+            .disarmed => self.ready_mu.unlock(),
+        }
+    }
+
+    fn takeReady(self: *RetiredSegmentFileDeleter) ?u64 {
+        platform_sync.lockYielding(&self.ready_mu);
+        defer self.ready_mu.unlock();
+        const count = self.ready_len.load(.monotonic);
+        if (count == 0) return null;
+        const page = self.ready_head.?;
+        const id = page.ids[page.start];
+        page.start += 1;
+        if (page.start == page.end) {
+            self.ready_head = page.next;
+            if (self.ready_head == null) self.ready_tail = null;
+            self.available += page.end;
+            page.start = 0;
+            page.end = 0;
+            page.next = self.spare;
+            self.spare = page;
+        }
+        self.ready_len.store(count - 1, .release);
+        return id;
+    }
+
+    fn drainReady(self: *RetiredSegmentFileDeleter, limit: usize) usize {
+        var drained: usize = 0;
+        while (drained < limit) : (drained += 1) {
+            const id = self.takeReady() orelse break;
+            self.unlinkRetired(id);
+        }
+        self.trimSpare();
+        return drained;
+    }
+
+    fn closeQueue(self: *RetiredSegmentFileDeleter) void {
+        platform_sync.lockYielding(&self.ready_mu);
+        if (self.ready_state == .accepting) self.ready_state = .closed;
+        self.ready_mu.unlock();
+        platform_sync.lockYielding(&self.drain_mu);
+        defer self.drain_mu.unlock();
+        _ = self.drainReady(self.ready_len.load(.acquire));
+    }
+
+    fn unlinkRetired(self: *RetiredSegmentFileDeleter, seg_id: u64) void {
         self.deleteOrQueue(seg_id) catch |err| {
             if (builtin.os.tag != .freestanding) {
                 std.log.warn("retired text segment cleanup could not be queued segment={d}: {s}", .{ seg_id, @errorName(err) });
@@ -2068,6 +2262,10 @@ pub const PersistentIndex = struct {
         if (pi.keepsDocMap()) try pi.ensureVersionedFormatLocked();
 
         if (pi.segment_files) |*store| {
+            // The catalog, active segments and WAL have all recovered. The
+            // native writer lock excludes a concurrent publication here.
+            if (!opts.read_only and pi.main_store_owner == .lsm and pi.main_store_owner.lsm.backend.root_writer_lock != null)
+                try store.discardInterruptedPublications(persistentStorageIo(opts.io));
             pi.retired_segment_file_deleter = try RetiredSegmentFileDeleter.init(alloc, store);
             pi.writer.setRetiredSegmentCleanup(pi.retired_segment_file_deleter.?.cleanup());
             if (!opts.read_only) pi.reconcileRetiredSegmentFilesLocked();
@@ -2089,6 +2287,7 @@ pub const PersistentIndex = struct {
         self.lockStorage();
         self.version_locations.deinit(self.alloc);
         self.writer.deinit();
+        if (self.retired_segment_file_deleter) |deleter| deleter.closeQueue();
         self.flushCompletedRetirementMarkersLocked();
         if (self.retired_segment_file_deleter) |deleter| {
             if (deleter.native_storage_lease == null) deleter.disarm();
@@ -2147,7 +2346,12 @@ pub const PersistentIndex = struct {
         // Retry work discovered by an earlier transaction once per subsequent
         // publication boundary. Newly discovered failures wait for the next
         // boundary, avoiding a tight retry loop on a persistent I/O failure.
+        // A maintenance worker may be unlinking without the publication
+        // lock. Never join it while committing a new foreground segment.
+        if (!deleter.drain_mu.tryLock()) return;
+        defer deleter.drain_mu.unlock();
         deleter.retryFailedDeletes();
+        _ = deleter.drainReady(RetiredSegmentFileDeleter.ready_per_boundary);
         if (self.retirement_reconcile_pending) {
             if (self.discoverRetiredSegmentFilesInTxn(txn)) {
                 self.retirement_reconcile_pending = false;
@@ -2326,7 +2530,15 @@ pub const PersistentIndex = struct {
             std.mem.writeInt(u32, &format, text_storage_format_versions, .little);
             try txn.put(.meta, meta_text_storage_format, &format);
         }
+        // Reset must retire physical owners just like a merge. A statement
+        // can outlive this writer and still require its original segments.
+        var retiring = if (retired_cleanup != null and active_ids.len != 0)
+            try self.writer.prepareSegmentsManyData(active_ids, &.{})
+        else
+            null;
+        errdefer if (retiring) |*prepared| prepared.abort();
         try txn.commit();
+        if (retiring) |*prepared| prepared.publish();
         if (self.keepsDocMap()) {
             self.versioned = true;
             self.needs_version_rebuild = false;
@@ -2340,12 +2552,6 @@ pub const PersistentIndex = struct {
         self.writer.deinit();
         self.writer = replacement_writer;
         replacement_writer_moved = true;
-
-        // Physical reclamation follows publication. Failures are recoverable
-        // through the retirement markers committed above.
-        if (self.retired_segment_file_deleter) |deleter| {
-            for (active_ids) |seg_id| RetiredSegmentFileDeleter.delete(deleter, seg_id);
-        }
     }
 
     /// Apply the changed records from a peer publication, including the
@@ -3016,18 +3222,35 @@ pub const PersistentIndex = struct {
         try self.main_store_owner.sync(force);
     }
 
+    fn readyRetirements(self: *const PersistentIndex) usize {
+        const deleter = self.retired_segment_file_deleter orelse return 0;
+        return deleter.ready_len.load(.acquire);
+    }
+
+    // The queue contains only files whose last reference is gone. No
+    // inventory, transaction or storage lock is needed during the unlink.
+    // Directory sync and marker deletion remain on the catalog owner.
+    fn runRetirementStep(self: *PersistentIndex) bool {
+        const deleter = self.retired_segment_file_deleter orelse return false;
+        if (self.readyRetirements() == 0 or !deleter.drain_mu.tryLock()) return false;
+        defer deleter.drain_mu.unlock();
+        return deleter.drainReady(RetiredSegmentFileDeleter.ready_per_boundary) != 0;
+    }
+
     pub fn lsmMaintenanceScore(self: *const PersistentIndex) u64 {
-        return self.main_store_owner.lsmMaintenanceScore();
+        return @max(self.main_store_owner.lsmMaintenanceScore(), @as(u64, @intFromBool(self.readyRetirements() != 0)));
     }
 
     pub fn lsmMaintenanceDebtHint(self: *const PersistentIndex) u64 {
-        return switch (self.main_store_owner) {
+        const native: u64 = switch (self.main_store_owner) {
             .mem, .native_catalog => 0,
             .lsm => |handle| handle.backend.maintenanceDebtHint(),
         };
+        return native +| self.readyRetirements();
     }
 
     pub fn nextLsmMaintenanceWakeDelayNsBestEffort(self: *const PersistentIndex) ?u64 {
+        if (self.readyRetirements() != 0) return 0;
         return switch (self.main_store_owner) {
             .mem, .native_catalog => null,
             .lsm => |handle| handle.backend.nextMaintenanceWakeDelayNsBestEffort(),
@@ -3035,12 +3258,14 @@ pub const PersistentIndex = struct {
     }
 
     pub fn readyLsmMaintenanceScoreBestEffort(self: *PersistentIndex, due_only: bool) u64 {
-        if (!self.storage_mu.tryLock()) return 0;
+        const score: u64 = @intFromBool(self.readyRetirements() != 0);
+        if (!self.storage_mu.tryLock()) return score;
         defer self.unlockStorage();
-        return switch (self.main_store_owner) {
+        const native: u64 = switch (self.main_store_owner) {
             .mem, .native_catalog => 0,
             .lsm => |handle| handle.backend.readyMaintenanceScoreBestEffort(due_only),
         };
+        return @max(score, native);
     }
 
     pub fn refreshLsmMaintenanceDebtHint(self: *PersistentIndex) void {
@@ -3085,8 +3310,15 @@ pub const PersistentIndex = struct {
     /// until this owner is released after off-fence materialization.
     pub const NativeSegmentCheckpoint = struct {
         snapshot: *index_mod.IndexSnapshot,
-        source_root: []const u8,
+        source_root: []u8,
         protected: bool = false,
+
+        /// Consumes the writer reference. The segment file store and its
+        /// path can close while this checkpoint is awaiting publication.
+        fn init(pinned: *index_mod.IndexSnapshot, root: []const u8, protected: bool) !NativeSegmentCheckpoint {
+            errdefer pinned.release();
+            return .{ .snapshot = pinned, .source_root = try pinned.alloc.dupe(u8, root), .protected = protected };
+        }
 
         fn physicalSource(self: *const NativeSegmentCheckpoint, data: index_mod.SegmentData) !index_mod.SegmentSource {
             return if (self.protected) protected_text.ciphertext(data.source()) else data.source();
@@ -3116,6 +3348,7 @@ pub const PersistentIndex = struct {
         }
 
         pub fn deinit(self: *NativeSegmentCheckpoint) void {
+            self.snapshot.alloc.free(self.source_root);
             self.snapshot.release();
             self.* = undefined;
         }
@@ -3183,11 +3416,11 @@ pub const PersistentIndex = struct {
         defer wal_trace_scope.end();
         self.lockStorage();
         defer self.unlockStorage();
-        const segments = if (self.segment_files != null)
-            NativeSegmentCheckpoint{ .snapshot = self.writer.acquireSnapshot(), .source_root = self.segment_files.?.root_dir, .protected = self.segment_files.?.protection != null }
+        var segments: ?NativeSegmentCheckpoint = if (self.segment_files) |*store|
+            try NativeSegmentCheckpoint.init(self.writer.acquireSnapshot(), store.root_dir, store.protection != null)
         else
             null;
-        errdefer if (segments) |checkpoint| checkpoint.snapshot.release();
+        errdefer if (segments) |*checkpoint| checkpoint.deinit();
         var main = try self.main_store_owner.pinNativeCheckpoint();
         errdefer main.deinit();
         const wal = try self.wal.pinNativeCheckpoint();
@@ -3199,12 +3432,14 @@ pub const PersistentIndex = struct {
     }
 
     pub fn runLsmMaintenanceStep(self: *PersistentIndex) !bool {
+        if (self.runRetirementStep()) return true;
         self.lockStorage();
         defer self.unlockStorage();
         return try self.main_store_owner.runLsmMaintenanceStep();
     }
 
     pub fn runLsmMaintenanceStepBestEffort(self: *PersistentIndex, due_only: bool) !bool {
+        if (self.runRetirementStep()) return true;
         if (!self.storage_mu.tryLock()) return false;
         defer self.unlockStorage();
         return try self.main_store_owner.runLsmMaintenanceStepBestEffort(due_only);
@@ -3774,6 +4009,12 @@ pub const PersistentIndex = struct {
     /// Get current snapshot (lock-free, delegates to IndexWriter).
     pub fn snapshot(self: *PersistentIndex) *index_mod.IndexSnapshot {
         return self.writer.snapshot();
+    }
+
+    /// Search sees the last complete replay. Merge and maintenance must
+    /// continue to use acquireSnapshot to track the writer's working tip.
+    pub fn acquireQuerySnapshot(self: *PersistentIndex) *index_mod.IndexSnapshot {
+        return self.writer.acquireQuerySnapshot();
     }
 
     pub fn acquireSnapshot(self: *PersistentIndex) *index_mod.IndexSnapshot {
@@ -4522,6 +4763,28 @@ pub const PersistentIndex = struct {
         deleted_docs: ?[]const ?roaring.RoaringBitmap,
         source_map: ?*segment_mod.MergeSourceMap,
     ) ![]PreparedMergeSegment {
+        return self.prepareMergedSegmentToFileWithOptions(work_alloc, staging_alloc, snap, segment_indices, .{
+            .deleted_docs = deleted_docs,
+            .source_map = source_map,
+        });
+    }
+
+    pub const FileMergeOptions = struct {
+        deleted_docs: ?[]const ?roaring.RoaringBitmap = null,
+        source_map: ?*segment_mod.MergeSourceMap = null,
+        cancellation: CancellationToken = .none,
+    };
+
+    pub fn prepareMergedSegmentToFileWithOptions(
+        self: *PersistentIndex,
+        work_alloc: Allocator,
+        staging_alloc: Allocator,
+        snap: *const index_mod.IndexSnapshot,
+        segment_indices: []const usize,
+        options: FileMergeOptions,
+    ) ![]PreparedMergeSegment {
+        const deleted_docs = options.deleted_docs;
+        const source_map = options.source_map;
         if (segment_indices.len == 0) return error.NoSegments;
         if (deleted_docs) |frozen| {
             if (frozen.len != segment_indices.len) return error.InvalidDeletionSnapshot;
@@ -4578,6 +4841,7 @@ pub const PersistentIndex = struct {
         try segment_mod.writeMergedSegmentToSinkWithOptions(work_alloc, &sink, inputs, .{
             .index_sort = index_sort,
             .source_map = source_map,
+            .cancellation = options.cancellation,
             .scratch = self.mergeScratch(),
         });
         if (source_map) |map| try map.finishOutput(blk: {
@@ -6549,7 +6813,7 @@ pub fn stageDeadVersionsAlloc(
 ) !void {
     if (versions.len == 0) return;
     const sorted = try a.dupe(u64, versions);
-    std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+    stable_sort.ids(u64, sorted);
     var i: usize = 0;
     while (i < sorted.len) {
         const high: u32 = @intCast(sorted[i] >> 32);
@@ -7416,6 +7680,146 @@ test "native sink publication admits writer and mmap before invoking builder" {
     try std.testing.expectEqual(segment.len, try pi.indexSegmentFromSinkBuilder(&builder, CopyBuilder.build));
     try std.testing.expectEqual(@as(usize, 1), calls);
     try std.testing.expectEqual(@as(u32, 1), pi.snapshot().liveDocCount());
+}
+
+test "retired segment cleanup keeps release and publication independent of blocked unlink" {
+    if (builtin.os.tag == .freestanding or builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try PersistentIndex.open(a, .{ .path = path });
+    defer pi.close();
+    const deleter = pi.retired_segment_file_deleter.?;
+    const bytes = try buildSimpleSegment(a, "doc:a", "alpha");
+    defer a.free(bytes);
+    try pi.indexSegment(bytes);
+    const held = try pi.writer.acquireStatementSnapshot();
+    var pinned = true;
+    defer if (pinned) held.release();
+    try pi.removeSegments(&.{1});
+    try std.testing.expectEqual(@as(usize, 0), pi.readyRetirements());
+    const Release = struct {
+        snapshot: @TypeOf(held),
+        done: std.Io.Event = .unset,
+        fn run(self: *@This()) void {
+            self.snapshot.release();
+            self.done.set(std.testing.io);
+        }
+    };
+    var release = Release{ .snapshot = held };
+    {
+        // A maintenance consumer owns both locks while an unlink is stuck.
+        try std.testing.expect(deleter.drain_mu.tryLock());
+        defer deleter.drain_mu.unlock();
+        try std.testing.expect(deleter.delete_mu.tryLock());
+        var locked = true;
+        defer if (locked) deleter.delete_mu.unlock();
+        const thread = try std.Thread.spawn(.{}, Release.run, .{&release});
+        pinned = false;
+        defer thread.join();
+        defer {
+            deleter.delete_mu.unlock();
+            locked = false;
+        }
+        try release.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+        try std.testing.expectEqual(@as(usize, 1), pi.readyRetirements());
+        try pi.indexSegment(bytes);
+    }
+    try std.testing.expect(pi.readyLsmMaintenanceScoreBestEffort(false) != 0);
+    try std.testing.expect(try pi.runLsmMaintenanceStepBestEffort(false));
+    try std.testing.expectEqual(@as(usize, 0), pi.readyRetirements());
+    try std.testing.expect(deleter.completed_positions.contains(1));
+    try std.testing.expectEqual(@as(u32, 1), pi.snapshot().liveDocCount());
+}
+
+test "retired segment cleanup bounds each drain and fences disarmed work" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try PersistentIndex.open(a, .{ .path = path });
+    defer pi.close();
+    const deleter = pi.retired_segment_file_deleter orelse return error.SkipZigTest;
+    const cap = RetiredSegmentFileDeleter.ready_capacity;
+    try RetiredSegmentFileDeleter.reserve(deleter, cap + 2);
+    for (0..cap + 1) |i| RetiredSegmentFileDeleter.delete(deleter, 1000 + i);
+    try std.testing.expectEqual(@as(usize, cap + 1), pi.readyRetirements());
+    try std.testing.expect(pi.runRetirementStep());
+    try std.testing.expectEqual(@as(usize, cap + 1 - RetiredSegmentFileDeleter.ready_per_boundary), pi.readyRetirements());
+    deleter.disarm();
+    RetiredSegmentFileDeleter.delete(deleter, 99);
+    try std.testing.expectEqual(@as(usize, 0), pi.readyRetirements());
+    try std.testing.expect(!pi.runRetirementStep());
+}
+
+test "retired segment cleanup returns reservations on allocation failure and abort" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try PersistentIndex.open(a, .{ .path = path });
+    defer pi.close();
+    const deleter = pi.retired_segment_file_deleter orelse return error.SkipZigTest;
+    const bytes = try buildSimpleSegment(a, "doc:a", "alpha");
+    defer a.free(bytes);
+    try pi.indexSegment(bytes);
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        deleter.allocator = failing.allocator();
+        defer deleter.allocator = a;
+        try std.testing.expectError(error.OutOfMemory, pi.writer.prepareSegmentsManyData(&.{1}, &.{}));
+    }
+    try std.testing.expectEqual(@as(usize, 0), deleter.reserved);
+    var prepared = try pi.writer.prepareSegmentsManyData(&.{1}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), deleter.reserved);
+    prepared.abort();
+    try std.testing.expectEqual(@as(usize, 0), deleter.reserved);
+    try std.testing.expectEqual(@as(usize, 0), pi.readyRetirements());
+    try std.testing.expectEqual(@as(u32, 1), pi.snapshot().liveDocCount());
+}
+
+test "retired segment cleanup drains multi-page reset while a slow reader retains an unrelated pin" {
+    if (builtin.os.tag == .freestanding or builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try PersistentIndex.open(a, .{ .path = path });
+    defer pi.close();
+    const bytes = try buildSimpleSegment(a, "doc:a", "alpha");
+    defer a.free(bytes);
+    try pi.indexSegment(bytes);
+    const old = try pi.segment_files.?.pathAlloc(1);
+    defer a.free(old);
+    const cap = RetiredSegmentFileDeleter.ready_capacity;
+    const last = try pi.segment_files.?.pathAlloc(cap + 2);
+    defer a.free(last);
+    const deleter = pi.retired_segment_file_deleter.?;
+    {
+        const held = try pi.writer.acquireStatementSnapshot();
+        defer held.release();
+        for (0..cap + 1) |_| try pi.indexSegment(bytes);
+        try pi.resetAllForRebuild();
+        try std.testing.expectEqual(@as(usize, 1), deleter.reserved);
+        try std.testing.expectEqual(@as(usize, cap + 1), pi.readyRetirements());
+        _ = try deleter.storage.fileSize(last);
+        while (pi.runRetirementStep()) {}
+        try std.testing.expectError(error.FileNotFound, deleter.storage.fileSize(last));
+        try std.testing.expectEqual(@as(u32, 1), held.liveDocCount());
+        _ = try deleter.storage.fileSize(old);
+    }
+    try std.testing.expectEqual(@as(usize, 0), deleter.reserved);
+    try std.testing.expect(pi.runRetirementStep());
+    try std.testing.expectEqual(@as(usize, cap), deleter.available);
+    try std.testing.expectError(error.FileNotFound, deleter.storage.fileSize(old));
+    pi.lockStorage();
+    defer pi.unlockStorage();
+    for (0..(cap + 2) / RetiredSegmentFileDeleter.completed_markers_per_boundary + 1) |_| pi.flushCompletedRetirementMarkersLocked();
+    var txn = try pi.beginReadMainTxn();
+    defer txn.abort();
+    const marker = retiredSegmentMetaKey(1);
+    try std.testing.expectError(error.NotFound, txn.get(.meta, &marker));
 }
 
 test "retired segment cleanup outlives persistent index close" {
@@ -9250,6 +9654,11 @@ test "persistent index deletes replaced segment files only after retained snapsh
     _ = try store.storage.fileSize(path_2);
 
     retained.release();
+    // The final reader transfers ownership. Only maintenance unlinks.
+    _ = try store.storage.fileSize(path_1);
+    _ = try store.storage.fileSize(path_2);
+    try std.testing.expectEqual(@as(usize, 2), idx.readyRetirements());
+    try std.testing.expect(try idx.runLsmMaintenanceStep());
     try std.testing.expectError(error.FileNotFound, store.storage.fileSize(path_1));
     try std.testing.expectError(error.FileNotFound, store.storage.fileSize(path_2));
 }
@@ -9876,7 +10285,7 @@ fn runPersistentReplayFixtures(alloc: Allocator) !void {
         try fixture_names.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
@@ -9907,7 +10316,7 @@ fn runModeledPersistentFixtures(alloc: Allocator) !void {
         try fixture_names.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
@@ -10199,6 +10608,7 @@ test "persistent modeled full-text compaction publish faults stay green" {
         defer alloc.free(retired_path);
         try device_model.injectDeleteFailureForPathContains("1.seg");
         try pi.replaceSegments(&.{ 1, 2 }, compacted);
+        try std.testing.expect(pi.runRetirementStep());
         _ = try device_model.fileSize(retired_path);
         {
             var txn = try pi.beginReadMainTxn();
@@ -10554,7 +10964,8 @@ test "lite persistent owned publication merge recovery and retained snapshot own
     // Export also uses the pinned native roots after both owners close.
     const export_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-export", .{tmp.sub_path});
     defer a.free(export_root);
-    const checkpoint = PersistentIndex.NativeSegmentCheckpoint{ .snapshot = pinned, .source_root = "/unused-native-path" };
+    var checkpoint = try PersistentIndex.NativeSegmentCheckpoint.init(pinned.retain(), "/unused-native-path", false);
+    defer checkpoint.deinit();
     const exported_bytes = try checkpoint.materialize(a, std.testing.io, export_root, CancellationToken.none);
     try std.testing.expectEqual(@as(u64, first.len + second.len), exported_bytes);
     for (pinned.segments, 0..) |segment, i| {
@@ -11769,11 +12180,153 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     main.index_format = .primary;
     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, PersistentIndex.open(a, opts));
     main.index_format = .graph;
+    var retained = blk: {
+        var reopened = try PersistentIndex.open(a, opts);
+        defer reopened.close();
+        const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
+        defer a.free(results.hits);
+        try std.testing.expectEqual(@as(u32, 1), results.total_count);
+        break :blk try reopened.pinNativeCheckpoints();
+    };
+    defer retained.deinit();
+    // Directory ownership, path resolution and the ciphertext all remain
+    // usable after the live text writer and its LSM providers have closed.
+    const detached = try std.fmt.allocPrint(a, "{s}/detached", .{std.mem.span(path)});
+    defer a.free(detached);
+    const segment = &retained.segments.?;
+    const bytes = try protected_text.ciphertext(segment.snapshot.segments[0].data.source());
+    try std.testing.expectEqual(bytes.len(), try segment.seal(a, io, detached, .none));
+    try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(a, segment.snapshot, marker));
+}
+
+test "protected directory text reclaims only interrupted segment publications after writable recovery" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(71)), @splat(42));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const opts = PersistentIndexOptions{ .path = path, .io = io, .directory_text = .{ .parent = &parent, .index_name = "protected" } };
+    const marker = "committedsegment";
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        const seg = try buildSimpleSegment(a, "doc:one", marker);
+        defer a.free(seg);
+        try index.indexSegment(seg);
+    }
+    const directory = try std.fs.path.join(a, &.{ std.mem.span(path), "segments" });
+    defer a.free(directory);
+    const dir = try std.Io.Dir.cwd().openDir(io, directory, .{});
+    defer dir.close(io);
+    const abandoned = [_][]const u8{ "5.seg.tmp-535", "1.seg.tmp-0" };
+    const preserved = [_][]const u8{ "8.seg", "0.seg.tmp-0", "01.seg.tmp-9", "2.seg.tmp-01", "1.seg.tmp-18446744073709551616", "notes.tmp-1", "1.seg.tmp-1.tmp-2" };
+    for (abandoned ++ preserved) |name| try dir.writeFile(io, .{ .sub_path = name, .data = "partial" });
+    try dir.createDir(io, "7.seg.tmp-1", .default_dir);
+
+    // Even a sibling of an active segment cannot replace a missing file.
+    try dir.rename("1.seg", dir, "saved", io);
+    try std.testing.expectError(error.FileNotFound, PersistentIndex.open(a, opts));
+    try dir.rename("saved", dir, "1.seg", io);
+    {
+        var observer = opts;
+        observer.read_only = true;
+        var reader = try PersistentIndex.open(a, observer);
+        defer reader.close();
+        for (abandoned ++ preserved) |name| try dir.access(io, name, .{});
+    }
+    var writer = try PersistentIndex.open(a, opts);
+    defer writer.close();
+    for (abandoned) |name| try std.testing.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    for (preserved) |name| try dir.access(io, name, .{});
+    try dir.access(io, "7.seg.tmp-1", .{});
+    try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(a, writer.snapshot(), marker));
+}
+
+test "text merge cancellation interrupts a dictionary of one-hit terms before finalization" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        seen: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn begin(raw: *anyopaque, _: []const u8, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen += 1;
+            self.stop.store(true, .release);
+        }
+
+        fn finish(_: *anyopaque, _: u32, _: ?inverted_mod.BlockMaxInfo, _: ?u32) !void {}
+    };
+    var keys: [512][16]u8 = undefined;
+    var docs: [keys.len]TestDoc = undefined;
+    for (&docs, &keys, 0..) |*doc, *key, i| {
+        const value = try std.fmt.bufPrint(key, "id-{d:0>4}", .{i});
+        doc.* = .{ .doc_id = value, .term = value, .version = try DocVersion.of(nextTestWriteSequence(), 0) };
+    }
+    const bytes = try buildVersionedSegment(a, &docs);
+    defer a.free(bytes);
+    const other = try buildSimpleSegment(a, "other", "other");
+    defer a.free(other);
+    var first = try segment_mod.SegmentReader.init(a, bytes);
+    defer first.deinit();
+    var second = try segment_mod.SegmentReader.init(a, other);
+    defer second.deinit();
+    var out = segment_mod.MemorySegmentSink.init(a);
+    defer out.deinit();
+    var sink = out.sink();
+    var probe: Probe = .{};
+    sink.term_observer = .{ .ptr = &probe, .begin = Probe.begin, .finish = Probe.finish };
+    const inputs = [_]segment_mod.MergeInput{ .{ .reader = &first }, .{ .reader = &second } };
+    try std.testing.expectError(error.Canceled, segment_mod.writeMergedSegmentToSinkWithOptions(a, &sink, &inputs, .{
+        .cancellation = CancellationToken.fromAtomic(&probe.stop),
+    }));
+    try std.testing.expect(probe.seen > 0 and probe.seen <= 256);
+}
+
+test "text merge cancellation aborts an unpublished segment and preserves the source on reopen" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    const opts = PersistentIndexOptions{ .path = path, .io = std.testing.io };
+    const Stop = struct {
+        polls: usize = 0,
+
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.polls += 1;
+            return self.polls == 2;
+        }
+    };
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        for ([_][]const u8{ "a", "b" }) |id| {
+            const bytes = try buildSimpleSegment(a, id, "retained");
+            defer a.free(bytes);
+            try index.indexSegment(bytes);
+        }
+        const snapshot = index.acquireSnapshot();
+        defer snapshot.release();
+        var stop: Stop = .{};
+        try std.testing.expectError(error.Canceled, index.prepareMergedSegmentToFileWithOptions(a, a, snapshot, &.{ 0, 1 }, .{
+            .cancellation = .{ .ptr = &stop, .is_cancelled_fn = Stop.canceled },
+        }));
+        try std.testing.expectEqual(@as(usize, 2), stop.polls);
+        try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, snapshot, "retained"));
+    }
     var reopened = try PersistentIndex.open(a, opts);
     defer reopened.close();
-    const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
-    defer a.free(results.hits);
-    try std.testing.expectEqual(@as(u32, 1), results.total_count);
+    const original = reopened.acquireSnapshot();
+    defer original.release();
+    try std.testing.expectEqual(@as(usize, 2), original.segments.len);
+    const prepared = try reopened.prepareMergedSegmentToFileWithAllocatorsAndDeletes(a, a, original, &.{ 0, 1 }, null);
+    try std.testing.expect(try reopened.replaceSegmentsIfActiveManyPrepared(&.{ original.segments[0].id, original.segments[1].id }, prepared));
+    try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, reopened.snapshot(), "retained"));
 }
 
 test "protected directory text sorted compaction retains encrypted remaps across publication" {

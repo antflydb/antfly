@@ -16,6 +16,7 @@
 //! Supervised bounded maintenance. Remote CAS state retains the exact request
 //! across retries; foreground publication never depends on job success.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.serverless_external_source_mod.lake_catalog;
 const configured = @import("../serverless/configured_object_store_support.zig");
@@ -85,7 +86,7 @@ pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local
     defer loaded.deinit(a);
     const root = try catalog.metadata.parse(scratch, loaded.table.metadata_json);
     const property = (try catalog.metadata.get(root, "properties")).object.get("antfly.maintenance.policy") orelse return null;
-    const policy = try std.json.parseFromSliceLeaky(Policy, scratch, try catalog.metadata.str(property), .{});
+    const policy = try record_reader.parseFromSliceLeaky(Policy, scratch, try catalog.metadata.str(property), .{});
     try policy.validate(binding.catalog.?.type == .rest);
     if (!policy.enabled) return null;
     var opened = try ingestion.openQueue(a, binding, options);
@@ -98,7 +99,7 @@ pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local
     };
     defer if (saved) |*value| value.deinit(client.allocator);
     if (saved) |value| if (value.body.len > 65536) return error.InvalidLakeMaintenanceLimits;
-    var state: State = if (saved) |value| try std.json.parseFromSliceLeaky(State, scratch, value.body, .{}) else .{};
+    var state: State = if (saved) |value| try record_reader.parseFromSliceLeaky(State, scratch, value.body, .{}) else .{};
     if (state.stage > 3 or (state.request != null and state.request.?.len > 16384)) return error.InvalidLakeMaintenanceLimits;
     if (state.request != null) {
         const enabled = switch (state.stage) {
@@ -246,7 +247,7 @@ pub fn status(a: A, binding: local.serverless_external_source_catalog_binding.Bi
     defer loaded.deinit(a);
     const root = try catalog.metadata.parse(scratch, loaded.table.metadata_json);
     const property = (try catalog.metadata.get(root, "properties")).object.get("antfly.maintenance.policy");
-    const policy = if (property) |value| try std.json.parseFromSliceLeaky(Policy, scratch, try catalog.metadata.str(value), .{}) else Policy{};
+    const policy = if (property) |value| try record_reader.parseFromSliceLeaky(Policy, scratch, try catalog.metadata.str(value), .{}) else Policy{};
     var opened = try ingestion.openQueue(a, binding, options);
     defer opened.deinit();
     var client = opened.client;
@@ -257,7 +258,7 @@ pub fn status(a: A, binding: local.serverless_external_source_catalog_binding.Bi
     };
     defer if (saved) |*value| value.deinit(client.allocator);
     if (saved) |value| if (value.body.len > 65536) return error.InvalidLakeMaintenanceLimits;
-    const state: ?State = if (saved) |value| try std.json.parseFromSliceLeaky(State, scratch, value.body, .{}) else null;
+    const state: ?State = if (saved) |value| try record_reader.parseFromSliceLeaky(State, scratch, value.body, .{}) else null;
     return std.json.Stringify.valueAlloc(a, .{ .policy = policy, .state = state }, .{});
 }
 

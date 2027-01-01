@@ -28,6 +28,7 @@ test {
     _ = @import("api/relational_session_statement.zig");
     _ = @import("api/relational_witness_ddl.zig");
     _ = @import("api/relational_rewrite_admission.zig");
+    _ = @import("api/sql/catalog/truncate.zig");
     _ = @import("api/online_merge_io.zig");
     _ = @import("api/relational_ttl.zig");
     _ = @import("api/relational_activation_worker.zig");

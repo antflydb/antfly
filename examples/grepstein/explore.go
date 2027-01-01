@@ -85,7 +85,7 @@ func exploreCmd(args []string) error {
 	if *surface != "local" && (os.Getenv("ANTFLY_API_KEY") == "" || os.Getenv("GREPSTEIN_BUCKET") == "" || *collections == "") {
 		return fmt.Errorf("configure collections, original bucket and scoped read key")
 	}
-	if *surface == "platform" && (os.Getenv("GREPSTEIN_REVIEW_API_KEY") != "" || os.Getenv("GREPSTEIN_REVIEWERS") != "" || os.Getenv("GREPSTEIN_REVIEW_TABLE") != "" || os.Getenv("GREPSTEIN_CLOUD_TOKEN") != "" || os.Getenv("GREPSTEIN_OPERATOR_KEY") != "") {
+	if *surface == "platform" && (os.Getenv("GREPSTEIN_REVIEW_API_KEY") != "" || os.Getenv("GREPSTEIN_REVIEWERS") != "" || os.Getenv("GREPSTEIN_AI_REVIEWERS") != "" || os.Getenv("GREPSTEIN_REVIEW_TABLE") != "" || os.Getenv("GREPSTEIN_CLOUD_TOKEN") != "" || os.Getenv("GREPSTEIN_OPERATOR_KEY") != "") {
 		return fmt.Errorf("public platform cannot mount private review or operator settings")
 	}
 	// Ordinary exploration needs only table read access. Authenticated

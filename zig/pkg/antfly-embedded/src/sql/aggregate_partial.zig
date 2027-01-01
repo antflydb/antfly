@@ -18,6 +18,7 @@
 //! SQL NULL separately from JSON null. Decode proves the aggregate signature
 //! before importing any state. Callers own decoded states and encoded bytes.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const operators = @import("operators.zig");
 const Datum = @import("scalar.zig").Datum;
 const A = std.mem.Allocator;
@@ -442,7 +443,7 @@ pub fn cell(a: A, state: operators.Aggregate) !Datum {
         var iterator = support.words.keyIterator();
         var i: usize = 0;
         while (iterator.next()) |key| : (i += 1) keys[i] = key.*;
-        std.mem.sort(i64, keys, {}, std.sort.asc(i64));
+        stable_sort.sort(i64, keys, {}, std.sort.asc(i64));
         try encoder.integer(u64, keys.len);
         for (keys) |key| {
             try encoder.integer(i64, key);

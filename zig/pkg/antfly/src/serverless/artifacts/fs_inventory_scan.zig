@@ -18,6 +18,7 @@
 //! restarting does not replay an ever-growing prefix. Directory identity and
 //! change timestamps fence cookies against mutation and directory replacement.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const api = @import("store.zig");
 const Cancellation = @import("antfly_cancellation").CancellationToken;
@@ -137,11 +138,11 @@ pub fn build(fs: anytype, io: std.Io, payloads: std.Io.Dir, metadata: std.Io.Dir
     };
     const previous: ?State = previous: {
         const encoded = bytes orelse break :previous null;
-        const envelope = std.json.parseFromSliceLeaky(Envelope, a, encoded, .{}) catch break :previous null;
+        const envelope = record_reader.parseFromSliceLeaky(Envelope, a, encoded, .{}) catch break :previous null;
         var checksum: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(envelope.body, &checksum, .{});
         if (!std.mem.eql(u8, &checksum, &envelope.checksum)) break :previous null;
-        break :previous std.json.parseFromSliceLeaky(State, a, envelope.body, .{}) catch null;
+        break :previous record_reader.parseFromSliceLeaky(State, a, envelope.body, .{}) catch null;
     };
     var resuming = if (previous) |value| matches(value, stat, rebuild_payload) else false;
     var iterator = payloads.iterate();

@@ -16,6 +16,7 @@
 //! Hidden logical name and catalog identity for a managed table in preparation.
 //! The table has no public catalog resource until storage publication succeeds.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const definitions = local.storage_lite_protected_documents.definition;
 const catalog = local.system_catalog_domain;
@@ -383,7 +384,7 @@ pub const Ready = struct {
 
     pub fn decode(a: A, bytes: []const u8) !Ready {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(Ready, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(Ready, a, bytes, .{});
         defer parsed.deinit();
         const ready = parsed.value;
         try ready.validate();
@@ -448,7 +449,7 @@ pub const Publication = struct {
 
     pub fn decode(a: A, bytes: []const u8) !Publication {
         if (bytes.len == 0 or bytes.len > Ready.max_bytes) return error.InvalidCatalogRecord;
-        const parsed = try std.json.parseFromSlice(Publication, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(Publication, a, bytes, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -485,7 +486,7 @@ pub const Publish = struct {
 
     pub fn decode(a: A, bytes: []const u8) !Publish {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(Publish, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(Publish, a, bytes, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -512,7 +513,7 @@ pub const GrantRevisionUpdate = struct {
 
     pub fn decode(a: A, bytes: []const u8) !GrantRevisionUpdate {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(GrantRevisionUpdate, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(GrantRevisionUpdate, a, bytes, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -830,14 +831,14 @@ pub fn tableFromKey(key: []const u8, group: u64) !?u64 {
 /// must outlive a borrowed metadata cursor row.
 pub fn decode(a: A, bytes: []const u8) !Pending {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
-    const value = try std.json.parseFromSliceLeaky(Pending, a, bytes, .{ .allocate = .alloc_always });
+    const value = try record_reader.parseFromSliceLeaky(Pending, a, bytes, .{ .allocate = .alloc_always });
     try value.validate(a);
     return value;
 }
 
 pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Pending) {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
-    var parsed = try std.json.parseFromSlice(Pending, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Pending, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate(parsed.arena.allocator());
     return parsed;

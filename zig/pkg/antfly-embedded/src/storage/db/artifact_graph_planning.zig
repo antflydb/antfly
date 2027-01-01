@@ -17,6 +17,7 @@
 //! snapshot through a read-only Store facade and collect guarded commands;
 //! they never materialize worker-local graph state under producer authority.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const erased = @import("../backend_erased.zig");
 const snapshot_store = @import("../snapshot_store_view.zig");
 const publication = @import("artifact_publication.zig");
@@ -217,12 +218,12 @@ pub const Context = struct {
             try mutations.append(self.owned, .{ .family = .graph, .key = try self.owned.dupe(u8, key), .value = null, .source_index = self.source_index });
             try conditions.append(self.owned, try self.guard(key));
         }
-        std.mem.sort(publication.Mutation, mutations.items, {}, struct {
+        stable_sort.sort(publication.Mutation, mutations.items, {}, struct {
             fn less(_: void, a: publication.Mutation, b: publication.Mutation) bool {
                 return std.mem.order(u8, a.key, b.key) == .lt;
             }
         }.less);
-        std.mem.sort(publication.ArtifactSource, conditions.items, {}, guardLess);
+        stable_sort.sort(publication.ArtifactSource, conditions.items, {}, guardLess);
         command.mutations = mutations.items;
         command.mutation_preconditions = conditions.items;
         command.publication_digest = command.digest();

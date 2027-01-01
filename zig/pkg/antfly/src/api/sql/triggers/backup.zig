@@ -17,6 +17,7 @@
 //! definition fence. Physical files alone cannot authenticate historical
 //! attribute identity after DROP/ADD/rename churn.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const operation = local.api_operation;
 const snapshot_contract = @import("../../../system_catalog/trigger_snapshot.zig");
@@ -36,7 +37,7 @@ pub fn capture(a: A, source: anytype, context: operation.RequestContext, table: 
     var request = context;
     request.setting_admin = true;
     const bytes = try source.systemCatalog(a, request, .{ .sql_trigger_snapshot = .{ .table_id = table.table_id } });
-    const snapshot = try std.json.parseFromSliceLeaky(snapshot_contract.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const snapshot = try record_reader.parseFromSliceLeaky(snapshot_contract.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     if (snapshot.incoming_tables.len > snapshot_contract.max_incoming_tables or snapshot.incoming_records.len != snapshot.incoming_tables.len) return error.InvalidSqlBackendResponse;
     if (snapshot.record.table_id != table.table_id or !std.mem.eql(u8, snapshot.record.name, table.name) or !std.mem.eql(u8, snapshot.record.schema_json, table.schema_json)) return error.CatalogGenerationChanged;
     const found = switch (snapshot.source.value) {
@@ -49,7 +50,7 @@ pub fn capture(a: A, source: anytype, context: operation.RequestContext, table: 
     defer columns.deinit();
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(table.schema_json, &digest, .{});
-    const header = try std.json.parseFromSliceLeaky(struct { version: u32 = 0 }, a, table.schema_json, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSliceLeaky(struct { version: u32 = 0 }, a, table.schema_json, .{ .ignore_unknown_fields = true });
     if (columns.value.table_id != table.table_id or columns.value.epoch.version != header.version or !std.mem.eql(u8, &columns.value.epoch.digest, &digest)) return error.CatalogGenerationChanged;
     return .{ .encoded = try columns.value.encode(a), .digest = try local.sql_catalog.trigger_restore.sourceColumnsDigest(a, columns.value), .incarnation = snapshot.epoch.incarnation };
 }

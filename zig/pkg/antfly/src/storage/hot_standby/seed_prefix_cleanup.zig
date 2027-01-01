@@ -23,6 +23,7 @@
 //! a false-success receipt.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const object_storage = @import("antfly_local_sources").storage_object_storage;
@@ -146,7 +147,7 @@ pub fn deleteAll(alloc: Allocator, store: Store, request: Request, options: Opti
     defer acquisition.deinit(alloc);
     switch (acquisition) {
         .complete => |receipt_json| {
-            var parsed = std.json.parseFromSlice(Receipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
+            var parsed = record_reader.parseFromSlice(Receipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
                 return error.InvalidSeedPrefixCleanupReceipt;
             defer parsed.deinit();
             try validateReceipt(alloc, parsed.value, request);

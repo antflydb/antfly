@@ -14,6 +14,7 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const metadata_table_manager = @import("../metadata/catalog.zig");
 pub const schema_mod = @import("../schema/mod.zig");
 pub const full_text_indexes = @import("full_text_indexes.zig");
@@ -54,6 +55,22 @@ pub fn deriveTableRecord(table_name: []const u8, req: CreateTableRequest) metada
 
 pub fn parseValidatedTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !ParsedTableSchema {
     return try schema_mod.parseValidatedTableSchema(alloc, schema_json);
+}
+
+pub fn validatePrimaryWriteSchema(alloc: std.mem.Allocator, owner_prepares: bool, schema_json: []const u8, writes: anytype) !void {
+    if (schema_json.len == 0) return;
+    if (owner_prepares and std.mem.eql(u8, schema_json, default_schema_json)) return;
+    var schema = try parseValidatedTableSchema(alloc, schema_json);
+    defer schema.deinit(alloc);
+    // A mounted shard's preparation schema can lag a completed remote DDL.
+    // Validate plain documents and row-local CHECKs against the current
+    // catalog before a hosted proposal can acknowledge the write.
+    // Native preparation alone evaluates defaults and generated values so
+    // a volatile expression never runs on a discarded preflight copy.
+    const check_rows = schema.storage_mode == .relational and schema.checks != null and schema.checks.?.value.len != 0;
+    if (owner_prepares and ((schema.storage_mode != .document and !check_rows) or schema.column_defaults != null or
+        schema.generated_columns != null or schema.external_base_source != null)) return;
+    try validateWritesAgainstTableSchema(alloc, schema, writes);
 }
 
 pub fn validateWritesAgainstTableSchema(
@@ -196,7 +213,7 @@ pub fn schemaDerivedAlgebraicIndexValueAlloc(
         try derived.object.put(alloc, "aggregates", .{ .array = canonical });
         try derived.object.put(alloc, "materializations", .{ .array = canonical });
         const config_contract = @import("../storage/db/algebraic/index_config.zig");
-        var effective = try std.json.parseFromValue(config_contract.Config, alloc, derived, .{ .ignore_unknown_fields = true });
+        var effective = try record_reader.parseFromValue(config_contract.Config, alloc, derived, .{ .ignore_unknown_fields = true });
         defer effective.deinit();
         config_contract.validateConfig(effective.value) catch return error.InvalidCreateTableRequest;
     }

@@ -28,7 +28,7 @@ pub const Tracker = struct {
     /// release it independently. This makes the byte budget a cardinality
     /// bound too: a stream of empty or tiny replay records cannot grow the
     /// tracker indefinitely while reporting negligible retained memory.
-    fn retainedCharge(payload_bytes: u64) u64 {
+    pub fn retainedCharge(payload_bytes: u64) u64 {
         return payload_bytes +| @sizeOf(Entry);
     }
 

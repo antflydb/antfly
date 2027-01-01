@@ -244,6 +244,32 @@ pub const DenseSearchProfile = struct {
     lookup_doc_key_hits: u32 = 0,
 };
 
+/// Shared conversion for the locked dispatcher and the statement reader.
+/// Direct queries and named full-text lists share the same leaf payloads.
+/// Convert once for both statement admission and execution. Match-all
+/// stays unbound because it also selects a primary scan or a vector list.
+pub fn simpleTextQuery(query: types.Query) ?types.TextQuery {
+    return switch (query) {
+        .match_all, .dense_knn, .sparse_knn, .graph => null,
+        .match_none => .{ .match_none = {} },
+        inline else => |leaf, tag| blk: {
+            const name = @tagName(tag);
+            const Payload = @FieldType(types.TextQuery, name);
+            comptime std.debug.assert(@typeInfo(Payload).@"struct".field_names.len == @typeInfo(@TypeOf(leaf)).@"struct".field_names.len);
+            var value: Payload = undefined;
+            inline for (@typeInfo(Payload).@"struct".field_names) |field| {
+                @field(value, field) = @field(leaf, field);
+            }
+            break :blk @unionInit(types.TextQuery, name, value);
+        },
+    };
+}
+
+/// Recognize the same primary ranked shapes in execution and API admission.
+pub fn hasStatementText(req: types.SearchRequest) bool {
+    return req.full_text != null or req.full_text_queries.len != 0 or simpleTextQuery(req.query) != null;
+}
+
 pub fn isTextQuery(query: types.Query) bool {
     return switch (query) {
         .match_none, .match_all, .phrase, .multi_phrase, .term, .fuzzy, .numeric_range, .date_range, .doc_id, .bool_field, .geo_distance, .geo_bbox, .term_range, .ip_range, .geo_shape, .match, .match_phrase, .prefix, .wildcard, .regexp => true,
@@ -274,6 +300,19 @@ pub fn searchRequestRequiresComposedSearch(req: types.SearchRequest) bool {
     return base_result_sets > 1;
 }
 
+/// Group a single dense member list at its pinned storage owner. A fused
+/// ranking needs a separate, global unit reduction and cannot use this path.
+pub fn pinnedVectorUnits(req: types.SearchRequest) bool {
+    return req.hierarchy_group_level == .unit and
+        (if (req.hierarchy_grouped_matches) req.return_mode == .unit_with_chunks else req.return_mode == .unit) and
+        req.limit > 0 and !req.count_only and req.dense_queries.len == 1 and
+        req.aggregations_json.len == 0 and req.order_by.len == 0 and req.highlight == null and
+        !hasStatementText(req) and isDefaultMatchAll(req.query) and req.field_projection_json.len == 0 and
+        req.list_filters.len == 0 and req.doc_filter_bindings.len == 0 and
+        !req.hierarchy_include_unit and !req.hierarchy_include_source and
+        types.canonicalHierarchyExecutionWithinBudget(req) and directSingleVectorRequest(req) != null;
+}
+
 /// Canonical single-vector execution shape, shared by admission and execution.
 /// A match-all text sentinel contributes no retrieval lane in this shape.
 pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest {
@@ -283,9 +322,18 @@ pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest 
         .match_all => {},
         else => return null,
     };
-    if (!isDefaultMatchAll(req.query)) return null;
-    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0) return null;
+    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.graph_retrievers.len != 0) return null;
     if (req.dense != null or req.sparse != null) return null;
+    // The direct KNN spelling selects the same bounded vector window.
+    // Normalize before planning the reduction so it never widens to a scan.
+    if (req.query == .dense_knn and req.dense_queries.len == 0 and req.sparse_queries.len == 0) {
+        var next = req;
+        next.dense = req.query.dense_knn;
+        next.query = .{ .match_all = {} };
+        next.full_text = null;
+        return next;
+    }
+    if (!isDefaultMatchAll(req.query)) return null;
     if (req.dense_queries.len == 1 and req.sparse_queries.len == 0) {
         var next = req;
         next.index_name = req.dense_queries[0].index_name;
@@ -303,6 +351,64 @@ pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest 
         return next;
     }
     return null;
+}
+
+pub const SparseComponent = struct { name: ?[]const u8, query: types.SparseKnnQuery };
+
+/// Normalize both direct and wire spellings before deciding which readers
+/// to acquire. An implicit match-all is a vector sentinel, not a text list.
+pub fn sparseComponent(req: types.SearchRequest) ?SparseComponent {
+    if (req.dense != null or req.dense_queries.len != 0 or req.full_text_queries.len != 0 or
+        (req.full_text != null and req.full_text.? != .match_all)) return null;
+    if (req.query == .sparse_knn and req.sparse == null and req.sparse_queries.len == 0)
+        return .{ .name = req.index_name, .query = req.query.sparse_knn };
+    if (!isDefaultMatchAll(req.query)) return null;
+    if (req.sparse) |query|
+        return if (req.sparse_queries.len == 0) .{ .name = req.index_name, .query = query } else null;
+    if (req.sparse_queries.len != 1) return null;
+    const single = directSingleVectorRequest(req) orelse return null;
+    return .{ .name = single.index_name, .query = single.sparse orelse return null };
+}
+
+/// A retained hybrid reader can own one explicitly selected sparse list
+/// alongside named dense lists or a text source. Preserve the standalone
+/// spellings for pure sparse retrieval. Never infer a second list from the
+/// default match-all or let an ambiguous direct vector pick a shard index.
+pub fn statementSparseComponent(req: types.SearchRequest) ?SparseComponent {
+    if (sparseComponent(req)) |single| return single;
+    const explicit_text = req.full_text != null or req.full_text_queries.len != 0;
+    if (req.sparse_queries.len != 1 or req.sparse != null or req.dense != null or
+        req.full_text_queries.len > 1 or (req.full_text != null and req.full_text_queries.len != 0) or
+        (!isDefaultMatchAll(req.query) and (explicit_text or simpleTextQuery(req.query) == null)) or
+        (req.dense_queries.len == 0 and !hasStatementText(req))) return null;
+    const sparse = req.sparse_queries[0];
+    if (sparse.name.len == 0 or sparse.index_name.len == 0) return null;
+    return .{ .name = sparse.index_name, .query = sparse.query };
+}
+
+/// Routing cannot choose an implicit sparse index independently on each
+/// shard. Stored row filters run against the pinned primary, without a
+/// text owner. Preserve explicit text and graph bindings.
+pub fn singleSparseStatement(req: types.SearchRequest) bool {
+    const single = sparseComponent(req) orelse return false;
+    const selected = single.name orelse return false;
+    return selected.len != 0 and req.primary_text_index_name == null and
+        req.filter_text == null and req.exclusion_text == null and
+        req.list_filters.len == 0 and req.doc_filter_bindings.len == 0 and
+        req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and
+        req.graph_retrievers.len == 0 and req.graph_metric_rerank == null and
+        req.graph_query_transport == null;
+}
+
+/// A primary ranked text lane consumes postings independently of any
+/// filter text lookup. Use the normalized request for this decision.
+/// Match-all can be the sentinel for a direct or composed vector query.
+pub fn readsRankedRootText(req: types.SearchRequest) bool {
+    if (req.full_text_queries.len != 0) return false;
+    if (req.full_text != null) return true;
+    if (!isTextQuery(req.query)) return false;
+    if (searchRequestRequiresComposedSearch(req)) return !isDefaultMatchAll(req.query);
+    return req.dense == null and req.sparse == null;
 }
 
 pub fn requestBindsRootTextIndex(req: types.SearchRequest) bool {

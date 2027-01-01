@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const enrichment_types = @import("../enrichment/enrichment_types.zig");
 
@@ -197,7 +198,7 @@ pub fn externallyMaintained(cfg: anytype) bool {
 pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]EnrichmentConfig {
     // The input stays pinned through the clone below. Borrow unescaped
     // strings during decoding instead of copying them into the parse arena.
-    const parsed = try std.json.parseFromSlice([]EnrichmentConfig, alloc, data, .{});
+    const parsed = try record_reader.parseFromSlice([]EnrichmentConfig, alloc, data, .{});
     defer parsed.deinit();
 
     const out = try alloc.alloc(EnrichmentConfig, parsed.value.len);

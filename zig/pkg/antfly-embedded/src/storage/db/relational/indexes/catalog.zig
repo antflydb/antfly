@@ -20,6 +20,8 @@
 //! Only publish a prebuilt execution snapshot after the caller commits.
 
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const schema = @import("../../../schema.zig");
 const native = @import("../../../relational_index.zig");
 const registry = @import("../../schema_registry.zig");
@@ -137,7 +139,7 @@ pub fn decode(alloc: Allocator, head: Head, blob: []const u8) !Loaded {
         return error.InvalidRelationalIndexCatalog;
     const payload = blob[blob_header_len..];
     try preflight(alloc, payload);
-    var parsed = try std.json.parseFromSlice([]Entry, alloc, payload, .{
+    var parsed = try record_reader.parseFromSlice([]Entry, alloc, payload, .{
         .allocate = .alloc_always,
         .max_value_len = max_payload_bytes,
     });
@@ -258,7 +260,7 @@ pub const Prepared = struct {
                 }
             }
         }
-        std.mem.sort(Entry, items, {}, struct {
+        stable_sort.sort(Entry, items, {}, struct {
             fn less(_: void, a: Entry, b: Entry) bool {
                 return std.mem.lessThan(u8, a.definition.name, b.definition.name);
             }

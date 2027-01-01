@@ -16,6 +16,7 @@
 //! Storage-free consumer for the compiled data-Raft apply/projection owner.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("snapshot_files.zig");
 const application = @import("../replication/application.zig");
 const checkpoint = @import("replication_checkpoint");
@@ -213,6 +214,18 @@ pub const RaftApplyStore = struct {
         return if (handle) |value| .{ .handle = value } else null;
     }
 
+    pub fn snapshotCompacted(ptr: *anyopaque, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        var response = try self.projection(.{
+            .kind = .compact_snapshot_history,
+            .group_id = group_id,
+            .after_sequence = compact_index,
+            .through_sequence = snapshot_index,
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len != 0) return error.StorageKernelFailure;
+    }
+
     pub fn latestBatch(self: *RaftApplyStore, group_id: u64) !?AppliedDataBatch {
         var result: abi.DataApplyLatestResult = .{};
         try statusToError(abi.antfly_data_apply_store_latest(self.handle, &.{
@@ -237,26 +250,103 @@ pub const RaftApplyStore = struct {
         return try @import("../data/quepaxa_work.zig").Assignment.decode(response.slice());
     }
 
-    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
-        try self.verifyReturn(.verify_raft_return_receipts, group, cut, plan, applied);
+    pub fn verifyNativeReturnCheckpoint(self: *RaftApplyStore, group: u64, cut: u64, digest: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
+        return self.verifyCheckpoint(.native_return, group, cut, digest, index, term, size, manifest, input, expected_receipts);
     }
 
-    pub fn verifyNativeRaftReturn(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+    pub fn verifyDirectoryCheckpoint(self: *RaftApplyStore, group: u64, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader) !void {
+        return self.verifyCheckpoint(.directory, group, 0, @splat(0), index, term, size, manifest, input, @splat(0));
+    }
+
+    fn verifyCheckpoint(self: *RaftApplyStore, kind: abi.DataApplyCheckpointKind, group: u64, cut: u64, digest: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
+        if (!self.snapshot_transfer_configured) return error.UnsupportedRaftReturnHost;
+        const Adapter = struct {
+            fn read(raw: ?*anyopaque, destination: [*]u8, capacity: usize) callconv(.c) usize {
+                const reader: *std.Io.Reader = @ptrCast(@alignCast(raw.?));
+                return reader.readSliceShort(destination[0..capacity]) catch std.math.maxInt(usize);
+            }
+        };
+        try statusToError(abi.antfly_data_apply_verify_return_checkpoint(self.handle, &.{
+            .kind = kind,
+            .group_id = group,
+            .cut = cut,
+            .plan = digest,
+            .expected_receipts = expected_receipts,
+            .index = index,
+            .term = term,
+            .payload_len = size,
+            .manifest = .fromSlice(manifest),
+            .context = input,
+            .read = Adapter.read,
+        }));
+    }
+
+    pub fn prepareNativeReturn(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        proof: @import("../data/native_raft_return.zig").TransferRequest,
+        image: @import("../replication/return_image.zig").Image,
+    ) !@import("../data/native_raft_return.zig").Prepared {
+        if (!self.snapshot_transfer_configured or !proof.plan.protected_native) return error.UnsupportedRaftReturnHost;
+        const metadata = try std.json.Stringify.valueAlloc(alloc, proof, .{});
+        defer alloc.free(metadata);
+        if (metadata.len > @TypeOf(proof).max_metadata) return error.HandoffSnapshotTooLarge;
+        var response = try self.projection(.{
+            .kind = .prepare_native_return,
+            .group_id = proof.plan.target_group,
+            .after_sequence = proof.plan.cut,
+            .range_start = .fromSlice(image.bytes),
+            .range_end = .fromSlice(image.manifest),
+            .after_key = .fromSlice(metadata),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const prepared = try projection_wire.NativeReturn.decode(response.slice());
+        const manifest = try alloc.dupe(u8, prepared.manifest);
+        errdefer alloc.free(manifest);
+        return .{ .term = prepared.term, .image = .{ .bytes = try alloc.dupe(u8, prepared.bytes), .manifest = manifest } };
+    }
+
+    pub fn verifyStagedNativeReturn(self: *RaftApplyStore, group: u64, cut: u64, term: u64, digest: [32]u8, image: @import("../replication/return_image.zig").Image, expected_receipts: [32]u8) !void {
+        if (!self.snapshot_transfer_configured) return error.UnsupportedRaftReturnHost;
+        const approval: projection_wire.ReturnVerification = .{ .plan = digest, .expected_receipts = expected_receipts };
+        var buffer: [projection_wire.ReturnVerification.max_len]u8 = undefined;
+        var response = try self.projection(.{
+            .kind = .verify_staged_native_return,
+            .group_id = group,
+            .after_sequence = cut,
+            .through_sequence = term,
+            .range_start = .fromSlice(image.bytes),
+            .range_end = .fromSlice(image.manifest),
+            .after_key = .fromSlice(try approval.encode(true, &buffer)),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.slice().len != 1) return error.InvalidProjectionWire;
+        try projection_wire.ReturnStatus.check(response.slice()[0]);
+    }
+
+    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        try self.verifyReturn(.verify_raft_return_receipts, group, cut, plan, applied, null);
+    }
+
+    pub fn verifyNativeRaftReturn(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !void {
         if (!self.native_source_delegate) return error.WrongHandoffApplication;
-        try self.verifyReturn(.verify_native_raft_return, group, cut, plan, applied);
+        try self.verifyReturn(.verify_native_raft_return, group, cut, plan, applied, expected_receipts);
     }
 
     pub fn verifyNativeRaftImport(self: *RaftApplyStore, group: u64, cut: u64, origin: [32]u8) !void {
-        try self.verifyReturn(.verify_native_raft_import, group, cut, origin, 0);
+        try self.verifyReturn(.verify_native_raft_import, group, cut, origin, 0, null);
     }
 
-    fn verifyReturn(self: *RaftApplyStore, kind: abi.DataApplyProjectionKind, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+    fn verifyReturn(self: *RaftApplyStore, kind: abi.DataApplyProjectionKind, group: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !void {
+        const protected = kind == .verify_native_raft_return and self.snapshot_transfer_configured;
+        const approval: projection_wire.ReturnVerification = .{ .plan = plan, .expected_receipts = expected_receipts };
+        var buffer: [projection_wire.ReturnVerification.max_len]u8 = undefined;
         var response = try self.projection(.{
             .kind = kind,
             .group_id = group,
             .after_sequence = cut,
             .through_sequence = applied,
-            .after_key = .fromSlice(&plan),
+            .after_key = .fromSlice(try approval.encode(protected, &buffer)),
         });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         const bytes = response.slice();
@@ -272,13 +362,21 @@ pub const RaftApplyStore = struct {
             .after_key = .fromSlice(&lookup),
         });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        const receipt = (try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
-        return .{ .index = receipt.index, .outcome_bytes = try alloc.dupe(u8, &receipt.outcome) };
+        const receipt = (if (match == .history)
+            try projection_wire.ReturnReceipt.decodeHistory(response.slice())
+        else
+            try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
+        return .{
+            .index = receipt.index,
+            .outcome_bytes = try alloc.dupe(u8, &receipt.outcome),
+            .fingerprint = receipt.fingerprint,
+        };
     }
 
     pub const ReturnReceipt = struct {
         index: u64,
         outcome_bytes: []u8,
+        fingerprint: ?[32]u8,
 
         pub fn outcome(self: ReturnReceipt) []const u8 {
             return self.outcome_bytes;
@@ -295,6 +393,69 @@ pub const RaftApplyStore = struct {
             .group_id = group_id,
         }, &result));
         return try decodeLatest(result);
+    }
+
+    pub fn installedStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !std.json.Parsed(@import("../data/statement_route.zig").Record) {
+        var response = try self.projection(.{ .kind = .statement_baseline, .group_id = group_id });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr == null) return error.MissingTimelineBaseline;
+        return @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
+    }
+
+    pub fn checkStatementHandoff(self: *RaftApplyStore, _: std.mem.Allocator, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+        var response = try self.projection(.{ .kind = .check_statement_successor, .group_id = group, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr != null) return error.InvalidDataApplyBatch;
+    }
+
+    pub const EntryRoute = struct {
+        route: std.json.Parsed(@import("../data/statement_route.zig").Record),
+        predecessor: ?projection_wire.StatementPredecessor = null,
+    };
+
+    pub fn statementRouteForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) !EntryRoute {
+        var response = try self.projection(.{ .kind = .statement_route, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr == null) return error.MissingTimelineBaseline;
+        var parsed = try @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
+        errdefer parsed.deinit();
+        const install = @import("../data/statement_route.zig").changesRoute(bytes);
+        errdefer {
+            std.log.warn("statement replay rejected group={d} entry={d}/{d} installed={d}/{d} install={}", .{
+                group_id, term, index, parsed.value.installed.term, parsed.value.installed.index, install,
+            });
+        }
+        if (index < parsed.value.installed.index) {
+            var prefix = try self.projection(.{ .kind = .statement_predecessor, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+            defer abi.antfly_storage_owner_buffer_destroy(&prefix);
+            if (prefix.ptr == null) return error.MissingTimelineBaseline;
+            const prior = try projection_wire.StatementPredecessor.decode(prefix.slice());
+            if (!std.mem.eql(u8, response.slice()[0..32], &prior.current_route)) return error.InvalidTimelineOwner;
+            if (index > prior.frozen_index or prior.frozen_index >= parsed.value.installed.index or term > prior.frozen_term or
+                prior.frozen_term > parsed.value.installed.term or (index == prior.frozen_index and term != prior.frozen_term))
+                return error.InvalidTimelinePosition;
+            return .{ .route = parsed, .predecessor = prior };
+        }
+        if (install) {
+            if (parsed.value.installed.term != term or parsed.value.installed.index != index)
+                return error.InvalidTimelinePosition;
+        } else {
+            _ = try parsed.value.forEntry(group_id, .{ .term = term, .index = index });
+        }
+        return .{ .route = parsed };
+    }
+
+    pub fn legacyBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
+        var version: u16 = 0;
+        var admitted: u8 = 0;
+        try statusToError(abi.antfly_data_apply_store_legacy_batch_admission(
+            self.handle,
+            &.{ .group_id = group_id },
+            &version,
+            &admitted,
+        ));
+        if (admitted != 1) return error.TopologyChanged;
+        return version;
     }
 
     pub fn raftBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
@@ -341,13 +502,13 @@ pub const RaftApplyStore = struct {
     pub fn topologyRejection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64) !?projection_wire.TopologyRejection {
         var response = try self.projection(.{ .kind = .topology_rejection, .group_id = group_id, .after_sequence = index });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return try std.json.parseFromSliceLeaky(?projection_wire.TopologyRejection, alloc, response.slice(), .{});
+        return try record_reader.parseFromSliceLeaky(?projection_wire.TopologyRejection, alloc, response.slice(), .{});
     }
 
     pub fn currentMergeSourceState(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !?projection_wire.AppliedMergeSourceState {
         var response = try self.projection(.{ .kind = .current_merge_source, .group_id = group_id });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return try std.json.parseFromSliceLeaky(?projection_wire.AppliedMergeSourceState, alloc, response.slice(), .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSliceLeaky(?projection_wire.AppliedMergeSourceState, alloc, response.slice(), .{ .allocate = .alloc_always });
     }
 
     pub fn observeBatchAdmission(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !projection_wire.BatchAdmission {
@@ -359,13 +520,13 @@ pub const RaftApplyStore = struct {
     pub fn observeMergeMembership(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !@import("../data/merge_membership_admission.zig").Observation {
         var response = try self.projection(.{ .kind = .merge_membership, .group_id = group_id });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return std.json.parseFromSliceLeaky(@import("../data/merge_membership_admission.zig").Observation, alloc, response.slice(), .{});
+        return record_reader.parseFromSliceLeaky(@import("../data/merge_membership_admission.zig").Observation, alloc, response.slice(), .{});
     }
 
     pub fn currentMergeReceiverState(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !?@import("antfly_local_sources").storage_db_merge_contract.State {
         var response = try self.projection(.{ .kind = .current_merge_receiver, .group_id = group_id });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return try std.json.parseFromSliceLeaky(?@import("antfly_local_sources").storage_db_merge_contract.State, alloc, response.slice(), .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSliceLeaky(?@import("antfly_local_sources").storage_db_merge_contract.State, alloc, response.slice(), .{ .allocate = .alloc_always });
     }
 
     pub fn currentSplitState(
@@ -671,6 +832,7 @@ fn DataApplySnapshotBuilder(comptime history: RaftApplyStore.SnapshotSourceHisto
                 .vtable = &.{
                     .build_snapshot = buildSnapshot,
                     .prepare_snapshot = prepareSnapshot,
+                    .snapshot_compacted = if (history == .prune) RaftApplyStore.snapshotCompacted else null,
                     .install_snapshot = installSnapshot,
                     .apply_batch = applyBatch,
                     .requires_apply_delegate = requiresApplyDelegate,
@@ -715,7 +877,9 @@ fn DataApplySnapshotBuilder(comptime history: RaftApplyStore.SnapshotSourceHisto
             snapshot: []const u8,
         ) !void {
             const store: *RaftApplyStore = @ptrCast(@alignCast(ptr));
-            if (native_snapshot_delegate.isNative(snapshot)) {
+            if (native_snapshot_delegate.isNative(snapshot) or
+                (history == .prune and @import("../replication/return_image.zig").Transfer.framed(snapshot)))
+            {
                 const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
                 const install = if (history == .retain) delegate.install_quepaxa orelse delegate.install else delegate.install;
                 return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);

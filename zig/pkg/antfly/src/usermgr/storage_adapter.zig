@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const casbin = @import("antfly_casbin");
 const storage = @import("usermgr_storage");
 const user_manager = @import("antfly_local_sources").usermgr_user_manager;
@@ -221,7 +223,7 @@ pub const StorageUserStore = struct {
         var entry_opt = try cur.first();
         while (entry_opt) |entry| : (entry_opt = try cur.next()) {
             if (!std.mem.startsWith(u8, entry.key, "apikey:")) continue;
-            var parsed = try std.json.parseFromSlice(PersistedApiKey, alloc, entry.value, .{
+            var parsed = try record_reader.parseFromSlice(PersistedApiKey, alloc, entry.value, .{
                 .allocate = .alloc_always,
             });
             defer parsed.deinit();
@@ -280,7 +282,7 @@ pub const StorageUserStore = struct {
                 else => return err,
             };
             const Identity = struct { username: []const u8, key_id: []const u8 };
-            const parsed = try std.json.parseFromSlice(Identity, self.alloc, body, .{ .ignore_unknown_fields = true });
+            const parsed = try record_reader.parseFromSlice(Identity, self.alloc, body, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             if (!std.mem.eql(u8, parsed.value.username, username) or
                 !std.mem.eql(u8, parsed.value.key_id, id)) return error.ApiKeyNotFound;
@@ -394,7 +396,7 @@ fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.Namespa
         }
     }
     try identities.finish();
-    std.mem.sort(OwnedPortableSeedEntry, entries.items, {}, struct {
+    stable_sort.sort(OwnedPortableSeedEntry, entries.items, {}, struct {
         fn lessThan(_: void, left: OwnedPortableSeedEntry, right: OwnedPortableSeedEntry) bool {
             const ns = std.mem.order(u8, left.namespace, right.namespace);
             if (ns != .eq) return ns == .lt;
@@ -1049,7 +1051,7 @@ fn checkPortableAuthSeed(split: bool) !void {
 
     // Change just the account instance, leaving the key bound to its
     // original owner. Both admission paths must reject before creating files.
-    const parsed = try std.json.parseFromSlice(PortableSeed, alloc, artifact, .{});
+    const parsed = try record_reader.parseFromSlice(PortableSeed, alloc, artifact, .{});
     defer parsed.deinit();
     const rows = try alloc.dupe(PortableSeedEntry, parsed.value.entries);
     defer alloc.free(rows);

@@ -17,6 +17,7 @@
 //! Begin/cancel use the same guarded 2PC key as pages, so a canceled job cannot
 //! overtake a prepared parent attachment. No public validity bit changes here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const activation = local.storage_db_relational_integrity_activation_contract;
 const owner_contract = local.storage_db_relational_schema_owner_contract;
@@ -36,7 +37,7 @@ pub fn step(a: std.mem.Allocator, reader: local.api_table_read_source.TableReadS
     defer if (current) |*value| value.deinit(a);
     var parsed: ?std.json.Parsed(activation.ForeignKeyValidationRecord) = null;
     defer if (parsed) |*value| value.deinit();
-    if (current) |value| parsed = try std.json.parseFromSlice(activation.ForeignKeyValidationRecord, a, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    if (current) |value| parsed = try record_reader.parseFromSlice(activation.ForeignKeyValidationRecord, a, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     const prior: ?activation.ForeignKeyValidationRecord = if (parsed) |value| value.value else null;
     var next: activation.ForeignKeyValidationRecord = undefined;
     var scope: activation.ForeignKeyValidationScope = undefined;
@@ -72,7 +73,7 @@ pub fn step(a: std.mem.Allocator, reader: local.api_table_read_source.TableReadS
         if (inputs.len == 0 or !std.mem.eql(u8, &owner_contract.hash(inputs), &binding.inputs)) return error.SchemaValidationJobChanged;
         var status = (try reader.lookup(a, table.name, range.start_key, .{ .relational_activation_json = "{\"mode\":\"status\"}", .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }, .read_index)) orelse return error.ConstraintActivationUnavailable;
         defer status.deinit(a);
-        var observed = try std.json.parseFromSlice(struct { schema_version: u32, generation_set: [32]u8, owner: [32]u8, state: activation.State }, a, status.json, .{ .ignore_unknown_fields = true });
+        var observed = try record_reader.parseFromSlice(struct { schema_version: u32, generation_set: [32]u8, owner: [32]u8, state: activation.State }, a, status.json, .{ .ignore_unknown_fields = true });
         defer observed.deinit();
         if (observed.value.schema_version != binding.before_version or !std.mem.eql(u8, &observed.value.owner, &binding.owner)) return error.SchemaValidationJobChanged;
         if (observed.value.state != .enforced) return .pending;

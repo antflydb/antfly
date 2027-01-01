@@ -30,6 +30,7 @@
 //! dropped on write so the producer regenerates it; externally maintained
 //! assets bind to nothing and are always kept.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const local = @import("antfly_local_sources");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -635,7 +636,7 @@ fn validateAndCompareSeed(alloc: Allocator, cfg: EnrichmentConfig, value: std.js
     if (value.object.get("source")) |source| if (source.object.contains("source_hash")) return error.ArtifactSeedNotAccepted;
     const inner = value.object.get("value") orelse return error.InvalidArtifactSeed;
     if (cfg.kind == .asset and cfg.producer_json.len != 0 and inner == .object and inner.object.contains("repair")) {
-        const producer = try std.json.parseFromSlice(struct { type: []const u8 = "" }, a, cfg.producer_json, .{ .ignore_unknown_fields = true });
+        const producer = try record_reader.parseFromSlice(struct { type: []const u8 = "" }, a, cfg.producer_json, .{ .ignore_unknown_fields = true });
         if (std.mem.eql(u8, producer.value.type, "document_extraction")) return error.ArtifactSeedNotAccepted;
     }
     const previous = if (prior) |envelope| if (envelope == .object) envelope.object.get("value") else null else null;

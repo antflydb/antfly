@@ -17,6 +17,7 @@
 //! table under the catalog lock shared with standalone startup. Offline mode
 //! must not run alongside an older binary that does not acquire that lock.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly = struct {
     const vector_migration = @import("antfly_local_sources").common_vector_migration;
     const migration_files = @import("../common/migration_files.zig");
@@ -24,6 +25,7 @@ const antfly = struct {
     const vector_migration_offline = @import("../storage/vector_migration_offline.zig");
 };
 const migration = antfly.vector_migration;
+const catalog_checkpoint = @import("../metadata/quepaxa_catalog_checkpoint.zig");
 
 const lsm = @import("antfly_local_sources").storage_lsm_backend_mod;
 
@@ -128,10 +130,23 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     if (std.mem.eql(u8, kind, "managed-checkpoint")) return @import("managed_checkpoint.zig").run(init, iterator);
     const rewrap_snapshot = std.mem.eql(u8, kind, "rewrap-raft-snapshot");
     if (rewrap_snapshot or std.mem.eql(u8, kind, "verify-raft-snapshot")) {
-        const path = iterator.next() orelse return error.InvalidArguments;
-        const owner = iterator.next() orelse return error.InvalidArguments;
-        const keyring = iterator.next() orelse return error.InvalidArguments;
-        const replacement = if (rewrap_snapshot) iterator.next() orelse return error.InvalidArguments else null;
+        const rotation = @import("../raft/storage/snapshot_rotation.zig");
+        const first = iterator.next() orelse return error.InvalidArguments;
+        const inner_only = std.mem.eql(u8, first, "--inner-only");
+        if (rewrap_snapshot and inner_only) return error.InvalidArguments;
+        const path = if (inner_only) iterator.next() orelse return error.InvalidArguments else first;
+        const Binding = union(enum) {
+            group: u64,
+            journal: struct { owner: []const u8, keyring: []const u8, replacement: ?[]const u8 },
+        };
+        const binding: Binding = if (inner_only)
+            .{ .group = try readPositiveId(iterator) }
+        else
+            .{ .journal = .{
+                .owner = iterator.next() orelse return error.InvalidArguments,
+                .keyring = iterator.next() orelse return error.InvalidArguments,
+                .replacement = if (rewrap_snapshot) iterator.next() orelse return error.InvalidArguments else null,
+            } };
         const index = try readPositiveId(iterator);
         const term = try readPositiveId(iterator);
         var limit: ?u64 = null;
@@ -153,18 +168,81 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             } else return error.InvalidArguments;
         }
         if ((ring == null) != (scope == null)) return error.InvalidArguments;
-        const report = try @import("../raft/storage/snapshot_rotation.zig").run(init.gpa, init.io, .{
-            .transfer = if (ring) |path_ring| .{ .keyring = path_ring, .scope = scope.? } else null,
-            .path = path,
-            .owner = owner,
-            .keyring = keyring,
-            .replacement = replacement,
-            .index = index,
-            .term = term,
-            .max_bytes = limit orelse @import("antfly_local_sources").common_backup_files.default_input_limit,
-        });
+        const transfer: ?rotation.Transfer = if (ring) |path_ring| .{ .keyring = path_ring, .scope = scope.? } else null;
+        const max_bytes = limit orelse @import("antfly_local_sources").common_backup_files.default_input_limit;
+        const report = switch (binding) {
+            .group => |group| try rotation.verifyInner(init.gpa, init.io, .{
+                .path = path,
+                .group = group,
+                .index = index,
+                .term = term,
+                .max_bytes = max_bytes,
+                .transfer = transfer orelse return error.InvalidArguments,
+            }),
+            .journal => |journal| try rotation.run(init.gpa, init.io, .{
+                .path = path,
+                .owner = journal.owner,
+                .keyring = journal.keyring,
+                .replacement = journal.replacement,
+                .index = index,
+                .term = term,
+                .max_bytes = max_bytes,
+                .transfer = transfer,
+            }),
+        };
         defer init.gpa.free(report);
         return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-native-return-bundle")) {
+        const inventory = @import("../data/native_return_inventory.zig");
+        const input: inventory.Input = .{
+            .directory = iterator.next() orelse return error.InvalidArguments,
+            .keyring = iterator.next() orelse return error.InvalidArguments,
+            .group = try readPositiveId(iterator),
+            .index = try readPositiveId(iterator),
+            .source_epoch = try readPositiveId(iterator),
+            .scope = try readHexIdentity(16, iterator),
+            .image_sha256 = try readHexIdentity(32, iterator),
+        };
+        if (iterator.next() != null) return error.InvalidArguments;
+        const report = try inventory.verify(init.gpa, init.io, input);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-native-return-lineage")) {
+        const lineage = @import("../data/native_return_inventory.zig").lineage;
+        var input: lineage.Input = .{
+            .directory = iterator.next() orelse return error.InvalidArguments,
+            .keyring = iterator.next() orelse return error.InvalidArguments,
+            .envelope = try readHexIdentity(32, iterator),
+            .incarnation = try readHexIdentity(32, iterator),
+            .node = try readPositiveId(iterator),
+            .group = try readPositiveId(iterator),
+            .epoch = try readPositiveId(iterator),
+            .activation_path = iterator.next() orelse return error.InvalidArguments,
+            .activation = try readHexIdentity(32, iterator),
+            .cutover_path = iterator.next() orelse return error.InvalidArguments,
+            .cutover = try readHexIdentity(32, iterator),
+            .authorized = try readHexIdentity(32, iterator),
+        };
+        if (iterator.next()) |flag| {
+            if (!std.mem.eql(u8, flag, "--archive-manifest")) return error.InvalidArguments;
+            input.archive = try readHexIdentity(32, iterator);
+        }
+        if (iterator.next() != null) return error.InvalidArguments;
+        const report = try lineage.verify(init.gpa, init.io, input);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "rewrap-quepaxa-catalog")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const incarnation = try readHexIdentity(32, iterator);
+        const id = try readHexIdentity(16, iterator);
+        const current = iterator.next() orelse return error.InvalidArguments;
+        const replacement = iterator.next() orelse return error.InvalidArguments;
+        return runCatalogCheckpoint(init, iterator, path, incarnation, .{
+            .rewrap = .{ .id = id, .current = current, .replacement = replacement },
+        });
     }
     if (std.mem.eql(u8, kind, "verify-quepaxa-compaction")) {
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -172,6 +250,11 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         const application = try readPositiveId(iterator);
         const group = try readPositiveId(iterator);
         const epoch = try readPositiveId(iterator);
+        if (application == catalog_checkpoint.application or group == catalog_checkpoint.group) {
+            if (application != catalog_checkpoint.application or group != catalog_checkpoint.group or
+                epoch != catalog_checkpoint.epoch) return error.InvalidArguments;
+            return runCatalogCheckpoint(init, iterator, path, incarnation, .{ .verify = null });
+        }
         const limit = if (iterator.next()) |flag| blk: {
             if (!std.mem.eql(u8, flag, "--max-input-bytes")) return error.InvalidArguments;
             break :blk try readPositiveId(iterator);
@@ -281,7 +364,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         const json = try reader.interface.allocRemaining(init.gpa, .limited(physical.descriptor_limit));
         defer init.gpa.free(json);
         const report = if (verify_ordinary_raft) report: {
-            const parsed = try std.json.parseFromSlice(physical.OrdinaryDescriptor, init.gpa, json, .{});
+            const parsed = try record_reader.parseFromSlice(physical.OrdinaryDescriptor, init.gpa, json, .{});
             defer parsed.deinit();
             break :report try physical.verifyOrdinary(init.gpa, init.io, .{
                 .path = path,
@@ -294,7 +377,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 .audit_run_ciphers = options.audit_run_ciphers,
             });
         } else report: {
-            const parsed = try std.json.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
+            const parsed = try record_reader.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
             defer parsed.deinit();
             break :report try physical.verify(init.gpa, init.io, .{
                 .path = path,
@@ -469,7 +552,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("{s}\n", .{table_json});
         return;
     }
-    var table = try std.json.parseFromSlice(antfly.metadata.TableRecord, alloc, table_json, .{ .ignore_unknown_fields = true });
+    var table = try record_reader.parseFromSlice(antfly.metadata.TableRecord, alloc, table_json, .{ .ignore_unknown_fields = true });
     defer table.deinit();
     try table.value.storage.requireServerPrimaryAvailable();
     if (table.value.desired_replica_count != 1 or table.value.min_ranges != 1 or
@@ -478,7 +561,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     defer replication.deinit();
     if (replication.value != .array or replication.value.array.items.len != 0) return error.VectorStoreRequiresLocalSingleShardTable;
     const ranges_json = try std.json.Stringify.valueAlloc(alloc, catalog.document.value.object.get("ranges") orelse return error.InvalidCatalog, .{});
-    var ranges = try std.json.parseFromSlice([]const antfly.metadata.RangeRecord, alloc, ranges_json, .{ .ignore_unknown_fields = true });
+    var ranges = try record_reader.parseFromSlice([]const antfly.metadata.RangeRecord, alloc, ranges_json, .{ .ignore_unknown_fields = true });
     defer ranges.deinit();
     const range = blk: {
         var selected: ?antfly.metadata.RangeRecord = null;
@@ -910,6 +993,46 @@ pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.
     return error.InvalidArguments;
 }
 
+fn runCatalogCheckpoint(init: std.process.Init, iterator: *std.process.Args.Iterator, path: []const u8, incarnation: [32]u8, operation: catalog_checkpoint.Operation) !void {
+    var voters: [5]u64 = undefined;
+    var input: catalog_checkpoint.Input = .{
+        .path = path,
+        .incarnation = incarnation,
+        .node = 0,
+        .voters = &.{},
+        .operation = operation,
+    };
+    var limited = false;
+    while (iterator.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--catalog-node") and input.node == 0) {
+            input.node = try readPositiveId(iterator);
+        } else if (std.mem.eql(u8, flag, "--catalog-voters") and input.voters.len == 0) {
+            var parts = std.mem.splitScalar(u8, iterator.next() orelse return error.InvalidArguments, ',');
+            var count: usize = 0;
+            while (parts.next()) |part| {
+                if (count == voters.len or part.len == 0) return error.InvalidArguments;
+                for (part) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidArguments;
+                voters[count] = std.fmt.parseUnsigned(u64, part, 10) catch return error.InvalidArguments;
+                count += 1;
+            }
+            input.voters = voters[0..count];
+        } else if (std.mem.eql(u8, flag, "--voter-generation") and input.voter_generation == null) {
+            const value = iterator.next() orelse return error.InvalidArguments;
+            if (value.len != 32) return error.InvalidArguments;
+            input.voter_generation = value[0..32].*;
+        } else if (std.mem.eql(u8, flag, "--catalog-keyring") and input.operation == .verify and input.operation.verify == null) {
+            input.operation.verify = iterator.next() orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, flag, "--max-input-bytes") and !limited) {
+            input.max_bytes = try readPositiveId(iterator);
+            limited = true;
+        } else return error.InvalidArguments;
+    }
+    if (input.node == 0 or input.voters.len == 0) return error.InvalidArguments;
+    const report = try catalog_checkpoint.run(init.gpa, init.io, input);
+    defer init.gpa.free(report);
+    return printVerification(init.io, report);
+}
+
 fn readHexIdentity(comptime len: usize, iterator: *std.process.Args.Iterator) ![len]u8 {
     const encoded = iterator.next() orelse return error.InvalidArguments;
     if (encoded.len != len * 2) return error.InvalidArguments;
@@ -1050,8 +1173,14 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 fn printUsage() void {
     std.debug.print("Usage: antfly storage managed-checkpoint <action> [options] (see managed-checkpoint --help)\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-snapshot <snapshot> <owner> <keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-snapshot --inner-only <snapshot> <group> <index> <term> --transfer-keyring PATH --transfer-scope HEX [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch> [--max-input-bytes <bytes>]\n", .{});
+    std.debug.print("Usage: antfly storage verify-native-return-bundle <bundle-dir> <transfer-keyring> <group> <index> <source-epoch> <transfer-scope-hex> <image-sha256-hex>\n", .{});
+    std.debug.print("Usage: antfly storage verify-native-return-lineage <wal-directory> <wal-keyring> <envelope-sha256> <catalog-incarnation-hex> <node> <group> <epoch> <activation-file> <activation-sha256> <cutover-file> <cutover-sha256> <approved-digest> [--archive-manifest <manifest-sha256>]\n", .{});
+    std.debug.print("Usage: antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch> [catalog options] [--max-input-bytes <bytes>]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-quepaxa-catalog <stopped-voter-directory> <catalog-incarnation-hex> <generation-id-hex> <current-keyring> <replacement-keyring> <catalog options> [--max-input-bytes <bytes>]\n", .{});
+    std.debug.print("  Catalog checkpoints require --catalog-node <id> --catalog-voters <sorted-csv> [--voter-generation <32-hex>] and ANTFLY_QUEPAXA_PEER_KEY.\n", .{});
+    std.debug.print("  Catalog verification takes [--catalog-keyring PATH] or ANTFLY_QUEPAXA_METADATA_KEYRING, falling back to ANTFLY_QUEPAXA_WAL_KEYRING.\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
@@ -1169,7 +1298,7 @@ fn runOnline(init: std.process.Init, base: []const u8, table: []const u8, reques
             std.debug.print("{s}\n", .{raw});
             return;
         }
-        var job = try std.json.parseFromSlice(migration.Job, alloc, raw, .{});
+        var job = try record_reader.parseFromSlice(migration.Job, alloc, raw, .{});
         defer job.deinit();
         try job.value.validate();
         std.debug.print("{s}\n", .{raw});

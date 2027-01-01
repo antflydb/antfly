@@ -17,6 +17,8 @@
 //! in the shared routine catalog; an invocation pins the referenced ID and its
 //! current executable generation, rather than resolving a reused spelling.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const syntax = @import("../sql/trigger_definition.zig");
 const routines = @import("routines.zig");
 const A = std.mem.Allocator;
@@ -138,7 +140,7 @@ pub const State = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(State) {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidSqlTriggerDefinition;
-        var parsed = std.json.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerDefinition;
+        var parsed = record_reader.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerDefinition;
         errdefer parsed.deinit();
         try parsed.value.validate();
         const encoded = try parsed.value.encode(a);
@@ -174,7 +176,7 @@ pub fn prepare(a: A, before: State, replacement: Declaration, replace: bool) !St
         entry.generation = 1;
         entries[count - 1] = entry;
     }
-    std.mem.sort(Entry, entries, {}, struct {
+    stable_sort.sort(Entry, entries, {}, struct {
         fn less(_: void, left: Entry, right: Entry) bool {
             return syntax.nameLess({}, left.name, right.name);
         }

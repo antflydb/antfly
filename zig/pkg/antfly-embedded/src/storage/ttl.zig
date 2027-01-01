@@ -96,11 +96,7 @@ pub fn nextDocumentVersionTxn(txn: anytype, a: Allocator, wall: u64, writes: any
         try keys.append(a, key);
     };
     if (keys.items.len == 1) return null;
-    std.mem.sort([]const u8, keys.items, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(keys.items);
     var unique_count: usize = 0;
     for (keys.items) |key| {
         if (unique_count != 0 and std.mem.eql(u8, keys.items[unique_count - 1], key)) {

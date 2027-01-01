@@ -18,6 +18,7 @@
 //! Each call makes one mutation attempt. Unknown outcomes require coordinator
 //! recovery; neither an error nor an absent observation authorizes resubmission.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const batch = local.api_internal_batch;
 const types = local.storage_db_selected_root.db.types;
@@ -35,7 +36,12 @@ const A = std.mem.Allocator;
 pub const Phase = union(enum) {
     begin,
     prepare,
-    resolve: struct { status: types.TxnStatus, commit_version: u64 },
+    resolve: struct {
+        status: types.TxnStatus,
+        commit_version: u64,
+        statement_time: ?[16]u8 = null,
+        completion_votes: []const [16]u8 = &.{},
+    },
     publish: []const u8,
 };
 
@@ -80,7 +86,7 @@ pub const Port = struct {
             },
             .resolve => |terminal| blk: {
                 if (terminal.status == .pending or (terminal.status == .committed and terminal.commit_version <= plan.begin_timestamp)) return error.InvalidTxnRecord;
-                break :blk .{ .sync_level = .write, .transaction = .{ .resolve = .{ .completion_owner = owner, .source_purpose = plan.source_purpose, .source_scope = plan.source_scope, .txn_id = plan.admission.transaction_id, .status = terminal.status, .commit_version = terminal.commit_version } } };
+                break :blk .{ .sync_level = .write, .transaction = .{ .resolve = .{ .completion_owner = owner, .source_purpose = plan.source_purpose, .source_scope = plan.source_scope, .txn_id = plan.admission.transaction_id, .status = terminal.status, .commit_version = terminal.commit_version, .statement_time = terminal.statement_time, .completion_votes = terminal.completion_votes } } };
             },
             .publish => |bytes| blk: {
                 parsed_certificate = try completion.parse(a, bytes);
@@ -121,9 +127,9 @@ pub const Port = struct {
                 // Re-observe the durable terminal mutation through the normal
                 // owner-fenced synchronization boundary. This cannot execute
                 // original effects, create admission, or change the decision.
-                break :blk .{ .sync_level = level, .transaction = .{ .resolve = .{ .completion_owner = owner, .source_purpose = decision.record.source_purpose, .source_scope = decision.record.source_scope, .txn_id = admission.transaction_id, .status = .committed, .commit_version = decision.record.commit_version } } };
+                break :blk .{ .sync_level = level, .transaction = .{ .resolve = .{ .completion_owner = owner, .statement_time = decision.record.statement_time, .source_purpose = decision.record.source_purpose, .source_scope = decision.record.source_scope, .txn_id = admission.transaction_id, .status = .committed, .commit_version = decision.record.commit_version } } };
             },
-            .resolve => .{ .sync_level = .write, .transaction = .{ .resolve = .{ .completion_owner = owner, .source_purpose = decision.record.source_purpose, .source_scope = decision.record.source_scope, .txn_id = admission.transaction_id, .status = if (decision.record.status == .committed) .committed else .aborted, .commit_version = if (decision.record.status == .committed) decision.record.commit_version else decision.record.finalized_at_ns } } },
+            .resolve => .{ .sync_level = .write, .transaction = .{ .resolve = .{ .completion_owner = owner, .statement_time = decision.record.statement_time, .source_purpose = decision.record.source_purpose, .source_scope = decision.record.source_scope, .txn_id = admission.transaction_id, .status = if (decision.record.status == .committed) .committed else .aborted, .commit_version = if (decision.record.status == .committed) decision.record.commit_version else decision.record.finalized_at_ns } } },
             .publish => |bytes| blk: {
                 const manifest = try decision.committedManifest();
                 parsed = try completion.parse(a, bytes);
@@ -208,16 +214,21 @@ pub const Port = struct {
         try self.acknowledgeParticipants(a, owner, fence, locator.table_name, transaction_id, &.{locator_bytes}, scope.context(), scope.deadline_ns);
     }
 
-    pub fn acknowledgeRetiredFollower(self: Port, a: A, owner: completion.RoutedOwner, fence: metadata.CatalogRouteFence, coordinator_locator: []const u8, txn_id: types.TxnId, follower: []const u8, original: operation.RequestContext) !void {
+    /// A displaced source can release retained members through the current
+    /// route. The stored admission and its coordinator digest still include
+    /// the topology epoch at BEGIN. Only the routing check may use the new one.
+    pub fn acknowledgeSourceMember(self: Port, a: A, owner: completion.RoutedOwner, fence: metadata.CatalogRouteFence, coordinator_locator: []const u8, txn_id: types.TxnId, follower: ?[]const u8, original: operation.RequestContext) !void {
         const coordinator = local.api_local_transaction_contract.parseParticipantRef(coordinator_locator) orelse return error.InvalidParticipant;
-        if (std.mem.eql(u8, coordinator_locator, follower)) return error.InvalidParticipant;
-        try validateParticipantFence(owner, coordinator.group_id, fence);
+        if (follower) |locator| if (std.mem.eql(u8, coordinator_locator, locator)) return error.InvalidParticipant;
+        var routed = owner;
+        routed.topology_epoch = fence.topology_epoch;
+        try validateParticipantFence(routed, coordinator.group_id, fence);
         var scope = try @import("history_publication_operations.zig").Scope.init(fence, original);
-        try self.acknowledgeParticipants(a, owner, fence, coordinator.table_name, txn_id, &.{follower}, scope.context(), scope.deadline_ns);
+        try self.acknowledgeParticipants(a, owner, fence, coordinator.table_name, txn_id, &.{follower orelse coordinator_locator}, scope.context(), scope.deadline_ns);
     }
 
     fn acknowledgeParticipants(self: Port, a: A, owner: completion.RoutedOwner, fence: metadata.CatalogRouteFence, table: []const u8, txn_id: types.TxnId, participants: []const []const u8, context: operation.RequestContext, deadline_ns: u64) !void {
-        return self.writeRequest(a, fence, owner, table, .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .txn_id = txn_id, .participants = participants } } }, context, deadline_ns);
+        return self.writeRequest(a, fence, owner, table, .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .completion_owner = if (fence.statement_timeline != null) owner else null, .txn_id = txn_id, .participants = participants } } }, context, deadline_ns);
     }
 
     /// The caller has qualified all original physical participants and
@@ -330,10 +341,18 @@ pub const HttpWriter = struct {
         try context.ensureActive();
         var response = try client.fetchGroupBatchWithForwarding(self.base_uri, group, table_path, encoded, timeout, forwarding, &cancellation, fence);
         defer response.deinit(a);
-        const Counts = struct { inserted: u64, deleted: u64, transformed: u64 };
-        var counts = std.json.parseFromSlice(Counts, a, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.RaftBatchWriteOutcomeUnknown;
+        const Counts = struct {
+            inserted: u64,
+            deleted: u64,
+            transformed: u64,
+            decision_receipt: ?metadata.CatalogRouteFence.DecisionReceipt = null,
+        };
+        var counts = record_reader.parseFromSlice(Counts, a, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.RaftBatchWriteOutcomeUnknown;
         defer counts.deinit();
         if (counts.value.inserted != request.writes.len or counts.value.deleted != request.deletes.len or counts.value.transformed != request.transforms.len) return error.RaftBatchWriteOutcomeUnknown;
+        if (authority.catalog.admission_decision) |out| if (counts.value.decision_receipt) |receipt| {
+            out.* = receipt;
+        };
         return {};
     }
     const LimitedExecutor = struct {

@@ -480,3 +480,95 @@ test "SQL owner minter selection leaves ordinary sessions unconfigured and fence
     try std.testing.expect(std.meta.eql(descriptor, decoded.value.tables[0].sql_persistence.?));
     try std.testing.expect((try lifetimes.ownerMinterForRelation(&server, context, decoded.value.tables[0].sql_persistence)) != null);
 }
+
+test "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction" {
+    const http = @import("../../http_server.zig");
+    const calls = @import("../../../system_catalog/server_call.zig");
+    const reads = local.api_table_read_source;
+    const Fixture = struct {
+        first: ?lifetimes.Descriptor = null,
+        activated: usize = 0,
+        captured: usize = 0,
+        closed: usize = 0,
+
+        fn resolve(raw: *anyopaque, a: std.mem.Allocator, context: local.api_operation.RequestContext, call: calls.Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(call == .sql_snapshot_cohort);
+            try std.testing.expect(context.sql_relation_owner.?.eql(call.sql_snapshot_cohort.owner.?));
+            var unlogged = descriptor;
+            unlogged.kind = .unlogged;
+            unlogged.owner = null;
+            const cohort: calls.SqlSnapshotCohort = .{ .revision = 1, .tables = &.{
+                .{ .id = 1, .table = "first", .schema_version = 1, .external = false, .sql_persistence = self.first },
+                .{ .id = 2, .table = "unlogged", .schema_version = 1, .external = false, .sql_persistence = unlogged },
+                .{ .id = 3, .table = "ordinary", .schema_version = 1, .external = false },
+            } };
+            return std.json.Stringify.valueAlloc(a, cohort, .{});
+        }
+        fn check(self: *@This(), table: []const u8, minter: ?authority.Minter) !void {
+            if (self.first != null and std.mem.eql(u8, table, "first")) {
+                try std.testing.expect(minter != null);
+                try std.testing.expect(minter.?.owner.eql(self.first.?.owner.?));
+            } else {
+                try std.testing.expect(minter == null);
+            }
+        }
+        fn activate(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, context: local.api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check(table, context.sql_relation_owner_minter);
+            self.activated += 1;
+        }
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, targets: []const reads.RelationalSnapshotTarget, _: @import("../../../raft/read_gate.zig").ReadConsistency, _: ?@import("antfly_cancellation").CancellationToken, _: ?u64) !reads.RelationalStatementSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(3, targets.len);
+            for (targets) |target| try self.check(target.table, target.relation_owner_minter);
+            self.captured += 1;
+            return .{ .ptr = self, .vtable = &.{ .open = undefined, .close = close } };
+        }
+        fn close(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.closed += 1;
+        }
+    };
+
+    var fixture: Fixture = .{};
+    var server = http.ApiHttpServer.init(
+        std.testing.allocator,
+        .{ .auth_enabled = true },
+        .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.resolve } },
+        .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .open_relational_snapshot_cohort = Fixture.capture } },
+        .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .activate_range_tracking = Fixture.activate } },
+    );
+    defer server.deinit();
+    var permissions = [_]@import("../../../usermgr/mod.zig").Permission{.{ .resource = @constCast("*"), .resource_type = .table, .type = .read }};
+    var identity: ?http.AuthenticatedIdentity = .{ .username = @constCast("reader"), .permissions = &permissions };
+    var reader = owner;
+    std.crypto.hash.Blake3.hash("reader", &reader.principal_digest, .{});
+    var adapter: @import("../execution/execution.zig").Adapter = .{ .server = &server, .identity = &identity, .context = .{ .sql_relation_owner = reader } };
+
+    // Ordinary and UNLOGGED reads need no TEMP credentials, even on an
+    // authenticated connection that owns a namespace.
+    (try adapter.captureDatabaseSnapshot(false)).release();
+    server.txn_sessions.snapshot_retirement.drain();
+    try std.testing.expectEqual(3, fixture.activated);
+    try std.testing.expectEqual(1, fixture.closed);
+
+    // TEMP fails before any write or snapshot callback unless the owner
+    // and the preparation authority both match.
+    fixture.first = descriptor;
+    fixture.first.?.owner = reader;
+    try std.testing.expectError(error.SqlPreparationAuthorityNotConfigured, adapter.captureDatabaseSnapshot(false));
+    server.cfg.sql_preparation_secret = "dedicated-test-authority";
+    server.cfg.sql_preparation_issuer = "issuer";
+    adapter.context.sql_relation_owner.?.connection_generation += 1;
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, adapter.captureDatabaseSnapshot(false));
+    try std.testing.expectEqual(3, fixture.activated);
+    try std.testing.expectEqual(1, fixture.captured);
+    adapter.context.sql_relation_owner = reader;
+    adapter.context.sql_relation_owner_minter = try lifetimes.ownerMinter(&server, adapter.context);
+    (try adapter.captureDatabaseSnapshot(false)).release();
+    server.txn_sessions.snapshot_retirement.drain();
+    try std.testing.expectEqual(6, fixture.activated);
+    try std.testing.expectEqual(2, fixture.captured);
+    try std.testing.expectEqual(2, fixture.closed);
+}

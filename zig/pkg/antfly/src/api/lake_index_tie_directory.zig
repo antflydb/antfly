@@ -103,10 +103,6 @@ pub fn apply(a: A, store: tree.Store, root: ?tree.Ref, rows: []const tree.Mutati
         };
         try changes.append(ca, .{ .key = entry.key_ptr.*, .value = value });
     }
-    std.mem.sort(tree.Mutation, changes.items, {}, struct {
-        fn less(_: void, x: tree.Mutation, y: tree.Mutation) bool {
-            return std.mem.order(u8, x.key, y.key) == .lt;
-        }
-    }.less);
+    tree.Mutation.sortByKey(changes.items);
     return tree.apply(a, store, root, changes.items);
 }

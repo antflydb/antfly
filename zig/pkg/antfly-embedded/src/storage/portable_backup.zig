@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const platform_time = @import("antfly_platform").time;
@@ -131,7 +133,7 @@ fn sourceGenerationAdmissionSummaryTxnAlloc(alloc: Allocator, read: *DocStore.Tx
             .source_scope_digest = digest,
         });
     }
-    std.mem.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
+    stable_sort.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
         fn less(_: void, lhs: SourceGenerationAdmissionSummaryEntry, rhs: SourceGenerationAdmissionSummaryEntry) bool {
             const order = std.mem.order(u8, lhs.child_table_name, rhs.child_table_name);
             return order == .lt or (order == .eq and std.mem.order(u8, lhs.constraint_name, rhs.constraint_name) == .lt);
@@ -238,7 +240,7 @@ pub fn sourceGenerationAdmissionProofPageAlloc(alloc: Allocator, read: *DocStore
             .value = canonical_value,
         });
     }
-    std.mem.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
+    stable_sort.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
         fn less(_: void, lhs: SourceGenerationAdmissionSummaryEntry, rhs: SourceGenerationAdmissionSummaryEntry) bool {
             const order = std.mem.order(u8, lhs.child_table_name, rhs.child_table_name);
             return order == .lt or (order == .eq and std.mem.order(u8, lhs.constraint_name, rhs.constraint_name) == .lt);
@@ -742,7 +744,7 @@ fn exportPortableFrom(
         .sha256 = object.sha256,
         .size_bytes = object.size_bytes,
     });
-    std.mem.sort(PortableBlob, unique_blobs.items, {}, struct {
+    stable_sort.sort(PortableBlob, unique_blobs.items, {}, struct {
         fn lessThan(_: void, lhs: PortableBlob, rhs: PortableBlob) bool {
             return std.mem.order(u8, &lhs.sha256, &rhs.sha256) == .lt;
         }
@@ -1246,7 +1248,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
             const catalog = try table_catalog.Catalog.decode(try scan.get(table_catalog.key));
             if (raw.len > policy_bundle.max_bytes or catalog.row_policy_phase != .active) return error.BackupIntegrityFailure;
             const policies = @import("../system_catalog/policies.zig");
-            var parsed = try std.json.parseFromSlice(policies.InstallSnapshot, alloc, raw, .{});
+            var parsed = try record_reader.parseFromSlice(policies.InstallSnapshot, alloc, raw, .{});
             defer parsed.deinit();
             try parsed.value.validateShape();
             if (parsed.value.table_id != proof.namespace.table_id or
@@ -2307,7 +2309,7 @@ fn portableBaseVectorAlloc(alloc: Allocator, key: []const u8, value: []const u8)
     } else |_| {}
     // Old portable imports can leave JSON embeddings. Normalize only this
     // legacy representation; current binary records retain all header bytes.
-    var parsed = try std.json.parseFromSlice(struct { dims: u32, vector: []f32 }, alloc, value, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { dims: u32, vector: []f32 }, alloc, value, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.dims != parsed.value.vector.len) return error.InvalidBackupRequest;
     const raw = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, parsed.value.vector);
@@ -2359,7 +2361,7 @@ fn collectEmbedding(
             dims: u32,
             vector: []f32,
         };
-        const json_parsed = std.json.parseFromSlice(EmbPayload, alloc, value, .{
+        const json_parsed = record_reader.parseFromSlice(EmbPayload, alloc, value, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -2623,6 +2625,13 @@ fn PortableArchiveReader(comptime RawReader: type) type {
 
         pub fn readHeader(self: *Self) !backup_codec.FileHeader {
             return self.header;
+        }
+
+        // AFB2 readBlock already parsed and validated the complete inventory.
+        // A reset retains it only for an authenticated, pinned file view.
+        fn manifestReaderVersion(self: *const Self) !u32 {
+            const manifest = self.manifest orelse return error.InvalidBackupManifest;
+            return manifest.value.compatibility.min_afb_reader;
         }
 
         /// Rewinds the logical archive without retaining decoded rows. AFB2
@@ -2976,7 +2985,7 @@ pub fn restoredAudienceArchiveScope(alloc: Allocator, store: *DocStore, scope: [
         else => return err,
     };
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(CohortImportCheckpoint, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(CohortImportCheckpoint, alloc, bytes, .{});
     defer parsed.deinit();
     if (!std.mem.eql(u8, &parsed.value.scope, &scope)) return null;
     if (parsed.value.phase != .done) return error.InvalidRestoreSourceCheckpoint;
@@ -3139,7 +3148,7 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
         else => return err,
     };
     const proof_digest = try proof.digest();
-    var state: CohortImportCheckpoint = if (raw_state) |bytes| (try std.json.parseFromSlice(CohortImportCheckpoint, owned, bytes, .{})).value else .{ .scope = scope, .proof_digest = proof_digest };
+    var state: CohortImportCheckpoint = if (raw_state) |bytes| (try record_reader.parseFromSlice(CohortImportCheckpoint, owned, bytes, .{})).value else .{ .scope = scope, .proof_digest = proof_digest };
     if (!std.mem.eql(u8, &state.scope, &scope) or !std.mem.eql(u8, &state.proof_digest, &proof_digest)) return error.RestoreStagingScopeChanged;
     if (state.phase == .done) return true;
     var archive = try loadCohortArchive(alloc, store, proof, state);
@@ -3214,14 +3223,16 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
         var reader = try PortableArchiveReader(backup_codec.FileReader).init(raw);
         defer reader.deinit(alloc);
         if (reader.header.format_version != 2) return error.UnsupportedBackupFormat;
-        const block = try reader.readBlock(alloc);
-        defer alloc.free(block.payload);
+        {
+            const block = try reader.readBlock(alloc);
+            defer alloc.free(block.payload);
+            state.min_afb_reader = try reader.manifestReaderVersion();
+            if (proof != .source_copy and state.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
+                state.audience_archive_scope = audienceArchiveScope(block.payload);
+        }
         try reader.ensureIndex(alloc);
         var locators: std.ArrayListUnmanaged(KVPair) = .empty;
         const manifest = reader.manifest.?.value;
-        state.min_afb_reader = manifest.compatibility.min_afb_reader;
-        if (proof != .source_copy and state.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
-            state.audience_archive_scope = audienceArchiveScope(block.payload);
         for (manifest.objects, 0..) |object, ordinal| {
             try cancellation.check();
             const index = backup_bundle.blobIndex(manifest.blobs, object.sha256) orelse return error.InvalidBackupManifest;
@@ -3242,12 +3253,12 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
     }
     if (state.ordinal >= state.object_count or state.footer_offset >= size) return error.InvalidRestoreSourceCheckpoint;
     const locator = try store.get(owned, try cohortObjectKey(owned, state.ordinal));
-    const object = (try std.json.parseFromSlice(CohortObject, owned, locator, .{})).value;
+    const object = (try record_reader.parseFromSlice(CohortObject, owned, locator, .{})).value;
     const cache_bytes = store.get(owned, cohort_import_cache_key) catch |err| switch (err) {
         error.NotFound => null,
         else => return err,
     };
-    const cached = if (cache_bytes) |bytes| (try std.json.parseFromSlice(CohortCachedBlock, owned, bytes, .{})).value else null;
+    const cached = if (cache_bytes) |bytes| (try record_reader.parseFromSlice(CohortCachedBlock, owned, bytes, .{})).value else null;
     const import_artifacts = (proof == .cohort or proof == .repository_snapshot) and isCohortArtifactBlock(object.kind);
     const use_cache = (object.kind == .document_batch or import_artifacts) and cached != null and cached.?.ordinal == state.ordinal;
     const block: backup_codec.Block = .{ .block_type = object.kind, .payload = if (use_cache)
@@ -3650,8 +3661,8 @@ pub fn visitVerifiedEncryptedPortableDocuments(
     var reader = try PortableArchiveReader(backup_codec.FileReader).init(&raw);
     defer reader.deinit(alloc);
     if (reader.header.format_version != backup_codec.format_version) return error.UnsupportedBackupFormat;
-    const manifest_block = try reader.readBlock(alloc);
-    defer {
+    {
+        const manifest_block = try reader.readBlock(alloc);
         std.crypto.secureZero(u8, @constCast(manifest_block.payload));
         alloc.free(manifest_block.payload);
     }
@@ -3837,6 +3848,10 @@ const InspectionReader = struct {
         return self.inner.readHeader();
     }
 
+    fn manifestReaderVersion(self: *const @This()) !u32 {
+        return self.inner.manifestReaderVersion();
+    }
+
     fn readBlock(self: *@This(), alloc: Allocator) !backup_codec.Block {
         try self.options.cancellation.check();
         const remaining_bytes = std.math.cast(usize, self.options.max_logical_bytes -| self.logical_bytes) orelse std.math.maxInt(usize);
@@ -3937,10 +3952,15 @@ const ImportedDenseTargets = struct {
         for (self.catalog.targetsFor(name, dims)) |i| self.counts[i] += 1;
     }
 
-    fn persist(self: *@This(), store: *DocStore) !void {
-        if (self.counts.len == 0) return;
+    fn persist(self: *@This(), store: *DocStore, range_documents: ?u64) !void {
+        if (self.counts.len == 0 and range_documents == null) return;
         var batch = try store.beginWriteBatch();
         errdefer batch.abort();
+        if (range_documents) |count| {
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, count, .little);
+            try batch.put(&internal_keys.range_document_count_key, &encoded);
+        }
         for (self.catalog.targets.items, self.counts) |target, total| {
             const key = try dense_counters.denseArtifactTargetCounterKeyAlloc(self.alloc, target.index_name);
             defer self.alloc.free(key);
@@ -4011,7 +4031,10 @@ pub fn prepareDatabaseImport(alloc: Allocator, store: *DocStore, image: ImportIm
     };
     // The next append must itself be able to persist its successor.
     if (last.generation >= std.math.maxInt(u64) - 1) return error.InvalidBackupRequest;
-    try targets.persist(store);
+    // Embedded images restore a whole table. Rebuild its local replay counter
+    // from validated physical rows before producer recovery can audit it.
+    // A portable shard's namespace can span multiple owned ranges.
+    try targets.persist(store, if (image == .embedded) last.live_documents else null);
     return .{ .next_sequence = last.generation + 1, .canonical_complete = last.canonical_complete };
 }
 
@@ -4167,25 +4190,24 @@ pub fn importPortableWithOptions(alloc: Allocator, store: *DocStore, data: []con
     if (opts.cohort != null and opts.source_copy != null) return error.InvalidBackupRequest;
     if (opts.detach_uncoordinated_cohort and (!opts.unpublished_staging or opts.cohort != null or opts.source_copy != null)) return error.InvalidBackupRequest;
     try opts.cancellation.check();
-    if (opts.unpublished_staging) {
+    // Each pass owns its parsed manifest and footer index. Release both
+    // before starting another pass or reconciling the restored identities.
+    if (!opts.unpublished_staging) {
+        var validation_raw = backup_codec.SliceReader.init(data);
+        var validation_reader = try PortableArchiveReader(backup_codec.SliceReader).initWithBase(&validation_raw, opts.bundle_base);
+        defer validation_reader.deinit(alloc);
+        try validatePortableImportReader(alloc, &validation_reader, opts);
+    }
+    const imported_identity = primary: {
         var raw = backup_codec.SliceReader.init(data);
         var reader = try PortableArchiveReader(backup_codec.SliceReader).initWithBase(&raw, opts.bundle_base);
         defer reader.deinit(alloc);
-        const imported_identity = try validateAndImportPortableStagingReader(alloc, store, &reader, opts);
-        return try finishPortableIdentityImport(alloc, store, opts, imported_identity);
-    }
-    var validation_raw = backup_codec.SliceReader.init(data);
-    var validation_reader = try PortableArchiveReader(backup_codec.SliceReader).initWithBase(&validation_raw, opts.bundle_base);
-    defer validation_reader.deinit(alloc);
-    try validatePortableImportReader(alloc, &validation_reader, opts);
-
-    var raw = backup_codec.SliceReader.init(data);
-    var reader = try PortableArchiveReader(backup_codec.SliceReader).initWithBase(&raw, opts.bundle_base);
-    defer reader.deinit(alloc);
-    const imported_identity = try importPortablePrimaryBlocks(alloc, store, &reader, opts);
+        if (opts.unpublished_staging) break :primary try validateAndImportPortableStagingReader(alloc, store, &reader, opts);
+        break :primary try importPortablePrimaryBlocks(alloc, store, &reader, opts);
+    };
 
     try finishPortableIdentityImport(alloc, store, opts, imported_identity);
-    if (opts.import_derived_indexes) {
+    if (!opts.unpublished_staging and opts.import_derived_indexes) {
         var derived_raw = backup_codec.SliceReader.init(data);
         var derived_reader = try PortableArchiveReader(backup_codec.SliceReader).initWithBase(&derived_raw, opts.bundle_base);
         defer derived_reader.deinit(alloc);
@@ -4226,17 +4248,21 @@ pub fn importPortableFileWithOptions(
         return;
     }
 
-    var validation_raw = backup_codec.FileReader.init(io, file, file_size);
-    var validation_reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(&validation_raw, opts.bundle_base);
-    defer validation_reader.deinit(alloc);
-    try validatePortableImportReader(alloc, &validation_reader, opts);
-    const validated_fingerprint = try validation_reader.verifiedFingerprint();
-
-    var raw = backup_codec.FileReader.init(io, file, file_size);
-    var reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(&raw, opts.bundle_base);
-    defer reader.deinit(alloc);
-    const imported_identity = try importPortablePrimaryBlocks(alloc, store, &reader, opts);
-    try reader.verifyFingerprint(validated_fingerprint);
+    const validated_fingerprint = validation: {
+        var raw = backup_codec.FileReader.init(io, file, file_size);
+        var reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(&raw, opts.bundle_base);
+        defer reader.deinit(alloc);
+        try validatePortableImportReader(alloc, &reader, opts);
+        break :validation try reader.verifiedFingerprint();
+    };
+    const imported_identity = primary: {
+        var raw = backup_codec.FileReader.init(io, file, file_size);
+        var reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(&raw, opts.bundle_base);
+        defer reader.deinit(alloc);
+        const imported = try importPortablePrimaryBlocks(alloc, store, &reader, opts);
+        try reader.verifyFingerprint(validated_fingerprint);
+        break :primary imported;
+    };
     try finishPortableIdentityImport(alloc, store, opts, imported_identity);
     if (opts.import_derived_indexes) {
         var derived_raw = backup_codec.FileReader.init(io, file, file_size);
@@ -4256,9 +4282,11 @@ pub fn importUnpublishedPortableReader(alloc: Allocator, store: *DocStore, raw: 
     if (!opts.unpublished_staging or (opts.cohort != null and opts.source_copy != null) or
         (opts.detach_uncoordinated_cohort and (opts.cohort != null or opts.source_copy != null))) return error.InvalidBackupRequest;
     try opts.cancellation.check();
-    var reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(raw, opts.bundle_base);
-    defer reader.deinit(alloc);
-    const imported_identity = try validateAndImportPortableStagingReader(alloc, store, &reader, opts);
+    const imported_identity = primary: {
+        var reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(raw, opts.bundle_base);
+        defer reader.deinit(alloc);
+        break :primary try validateAndImportPortableStagingReader(alloc, store, &reader, opts);
+    };
     try finishPortableIdentityImport(alloc, store, opts, imported_identity);
 }
 
@@ -4323,12 +4351,7 @@ fn validateAndImportPortableStagingAfterHeader(
         if (block_index == 0 and block.block_type != .bundle_manifest) return error.InvalidBackupManifest;
         if (block.block_type == .bundle_manifest) {
             if (saw_bundle_manifest or block_index != 0) return error.InvalidBackupManifest;
-            var manifest = try backup_bundle.parseManifest(alloc, block.payload);
-            defer manifest.deinit();
-            if (manifest.value.representation != .portable) return error.BackupArtifactFormatMismatch;
-            archive.min_afb_reader = manifest.value.compatibility.min_afb_reader;
-            if (opts.source_copy == null and archive.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
-                archive.audience_archive_scope = audienceArchiveScope(block.payload);
+            try archive.observeBundleManifest(alloc, reader, block.payload);
             saw_bundle_manifest = true;
         }
         if (!probe.metadata_primed and block.block_type == .metadata_batch and archive.saw_document_block)
@@ -4707,12 +4730,7 @@ fn validatePortableImportReader(alloc: Allocator, reader: anytype, opts: ImportO
             block.block_type != .bundle_manifest) return error.InvalidBackupManifest;
         if (block.block_type == .bundle_manifest) {
             if (saw_bundle_manifest or block_index != 0) return error.InvalidBackupManifest;
-            var manifest = try backup_bundle.parseManifest(alloc, block.payload);
-            defer manifest.deinit();
-            if (manifest.value.representation != .portable) return error.BackupArtifactFormatMismatch;
-            archive.min_afb_reader = manifest.value.compatibility.min_afb_reader;
-            if (opts.source_copy == null and archive.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
-                archive.audience_archive_scope = audienceArchiveScope(block.payload);
+            try archive.observeBundleManifest(alloc, reader, block.payload);
             saw_bundle_manifest = true;
         }
         if (!probe.metadata_primed and header.format_version == backup_codec.format_version and
@@ -4758,18 +4776,18 @@ fn primeReleasedPortableMetadata(
 ) !PortableMetadataProbe {
     if (archive.format_version != backup_codec.format_version) return .{};
     if (!reader.hasRemaining()) return error.InvalidBackupManifest;
-    const first = try reader.readBlock(alloc);
-    var first_owned = true;
-    defer if (first_owned) alloc.free(first.payload);
-    if (first.block_type != .bundle_manifest) return error.InvalidBackupManifest;
-    var manifest = try backup_bundle.parseManifest(alloc, first.payload);
-    defer manifest.deinit();
-    if (manifest.value.representation != .portable) return error.BackupArtifactFormatMismatch;
-    if (manifest.value.compatibility.min_afb_reader != backup_bundle.base_afb_reader_version) {
-        // Current archives continue their authenticated pass with this block.
-        // Reset is only legal after the footer has completed the pass.
-        first_owned = false;
-        return .{ .first = first };
+    {
+        const first = try reader.readBlock(alloc);
+        errdefer alloc.free(first.payload);
+        if (first.block_type != .bundle_manifest) return error.InvalidBackupManifest;
+        if (try reader.manifestReaderVersion() != backup_bundle.base_afb_reader_version) {
+            // Current archives continue their authenticated pass with this block.
+            // Reset is only legal after the footer has completed the pass.
+            return .{ .first = first };
+        }
+        // The reader owns the decoded inventory. Release the wire block
+        // before streaming the released archive's metadata.
+        alloc.free(first.payload);
     }
     while (reader.hasRemaining()) {
         try opts.cancellation.check();
@@ -4907,6 +4925,18 @@ const PortableArchiveValidation = struct {
             self.view.release();
         }
     };
+
+    fn observeBundleManifest(self: *PortableArchiveValidation, alloc: Allocator, reader: anytype, payload: []const u8) !void {
+        self.min_afb_reader = if (self.format_version == backup_codec.legacy_format_version) legacy: {
+            // AFB1 hands raw typed blocks directly to the validator.
+            var manifest = try backup_bundle.parseManifest(alloc, payload);
+            defer manifest.deinit();
+            if (manifest.value.representation != .portable) return error.BackupArtifactFormatMismatch;
+            break :legacy manifest.value.compatibility.min_afb_reader;
+        } else try reader.manifestReaderVersion();
+        if (self.source_copy == null and self.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
+            self.audience_archive_scope = audienceArchiveScope(payload);
+    }
 
     fn checkPublicConstraints(self: *PortableArchiveValidation, requires_cohort: bool) !void {
         if (!requires_cohort or self.saw_cohort or self.saw_source_copy) return;
@@ -6589,7 +6619,7 @@ fn validateMetadataEntries(
             const suffix = entry.key[jobs.work_prefix.len..];
             if (suffix.len != 64) return error.InvalidMetadataBatch;
             for (suffix) |c| if (!std.ascii.isHex(c)) return error.InvalidMetadataBatch;
-            const work = try std.json.parseFromSlice(jobs.Work, alloc, entry.value, .{});
+            const work = try record_reader.parseFromSlice(jobs.Work, alloc, entry.value, .{});
             defer work.deinit();
             var work_arena = std.heap.ArenaAllocator.init(alloc);
             defer work_arena.deinit();
@@ -6742,7 +6772,7 @@ fn validateExtractionInventory(alloc: Allocator, prefix: []const u8, name: []con
         defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const key = try std.json.innerParse([]const u8, scratch.allocator(), &keys, opts);
         const expected = if (descriptors != null)
-            (try std.json.innerParse(resources.DocumentExtractionUnitDescriptor, scratch.allocator(), &details, opts)).key
+            (try record_reader.innerParse(resources.DocumentExtractionUnitDescriptor, scratch.allocator(), &details, opts)).key
         else
             key;
         try State.checkUnitKey(unit_prefix, key, expected);
@@ -7843,6 +7873,57 @@ test "portable accepted-generation proof page reads only canonical sealed decode
     var read = try store.beginReadTxn();
     defer read.abort();
     try std.testing.expectError(error.RestoreSourceProofMissing, sourceGenerationAdmissionProofPageAlloc(alloc, &read, namespace));
+}
+
+test "complete embedded database image restores validated range count without dense targets" {
+    const cardinality = @import("db/range_cardinality.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(alloc, &tmp);
+    defer store.close();
+
+    const live = try internal_keys.documentKeyAlloc(alloc, "a");
+    defer alloc.free(live);
+    const stale = try internal_keys.documentKeyAlloc(alloc, "b");
+    defer alloc.free(stale);
+    const chunk = try internal_keys.chunkArtifactKeyAlloc(alloc, "a", "chunks", 1);
+    defer alloc.free(chunk);
+    try store.put(live, "{}");
+    try store.put(stale, "{}");
+    try store.put(chunk, "derived");
+
+    var initial = std.ArrayListUnmanaged(KVPair).empty;
+    defer freeAllocatedKVPairs(alloc, &initial);
+    try doc_identity.appendBatchIdentityMetadataAlloc(alloc, &store, 7, 9, 10, &initial, &.{ "a", "b" }, &.{}, null);
+    try store.putBatch(initial.items, &.{});
+    var tombstone = std.ArrayListUnmanaged(KVPair).empty;
+    defer freeAllocatedKVPairs(alloc, &tombstone);
+    var deletes = std.ArrayListUnmanaged([]u8).empty;
+    defer doc_identity.freeIdentityDeleteKeys(alloc, &deletes);
+    try doc_identity.appendBatchIdentityMetadataAlloc(alloc, &store, 7, 9, 11, &tombstone, &.{}, &.{"b"}, &deletes);
+    try store.putBatch(tombstone.items, deletes.items);
+
+    // A tombstoned primary still present in the image must fail validation
+    // before any range-local count is installed.
+    try std.testing.expectError(error.InvalidDocIdentity, finishDatabaseImport(alloc, &store, .embedded));
+    try std.testing.expectEqual(@as(?u64, null), try cardinality.load(alloc, &store));
+    try store.delete(stale);
+    try finishDatabaseImport(alloc, &store, .{ .portable = null });
+    try std.testing.expectEqual(@as(?u64, null), try cardinality.load(alloc, &store));
+    try finishDatabaseImport(alloc, &store, .embedded);
+    try std.testing.expectEqual(@as(?u64, 1), try cardinality.load(alloc, &store));
+    try std.testing.expect(!isPortableStoreKey(&internal_keys.range_document_count_key));
+}
+
+test "complete embedded database image restores an explicit zero range count" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(alloc, &tmp);
+    defer store.close();
+    try finishDatabaseImport(alloc, &store, .embedded);
+    try std.testing.expectEqual(@as(?u64, 0), try @import("db/range_cardinality.zig").load(alloc, &store));
 }
 
 test "complete database image rejects a public document schema without runtime schema" {
@@ -10182,7 +10263,8 @@ test "encrypted portable AFB2 chunks share one logical object allocation" {
     var buf: [8192]u8 = undefined;
     var writer = file.writer(io, &buf);
     var input: std.Io.Reader = .fixed(bytes);
-    try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+    var issued = try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+    defer issued.deinit();
     try writer.end();
     var opened = try codec.IndexedFile.init(a, io, file, ring.provider(), (try file.stat(io)).size, bytes.len);
     defer opened.deinit();
@@ -10237,7 +10319,8 @@ test "encrypted positional portable restore reads released AFB1 and AFB2 generat
         var buf: [8192]u8 = undefined;
         var writer = file.writer(io, &buf);
         var input: std.Io.Reader = .fixed(fixture.afb);
-        try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+        var issued = try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+        defer issued.deinit();
         try writer.end();
 
         var dst = std.testing.tmpDir(.{});
@@ -10246,6 +10329,7 @@ test "encrypted positional portable restore reads released AFB1 and AFB2 generat
         defer store.close();
         var opened = try codec.IndexedFile.init(a, io, file, ring.provider(), 64 * 1024, fixture.afb.len);
         defer opened.deinit();
+        try std.testing.expect(issued.value.eql(opened.dependency()));
         const Visitor = struct {
             fn visit(count: *usize, kind: backup_codec.BlockType, _: []const u8) !void {
                 if (kind == .document_batch) count.* += 1;
@@ -10333,6 +10417,126 @@ test "metadata-first inspection skips a full pass within its replay budget" {
         _ = try inspectPortableReader(a, &reader, .{ .metadata_first = true }, &visitor, Visitor.visit);
         try std.testing.expectEqual(@as(usize, 2), visitor.count);
         try std.testing.expectEqual(expected_passes, source.starts);
+    }
+}
+
+test "portable document cursor bounds inspection and import across many AFB2 objects" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const fixture = arena.allocator();
+
+    // One tiny document per physical blob stresses the inventory without
+    // requiring hundreds of MiB to trigger the exporter's normal flushes.
+    const Part = struct {
+        payload: []const u8,
+        digest: [32]u8,
+
+        fn lessThan(_: void, left: @This(), right: @This()) bool {
+            return std.mem.order(u8, &left.digest, &right.digest) == .lt;
+        }
+    };
+    const parts = try fixture.alloc(Part, 192);
+    for (parts, 0..) |*part, i| {
+        const key = try std.fmt.allocPrint(fixture, "doc-{d}", .{i});
+        part.payload = try backup_codec.encodeDocumentBatch(fixture, &.{.{ .key = key, .value = "{}", .value_flags = 0, .timestamp_ns = 0 }});
+        std.crypto.hash.sha2.Sha256.hash(part.payload, &part.digest, .{});
+    }
+    std.mem.sort(Part, parts, {}, Part.lessThan);
+    const objects = try fixture.alloc(backup_bundle.ObjectDescriptor, parts.len);
+    const blobs = try fixture.alloc(backup_bundle.BlobDescriptor, parts.len);
+    for (parts, 0..) |part, i| {
+        const hex = try fixture.dupe(u8, &std.fmt.bytesToHex(part.digest, .lower));
+        objects[i] = .{
+            .logical_path = try std.fmt.allocPrint(fixture, "portable/{d:0>8}.block", .{i}),
+            .role = "document_batch",
+            .size_bytes = part.payload.len,
+            .sha256 = hex,
+        };
+        blobs[i] = .{ .sha256 = hex, .logical_size_bytes = part.payload.len, .stored_size_bytes = part.payload.len };
+    }
+    // The base reader level also requires the released metadata rewind.
+    const manifest = try backup_bundle.encodeManifestAlloc(fixture, .{ .representation = .portable, .objects = objects, .blobs = blobs });
+    var bytes: ArrayList(u8) = .empty;
+    try backup_codec.writeHeader(&bytes, fixture, .{ .format_version = backup_codec.format_version, .flags = 0, .created_at_ns = 0, .backup_id = @splat(0), .table_count = 1, .shard_count = 1 });
+    try backup_codec.writeBlock(&bytes, fixture, .bundle_manifest, manifest);
+    const offsets = try fixture.alloc(backup_bundle.FooterIndexEntry, parts.len);
+    for (parts, 0..) |part, i| {
+        offsets[i] = .{ .sha256 = part.digest, .header_offset = bytes.items.len, .stored_size_bytes = part.payload.len };
+        try backup_codec.writeBlock(&bytes, fixture, .blob_header, try backup_bundle.encodeBlobHeaderAlloc(fixture, .{
+            .ordinal = @intCast(i),
+            .logical_path = try std.fmt.allocPrint(fixture, "blobs/{s}", .{blobs[i].sha256}),
+            .role = "portable_blob",
+            .logical_size_bytes = part.payload.len,
+            .stored_size_bytes = part.payload.len,
+            .sha256 = part.digest,
+        }));
+        try backup_codec.writeBlock(&bytes, fixture, .blob_chunk, try backup_bundle.encodeBlobChunkAlloc(fixture, .{ .ordinal = @intCast(i), .offset = 0, .bytes = part.payload }));
+    }
+    const footer = try backup_bundle.encodeFooterIndexAlloc(fixture, offsets);
+    const trailer = backup_bundle.encodeTrailer(.{ .footer_offset = bytes.items.len, .footer_payload_size = footer.len });
+    try backup_codec.writeBlock(&bytes, fixture, .footer_index, footer);
+    try bytes.appendSlice(fixture, &trailer);
+
+    // Calibrate against one parsed inventory and one wire block on this
+    // platform. No extra decoded copy fits during probing or later passes.
+    var budget = @import("test_allocator.zig").BoundedAllocator.init(a, std.math.maxInt(usize));
+    defer std.debug.assert(budget.deinit() == 0);
+    const work = budget.allocator();
+    {
+        var parsed = try backup_bundle.parseManifest(work, manifest);
+        defer parsed.deinit();
+        try std.testing.expect(budget.live > 16 * 1024);
+        budget.limit = budget.live + manifest.len + 16 * 1024;
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "objects.afb", .data = bytes.items });
+    const file = try tmp.dir.openFile(io, "objects.afb", .{});
+    defer file.close(io);
+    try validatePortableFileWithLimits(work, io, file, .{});
+    try std.testing.expectEqual(@as(usize, 0), budget.live);
+    const codec = @import("encrypted_backup.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "key", fixture);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    const encrypted = try tmp.dir.createFile(io, "objects.afe", .{ .read = true });
+    defer encrypted.close(io);
+    var buffer: [8192]u8 = undefined;
+    var sink = encrypted.writer(io, &buffer);
+    var input: std.Io.Reader = .fixed(bytes.items);
+    var issued = try codec.seal(a, io, ring.provider(), "", &input, &sink.interface);
+    defer issued.deinit();
+    try sink.end();
+
+    const Mode = enum { memory, file, encrypted_staging };
+    for (std.enums.values(Mode)) |mode| {
+        var dst = std.testing.tmpDir(.{});
+        defer dst.cleanup();
+        var store = try openTestStore(a, &dst);
+        defer store.close();
+        switch (mode) {
+            .memory => try importPortable(work, &store, bytes.items),
+            .file => try importPortableFile(work, &store, io, file, bytes.items.len),
+            .encrypted_staging => {
+                // Key, authenticated frame cache and sparse index are scoped
+                // to the open source. Both replay passes share that source.
+                var opened = try codec.IndexedFile.init(a, io, encrypted, ring.provider(), (try encrypted.stat(io)).size, bytes.items.len);
+                defer opened.deinit();
+                try validateEncryptedPortableWithLimits(work, &opened, .{});
+                var raw = backup_codec.FileReader.initEncrypted(&opened);
+                try importUnpublishedPortableReader(work, &store, &raw, .{ .unpublished_staging = true });
+                try opened.checkUnchanged();
+            },
+        }
+        try std.testing.expectEqual(@as(usize, 0), budget.live);
+        for (0..parts.len) |i| {
+            const key = try internal_keys.documentKeyAlloc(fixture, try std.fmt.allocPrint(fixture, "doc-{d}", .{i}));
+            try std.testing.expectEqualStrings("{}", try store.get(fixture, key));
+        }
     }
 }
 

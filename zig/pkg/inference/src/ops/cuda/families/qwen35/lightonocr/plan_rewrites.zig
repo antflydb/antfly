@@ -49,6 +49,15 @@ pub const rules = [_]plan.Rewrite{
         .apply = applyNormQkv,
     },
     .{
+        .name = "attention-linear-bias-residual",
+        .pattern = &.{
+            .{ .op = .unmaskedAttentionTensorCore },
+            .{ .op = .linear, .inputs = &.{.{ .from = 0 }} },
+            .{ .op = .add, .inputs = &.{.{ .from = 1, .operand = 1 }} },
+        },
+        .apply = applyAttentionOutputResidual,
+    },
+    .{
         .name = "linear-bias-residual",
         .pattern = &.{
             .{ .op = .linear },
@@ -80,6 +89,19 @@ fn applyNormQkv(match: *const Match) anyerror!?ops.CT {
     if (norm[4] != dim or linear[6] != 3 * dim) return null;
     const backend = match.backend();
     return family.lightOnVisionNormQkv(&backend, norm[1], .{ norm[2], norm[3], linear[2], linear[3] }, linear[4], dim, norm[5]);
+}
+
+/// `residual + linear(attention(q, k, v))` with a square projection:
+/// `visionAttentionOutputResidual` (the attention rows go to the
+/// projection as BF16 without an F32 copy).
+fn applyAttentionOutputResidual(match: *const Match) anyerror!?ops.CT {
+    const attention = try match.args(.unmaskedAttentionTensorCore, 0);
+    const linear = try match.args(.linear, 1);
+    const sum = try match.args(.add, 2);
+    const hidden: usize = linear[6];
+    if (linear[5] != hidden) return null;
+    const backend = match.backend();
+    return CudaCompute.visionAttentionOutputResidual(&backend, attention[1], attention[2], attention[3], attention[4], attention[5], attention[6], attention[7], linear[2], linear[3], sum[1], linear[4], hidden);
 }
 
 /// `residual + linear(x)` with a square projection:

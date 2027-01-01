@@ -17,6 +17,7 @@
 //! Unchanged closed packs remain byte-identical. Small open tails and packs
 //! touched by source replacement/removal are the only historical payload reads.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const corpus = @import("lake_index_native_text.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -54,7 +55,7 @@ const Input = struct {
     }
     fn copy(self: Input, a: A) !Input {
         const bytes = try std.json.Stringify.valueAlloc(a, Wire{ .ref = self.ref, .admission = self.admission, .sources = &.{}, .original_docs = self.original_docs, .summary = self.summary, .masked = self.masked }, .{});
-        const wire = try std.json.parseFromSliceLeaky(Wire, a, bytes, .{ .allocate = .alloc_always });
+        const wire = try record_reader.parseFromSliceLeaky(Wire, a, bytes, .{ .allocate = .alloc_always });
         return .{ .ref = wire.ref, .staged = self.staged, .admission = wire.admission, .lineage_view = if (self.lineage_view) |view| try view.cloneIntoArena(a) else try corpus.source_spans.compactIntoArena(a, self.sources), .original_docs = wire.original_docs, .summary = wire.summary, .masked = wire.masked };
     }
 };
@@ -559,7 +560,7 @@ fn publishDeltaWithStagingLimit(a: A, out: A, store: *stores.ArtifactStore, curr
             while (try cursor.next()) |entry| {
                 if (entry.key.len != 68 or !std.mem.eql(u8, entry.key[0..32], &prefix)) break;
                 if (std.mem.readInt(u32, entry.key[64..68], .big) != 0) return error.InvalidNativeLakeTextCorpus;
-                const ref = try std.json.parseFromSliceLeaky(Chunk, ca, entry.value, .{ .allocate = .alloc_always });
+                const ref = try record_reader.parseFromSliceLeaky(Chunk, ca, entry.value, .{ .allocate = .alloc_always });
                 try affected.put(a, ref.artifact_id, ref);
             }
         }

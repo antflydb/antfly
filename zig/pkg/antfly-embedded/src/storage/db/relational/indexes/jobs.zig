@@ -18,6 +18,7 @@
 //! and each source row. Live mutations already maintain the selected generation,
 //! so changed/deleted candidates can be skipped without losing coverage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_time = @import("antfly_platform").time;
 const catalog = @import("catalog.zig");
 const plans = @import("plan.zig");
@@ -325,7 +326,7 @@ pub const Page = struct {
                     var size: usize = 0;
                     while (try s.peekNextTokenType() != .array_end) {
                         if (items.items.len >= @import("private_claims.zig").max_claims) return error.LengthMismatch;
-                        const value = try std.json.innerParse(Candidate, a, s, opts);
+                        const value = try record_reader.innerParse(Candidate, a, s, opts);
                         size = std.math.add(usize, size, candidateBytes(value) catch return error.Overflow) catch return error.Overflow;
                         if (size > max_bytes) return error.LengthMismatch;
                         try items.append(a, value);
@@ -337,7 +338,7 @@ pub const Page = struct {
             const Wire = struct { binding: owner_job.Binding, source: @import("private_claims.zig").SourceStream.Scope, expected: ?[]const u8, control: maintenance.Control, next: Progress, candidates: Bounded, failed_source: ?FailedSource, records_examined: usize };
             var limited = options;
             limited.max_value_len = @min(options.max_value_len.?, max_bytes);
-            const wire = try std.json.innerParse(Wire, alloc, source, limited);
+            const wire = try record_reader.innerParse(Wire, alloc, source, limited);
             const result: PrivateCommand = .{ .binding = wire.binding, .source = wire.source, .expected = wire.expected, .control = wire.control, .next = wire.next, .candidates = wire.candidates.items, .failed_source = wire.failed_source, .records_examined = wire.records_examined };
             result.validate() catch return error.UnexpectedToken;
             return result;

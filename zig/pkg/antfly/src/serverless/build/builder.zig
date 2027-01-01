@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const artifacts_mod = @import("../artifacts/mod.zig");
@@ -3393,7 +3394,7 @@ fn normalizeSparseWeightsAlloc(
         };
         initialized = idx + 1;
     }
-    std.mem.sort(NormalizedSparseWeight, out, {}, lessNormalizedSparseWeight);
+    stable_sort.sort(NormalizedSparseWeight, out, {}, lessNormalizedSparseWeight);
     return out;
 }
 
@@ -4267,7 +4268,7 @@ pub fn allocTextSegmentAlloc(alloc: Allocator, docs: []const query_mod.QueryMate
         terms_initialized += 1;
     }
 
-    std.mem.sort(text_segment_mod.TermEntry, term_entries, {}, lessTermEntry);
+    stable_sort.sort(text_segment_mod.TermEntry, term_entries, {}, lessTermEntry);
 
     return .{
         .index_name = try alloc.dupe(u8, spec.name),
@@ -5551,7 +5552,7 @@ test "serverless graph builder admits input scratch identities and output before
 }
 
 fn sortParsedGraphEdges(edges: []ParsedGraphEdge) void {
-    std.mem.sort(ParsedGraphEdge, edges, {}, lessParsedGraphEdge);
+    stable_sort.sort(ParsedGraphEdge, edges, {}, lessParsedGraphEdge);
 }
 
 fn lessParsedGraphEdge(_: void, lhs: ParsedGraphEdge, rhs: ParsedGraphEdge) bool {
@@ -5596,7 +5597,7 @@ fn nodeMapToSegmentAlloc(
         };
         initialized += 1;
     }
-    std.mem.sort(graph_segment_mod.Adjacency, adjacencies, {}, lessGraphAdjacency);
+    stable_sort.sort(graph_segment_mod.Adjacency, adjacencies, {}, lessGraphAdjacency);
     return .{ .neighbor_tables = neighbor_tables, .adjacencies = adjacencies };
 }
 
@@ -5644,7 +5645,7 @@ fn deinitNodeMap(alloc: Allocator, node_map: *std.StringArrayHashMapUnmanaged(No
 }
 
 fn sortGraphEdges(edges: []graph_segment_mod.Edge) void {
-    std.mem.sort(graph_segment_mod.Edge, edges, {}, lessGraphEdge);
+    stable_sort.sort(graph_segment_mod.Edge, edges, {}, lessGraphEdge);
 }
 
 fn lessGraphEdge(_: void, lhs: graph_segment_mod.Edge, rhs: graph_segment_mod.Edge) bool {
@@ -5734,7 +5735,7 @@ pub fn allocSparseSegmentAlloc(
         terms_initialized += 1;
     }
 
-    std.mem.sort(sparse_segment_mod.TermEntry, term_entries, {}, lessSparseTermEntry);
+    stable_sort.sort(sparse_segment_mod.TermEntry, term_entries, {}, lessSparseTermEntry);
     return .{
         .docs = doc_entries,
         .terms = term_entries,

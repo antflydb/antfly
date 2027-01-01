@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { AntflyClient } from "../src/client.js";
+import { AntflyClient, verifyRestoreProgress } from "../src/client.js";
 import { AntflyHTTPError, AntflyResponseError } from "../src/errors.js";
 import type { RestoreJob, RestoreRequest } from "../src/types.js";
 
@@ -10,16 +10,25 @@ const archive = {
   format: "native",
 } as const;
 
-const nativeRequest = {
+const restoreSource = {
   backup_id: archive.backup_id,
   location: archive.location,
   connection: "reader",
+};
+
+const portableRequest = {
+  ...restoreSource,
+  table_manifest_sha256: "0123456789abcdef".repeat(4),
+} satisfies RestoreRequest;
+
+const nativeRequest = {
+  ...restoreSource,
   destination_primary_key_policy_id: "a".repeat(32),
 };
 
-const nativeJob = {
+const restoreJob = {
   job_id: "opaque-id",
-  backup_id: nativeRequest.backup_id,
+  backup_id: archive.backup_id,
   table_name: "default.public.recovered",
   scope: "table",
   attempt_id: 1,
@@ -31,6 +40,16 @@ const nativeJob = {
   created_at_ms: 1,
   updated_at_ms: 2,
   idempotency_key: "recover-nightly",
+} satisfies RestoreJob;
+
+const portableJob = {
+  ...restoreJob,
+  job_id: "9223372036854775807",
+  table_manifest_sha256: portableRequest.table_manifest_sha256,
+} satisfies RestoreJob;
+
+const nativeJob = {
+  ...restoreJob,
   destination_primary_key_policy_id: nativeRequest.destination_primary_key_policy_id,
   manifest_policy_generation: 2,
   manifest_repository_id: "a".repeat(64),
@@ -233,6 +252,139 @@ describe("backup and restore admission", () => {
     request();
   });
 
+  it("pins the independent table manifest to the submitted restore identity", async () => {
+    const { client, request } = fixture(portableJob, 202);
+    const body: RestoreRequest = { ...portableRequest };
+    const pending = client.tables.restore("recovered", body, { idempotencyKey: "recover-nightly" });
+    body.table_manifest_sha256 = "e".repeat(64);
+    await expect(pending).resolves.toEqual(portableJob);
+    const req = request();
+    expect(req.headers.get("Idempotency-Key")).toBe("recover-nightly");
+    expect(await req.json()).toEqual(portableRequest);
+    const observed = fixture(portableJob, 200).client.restoreJobs.get(portableJob.job_id);
+    await expect(observed).resolves.toEqual(portableJob);
+  });
+
+  it.each(["table", "cluster"])("rejects unexpected table pins on %s admission", async (scope) => {
+    const { client, request } = fixture(portableJob, 202);
+    const pending =
+      scope === "table"
+        ? client.tables.restore("docs", restoreSource)
+        : client.restoreJobs.startCluster(restoreSource);
+    await expect(pending).rejects.toThrow(/uncertain.*original idempotency key/);
+    request();
+  });
+
+  it("preserves a portable admission without a display name and snapshots it before polling", async () => {
+    const unnamed = { ...portableJob, table_name: undefined };
+    const initial = await fixture(unnamed, 202).client.tables.restore("docs", portableRequest);
+    const next = { ...unnamed, attempt_id: 2, updated_at_ms: 3, phase: "succeeded" };
+    const pending = fixture(next, 200).client.restoreJobs.getProgress(initial);
+    initial.table_manifest_sha256 = "e".repeat(64);
+    await expect(pending).resolves.toEqual(next);
+    const stripped = { ...next, table_manifest_sha256: undefined };
+    await expect(fixture(stripped, 200).client.restoreJobs.getProgress(unnamed)).rejects.toThrow(
+      /pins changed/
+    );
+  });
+
+  it.each([
+    ["job_id", "123"],
+    ["created_at_ms", 12],
+    ["created_at_ms", Number.MAX_SAFE_INTEGER + 1],
+    ["phase", "watched"],
+    ["scope", "cluster"],
+    ["backup_id", "other"],
+    ["table_name", "other"],
+    ["idempotency_key", "different"],
+    ["destination_primary_key_policy_id", "e".repeat(32)],
+    ["manifest_policy_generation", 4],
+    ["manifest_repository_id", "e".repeat(64)],
+    ["manifest_mldsa_key_sha256", "e".repeat(64)],
+    ["manifest_slhdsa_key_sha256", "e".repeat(64)],
+    ["native_manifest_sha256", "e".repeat(64)],
+    ["table_manifest_sha256", "e".repeat(64)],
+  ] as const)("rejects changed %s on poll and replay", async (field, value) => {
+    for (const source of [nativeJob, portableJob, restoreJob]) {
+      const accepted = { ...source, job_id: "9223372036854775807" };
+      const completed = {
+        ...accepted,
+        phase: "succeeded" as const,
+        attempt_id: 3,
+        updated_at_ms: 5,
+      };
+      verifyRestoreProgress(accepted, completed);
+      const changed = { ...completed, [field]: value };
+      expect(() => verifyRestoreProgress(accepted, changed)).toThrow(AntflyResponseError);
+      await expect(fixture(changed, 200).client.restoreJobs.getProgress(accepted)).rejects.toThrow(
+        AntflyResponseError
+      );
+    }
+  });
+
+  it.each([
+    { native_manifest_sha256: portableRequest.table_manifest_sha256 },
+    { job_id: "01" },
+    { job_id: "0" },
+    { job_id: "18446744073709551615" },
+    { manifest_policy_generation: 1 },
+    { scope: "cluster" },
+    { table_manifest_sha256: "A".repeat(64) },
+  ])("rejects malformed pins in detached observations", async (fields) => {
+    const job = { ...portableJob, ...fields };
+    for (const method of ["get", "cancel"] as const) {
+      await expect(fixture(job, 200).client.restoreJobs[method](job.job_id)).rejects.toThrow(
+        AntflyResponseError
+      );
+    }
+    await expect(fixture({ jobs: [job] }, 200).client.restoreJobs.list()).rejects.toThrow(
+      AntflyResponseError
+    );
+  });
+
+  it.each([
+    null,
+    1,
+    "",
+    "a".repeat(63),
+    "a".repeat(65),
+    "A".repeat(64),
+    "g".repeat(64),
+  ])("rejects invalid table manifest pin %s before submission", async (pin) => {
+    const send = vi.fn();
+    const client = new AntflyClient({ baseUrl: "https://example.test", fetch: send });
+    await expect(
+      client.tables.restore("docs", { ...restoreSource, table_manifest_sha256: pin as string })
+    ).rejects.toThrow(/table manifest/i);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("rejects a table manifest pin paired with a native destination policy", async () => {
+    const send = vi.fn();
+    const client = new AntflyClient({ baseUrl: "https://example.test", fetch: send });
+    await expect(
+      client.tables.restore("docs", { ...nativeRequest, ...portableRequest })
+    ).rejects.toThrow(/cannot be combined/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["table_manifest_sha256", undefined],
+    ["table_manifest_sha256", null],
+    ["table_manifest_sha256", "b".repeat(64)],
+    ["backup_id", "different"],
+    ["idempotency_key", "different"],
+    ["scope", "cluster"],
+    ["native_manifest_sha256", portableRequest.table_manifest_sha256],
+    ["destination_primary_key_policy_id", "b".repeat(32)],
+  ] as const)("rejects uncertain portable restore admission for %s", async (field, value) => {
+    const { client, request } = fixture({ ...portableJob, [field]: value }, 202);
+    await expect(
+      client.tables.restore("recovered", portableRequest, { idempotencyKey: "recover-nightly" })
+    ).rejects.toThrow(/uncertain.*original idempotency key/);
+    request();
+  });
+
   it("sends the destination key policy with the restore idempotency key", async () => {
     const body: RestoreRequest = { ...nativeRequest };
     const options = { idempotencyKey: "recover-nightly" };
@@ -265,6 +417,7 @@ describe("backup and restore admission", () => {
     ["manifest_repository_id", "A".repeat(64)],
     ["manifest_repository_id", undefined],
     ["native_manifest_sha256", null],
+    ["table_manifest_sha256", portableRequest.table_manifest_sha256],
     ["manifest_mldsa_key_sha256", undefined],
     ["manifest_slhdsa_key_sha256", undefined],
     ["manifest_slhdsa_key_sha256", "0".repeat(64)],
@@ -281,10 +434,13 @@ describe("backup and restore admission", () => {
     request();
   });
 
-  it("requires a native admission response even when all pins match", async () => {
-    const { client, request } = fixture(nativeJob, 200);
+  it.each([
+    [nativeRequest, nativeJob],
+    [portableRequest, portableJob],
+  ] as const)("requires status 202 even when all restore pins match", async (body, job) => {
+    const { client, request } = fixture(job, 200);
     await expect(
-      client.tables.restore("recovered", nativeRequest, { idempotencyKey: "recover-nightly" })
+      client.tables.restore("recovered", body, { idempotencyKey: "recover-nightly" })
     ).rejects.toThrow(/uncertain.*original idempotency key/);
     request();
   });
@@ -316,10 +472,15 @@ describe("backup and restore admission", () => {
     ).resolves.toEqual(job);
   });
 
-  it.each(["", "{"])("reports unusable native admission without a retry", async (body) => {
+  it.each([
+    [nativeRequest, ""],
+    [nativeRequest, "{"],
+    [portableRequest, ""],
+    [portableRequest, "{"],
+  ] as const)("reports unusable pinned admission without a retry", async (source, body) => {
     const send = vi.fn(async () => new Response(body, { status: 202 }));
     const client = new AntflyClient({ baseUrl: "https://example.test", fetch: send });
-    await expect(client.tables.restore("recovered", nativeRequest)).rejects.toThrow(
+    await expect(client.tables.restore("recovered", source)).rejects.toThrow(
       /uncertain.*original idempotency key/
     );
     expect(send).toHaveBeenCalledTimes(1);

@@ -1048,7 +1048,7 @@ fn benchmarkSelectedTopologyReads(io: std.Io, out: anytype) !void {
     const root = try std.fmt.allocPrint(fixture, "/tmp/antfly-selected-topology-{d}", .{antfly.platform_time.monotonicNs()});
     try std.Io.Dir.cwd().createDirPath(io, root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
-    var fs = try antfly.serverless.artifacts.FsStore.init(alloc, root);
+    var fs = try antfly.serverless.artifacts.FsStore.openDirectory(alloc, root, .plaintext, .open_or_create);
     var artifacts = fs.artifactStore();
     defer artifacts.deinit();
     var builder = graph.Builder{ .alloc = alloc };
@@ -1076,7 +1076,7 @@ fn benchmarkSelectedTopologyReads(io: std.Io, out: anytype) !void {
             var measured: PhaseAllocStats = undefined;
             var result: metric.SelectedPreparationBenchmark = undefined;
             for (0..6) |sample| {
-                var cold_fs = try antfly.serverless.artifacts.FsStore.init(alloc, root);
+                var cold_fs = try antfly.serverless.artifacts.FsStore.openDirectory(alloc, root, .plaintext, .open_or_create);
                 var cold_store = cold_fs.artifactStore();
                 defer cold_store.deinit();
                 var stats = PhaseAllocStats{};
@@ -1118,7 +1118,7 @@ fn benchmarkSemanticMetricReuse(io: std.Io, out: anytype) !void {
     const root = try std.fmt.allocPrint(fixture, "/tmp/antfly-semantic-reuse-{d}", .{antfly.platform_time.monotonicNs()});
     try std.Io.Dir.cwd().createDirPath(io, root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
-    var fs = try antfly.serverless.artifacts.FsStore.init(alloc, root);
+    var fs = try antfly.serverless.artifacts.FsStore.openDirectory(alloc, root, .plaintext, .open_or_create);
     var artifacts = fs.artifactStore();
     defer artifacts.deinit();
     const ids = try fixture.alloc([]const u8, 1024);
@@ -1605,7 +1605,7 @@ fn benchmarkAuthenticatedCache(io: std.Io, out: anytype) !void {
     const root = try std.fmt.allocPrint(alloc, "/tmp/antfly-cache-promotion-bench-{d}", .{antfly.platform_time.monotonicNs()});
     defer alloc.free(root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
-    var cache = try cache_mod.QueryCache.init(alloc, root);
+    var cache = (try cache_mod.QueryCache.open(alloc, root, .standalone, .{})) orelse return error.MissingQueryCache;
     defer cache.deinit();
     const checksum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const artifact_id = "sha256:" ++ checksum;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const A = std.mem.Allocator;
 const binary = @import("scoped_retry_encoding.zig");
 pub const backlog = @import("scoped_retry_backlog.zig");
@@ -891,7 +892,7 @@ pub const State = struct {
                 return if (x.sequence == y.sequence) std.mem.lessThan(u8, x.doc_key, y.doc_key) else x.sequence < y.sequence;
             }
         };
-        std.mem.sort(Group, groups, {}, Order.less);
+        stable_sort.sort(Group, groups, {}, Order.less);
         return .{ .groups = groups, .tokens = tokens, .documents = documents, .replanned_slots = replanned_slots };
     }
     pub fn hasDocument(self: State, encoded: []const u8) bool {

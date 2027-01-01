@@ -19,12 +19,80 @@ import errno
 import json
 import os
 import stat
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from subprocess import CalledProcessError, CompletedProcess
 from types import SimpleNamespace
 
 import encrypted_volumes as volumes
 import pytest
+
+
+@pytest.mark.parametrize("name", ["replication-migration", "replica-takeover"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "shared-device",
+        "still-mounted",
+        "controller-absent",
+        "controller-replaced",
+        "controller-replaced-after-recovery",
+        "wrong-device",
+        "missing",
+        "twice",
+    ],
+)
+def test_migration_disks_preserve_the_controller(monkeypatch, name, fault):
+    state = dict(
+        controller=True,
+        work=True,
+        inode=2,
+        data_dev=1 if fault == "shared-device" else 2,
+    )
+    control = SimpleNamespace(
+        is_mount=lambda: state["controller"],
+        stat=lambda: SimpleNamespace(st_dev=1, st_ino=state["inode"]),
+    )
+    data = SimpleNamespace(
+        is_mount=lambda: state["work"],
+        stat=lambda: SimpleNamespace(st_dev=state["data_dev"], st_ino=2),
+    )
+
+    @contextmanager
+    def offline():
+        state["work"] = fault == "still-mounted"
+        state["controller"] = fault != "controller-absent"
+        yield
+        # A legitimate cold reattach can assign a different device number.
+        state["work"] = True
+        state["data_dev"] = 1 if fault == "wrong-device" else 3
+
+    @contextmanager
+    def disk(label, *, size_gib):
+        if (label, size_gib) == ("migration-control", 1):
+            yield control, None
+        elif (label, size_gib) == (name, 8):
+            yield data, offline
+        else:
+            pytest.fail("unexpected migration disk")
+
+    monkeypatch.setattr(volumes, "encrypted_disk", disk)
+    with (
+        pytest.raises(AssertionError) if fault else nullcontext(),
+        volumes.migration_disks(name) as (controller, work, cold_reopen),
+    ):
+        if controller is not control or work is not data:
+            pytest.fail("incorrect disk role")
+        if fault != "missing":
+            with cold_reopen():
+                if fault == "controller-replaced":
+                    state["inode"] += 1
+            if fault == "twice":
+                with cold_reopen():
+                    pass
+            if fault == "controller-replaced-after-recovery":
+                state["inode"] += 1
 
 
 @pytest.mark.parametrize(

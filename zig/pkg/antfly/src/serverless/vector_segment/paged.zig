@@ -15,6 +15,7 @@
 
 //! Adaptive projection shards and native quantized vector-cluster payloads.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const A = std.mem.Allocator;
 const common = @import("../paged_projection.zig");
 const tree = @import("../graph_segment/page_tree.zig");
@@ -524,7 +525,7 @@ pub fn searchAlloc(a: A, session: *runtime.QuerySession, ref: manifest.ArtifactR
         if (req.coarse_probes != 0 and req.coarse_probes < centers.len and (req.search_effort == null or req.search_effort.? < 1)) {
             var cells: [64]indexed.ScoredCluster = undefined;
             for (centers, 0..) |value, index| cells[index] = .{ .cluster_index = index, .score = indexed.routingScoreForQuery(normalized, measure, value, root.metric) };
-            std.mem.sort(indexed.ScoredCluster, cells[0..centers.len], {}, indexed.lessScoredCluster);
+            stable_sort.sort(indexed.ScoredCluster, cells[0..centers.len], {}, indexed.lessScoredCluster);
             cell_count = req.coarse_probes;
             for (cells[0..cell_count], selected_cells[0..cell_count]) |hit, *cell| cell.* = @intCast(hit.cluster_index);
         }
@@ -556,7 +557,7 @@ pub fn searchAlloc(a: A, session: *runtime.QuerySession, ref: manifest.ArtifactR
         }
     }
     if ((cell_count == 0 and routes.items.len != (if (root.centroids) |r| r.records else 0)) or routes.items.len > (if (root.centroids) |r| r.records else 0)) return error.InvalidPagedProjectionRoot;
-    std.mem.sort(indexed.ScoredCluster, ranked.items, {}, indexed.lessScoredCluster);
+    stable_sort.sort(indexed.ScoredCluster, ranked.items, {}, indexed.lessScoredCluster);
     const hinted_probes = indexed.effectiveProbeCount(req, root.base_probe_count, ranked.items);
     // Frozen coarse cells introduce boundary uncertainty in incremental roots.
     // Budget a 25% routing margin, capped by the available routes. num_probes

@@ -17,6 +17,7 @@
 //! membership is tested on the scan's current vectors, without a second data
 //! scan or a materialized list of every deleted data row.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const iceberg = @import("lake_iceberg_snapshot.zig");
 const deletes = @import("lake_iceberg_deletes.zig");
 const parquet = @import("lake_parquet_rowgroup.zig");
@@ -291,7 +292,7 @@ pub const Prepared = struct {
         const bytes = try std.json.Stringify.valueAlloc(a, used_files, .{});
         defer a.free(bytes);
         self.object_versions = if (qualification) |qualified| qualified.digest else versions.finalResult();
-        self.delete_files = try std.json.parseFromSliceLeaky([]iceberg.IcebergDeleteFile, owned, bytes, .{ .allocate = .alloc_always });
+        self.delete_files = try record_reader.parseFromSliceLeaky([]iceberg.IcebergDeleteFile, owned, bytes, .{ .allocate = .alloc_always });
         return self;
     }
     pub fn emptyFileFingerprint() [32]u8 {

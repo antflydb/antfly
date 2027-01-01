@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const builtin = @import("builtin");
 const lsm_storage = @import("lsm_backend/storage_io.zig");
 const lsm_wal = @import("lsm_backend/wal.zig");
@@ -143,7 +144,7 @@ pub const Runtime = struct {
         for (self.events.items, 0..) |scheduled, index| {
             pending[index] = .{ .sequence = scheduled.sequence, .due_ns = scheduled.due_ns };
         }
-        std.mem.sort(PendingCompletion, pending, {}, struct {
+        stable_sort.sort(PendingCompletion, pending, {}, struct {
             fn lessThan(_: void, lhs: PendingCompletion, rhs: PendingCompletion) bool {
                 if (lhs.due_ns != rhs.due_ns) return lhs.due_ns < rhs.due_ns;
                 return lhs.sequence < rhs.sequence;
@@ -960,6 +961,7 @@ pub const ModeledDevice = struct {
 };
 
 const modeled_storage_vtable: lsm_storage.Storage.VTable = .{
+    .checkpoint_lifetime = .caller_bound,
     .create_dir_path = modeledCreateDirPath,
     .read_file_alloc = modeledReadFileAlloc,
     .read_file_range_alloc = modeledReadFileRangeAlloc,

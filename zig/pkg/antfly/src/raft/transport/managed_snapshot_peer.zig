@@ -16,6 +16,8 @@
 //! Per-transfer possession of the enrolled store keys and the group transfer key.
 //! The generation commits the whole v2 manifest, including its payload digest.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("http_common.zig");
 const enrollment = @import("../../metadata/store_root_enrollment.zig");
@@ -204,7 +206,7 @@ pub const CheckpointCredentials = struct {
     /// Decode the single linearizable response for the two selected roots.
     pub fn enrolledPins(a: A, bytes: []const u8) ![2]enrollment.PqPin {
         if (bytes.len == 0 or bytes.len > 16 * 1024) return error.InvalidCheckpointVerifier;
-        const wire = try std.json.parseFromSlice([2]?enrollment.PqPinWire, a, bytes, .{});
+        const wire = try record_reader.parseFromSlice([2]?enrollment.PqPinWire, a, bytes, .{});
         defer wire.deinit();
         var result: [2]enrollment.PqPin = undefined;
         for (wire.value, &result) |item, *pin|
@@ -308,7 +310,9 @@ pub const Access = struct {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         if (self.directory_namespace) |namespace| {
             if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
-            hash.update("antfly/raft/directory-snapshot-peer/v1");
+            // A v1 directory peer persisted only the body. Require explicit
+            // agreement on carrying its sealed materialization witness too.
+            hash.update("antfly/raft/directory-snapshot-peer/v2");
             hash.update(&namespace);
         } else hash.update("antfly/raft/managed-snapshot-peer/nrsp4/v1");
         var fields: [10]u8 = undefined;
@@ -381,7 +385,7 @@ pub const Authority = struct {
 
     pub fn respond(self: Authority, a: A, bytes: []const u8) !Answer {
         if (bytes.len > limit) return error.RequestTooLarge;
-        var offer = try std.json.parseFromSlice(Offer, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = limit });
+        var offer = try record_reader.parseFromSlice(Offer, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = limit });
         defer offer.deinit();
         const t = offer.value.transfer;
         try t.validate();
@@ -653,7 +657,7 @@ pub fn membershipDigest(voters: []const u64, leader_term: u64) ![32]u8 {
     var sorted: [@import("../storage/snapshot_metadata.zig").max_members_per_set]u64 = undefined;
     if (leader_term == 0 or voters.len < 2 or voters.len > sorted.len) return error.ManagedSnapshotPeerRejected;
     @memcpy(sorted[0..voters.len], voters);
-    std.mem.sort(u64, sorted[0..voters.len], {}, std.sort.asc(u64));
+    stable_sort.sort(u64, sorted[0..voters.len], {}, std.sort.asc(u64));
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("antfly/raft/managed-peer-voters/v1");
     var bytes: [8]u8 = undefined;
@@ -757,7 +761,7 @@ pub const Replacement = struct {
             return error.ManagedSnapshotPeerRejected;
         if (role == .source) {
             if (status.soft.role != .leader) return error.ManagedSnapshotPeerRejected;
-            if (durable_version < protocol.raft_portable_native_snapshot_protocol_version)
+            if (!protocol.isRaftDirectoryMarker(durable_version))
                 return error.SnapshotTransferProtocolUpgradeRequired;
         } else if (status.soft.role != .follower) return error.ManagedSnapshotPeerRejected;
         return self.digest(status.hard.current_term);
@@ -776,6 +780,37 @@ const Placement = @import("../reconciler.zig").PlacementIntent;
 /// Accept only a complete, single-slot handoff. The catalog stores all
 /// peers in each row and derives the learner from the replaying state.
 pub fn directoryReplacement(intents: []const Placement, group: u64) !?Replacement {
+    return directoryReplacementAt(intents, group, .replay);
+}
+
+pub const ReplacementStage = enum { replay, promotion };
+
+/// A draining voter may finish ordinary membership work, but it
+/// cannot grant an encrypted directory snapshot or admit its learner.
+/// Transfer only while the placement still names the incumbent voters.
+pub fn needsDirectoryLeaderTransfer(intents: []const Placement, status: @import("raft_engine").core.Status, store: u64) bool {
+    if (status.soft.role != .leader or status.soft.leader_id != status.id) return false;
+    const stage: ReplacementStage = for (intents) |item| {
+        if (item.record.group_id != status.group_id) continue;
+        switch (item.serving_state) {
+            .replaying => break .replay,
+            .cutover_ready => break .promotion,
+            else => {},
+        }
+    } else return false;
+    const change = (directoryReplacementAt(intents, status.group_id, stage) catch return false) orelse return false;
+    if (change.outgoing != status.id or change.outgoing_store != store) return false;
+    const conf = status.conf_state;
+    if (conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0) return false;
+    if (conf.learners.len != 0) return change.matches(conf.voters, conf.learners);
+    if (stage != .replay) return false;
+    const incumbent = membershipDigest(conf.voters, 1) catch return false;
+    return std.meta.eql(incumbent, change.voters_digest);
+}
+
+/// Only append admission may check promotion. A directory transfer still
+/// requires the original replaying learner, never a cutover-ready recipient.
+pub fn directoryReplacementAt(intents: []const Placement, group: u64, stage: ReplacementStage) !?Replacement {
     var source: ?Placement = null;
     var target: ?Placement = null;
     for (intents) |item| {
@@ -785,7 +820,8 @@ pub fn directoryReplacement(intents: []const Placement, group: u64) !?Replacemen
             .draining => if (source != null) return error.InvalidPrimaryKeyPolicyBinding else {
                 source = item;
             },
-            .replaying => if (target != null) return error.InvalidPrimaryKeyPolicyBinding else {
+            .replaying, .cutover_ready => {
+                if (target != null or (item.serving_state == .cutover_ready) != (stage == .promotion)) return error.InvalidPrimaryKeyPolicyBinding;
                 target = item;
             },
             else => return error.InvalidPrimaryKeyPolicyBinding,
@@ -893,11 +929,11 @@ fn checkedMembership(t: Transfer, role: Role, placements: [2][]const u64, status
             status.hard.current_term > term or status.hard.commit_index != 0 or status.applied_index != 0 or status.last_index != 0)
             return error.ManagedSnapshotPeerRejected;
     } else {
-        const required: u16 = switch (mode) {
-            .catalog => protocol.native_managed_snapshot_protocol_version,
-            .directory => if (role == .source) protocol.raft_portable_native_snapshot_protocol_version else 0,
+        const eligible = switch (mode) {
+            .catalog => durable_version >= protocol.native_managed_snapshot_protocol_version,
+            .directory => role != .source or protocol.isRaftDirectoryMarker(durable_version),
         };
-        if (durable_version < required) return error.SnapshotTransferProtocolUpgradeRequired;
+        if (!eligible) return error.SnapshotTransferProtocolUpgradeRequired;
         if (status.soft.leader_id != t.from or (if (role == .source) status.soft.role != .leader else status.soft.role != .follower) or
             (t.bootstrap_read and term != t.bootstrap_term)) return error.ManagedSnapshotPeerRejected;
     }
@@ -1250,10 +1286,36 @@ test "directory replacement grants bind one replaying learner to the incumbent v
     rows[3].relocation_generation = 17;
     rows[3].relocation_source_node_id = 3;
     rows[3].relocation_source_store_id = 13;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryReplacementAt(&rows, 31, .promotion));
+    rows[3].serving_state = .cutover_ready;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryReplacement(&rows, 31));
+    const promoted_slot = (try directoryReplacementAt(&rows, 31, .promotion)).?;
+    rows[3].serving_state = .replaying;
     const change = (try directoryReplacement(&rows, 31)).?;
+    try t.expectEqualDeep(change, promoted_slot);
     const transfer: Transfer = .{ .group = 31, .from = 1, .to = 4, .generation = @splat(7) };
     var voters = [_]u64{ 3, 1, 2 };
     var learner = [_]u64{4};
+    var outgoing: @import("raft_engine").core.Status = .{
+        .id = 3,
+        .group_id = 31,
+        .soft = .{ .role = .leader, .leader_id = 3 },
+        .hard = .{ .current_term = 4, .commit_index = 17 },
+        .conf_state = .{ .voters = &voters },
+    };
+    try t.expect(needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, outgoing, 11));
+    outgoing.conf_state.learners = &learner;
+    try t.expect(needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    rows[3].serving_state = .cutover_ready;
+    try t.expect(needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    rows[3].serving_state = .replaying;
+    outgoing.conf_state.voters_outgoing = &voters;
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    outgoing.conf_state.voters_outgoing = &.{};
+    outgoing.conf_state.voters = voters[0..2];
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+
     var donor: @import("raft_engine").core.Status = .{
         .id = 1,
         .group_id = 31,
@@ -1261,6 +1323,7 @@ test "directory replacement grants bind one replaying learner to the incumbent v
         .hard = .{ .current_term = 4, .commit_index = 17 },
         .conf_state = .{ .voters = &voters, .learners = &learner },
     };
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, donor, 11));
     var receiver = donor;
     receiver.id = 4;
     receiver.soft.role = .follower;

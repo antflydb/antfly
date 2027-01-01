@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const db_config = @import("config.zig");
@@ -296,7 +297,11 @@ pub const PrimaryStoreOwner = union(enum) {
             .none, .mem => false,
             .lsm => |owner| blk: {
                 if (owner.split_options == null) break :blk false;
-                break :blk try owner.handle.backend.rewriteLeftInPlace(split_key);
+                // Only the encoded document interval migrates. The replay log,
+                // identity directory and split intent sort above it and must
+                // survive even if the process stops at manifest publication.
+                if (!internal_keys.isInternalUserKey(split_key)) return error.InvalidInternalUserKey;
+                break :blk try owner.handle.backend.removeRangeInPlace(split_key, &.{internal_keys.user_namespace + 1});
             },
         };
     }
@@ -447,6 +452,14 @@ pub const IndexRepairCheckpoint = struct {
     }
 };
 
+fn drainPrimaryReadersForClose(store: *docstore_mod.DocStore, manager: *index_manager_mod.IndexManager) void {
+    // Cached text and hybrid cuts own admitted primary reads. Drop our
+    // references before draining statement forks, while their index and
+    // payload owners and the scheduler needed by their finalizers live.
+    manager.releaseTextCuts();
+    store.drainReadersForClose(manager.checkpointIo());
+}
+
 pub const OpenedCoreResources = struct {
     path: []u8,
     root_generation: u64,
@@ -467,6 +480,7 @@ pub const OpenedCoreResources = struct {
     artifact_cleanup_maybe: bool,
 
     pub fn deinit(self: *OpenedCoreResources, alloc: Allocator) void {
+        drainPrimaryReadersForClose(self.store, self.index_manager);
         if (self.schema) |schema| schema_mod.freeSchema(alloc, schema);
         self.log_mutex.* = undefined;
         alloc.destroy(self.log_mutex);
@@ -581,6 +595,9 @@ pub const IdentityVisibilityState = struct {
 };
 
 pub const DBCore = struct {
+    // Never reuse evidence across a close, restore or physical owner change.
+    statement_incarnation: ?[16]u8 = null,
+
     alloc: Allocator,
     path: []u8,
     root_generation: u64,
@@ -606,6 +623,25 @@ pub const DBCore = struct {
     sql_maintenance_mutex: std.Io.Mutex = .init,
     artifact_cleanup_maybe: std.atomic.Value(bool),
     identity_visibility: IdentityVisibilityState,
+
+    fn newStatementIncarnation(io: std.Io) ?[16]u8 {
+        if (comptime builtin.os.tag == .freestanding) return null;
+        var bytes: [16]u8 = undefined;
+        io.randomSecure(&bytes) catch return null;
+        return bytes;
+    }
+
+    pub fn statementLineage(self: *DBCore) ?[16]u8 {
+        const salt = self.statement_incarnation orelse return null;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(&salt);
+        hash.update(std.mem.asBytes(&self.root_generation));
+        const namespace = self.schemaNamespaceGeneration();
+        hash.update(std.mem.asBytes(&namespace));
+        var id: [16]u8 = undefined;
+        hash.final(&id);
+        return id;
+    }
 
     pub fn fromOpened(alloc: Allocator, io: std.Io, opened: OpenedCoreResources) !DBCore {
         const schema_registry = try alloc.create(schema_registry_mod.Registry);
@@ -650,6 +686,7 @@ pub const DBCore = struct {
             .alloc = alloc,
             .path = opened.path,
             .root_generation = opened.root_generation,
+            .statement_incarnation = newStatementIncarnation(opened.index_manager.checkpointIo()),
             .index_repair_checkpoint = opened.index_repair_checkpoint,
             .store = opened.store,
             .primary_store_owner = opened.primary_store_owner,
@@ -676,6 +713,7 @@ pub const DBCore = struct {
     }
 
     pub fn deinitWithProgress(self: *DBCore, close_id: u64) void {
+        drainPrimaryReadersForClose(self.store, self.index_manager);
         self.index_manager.deinitWithProgress(self.discard_storage_writes, close_id);
         types.write_stall_trace.closePhase(close_id, "relational_close");
         self.relational_indexes.deinit();
@@ -797,6 +835,7 @@ pub const DBCore = struct {
     }
 
     pub fn updateRange(self: *DBCore, byte_range: types.ByteRange) !void {
+        try self.shard_manager.requireUnsealedRange();
         try self.index_manager.validateRangeTransition(byte_range);
         const start = try self.alloc.dupe(u8, byte_range.start);
         var start_owned = true;
@@ -875,6 +914,11 @@ pub const DBCore = struct {
         try self.shard_manager.split(new_shard_id, split_key);
         self.refreshIndexRange();
         try range_state_mod.saveRange(self.store, self.shard_manager.getByteRange());
+    }
+
+    pub fn sealSplitRange(self: *DBCore) !void {
+        try self.shard_manager.sealSplitRange();
+        self.refreshIndexRange();
     }
 
     pub fn finalizeSplitState(self: *DBCore) !void {
@@ -1126,20 +1170,114 @@ pub const DBCore = struct {
         return try self.index_manager.managedIndexes(alloc);
     }
 
-    pub fn loadAppliedSequence(self: *DBCore, alloc: Allocator, index_name: []const u8) !u64 {
+    fn denseReplayCheckpoint(manager: *const index_manager_mod.IndexManager, index_name: []const u8) !?apply_state.ProjectionCheckpoint {
         // A WAL-authoritative dense index carries replay durability in its
         // posting generation even when an upgraded legacy projection has not
         // yet acquired config-hash readiness metadata. Do not conflate that
         // acceleration certificate with the source sequence: doing so reports
         // zero after a successful native commit and replays published work.
-        if (self.index_manager.densePostingWalAuthoritativeByName(index_name)) {
-            const dense_checkpoint = self.index_manager.denseProjectionCheckpointMetadata(index_name) orelse
+        if (manager.densePostingWalAuthoritativeByName(index_name)) {
+            const dense_checkpoint = manager.denseProjectionCheckpointMetadata(index_name) orelse
                 return error.InvalidDerivedApplyState;
-            return dense_checkpoint.applied_sequence;
+            return dense_checkpoint;
         }
-        if (self.index_manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
-            if (dense_checkpoint.config_hash != 0) return dense_checkpoint.applied_sequence;
+        if (manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
+            if (dense_checkpoint.config_hash != 0) return dense_checkpoint;
         }
+        return null;
+    }
+
+    /// A previously reserved append can be abandoned. Compare to committed
+    /// progress, never to the new reservation or its predecessor. Borrow the
+    /// batch point probe before taking any per-index publication guards.
+    /// A lagging worker, missing progress or a pending repair does not make
+    /// an asynchronous primary write wait for visibility.
+    pub fn checkReplayAppendCursors(
+        self: *DBCore,
+        probe: *docstore_mod.DocStore.Txn,
+        names: []const []const u8,
+        identities: []const types.IndexTargetVisibility,
+    ) !void {
+        // When the catalog can identify every consumer, use its broader
+        // generated-source set and avoid dense lookups for other kinds.
+        const count = if (identities.len != 0) identities.len else names.len;
+        var highest: u64 = 0;
+        for (0..count) |i| {
+            const name = if (identities.len != 0) identities[i].index_name else names[i];
+            if (identities.len == 0 or identities[i].kind == .dense_vector) {
+                // Never sample mutable HBC lifecycle metadata during worker
+                // publication. A native WAL's retained posting generation is
+                // authoritative even when the generic progress mirror lags.
+                if (self.index_manager.denseIndex(name)) |entry| {
+                    if (entry.index.experimentalPostingWalAuthoritative()) {
+                        const applied = entry.index.experimentalPostingDurableAppliedSequence() orelse continue;
+                        highest = @max(highest, applied);
+                        continue;
+                    }
+                }
+            }
+            const progress = apply_state.loadProgressTxn(probe, name) catch |err| switch (err) {
+                error.InvalidDerivedApplyState => continue,
+                else => return err,
+            };
+            if (progress) |record| highest = @max(highest, record.applied_sequence);
+        }
+        if (highest == 0 or highest <= self.store.lastReplaySequence(0)) return;
+        // A group commit may have published before its completion callback
+        // updated the cache. Confirm against a fresh point view after all
+        // progress reads, including any newer native dense generation.
+        var fresh = try self.store.beginProbeTxn();
+        defer fresh.abort();
+        if (highest > try self.store.lastReplaySequenceFromTxn(&fresh, 0)) return error.ArtifactRepairRequired;
+    }
+
+    /// A numeric high-water mark cannot prove a suffix belongs to this
+    /// projection. Keep ordinary suffix replay separate from the explicit
+    /// checkpoint replacements used for repair, restore and split install.
+    /// A blank fingerprint is legal during bootstrap and legacy WAL adoption.
+    pub fn callerReplayCheckpoint(
+        manager: *const index_manager_mod.IndexManager,
+        store: *docstore_mod.DocStore,
+        index_name: []const u8,
+        mode: union(enum) {
+            publish_inline: *docstore_mod.DocStore.Txn,
+            visibility: u64,
+            maintenance,
+        },
+    ) !apply_state.ProjectionCheckpoint {
+        const cfg = manager.get(index_name) orelse return error.ArtifactRepairRequired;
+        const dense = try denseReplayCheckpoint(manager, index_name);
+        // A previously published cursor may legitimately be newer than
+        // this wait's target. It can never exceed the durable journal tip.
+        const verify_tip = mode == .visibility and dense != null and dense.?.applied_sequence > mode.visibility;
+        var local: ?docstore_mod.DocStore.Txn = if (mode != .publish_inline and (dense == null or verify_tip))
+            try store.beginReadTxn()
+        else
+            null;
+        defer if (local) |*owned| owned.abort();
+        const checkpoint = dense orelse blk: {
+            const txn = if (mode == .publish_inline) mode.publish_inline else &local.?;
+            break :blk apply_state.loadProjectionCheckpointTxn(txn, index_name) catch |err| switch (err) {
+                error.InvalidDerivedApplyState => return error.ArtifactRepairRequired,
+                else => return err,
+            };
+        };
+        if (mode == .visibility and checkpoint.applied_sequence > mode.visibility and
+            checkpoint.applied_sequence > try store.lastReplaySequenceFromTxn(&local.?, 0))
+            return error.ArtifactRepairRequired;
+        if (checkpoint.config_hash != 0 and checkpoint.config_hash != types.indexConfigHash(cfg.*))
+            return error.ArtifactRepairRequired;
+        // Maintenance preserves lifecycle state. Managed dense rebuilds
+        // need to make progress before their physical coverage check, but
+        // cannot publish a clean inline checkpoint in place of that check.
+        if (checkpoint.status != .clean and mode != .maintenance and
+            !(mode == .visibility and cfg.kind == .dense_vector and checkpoint.status == .rebuilding))
+            return error.ArtifactRepairRequired;
+        return checkpoint;
+    }
+
+    pub fn loadAppliedSequence(self: *DBCore, alloc: Allocator, index_name: []const u8) !u64 {
+        if (try denseReplayCheckpoint(self.index_manager, index_name)) |checkpoint| return checkpoint.applied_sequence;
         return apply_state.loadAppliedSequence(
             alloc,
             self.store,
@@ -1223,6 +1361,16 @@ pub const DBCore = struct {
     }
 
     pub fn saveAppliedSequence(self: *DBCore, index_name: []const u8, sequence: u64) !void {
+        try self.persistSequence(index_name, sequence, .set);
+    }
+
+    /// Normal replay can finish after the next primary writer has already
+    /// published inline. Only an explicit reset may rewind its progress.
+    pub fn advanceAppliedSequence(self: *DBCore, index_name: []const u8, sequence: u64) !void {
+        try self.persistSequence(index_name, sequence, .advance);
+    }
+
+    fn persistSequence(self: *DBCore, index_name: []const u8, sequence: u64, mode: enum { set, advance }) !void {
         const cfg = self.index_manager.get(index_name);
         const config_hash = if (cfg) |value|
             types.indexConfigHash(value.*)
@@ -1273,7 +1421,7 @@ pub const DBCore = struct {
                 .config_hash = config_hash,
             });
         }
-        try apply_state.saveAppliedSequenceUpdate(self.store, .{
+        const update = apply_state.AppliedSequenceUpdate{
             .index_name = index_name,
             .sequence = sequence,
             .config_hash = config_hash,
@@ -1281,7 +1429,11 @@ pub const DBCore = struct {
                 entry.index.servingActiveCountForCheckpoint()
             else
                 null,
-        });
+        };
+        switch (mode) {
+            .set => try apply_state.saveAppliedSequenceUpdate(self.store, update),
+            .advance => try apply_state.saveAppliedSequences(self.store, &.{update}),
+        }
     }
 
     pub fn saveProjectionCheckpoint(self: *DBCore, index_name: []const u8, checkpoint: apply_state.ProjectionCheckpoint) !void {
@@ -1525,7 +1677,7 @@ pub const DBCore = struct {
         defer rename_region.deinit();
         const rename_hints: []const @import("../../system_catalog/object_annotations.zig").Rename = if (binding.purpose == .object_rename) blk: {
             const parts = try @import("relational/schema_change/nullability_job.zig").Candidate.parts(candidate.inputs);
-            break :blk try std.json.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
+            break :blk try record_reader.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
         } else &.{};
         if (prepared.base_relational_indexes) |base| {
             const head = base.head.encode();
@@ -1672,7 +1824,7 @@ pub const DBCore = struct {
         defer rename_region.deinit();
         const object_renames: []const @import("../../system_catalog/object_annotations.zig").Rename = if (validated_foreign_key) |candidate| if (candidate.purpose == .object_rename) blk: {
             const parts = try @import("relational/schema_change/nullability_job.zig").Candidate.parts(candidate.inputs);
-            break :blk try std.json.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
+            break :blk try record_reader.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
         } else &.{} else &.{};
 
         prepared.relational_indexes = declarations: {
@@ -2810,6 +2962,24 @@ pub const DBCore = struct {
         try self.writeIntentsExtraBatch(txn_id, intents, predicates, .{});
     }
 
+    // Check ownership when the vote is admitted. Rejecting a moved write
+    // only at resolution would strand a decision that is already durable.
+    fn validateSplitIntents(self: *DBCore, intents: []const transactions_mod.WriteIntent) !void {
+        if (!self.shard_manager.splitWriteFenceActive()) return;
+        for (intents) |intent| try self.validateParticipantKey(intent.key);
+    }
+
+    pub fn validateParticipantKey(self: *DBCore, key: []const u8) !void {
+        const integrity = @import("relational/integrity/integrity.zig");
+        if (integrity.isKey(key)) {
+            const parsed = try integrity.parseKey(key);
+            return self.validateKeyOwnership(&parsed.address.routing);
+        }
+        if (!internal_keys.isMutationMetadataKey(key)) return self.validateKeyOwnership(key);
+        if (self.shard_manager.splitWriteFenceActive() and shard_mod.isSplitBoundaryKey(key))
+            return error.SplitInProgress;
+    }
+
     pub fn writeIntentsExtraBatch(
         self: *DBCore,
         txn_id: transactions_mod.TxnId,
@@ -2817,6 +2987,7 @@ pub const DBCore = struct {
         predicates: []const transactions_mod.VersionPredicate,
         extra_batch: transactions_mod.MutationExtraBatch,
     ) !void {
+        try self.validateSplitIntents(intents);
         const lock_alloc = extra_batch.preparation_allocator orelse self.alloc;
         const user_intents = for (intents) |intent| {
             if (!std.mem.startsWith(u8, intent.key, "\x00\x00")) break true;
@@ -2855,6 +3026,7 @@ pub const DBCore = struct {
         predicates: []const transactions_mod.VersionPredicate,
         extra_batch: transactions_mod.MutationExtraBatch,
     ) !backend_erased.Ticket {
+        try self.validateSplitIntents(intents);
         var manager = try transactions_mod.TxnManager.init(extra_batch.preparation_allocator orelse self.alloc, self.store);
         defer manager.deinit();
         var bound = extra_batch;
@@ -3724,10 +3896,7 @@ pub fn openCoreResourcesFromPrimaryStore(
     // Progress v2 lives entirely in the primary KV store, for every backend
     // kind; there is no longer an external checkpoint-sidecar file to
     // locate.
-    const repair_parent = switch (owned_primary_store_owner.storageMount().indexes()) {
-        .directory => |parent| parent,
-        .plaintext, .scratch_only => null,
-    };
+    const repair_parent = owned_primary_store_owner.storageMount().indexes().directoryParent();
     const index_repair_checkpoint = if (index_repair_checkpoint_storage) |storage| checkpoint_blk: {
         const checkpoint_path = try index_repair_state.checkpointPathAlloc(alloc, index_base_path);
         errdefer alloc.free(checkpoint_path);
@@ -3773,6 +3942,7 @@ pub fn openCoreResourcesFromPrimaryStore(
     const persisted_range = try range_state_mod.loadRange(alloc, store);
     defer range_state_mod.freeRange(alloc, persisted_range);
     shard_manager.* = try shard_mod.ShardManager.init(alloc, store, persisted_range);
+    shard_manager.encoded_primary = true;
     errdefer shard_manager.deinit();
     const identity_namespace = try doc_identity.loadOrInitNamespaceWithPolicy(
         store,
@@ -3989,7 +4159,7 @@ pub fn validateLogicalSnapshotManifestIfPresent(alloc: Allocator, io: std.Io, sn
 }
 
 pub fn validateLogicalSnapshotManifest(alloc: Allocator, encoded: []const u8) !void {
-    var parsed = std.json.parseFromSlice(LogicalSnapshotManifest, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(LogicalSnapshotManifest, alloc, encoded, .{
         .ignore_unknown_fields = false,
     }) catch return error.InvalidTableFile;
     defer parsed.deinit();
@@ -4288,6 +4458,44 @@ fn writeFileAbsolute(path: []const u8, data: []const u8) !void {
     var writer = file.writer(io, &writer_buf);
     try writer.interface.writeAll(data);
     try writer.flush();
+}
+
+test "core close retires cached text readers before draining a recovery-fenced store" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var backend = mem_backend_mod.Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var manager = try index_manager_mod.IndexManager.init(a, path);
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const entry = manager.textIndexEntry("text").?;
+    const revision = store.lastReplaySequence(0);
+    entry.requestCut(a, &store, .{
+        .root = 1,
+        .schema = 1,
+        .version = null,
+        .projection = 1,
+        .instance = entry.instance_id,
+    }, revision, 0, 0);
+    try std.testing.expectEqual(@as(?u64, revision), entry.pendingRevision());
+    store.requirePortableImportRecovery();
+    const thread = try std.Thread.spawn(.{}, drainPrimaryReadersForClose, .{ &store, &manager });
+    defer thread.join();
+    // Unblock the worker even if a regression leaves the cache pin in place.
+    defer manager.releaseTextCuts();
+    const clock = @import("antfly_platform").time;
+    const deadline = clock.monotonicNs() + std.time.ns_per_s;
+    while (!store.portableImportPublicationInProgress() and clock.monotonicNs() < deadline) clock.yieldNow();
+    try std.testing.expect(store.portableImportPublicationInProgress());
+    try std.testing.expect(entry.pendingRevision() == null);
 }
 
 test "store snapshot import restores legacy and streaming v2 records" {

@@ -46,6 +46,9 @@ pub const RuntimeConfig = struct {
     // This exceeds the production HTTP transport's five-minute per-transfer
     // deadline while still bounding a wedged queue/worker independently.
     snapshot_transport_completion_timeout_ms: u64 = 10 * 60_000,
+    // Reserve progress for other groups when one state machine is busy.
+    max_group_apply_tasks: usize = std.math.maxInt(usize),
+    max_group_apply_bytes: usize = std.math.maxInt(usize),
     max_pending_apply_tasks: usize = std.math.maxInt(usize),
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
     /// Let synchronous groups use the storage worker for checkpoint and
@@ -69,6 +72,9 @@ pub const RuntimeConfig = struct {
     max_pending_snapshot_bytes: usize = 1 << 30,
     max_apply_tasks_per_round: usize = std.math.maxInt(usize),
     applied_log_retained_entries: u64 = 4096,
+    /// Optional applied payload high water mark. Compact to half this size
+    /// when reached, even if the entry interval has not elapsed.
+    applied_log_payload_high_water: usize = 0,
     applied_log_compaction_min_interval_entries: u64 = 4096,
     /// Only compact a stable group with one replica, including no learners.
     applied_log_compaction_single_node_only: bool = true,
@@ -276,6 +282,9 @@ const ReadyRecoveryAttempt = struct {
 };
 
 const PendingApplyTask = struct {
+    queued_ns: u64 = 0,
+    attempts: u64 = 0,
+    last_retry: ?anyerror = null,
     // Scratch links rebuilt before each drain; retained task ownership does not
     // depend on these indexes surviving compaction or group retirement.
     next_in_group: ?usize = null,
@@ -537,6 +546,16 @@ const PendingPersistence = struct {
     started_ns: u64,
     kind: enum { ready, maintenance, snapshot } = .ready,
     failure: ?anyerror = null,
+
+    fn takeReads(self: *const PendingPersistence, alloc: std.mem.Allocator, grp: *group_mod.Group, incarnation: ?u64) ![]core.ReadState {
+        if (self.incarnation != incarnation) return &.{};
+        if (self.kind != .ready) return grp.raw_node.takeDurableReadStates(alloc, self.operation.durable_index);
+        // A new snapshot, membership or unapplied commit must go first.
+        // Keep the entire Ready and all replication responses behind I/O.
+        if (self.ready.snapshot != null or self.ready.conf_state != null or
+            self.ready.committed_entries.len != 0 or MultiRaft.containsConfChange(self.ready.entries)) return &.{};
+        return grp.raw_node.takeConfirmedReadStates(alloc, self.operation.durable_term, self.operation.durable_index);
+    }
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         self.operation.deinit();
@@ -801,6 +820,7 @@ pub const MultiRaft = struct {
     /// must never rewrite that record: decoder-first releases may legitimately
     /// read a format that their predecessor-compatible writer cannot emit.
     pub fn restoreReplica(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !replica_mod.EnsureReplicaResult {
+        if (self.applyBusy(desc.group.group_id)) return error.ApplyInFlight;
         return try self.installDurableReplica(desc);
     }
 
@@ -830,7 +850,9 @@ pub const MultiRaft = struct {
                 if (snapshot.metadata.index == 0 or snapshot.metadata.index <= desc.group.raft_config.applied)
                     return error.InvalidRecoverySnapshot;
                 if (snapshot.data.len > self.cfg.max_single_apply_ready_bytes or
-                    !self.hasApplyCapacity(1, snapshot.data.len)) return error.SnapshotAdmissionBackpressure;
+                    (!self.hasApplyCapacity(desc.group.group_id, 1, snapshot.data.len) and
+                        !(self.pending_apply.items.len == 0 and self.cfg.max_pending_apply_tasks > 0 and
+                            self.cfg.max_group_apply_tasks > 0))) return error.SnapshotAdmissionBackpressure;
                 const snapshot_bytes = snapshot.data.len;
                 try self.reserveSnapshotBytes(snapshot_bytes);
                 var admission_owned = true;
@@ -867,14 +889,19 @@ pub const MultiRaft = struct {
         return result;
     }
 
+    pub fn applyBusy(self: *const MultiRaft, group_id: core.types.GroupId) bool {
+        const machine = self.hooks.state_machine orelse return false;
+        return machine.applyProgress(group_id) != .idle;
+    }
+
     pub fn removeReplica(self: *MultiRaft, group_id: core.types.GroupId) !void {
+        if (self.applyBusy(group_id)) return error.ApplyInFlight;
         if (!self.groups.contains(group_id)) return error.UnknownGroup;
         // The catalog is the durable admission record. Remove it before local
         // teardown so a catalog I/O failure leaves the hosted replica intact and
         // visible to the next reconciliation pass.
         if (self.hooks.replica_catalog) |catalog| _ = try catalog.removeReplica(group_id);
         std.debug.assert(self.removeGroup(group_id));
-        if (self.hooks.state_machine) |state_machine| state_machine.retireGroup(group_id);
         if (self.hooks.group_storage) |group_storage| group_storage.retireGroup(group_id);
     }
 
@@ -882,13 +909,13 @@ pub const MultiRaft = struct {
     /// durable unlink. Stop this replica without changing that catalog proof.
     /// A canceled snapshot worker must finish before its root can be renamed.
     pub fn retireReplicaPreservingCatalog(self: *MultiRaft, group_id: core.types.GroupId) !void {
+        if (self.applyBusy(group_id)) return error.ApplyInFlight;
         const incarnation = self.group_incarnations.get(group_id) orelse return;
         if (self.snapshot_worker) |worker| {
             worker.retireGroup(group_id, incarnation);
             if (worker.isBuildingGroup(group_id, incarnation)) return error.ReplicaRetirementSnapshotBusy;
         }
         std.debug.assert(self.removeGroup(group_id));
-        if (self.hooks.state_machine) |state_machine| state_machine.retireGroup(group_id);
         if (self.hooks.group_storage) |group_storage| group_storage.retireGroup(group_id);
     }
 
@@ -914,8 +941,14 @@ pub const MultiRaft = struct {
     }
 
     pub fn removeGroup(self: *MultiRaft, group_id: core.types.GroupId) bool {
+        if (self.applyBusy(group_id)) return false;
         const incarnation = self.group_incarnations.get(group_id) orelse return false;
-        const removed = self.groups.fetchRemove(group_id) orelse return false;
+        // A control-plane unmount also ends this replica's read and apply
+        // lifetime. Drop transient cursors before making the mount disappear.
+        // Physical storage retirement remains the replica owner's decision.
+        if (!self.groups.contains(group_id)) return false;
+        if (self.hooks.state_machine) |state_machine| state_machine.retireGroup(group_id);
+        const removed = self.groups.fetchRemove(group_id).?;
         if (self.pending_persistence.fetchRemove(group_id)) |entry| {
             var pending = entry.value;
             self.pending_persistence_bytes -= pending.bytes;
@@ -1096,6 +1129,47 @@ pub const MultiRaft = struct {
 
     pub fn group(self: *MultiRaft, group_id: core.types.GroupId) ?*group_mod.Group {
         return self.groups.getPtr(group_id);
+    }
+
+    /// Copy only counters and static labels under driver ownership. The
+    /// caller can report the blocked prefix after releasing the driver.
+    pub const GroupBacklog = struct {
+        persistence: []const u8 = "none",
+        durable_index: u64 = 0,
+        persistence_ms: u64 = 0,
+        tasks: usize = 0,
+        first_index: u64 = 0,
+        entries: usize = 0,
+        reads: usize = 0,
+        snapshot: bool = false,
+        queued_ms: u64 = 0,
+        attempts: u64 = 0,
+        retry: []const u8 = "none",
+        progress: storage_iface.ApplyProgress = .idle,
+    };
+
+    pub fn groupBacklog(self: *const MultiRaft, id: core.types.GroupId) GroupBacklog {
+        var result: GroupBacklog = .{};
+        const now = clock.monotonicNs();
+        if (self.pending_persistence.get(id)) |pending| {
+            result.persistence = @tagName(pending.kind);
+            result.durable_index = pending.operation.durable_index;
+            result.persistence_ms = (now -| pending.started_ns) / std.time.ns_per_ms;
+        }
+        if (self.hooks.state_machine) |machine| result.progress = machine.applyProgress(id);
+        for (self.pending_apply.items) |task| {
+            if (task.group_id != id) continue;
+            result.tasks += 1;
+            result.reads += task.read_states.len;
+            if (result.tasks != 1) continue;
+            result.entries = task.entries.len;
+            if (task.entries.len != 0) result.first_index = task.entries[0].index;
+            result.snapshot = task.snapshot != null;
+            result.queued_ms = (now -| task.queued_ns) / std.time.ns_per_ms;
+            result.attempts = task.attempts;
+            if (task.last_retry) |err| result.retry = @errorName(err);
+        }
+        return result;
     }
 
     pub fn listGroupIds(self: *const MultiRaft, alloc: std.mem.Allocator) ![]core.types.GroupId {
@@ -1632,6 +1706,27 @@ pub const MultiRaft = struct {
         );
     }
 
+    fn drainDurableControl(
+        self: *MultiRaft,
+        group_id: core.types.GroupId,
+        grp: *group_mod.Group,
+        incarnation: u64,
+        outbox: *TransportOutbox,
+        durable_term: core.types.Term,
+        durable_index: core.types.Index,
+        allow_reads: bool,
+    ) !bool {
+        const heartbeat_messages = self.cfg.max_pending_outbound_messages -| self.pending_outbox.len() -| outbox.len();
+        const heartbeat_bytes = if (self.pending_outbox.isEmpty() and outbox.isEmpty())
+            @max(self.cfg.max_pending_outbound_bytes, self.cfg.max_single_outbound_ready_bytes)
+        else
+            self.cfg.max_pending_outbound_bytes -| self.pending_outbox.approxBytes() -| outbox.approxBytes();
+        const heartbeats = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, durable_term, durable_index, allow_reads, heartbeat_messages, heartbeat_bytes);
+        defer core.message.freeMessages(self.alloc, heartbeats);
+        try outbox.appendMessages(self.alloc, group_id, incarnation, heartbeats);
+        return heartbeats.len != 0;
+    }
+
     fn processReadyIntoOutbox(
         self: *MultiRaft,
         group_id: core.types.GroupId,
@@ -1651,7 +1746,7 @@ pub const MultiRaft = struct {
                 const apply_bytes = pressure.snapshot_bytes +| pressure.committed_entry_bytes +| approxReadStatesSize(pending.ready.read_states);
                 const outbound_admitted = self.hasOutboundCapacity(outbox.len() +| pressure.message_count, outbox.approxBytes() +| pressure.message_bytes) or
                     (self.pending_outbox.isEmpty() and outbox.isEmpty() and pressure.message_count <= self.cfg.max_pending_outbound_messages);
-                const apply_admitted = self.hasApplyCapacity(apply_tasks, apply_bytes) or
+                const apply_admitted = self.hasApplyCapacity(group_id, apply_tasks, apply_bytes) or
                     (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks);
                 if (outbound_admitted and apply_admitted) {
                     pending.operation.complete() catch |err| {
@@ -1664,10 +1759,7 @@ pub const MultiRaft = struct {
                     };
                     if (pending.kind == .snapshot) {
                         const completed = &self.snapshot_publish.?.success;
-                        try grp.compactAppliedLogTo(completed.compact_index);
-                        self.metrics.snapshot_compaction_completions += 1;
-                        self.metrics.snapshot_compaction_bytes += @intCast(completed.payload.len());
-                        self.metrics.snapshot_compaction_build_ns += completed.build_ns;
+                        try self.finishSnapshotCompaction(grp, completed);
                     }
                     const entry = self.pending_persistence.fetchRemove(group_id).?;
                     var completed = entry.value;
@@ -1682,17 +1774,12 @@ pub const MultiRaft = struct {
             }
             // Completed I/O can still wait for apply/transport capacity. Keep
             // durability-independent heartbeats live in both waiting states.
-            const heartbeat_messages = self.cfg.max_pending_outbound_messages -| self.pending_outbox.len() -| outbox.len();
-            const heartbeat_bytes = if (self.pending_outbox.isEmpty() and outbox.isEmpty())
-                @max(self.cfg.max_pending_outbound_bytes, self.cfg.max_single_outbound_ready_bytes)
-            else
-                self.cfg.max_pending_outbound_bytes -| self.pending_outbox.approxBytes() -| outbox.approxBytes();
-            const heartbeats = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, pending.operation.durable_term, pending.operation.durable_index, pending.kind != .ready, heartbeat_messages, heartbeat_bytes);
-            defer core.message.freeMessages(self.alloc, heartbeats);
-            try outbox.appendMessages(self.alloc, group_id, pending.incarnation, heartbeats);
+            const sent_control = try self.drainDurableControl(group_id, grp, pending.incarnation, outbox, pending.operation.durable_term, pending.operation.durable_index, pending.kind != .ready);
             var reads_progressed = false;
-            if (pending.kind != .ready and self.hasApplyCapacity(1, approxReadStatesSize(grp.raw_node.raft.read_states.items))) {
-                const reads = try grp.raw_node.takeDurableReadStates(self.alloc, pending.operation.durable_index);
+            if (grp.raw_node.raft.read_states.items.len != 0 and
+                self.hasApplyCapacity(group_id, 1, approxReadStatesSize(grp.raw_node.raft.read_states.items)))
+            {
+                const reads = try pending.takeReads(self.alloc, grp, self.group_incarnations.get(group_id));
                 defer {
                     for (reads) |*read| read.deinit(self.alloc);
                     self.alloc.free(reads);
@@ -1703,9 +1790,17 @@ pub const MultiRaft = struct {
                 }
             }
             self.scheduler.deferReady(group_id);
-            return heartbeats.len != 0 or reads_progressed;
+            return sent_control or reads_progressed;
         }
-        if ((grp.asyncStorageWrites() or self.cfg.async_maintenance) and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
+        // A completed append can make a committed prefix ready for apply
+        // on the very turn a checkpoint becomes due. Drain that already
+        // durable prefix first. A new append or snapshot cannot extend this
+        // preference, so a steady stream of proposals cannot starve upkeep.
+        const apply_before_maintenance = grp.asyncStorageWrites() and persist_batch == null and
+            grp.raw_node.raft.pending_snapshot == null and !grp.raw_node.raft.log.hasNextUnstableEntries() and
+            grp.raw_node.raft.log.hasNextCommittedEntriesAllow(false) and
+            self.hooks.group_storage != null and self.hooks.group_storage.?.vtable.begin_maintenance != null;
+        if (!apply_before_maintenance and (grp.asyncStorageWrites() or self.cfg.async_maintenance) and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
             if (self.hooks.group_storage) |storage| if (storage.vtable.begin_maintenance) |begin| {
                 var admission = self.persistenceAdmission(group_id);
                 if (try begin(storage.ptr, group_id, &admission, self.persistence_wake)) |operation| {
@@ -1846,6 +1941,7 @@ pub const MultiRaft = struct {
         }
         const new_apply_tasks: usize = if (ready.snapshot != null or ready.committed_entries.len > 0 or ready.read_states.len > 0) 1 else 0;
         const apply_capacity_available = self.hasApplyCapacity(
+            group_id,
             new_apply_tasks,
             apply_ready_bytes,
         );
@@ -1886,7 +1982,15 @@ pub const MultiRaft = struct {
             }
             self.metrics.apply_queue_denials += 1;
             self.scheduler.deferReady(group_id);
-            return false;
+            // A blocked projection can fill its queue with local ReadStates.
+            // Keep the leader's independent read-index probes moving. There
+            // is no outstanding persistence here. Extract only heartbeats
+            // from the previously accepted term, leaving the rest of this
+            // Ready (including reads, appends and votes) unaccepted.
+            const durable = grp.raw_node.prev_hard_state;
+            if (grp.raw_node.raft.hard_state.voted_for != durable.voted_for) return false;
+            const incarnation = self.group_incarnations.get(group_id) orelse return error.UnknownGroup;
+            return self.drainDurableControl(group_id, grp, incarnation, outbox, durable.current_term, 0, false);
         }
         if (diagnostics) |diag| diag.capacity_check_elapsed_ns = clock.elapsedSinceNs(capacity_check_start_ns);
 
@@ -2035,7 +2139,8 @@ pub const MultiRaft = struct {
             try self.flushPendingTransport();
             if (diagnostics) |diag| diag.inline_transport_flush_elapsed_ns = clock.elapsedSinceNs(inline_transport_flush_start_ns);
         }
-        const has_more_ready = grp.hasReady();
+        // Revisit deferred maintenance even when application emptied Ready.
+        const has_more_ready = apply_before_maintenance or grp.hasReady();
         if (diagnostics) |diag| diag.has_more_ready = has_more_ready;
         self.scheduler.completeReady(group_id, has_more_ready);
         return true;
@@ -2121,6 +2226,7 @@ pub const MultiRaft = struct {
         var conf_state_owned = cloned_conf_state != null;
         errdefer if (cloned_conf_state) |*owned| if (conf_state_owned) owned.deinit(self.alloc);
         var task: PendingApplyTask = .{
+            .queued_ns = clock.monotonicNs(),
             .async_storage_apply = committed_entries.len > 0 and self.group(group_id).?.raw_node.async_storage_writes,
             .group_id = group_id,
             .snapshot = cloned_snapshot,
@@ -2157,9 +2263,9 @@ pub const MultiRaft = struct {
         // Legacy queues report only a completed prefix. Explicitly retryable
         // queues and direct state machines use a fair, per-group drain.
         if (self.hooks.apply_queue) |queue| {
-            if (queue.vtable.is_apply_retryable != null) return self.flushPendingApplyByGroup();
+            if (queue.vtable.is_apply_retryable != null) return self.flushPendingApplyByGroup(false);
         } else if (self.hooks.state_machine != null) {
-            return self.flushPendingApplyByGroup();
+            return self.flushPendingApplyByGroup(false);
         }
 
         var completed: usize = 0;
@@ -2228,7 +2334,17 @@ pub const MultiRaft = struct {
         return self.hooks.state_machine.?.isApplyRetryable(group_id, err);
     }
 
-    fn flushPendingApplyByGroup(self: *MultiRaft) !void {
+    /// Called under the same ownership as a normal driver turn. Shutdown
+    /// may outlive the progress loop. Re-enter only heads with completed
+    /// storage work and retain their normal retry and acknowledgment rules.
+    pub fn collectCompletedApply(self: *MultiRaft) !void {
+        // An external queue owns its own completion protocol. Its heads
+        // cannot be certified by a separate state machine's progress hook.
+        if (self.hooks.apply_queue != null or self.pending_apply.items.len == 0 or self.hooks.state_machine == null) return;
+        try self.flushPendingApplyByGroup(true);
+    }
+
+    fn flushPendingApplyByGroup(self: *MultiRaft, comptime collecting: bool) !void {
         const tasks = self.pending_apply.items;
         self.apply_group_heads.clearRetainingCapacity();
         // Allocate before the first mutation; an allocation failure cannot lose
@@ -2255,10 +2371,16 @@ pub const MultiRaft = struct {
             // A retained earlier task fences every later entry, snapshot, and
             // ReadState from the same group, even across a cursor wrap.
             if (self.apply_group_heads.get(task.group_id) != index) continue;
+            if (self.hooks.state_machine) |machine| {
+                const progress = machine.applyProgress(task.group_id);
+                if (progress == .running or (collecting and progress != .ready)) continue;
+            }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
+            task.attempts +|= 1;
             self.applyPendingTask(task.*) catch |err| {
                 if (self.applyFailureIsRetryable(task.group_id, err)) {
+                    task.last_retry = err;
                     _ = self.apply_group_heads.remove(task.group_id);
                     continue;
                 }
@@ -2292,7 +2414,7 @@ pub const MultiRaft = struct {
         if (failure) |err| return err;
         // Expected backpressure is a successful host turn: persisted outbound
         // traffic must be sent and healthy groups must keep their elections.
-        if (!applied_snapshot) self.runSnapshotMaintenance();
+        if (!collecting and !applied_snapshot) self.runSnapshotMaintenance();
     }
 
     fn scheduleAppliedLogCompaction(self: *MultiRaft, tasks: []const PendingApplyTask) bool {
@@ -2350,6 +2472,9 @@ pub const MultiRaft = struct {
         if (!grp.snapshotTransferAdmitted()) return error.NotLeader;
         const current = grp.status();
         if (current.conf_state.learners.len != 1 or current.applied_index == 0) return;
+        // applyConfChange can expose the new roster before asynchronous
+        // apply advances the cut that actually includes that entry.
+        if (grp.raw_node.raft.pending_conf_index > current.applied_index) return;
         const incarnation = self.group_incarnations.get(group_id) orelse return error.UnknownGroup;
         try self.queueSnapshotCandidate(group_id, current.applied_index, incarnation, current.conf_state, false);
         const queued = self.snapshot_candidates.getPtr(group_id).?;
@@ -2410,6 +2535,45 @@ pub const MultiRaft = struct {
         self.snapshot_candidates.clearRetainingCapacity();
     }
 
+    fn appliedLogBoundary(cfg: RuntimeConfig, first: u64, entries: []const core.types.Entry, applied: u64) ?u64 {
+        if (cfg.applied_log_retained_entries == 0 or applied < first) return null;
+        const count = applied - first + 1;
+        if (count > entries.len) return null;
+        const by_count = applied -| cfg.applied_log_retained_entries;
+        var boundary: ?u64 = null;
+        if (by_count >= first and by_count - first + 1 >= cfg.applied_log_compaction_min_interval_entries)
+            boundary = by_count;
+        const high = cfg.applied_log_payload_high_water;
+        if (high == 0) return boundary;
+
+        // Only inspect the eligible applied suffix. An in-flight append
+        // cannot justify discarding any more of the replication window.
+        var bytes: usize = 0;
+        var i: usize = @intCast(count);
+        var cut: ?u64 = null;
+        while (i > 0) {
+            i -= 1;
+            const entry = entries[i];
+            if (entry.index <= (boundary orelse 0)) break;
+            bytes +|= entry.data.len;
+            if (bytes > high / 2 and cut == null) cut = entry.index;
+            if (bytes >= high) return cut;
+        }
+        return boundary;
+    }
+
+    fn checkpointBoundary(requested: ?u64, compacted: u64, learner_limit: ?u64, refresh: bool) ?u64 {
+        const limit = learner_limit orelse return requested;
+        if (requested) |index| {
+            const bounded = @min(index, limit);
+            if (bounded > compacted) return bounded;
+        }
+        // The only usable checkpoint may predate the learner configuration.
+        // Refresh its image without discarding any additional log entries.
+        if (refresh and compacted != 0) return compacted;
+        return null;
+    }
+
     fn snapshotCompactionAllowed(self: *const MultiRaft, grp: *const group_mod.Group, conf_state: core.types.ConfState) bool {
         return !self.cfg.applied_log_compaction_single_node_only or grp.snapshotTransferAdmitted() or
             (conf_state.voters.len == 1 and conf_state.voters_outgoing.len == 0 and
@@ -2439,6 +2603,9 @@ pub const MultiRaft = struct {
             var candidates = self.snapshot_candidates.iterator();
             while (candidates.next()) |candidate| {
                 if (candidate.value_ptr.retry_after_ns > now_ns) continue;
+                if (self.scheduler.isQuiesced(candidate.key_ptr.*)) continue;
+                if (self.applyBusy(candidate.key_ptr.*)) continue;
+                if (candidate.value_ptr.learner_refresh and self.pending_persistence.contains(candidate.key_ptr.*)) continue;
                 if (selected_group_id == null or candidate.value_ptr.enqueue_sequence < selected.enqueue_sequence) {
                     selected_group_id = candidate.key_ptr.*;
                     selected = candidate.value_ptr.*;
@@ -2455,11 +2622,6 @@ pub const MultiRaft = struct {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             };
-            if (last_applied <= self.cfg.applied_log_retained_entries) {
-                self.removeSnapshotCandidate(group_id);
-                continue;
-            }
-            const compact_index = last_applied - self.cfg.applied_log_retained_entries;
             const current_conf_state = grp.status().conf_state;
             if (!selected.conf_state.eql(current_conf_state)) {
                 self.removeSnapshotCandidate(group_id);
@@ -2470,17 +2632,53 @@ pub const MultiRaft = struct {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             }
-            const first_index = grp.raw_node.raft.log.firstIndex();
-            if (compact_index < first_index) {
+            const log = &grp.raw_node.raft.log;
+            var compaction = self.cfg;
+            if (selected.learner_refresh) compaction.applied_log_compaction_min_interval_entries = 0;
+            const requested = appliedLogBoundary(compaction, log.firstIndex(), log.entries.items, last_applied);
+            const compact_index = checkpointBoundary(requested, log.firstIndex() - 1, grp.learnerCompactionLimit(), selected.learner_refresh) orelse {
                 self.removeSnapshotCandidate(group_id);
                 continue;
-            }
-            const compacted_index = first_index - 1;
-            if (!selected.learner_refresh and self.cfg.applied_log_compaction_min_interval_entries > 0 and
-                compact_index - compacted_index < self.cfg.applied_log_compaction_min_interval_entries)
-            {
-                self.removeSnapshotCandidate(group_id);
-                continue;
+            };
+            const snapshot_term = grp.termAt(last_applied) catch |err| {
+                if (err == error.IndexNotFound) {
+                    self.removeSnapshotCandidate(group_id);
+                    self.metrics.snapshot_compaction_stale_drops += 1;
+                    continue;
+                }
+                self.metrics.snapshot_compaction_failures += 1;
+                try self.queueSnapshotCandidate(group_id, last_applied, incarnation, selected.conf_state, true);
+                std.log.warn("raft snapshot compaction term lookup deferred group_id={d} applied_index={d} error={s}", .{
+                    group_id,
+                    last_applied,
+                    @errorName(err),
+                });
+                return;
+            };
+            if (selected.learner_refresh) {
+                if (grp.raw_node.raft.pending_conf_index > last_applied) {
+                    self.removeSnapshotCandidate(group_id);
+                    continue;
+                }
+                // A second request can arrive while the first image is
+                // being built or published. A retained suffix means that
+                // firstIndex() - 1 is not the published snapshot index.
+                // Rematerializing the same cut would give its encrypted
+                // payload a different identity. Only a later applied cut
+                // may replace an incompatible roster.
+                var published = grp.cfg.storage.snapshotMetadata(self.alloc) catch |err| {
+                    try self.queueSnapshotCandidate(group_id, last_applied, incarnation, selected.conf_state, true);
+                    if (err == error.ReplicaPersistenceBusy or err == error.SnapshotTemporarilyUnavailable) continue;
+                    return err;
+                };
+                defer published.deinit(self.alloc);
+                if (published.index >= last_applied) {
+                    if (published.index != last_applied or published.term != snapshot_term or
+                        !published.conf_state.eql(selected.conf_state))
+                        self.metrics.snapshot_compaction_stale_drops += 1;
+                    self.removeSnapshotCandidate(group_id);
+                    continue;
+                }
             }
             const source = (state_machine.prepareSnapshot(group_id, last_applied) catch |err| {
                 self.metrics.snapshot_compaction_failures += 1;
@@ -2497,21 +2695,6 @@ pub const MultiRaft = struct {
             };
             var source_owned = true;
             defer if (source_owned) source.deinit();
-            const snapshot_term = grp.termAt(last_applied) catch |err| {
-                if (err == error.IndexNotFound) {
-                    self.removeSnapshotCandidate(group_id);
-                    self.metrics.snapshot_compaction_stale_drops += 1;
-                    continue;
-                }
-                self.metrics.snapshot_compaction_failures += 1;
-                try self.queueSnapshotCandidate(group_id, last_applied, incarnation, selected.conf_state, true);
-                std.log.warn("raft snapshot compaction term lookup deferred group_id={d} applied_index={d} error={s}", .{
-                    group_id,
-                    last_applied,
-                    @errorName(err),
-                });
-                return;
-            };
             var metadata = core.types.SnapshotMetadata{
                 .index = last_applied,
                 .term = snapshot_term,
@@ -2579,6 +2762,13 @@ pub const MultiRaft = struct {
                 self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
             },
             .success => |*completed| {
+                // Once persistence starts it owns the publication decision and
+                // borrows the checkpoint until completion or explicit teardown.
+                // A later election can revoke the transfer grant, but cannot
+                // revoke that borrow. Only unsubmitted work may be discarded.
+                if (self.pending_persistence.getPtr(completed.group_id)) |pending| {
+                    if (pending.kind == .snapshot) return;
+                }
                 if (self.group_incarnations.get(completed.group_id) != completed.incarnation) {
                     self.metrics.snapshot_compaction_stale_drops += 1;
                     self.clearSnapshotPublish(result);
@@ -2599,15 +2789,24 @@ pub const MultiRaft = struct {
                     return;
                 }
                 const current_compacted_index = grp.raw_node.raft.log.firstIndex() - 1;
+                // A fresh election can admit the same roster with different
+                // peer progress while the snapshot is being materialized.
+                const limit = grp.learnerCompactionLimit() orelse std.math.maxInt(u64);
                 if (completed.metadata.index < current_compacted_index or
-                    completed.compact_index < current_compacted_index)
+                    completed.compact_index < current_compacted_index or completed.compact_index > limit)
                 {
                     self.metrics.snapshot_compaction_stale_drops += 1;
                     self.clearSnapshotPublish(result);
                     return;
                 }
                 const group_storage = self.hooks.group_storage orelse return;
-                if (self.scheduler.isQuiesced(completed.group_id)) return;
+                if (self.scheduler.isQuiesced(completed.group_id)) {
+                    // A paused or quarantined group must not hold the only
+                    // publication slot. Keep just the newest applied target.
+                    try self.queueSnapshotCandidate(completed.group_id, completed.metadata.index, completed.incarnation, completed.metadata.conf_state, false);
+                    self.clearSnapshotPublish(result);
+                    return;
+                }
                 if (self.pending_persistence.contains(completed.group_id)) return;
                 if (grp.asyncStorageWrites()) {
                     if (group_storage.vtable.begin_compact_snapshot) |begin| {
@@ -2619,6 +2818,7 @@ pub const MultiRaft = struct {
                         };
                         if (operation) |pending| {
                             self.consumeRecoveryPermit(completed.group_id, .persistence_ready_too_large);
+                            grp.pending_compact_index = completed.compact_index;
                             self.retainMaintenance(completed.group_id, pending, .snapshot);
                             return;
                         }
@@ -2645,12 +2845,23 @@ pub const MultiRaft = struct {
                     try self.deferSnapshotPublication(result, err);
                     return;
                 };
-                try grp.compactAppliedLogTo(completed.compact_index);
-                self.metrics.snapshot_compaction_completions += 1;
-                self.metrics.snapshot_compaction_bytes += @intCast(completed.payload.len());
-                self.metrics.snapshot_compaction_build_ns += completed.build_ns;
+                try self.finishSnapshotCompaction(grp, completed);
                 self.clearSnapshotPublish(result);
             },
+        }
+    }
+
+    fn finishSnapshotCompaction(self: *MultiRaft, grp: *group_mod.Group, completed: *const @FieldType(SnapshotBuildResult, "success")) !void {
+        try grp.compactAppliedLogTo(completed.compact_index);
+        grp.pending_compact_index = 0;
+        self.metrics.snapshot_compaction_completions += 1;
+        self.metrics.snapshot_compaction_bytes += @intCast(completed.payload.len());
+        self.metrics.snapshot_compaction_build_ns += completed.build_ns;
+        // The checkpoint is already committed. Failed cleanup must never
+        // retry publication or turn an accepted log cut into an apply error.
+        if (self.hooks.state_machine) |machine| {
+            machine.snapshotCompacted(completed.group_id, completed.compact_index, completed.metadata.index) catch |err|
+                std.log.warn("raft snapshot history cleanup deferred group_id={d} compact_index={d} error={s}", .{ completed.group_id, completed.compact_index, @errorName(err) });
         }
     }
 
@@ -2678,8 +2889,11 @@ pub const MultiRaft = struct {
         if (self.recovery_permits.get(.{ .group_id = group_id, .reason = .persistence_ready_too_large })) |permit| {
             if (self.scheduler.round() <= permit.expires_after_round) limit = @max(limit, permit.allowance_bytes);
         }
-        if (self.pending_persistence.count() != 0) limit = @min(limit, self.cfg.max_pending_persistence_bytes -| self.pending_persistence_bytes);
-        return .{ .max_bytes = limit };
+        const available = if (self.pending_persistence.count() != 0)
+            @min(limit, self.cfg.max_pending_persistence_bytes -| self.pending_persistence_bytes)
+        else
+            limit;
+        return .{ .max_bytes = available, .max_single_bytes = limit };
     }
 
     fn retainMaintenance(self: *MultiRaft, group_id: core.types.GroupId, operation: storage_iface.PendingReadyPersistence, kind: @FieldType(PendingPersistence, "kind")) void {
@@ -2735,9 +2949,21 @@ pub const MultiRaft = struct {
             self.pending_outbox.approxBytes() +| total_bytes <= self.cfg.max_pending_outbound_bytes;
     }
 
-    fn hasApplyCapacity(self: *const MultiRaft, new_tasks: usize, new_bytes: usize) bool {
+    fn hasApplyCapacity(self: *const MultiRaft, group_id: core.types.GroupId, new_tasks: usize, new_bytes: usize) bool {
+        if (new_tasks == 0 and new_bytes == 0) return true;
         var pending_bytes: usize = 0;
-        for (self.pending_apply.items) |task| pending_bytes +|= task.approx_bytes;
+        var group_tasks: usize = 0;
+        var group_bytes: usize = 0;
+        for (self.pending_apply.items) |task| {
+            pending_bytes +|= task.approx_bytes;
+            if (task.group_id != group_id) continue;
+            group_tasks += 1;
+            group_bytes +|= task.approx_bytes;
+        }
+        // Allow one large first task within the host budget. Otherwise an
+        // idle group can be starved indefinitely by a busy neighbour.
+        if (group_tasks +| new_tasks > self.cfg.max_group_apply_tasks) return false;
+        if (group_tasks > 0 and group_bytes +| new_bytes > self.cfg.max_group_apply_bytes) return false;
         return self.pending_apply.items.len +| new_tasks <= self.cfg.max_pending_apply_tasks and
             pending_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
     }
@@ -3159,7 +3385,7 @@ fn approxMessagesSize(messages: []const core.Message) usize {
 
 fn approxReadStatesSize(read_states: []const core.ReadState) usize {
     var total: usize = 0;
-    for (read_states) |read_state| total += 16 + read_state.request_ctx.len;
+    for (read_states) |read_state| total +|= @sizeOf(core.ReadState) +| read_state.request_ctx.len;
     return total;
 }
 
@@ -3813,6 +4039,57 @@ test "snapshot submission backpressure cannot starve control traffic and honors 
     try std.testing.expect(deadline_outbox.isEmpty());
 }
 
+test "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion" {
+    const t = std.testing;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var voters = [_]u64{1};
+    var learners = [_]u64{2};
+    try store.applySnapshot(.{
+        .metadata = .{ .index = 11, .term = 2, .conf_state = .{ .voters = &voters, .learners = &learners } },
+        .data = &.{},
+    });
+    try store.append(&.{ .{ .index = 12, .term = 2 }, .{ .index = 13, .term = 2 } });
+    store.setHardState(.{ .current_term = 2, .commit_index = 13 });
+    var peers = [_]u64{ 1, 2 };
+    var replica = try group_mod.Group.init(t.allocator, .{
+        .group_id = 7,
+        .local_node_id = 1,
+        .raft_config = .{ .id = 1, .group_id = 7, .peers = &peers, .applied = 13, .pre_vote = false },
+        .storage = store.storage(),
+    });
+    defer replica.deinit();
+    try replica.campaign();
+    const state = replica.status();
+    try replica.admitSnapshotTransfer(state.hard.current_term, state.conf_state);
+    const engine = &replica.raw_node.raft;
+    const peer = &engine.progress[std.mem.indexOfScalar(u64, engine.peers, 2).?];
+    peer.* = .{
+        .match_index = 0,
+        .next_index = 14,
+        .recent_active = true,
+        .pending_snapshot_attempt = .{ .leader_term = state.hard.current_term, .snapshot_index = 13, .snapshot_term = 2, .generation = 1, .delivery_confirmed = true },
+    };
+    const initial = replica.learnerCompactionLimit();
+    try t.expectEqual(@as(?u64, 11), initial);
+    try t.expectEqual(@as(?u64, 11), MultiRaft.checkpointBoundary(null, 11, initial, true));
+    try t.expectEqual(@as(?u64, 11), MultiRaft.checkpointBoundary(13, 11, initial, true));
+    try t.expectEqual(@as(?u64, null), MultiRaft.checkpointBoundary(13, 11, initial, false));
+    try t.expect(!replica.learnerReadyForPromotion(2, 13));
+    peer.pending_snapshot_attempt = null;
+    peer.match_index = 12;
+    try t.expectEqual(@as(?u64, 12), MultiRaft.checkpointBoundary(13, 11, replica.learnerCompactionLimit(), false));
+    try t.expect(!replica.learnerReadyForPromotion(2, 13));
+    try t.expect(!replica.learnerReadyForPromotion(2, 12));
+    peer.match_index = 13;
+    try t.expect(replica.learnerReadyForPromotion(2, 13));
+    try t.expect(!replica.learnerReadyForPromotion(3, 13));
+    peer.recent_active = false;
+    try t.expect(!replica.learnerReadyForPromotion(2, 13));
+    // A normal group retains the configured tail without a learner limit.
+    try t.expectEqual(@as(?u64, 12), MultiRaft.checkpointBoundary(12, 11, null, false));
+}
+
 test "synchronous snapshot submission emits an exact delivery completion" {
     const Recorder = struct {
         sends: usize = 0,
@@ -4006,6 +4283,13 @@ test "multi raft recovered snapshot admission failure leaves no live replica" {
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_snapshot_bytes.load(.acquire));
     runtime.cfg.max_pending_snapshot_bytes = 1024;
+    // A recovered snapshot may exceed the ordinary backlog. Keep the hard
+    // per-Ready limit and the independent snapshot reservation authoritative.
+    runtime.cfg.max_pending_apply_bytes = 1;
+    runtime.cfg.max_single_apply_ready_bytes = 1;
+    try std.testing.expectError(error.SnapshotAdmissionBackpressure, runtime.ensureReplica(descriptor));
+    try std.testing.expect(runtime.group(7) == null);
+    runtime.cfg.max_single_apply_ready_bytes = 1024;
     try std.testing.expect((try runtime.ensureReplica(descriptor)).created);
     try std.testing.expectEqual(@as(usize, 1), runtime.pending_apply.items.len);
     try std.testing.expect(runtime.removeGroup(7));
@@ -4110,4 +4394,20 @@ test "snapshot worker startup failure leaves no task and can be drained" {
     defer worker.deinit();
     try std.testing.expectError(error.ConcurrencyUnavailable, worker.start());
     try std.testing.expect(worker.future == null);
+}
+
+test "applied log payload pressure ignores unstable entries and retains a bounded suffix" {
+    var cfg = RuntimeConfig{ .applied_log_payload_high_water = 10 };
+    var payload: [10]u8 = @splat(0);
+    const entries = [_]core.types.Entry{
+        .{ .index = 41, .data = payload[0..4] },
+        .{ .index = 42, .data = payload[0..2] },
+        .{ .index = 43, .data = payload[0..4] },
+        .{ .index = 44, .data = &payload },
+    };
+    try std.testing.expectEqual(@as(?u64, null), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 42));
+    try std.testing.expectEqual(@as(?u64, 42), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 43));
+    try std.testing.expectEqual(@as(?u64, 44), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 44));
+    cfg.applied_log_retained_entries = 0;
+    try std.testing.expectEqual(@as(?u64, null), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 44));
 }

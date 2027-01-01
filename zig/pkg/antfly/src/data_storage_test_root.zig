@@ -28,6 +28,8 @@ const persistent_replica_state = @import("raft/storage/replica_state.zig");
 const wal_replica_state = @import("raft/storage/wal_replica_state.zig");
 
 test {
+    _ = @import("storage/data_raft_projection_wire.zig");
+    _ = @import("data/storage/shard_state_store.zig");
     _ = @import("data/storage/merge_page_projection_test.zig");
     _ = @import("data/merge_membership_admission.zig");
     _ = @import("data/fk_retirement_worker.zig");

@@ -19,6 +19,7 @@
 //! compiled on each claim owner and enlisted alongside the primary mutations in
 //! the existing durable distributed transaction protocol.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const registry = @import("../storage/db/schema_registry.zig");
 const codec = @import("../storage/db/algebraic/relational_row_codec.zig");
 const tuples = @import("../storage/db/relational/indexes/keys.zig");
@@ -369,7 +370,7 @@ pub const Plan = struct {
                 }
                 if (foreign.definition.match == .partial) {
                     const encoded = try std.json.Stringify.valueAlloc(owned, foreign.definition, .{});
-                    const definition = try std.json.parseFromSliceLeaky(native.ForeignKey, owned, encoded, .{ .allocate = .alloc_always });
+                    const definition = try record_reader.parseFromSliceLeaky(native.ForeignKey, owned, encoded, .{ .allocate = .alloc_always });
                     try partials.append(owned, .{
                         .definition = definition,
                         .parent_generation = foreign.parent_generation,

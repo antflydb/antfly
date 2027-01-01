@@ -31,6 +31,8 @@
 //! set is complete or the resolution fails with `ContextBudgetExceeded`.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const ctx = @import("context_sources.zig");
 const store = @import("context_dependency_store.zig");
@@ -125,6 +127,17 @@ pub const Reader = struct {
     request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!Page = null,
     /// Ranked retrieval (full-text relevance or vector k-NN), rank order.
     search_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, query: SearchQuery) anyerror!Page = null,
+
+    /// A busy reader cannot attest the audience yet. Keep the cursor
+    /// pending and recheck the owner before rendering or commit. This
+    /// wait neither revokes a grant nor spends the pipeline failure cap.
+    pub fn statementAudienceReady(self: Reader, alloc: Allocator) !bool {
+        const ready = self.statement_audience_ready_fn orelse return false;
+        return ready(self.ptr, alloc) catch |err| switch (err) {
+            error.ReadUnavailable, error.StorageReadTemporarilyUnavailable => return error.ArtifactPublicationPending,
+            else => return err,
+        };
+    }
 
     pub fn isOwn(self: Reader, table_id: []const u8) bool {
         return table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id);
@@ -585,7 +598,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     // Frontier vector: one opaque position per table identity, never a scalar
     // pretending to order independent tables.
     const frontiers = positions[0..frontier_count];
-    std.mem.sort(Position, frontiers, {}, Position.lt);
+    stable_sort.sort(Position, frontiers, {}, Position.lt);
     var frontier = std.ArrayListUnmanaged(u8).empty;
     try frontier.append(a, '{');
     for (frontiers, 0..) |position, i| {
@@ -596,11 +609,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     }
     try frontier.append(a, '}');
     const inherited = audience.identities.keys();
-    std.mem.sort([]const u8, inherited, {}, struct {
-        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-            return std.mem.lessThan(u8, lhs, rhs);
-        }
-    }.lessThan);
+    @import("../../sort_strings.zig").sort(inherited);
     if (record_audience and (inherited.len != 0 or !audience.complete)) {
         // The generation digest must change even when a new source has
         // reproduced exactly the same bytes. Otherwise reuse would keep
@@ -705,7 +714,7 @@ const InputAudience = struct {
             if (server) break;
             server = store.parseServerTableIdentity(bound.source.table_id) != null;
         }
-        const active = if (reader.statement_audience_ready_fn) |ready| server and try ready(reader.ptr, a) else false;
+        const active = server and try reader.statementAudienceReady(a);
         if (!active) {
             if (server and self.statement_inputs != null) return error.TableTopologyProtocolUpgradeRequired;
             for (self.identities.keys()) |id| if (store.StatementAudience.matches(id)) return error.TableTopologyProtocolUpgradeRequired;
@@ -784,7 +793,7 @@ fn logicalRow(work: *Workspace, a: Allocator, reader: Reader, source: *const ctx
     if (statement_inputs) |encoded| {
         if (row != .object) return error.InvalidDependencyState;
         const wire = @import("../context_host_wire.zig");
-        const approved = try std.json.parseFromSliceLeaky(wire.ApprovedStatementInputs, a, encoded, .{});
+        const approved = try record_reader.parseFromSliceLeaky(wire.ApprovedStatementInputs, a, encoded, .{});
         const values = try approved.capture.statementValues(a, source.artifact_names);
         try audience.include(work.keep, try approved.capture.resolved(a));
         audience.includeStatement(key, encoded);
@@ -1021,7 +1030,7 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
     }
     if (source.order_by != null) return top.finish(work, bound, tuples);
     if (key_ordered) return members.items;
-    std.mem.sort(ctx.ConsumedInput, members.items, {}, struct {
+    stable_sort.sort(ctx.ConsumedInput, members.items, {}, struct {
         fn lt(_: void, l: ctx.ConsumedInput, r: ctx.ConsumedInput) bool {
             return std.mem.lessThan(u8, l.key, r.key);
         }
@@ -1055,11 +1064,7 @@ fn resolveGraph(work: *Workspace, reader: Reader, bound: *const ctx.Bound, tuple
     var depth: u8 = 0;
     while (depth < g.depth and frontier.items.len != 0) : (depth += 1) {
         var next = std.ArrayListUnmanaged([]const u8).empty;
-        std.mem.sort([]const u8, frontier.items, {}, struct {
-            fn lt(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.lt);
+        @import("../../sort_strings.zig").sort(frontier.items);
         for (frontier.items) |node| {
             if (source.isLive()) try tuples.append(work.keep, .{ .spec = bound.spec, .tuple = ctx.graphTuple(bound.spec, node) });
             const edges = try edges_fn(reader.ptr, alloc, source.table_id, g.graph_index, node, g.edge_types, g.direction, .{ .limit = g.max_fanout + 1, .include_generated = g.include_generated });
@@ -1078,7 +1083,7 @@ fn resolveGraph(work: *Workspace, reader: Reader, bound: *const ctx.Bound, tuple
     var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
     var order = std.ArrayListUnmanaged(Visit).empty;
     for (visited.values()[1..]) |v| try order.append(a, v);
-    std.mem.sort(Visit, order.items, {}, struct {
+    stable_sort.sort(Visit, order.items, {}, struct {
         fn lt(_: void, l: Visit, r: Visit) bool {
             if (l.depth != r.depth) return l.depth < r.depth;
             return std.mem.lessThan(u8, l.key, r.key);
@@ -1502,6 +1507,13 @@ test "statement audience propagates through inherited captures without row autho
 test "statement coverage changes the generation of identical ordinary server inputs only after activation" {
     const a = testing.allocator;
     const Ready = struct {
+        fn failing(comptime cause: anyerror) *const fn (*anyopaque, Allocator) anyerror!bool {
+            return struct {
+                fn check(_: *anyopaque, _: Allocator) anyerror!bool {
+                    return cause;
+                }
+            }.check;
+        }
         fn enabled(_: *anyopaque, _: Allocator) !bool {
             return true;
         }
@@ -1523,6 +1535,10 @@ test "statement coverage changes the generation of identical ordinary server inp
     var original = try resolveAlloc(a, reader, &bindings, .{});
     defer original.deinit(a);
     try testing.expect(!original.statement_coverage);
+    inline for (.{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable }) |err| {
+        reader.statement_audience_ready_fn = Ready.failing(err);
+        try testing.expectError(error.ArtifactPublicationPending, resolveAlloc(a, reader, &bindings, .{}));
+    }
     reader.statement_audience_ready_fn = Ready.enabled;
     var covered = try resolveAlloc(a, reader, &bindings, .{});
     defer covered.deinit(a);
@@ -1530,6 +1546,10 @@ test "statement coverage changes the generation of identical ordinary server inp
     try testing.expectEqual(@as(usize, 1), covered.inputs.len);
     try testing.expectEqualStrings(original.rendered.json, covered.rendered.json);
     try testing.expect(!std.meta.eql(original.rendered.fingerprint, covered.rendered.fingerprint));
+    inline for (.{ error.RowPolicyDenied, error.StoredDestinationAuthorizationRevoked, error.Canceled, error.DeadlineExceeded, error.ContextDependencyNotOwner }) |err| {
+        reader.statement_audience_ready_fn = Ready.failing(err);
+        try testing.expectError(err, reader.statementAudienceReady(a));
+    }
     reader.own_table_id = "local";
     var isolated = try resolveAlloc(a, reader, &bindings, .{});
     defer isolated.deinit(a);

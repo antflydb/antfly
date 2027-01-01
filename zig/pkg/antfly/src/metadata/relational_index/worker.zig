@@ -17,6 +17,7 @@
 //! lease; receiving owners independently authorize every physical operation.
 //! Native receipts never substitute for committed data-Raft effects.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const work = @import("work.zig");
 const publication = @import("publication.zig");
@@ -166,7 +167,7 @@ const Owner = struct {
         };
         defer alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > publication.CancellationStatus.max_wire_bytes) return error.InvalidCatalogRecord;
-        var response = try std.json.parseFromSlice(publication.CancellationStatus, alloc, bytes, .{ .ignore_unknown_fields = false });
+        var response = try record_reader.parseFromSlice(publication.CancellationStatus, alloc, bytes, .{ .ignore_unknown_fields = false });
         defer response.deinit();
         const canceled = try response.value.isCanceled(request);
         if (response.value.replication_pending) {
@@ -236,14 +237,14 @@ const Job = struct {
         const bytes = try host.workJson(alloc, query);
         defer alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > work.max_wire_bytes) return error.InvalidCatalogRecord;
-        return std.json.parseFromSlice(work.Response, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = work.max_route_bytes });
+        return record_reader.parseFromSlice(work.Response, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = work.max_route_bytes });
     }
     fn status(self: *Job, host: anytype, context_: operation.RequestContext, call: calls.Call) !std.json.Parsed(publication.AckStatus) {
         const alloc = self.allocator();
         const bytes = try host.systemCatalog(alloc, context_, call);
         defer alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > publication.max_ack_status_bytes) return error.InvalidIndexOwnerReceipt;
-        return std.json.parseFromSlice(publication.AckStatus, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        return record_reader.parseFromSlice(publication.AckStatus, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
     fn retireOwner(self: *Job, index: usize) void {
         self.owners[index].?.deinit(self.allocator());
@@ -380,7 +381,7 @@ const Job = struct {
                 };
                 defer alloc.free(bytes);
                 if (bytes.len == 0 or bytes.len > publication.DecisionStatus.max_wire_bytes) return error.InvalidCatalogRecord;
-                var response = try std.json.parseFromSlice(publication.DecisionStatus, alloc, bytes, .{ .ignore_unknown_fields = false });
+                var response = try record_reader.parseFromSlice(publication.DecisionStatus, alloc, bytes, .{ .ignore_unknown_fields = false });
                 defer response.deinit();
                 if (response.value.replication_pending) {
                     owner.stage = .resolve_decision;
@@ -796,7 +797,7 @@ pub const Coordinator = struct {
                     failure = error.InvalidCatalogRecord;
                     break :blk;
                 }
-                var parsed = std.json.parseFromSlice(work.Response, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
+                var parsed = record_reader.parseFromSlice(work.Response, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
                     failure = err;
                     break :blk;
                 };

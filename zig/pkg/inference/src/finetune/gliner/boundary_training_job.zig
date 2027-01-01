@@ -203,7 +203,7 @@ pub fn validate(config: Config) !void {
     if (try std.math.add(usize, config.export_limits.max_scratch_bytes, 4 * mib) > config.memory.job_bytes) return error.BoundaryTrainingRunLimitExceeded;
     for ([_][]const u8{ config.source_dir, config.train_file, config.output_dir }) |path| if (!pathValid(path)) return error.InvalidBoundaryTrainingJobPath;
     for ([_]?[]const u8{ config.calibration_file, config.test_file, config.resume_from }) |path| if (path) |value| if (!pathValid(value)) return error.InvalidBoundaryTrainingJobPath;
-    if (config.qat) |q| try qat_mod.validate(q, config.peft, config.execution == .resident_cuda);
+    if (config.qat) |q| try qat_mod.validate(q, config.peft, config.execution.backendKind() == .cuda);
     if (config.run.adapter_config_sha256 != null) return error.InvalidBoundaryTrainingJob;
     if (config.resume_from == null and config.expected_restore_state_sha256 != null) return error.InvalidBoundaryTrainingJob;
     const adapter = config.run.mode == .lora or config.run.mode == .dora;
@@ -219,7 +219,7 @@ pub fn validate(config: Config) !void {
         if (value.expected_teacher) |expected| if (expected.precision != .fp32) return error.QuantizedBoundaryTrainingUnsupported;
     }
     if (config.memory.host_bytes == 0 or config.memory.backend_bytes == 0 or config.memory.combined_bytes == 0 or config.memory.optimizer_state_bytes == 0 or config.memory.optimizer_transaction_bytes == 0 or config.dataset_limits.max_host_bytes == 0) return error.InvalidBoundaryTrainingJob;
-    if (config.execution != .native and (config.memory.backend_metadata_bytes == 0 or config.memory.backend_metadata_bytes >= config.memory.backend_bytes)) return error.InvalidBoundaryTrainingJob;
+    if (config.execution.isResident() and (config.memory.backend_metadata_bytes == 0 or config.memory.backend_metadata_bytes >= config.memory.backend_bytes)) return error.InvalidBoundaryTrainingJob;
     if (config.run.batch_size == 0 or config.run.batch_size > 64 or config.tokenization.max_text_words == 0 or config.tokenization.max_sequence_tokens == 0 or config.tokenization.max_queries == 0) return error.InvalidBoundaryTrainingJob;
     const input = config.training_limits.encoder.input;
     if (config.run.batch_size > input.max_batch or config.tokenization.max_text_words > input.max_text_words or
@@ -254,7 +254,7 @@ fn admissionAmounts(config: Config, source_reserved: usize) !memory.AdmissionAmo
     // trainer is built. Charge the larger phase, never sum disjoint lifetimes.
     const preflight = try std.math.add(usize, fixed, try std.math.mul(usize, datasets, config.dataset_limits.max_host_bytes));
     const training = try std.math.add(usize, fixed, try std.math.add(usize, config.dataset_limits.max_host_bytes, try std.math.add(usize, config.memory.host_bytes, config.memory.backend_bytes)));
-    const amounts: memory.AdmissionAmounts = if (config.execution == .native)
+    const amounts: memory.AdmissionAmounts = if (!config.execution.isResident())
         .{ .host_scratch_bytes = @max(preflight, training) }
     else
         .{
@@ -280,8 +280,8 @@ pub fn execute(a: Allocator, io: std.Io, config: Config, admission: *memory.Admi
 
 fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.AdmissionController, execution: Execution, outer_control: ?Control, budget: *Budget) !Result {
     try validate(config);
-    if (comptime !@import("build_options").enable_metal) if (config.execution == .resident_metal) return error.UnsupportedBoundaryTrainingBackend;
-    if (comptime !@import("build_options").enable_cuda) if (config.execution == .resident_cuda) return error.UnsupportedBoundaryTrainingBackend;
+    if (comptime !@import("build_options").enable_metal) if (config.execution.backendKind() == .metal) return error.UnsupportedBoundaryTrainingBackend;
+    if (comptime !@import("build_options").enable_cuda) if (config.execution.backendKind() == .cuda) return error.UnsupportedBoundaryTrainingBackend;
     var bounded_control = outer_control orelse Control{};
     bounded_control.io = io;
     const deadline = try std.math.add(u64, platform.time.monotonicNs(), try std.math.mul(u64, config.timeout_seconds, std.time.ns_per_s));
@@ -289,7 +289,7 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
     const control: ?Control = bounded_control;
     try check(control);
     const world = try parallel.World.load();
-    if (world.size > 1 and config.execution != .resident_cuda) return error.UnsupportedBoundaryTrainingBackend;
+    if (world.size > 1 and config.execution.backendKind() != .cuda) return error.UnsupportedBoundaryTrainingBackend;
     if (world.rank == 0) {
         // Reject reuse before acquiring a model reservation or reading datasets.
         // createDir below remains the exclusive publication guard against races.
@@ -302,7 +302,7 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
     const teacher_reserved: usize = if (config.distillation) |value| try source_mod.reservation(io, value.teacher_dir, config.source_limits, control) else 0;
     const reserved = try std.math.add(usize, source_reserved, teacher_reserved);
     const combined = try admissionBytes(config, reserved);
-    var lease = try admission.tryAcquire(if (config.execution != .native) .gpu else .cpu, .{ .host_limit_bytes = config.memory.combined_bytes, .backend_limit_bytes = config.memory.backend_bytes, .combined_limit_bytes = config.memory.combined_bytes }, try admissionAmounts(config, reserved), true);
+    var lease = try admission.tryAcquire(if (config.execution.isResident()) .gpu else .cpu, .{ .host_limit_bytes = config.memory.combined_bytes, .backend_limit_bytes = config.memory.backend_bytes, .combined_limit_bytes = config.memory.combined_bytes }, try admissionAmounts(config, reserved), true);
     defer lease.release();
     const scratch = budget.allocator();
     var train = try openDataset(a, config.train_file, config.dataset_limits, .train, control);
@@ -375,7 +375,7 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
     defer trainer.deinit();
     var group: ?parallel.Group = null;
     defer if (group) |*active| active.deinit();
-    if (config.execution == .resident_cuda) {
+    if (config.execution.backendKind() == .cuda) {
         try world.validate(trainer.run_plan.data.examples, config.run.batch_size);
         const ctx = &trainer.backend.cuda_backend.?.ctx;
         try ctx.makeCurrent();
@@ -434,7 +434,7 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
         .config = config,
         .backend = @tagName(config.execution.backendKind()),
         .math_policy = "strict_f32_activations_v1",
-        .training_contract = if (config.execution != .native) "boundary-resident-training-v1" else "boundary-native-training-v1",
+        .training_contract = if (config.execution.isResident()) "boundary-resident-training-v1" else "boundary-native-training-v1",
         .observed_executable = .{ .path = executable_path, .digest = executable_digest },
         .zig_version = @import("builtin").zig_version_string,
         .architecture = @tagName(@import("builtin").cpu.arch),

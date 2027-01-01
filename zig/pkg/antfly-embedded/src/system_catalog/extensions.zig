@@ -15,6 +15,7 @@
 
 //! Durable database-scoped extension identity and typed callable membership.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const domain = @import("domain.zig");
 const records = @import("routines.zig");
 const A = std.mem.Allocator;
@@ -66,7 +67,7 @@ pub const Record = struct {
     }
     pub fn decode(a: A, resource: domain.Resource) !Record {
         if (resource.kind != .extension) return error.InvalidSqlExtensionRecord;
-        const result = try std.json.parseFromSliceLeaky(Record, a, resource.source_json, .{ .allocate = .alloc_always });
+        const result = try record_reader.parseFromSliceLeaky(Record, a, resource.source_json, .{ .allocate = .alloc_always });
         try result.validate();
         if (result.id != resource.id or result.database_id != resource.parent_id or !std.mem.eql(u8, result.package_name, resource.name)) return error.InvalidSqlExtensionRecord;
         return result;

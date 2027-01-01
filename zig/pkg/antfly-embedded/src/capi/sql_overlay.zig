@@ -18,6 +18,7 @@
 //! subsequent statements and savepoint rollback cannot alter an open cursor.
 const h = @import("handles.zig");
 const std = h.std;
+const stable_sort = @import("../common/stable_sort.zig");
 const d = h.antfly.capi_dependencies;
 const catalog = d.sql_catalog;
 const Json = std.json.Value;
@@ -182,7 +183,7 @@ pub fn open(alloc: std.mem.Allocator, native: catalog.Cursor, session: *Session,
         }
         try rows.append(a, try (catalog.Row{ .id = row.id, .version = row.version, .value = .{ .object = projected }, .sql_nulls = projected_nulls, .expected_content_digest = row.expected_content_digest, .document = row.document }).cloneOwned(a));
     }
-    std.mem.sort(catalog.Row, rows.items, {}, struct {
+    stable_sort.sort(catalog.Row, rows.items, {}, struct {
         fn less(_: void, arow: catalog.Row, brow: catalog.Row) bool {
             return std.mem.lessThan(u8, arow.id, brow.id);
         }

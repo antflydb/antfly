@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const platform_time = @import("antfly_platform").time;
 const db_mod = struct {
@@ -93,6 +95,8 @@ pub const LocalTableRuntimeStatus = struct {
     disk_bytes_known: bool = false,
     created_at_millis: u64 = 0,
     stats: db_mod.types.DBStats,
+    // Residency hint only. A receipt's own LSN determines its durability.
+    replication_outbox_pending: bool = false,
     lsm_storage_stats: ?LsmStorageStats = null,
     source_vectors: ?@import("../storage/artifact_payload.zig").Stats = null,
 
@@ -217,6 +221,8 @@ pub const TableRuntimeSummary = struct {
     async_indexing: db_mod.types.AsyncIndexingStats = .{},
     lsm_storage: LsmStorageStats = .{},
     lsm_storage_observed: usize = 0,
+    lsm_oldest_sample_ns: u64 = 0,
+    lsm_newest_sample_ns: u64 = 0,
 };
 
 /// Stable status-plane failure classes. This deliberately does not import
@@ -246,6 +252,9 @@ const TargetedIndexAuthority = struct {
         // the proof supplied by the resident owner until the all-group handoff
         // completes, even if a cache-only refresh replaces the visible row.
         serviceable: bool = false,
+        // A status sample may itself be authoritative and yet report no
+        // usable generation. A bare RPC acknowledgement has no such sample.
+        observation_generation: ?u64 = null,
     };
 
     const Identity = struct {
@@ -336,10 +345,19 @@ const TargetedIndexAuthority = struct {
     // a cached runtime observation at the time of publication.
     expected_handoff_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
     handoff_topology_bound: bool = false,
+    // A first positive resident ACK may validate an existing coordinator
+    // placeholder. After reassignment it cannot validate an old owner's row.
+    placement_observation_generation: u64 = 0,
     // Independent convergence watermarks by shard/group. These are attached
     // to the exact expectation above, so a delayed event for a retired
     // incarnation cannot fence its same-name replacement.
     convergence_requirements: std.AutoHashMapUnmanaged(u64, ConvergenceRequirement) = .empty,
+
+    fn acceptsObservation(self: *const @This(), generation: u64) bool {
+        return generation >= self.accept_target_after_observation_generation and
+            generation >= self.expectation_observation_generation and
+            generation >= self.placement_observation_generation;
+    }
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         self.handoff_groups.deinit(alloc);
@@ -1341,6 +1359,9 @@ pub const TableRuntimeSnapshotCache = struct {
         authority.expectation_observation_generation = self.next_observation_generation;
         authority.target_authority_handed_off = false;
         authority.handoff_groups.clearRetainingCapacity();
+        // Failures belong to the desired identity, including an explicit
+        // absence. Rebinding the same identity returned above.
+        authority.terminal_failures.clearRetainingCapacity();
         authority.convergence_requirements.clearRetainingCapacity();
         markTargetObservationStaleLocked(state, index_name);
         self.syncReadViewAuthorityLocked(table_name, state);
@@ -1376,6 +1397,12 @@ pub const TableRuntimeSnapshotCache = struct {
             self.invalidateTableStateLocked(table_name, state);
             return false;
         };
+        const previous_acks = authority.handoff_groups.count();
+        const previous_count = authority.expected_handoff_groups.count();
+        const already_bound = authority.handoff_topology_bound;
+        const added = for (group_ids) |group_id| {
+            if (!authority.expected_handoff_groups.contains(group_id)) break true;
+        } else false;
         authority.expected_handoff_groups.clearRetainingCapacity();
         for (group_ids) |group_id| {
             if (authority.expected_handoff_groups.contains(group_id)) continue;
@@ -1391,6 +1418,21 @@ pub const TableRuntimeSnapshotCache = struct {
         while (failed.next()) |entry| {
             if (!authority.expected_handoff_groups.contains(entry.key_ptr.*))
                 authority.terminal_failures.removeByPtr(entry.key_ptr);
+        }
+        // The same owner can recapture a different placement after an
+        // error. Preserve acknowledgements in the intersection, but never
+        // carry a completed handoff across an added or removed group.
+        const retained = authority.handoff_groups.count();
+        const changed = already_bound and (added or previous_count != authority.expected_handoff_groups.count());
+        if (changed or retained != previous_acks or
+            (authority.target_authority_handed_off and retained != authority.expected_handoff_groups.count()))
+        {
+            // Do not let a status sampled before a placement change supply
+            // the first observation for a replacement owner. Reordered or
+            // duplicate IDs in the same set must not move this boundary.
+            authority.placement_observation_generation = self.next_observation_generation;
+            authority.target_authority_handed_off = false;
+            markTargetObservationStaleLocked(state, index_name);
         }
         _ = self.advanceTargetedIndexAuthorityLocked(state);
         self.syncReadViewAuthorityLocked(table_name, state);
@@ -1490,7 +1532,7 @@ pub const TableRuntimeSnapshotCache = struct {
             (targetExpectationIsAbsent(authority.expectation) and
                 authority.terminal_failures.contains(group_id))) return false;
         authority.handoff_groups.ensureUnusedCapacity(self.alloc, 1) catch return false;
-        recordTargetGroupAcknowledgement(authority, group_id, serviceable);
+        recordTargetGroupAcknowledgement(authority, group_id, .{ .serviceable = serviceable });
         if (self.advanceTargetedIndexAuthorityLocked(state))
             self.syncReadViewAuthorityLocked(table_name, state)
         else
@@ -1549,7 +1591,7 @@ pub const TableRuntimeSnapshotCache = struct {
             authority.target_authority_handed_off = false;
             _ = authority.handoff_groups.remove(group_id);
         } else {
-            recordTargetGroupAcknowledgement(authority, group_id, false);
+            recordTargetGroupAcknowledgement(authority, group_id, .{});
         }
         authority.terminal_failures.putAssumeCapacity(group_id, .{
             .expectation = authority.expectation,
@@ -1749,7 +1791,10 @@ pub const TableRuntimeSnapshotCache = struct {
             .exact => |identity| identity,
             else => return null,
         };
-        if (exact.incarnation == item.coverage_generation) return null;
+        // A schema-derived index can change its physical configuration
+        // without a drop and recreate. Only a newer catalog observation
+        // matching the fresh writer may replace the settled expectation.
+        if (indexMatchesAuthorityIdentity(item, exact)) return null;
         return authority;
     }
 
@@ -2581,7 +2626,7 @@ pub const TableRuntimeSnapshotCache = struct {
         var ordered_len: usize = 0;
         var it = state.groups.valueIterator();
         while (it.next()) |status| : (ordered_len += 1) ordered[ordered_len] = status;
-        std.mem.sort(*const LocalTableRuntimeStatus, ordered, {}, lessThanGroupIdPtr);
+        stable_sort.sort(*const LocalTableRuntimeStatus, ordered, {}, lessThanGroupIdPtr);
 
         const items = try alloc.alloc(LocalTableRuntimeStatus, state.groups.count());
         var initialized: usize = 0;
@@ -3323,6 +3368,13 @@ pub const TableRuntimeSnapshotCache = struct {
                 db_mod.types.accumulateTextMergeStats(&result.text_merge, status.stats.text_merge);
                 db_mod.types.accumulateAsyncIndexingStats(&result.async_indexing, status.stats.async_indexing);
                 if (status.lsm_storage_stats) |lsm_storage| {
+                    // Unknown timestamps stay unknown even if every other
+                    // group returned a fresh observation.
+                    result.lsm_oldest_sample_ns = if (result.lsm_storage_observed == 0)
+                        lsm_storage.sample_started_ns
+                    else
+                        @min(result.lsm_oldest_sample_ns, lsm_storage.sample_started_ns);
+                    result.lsm_newest_sample_ns = @max(result.lsm_newest_sample_ns, lsm_storage.sample_started_ns);
                     result.lsm_storage_observed += 1;
                     lsm_backend.Backend.accumulateMaintenanceStats(
                         &result.lsm_storage.maintenance,
@@ -3458,10 +3510,7 @@ pub const TableRuntimeSnapshotCache = struct {
                 for (owned.stats.indexes) |item| {
                     const authority = state.index_authorities.getPtr(item.name) orelse continue;
                     if (!authority.transition_active or authority.target_authority_handed_off or
-                        (authority.handoff_topology_bound and
-                            !authority.expected_handoff_groups.contains(owned.group_id)) or
-                        observation_generation < authority.accept_target_after_observation_generation or
-                        observation_generation < authority.expectation_observation_generation or
+                        !authority.acceptsObservation(observation_generation) or
                         !targetAuthorityAcceptsIdentity(authority.*, item)) continue;
                     acknowledgement_candidates.putAssumeCapacity(.{
                         .index_name = state.index_authorities.getKey(item.name).?,
@@ -3483,8 +3532,7 @@ pub const TableRuntimeSnapshotCache = struct {
                             !authority.expected_handoff_groups.contains(owned.group_id)) or
                         !targetExpectationIsAbsent(authority.expectation) or
                         authority.terminal_failures.contains(owned.group_id) or
-                        observation_generation < authority.accept_target_after_observation_generation or
-                        observation_generation < authority.expectation_observation_generation or
+                        !authority.acceptsObservation(observation_generation) or
                         raw_lookup.by_name.contains(entry.key_ptr.*)) continue;
                     acknowledgement_candidates.putAssumeCapacity(.{
                         .index_name = entry.key_ptr.*,
@@ -3569,7 +3617,7 @@ pub const TableRuntimeSnapshotCache = struct {
         }
         var acknowledged_status_it = state.groups.valueIterator();
         while (acknowledged_status_it.next()) |status| {
-            for (status.stats.indexes) |effective| {
+            for (status.stats.indexes) |*effective| {
                 const candidate_key = TargetAuthorityAcknowledgementKey{
                     .index_name = effective.name,
                     .group_id = status.group_id,
@@ -3578,12 +3626,8 @@ pub const TableRuntimeSnapshotCache = struct {
                 const authority = state.index_authorities.getPtr(effective.name) orelse continue;
                 if (!authority.transition_active or authority.target_authority_handed_off or
                     authority.transition_revision != candidate.transition_revision or
-                    !targetObservationHandsOffAuthority(effective, status.*, authority.expectation)) continue;
-                recordTargetGroupAcknowledgement(
-                    authority,
-                    status.group_id,
-                    candidate.serviceable,
-                );
+                    !targetObservationHandsOffAuthority(effective.*, status.*, authority.expectation)) continue;
+                recordExactTargetObservation(authority, status.*, effective, candidate.serviceable);
             }
         }
         var absence_candidate_it = acknowledgement_candidates.iterator();
@@ -3596,7 +3640,7 @@ pub const TableRuntimeSnapshotCache = struct {
                 effective_presence.contains(candidate.key_ptr.*)) continue;
             const status = state.groups.get(candidate.key_ptr.group_id) orelse continue;
             if (status.metadata.freshness != .fresh) continue;
-            recordTargetGroupAcknowledgement(authority, candidate.key_ptr.group_id, false);
+            recordTargetGroupAcknowledgement(authority, candidate.key_ptr.group_id, .{});
         }
         _ = self.advanceTargetedIndexAuthorityLocked(state);
         self.settleReleasedIndexAuthoritiesLocked(state);
@@ -3741,13 +3785,40 @@ pub const TableRuntimeSnapshotCache = struct {
     fn recordTargetGroupAcknowledgement(
         authority: *TargetedIndexAuthority,
         group_id: u64,
-        serviceable: bool,
+        ack: TargetedIndexAuthority.GroupAcknowledgement,
     ) void {
         const entry = authority.handoff_groups.getOrPutAssumeCapacity(group_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         // A later catch-up/cache observation cannot revoke a serving proof
         // already supplied by this exact incarnation's resident owner.
-        entry.value_ptr.serviceable = entry.value_ptr.serviceable or serviceable;
+        entry.value_ptr.serviceable = entry.value_ptr.serviceable or ack.serviceable;
+        if (ack.observation_generation) |generation| entry.value_ptr.observation_generation = generation;
+    }
+
+    // Both refresh paths have checked the raw owner's name, incarnation
+    // and observation boundary. A local transition fences only its members.
+    // An independently observed remote row can speak for itself, never for
+    // a missing local owner. A cached or retained sibling cannot enter here.
+    fn recordExactTargetObservation(
+        authority: *TargetedIndexAuthority,
+        status: LocalTableRuntimeStatus,
+        effective: *db_mod.types.DBIndexStats,
+        raw_serviceable: bool,
+    ) void {
+        const serviceable = raw_serviceable or targetObservationProvesServiceability(
+            effective.*,
+            status,
+            authority.expectation,
+        );
+        effective.runtime_observation_serviceable = serviceable;
+        if (authority.handoff_topology_bound and !authority.expected_handoff_groups.contains(status.group_id)) {
+            effective.runtime_observation_stale = false;
+            return;
+        }
+        recordTargetGroupAcknowledgement(authority, status.group_id, .{
+            .serviceable = serviceable,
+            .observation_generation = status.cache_observation_generation,
+        });
     }
 
     fn recordGroupTargetAuthorityAcknowledgementsLocked(
@@ -3769,26 +3840,13 @@ pub const TableRuntimeSnapshotCache = struct {
             const item = observed_indexes[observed_position];
             const authority = state.index_authorities.getPtr(effective.name) orelse continue;
             if (!authority.transition_active or authority.target_authority_handed_off or
-                (authority.handoff_topology_bound and
-                    !authority.expected_handoff_groups.contains(status.group_id)) or
-                status.cache_observation_generation < authority.accept_target_after_observation_generation or
-                status.cache_observation_generation < authority.expectation_observation_generation or
+                !authority.acceptsObservation(status.cache_observation_generation) or
                 !targetAuthorityAcceptsIdentity(authority.*, item)) continue;
             // Presence and identity must come from this observation; serving
             // visibility may come from the same-incarnation snapshot retained
             // by the merge policy while its owner reports catch-up.
             if (!targetObservationHandsOffAuthority(effective.*, status.*, authority.expectation)) continue;
-            // Record each group's serving proof when that owner publishes it,
-            // independently of the later all-groups identity handoff. The row
-            // remains stale for aggregate admission until every group acks,
-            // but a cached refresh can safely retain this exact proof.
-            const serviceable = targetObservationProvesServiceability(
-                effective.*,
-                status.*,
-                authority.expectation,
-            );
-            effective.runtime_observation_serviceable = serviceable;
-            recordTargetGroupAcknowledgement(authority, status.group_id, serviceable);
+            recordExactTargetObservation(authority, status.*, effective, targetObservationProvesServiceability(item, status.*, authority.expectation));
         }
 
         // Absence has no index row to drive the name lookup. Active absence
@@ -3802,11 +3860,10 @@ pub const TableRuntimeSnapshotCache = struct {
                     !authority.expected_handoff_groups.contains(status.group_id)) or
                 !targetExpectationIsAbsent(authority.expectation) or
                 authority.terminal_failures.contains(status.group_id) or
-                status.cache_observation_generation < authority.accept_target_after_observation_generation or
-                status.cache_observation_generation < authority.expectation_observation_generation or
+                !authority.acceptsObservation(status.cache_observation_generation) or
                 status.metadata.freshness != .fresh or
                 observed_lookup.by_name.contains(entry.key_ptr.*)) continue;
-            recordTargetGroupAcknowledgement(authority, status.group_id, false);
+            recordTargetGroupAcknowledgement(authority, status.group_id, .{});
         }
     }
 
@@ -3836,22 +3893,21 @@ pub const TableRuntimeSnapshotCache = struct {
         while (status_it.next()) |status| {
             for (status.stats.indexes) |*item| {
                 const authority = state.index_authorities.get(item.name) orelse continue;
-                if (!authority.target_authority_handed_off or
+                if (!item.runtime_observation_stale or !authority.target_authority_handed_off or
                     !targetAuthorityAcceptsIdentity(authority, item.*)) continue;
+                // The exact owner's post-fence acknowledgement is the
+                // authority. Retained stats may belong to a former owner
+                // with the same incarnation and a different serving state.
+                const ack = authority.handoff_groups.get(status.group_id) orelse continue;
+                // An identity-only reply cannot vouch for retained serving
+                // facts. Even a positive reply cannot validate a displaced
+                // row. A surviving member can keep its exact observation.
+                if (ack.observation_generation != status.cache_observation_generation and
+                    (!ack.serviceable or status.cache_observation_generation < authority.placement_observation_generation))
+                    continue;
+                item.runtime_observation_serviceable = ack.serviceable;
                 item.runtime_observation_stale = false;
-                // Exact identity acceptance and query admission are separate
-                // authorities. A failed owner row may complete the handoff so
-                // its incarnation-scoped diagnostics become visible, but it
-                // must not manufacture a serving proof for an unpublished or
-                // blocked generation.
-                const acknowledged_serviceable = if (authority.handoff_groups.get(status.group_id)) |ack|
-                    ack.serviceable
-                else
-                    false;
-                item.runtime_observation_serviceable = item.runtime_observation_serviceable or
-                    acknowledged_serviceable or
-                    targetObservationProvesServiceability(item.*, status.*, authority.expectation);
-                item.runtime_observation_targeted_sibling = true;
+                item.runtime_observation_targeted_sibling = ack.serviceable;
             }
         }
         return true;
@@ -3872,6 +3928,7 @@ pub const TableRuntimeSnapshotCache = struct {
             const accepted = switch (authority.expectation) {
                 .unknown, .absent => false,
                 .exact => authority.target_authority_handed_off and
+                    authority.acceptsObservation(status.cache_observation_generation) and
                     targetAuthorityAcceptsIdentity(authority, item.*),
             };
             if (accepted) continue;
@@ -4137,6 +4194,13 @@ fn preserveArtifactVisibilityUsingLookup(
         const cached_index = previous_lookup.by_name.get(dst.name) orelse continue;
         const cached = &previous.stats.indexes[cached_index];
         if (cached.kind != dst.kind) continue;
+        // A schema change can keep both the index generation and the last
+        // checkpoint while the writer starts projecting a new configuration.
+        // Never copy the old publication, coverage or serviceability over an
+        // explicitly different live identity, even during sibling catch-up.
+        if (cached.coverage_identity_ready and dst.coverage_identity_ready and
+            (cached.coverage_generation != dst.coverage_generation or
+                cached.coverage_config_hash != dst.coverage_config_hash)) continue;
         const accepted_authority_continuity = if (index_authorities) |authorities|
             if (authorities.get(dst.name)) |authority|
                 (!authority.transition_active or authority.target_authority_handed_off) and
@@ -5495,7 +5559,7 @@ fn testSnapshotStatsCompleteness(alloc: std.mem.Allocator) !void {
     var cloned = cloned: {
         const json = try std.json.Stringify.valueAlloc(alloc, expected, .{});
         defer alloc.free(json);
-        var parsed = try std.json.parseFromSlice(db_mod.types.DBStats, alloc, json, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(db_mod.types.DBStats, alloc, json, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const copy = try cloneDBStats(alloc, parsed.value);
         parsed.value.text_merge.last_merge_error = .init("overwritten");
@@ -6001,6 +6065,29 @@ fn consumerTests() type {
             var superseded = (try cache.snapshot(alloc, "docs")).?;
             defer superseded.deinit(alloc);
             try std.testing.expect(superseded.items[0].stats.indexes[0].load_error == null);
+        }
+
+        test "a coalesced transition keeps failure for the same target and clears it on replan" {
+            var cache = TableRuntimeSnapshotCache.init(std.testing.allocator);
+            defer cache.deinit();
+            const transition = cache.fenceTargetedIndexPublications("docs", "thumbnail").?;
+            const exact: TableRuntimeSnapshotCache.TargetedIndexExpectation = .{ .exact = .{
+                .index_name = "thumbnail",
+                .kind = .dense_vector,
+                .incarnation = 12,
+                .config_hash = 44,
+            } };
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, exact));
+            try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "thumbnail", transition, &.{7}));
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.RecordTerminalFailureResult.recorded, cache.recordTargetedIndexTerminalFailure("docs", "thumbnail", transition, exact, 7, .publication_failed));
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, exact));
+            const authority = cache.tables.get("docs").?.index_authorities.getPtr("thumbnail").?;
+            try std.testing.expect(authority.terminal_failures.contains(7));
+
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, .absent));
+            try std.testing.expect(cache.acknowledgeTargetedIndexGroup("docs", "thumbnail", transition, .absent, 7, false));
+            try std.testing.expect(!authority.terminal_failures.contains(7));
+            try std.testing.expect(!cache.acknowledgeTargetedIndexGroup("docs", "thumbnail", transition, exact, 7, true));
         }
 
         test "terminal failure result distinguishes supersession and reserved storage" {
@@ -8185,6 +8272,115 @@ fn consumerTests() type {
             }));
             try std.testing.expect(cache.targetedIndexGroupAcknowledged("docs", "thumbnail", expectation, 8));
             try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+
+            // The owner may recapture after an error, without a new index
+            // incarnation. A repeated binding is idempotent. A changed set
+            // must revoke handoff until all current members acknowledge.
+            try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "thumbnail", transition, &.{ 8, 7 }));
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+            const in_flight = try cache.capturePublicationToken("docs");
+            const late = try cache.capturePublicationToken("docs");
+            try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "thumbnail", transition, &.{ 8, 9 }));
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+            try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "thumbnail", expectation, 7));
+            try std.testing.expect(cache.targetedIndexGroupAcknowledged("docs", "thumbnail", expectation, 8));
+            // This exact row came from the former placement, even though
+            // it arrived after the local owner set had changed.
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try cache.publishGroup(in_flight, "docs", .{
+                .group_id = 7,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+                .stats = .{ .index_count = 1, .indexes = &replacement },
+            }));
+            const incoming = LocalTableRuntimeStatus{
+                .group_id = 9,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+                .stats = .{ .index_count = 1, .indexes = &replacement },
+            };
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try cache.publishGroup(in_flight, "docs", incoming));
+            try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "thumbnail", expectation, 9));
+            try std.testing.expect(cache.acknowledgeTargetedIndexGroup("docs", "thumbnail", transition, expectation, 9, true));
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+            var replaced = (try cache.snapshot(alloc, "docs")).?;
+            defer replaced.deinit(alloc);
+            try std.testing.expectEqual(3, replaced.items.len);
+            for (replaced.items) |status| {
+                try std.testing.expectEqual(status.group_id != 8, status.stats.indexes[0].runtime_observation_stale);
+            }
+
+            // Reversing delivery order and then completing an unrelated
+            // transition must not launder the delayed observation either.
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try cache.publishGroup(late, "docs", incoming));
+            const sibling = cache.fenceTargetedIndexPublications("docs", "other").?;
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "other", sibling, .absent));
+            try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "other", sibling, &.{9}));
+            try std.testing.expect(cache.acknowledgeTargetedIndexGroup("docs", "other", sibling, .absent, 9, false));
+            var held = (try cache.snapshotGroupStatus(alloc, "docs", 9)).?;
+            defer held.deinit(alloc);
+            try std.testing.expect(held.stats.indexes[0].runtime_observation_stale);
+            try std.testing.expect(!held.stats.indexes[0].runtime_observation_serviceable);
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", incoming));
+            var refreshed = (try cache.snapshotGroupStatus(alloc, "docs", 9)).?;
+            defer refreshed.deinit(alloc);
+            try std.testing.expect(!refreshed.stats.indexes[0].runtime_observation_stale);
+        }
+
+        test "a remote owner observation before local handoff survives incremental and bulk publication" {
+            const alloc = std.testing.allocator;
+            for ([_]bool{ false, true }) |bulk| {
+                var cache = TableRuntimeSnapshotCache.init(alloc);
+                defer cache.deinit();
+                var indexes = [_]db_mod.types.DBIndexStats{.{
+                    .name = @constCast("semantic"),
+                    .kind = .dense_vector,
+                    .coverage_generation = 42,
+                    .coverage_config_hash = 84,
+                    .coverage_identity_ready = true,
+                    .coverage_summary_ready = true,
+                    .serving_snapshot_ready = true,
+                }};
+                const owner = LocalTableRuntimeStatus{
+                    .group_id = 8,
+                    .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+                    .stats = .{ .index_count = 1, .indexes = &indexes },
+                };
+                var local = owner;
+                local.group_id = 7;
+                var cached = owner;
+                cached.group_id = 9;
+                cached.metadata.source = .cached_snapshot;
+                try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", local));
+                const transition = cache.fenceTargetedIndexPublications("docs", "semantic").?;
+                const exact: TableRuntimeSnapshotCache.TargetedIndexExpectation = .{ .exact = .{
+                    .index_name = "semantic",
+                    .kind = .dense_vector,
+                    .incarnation = 42,
+                    .config_hash = 84,
+                } };
+                try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "semantic", transition, exact));
+                try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "semantic", transition, &.{7}));
+                if (bulk) {
+                    var raw = [_]LocalTableRuntimeStatus{ owner, cached, local };
+                    const statuses = try (LocalTableRuntimeStatuses{ .items = &raw }).clone(alloc);
+                    var snapshots = [_]TableRuntimeSnapshot{.{ .table_name = try alloc.dupe(u8, "docs"), .statuses = statuses }};
+                    try publishRefreshForTest(&cache, &snapshots);
+                } else {
+                    try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", owner));
+                    try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", cached));
+                    try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "semantic", transition));
+                    try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", local));
+                }
+                try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "semantic", transition));
+                try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "semantic", exact, 8));
+                try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "semantic", exact, 9));
+                var snapshot = (try cache.snapshot(alloc, "docs")).?;
+                defer snapshot.deinit(alloc);
+                try std.testing.expectEqual(3, snapshot.items.len);
+                for (snapshot.items) |status| {
+                    const effective = findIndexStatusByName(status.stats.indexes, "semantic").?;
+                    try std.testing.expectEqual(status.group_id == 9, effective.runtime_observation_stale);
+                    try std.testing.expectEqual(status.group_id != 9, effective.runtime_observation_serviceable);
+                }
+            }
         }
 
         test "resident serving acknowledgement hands off a separate coordinator cache" {
@@ -8268,6 +8464,30 @@ fn consumerTests() type {
             const semantic = findIndexStatusByName(observed.stats.indexes, "semantic").?;
             try std.testing.expect(!semantic.runtime_observation_stale);
             try std.testing.expect(semantic.runtime_observation_serviceable);
+
+            // Same catalog identity, different resident owner. Its ACK proves
+            // the identity but expressly carries no serving proof. Do not
+            // reconstruct one from the previous coordinator observation.
+            const next = coordinator.fenceTargetedIndexPublications("docs", "semantic").?;
+            try std.testing.expect(coordinator.bindTargetedIndexExpectation("docs", "semantic", next, expected));
+            try std.testing.expect(coordinator.bindTargetedIndexExpectedGroups("docs", "semantic", next, &expected_groups));
+            try std.testing.expect(coordinator.acknowledgeTargetedIndexGroup("docs", "semantic", next, expected, 7001, false));
+            try std.testing.expect(!coordinator.targetedIndexGroupServiceability("docs", "semantic", expected, 7001).?);
+            var current = (try coordinator.snapshotGroupStatus(alloc, "docs", 7001)).?;
+            defer current.deinit(alloc);
+            const replacement = findIndexStatusByName(current.stats.indexes, "semantic").?;
+            try std.testing.expect(replacement.runtime_observation_stale);
+            try std.testing.expect(!replacement.runtime_observation_serviceable);
+            try std.testing.expect(!replacement.runtime_observation_targeted_sibling);
+            // A current observation from the new owner restores the row.
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&coordinator, "docs", .{
+                .group_id = 7001,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+                .stats = .{ .index_count = 1, .indexes = &indexes },
+            }));
+            var live = (try coordinator.snapshotGroupStatus(alloc, "docs", 7001)).?;
+            defer live.deinit(alloc);
+            try std.testing.expect(!live.stats.indexes[0].runtime_observation_stale);
         }
 
         test "targeted publication rejects a completed stale incarnation until structural acknowledgement" {
@@ -8879,14 +9099,19 @@ fn consumerTests() type {
         }
 
         test "catalog replacement requires matching writer and fences retired observations" {
+            try expectCatalogReplacement(.graph, 2);
+            try expectCatalogReplacement(.algebraic, 10);
+        }
+
+        fn expectCatalogReplacement(kind: db_mod.types.IndexKind, generation: u64) !void {
             const alloc = std.testing.allocator;
             var cache = TableRuntimeSnapshotCache.init(alloc);
             defer cache.deinit();
-            const old = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = .graph, .incarnation = 10, .config_hash = 21 };
-            const desired = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = .graph, .incarnation = 2, .config_hash = 22 };
+            const old = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = kind, .incarnation = 10, .config_hash = 21 };
+            const desired = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = kind, .incarnation = generation, .config_hash = 22 };
             var indexes = [_]db_mod.types.DBIndexStats{.{
                 .name = @constCast("links"),
-                .kind = .graph,
+                .kind = kind,
                 .coverage_identity_ready = true,
                 .coverage_generation = 10,
                 .coverage_config_hash = 21,
@@ -8903,7 +9128,8 @@ fn consumerTests() type {
             var catalog = try cache.beginCatalogRead(alloc, null);
             defer catalog.deinit();
             const retired = indexes[0];
-            indexes[0].coverage_generation = 2;
+            try std.testing.expect(!cache.needsCatalogIdentity("docs", indexes[0]));
+            indexes[0].coverage_generation = generation;
             try std.testing.expect(!cache.reconcileCatalogIdentity(&catalog, "docs", 5, desired, indexes[0]));
             indexes[0].coverage_config_hash = 22;
             try std.testing.expect(cache.needsCatalogIdentity("docs", indexes[0]));
@@ -8916,12 +9142,15 @@ fn consumerTests() type {
             var current = try cache.beginCatalogRead(alloc, null);
             defer current.deinit();
             try std.testing.expect(!cache.reconcileCatalogIdentity(&current, "docs", 4, old, retired));
+            try std.testing.expect(!cache.reconcileCatalogIdentity(&current, "docs", 5, old, retired));
+            try std.testing.expect(!cache.needsCatalogIdentity("docs", indexes[0]));
             const token = try cache.capturePublicationToken("docs");
             try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try cache.publishGroup(token, "docs", status));
             var observed = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
             defer observed.deinit(alloc);
             try std.testing.expect(!observed.stats.indexes[0].runtime_observation_stale);
-            try std.testing.expectEqual(@as(u64, 2), observed.stats.indexes[0].coverage_generation);
+            try std.testing.expectEqual(generation, observed.stats.indexes[0].coverage_generation);
+            try std.testing.expectEqual(desired.config_hash, observed.stats.indexes[0].coverage_config_hash);
             _ = cache.fenceTargetedIndexPublications("docs", "links").?;
             var concurrent = try cache.beginCatalogRead(alloc, null);
             defer concurrent.deinit();
@@ -10666,6 +10895,50 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 8), observed.stats.indexes[0].serving_snapshot_revision);
         }
 
+        test "a shared checkpoint cannot carry coverage into a changed live index configuration" {
+            const alloc = std.testing.allocator;
+            var cache = TableRuntimeSnapshotCache.init(alloc);
+            defer cache.deinit();
+            var indexes = [_]db_mod.types.DBIndexStats{.{
+                .name = "metadata_gin",
+                .kind = .algebraic,
+                .doc_count = 20,
+                .coverage_generation = 41,
+                .coverage_config_hash = 99,
+                .coverage_identity_ready = true,
+                .coverage_summary_ready = true,
+                .coverage_produced_count = 20,
+                .projection_checkpoint_config_hash = 17,
+                .replay_applied_sequence = 7,
+                .replay_target_sequence = 7,
+            }};
+            const initial = try cache.capturePublicationToken("docs");
+            _ = try cache.publishGroup(initial, "docs", .{
+                .group_id = 7,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh, .lsm_root_generation = 9 },
+                .stats = .{ .runtime_owner_id = 77, .index_count = 1, .indexes = indexes[0..] },
+            });
+            indexes[0].algebraic_schema_version = 1;
+            indexes[0].coverage_config_hash = 100;
+            indexes[0].coverage_summary_ready = false;
+            indexes[0].coverage_produced_count = 0;
+            indexes[0].doc_count = 0;
+            const changed = try cache.capturePublicationToken("docs");
+            _ = try cache.publishGroup(changed, "docs", .{
+                .group_id = 7,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh, .lsm_root_generation = 9 },
+                .stats = .{ .runtime_owner_id = 77, .index_count = 1, .indexes = indexes[0..] },
+            });
+            var snapshot = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
+            defer snapshot.deinit(alloc);
+            const item = snapshot.stats.indexes[0];
+            try std.testing.expectEqual(@as(u32, 1), item.algebraic_schema_version);
+            try std.testing.expectEqual(@as(u64, 100), item.coverage_config_hash);
+            try std.testing.expect(!item.coverage_summary_ready);
+            try std.testing.expectEqual(@as(u64, 0), item.coverage_produced_count);
+            try std.testing.expectEqual(@as(u64, 0), item.doc_count);
+        }
+
         test "owner replacement cannot regress serving facts but a new non-vector incarnation may reset them" {
             const alloc = std.testing.allocator;
             for ([_]db_mod.types.IndexKind{ .full_text, .graph, .algebraic }) |kind| {
@@ -12034,6 +12307,7 @@ fn consumerTests() type {
             docs_items[0] = .{
                 .group_id = 7,
                 .lsm_storage_stats = .{
+                    .sample_started_ns = 71,
                     .maintenance = .{ .mutable_entries = 11, .total_runs = 2 },
                     .write = .{ .flushes = 3, .table_file_compression_codec_mask = 0b001 },
                     .maintenance_score = 4,
@@ -12061,6 +12335,7 @@ fn consumerTests() type {
             docs_items[1] = .{
                 .group_id = 8,
                 .lsm_storage_stats = .{
+                    .sample_started_ns = 42,
                     .maintenance = .{
                         .mutable_entries = 6,
                         .total_runs = 4,
@@ -12123,6 +12398,9 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 6), summary.outstanding_replay_sequences);
             try std.testing.expectEqual(@as(u64, 3), summary.max_index_replay_backlog);
             try std.testing.expectEqual(@as(usize, 2), summary.lsm_storage_observed);
+            try std.testing.expectEqual(42, summary.lsm_oldest_sample_ns);
+            try std.testing.expectEqual(71, summary.lsm_newest_sample_ns);
+            try std.testing.expectEqual(summary.lsm_oldest_sample_ns, cache.summary().lsm_oldest_sample_ns);
             try std.testing.expectEqual(@as(u64, 17), summary.lsm_storage.maintenance.mutable_entries);
             try std.testing.expectEqual(@as(u64, 6), summary.lsm_storage.maintenance.total_runs);
             try std.testing.expectEqual(@as(u64, 5), summary.lsm_storage.write.flushes);

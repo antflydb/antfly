@@ -114,6 +114,33 @@ test "graph maintenance edge streams preserve source admission diagnostics" {
     try std.testing.expectEqual(work.Dimension.retained_state_bytes, budget.exhaustion().?.dimension);
 }
 
+/// Traversal and path algorithms share this adapter. The caller owns the
+/// statement cut and closes it after all per-node streams have drained.
+pub const PinnedReader = struct {
+    read: *graph.GraphIndex.EdgeReadContext,
+    now_ns: u64,
+
+    pub fn openEdgeStream(self: @This(), alloc: A, key: []const u8, kinds: []const []const u8, direction: graph.EdgeDirection) !Stream {
+        var scan = try self.read.scanAt(key, kinds, direction, self.now_ns);
+        errdefer scan.deinit(alloc);
+        return Stream.init(alloc, scan);
+    }
+
+    pub fn getEdges(self: @This(), alloc: A, key: []const u8, direction: graph.EdgeDirection) ![]graph.Edge {
+        return self.read.collectAt(alloc, key, "", direction, self.now_ns);
+    }
+
+    pub fn getEdgesBoundedForTraversal(self: @This(), alloc: A, key: []const u8, kinds: []const []const u8, direction: graph.EdgeDirection, count: usize, bytes: usize) ![]graph.Edge {
+        return self.read.boundedAt(alloc, key, kinds, direction, count, bytes, self.now_ns);
+    }
+
+    pub const getEdgesBoundedForPath = getEdgesBoundedForTraversal;
+
+    pub fn freeEdges(_: @This(), alloc: A, edges: []graph.Edge) void {
+        graph.GraphIndex.freeEdges(alloc, edges);
+    }
+};
+
 pub fn openGraph(alloc: A, index: *graph.GraphIndex, key: []const u8, kinds: []const []const u8, direction: graph.EdgeDirection) !Stream {
     return Stream.init(alloc, index.nativeEdgeScan(key, kinds, direction));
 }

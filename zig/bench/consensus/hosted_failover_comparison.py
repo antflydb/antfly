@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import stat
 import subprocess
@@ -19,6 +20,7 @@ from voter_resources import APPEND_SYNC_TRACE
 HARNESS = Path(__file__).with_name("hosted_catalog_recovery.py").resolve()
 PROFILES = (
     "steady",
+    "row_lifecycle",
     "contended",
     "catalog_concurrent",
     "metadata_crash",
@@ -28,6 +30,12 @@ PROFILES = (
 
 
 METADATA_FAULTS = ("metadata_crash", "catalog_concurrent_crash")
+LIFECYCLE_LATENCIES = {
+    "inserts": "insert_p99_ms",
+    "deletes": "delete_p99_ms",
+    "reads_after_insert": "read_after_insert_p99_ms",
+    "reads_after_delete": "read_after_delete_p99_ms",
+}
 
 
 def digest(binary):
@@ -82,6 +90,8 @@ def arguments(binary, engine, profile, pairs=25, payload_bytes=0):
     ]
     if profile == "contended":
         args.append("--mixed-contended")
+    elif profile == "row_lifecycle":
+        args.append("--mixed-row-lifecycle")
     if profile in METADATA_FAULTS:
         args.append("--mixed-metadata-crash")
     return args
@@ -124,7 +134,28 @@ def verify_append_sync(samples, profile):
             raise ValueError(f"Inconsistent cluster {field}")
 
 
-def verify(rows, engine, profile, pairs=25, payload_bytes=0):
+def verify_row_lifecycle(measured, data, operations):
+    """Require an acknowledged insert and delete and both read probes per update."""
+    if (
+        measured.get("row_lifecycle") is not True
+        or data.get("verified_deleted_documents") != measured["clients"]
+    ):
+        raise ValueError("Missing cold verification of deleted documents")
+
+    def valid_ms(value):
+        return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+    for kind in (*LIFECYCLE_LATENCIES, "updates", "strong_reads"):
+        sample = measured.get(kind)
+        if not isinstance(sample, dict) or sample.get("count") != operations:
+            raise ValueError(f"Incomplete lifecycle sample for {kind}")
+        if not valid_ms(sample.get("p99_ms")):
+            raise ValueError(f"Invalid lifecycle p99 for {kind}")
+    if not valid_ms(measured.get("longest_write_ack_gap_ms")):
+        raise ValueError("Missing lifecycle write acknowledgement gap")
+
+
+def verify(rows, engine, profile, pairs=25, payload_bytes=0, *, metadata_pause_ms=0):
     expected_operations = 16 * pairs
 
     def phase(name):
@@ -140,6 +171,22 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
         measured = phase(profile)
     else:
         measured = phase("steady")
+    # A simultaneous quorum outage is a separate diagnostic, even when
+    # every cold receipt and both survivor counts match the crash profile.
+    if metadata_pause_ms:
+        paused = phase("metadata_survivor_pause")
+        if not (
+            profile in METADATA_FAULTS
+            and metadata_pause_ms > 0
+            and paused["requested_ms"] == metadata_pause_ms
+            and math.isfinite(paused["elapsed_ms"])
+            and paused["elapsed_ms"] >= metadata_pause_ms
+            and paused["writer"] == measured["crashed_metadata_voter"]
+            and sorted([paused["writer"], *paused["survivors"]]) == [1, 2, 3]
+        ):
+            raise ValueError("Invalid metadata survivor pause")
+    elif any(item.get("phase") == "metadata_survivor_pause" for item in rows):
+        raise ValueError("Unexpected metadata survivor pause in a matched trial")
     # A complete cold history alone cannot prove which guarantees the
     # clients requested. Check all profiles against the same contract.
     if (
@@ -230,6 +277,10 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
             raise ValueError("Metadata fault missed concurrent catalog work")
     data = phase("cold_majority")
     catalog = phase("cold_metadata_majority")
+    if profile == "row_lifecycle":
+        verify_row_lifecycle(measured, data, expected_operations)
+    elif measured.get("row_lifecycle") or LIFECYCLE_LATENCIES.keys() & measured.keys():
+        raise ValueError("Unexpected row lifecycle activity in update workload")
     # Setup creates one additional sequence before the timed workload.
     committed = creates - unconfirmed
     if not (
@@ -375,6 +426,10 @@ def trial_metrics(profile, measured, storage):
             catalog_creates_per_s=measured["catalog_creates"]["operations_per_s"],
             catalog_create_p99_ms=measured["catalog_creates"]["p99_ms"],
         )
+        if profile == "row_lifecycle":
+            metrics["longest_write_ack_gap_ms"] = measured["longest_write_ack_gap_ms"]
+            for kind, name in LIFECYCLE_LATENCIES.items():
+                metrics[name] = measured[kind]["p99_ms"]
         if profile in METADATA_FAULTS:
             metrics.update(
                 ms_to_first_new_update_ack=measured["ms_to_first_new_update_ack"],
@@ -420,6 +475,44 @@ def catalog_totals(samples):
         "admission_retry_reasons": dict(sorted(reasons.items())),
         "trials_with_retries": affected,
     }
+
+
+class TrialSummary:
+    """Apply identical checks and aggregates to live and archived observations."""
+
+    def __init__(self):
+        self.metrics = {}
+        self.catalogs = {}
+
+    def add(
+        self, label, profile, engine, rows, storage, pairs, payload=0, *, trace=False
+    ):
+        measured = verify(rows, engine, profile, pairs, payload)
+        if trace:
+            verify_append_sync(measured["voter_resources"], profile)
+        self.metrics.setdefault(profile, {}).setdefault(engine, []).append(
+            trial_metrics(profile, measured, storage)
+        )
+        if profile != "public_voter_crash":
+            self.catalogs.setdefault(profile, {}).setdefault(engine, []).append(
+                (label, measured["catalog_creates"])
+            )
+
+    def report(self):
+        return {
+            "trial_medians": {
+                profile: {
+                    engine: trial_medians(rows) for engine, rows in engines.items()
+                }
+                for profile, engines in self.metrics.items()
+            },
+            "catalog_totals": {
+                profile: {
+                    engine: catalog_totals(rows) for engine, rows in engines.items()
+                }
+                for profile, engines in self.catalogs.items()
+            },
+        }
 
 
 def main():
@@ -470,12 +563,7 @@ def main():
     output = options.output.resolve()
     output.mkdir(parents=True)
     trials = []
-    metrics = {profile: {"raft": [], "quepaxa": []} for profile in profiles}
-    catalogs = {
-        profile: {"raft": [], "quepaxa": []}
-        for profile in profiles
-        if profile != "public_voter_crash"
-    }
+    summary = TrialSummary()
     for repeat in range(options.rounds):
         engines = ("raft", "quepaxa") if repeat % 2 == 0 else ("quepaxa", "raft")
         for profile in profiles:
@@ -513,21 +601,15 @@ def main():
                     for line in log.read_text().splitlines()
                     if line.startswith("{")
                 ]
-                measured = verify(
-                    rows,
-                    engine,
+                summary.add(
+                    label,
                     profile,
+                    engine,
+                    rows,
+                    storage,
                     options.pairs_per_client,
                     options.crash_payload_bytes,
-                )
-                if options.trace_append_sync:
-                    verify_append_sync(measured["voter_resources"], profile)
-                if profile in catalogs:
-                    catalogs[profile][engine].append(
-                        (label, measured["catalog_creates"])
-                    )
-                metrics[profile][engine].append(
-                    trial_metrics(profile, measured, storage)
+                    trace=options.trace_append_sync,
                 )
                 trials.append(
                     {
@@ -539,23 +621,12 @@ def main():
                     }
                 )
     # Publish a comparison only when every pair passed cold verification.
-    summary = {
-        profile: {engine: trial_medians(samples) for engine, samples in engines.items()}
-        for profile, engines in metrics.items()
-    }
     (output / "comparison.json").write_text(
         json.dumps(
             {
                 "binary_sha256": expected,
                 "trace_append_sync": options.trace_append_sync,
-                "trial_medians": summary,
-                "catalog_totals": {
-                    profile: {
-                        engine: catalog_totals(samples)
-                        for engine, samples in engines.items()
-                    }
-                    for profile, engines in catalogs.items()
-                },
+                **summary.report(),
                 "trials": trials,
             },
             indent=2,

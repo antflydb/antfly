@@ -28,6 +28,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sources/internal/httpresponse"
 )
 
 // Publisher writes the ordinary Antfly table API. It installs no new database
@@ -68,9 +70,9 @@ func (p *Publisher) call(ctx context.Context, method, path string, body any) ([]
 	if method == http.MethodGet {
 		return p.callRead(ctx, method, path, body)
 	}
-	return p.callContentType(ctx, method, path, body, "application/json")
+	return p.callContentType(ctx, nil, method, path, body, "application/json")
 }
-func (p *Publisher) callContentType(ctx context.Context, method, path string, body any, contentType string) ([]byte, error) {
+func (p *Publisher) callContentType(ctx context.Context, cancelRead context.CancelFunc, method, path string, body any, contentType string) ([]byte, error) {
 	if err := ValidateEndpoint(p.Endpoint); err != nil {
 		return nil, err
 	}
@@ -85,12 +87,22 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		}
 		reader = bytes.NewReader(encoded)
 	}
+	operation := tableOperation(path)
+	query := method == http.MethodPost && operation == "query"
+	searchRead := query || method == http.MethodGet && strings.HasPrefix(operation, "indexes/")
+	// Direct calls bypass the read retry loop. Keep them single-attempt
+	// while still allowing the diagnostic timer to interrupt the body.
+	if searchRead && cancelRead == nil {
+		ctx, cancelRead = context.WithCancel(ctx)
+		defer cancelRead()
+	}
 	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.Endpoint, "/")+path, reader)
 	if err != nil {
 		return nil, err
 	}
 	request.Header.Set("Content-Type", contentType)
-	if scope, ok := ctx.Value(searchScopeKey{}).(*searchScope); ok {
+	scope, _ := ctx.Value(searchScopeKey{}).(*searchScope)
+	if scope != nil {
 		scope.headers(request.Header)
 	}
 	if p.Token != "" {
@@ -101,13 +113,47 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		client = *p.Client
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	response, err := sendPublication(&client, request, path)
+	response, err := sendPublication(&client, request, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+	// Only a complete response can supply results or prove index readiness.
+	if response.StatusCode < 200 || response.StatusCode >= 300 || (searchRead && response.StatusCode != http.StatusOK) {
+		failure := &PublishHTTPError{Status: response.StatusCode}
+		if searchRead && transientReadStatus(failure.Status) {
+			failure.RetryAt = httpresponse.RetryDeadline(response.Header.Values("Retry-After"), time.Now())
+			// A negative retry decision takes precedence over a generic
+			// proxy cooldown. Do not retain the error body or its message.
+			raw, complete := httpresponse.ReadErrorBody(ctx, cancelRead, response, 64<<10)
+			if !allowsQueryRetry(raw, complete) {
+				failure.RetryAt = time.Time{}
+				return nil, &permanentQueryError{failure}
+			}
+		} else {
+			failure.RetryAt = providerRetryAt(response.Header.Get("Retry-After"), time.Now())
+		}
+		if response.StatusCode == http.StatusUnprocessableEntity && query {
+			var payload struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			raw, complete := httpresponse.ReadErrorBody(ctx, cancelRead, response, 64<<10)
+			if complete && json.Unmarshal(raw, &payload) == nil {
+				if payload.Error == "" {
+					payload.Error = payload.Code
+				}
+				// Preserve only public operation codes. Upstream messages, field
+				// names and sort diagnostics can contain private query data.
+				switch payload.Error {
+				case "query_candidate_budget_exceeded":
+					return nil, &candidateBudgetError{fmt.Errorf("%w (query_candidate_budget_exceeded)", failure)}
+				case "unsupported_query_request":
+					return nil, fmt.Errorf("%w (unsupported_query_request)", failure)
+				}
+			}
+		}
+		return nil, failure
 	}
 	limit := maxPublisherResponseBytes
 	if requested, ok := ctx.Value(responseLimitKey{}).(int); ok && requested > 0 && requested < limit {
@@ -120,7 +166,7 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	if len(data) > limit {
 		return nil, &ResponseBudgetError{LimitBytes: int64(limit)}
 	}
-	if scope, ok := ctx.Value(searchScopeKey{}).(*searchScope); ok {
+	if scope != nil {
 		if err := scope.observe(response.Header); err != nil {
 			return nil, err
 		}
@@ -128,13 +174,22 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	return data, nil
 }
 
+type permanentQueryError struct{ *PublishHTTPError }
+
+func (*permanentQueryError) AntflyRetryability() (bool, bool) { return false, true }
+
+func (e *permanentQueryError) Unwrap() error { return e.PublishHTTPError }
+
+type candidateBudgetError struct{ error }
+
+func (e *candidateBudgetError) Unwrap() error                     { return e.error }
+func (*candidateBudgetError) AntflyCandidateBudgetExceeded() bool { return true }
+
 // A new shard may still be electing its first owner. Only the public batch
 // precommit response proves the server admitted no mutation. Never replay a
 // transport failure, a generic 503, or an unknown transaction decision.
-func sendPublication(client *http.Client, request *http.Request, path string) (*http.Response, error) {
-	table, batch := strings.CutPrefix(path, "/tables/")
-	table, suffix := strings.CutSuffix(table, "/batch")
-	if !batch || !suffix || table == "" || strings.Contains(table, "/") || request.Method != http.MethodPost || request.GetBody == nil {
+func sendPublication(client *http.Client, request *http.Request, operation string) (*http.Response, error) {
+	if operation != "batch" || request.Method != http.MethodPost || request.GetBody == nil {
 		return client.Do(request)
 	}
 	ctx := request.Context()
@@ -235,6 +290,21 @@ func (e *PublishHTTPError) Error() string {
 	return fmt.Sprintf("Antfly publication returned HTTP %d", e.Status)
 }
 func tablePath(table string) string { return "/tables/" + url.PathEscape(table) }
+
+// Match the operation below the escaped table name. A table or index
+// named "query" must never select the read policy for a write.
+func tableOperation(path string) string {
+	rest, ok := strings.CutPrefix(path, "/tables/")
+	if !ok {
+		return ""
+	}
+	table, op, _ := strings.Cut(rest, "/")
+	if table == "" {
+		return ""
+	}
+	return op
+}
+
 func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
 	return p.EnsureProcessingTable(ctx, table, nil)
 }
@@ -379,5 +449,5 @@ func WaitForAbsent(ctx context.Context, query func(context.Context, string, []by
 }
 
 func (p *Publisher) Merge(ctx context.Context, table string, body []byte) ([]byte, error) {
-	return p.callContentType(ctx, "POST", tablePath(table)+"/merge", json.RawMessage(body), ScopedMergeContentType)
+	return p.callContentType(ctx, nil, "POST", tablePath(table)+"/merge", json.RawMessage(body), ScopedMergeContentType)
 }

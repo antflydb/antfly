@@ -17,6 +17,7 @@
 //! coordinator holding an authenticated, transferable immutable source may
 //! opt into this protocol. Live DB snapshots are not an acceptable fallback.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Namespace = @import("doc_identity_namespace.zig").Namespace;
 const Attempt = @import("relational/integrity/handoff_contract.zig").MergeCopyAttempt;
 
@@ -286,7 +287,7 @@ pub const Progress = struct {
 
 pub fn decode(alloc: std.mem.Allocator, raw: []const u8) !std.json.Parsed(Progress) {
     if (raw.len > 8 * 1024 * 1024) return error.InvalidMergePage;
-    var parsed = try std.json.parseFromSlice(Progress, alloc, raw, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Progress, alloc, raw, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

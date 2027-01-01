@@ -16,6 +16,7 @@
 //! Destination authorization and immutable-ID mapping before the shared staged
 //! restore reservation. No routine bodies are imported and no VM runs here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const calls = @import("../../../system_catalog/routines.zig");
@@ -41,7 +42,7 @@ fn identityForPrincipal(a: A, server: *http.ApiHttpServer, principal: []const u8
 }
 fn snapshot(a: A, server: *http.ApiHttpServer, context: operation.RequestContext, request: calls.SnapshotRequest) !calls.Snapshot {
     const bytes = try server.source.systemCatalog(a, context, .{ .sql_routine_snapshot = request });
-    const result = try std.json.parseFromSliceLeaky(calls.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(calls.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     try result.validate(request);
     return result;
 }
@@ -145,7 +146,7 @@ pub fn needsActorForSchema(a: A, json: []const u8) !bool {
 pub fn needsActorForCluster(a: A, location: *@import("../../backups.zig").BackupLocation, manifest: *const @import("../../backups.zig").ClusterBackupManifest, selected: ?[]const []const u8) !bool {
     const backups = @import("../../backups.zig");
     if (manifest.cohort_json.len != 0) {
-        var proof = try std.json.parseFromSlice(local.metadata_backup_cohort.Job, a, manifest.cohort_json, .{});
+        var proof = try record_reader.parseFromSlice(local.metadata_backup_cohort.Job, a, manifest.cohort_json, .{});
         defer proof.deinit();
         try proof.value.validate();
         for (proof.value.tables) |table| {
@@ -240,11 +241,11 @@ pub fn reauthorizeJob(a: A, server: *http.ApiHttpServer, context: operation.Requ
     const job_id = std.mem.readInt(u64, expected.plan.id[0..8], .little);
     const state_json = (try server.restore_job_store.load(a, job_id)) orelse return error.RestoreJobFenced;
     defer a.free(state_json);
-    var state = try std.json.parseFromSlice(@import("../../restore_jobs.zig").JobState, a, state_json, .{});
+    var state = try record_reader.parseFromSlice(@import("../../restore_jobs.zig").JobState, a, state_json, .{});
     defer state.deinit();
     const native_json = (try server.source.getRestoreStaging(a, expected.plan.id, context)) orelse return error.RestoreJobFenced;
     defer a.free(native_json);
-    var native = try std.json.parseFromSlice(@import("../../../metadata/restore_staging.zig").Job, a, native_json, .{});
+    var native = try record_reader.parseFromSlice(@import("../../../metadata/restore_staging.zig").Job, a, native_json, .{});
     defer native.deinit();
     if (!std.mem.eql(u8, &native.value.plan_digest, &expected.plan_digest)) return error.RestoreStagingScopeChanged;
     if (@import("../../../metadata/restore_staging.zig").decisionCommitted(native.value) or native.value.state == .canceled or native.value.state == .canceling) return;

@@ -90,12 +90,12 @@ pub const Implementation = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const owned = arena.allocator();
-        const input = opts.relational_query orelse try std.json.parseFromSliceLeaky(types.RelationalRowQuery, owned, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false, .ignore_unknown_fields = true });
+        const input = opts.relational_query orelse try Source.record_reader.parseFromSliceLeaky(types.RelationalRowQuery, owned, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false, .ignore_unknown_fields = true });
         if (input.page_bytes == 0 or input.page_bytes > 16 * 1024 * 1024) return error.InvalidRelationalRowsRequest;
         if (input.fields.len > 256 or input.conditions.len > 256 or input.index != null or input.after != null or input.lower != null or input.upper != null) return error.InvalidRelationalRowsRequest;
         if (input.text_filter) |filter| {
             if (text == null or !text.?.matches(filter)) return error.InvalidTextFilterOwner;
-            if (!input.auto_index) return error.UnsupportedSqlExecution;
+            if (input.auto_index != (filter.format == .query_string)) return error.UnsupportedSqlExecution;
         } else if (text != null) return error.InvalidTextFilterOwner;
         const version = if (schema) |view| view.version() else 0;
         if (input.schema_version) |expected| if (expected != version) return error.PreparedGenerationChanged;
@@ -347,7 +347,7 @@ pub const Implementation = struct {
                 if (session.policy) |evaluation| if (!try evaluation.permitsDocument(bytes)) return .@"continue";
                 const visible = if (session.privacy) |policy| try Source.privacy_read.project(temporary, policy, key, bytes, &session.txn) else bytes;
                 const root = try std.json.parseFromSliceLeaky(std.json.Value, temporary, visible, .{ .parse_numbers = false });
-                if (session.filter) |*filter| if (!try filter.matchesJson(temporary, key, root)) return .@"continue";
+                if (session.filter) |*filter| if (!try filter.compiled.matchesPreservedNumbers(temporary, key, root)) return .@"continue";
                 if (session.conditions.len != 0) {
                     const condition_row = try session.condition_projection.projectValue(temporary, key, 0, root);
                     for (session.conditions) |condition| {

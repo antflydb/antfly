@@ -17,6 +17,7 @@
 //! The caller obtains the expected binding/root scope independently from the
 //! metadata owner; metadata rechecks that authority when accepting evidence.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const job = local.storage_db_relational_schema_owner_contract;
 const roots = @import("../store_root_attestation.zig");
@@ -81,8 +82,8 @@ pub fn ReceiptEvidence(comptime Receipt: type, comptime family: detached.Family)
         }
 
         pub fn verifyCountersignature(self: Receipt, _: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
-            if (try family.admit(public, &self.schema_validation_mldsa87)) |evidence|
-                try evidence.verify(&try self.proof.commitment(try self.evidenceDigest()));
+            const evidence = try family.admit(public, &self.schema_validation_mldsa87);
+            try evidence.verify(&try self.proof.commitment(try self.evidenceDigest()));
         }
     };
 }
@@ -558,7 +559,7 @@ fn expectHybridReceipt(original: anytype) !void {
     var pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = original.proof.identity.root_incarnation, .key_id = signing.pqKeyId(&public) };
     const classical = try std.json.Stringify.valueAlloc(a, original, .{});
     try std.testing.expect(std.mem.indexOf(u8, classical, "schema_validation_mldsa87") == null);
-    try original.verifyCountersignature(a, null);
+    try std.testing.expectError(error.Forbidden, original.verifyCountersignature(a, null));
     try std.testing.expectError(error.Forbidden, original.verifyCountersignature(a, &public));
     var hybrid = original;
     pq.root_incarnation ^= 1;
@@ -570,7 +571,7 @@ fn expectHybridReceipt(original: anytype) !void {
     const wire = try std.json.Stringify.valueAlloc(a, hybrid, .{});
     try std.testing.expect(std.mem.indexOf(u8, wire, "\"schema_validation_mldsa87\":\"") != null);
     if (@hasDecl(Receipt, "max_wire_bytes")) try std.testing.expect(wire.len <= Receipt.max_wire_bytes);
-    const decoded = try std.json.parseFromSliceLeaky(Receipt, a, wire, .{});
+    const decoded = try record_reader.parseFromSliceLeaky(Receipt, a, wire, .{});
     try decoded.verifyCountersignature(a, &public);
     var stripped = decoded;
     stripped.schema_validation_mldsa87 = null;

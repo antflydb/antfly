@@ -17,6 +17,7 @@
 //! exact provider/input identity to immutable, checksum-verified R2 bytes.
 //! Serving documents inline the final vectors; they never reference this cache.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objects = @import("objectstore");
 const A = std.mem.Allocator;
 const Sha = std.crypto.hash.sha2.Sha256;
@@ -61,7 +62,7 @@ pub const Context = struct {
             else => return err,
         };
         defer metadata.deinit(self.client.allocator);
-        const pointer = try std.json.parseFromSlice(struct { version: u8, digest: [32]u8, bytes: u32 }, a, metadata.body, .{});
+        const pointer = try record_reader.parseFromSlice(struct { version: u8, digest: [32]u8, bytes: u32 }, a, metadata.body, .{});
         defer pointer.deinit();
         const expected = try payloadSize(rows, dims);
         if (pointer.value.version != 1 or pointer.value.bytes != expected) return error.HostedEmbeddingCheckpointInvalid;

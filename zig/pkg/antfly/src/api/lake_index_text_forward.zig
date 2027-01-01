@@ -113,11 +113,7 @@ pub fn retractMeasured(a: A, store: *stores.ArtifactStore, manager: *local.sql_s
         terms[n] = term.*;
         n += 1;
     }
-    std.mem.sort([]const u8, terms, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.order(u8, l, r) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(terms);
     var begin: usize = 0;
     while (begin < terms.len) {
         var scratch = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));

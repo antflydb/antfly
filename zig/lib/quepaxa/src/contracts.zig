@@ -2902,6 +2902,12 @@ fn checkColdSuccessors(comptime voters: usize, compact: bool, rosters: []const [
             try std.testing.expectEqual(i, replica.inherited_cuts.items.len);
             for (0..i) |prior| {
                 const request_id = prior + 1;
+                // Every generation wrote one edit before sealing. Older edits
+                // retain valid retry receipts, but crossing even one intervening
+                // edit would skip work when resuming a statement timeline.
+                try std.testing.expectEqual(prior + 1 == i, replica.immediatelyPrecedesHandoffs(prior + 1, 2 * prior + 1));
+                // A cut itself must never stand in for the edit that preceded it.
+                try std.testing.expect(!replica.immediatelyPrecedesHandoffs(prior + 1, 2 * prior + 2));
                 if (compact) try std.testing.expectError(error.SnapshotRequired, replica.next(a, 2 * prior));
                 try std.testing.expectEqual(@as(?u64, 2 * prior + 1), try replica.receipt(request_id, Log.digest(request_id, "edit")));
                 try std.testing.expectError(error.RequestConflict, replica.receipt(request_id, Log.digest(request_id, "changed")));

@@ -16,6 +16,9 @@
 //! System catalog response shapes. Authentication and scoped authorization are
 //! performed by the public handler before these operations are invoked.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
+const ant_json = @import("antfly-json");
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const routes = @import("../system_catalog/routes.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -61,7 +64,7 @@ pub fn execute(source: anytype, alloc: std.mem.Allocator, request: operation.Req
             .set_definition => {
                 if (route.kind != .graph) return failure(alloc, error.InvalidCatalogMutation);
                 const Input = struct { expected_revision: []const u8, definition: @import("cypher").catalog.Definition };
-                const input = std.json.parseFromSliceLeaky(Input, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
+                const input = record_reader.parseFromSliceLeaky(Input, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
                 if (input.expected_revision.len == 0 or input.expected_revision[0] < '1' or input.expected_revision[0] > '9') return failure(alloc, error.InvalidCatalogMutation);
                 for (input.expected_revision) |digit| if (digit < '0' or digit > '9') return failure(alloc, error.InvalidCatalogMutation);
                 mutation.expected_graph_revision = std.fmt.parseInt(u64, input.expected_revision, 10) catch return failure(alloc, error.InvalidCatalogMutation);
@@ -69,25 +72,25 @@ pub fn execute(source: anytype, alloc: std.mem.Allocator, request: operation.Req
             },
             .create => if (route.kind == .query_source) {
                 const Input = struct { source: std.json.Value };
-                const input = std.json.parseFromSliceLeaky(Input, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
+                const input = record_reader.parseFromSliceLeaky(Input, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
                 mutation.source_json = try std.json.Stringify.valueAlloc(a, input.source, .{});
             } else if (route.kind == .graph) {
                 _ = @import("cypher").catalog.parseDefinition(a, mutation.name, 1, 1, body) catch return failure(alloc, error.InvalidCatalogMutation);
                 mutation.source_json = body;
             } else if (route.kind == .tablespace and body.len > 0) {
                 const Create = struct { location_json: ?[]const u8 = null, placement_policy_json: ?[]const u8 = null };
-                const input = std.json.parseFromSliceLeaky(Create, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
+                const input = record_reader.parseFromSliceLeaky(Create, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
                 mutation.location_json = input.location_json orelse "null";
-                mutation.placement_policy = std.json.parseFromSliceLeaky(domain.PlacementPolicy, a, input.placement_policy_json orelse "{}", .{}) catch return failure(alloc, error.InvalidTablespacePlacementPolicy);
+                mutation.placement_policy = record_reader.parseFromSliceLeaky(domain.PlacementPolicy, a, input.placement_policy_json orelse "{}", .{}) catch return failure(alloc, error.InvalidTablespacePlacementPolicy);
             },
             .rename => {
                 const Rename = struct { name: []const u8 };
-                const input = std.json.parseFromSliceLeaky(Rename, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
+                const input = record_reader.parseFromSliceLeaky(Rename, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
                 mutation.new_name = input.name;
             },
             .set_tablespace => if (body.len > 0) {
                 const Binding = struct { tablespace_name: []const u8 };
-                const input = std.json.parseFromSliceLeaky(Binding, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
+                const input = record_reader.parseFromSliceLeaky(Binding, a, body, .{}) catch return failure(alloc, error.InvalidCatalogMutation);
                 mutation.tablespace = input.tablespace_name;
             },
             .drop => {},
@@ -110,7 +113,7 @@ pub fn execute(source: anytype, alloc: std.mem.Allocator, request: operation.Req
 }
 
 fn projectMutation(alloc: std.mem.Allocator, a: std.mem.Allocator, kind: domain.Kind, action: domain.Action, bytes: []const u8) !Response {
-    const result = try std.json.parseFromSliceLeaky(domain.MutationResult, a, bytes, .{});
+    const result = try record_reader.parseFromSliceLeaky(domain.MutationResult, a, bytes, .{});
     const resource = result.resource orelse return error.InvalidCatalogRecord;
     if (resource.kind != kind) return error.InvalidCatalogRecord;
     const status: u16 = if (action == .create) 201 else 200;
@@ -129,7 +132,7 @@ fn visibilityPending(alloc: std.mem.Allocator) !Response {
 }
 
 fn projectSnapshot(alloc: std.mem.Allocator, a: std.mem.Allocator, route: routes.Route, bytes: []const u8) !Response {
-    var state = std.json.parseFromSliceLeaky(domain.State, a, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidCatalogRecord;
+    var state = record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidCatalogRecord;
     var inventory = std.ArrayListUnmanaged(domain.Resource).empty;
     try inventory.appendSlice(a, state.resources);
     if (state.resources.len == 0) {
@@ -156,7 +159,7 @@ fn projectSnapshot(alloc: std.mem.Allocator, a: std.mem.Allocator, route: routes
         .database => {
             var out = std.ArrayListUnmanaged(Database).empty;
             for (state.resources) |r| if (r.kind == .database) try out.append(a, databaseValue(&index, r));
-            std.mem.sort(Database, out.items, {}, struct {
+            stable_sort.sort(Database, out.items, {}, struct {
                 fn less(_: void, l: Database, r: Database) bool {
                     return std.mem.lessThan(u8, l.name, r.name);
                 }
@@ -166,7 +169,7 @@ fn projectSnapshot(alloc: std.mem.Allocator, a: std.mem.Allocator, route: routes
         .namespace => {
             var out = std.ArrayListUnmanaged(Namespace).empty;
             for (state.resources) |r| if (r.kind == .namespace and r.parent_id == parent_id) try out.append(a, try namespaceValue(&index, r));
-            std.mem.sort(Namespace, out.items, {}, struct {
+            stable_sort.sort(Namespace, out.items, {}, struct {
                 fn less(_: void, l: Namespace, r: Namespace) bool {
                     return std.mem.lessThan(u8, l.name, r.name);
                 }
@@ -176,7 +179,7 @@ fn projectSnapshot(alloc: std.mem.Allocator, a: std.mem.Allocator, route: routes
         .tablespace => {
             var out = std.ArrayListUnmanaged(Tablespace).empty;
             for (state.resources) |r| if (r.kind == .tablespace) try out.append(a, try tablespaceValue(a, r));
-            std.mem.sort(Tablespace, out.items, {}, struct {
+            stable_sort.sort(Tablespace, out.items, {}, struct {
                 fn less(_: void, l: Tablespace, r: Tablespace) bool {
                     return std.mem.lessThan(u8, l.name, r.name);
                 }
@@ -212,13 +215,13 @@ fn tablespaceValue(alloc: std.mem.Allocator, resource: domain.Resource) !Tablesp
 }
 
 fn graphValue(a: std.mem.Allocator, state: ?domain.State, resource: domain.Resource) !std.json.Value {
-    var definition = try std.json.parseFromSliceLeaky(std.json.Value, a, resource.source_json, .{});
+    var definition = try ant_json.parseFromSliceLeaky(ant_json.Value, a, resource.source_json, .{});
     if (state) |current| {
         const graph = try @import("cypher").catalog.parseDefinition(a, resource.name, resource.id, resource.graph_revision, resource.source_json);
         const labels = definition.object.getPtr("labels") orelse return error.InvalidCatalogRecord;
         if (resource.graph_tables.len == graph.labels.len) for (graph.labels, resource.graph_tables, labels.array.items) |fallback, binding, *label| {
             const target = try domain.graphLabelTarget(current, binding, fallback);
-            const value: std.json.Value = if (std.mem.eql(u8, target.database, domain.default_database_name) and std.mem.eql(u8, target.namespace, domain.default_namespace_name)) .{ .string = target.table } else try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, target, .{}), .{});
+            const value: std.json.Value = if (std.mem.eql(u8, target.database, domain.default_database_name) and std.mem.eql(u8, target.namespace, domain.default_namespace_name)) .{ .string = target.table } else try ant_json.parseFromSliceLeaky(ant_json.Value, a, try std.json.Stringify.valueAlloc(a, target, .{}), .{});
             try label.object.put(a, "table", value);
         };
     }
@@ -307,6 +310,6 @@ test "system catalog mutation preserves non-admission proof without marking read
 }
 
 fn sourceValue(a: std.mem.Allocator, resource: domain.Resource) !std.json.Value {
-    const source = try std.json.parseFromSliceLeaky(std.json.Value, a, resource.source_json, .{});
-    return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .source_id = resource.id, .name = resource.name, .source = source }, .{}), .{});
+    const source = try ant_json.parseFromSliceLeaky(ant_json.Value, a, resource.source_json, .{});
+    return ant_json.parseFromSliceLeaky(ant_json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .source_id = resource.id, .name = resource.name, .source = source }, .{}), .{});
 }

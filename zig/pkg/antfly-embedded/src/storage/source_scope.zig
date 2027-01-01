@@ -16,6 +16,7 @@
 //! Native source attempt fencing. Reducers return replacement values; callers
 //! must persist the header, record, transaction and effects in one NativeKV commit.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const completion = @import("transaction_completion.zig");
 pub const Digest = [32]u8;
 pub const prefix = "\x00\x00__metadata__:source_scope:";
@@ -327,7 +328,7 @@ pub const Store = struct {
     }
     pub fn decode(comptime T: type, a: std.mem.Allocator, bytes: []const u8) !T {
         if (bytes.len <= 36 or bytes.len > max_record_bytes or !std.mem.eql(u8, bytes[0..4], "SSC1") or !std.mem.eql(u8, bytes[4..36], &checksum(T, bytes[36..]))) return error.SourceAdmissionCorrupt;
-        var parsed = std.json.parseFromSlice(T, a, bytes[36..], .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+        var parsed = record_reader.parseFromSlice(T, a, bytes[36..], .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
         defer parsed.deinit();
         const value = parsed.value;
         if (T == Header or T == Record or T == CheckpointInstallReceipt) try value.validate() else @compileError("unsupported source scope record type");

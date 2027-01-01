@@ -16,6 +16,8 @@
 //! Durable logical fragments reuse native per-file mutation/contribution paths.
 //! Radix boundaries split under pressure and never depend on source file layout.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const identity = @import("lake_row_identity.zig");
 const navigation = @import("lake_source_navigation.zig");
@@ -288,7 +290,7 @@ fn prepareInner(self: *Build, a: A, table: local.common_topology_records.TableRe
         try planRange(self, a, &pages, prefix, 4, &fragments);
     }
     // Prior file slots are sparse and need not be in radix order.
-    std.mem.sort(Fragment, fragments.items, {}, struct {
+    stable_sort.sort(Fragment, fragments.items, {}, struct {
         fn less(_: void, left: Fragment, right: Fragment) bool {
             return std.mem.order(u8, &left.prefix, &right.prefix) == .lt;
         }
@@ -516,7 +518,7 @@ fn orderFragment(self: *Build, a: A, pages: *Pages, fragment: Fragment, schema: 
     if (row != count or (try payload.next()) != null) return error.InvalidLogicalRowIdentity;
     // Logical hash order scatters neighboring rows across payload blocks. Read
     // each missing block once, independently of the optional eight-page cache.
-    std.mem.sort(Missing, missing.items, {}, struct {
+    stable_sort.sort(Missing, missing.items, {}, struct {
         fn less(_: void, left: Missing, right: Missing) bool {
             return left.offset < right.offset;
         }
@@ -857,7 +859,7 @@ fn readFragments(a: A, out: A, pages: *Pages, nav: navigation.Root) ![]Fragment 
     while (try cursor.next()) |record| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const file = (try std.json.parseFromSliceLeaky(navigation.Record, arena.allocator(), record.value, .{})).file;
+        const file = (try record_reader.parseFromSliceLeaky(navigation.Record, arena.allocator(), record.value, .{})).file;
         const prefix = try parseName(file.file_id);
         const version = if (std.mem.startsWith(u8, file.version_id, "iv4-") or std.mem.startsWith(u8, file.version_id, "iv5-")) file.version_id[4..] else file.version_id;
         if (version.len != 64) return error.InvalidLogicalRowIdentity;
@@ -865,7 +867,7 @@ fn readFragments(a: A, out: A, pages: *Pages, nav: navigation.Root) ![]Fragment 
         _ = std.fmt.hexToBytes(&digest, version) catch return error.InvalidLogicalRowIdentity;
         try fragments.append(out, .{ .name = try out.dupe(u8, file.file_id), .prefix = prefix.prefix, .bits = prefix.bits, .count = file.row_count, .digest = digest, .membership_dirty = false, .order_tag = if (file.etag.len != 0) try out.dupe(u8, file.etag) else null });
     }
-    std.mem.sort(Fragment, fragments.items, {}, struct {
+    stable_sort.sort(Fragment, fragments.items, {}, struct {
         fn less(_: void, left: Fragment, right: Fragment) bool {
             return std.mem.lessThan(u8, &left.prefix, &right.prefix);
         }
@@ -942,11 +944,7 @@ fn prepareInputs(self: *Build, a: A, pages: *Pages, previous: ?identity.Root, in
         var changed: Changes = .{ .owner = self, .recipes = recipes, .owners = owners, .dirty = dirty, .changed_ids = changed_ids, .overflow = overflow, .a = a };
         try tree.visitDifferences(a, pages.store(), previous.?.current.input_versions, self.root.current.input_versions, &changed);
     }
-    for (changed_ids) |*ids| std.mem.sort([32]u8, ids.items, {}, struct {
-        fn less(_: void, left: [32]u8, right: [32]u8) bool {
-            return std.mem.order(u8, &left, &right) == .lt;
-        }
-    }.less);
+    for (changed_ids) |*ids| @import("sort_strings.zig").sortDigests(ids.items);
     for (recipes, views, 0..) |recipe, *view, i| {
         if (owners[i] != i) {
             view.* = views[owners[i]];
@@ -970,7 +968,7 @@ fn prepareInputs(self: *Build, a: A, pages: *Pages, previous: ?identity.Root, in
                 while (try records.next()) |record| {
                     var arena = std.heap.ArenaAllocator.init(a);
                     defer arena.deinit();
-                    const file = (try std.json.parseFromSliceLeaky(navigation.Record, arena.allocator(), record.value, .{})).file;
+                    const file = (try record_reader.parseFromSliceLeaky(navigation.Record, arena.allocator(), record.value, .{})).file;
                     if (!std.mem.startsWith(u8, file.version_id, "iv4-") and !std.mem.startsWith(u8, file.version_id, "iv5-")) continue;
                     const prefix = try parseName(file.file_id);
                     var digest: [32]u8 = undefined;
@@ -1109,7 +1107,7 @@ fn changedRows(self: *Build, a: A, pages: *Pages, previous: ?identity.Root, reci
         try positions[file].append(a, after.coordinate.row);
     }
     for (positions, 0..) |*list, file| if (!moved[file] and list.items.len != 0) {
-        std.mem.sort(u64, list.items, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, list.items, {}, std.sort.asc(u64));
         result[file] = try out.dupe(u64, list.items);
     };
     return result;
@@ -1524,7 +1522,7 @@ const Spool = struct {
                 const file = self.owner.positions.get(value.coordinate.file) orelse return error.InvalidSqlSpill;
                 ref.* = .{ .external = .{ .source_id = self.binding.source_id, .snapshot_id = self.binding.snapshot_id, .identity_version = self.owner.owner.source.inventory.row_identity_version, .file_id = self.owner.owner.fragments[file].name, .row_group_ordinal = 0, .row_ordinal = value.coordinate.row } };
             }
-            std.mem.sort(Item, items[0..count], {}, struct {
+            stable_sort.sort(Item, items[0..count], {}, struct {
                 fn less(_: void, left: Item, right: Item) bool {
                     return left.offset < right.offset;
                 }
@@ -2320,7 +2318,7 @@ fn broadSpoolScenario(comptime fused: bool, comptime selective: bool, comptime h
             // Copy durable metadata before closing this build's arena.
             const encoded = try std.json.Stringify.valueAlloc(selection_arena.allocator(), next.space, .{});
             prior = updated;
-            prior.native_space = try std.json.parseFromSliceLeaky(identity.Space, selection_arena.allocator(), encoded, .{ .allocate = .alloc_always });
+            prior.native_space = try record_reader.parseFromSliceLeaky(identity.Space, selection_arena.allocator(), encoded, .{ .allocate = .alloc_always });
         }
     }
 }

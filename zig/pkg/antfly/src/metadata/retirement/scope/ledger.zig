@@ -17,6 +17,7 @@
 //! progress and queue rows stay compact. The caller must revalidate the captured
 //! catalog cut and physical proof inside the same writer before staging effects.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const contract = local.system_catalog_domain.scope_retirement;
 const records = @import("../../schema_validation/publication.zig");
@@ -112,7 +113,7 @@ pub fn prepare(backing: A, group: u64, id: contract.Id, bytes: []const u8) !Prep
     var arena: std.heap.ArenaAllocator = .init(backing);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const manifest = try std.json.parseFromSliceLeaky(contract.Manifest, a, bytes, .{ .allocate = .alloc_always });
+    const manifest = try record_reader.parseFromSliceLeaky(contract.Manifest, a, bytes, .{ .allocate = .alloc_always });
     if (manifest.metadata_group_id != group) return error.InvalidScopeRetirement;
     const lookup: Lookup = .{ .group = group, .reference = try manifest.reference(a, id) };
     try lookup.validate();

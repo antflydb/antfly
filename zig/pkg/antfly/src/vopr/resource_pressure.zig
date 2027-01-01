@@ -488,7 +488,7 @@ pub const Scenario = struct {
                 return err;
             };
             self.storage_baseline = self.sim.resourceSnapshot().storage_bytes;
-            var cache = try lake.PersistentObjectRangeCache.initWithPolicyAndResources(io, "/resource-cache", .{
+            var cache = try lake.PersistentObjectRangeCache.initWithPolicyAndResources(io, "/resource-cache", .plaintext, .{
                 .max_total_bytes = 4096,
                 .max_entries = 16,
                 .max_write_queue_bytes = 64,

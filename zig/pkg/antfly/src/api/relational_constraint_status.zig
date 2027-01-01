@@ -16,6 +16,8 @@
 //! Read-only distributed coverage collection. No readiness is synthesized
 //! from a declaration or a partial set of owners.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const wire = @import("antfly_metadata_openapi").types;
 const tables = @import("tables.zig");
 const metadata = @import("../metadata/table_manager.zig");
@@ -149,7 +151,7 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
             diagnostic.stage = .boot_read;
             const bytes = try source.systemCatalog(temporary, private, .{ .sql_relation_boot_read = .{ .node = descriptor.owner_node_id, .binding_table = table.table_id } });
             if (bytes.len > 64 * 1024) return error.InvalidSqlBackendResponse;
-            const observed = try std.json.parseFromSliceLeaky(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, temporary, bytes, .{});
+            const observed = try record_reader.parseFromSliceLeaky(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, temporary, bytes, .{});
             diagnostic.registered = observed.registration_current;
             diagnostic.initialized = observed.initialized != null;
             diagnostic.boot = if (observed.record) |record| record.generation else 0;
@@ -193,7 +195,7 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
                 else => return err,
             }) orelse return error.ConstraintActivationPending;
             defer actual_value.deinit(temporary);
-            const actual = try std.json.parseFromSliceLeaky(persistence.NativeBinding, temporary, actual_value.json, .{});
+            const actual = try record_reader.parseFromSliceLeaky(persistence.NativeBinding, temporary, actual_value.json, .{});
             try actual.validate();
             if (!(try persistence.PhysicalPin.fromBinding(actual)).eql(try persistence.PhysicalPin.fromBinding(binding)) or
                 !actual.descriptor.eql(descriptor) or !std.mem.eql(u8, &actual.native_instance, &boot.instance)) return error.SqlRelationOwnerChanged;
@@ -216,7 +218,7 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
     diagnostic.stage = .integrity_catalog;
     var envelope = (try lookupOwner(temporary, reader, snapshot, table.*, name, "", opts, request)) orelse return error.ConstraintActivationPending;
     defer envelope.deinit(temporary);
-    var catalog_response = try std.json.parseFromSlice(struct { catalog: []const u8, schema_version: u32, table_id: []const u8 }, temporary, envelope.json, .{});
+    var catalog_response = try record_reader.parseFromSlice(struct { catalog: []const u8, schema_version: u32, table_id: []const u8 }, temporary, envelope.json, .{});
     defer catalog_response.deinit();
     const decoded_id = std.fmt.parseInt(u64, catalog_response.value.table_id, 10) catch return error.PreparedGenerationChanged;
     if (decoded_id != table.table_id or catalog_response.value.schema_version != parsed.version) return error.PreparedGenerationChanged;
@@ -237,7 +239,7 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
         try owners.append(temporary, owner);
     };
     if (owners.items.len == 0 or owners.items.len > 4096) return error.ConstraintActivationPending;
-    std.mem.sort(*const metadata.RangeRecord, owners.items, {}, struct {
+    stable_sort.sort(*const metadata.RangeRecord, owners.items, {}, struct {
         fn less(_: void, left: *const metadata.RangeRecord, right: *const metadata.RangeRecord) bool {
             return std.mem.order(u8, left.start_key, right.start_key) == .lt;
         }
@@ -265,7 +267,7 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
             rows_scanned: u64,
             failure: []const u8,
         };
-        var status = try std.json.parseFromSlice(Status, temporary, response.json, .{});
+        var status = try record_reader.parseFromSlice(Status, temporary, response.json, .{});
         defer status.deinit();
         const value = status.value;
         if (value.schema_version != parsed.version or !std.mem.eql(u8, &value.schema_digest, &catalog.schema_digest) or

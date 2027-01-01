@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
+const record_reader = @import("antfly-json").records;
 const ascii_compat = @import("../common/ascii_compat.zig");
 const generating_openapi = @import("antfly_generating_openapi");
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -48,9 +50,16 @@ pub const GenerationRunner = struct {
         chain: []const generating.ChainLink,
         messages: []const generating.ChatMessage,
     ) !generating.GenerateResult {
-        return try self.vtable.execute_chain(self.ptr, alloc, chain, messages);
+        return self.vtable.execute_chain(self.ptr, alloc, chain, messages) catch |err|
+            return agent_errors.generationError(err);
     }
 };
+
+/// A deterministic plan can replace an unsupported specialist or an invalid
+/// plan. Do not hide an operational failure by returning a different query.
+fn canFallbackToDeterministicPlan(err: anyerror) bool {
+    return err == error.UnsupportedQueryBuilderGeneration or err == error.InvalidQueryBuilderGeneration;
+}
 
 pub fn buildQueryBuilderResponse(
     alloc: std.mem.Allocator,
@@ -2158,12 +2167,10 @@ pub fn buildQueryBuilderResponseWithContext(
         table_context.plan_validator,
         generation_runner,
         &warnings,
-    ) catch |err| switch (err) {
-        error.UnsupportedQueryBuilderGeneration, error.InvalidQueryBuilderGeneration => blk: {
-            try warnings.append(alloc, "Generator-backed full-text query building failed, so the deterministic full-text builder was used.");
-            break :blk try buildQueryBuilderQuery(alloc, request, effective_intent, effective_fields, &warnings);
-        },
-        else => return err,
+    ) catch |err| blk: {
+        if (!canFallbackToDeterministicPlan(err)) return err;
+        try warnings.append(alloc, "Generator-backed full-text query building failed, so the deterministic full-text builder was used.");
+        break :blk try buildQueryBuilderQuery(alloc, request, effective_intent, effective_fields, &warnings);
     };
     const explanation = try buildQueryBuilderExplanation(alloc, effective_fields, built_query);
     const confidence = queryBuilderConfidence(effective_fields, built_query);
@@ -2468,7 +2475,8 @@ fn buildQueryBuilderSpecialist(
 ) !BuiltQueryBuilderQuery {
     const effective_mode = try queryBuilderEffectiveMode(alloc, request, fields, semantic_indexes);
     if (shouldUseGeneratedSemanticBuilder(request, effective_mode, generation_runner)) {
-        return buildGeneratedSemanticOrHybridQueryBuilder(alloc, request, effective_mode.?, intent, fields, full_text_index_metadata, field_capabilities, embedding_index_metadata, semantic_indexes, plan_validator, generation_runner.?, warnings) catch {
+        return buildGeneratedSemanticOrHybridQueryBuilder(alloc, request, effective_mode.?, intent, fields, full_text_index_metadata, field_capabilities, embedding_index_metadata, semantic_indexes, plan_validator, generation_runner.?, warnings) catch |err| {
+            if (!canFallbackToDeterministicPlan(err)) return err;
             try warnings.append(alloc, "Generator-backed semantic or hybrid query building failed, so the deterministic semantic or hybrid builder was used.");
             if (try buildSemanticOrHybridQueryBuilder(alloc, request, effective_mode, intent, fields, semantic_indexes, warnings)) |built| {
                 return built;
@@ -2707,18 +2715,41 @@ fn buildGeneratedSemanticOrHybridQueryBuilderPlan(
     };
 }
 
-test "query builder incomplete generation remains terminal across every specialist" {
+test "query builder incomplete generation and transport failures remain terminal across every specialist" {
     const Fake = struct {
-        fn generate(_: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
-            return error.InferenceOutputIncomplete;
+        cause: anyerror,
+        fn generate(ptr: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.cause;
         }
     };
-    const a = std.testing.allocator;
-    const request = metadata_openapi.QueryBuilderRequest{ .intent = "find evidence" };
-    const runner = GenerationRunner{ .ptr = undefined, .vtable = &.{ .execute_chain = Fake.generate } };
-    try std.testing.expectError(error.InferenceOutputIncomplete, buildGeneratedSemanticQueryBuilderAttemptFromMessages(a, request, "semantic", &.{}, &.{}, null, runner, &.{}, &.{}));
-    try std.testing.expectError(error.InferenceOutputIncomplete, buildGeneratedFullTextQueryBuilderAttemptFromMessages(a, request, &.{}, null, runner, &.{}, &.{}));
-    try std.testing.expectError(error.InferenceOutputIncomplete, buildGeneratedGraphQueryBuilderAttemptFromMessages(a, request, &.{}, &.{}, .{}, null, runner, &.{}, &.{}));
+    for ([_][2]anyerror{
+        .{ error.InferenceOutputIncomplete, error.InferenceOutputIncomplete },
+        .{ error.ConnectionRefused, error.GeneratorConnectionRefused },
+        .{ error.ConnectionResetByPeer, error.GeneratorTransportFailure },
+        .{ error.ConcurrencyUnavailable, error.GeneratorTransportFailure },
+        .{ error.GeneratorOutboundOverloaded, error.GeneratorOutboundOverloaded },
+        .{ error.Timeout, error.Timeout },
+        .{ error.Cancelled, error.Cancelled },
+        .{ error.GenerationCapacityUnavailable, error.GenerationCapacityUnavailable },
+    }) |case| {
+        var fake = Fake{ .cause = case[0] };
+        const runner = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } };
+        for ([_][]const u8{ "full_text", "semantic", "hybrid", "graph" }) |mode| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            try std.testing.expectError(case[1], buildQueryBuilderResponseWithContext(arena.allocator(), .{
+                .intent = "find evidence",
+                .table = "docs",
+                .schema_fields = &.{"body"},
+                .mode = mode,
+                .generator = .{ .provider = "antfly", .model = "fixture" },
+            }, .{
+                .semantic_indexes = &.{"semantic_idx"},
+                .graph_indexes = &.{"doc_graph"},
+            }, runner));
+        }
+    }
 }
 
 fn queryBuilderGeneratedSemanticIndexNames(
@@ -2753,12 +2784,11 @@ fn buildGeneratedSemanticQueryBuilderAttemptFromMessages(
     chain: []const generating.ChainLink,
     messages: []const generating.ChatMessage,
 ) !GeneratedSemanticQueryBuilderAttempt {
-    var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return if (err == error.InferenceOutputIncomplete) err else error.UnsupportedQueryBuilderGeneration;
+    var result = try generation_runner.executeChain(alloc, chain, messages);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
-    var parsed = std.json.parseFromSlice(GeneratedSemanticQueryBuilderResponse, alloc, json_text, .{
+    var parsed = record_reader.parseFromSlice(GeneratedSemanticQueryBuilderResponse, alloc, json_text, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryBuilderGeneration;
     defer parsed.deinit();
@@ -2896,12 +2926,11 @@ fn buildGeneratedFullTextQueryBuilderAttemptFromMessages(
     chain: []const generating.ChainLink,
     messages: []const generating.ChatMessage,
 ) !GeneratedFullTextQueryBuilderAttempt {
-    var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return if (err == error.InferenceOutputIncomplete) err else error.UnsupportedQueryBuilderGeneration;
+    var result = try generation_runner.executeChain(alloc, chain, messages);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
-    var parsed = std.json.parseFromSlice(GeneratedQueryBuilderResponse, alloc, json_text, .{
+    var parsed = record_reader.parseFromSlice(GeneratedQueryBuilderResponse, alloc, json_text, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryBuilderGeneration;
     defer parsed.deinit();
@@ -2933,7 +2962,8 @@ fn buildGeneratedGraphQueryBuilder(
     warnings: *std.ArrayListUnmanaged([]const u8),
 ) !BuiltQueryBuilderQuery {
     var base = try buildQueryBuilderQuery(alloc, request, intent, fields, warnings);
-    const generated = buildGeneratedGraphQueryBuilderPlan(alloc, request, intent, fields, graph_indexes, graph_index_metadata, base, plan_validator, generation_runner) catch {
+    const generated = buildGeneratedGraphQueryBuilderPlan(alloc, request, intent, fields, graph_indexes, graph_index_metadata, base, plan_validator, generation_runner) catch |err| {
+        if (!canFallbackToDeterministicPlan(err)) return err;
         try warnings.append(alloc, "Generator-backed graph query building failed, so the deterministic graph builder was used.");
         return base;
     };
@@ -3000,12 +3030,11 @@ fn buildGeneratedGraphQueryBuilderAttemptFromMessages(
     chain: []const generating.ChainLink,
     messages: []const generating.ChatMessage,
 ) !GeneratedGraphQueryBuilderAttempt {
-    var result = generation_runner.executeChain(alloc, chain, messages) catch |err|
-        return if (err == error.InferenceOutputIncomplete) err else error.UnsupportedQueryBuilderGeneration;
+    var result = try generation_runner.executeChain(alloc, chain, messages);
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
-    var parsed = std.json.parseFromSlice(GeneratedGraphQueryBuilderResponse, alloc, json_text, .{
+    var parsed = record_reader.parseFromSlice(GeneratedGraphQueryBuilderResponse, alloc, json_text, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryBuilderGeneration;
     defer parsed.deinit();
@@ -3178,7 +3207,7 @@ fn buildToolQueryBuilder(
             try details.map.put(alloc, "arguments", .{ .string = call.arguments });
             try steps.append(alloc, .{ .kind = .tool_call, .name = call.name, .action = "model requested query planning tool", .status = .success, .details = details });
             if (std.mem.eql(u8, call.name, "describe_table")) {
-                _ = std.json.parseFromSlice(struct {}, alloc, call.arguments, .{}) catch {
+                _ = record_reader.parseFromSlice(struct {}, alloc, call.arguments, .{}) catch {
                     steps.items[steps.items.len - 1].action = "describe_table takes no arguments";
                     steps.items[steps.items.len - 1].status = .@"error";
                     try history.append(.tool, "{\"error\":\"describe_table takes no arguments\"}", call.id);
@@ -3194,7 +3223,7 @@ fn buildToolQueryBuilder(
                     .query_syntax = native_query_reference,
                 }, .{}), call.id);
             } else if (std.mem.eql(u8, call.name, "submit_query")) {
-                const submission = std.json.parseFromSlice(struct { query_request: metadata_openapi.QueryRequest }, alloc, call.arguments, .{}) catch {
+                const submission = record_reader.parseFromSlice(struct { query_request: metadata_openapi.QueryRequest }, alloc, call.arguments, .{}) catch {
                     steps.items[steps.items.len - 1].status = .@"error";
                     try history.append(.tool, "{\"error\":\"Expected query_request containing a complete Antfly QueryRequest\"}", call.id);
                     continue;
@@ -4021,7 +4050,7 @@ fn cloneGraphSearchesLeaky(
     graph_queries: std.json.ArrayHashMap(indexes_openapi.GraphQuery),
 ) !std.json.ArrayHashMap(indexes_openapi.GraphQuery) {
     const encoded = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(graph_queries, .{})});
-    return try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
+    return try record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
         .ignore_unknown_fields = true,
     });
 }
@@ -5126,7 +5155,7 @@ fn queryBuilderConstraintGraphSearches(
     if (raw != .object) return null;
 
     const encoded = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(raw, .{})});
-    return std.json.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
+    return record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
         .ignore_unknown_fields = true,
     }) catch null;
 }
@@ -6382,7 +6411,7 @@ fn buildQueryBuilderPlan(
             std.json.fmt(artifact, .{}),
         },
     );
-    return try std.json.parseFromSliceLeaky(JsonObject, alloc, plan_json, .{});
+    return try record_reader.parseFromSliceLeaky(JsonObject, alloc, plan_json, .{});
 }
 
 fn buildQueryBuilderExplanation(
@@ -6493,7 +6522,7 @@ fn buildQueryBuilderStepDetails(
     defer alloc.free(encoded);
     // The temporary encoding is released below, so the parsed object must own
     // every key and string value rather than borrowing slices from `encoded`.
-    return try std.json.parseFromSliceLeaky(JsonObject, alloc, encoded, .{
+    return try record_reader.parseFromSliceLeaky(JsonObject, alloc, encoded, .{
         .allocate = .alloc_always,
     });
 }

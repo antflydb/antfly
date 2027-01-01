@@ -15,6 +15,7 @@
 
 //! Request-owned authority cache retaining native pinned routing and fanout.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const operation = @import("antfly_local_sources").api_operation;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const http = @import("../../http_server.zig");
@@ -45,7 +46,7 @@ pub fn resolveOwners(
 ) !struct { revision: u64, owners: []const Owner } {
     if (physicals.len > 256) return error.CatalogCommandTooLarge;
     const reversed = try source.systemCatalog(scratch, context, .{ .resolve_many = .{ .storage_names = physicals, .expected_revision = revision } });
-    const names = try std.json.parseFromSliceLeaky(domain.ResolvedMany, scratch, reversed, .{});
+    const names = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, scratch, reversed, .{});
     if (names.logical_names.len != physicals.len or (revision != null and names.revision != revision.?)) return error.RowPolicyCatalogChanged;
     const owners = try scratch.alloc(Owner, physicals.len);
     var targets: std.ArrayList(domain.Target) = .empty;
@@ -61,7 +62,7 @@ pub fn resolveOwners(
     // No extra RPC on the ordinary, fully bound write path.
     if (targets.items.len != 0) {
         const forward = try source.systemCatalog(scratch, context, .{ .resolve_many = .{ .targets = targets.items, .expected_revision = names.revision } });
-        const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, scratch, forward, .{});
+        const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, scratch, forward, .{});
         if (resolved.revision != names.revision or resolved.tables.len != targets.items.len) return error.RowPolicyCatalogChanged;
         var next: usize = 0;
         for (physicals, names.logical_names, owners) |physical, logical, *owner| {
@@ -130,7 +131,7 @@ pub const Cache = struct {
         if (binding.table_id == 0 or binding.database.len == 0) return error.RowPolicyCatalogChanged;
         const proof: ?operation.RowPolicyIntegrityRead.Proof = if (self.context.row_policy_proof_provider) |provider| scoped: {
             switch (try provider.sign(provider.ptr, a, binding.table_id, physical, binding.database, binding.schema_version, .integrity)) {
-                .handled => |token| break :scoped if (token) |bytes| .{ .token = bytes, .database = binding.database } else null,
+                .handled => |admission| break :scoped if (admission) |signed| .{ .token = signed.proof, .database = binding.database } else null,
                 .unhandled => if (known != null) return error.RowPolicyCatalogChanged,
             }
             // Discovered participants retain the prior admission's authority.
@@ -254,7 +255,7 @@ test "SQL privileges integrity proof caches remain bound to their admission auth
             try std.testing.expectEqual(if (self.bound) @as(?u32, 3) else null, version);
             try std.testing.expectEqual(.integrity, purpose);
             self.calls += 1;
-            return .{ .handled = try alloc.dupe(u8, self.label) };
+            return .{ .handled = .{ .proof = try alloc.dupe(u8, self.label), .admitted_at_seconds = 123 } };
         }
     };
     const Parent = struct {

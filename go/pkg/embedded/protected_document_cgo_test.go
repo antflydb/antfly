@@ -64,6 +64,23 @@ func protectedSQLProjection(t *testing.T, table *ProtectedTable, secret []byte, 
 	return signProtectedProof(t, table, secret, "read", true, 7, &mask, grants)
 }
 
+// Zig emits a string for valid UTF-8 and a byte array otherwise.
+func protectedPolicyBytes(t *testing.T, value json.RawMessage) []byte {
+	t.Helper()
+	if len(value) > 0 && value[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(value, &raw); err != nil {
+			t.Fatal(err)
+		}
+		return []byte(raw)
+	}
+	var raw []byte
+	if err := json.Unmarshal(value, &raw); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 // Issue grants as an external authority would. Preserve numeric IDs without
 // converting them to float64 and bind the proof to this physical enrollment.
 func signProtectedProof(t *testing.T, table *ProtectedTable, secret []byte, access string, relational bool, revision uint64, projection *uint16, grants []string, fields ...string) []byte {
@@ -90,17 +107,7 @@ func signProtectedProof(t *testing.T, table *ProtectedTable, secret []byte, acce
 		t.Fatal(err)
 	}
 	p := receipt.Policy
-	// Zig emits a string when the raw ID is valid UTF-8 and a byte array otherwise.
-	var id []byte
-	if len(p.ID) > 0 && p.ID[0] == '"' {
-		var raw string
-		if err := json.Unmarshal(p.ID, &raw); err != nil {
-			t.Fatal(err)
-		}
-		id = []byte(raw)
-	} else if err := json.Unmarshal(p.ID, &id); err != nil {
-		t.Fatal(err)
-	}
+	id := protectedPolicyBytes(t, p.ID)
 	if len(id) != 16 || p.Binding.Namespace == "" || p.Binding.PhysicalName == "" {
 		t.Fatal("missing managed policy identity")
 	}

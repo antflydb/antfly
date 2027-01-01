@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const query_authorization = @import("query_authorization.zig");
 const relationship_filter = @import("antfly_local_sources").graph_relationship_filter;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -47,6 +49,7 @@ const algebraic_law = @import("antfly_local_sources").api_local_graph.algebraic_
 const algebraic_planner = @import("antfly_local_sources").api_local_graph.algebraic_planner;
 
 const table_catalog = @import("table_catalog.zig");
+const RouteBudget = @import("antfly_local_sources").api_routing_budget.RouteBudget;
 const hierarchy_graph_index_name = "_hierarchy";
 const metadata_api = @import("../metadata/api.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
@@ -130,6 +133,10 @@ pub const Worker = struct {
         scope: GraphEdgesRequest.ArtifactScope,
     };
     coordinator_release: ?db_mod.types.SearchRequest.DerivedRelease = null,
+    // A single traversal can visit several foreign owners before its next
+    // named operation. The coordinator checks the grants already consumed by
+    // this attempt at the same boundaries as the original source grant.
+    foreign_grants: ?struct { alloc: std.mem.Allocator, reads: *const query_authorization.ForeignReads } = null,
     artifact_source: ?ArtifactSource = null,
     hydration_target: ?struct { table: []const u8, audience: db_mod.types.RecordedContextAudience } = null,
     ptr: *anyopaque,
@@ -190,7 +197,23 @@ pub const Worker = struct {
     }
 
     fn revalidate(self: Worker) !void {
-        if (self.coordinator_release) |release| try release.revalidate();
+        try self.ensureActive();
+        if (self.foreign_grants) |foreign| if (!foreign.reads.empty()) {
+            try foreign.reads.revalidate(foreign.alloc);
+            try self.ensureActive();
+        };
+        if (self.coordinator_release) |release| {
+            try release.revalidate();
+            // Authorization itself can block. Use the worker's translated
+            // fanout clock before handing work or results to another owner.
+            try self.ensureActive();
+        }
+    }
+
+    fn failureAfterRead(self: Worker, failure: anyerror) anyerror {
+        if (query_authorization.permissionFailure(failure)) return failure;
+        self.revalidate() catch |err| return err;
+        return failure;
     }
 
     // The release callback borrows coordinator state. Check it on the
@@ -199,6 +222,7 @@ pub const Worker = struct {
         try self.revalidate();
         var child = self;
         child.coordinator_release = null;
+        child.foreign_grants = null;
         return child;
     }
 
@@ -278,7 +302,6 @@ pub const Worker = struct {
             if (!std.mem.eql(u8, source.table, table_name) or !std.mem.eql(u8, source.index, controlled.index_name))
                 return error.UnsupportedQueryRequest;
             controlled.artifact_scope = source.scope;
-            controlled.allow_legacy_wire_fallback = false;
         }
     }
 
@@ -375,37 +398,25 @@ pub const Worker = struct {
         if (self.lifecycle_hook) |hook| hook.reach(event);
     }
 
-    fn monotonicNs(self: Worker) u64 {
-        if (self.fanoutIo()) |io| {
-            return @intCast(std.Io.Clock.now(.awake, io).nanoseconds);
-        }
-        return platform_time.monotonicNs();
+    fn budget(self: Worker) RouteBudget {
+        return .{
+            .clock = .initIo(self.execution_deadline_ns, self.fanoutIo()),
+            .cancellation = self.cancellation,
+        };
     }
 
-    fn budget(self: Worker) table_catalog.RoutingBudget {
-        return .initIo(self.execution_deadline_ns, self.fanoutIo());
-    }
-
-    fn routingDeadline(self: Worker, catalog: table_catalog.CatalogSource) ?u64 {
-        return catalog.deadlineFrom(self.budget());
+    fn routingBudget(self: Worker, catalog: table_catalog.CatalogSource) table_catalog.RoutingBudget {
+        return catalog.translateBudget(self.budget().routing());
     }
 
     fn ensureActive(self: Worker) !void {
-        if (self.cancellation) |value| {
-            if (value.isCancelled()) return error.Cancelled;
-        }
-        if (self.execution_deadline_ns) |deadline_ns| {
-            if (self.monotonicNs() >= deadline_ns) return error.Timeout;
-        }
+        if (self.execution_deadline_ns == null and self.cancellation == null) return;
+        try self.budget().checkpoint();
     }
 
     fn remainingTimeoutMs(self: Worker) !?u32 {
-        const deadline_ns = self.execution_deadline_ns orelse return null;
-        const now_ns = self.monotonicNs();
-        if (now_ns >= deadline_ns) return error.Timeout;
-        const remaining_ns = deadline_ns - now_ns;
-        const rounded_ms = @max(@as(u64, 1), std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch 1);
-        return @intCast(@min(rounded_ms, @as(u64, std.math.maxInt(u32))));
+        if (self.execution_deadline_ns == null) return null;
+        return self.budget().remainingTimeoutMs();
     }
 };
 
@@ -424,7 +435,7 @@ test "distributed graph translates native worker and catalog deadline boundaries
         .execute_graph_hydrate = undefined,
         .fanout_io = Runtime.io,
     } };
-    worker.execution_deadline_ns = worker.budget().deadlineFrom(.init(platform_time.monotonicNs() + std.time.ns_per_s));
+    worker.execution_deadline_ns = worker.budget().clock.deadlineFrom(.init(platform_time.monotonicNs() + std.time.ns_per_s));
     try worker.ensureActive();
     var catalog_io = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 17 * std.time.ns_per_s });
     defer catalog_io.deinit();
@@ -433,13 +444,13 @@ test "distributed graph translates native worker and catalog deadline boundaries
         .vtable = undefined,
         .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&catalog_io.io()),
     };
-    const routed_deadline = worker.routingDeadline(catalog).?;
+    const routed_deadline = worker.routingBudget(catalog).deadline_ns.?;
     try std.testing.expect(routed_deadline > 17 * std.time.ns_per_s);
     try std.testing.expect(routed_deadline <= 18 * std.time.ns_per_s);
     try catalog.budget(routed_deadline).checkpoint();
     runtime.monotonic_ns += std.time.ns_per_s;
     try std.testing.expectError(error.Timeout, worker.ensureActive());
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, catalog.budget(worker.routingDeadline(catalog)).checkpoint());
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, worker.routingBudget(catalog).checkpoint());
 }
 
 pub const IncomingSourceGroupsRequest = struct {
@@ -738,7 +749,7 @@ pub const IncomingSourceGroupCache = struct {
             errdefer self.alloc.free(cache_key);
             const groups = try self.alloc.dupe(u64, entry.source_group_ids);
             errdefer if (groups.len > 0) self.alloc.free(groups);
-            std.mem.sort(u64, groups, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, groups, {}, std.sort.asc(u64));
             if (groups.len > 1) {
                 for (groups[1..], groups[0 .. groups.len - 1]) |group_id, previous| {
                     if (group_id == previous) return error.InvalidGraphIncomingRouteResult;
@@ -834,7 +845,7 @@ pub const IncomingSourceGroupCache = struct {
                 lookup_count += 1;
             }
         }
-        std.mem.sort(DurableLookup, lookups[0..lookup_count], {}, DurableLookup.lessThan);
+        stable_sort.sort(DurableLookup, lookups[0..lookup_count], {}, DurableLookup.lessThan);
 
         const read_keys = try out_alloc.alloc([]const u8, lookup_count);
         defer out_alloc.free(read_keys);
@@ -1211,7 +1222,7 @@ pub const IncomingSourceGroupCache = struct {
                 lookup_count += 1;
             }
         }
-        std.mem.sort(CandidateLookup, lookups[0..lookup_count], {}, CandidateLookup.lessThan);
+        stable_sort.sort(CandidateLookup, lookups[0..lookup_count], {}, CandidateLookup.lessThan);
 
         const read_keys = try self.alloc.alloc([]const u8, lookup_count);
         defer self.alloc.free(read_keys);
@@ -1557,6 +1568,7 @@ const GraphExpandBatchEntry = struct {
     group_id: u64,
     topology_epoch: u64,
     identity_read_generation: ?u64,
+    index_identity: GraphIndexIdentity,
     frontier_ids: []const u32,
 };
 
@@ -1584,6 +1596,7 @@ const GraphExpandBatchKeyContext = struct {
 const GraphExpandBatch = struct {
     topology_epoch: u64,
     identity_read_generation: ?u64,
+    index_identity: GraphIndexIdentity,
     frontier_ids: std.ArrayListUnmanaged(u32) = .empty,
 };
 
@@ -1599,6 +1612,38 @@ const GraphHydrateBatchEntry = struct {
     identity_read_generation: ?u64,
     keys: []const []const u8,
 };
+
+/// Join every owner before a graph plan can accept data, consume a fallback
+/// budget or retry. A denied sibling takes precedence over transient errors
+/// and cancellation, even if the coordinator was interrupted during the join.
+fn GraphReadWave(comptime Slots: type) type {
+    return struct {
+        owners: Slots,
+        tasks: std.Io.Group = .init,
+
+        fn async(self: *@This(), io: std.Io, comptime task: anytype, args: std.meta.ArgsTuple(@TypeOf(task))) void {
+            self.tasks.async(io, task, args);
+        }
+
+        fn await(self: *@This(), io: std.Io) !void {
+            var stopped: ?anyerror = null;
+            self.tasks.await(io) catch |err| {
+                stopped = err;
+            };
+            for (self.owners) |*slot| {
+                const owner = if (comptime @TypeOf(slot.*) == ?*CanonicalBatchSlot) slot.*.? else slot;
+                const failure = owner.err orelse continue;
+                if (query_authorization.permissionFailure(failure)) return failure;
+                if (failure == error.Cancelled or failure == error.Canceled) stopped = stopped orelse failure;
+            }
+            if (stopped) |err| return err;
+        }
+    };
+}
+
+fn graphReadWave(owners: anytype) GraphReadWave(@TypeOf(owners)) {
+    return .{ .owners = owners };
+}
 
 const GraphExpandFanoutSlot = struct {
     arena: std.heap.ArenaAllocator,
@@ -1834,17 +1879,20 @@ fn validateSourceSnapshotGroupSet(
     catalog: table_catalog.CatalogSource,
     table_name: []const u8,
     base_result: db_mod.types.SearchResult,
-    deadline_ns: ?u64,
+    budget: table_catalog.RoutingBudget,
 ) !void {
+    try budget.checkpoint();
     const tokens = base_result.shard_identity_read_generations;
     if (tokens.len == 0) return;
 
-    const group_ids = try table_catalog.resolveGroupsForSpanUntil(alloc, catalog, table_name, "", "", deadline_ns);
+    const group_ids = try table_catalog.resolveGroupsForSpanWithBudget(alloc, catalog, table_name, "", "", budget);
     defer alloc.free(group_ids);
     if (group_ids.len != tokens.len) return error.TopologyChanged;
-    for (group_ids) |group_id| {
+    for (group_ids, 0..) |group_id, index| {
+        try budget.checkpointIndex(index);
         _ = try identityReadGenerationForGroup(null, tokens, group_id);
     }
+    try budget.checkpoint();
 }
 
 pub fn validateMatchingSourceSnapshots(
@@ -2011,7 +2059,7 @@ pub fn executeCrossRangeGraphRetriever(
     for (result.hits) |*hit| hit.deinit(alloc);
     if (result.hits.len > 0) alloc.free(result.hits);
     result.hits = ranked_hits;
-    std.mem.sort(db_mod.types.SearchHit, result.hits, {}, struct {
+    stable_sort.sort(db_mod.types.SearchHit, result.hits, {}, struct {
         fn less(_: void, left: db_mod.types.SearchHit, right: db_mod.types.SearchHit) bool {
             const l = left.score orelse 0;
             const r = right.score orelse 0;
@@ -2294,19 +2342,31 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
 
     var request_worker = worker;
     try requireArtifactTraversal(alloc, req);
-    request_worker.execution_deadline_ns = worker.budget().deadlineFrom(.{ .deadline_ns = req.execution_deadline_ns });
-    request_worker.cancellation = req.cancellation;
+    // The request clock may differ from the fanout clock. Never extend an
+    // existing owner deadline or replace its admission with the caller's.
+    if (worker.budget().clock.deadlineFrom(.init(req.execution_deadline_ns))) |deadline|
+        request_worker.execution_deadline_ns = @min(worker.execution_deadline_ns orelse deadline, deadline);
+    // Every wave joins before returning, so the two controls outlive all
+    // borrowed owner requests, including a retry and final result delivery.
+    const controls = table_catalog.AdmissionCancellation{
+        .request = req.cancellation orelse .none,
+        .admission = worker.cancellation orelse .none,
+    };
+    if (req.cancellation != null or worker.cancellation != null)
+        request_worker.cancellation = controls.token();
+    timed_req.cancellation = request_worker.cancellation;
     try request_worker.ensureActive();
     if (emit_source_snapshot) request_worker.reachLifecycle(.{
         .phase = .source_snapshot_acquired,
         .group_count = base_result.shard_identity_read_generations.len,
     });
 
-    return executeCrossRangeOnce(alloc, catalog, request_worker, table_name, timed_req, base_result, match_anchor_source, consistency) catch |err| {
+    const results = executeCrossRangeOnce(alloc, catalog, request_worker, table_name, timed_req, base_result, match_anchor_source, consistency) catch |err| {
         request_worker.reachLifecycle(.{
             .phase = .attempt_failed,
             .error_code = @intFromError(err),
         });
+        if (!query_authorization.permissionFailure(err)) try request_worker.ensureActive();
         return switch (err) {
             // UnknownGroup is topology churn from the coordinator's
             // perspective. Let the outer table-read attempt refresh the
@@ -2316,6 +2376,12 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
             else => err,
         };
     };
+    errdefer {
+        for (results) |*result| result.deinit(alloc);
+        alloc.free(results);
+    }
+    try request_worker.ensureActive();
+    return results;
 }
 
 fn executeCrossRangeOnce(
@@ -2335,10 +2401,11 @@ fn executeCrossRangeOnce(
     // Reject every reported rebuild/conflict/reassignment, while allowing the
     // existing range + generation checks below to validate an unstamped
     // standalone catalog without weakening cross-shard snapshot fencing.
-    try table_catalog.validateDocIdentityReadyForTable(alloc, catalog, table_name);
-    try validateSourceSnapshotGroupSet(alloc, catalog, table_name, base_result, worker.routingDeadline(catalog));
+    const catalog_budget = worker.routingBudget(catalog);
+    try table_catalog.validateIdentityWithBudget(alloc, catalog, table_name, false, catalog_budget);
+    try validateSourceSnapshotGroupSet(alloc, catalog, table_name, base_result, catalog_budget);
     if (match_anchor_source) |source| switch (source) {
-        .materialized => |anchors| try validateSourceSnapshotGroupSet(alloc, catalog, table_name, anchors, worker.routingDeadline(catalog)),
+        .materialized => |anchors| try validateSourceSnapshotGroupSet(alloc, catalog, table_name, anchors, catalog_budget),
         .paged => {},
     };
     worker.reachLifecycle(.{
@@ -2369,6 +2436,8 @@ fn executeCrossRangeOnce(
     var retained = graph_work_budget.RetainedAllocator{ .backing = alloc, .budget = &request_work_budget };
     var grants = query_authorization.ForeignReads.init(retained.allocator(), req.graph_table_read_authorizer);
     defer grants.deinit();
+    var descriptors = GraphDescriptors{ .alloc = retained.allocator(), .budget = catalog_budget };
+    defer descriptors.deinit();
     var scoped = req;
     scoped.graph_table_read_authorizer = grants.authorizer();
 
@@ -2380,8 +2449,10 @@ fn executeCrossRangeOnce(
         // of the root release callback. Recheck earlier reads in either case.
         if (i != 0) try grants.revalidate(alloc);
         if (req.derived_release) |release| try release.revalidate();
+        try worker.ensureActive();
         const graph_query = req.graph_queries[query_index];
         var query_worker = worker.admitted(req);
+        query_worker.foreign_grants = .{ .alloc = alloc, .reads = &grants };
         if (req.recorded_context_audience != null)
             query_worker.artifact_source = try artifactSourceForQuery(req, table_name, graph_query.query.index_name);
         results[i] = executeSingleCrossRange(
@@ -2397,8 +2468,13 @@ fn executeCrossRangeOnce(
             consistency,
             &request_work_budget,
             &request_distinct_budget,
+            &descriptors,
         ) catch |failure| {
-            const err = if (failure == error.OutOfMemory and retained.denied) error.GraphWorkBudgetExceeded else failure;
+            // A transient failure can cause a complete routing retry. Never
+            // let it reuse authority that changed during traversal, or
+            // report details of the failed operation to a revoked reader.
+            const original = if (failure == error.OutOfMemory and retained.denied) error.GraphWorkBudgetExceeded else failure;
+            const err = query_worker.failureAfterRead(original);
             if (graph_path_weight_diagnostic.isDomainError(err)) {
                 graph_path_weight_diagnostic.record(graph_query.name, graph_query.query, err);
             }
@@ -2791,11 +2867,10 @@ const TargetNodeSet = struct {
 };
 
 const GraphAdmissionTableState = struct {
-    projects_endpoints: bool = false,
+    graph_index: GraphDescriptor = .{},
     table_name: []u8,
     logical_name: ?[]u8 = null,
     topology_epoch: u64 = 0,
-    graph_index_identity: GraphIndexIdentity = .{},
     identity_read_generation: ?u64 = null,
     identity_read_generations: []const db_mod.types.ShardIdentityReadGeneration = &.{},
     filter_query_json: []u8 = &.{},
@@ -2804,7 +2879,6 @@ const GraphAdmissionTableState = struct {
     resolved_doc_filter_wire_context: ?db_mod.types.ResolvedDocFilterWireContext = null,
     allowed: bool,
     requires_admission: bool,
-    graph_index_available: ?bool = null,
     requires_hydration: bool,
     decisions: std.StringHashMapUnmanaged(bool) = .empty,
 
@@ -2842,6 +2916,7 @@ const GraphNodeAdmissionContext = struct {
     consistency: raft_mod.ReadConsistency,
     incoming_probe_options: IncomingProbeOptions = .{},
     tables: std.StringArrayHashMapUnmanaged(GraphAdmissionTableState) = .empty,
+    descriptors: ?*GraphDescriptors = null,
     filter_scratch: ?relationship_filter.EvaluationScratch = null,
     step_memory: ?CanonicalStepMemory = null,
     prepared_edge_allocator: ?graph_work_budget.RetainedAllocator = null,
@@ -2916,6 +2991,7 @@ const GraphNodeAdmissionContext = struct {
             .worker = self.worker,
             .source_table = self.source_table,
             .graph_index_name = self.graph_index_name,
+            .descriptors = self.descriptors,
             .source = self.source,
             .node_filter = filter,
             .consistency = self.consistency,
@@ -2944,6 +3020,11 @@ const GraphNodeAdmissionContext = struct {
             .external_targets = false,
             .filter_many = filterMany,
         };
+    }
+
+    fn graphDescriptor(self: *const GraphNodeAdmissionContext, physical: []const u8) !GraphDescriptor {
+        if (self.descriptors) |shared| return shared.get(self.alloc, self.catalog, physical, self.graph_index_name);
+        return readGraphDescriptor(self.alloc, self.catalog, self.worker.routingBudget(self.catalog), physical, self.graph_index_name);
     }
 
     fn ensureTable(
@@ -2975,12 +3056,15 @@ const GraphNodeAdmissionContext = struct {
             self.worker.reachLifecycle(.{
                 .phase = .target_authorization_started,
                 .table_name = table_name,
+                .cancellation = self.worker.cancellation,
             });
+            try self.worker.revalidate();
             var authorization = if (self.source.table_authorizer) |authorizer|
                 try authorizer.authorize(self.alloc, table_name)
             else
                 db_mod.types.GraphTableReadAuthorization{ .allowed = true };
             defer authorization.deinit(self.alloc);
+            try self.worker.ensureActive();
             if (authorization.physical_table_name) |physical| {
                 self.alloc.free(owned_name);
                 owned_name = physical;
@@ -2988,8 +3072,9 @@ const GraphNodeAdmissionContext = struct {
             }
             allowed = authorization.allowed;
             if (allowed and !std.mem.eql(u8, owned_name, self.source_table)) {
-                allowed = try table_catalog.tableExistsUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog));
-                if (allowed) topology_epoch = try table_catalog.topologyEpochUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog));
+                const budget = self.worker.routingBudget(self.catalog);
+                allowed = try table_catalog.tableExistsWithBudget(self.alloc, self.catalog, owned_name, budget);
+                if (allowed) topology_epoch = try table_catalog.topologyEpochWithBudget(self.alloc, self.catalog, owned_name, budget);
             }
             requires_hydration = self.source.table_authorizer != null and (authorization.requires_document_admission or authorization.filter_query_json != null);
             if (authorization.filter_query_json) |filter| {
@@ -3039,10 +3124,7 @@ const GraphNodeAdmissionContext = struct {
         }
         requires_admission = requires_hydration or
             self.node_filter.filter_prefix.len > 0;
-        const graph_index_identity = if (allowed)
-            (try catalogGraphIndexIdentity(self.alloc, self.catalog, owned_name, self.graph_index_name)) orelse GraphIndexIdentity{}
-        else
-            GraphIndexIdentity{};
+        const graph_index = if (allowed) try self.graphDescriptor(owned_name) else GraphDescriptor{};
 
         // A concrete graph name can be retired and recreated after alias
         // binding. Preserve the producer cut before handing this identity to
@@ -3050,7 +3132,7 @@ const GraphNodeAdmissionContext = struct {
         if (source_owner) {
             for (self.source.index_alias_fences) |fence| {
                 if (std.mem.eql(u8, fence.name, self.graph_index_name) and
-                    fence.incarnation != graph_index_identity.incarnation)
+                    !fence.matches(graph_index.identity.incarnation, graph_index.identity.config_hash))
                     return error.CatalogGenerationChanged;
             }
         }
@@ -3058,8 +3140,7 @@ const GraphNodeAdmissionContext = struct {
         var state = GraphAdmissionTableState{
             .table_name = owned_name,
             .topology_epoch = topology_epoch,
-            .graph_index_identity = graph_index_identity,
-            .projects_endpoints = if (allowed) try catalogGraphProjectsEndpoints(self.alloc, self.catalog, owned_name, self.graph_index_name, graph_index_identity) else false,
+            .graph_index = graph_index,
             .identity_read_generation = identity_read_generation,
             .identity_read_generations = identity_read_generations,
             .filter_query_json = filter_query_json,
@@ -3080,20 +3161,14 @@ const GraphNodeAdmissionContext = struct {
     }
 
     fn graphIndexAvailable(
-        self: *GraphNodeAdmissionContext,
-        state: *GraphAdmissionTableState,
+        self: *const GraphNodeAdmissionContext,
+        state: *const GraphAdmissionTableState,
         index_name: []const u8,
     ) !bool {
-        if (std.mem.eql(u8, state.table_name, self.source_table)) return true;
-        if (state.graph_index_available) |available| return available;
-        const available = try catalogTableHasGraphIndex(
-            self.alloc,
-            self.catalog,
-            state.table_name,
-            index_name,
-        );
-        state.graph_index_available = available;
-        return available;
+        if (!std.mem.eql(u8, self.graph_index_name, index_name)) return error.InvalidQueryRequest;
+        // The source owner must still report a missing index. A foreign
+        // endpoint without this graph is an ordinary terminal node.
+        return state.allowed and (std.mem.eql(u8, state.table_name, self.source_table) or state.graph_index.available);
     }
 
     fn filterMany(
@@ -3463,10 +3538,11 @@ fn executeSingleCrossRange(
     consistency: raft_mod.ReadConsistency,
     request_work_budget: *graph_pattern_mod.WorkBudget,
     request_distinct_budget: *graph_pattern_mod.DistinctBudget,
+    descriptors: *GraphDescriptors,
 ) !db_mod.types.GraphSearchResult {
     try validateGraphMetricReadsForDistributedTransport(graph_query.query.metrics);
     try validateDistributedPathMetricExecution(graph_query.query);
-    const topology_epoch = try table_catalog.topologyEpochUntil(alloc, catalog, table_name, worker.routingDeadline(catalog));
+    const topology_epoch = try table_catalog.topologyEpochWithBudget(alloc, catalog, table_name, worker.routingBudget(catalog));
     const admission_req = graphNodeAdmissionRequest(req, graph_query);
     var admission = GraphNodeAdmissionContext.init(
         alloc,
@@ -3482,6 +3558,7 @@ fn executeSingleCrossRange(
         consistency,
     );
     defer admission.deinit();
+    admission.descriptors = descriptors;
     var evaluation = std.heap.ArenaAllocator.init(alloc);
     defer evaluation.deinit();
     if (worker.artifact_source != null and graph_query.query.defer_document_projection)
@@ -3869,7 +3946,7 @@ const CanonicalEdgeBatch = struct {
             // demand probe/learning path rather than spend its full scan budget.
             var projection = (try reader.worker.resolveIncomingSourceGroups(a, state.table_name, .{
                 .index_name = reader.index_name,
-                .index_identity = state.graph_index_identity,
+                .index_identity = state.graph_index.identity,
                 .keys = entry.keys.items,
                 .topology_epoch = state.topology_epoch,
                 .identity_read_generation = state.identity_read_generation,
@@ -3979,6 +4056,7 @@ const CanonicalEdgeBatch = struct {
             const keys = [_][]const u8{key};
             var response = try reader.worker.executeGraphGetEdgesBatch(a, group_id, state.table_name, .{
                 .index_name = @constCast(reader.index_name),
+                .index_identity = state.graph_index.identity,
                 .key = @constCast(key),
                 .keys = @constCast(&keys),
                 .resume_cursor = cursor,
@@ -4087,6 +4165,7 @@ const CanonicalEdgeBatch = struct {
                 slots[count] = memory;
                 memory.* = .{ .owner = a, .budget = budget, .backing = workers.allocator(), .group_id = group_id, .request = .{
                     .index_name = @constCast(reader.index_name),
+                    .index_identity = state.graph_index.identity,
                     .key = @constCast(entry.readKeys(group_id)[0]),
                     .keys = @constCast(entry.readKeys(group_id)),
                     .edge_types = @constCast(params.edge_types),
@@ -4125,7 +4204,7 @@ const CanonicalEdgeBatch = struct {
             }
             var worker = try reader.worker.forFanout();
             worker.work_cost_port = null;
-            var group: std.Io.Group = .init;
+            var group = graphReadWave(slots[0..count]);
             for (slots[0..count]) |slot| group.async(io, CanonicalBatchSlot.run, .{ slot.?, worker, entry.physical, reader.consistency });
             try group.await(io);
             try reader.worker.revalidate();
@@ -4209,7 +4288,7 @@ const CanonicalEdgeBatch = struct {
             entry.groups = if (self.path_routes) |routes|
                 try a.dupe(u64, try routes.get(reader, state))
             else
-                try table_catalog.resolveGroupsForSpanPinnedUntil(a, reader.catalog, entry.physical, "", "", state.topology_epoch, reader.worker.routingDeadline(reader.catalog));
+                try table_catalog.resolveGroupsForSpanPinnedWithBudget(a, reader.catalog, entry.physical, "", "", state.topology_epoch, reader.worker.routingBudget(reader.catalog));
             entry.groups_loaded = true;
             // An incoming projection has no artifact audience. Leave the
             // complete group set intact and prefetch only scoped edge pages.
@@ -4232,6 +4311,7 @@ const CanonicalEdgeBatch = struct {
                 var observed_scans: ?usize = null;
                 const request = GraphEdgesRequest{
                     .index_name = @constCast(reader.index_name),
+                    .index_identity = state.graph_index.identity,
                     .key = @constCast(entry.readKeys(group)[0]),
                     .keys = @constCast(entry.readKeys(group)),
                     .physical_scan_observation = &observed_scans,
@@ -4411,13 +4491,14 @@ const DistributedEdgeReader = struct {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const owner = if (try artifact_ids.decodeArtifactPublicIdAlloc(scratch.allocator(), key)) |artifact| artifact.document_id else key;
-        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(a, self.catalog, state.table_name, owner, state.topology_epoch, self.worker.routingDeadline(self.catalog))) orelse
+        const group_id = (try table_catalog.resolveGroupForKeyPinnedWithBudget(a, self.catalog, state.table_name, owner, state.topology_epoch, self.worker.routingBudget(self.catalog))) orelse
             return error.TableNotFound;
         try self.admission.preparedEdges();
         const prepared = self.admission.prepared_edges.?;
         const keys = [_][]const u8{key};
         var response = try self.worker.executeGraphGetEdgesBatch(a, group_id, state.table_name, .{
             .index_name = @constCast(self.index_name),
+            .index_identity = state.graph_index.identity,
             .key = @constCast(key),
             .keys = @constCast(&keys),
             .edge_types = @constCast(edge_types),
@@ -4492,7 +4573,7 @@ const DistributedEdgeReader = struct {
 
         const candidate = if (self.prefetched) |batch| batch.table(table_name) else null;
         const cached = if (candidate != null and candidate.?.groups_loaded) candidate else null;
-        const group_ids = if (cached) |entry| entry.groups else try table_catalog.resolveGroupsForSpanPinnedUntil(a, self.catalog, table_state.table_name, "", "", table_state.topology_epoch, self.worker.routingDeadline(self.catalog));
+        const group_ids = if (cached) |entry| entry.groups else try table_catalog.resolveGroupsForSpanPinnedWithBudget(a, self.catalog, table_state.table_name, "", "", table_state.topology_epoch, self.worker.routingBudget(self.catalog));
         defer if (cached == null and group_ids.len > 0) a.free(group_ids);
         if (group_ids.len == 0) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
 
@@ -4500,13 +4581,13 @@ const DistributedEdgeReader = struct {
         // group first for stable fanout order; duplicate TTL payloads are
         // selected by contributor priority and owner/state key below.
         const source_group_id = if (direction != .in)
-            (try table_catalog.resolveGroupForKeyPinnedUntil(
+            (try table_catalog.resolveGroupForKeyPinnedWithBudget(
                 a,
                 self.catalog,
                 table_state.table_name,
                 key,
                 table_state.topology_epoch,
-                self.worker.routingDeadline(self.catalog),
+                self.worker.routingBudget(self.catalog),
             )) orelse return error.TableNotFound
         else
             null;
@@ -4684,7 +4765,7 @@ const DistributedEdgeReader = struct {
                     const remaining_bytes = max_owned_bytes -| owned_bytes;
                     const fair_edges = @max(@as(usize, 1), std.math.divCeil(usize, remaining_edges, wave_len) catch 1);
                     const fair_bytes = @max(@as(usize, 1), std.math.divCeil(usize, remaining_bytes, wave_len) catch 1);
-                    var group: std.Io.Group = .init;
+                    var group = graphReadWave(slots[0..wave_len]);
                     var child = self;
                     child.worker = try self.worker.forFanout();
                     for (candidate_group_ids.items[start..end], 0..) |group_id, i| {
@@ -4831,6 +4912,7 @@ const DistributedEdgeReader = struct {
         // and request strings. Only responses transfer ownership here.
         const req = GraphEdgesRequest{
             .index_name = @constCast(self.index_name),
+            .index_identity = table_state.graph_index.identity,
             .key = @constCast(key),
             .edge_types = @constCast(edge_types),
             .direction = direction,
@@ -4842,7 +4924,6 @@ const DistributedEdgeReader = struct {
             .max_edges = @intCast(max_edges),
             .max_owned_bytes = @intCast(max_owned_bytes),
             .max_scanned_rows = @intCast(max_scanned_rows),
-            .allow_legacy_wire_fallback = try catalogGraphIndexAllowsLegacyWire(a, self.catalog, table_state.table_name, self.index_name),
         };
         var response = try self.worker.executeGraphGetEdges(a, group_id, table_state.table_name, req, self.consistency);
         errdefer response.deinit(a);
@@ -4874,7 +4955,7 @@ const PathEdgeRoutes = struct {
     fn get(self: *@This(), reader: DistributedEdgeReader, state: *GraphAdmissionTableState) ![]const u64 {
         if (self.tables.get(state.table_name)) |entry| return entry.groups;
         const a = self.memory.allocator();
-        const groups = table_catalog.resolveGroupsForSpanPinnedUntil(a, reader.catalog, state.table_name, "", "", state.topology_epoch, reader.worker.routingDeadline(reader.catalog)) catch |err|
+        const groups = table_catalog.resolveGroupsForSpanPinnedWithBudget(a, reader.catalog, state.table_name, "", "", state.topology_epoch, reader.worker.routingBudget(reader.catalog)) catch |err|
             return if (err == error.OutOfMemory and self.memory.denied) error.GraphWorkBudgetExceeded else err;
         errdefer a.free(groups);
         self.tables.put(a, state.table_name, .{ .groups = groups }) catch |err| return if (err == error.OutOfMemory and self.memory.denied) error.GraphWorkBudgetExceeded else err;
@@ -4999,7 +5080,7 @@ const PathEdgeStream = struct {
                 .{ .ttl_now_ns = reader.ttl_now_ns, .work_budget = reader.physical_work_budget },
             ) catch |err| return self.failure(err);
             const owner = if (params.direction != .in and all_groups.len > 1)
-                table_catalog.resolveGroupForKeyPinnedUntil(tracked, reader.catalog, state.table_name, key, state.topology_epoch, reader.worker.routingDeadline(reader.catalog)) catch |err| return self.failure(err)
+                table_catalog.resolveGroupForKeyPinnedWithBudget(tracked, reader.catalog, state.table_name, key, state.topology_epoch, reader.worker.routingBudget(reader.catalog)) catch |err| return self.failure(err)
             else
                 null;
             if (owner) |id| {
@@ -5123,6 +5204,7 @@ const PathEdgeStream = struct {
             const keys = [_][]const u8{self.key};
             const request = GraphEdgesRequest{
                 .index_name = @constCast(self.reader.index_name),
+                .index_identity = state.graph_index.identity,
                 .key = @constCast(self.key),
                 .keys = @constCast(&keys),
                 .resume_cursor = cursor,
@@ -5547,10 +5629,10 @@ const CanonicalMetricBatch = struct {
             try self.routes.ensureUnusedCapacity(a, 1);
             try self.pending_tables.ensureUnusedCapacity(a, 1);
             const allowed = state.allowed and try self.admission.graphIndexAvailable(state, self.index_name);
-            const groups = if (allowed) try table_catalog.resolveGroupsForSpanPinnedUntil(a, self.admission.catalog, physical, "", "", state.topology_epoch, self.worker.routingDeadline(self.admission.catalog)) else try a.alloc(u64, 0);
+            const groups = if (allowed) try table_catalog.resolveGroupsForSpanPinnedWithBudget(a, self.admission.catalog, physical, "", "", state.topology_epoch, self.worker.routingBudget(self.admission.catalog)) else try a.alloc(u64, 0);
             // Epochs are pinned in every hydrate request. A stale route causes
             // the normal whole-query topology retry, rather than partial output.
-            std.mem.sort(u64, groups, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, groups, {}, std.sort.asc(u64));
             self.routes.putAssumeCapacity(key, .{ .table = physical, .admission_key = key, .groups = groups });
             self.pending_tables.appendAssumeCapacity(key);
         }
@@ -5583,7 +5665,7 @@ const CanonicalMetricBatch = struct {
         self.flushWindow() catch |err| return self.failure(err);
     }
     fn flushWindow(self: *@This()) !void {
-        std.mem.sort(Entry, self.entries[0..self.count], {}, less);
+        stable_sort.sort(Entry, self.entries[0..self.count], {}, less);
         var start: usize = 0;
         while (start < self.count) {
             const first = self.entries[start];
@@ -5617,7 +5699,7 @@ const CanonicalMetricBatch = struct {
         const request = GraphHydrateRequest{
             .keys = self.keys[0..entries.len],
             .metric_index_name = self.index_name,
-            .metric_index_identity = state.graph_index_identity,
+            .metric_index_identity = state.graph_index.identity,
             .metric_reads = @constCast(self.reads),
             .include_hits = false,
             .topology_epoch = state.topology_epoch,
@@ -5688,14 +5770,14 @@ fn attachCanonicalGraphStepMetrics(
         node.metric_columns = owner;
         node.metric_row = @intCast(row);
     }
-    const metric_groups = try table_catalog.resolveGroupsForSpanPinnedUntil(
+    const metric_groups = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
         alloc,
         admission.catalog,
         expansion_table,
         "",
         "",
         table_state.topology_epoch,
-        worker.routingDeadline(admission.catalog),
+        worker.routingBudget(admission.catalog),
     );
     defer if (metric_groups.len > 0) alloc.free(metric_groups);
     for (metric_groups) |group_id| {
@@ -5727,7 +5809,7 @@ fn attachCanonicalGraphStepMetrics(
             .keys = keys,
             .metric_index_name = metric_index_name,
             .metric_index_name_owned = true,
-            .metric_index_identity = table_state.graph_index_identity,
+            .metric_index_identity = table_state.graph_index.identity,
             .metric_reads = metric_reads,
             .include_hits = false,
             .topology_epoch = table_state.topology_epoch,
@@ -6198,7 +6280,7 @@ fn executeDistributedConjunctivePattern(
             edge_reader.catalog,
             edge_reader.source_table,
             page,
-            edge_reader.worker.routingDeadline(edge_reader.catalog),
+            edge_reader.worker.routingBudget(edge_reader.catalog),
         );
         try validateMatchingSourceSnapshots(base_result, page);
         try validateMatchAnchorPageOrder(cursor_key, page.hits);
@@ -6797,11 +6879,11 @@ fn executeDistributedTraverse(
         .traverse => graph_query.query.params.max_depth,
         else => return error.UnsupportedQueryRequest,
     };
-    const algebraic_semiring_selected = graph_query.query.params.algebraic_semiring or
-        try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, table_name, graph_query.query.index_name);
+    const source_index = (try admission.ensureTable(table_name)).graph_index;
+    const algebraic_semiring_selected = graph_query.query.params.algebraic_semiring or source_index.algebraic_semiring;
     // Contributor selection may hide physical rows. Serial dispatch keeps
     // one request-wide scan ceiling authoritative across shard reads.
-    const graph_canonical_edges = worker.artifact_source != null or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
+    const graph_canonical_edges = worker.artifact_source != null or source_index.canonical_edges;
     const metric_reads = try graphMetricExecutionReadsAlloc(alloc, graph_query.query);
     defer freeGraphMetricReads(alloc, metric_reads);
     var metric_status_seen_groups = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -6871,7 +6953,7 @@ fn executeDistributedTraverse(
         if (!canonical_round) {
             for (frontier) |item| {
                 if (item.table) |tagged_table| {
-                    if (reverse or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, tagged_table, graph_query.query.index_name)) {
+                    if (reverse or (try admission.ensureTable(tagged_table)).graph_index.canonical_edges) {
                         canonical_round = true;
                         break;
                     }
@@ -7020,7 +7102,7 @@ fn executeDistributedTraverse(
         var canonical_batch = graph_canonical_edges;
         if (!canonical_batch) {
             for (batch_entries) |entry| {
-                if (try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, entry.table_name, graph_query.query.index_name)) {
+                if ((try admission.graphDescriptor(entry.table_name)).canonical_edges) {
                     canonical_batch = true;
                     break;
                 }
@@ -7036,14 +7118,14 @@ fn executeDistributedTraverse(
                     if (entry.value_ptr.frontier_ids.items.len == 0) continue;
                     const batch_table = entry.key_ptr.table_name;
                     var step_req = try makeGraphExpandRequestWithAlgebraicMode(alloc, graph_query, frontier, entry.value_ptr.frontier_ids.items, exclude_nodes, @constCast((&[_][]u8{})[0..]), include_paths, algebraic_semiring_selected);
+                    defer step_req.deinit(alloc);
                     step_req.work_limits = req.graph_execution_limits;
                     step_req.ttl_now_ns = req.graph_ttl_now_ns;
-                    step_req.allow_legacy_wire_fallback = try catalogGraphIndexAllowsLegacyWire(alloc, catalog, batch_table, graph_query.query.index_name);
                     step_req.topology_epoch = entry.value_ptr.topology_epoch;
                     step_req.identity_read_generation = entry.value_ptr.identity_read_generation;
+                    step_req.index_identity = entry.value_ptr.index_identity;
                     if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
                     step_req.max_scanned_rows = @intCast(@min(request_work_budget.remaining_physical_edges, graph_pattern_mod.default_max_explored_edges));
-                    defer step_req.deinit(alloc);
 
                     var step_result = try worker.executeGraphExpand(alloc, entry.key_ptr.group_id, batch_table, step_req, consistency);
                     defer step_result.deinit(alloc);
@@ -7085,13 +7167,6 @@ fn executeDistributedTraverse(
             } else {
                 const fanout_start_ns = platform_time.monotonicNs();
                 if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
-                var allow_legacy_wire_fallback = true;
-                for (batch_entries) |entry| {
-                    if (!(try catalogGraphIndexAllowsLegacyWire(alloc, catalog, entry.table_name, graph_query.query.index_name))) {
-                        allow_legacy_wire_fallback = false;
-                        break;
-                    }
-                }
                 var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
                 const slots = try executeGraphExpandBatchesParallel(
                     scratch.allocator(),
@@ -7107,7 +7182,6 @@ fn executeDistributedTraverse(
                     req.graph_ttl_now_ns,
                     req.graph_execution_limits,
                     @intCast(@min(request_work_budget.remaining_physical_edges, graph_pattern_mod.default_max_explored_edges)),
-                    allow_legacy_wire_fallback,
                     consistency,
                 );
                 recordGraphParallelFanout(.expand, @intCast(platform_time.monotonicNs() - fanout_start_ns));
@@ -7155,14 +7229,14 @@ fn executeDistributedTraverse(
                 if (entry.value_ptr.frontier_ids.items.len == 0) continue;
                 const batch_table = entry.key_ptr.table_name;
                 var step_req = try makeGraphExpandRequestWithAlgebraicMode(alloc, graph_query, frontier, entry.value_ptr.frontier_ids.items, exclude_nodes, @constCast((&[_][]u8{})[0..]), include_paths, algebraic_semiring_selected);
+                defer step_req.deinit(alloc);
                 step_req.work_limits = req.graph_execution_limits;
                 step_req.ttl_now_ns = req.graph_ttl_now_ns;
-                step_req.allow_legacy_wire_fallback = !canonical_batch and try catalogGraphIndexAllowsLegacyWire(alloc, catalog, batch_table, graph_query.query.index_name);
                 step_req.topology_epoch = entry.value_ptr.topology_epoch;
                 step_req.identity_read_generation = entry.value_ptr.identity_read_generation;
+                step_req.index_identity = entry.value_ptr.index_identity;
                 if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
                 step_req.max_scanned_rows = @intCast(@min(request_work_budget.remaining_physical_edges, graph_pattern_mod.default_max_explored_edges));
-                defer step_req.deinit(alloc);
 
                 var step_result = try worker.executeGraphExpand(alloc, entry.key_ptr.group_id, batch_table, step_req, consistency);
                 defer step_result.deinit(alloc);
@@ -8014,9 +8088,9 @@ fn findDistributedShortestPath(
     excluded_nodes: ?*graph_node_identity.Map(void),
     excluded_edges: ?*const std.StringHashMapUnmanaged(void),
 ) !?ShortestPathResult {
-    const algebraic_semiring_selected = graph_query.query.params.algebraic_semiring or
-        try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, table_name, graph_query.query.index_name);
-    const graph_canonical_edges = worker.artifact_source != null or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
+    const source_index = (try admission.ensureTable(table_name)).graph_index;
+    const algebraic_semiring_selected = graph_query.query.params.algebraic_semiring or source_index.algebraic_semiring;
+    const graph_canonical_edges = worker.artifact_source != null or source_index.canonical_edges;
     var state = QueryState{
         .name = try alloc.dupe(u8, graph_query.name),
         .work_budget = request_work_budget,
@@ -8122,7 +8196,7 @@ fn findDistributedShortestPath(
         if (window_remaining > 0) window_remaining -= 1;
 
         const item_needs_canonical_edges = graph_canonical_edges or (item.table != null and
-            try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, item.table.?, graph_query.query.index_name));
+            (try admission.ensureTable(item.table.?)).graph_index.canonical_edges);
         const paged = min_hops and worker.vtable.execute_graph_get_edges_batch != null;
         if (item_needs_canonical_edges or paged) {
             const reader = DistributedEdgeReader{
@@ -8255,14 +8329,14 @@ fn findDistributedShortestPath(
         var batch_it = batches.iterator();
         while (batch_it.next()) |entry| {
             var step_req = try makeGraphExpandRequestWithAlgebraicMode(alloc, graph_query, layer_items, entry.value_ptr.frontier_ids.items, exclude_node_refs, exclude_edge_keys, true, algebraic_semiring_selected);
+            defer step_req.deinit(alloc);
             step_req.work_limits = req.graph_execution_limits;
             step_req.ttl_now_ns = req.graph_ttl_now_ns;
-            step_req.allow_legacy_wire_fallback = try catalogGraphIndexAllowsLegacyWire(alloc, catalog, entry.key_ptr.table_name, graph_query.query.index_name);
             if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
             step_req.max_scanned_rows = @intCast(@min(request_work_budget.remaining_physical_edges, graph_pattern_mod.default_max_explored_edges));
             step_req.topology_epoch = entry.value_ptr.topology_epoch;
             step_req.identity_read_generation = entry.value_ptr.identity_read_generation;
-            defer step_req.deinit(alloc);
+            step_req.index_identity = entry.value_ptr.index_identity;
 
             // Compatibility workers without edge-page support still run one
             // vertex at a time. Bound the complete response and its decode
@@ -8369,10 +8443,12 @@ fn appendFrontierBatch(
     if (!gop.found_existing) {
         gop.value_ptr.* = .{
             .topology_epoch = table_state.topology_epoch,
+            .index_identity = table_state.graph_index.identity,
             .identity_read_generation = generation,
         };
     } else if (gop.value_ptr.topology_epoch != table_state.topology_epoch or
-        gop.value_ptr.identity_read_generation != generation)
+        gop.value_ptr.identity_read_generation != generation or
+        !gop.value_ptr.index_identity.eql(table_state.graph_index.identity))
     {
         return error.InvalidQueryResult;
     }
@@ -8430,14 +8506,14 @@ fn batchFrontierByGroup(
         switch (direction) {
             .out => {
                 if (tagged_index_available) {
-                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                         alloc,
                         catalog,
                         table_name,
                         "",
                         "",
                         table_state.topology_epoch,
-                        worker.routingDeadline(catalog),
+                        worker.routingBudget(catalog),
                     );
                     defer if (group_ids.len > 0) alloc.free(group_ids);
                     if (group_ids.len == 0) return error.TableNotFound;
@@ -8448,14 +8524,14 @@ fn batchFrontierByGroup(
                     if (!source_state.allowed) return error.TableNotFound;
                     if (try admission.graphIndexAvailable(source_state, index_name)) {
                         const group_ids = source_span_groups orelse blk: {
-                            const resolved = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                            const resolved = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                                 alloc,
                                 catalog,
                                 source_table,
                                 "",
                                 "",
                                 source_state.topology_epoch,
-                                worker.routingDeadline(catalog),
+                                worker.routingBudget(catalog),
                             );
                             source_span_groups = resolved;
                             break :blk resolved;
@@ -8471,14 +8547,14 @@ fn batchFrontierByGroup(
                 // Outgoing entity-owned rows may live on any producing-owner
                 // shard, including when a split moved the source node away.
                 if (direction == .both and tagged_index_available) {
-                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                         alloc,
                         catalog,
                         table_name,
                         "",
                         "",
                         table_state.topology_epoch,
-                        worker.routingDeadline(catalog),
+                        worker.routingBudget(catalog),
                     );
                     defer if (group_ids.len > 0) alloc.free(group_ids);
                     if (group_ids.len == 0) return error.TableNotFound;
@@ -8502,14 +8578,14 @@ fn batchFrontierByGroup(
                             try gop.value_ptr.append(alloc, @intCast(i));
                         } else {
                             const group_ids = source_span_groups orelse blk: {
-                                const resolved = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                                const resolved = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                                     alloc,
                                     catalog,
                                     source_table,
                                     "",
                                     "",
                                     source_state.topology_epoch,
-                                    worker.routingDeadline(catalog),
+                                    worker.routingBudget(catalog),
                                 );
                                 source_span_groups = resolved;
                                 break :blk resolved;
@@ -8531,14 +8607,14 @@ fn batchFrontierByGroup(
     while (incoming_it.next()) |entry| {
         const table_name = entry.key_ptr.*;
         const table_state = try admission.ensureTable(table_name);
-        const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+        const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
             alloc,
             catalog,
             table_name,
             "",
             "",
             table_state.topology_epoch,
-            worker.routingDeadline(catalog),
+            worker.routingBudget(catalog),
         );
         defer if (group_ids.len > 0) alloc.free(group_ids);
         if (group_ids.len == 0) return error.TableNotFound;
@@ -8610,8 +8686,7 @@ fn executeIncomingProbe(
     };
     errdefer response.deinit(alloc);
     if (!response.incoming_index_identity.eql(index_identity)) return error.IndexGenerationMismatch;
-    // A legacy peer must never certify a negative using its current clock or
-    // unbounded scans. No legacy wire retry is allowed for this contract.
+    // A negative probe must prove the pinned clock and bounded scan.
     if (response.incoming_ttl_now_ns == null or response.incoming_scanned_rows == null)
         return error.UnsupportedQueryRequest;
     if (response.incoming_ttl_now_ns.? != options.ttl_now_ns or response.incoming_scanned_rows.? > allowance)
@@ -8710,7 +8785,7 @@ fn appendIncomingProbeBatchWindow(
         table_state.table_name,
         .{
             .index_name = index_name,
-            .index_identity = table_state.graph_index_identity,
+            .index_identity = table_state.graph_index.identity,
             .keys = keys,
             .topology_epoch = table_state.topology_epoch,
             .identity_read_generation = table_state.identity_read_generation,
@@ -8785,7 +8860,7 @@ fn appendIncomingProbeBatchWindow(
             table_state.topology_epoch,
             entry.identity_read_generation,
             index_name,
-            table_state.graph_index_identity,
+            table_state.graph_index.identity,
             probe_keys,
             consistency,
             options,
@@ -8812,7 +8887,7 @@ fn recordObservedIncomingGroups(alloc: std.mem.Allocator, worker: Worker, table_
     for (routes, entries) |route, *entry| entry.* = .{ .source_group_ids = route.items, .complete = true };
     worker.recordIncomingSourceGroups(table_state.table_name, .{
         .index_name = index_name,
-        .index_identity = table_state.graph_index_identity,
+        .index_identity = table_state.graph_index.identity,
         .keys = keys,
         .topology_epoch = table_state.topology_epoch,
         .identity_read_generation = table_state.identity_read_generation,
@@ -8913,7 +8988,7 @@ test "distributed graph incoming probe expands only positive source shards" {
     const table_state = GraphAdmissionTableState{
         .table_name = @constCast("docs"),
         .topology_epoch = 9,
-        .graph_index_identity = .{ .incarnation = 41, .config_hash = 99 },
+        .graph_index = .{ .available = true, .identity = .{ .incarnation = 41, .config_hash = 99 } },
         .allowed = true,
         .requires_admission = false,
         .requires_hydration = false,
@@ -9576,6 +9651,7 @@ fn collectGraphExpandBatchEntries(
             .group_id = entry.key_ptr.group_id,
             .topology_epoch = entry.value_ptr.topology_epoch,
             .identity_read_generation = entry.value_ptr.identity_read_generation,
+            .index_identity = entry.value_ptr.index_identity,
             .frontier_ids = entry.value_ptr.frontier_ids.items,
         };
         i += 1;
@@ -9609,7 +9685,6 @@ fn executeGraphExpandBatchesParallel(
     ttl_now_ns: u64,
     work_limits: graph_work_budget.Limits,
     max_scanned_rows: u32,
-    allow_legacy_wire_fallback: bool,
     consistency: raft_mod.ReadConsistency,
 ) ![]GraphExpandFanoutSlot {
     const slots = try initGraphExpandFanoutSlots(alloc, entries.len);
@@ -9628,7 +9703,6 @@ fn executeGraphExpandBatchesParallel(
             ttl_now_ns_inner: u64,
             work_limits_inner: graph_work_budget.Limits,
             max_scanned_rows_inner: u32,
-            allow_legacy_wire_fallback_inner: bool,
             consistency_inner: raft_mod.ReadConsistency,
         ) void {
             const arena = slot.arena.allocator();
@@ -9648,9 +9722,9 @@ fn executeGraphExpandBatchesParallel(
             step_req.topology_epoch = entry.topology_epoch;
             step_req.work_limits = work_limits_inner;
             step_req.ttl_now_ns = ttl_now_ns_inner;
-            step_req.allow_legacy_wire_fallback = allow_legacy_wire_fallback_inner;
             step_req.max_scanned_rows = max_scanned_rows_inner;
             step_req.identity_read_generation = entry.identity_read_generation;
+            step_req.index_identity = entry.index_identity;
             slot.result = worker_inner.executeGraphExpand(arena, entry.group_id, entry.table_name, step_req, consistency_inner) catch |err| {
                 slot.err = err;
                 return;
@@ -9661,7 +9735,7 @@ fn executeGraphExpandBatchesParallel(
     var start: usize = 0;
     while (start < entries.len) : (start += width) {
         const end = @min(start + width, entries.len);
-        var group: std.Io.Group = .init;
+        var group = graphReadWave(slots[start..end]);
         const child = try worker.forFanout();
         for (entries[start..end], start..end) |entry, i| {
             group.async(io, Fiber.run, .{
@@ -9676,7 +9750,6 @@ fn executeGraphExpandBatchesParallel(
                 ttl_now_ns,
                 work_limits,
                 max_scanned_rows,
-                allow_legacy_wire_fallback,
                 consistency,
             });
         }
@@ -9925,7 +9998,11 @@ fn hydrateHitsForResultNodes(
             if (std.mem.eql(u8, name, admission.source_table)) continue;
             const state = try admission.ensureTable(name);
             if (!state.allowed) continue;
-            try audiences.put(alloc, name, try authorizer.authorizeProjection(state.table_name, fields));
+            // A cached table grant does not admit a new generated projection.
+            try admission.worker.revalidate();
+            const audience = try authorizer.authorizeProjection(state.table_name, fields);
+            try admission.worker.ensureActive();
+            try audiences.put(alloc, name, audience);
         }
     }
 
@@ -10057,13 +10134,13 @@ fn hydrateHitsForKeys(
             _ = unique.remove(key);
             return err;
         };
-        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(
+        const group_id = (try table_catalog.resolveGroupForKeyPinnedWithBudget(
             alloc,
             catalog,
             table_name,
             key,
             topology_epoch,
-            worker.routingDeadline(catalog),
+            worker.routingBudget(catalog),
         )) orelse return error.TableNotFound;
         const batch = try batches.getOrPut(alloc, group_id);
         if (!batch.found_existing) batch.value_ptr.* = .empty;
@@ -10151,7 +10228,7 @@ fn hydrateHitsForKeys(
         var start: usize = 0;
         while (start < entries.len) : (start += graph_fanout_plan.width) {
             const end = @min(start + graph_fanout_plan.width, entries.len);
-            var group: std.Io.Group = .init;
+            var group = graphReadWave(slots[start..end]);
             const child = try worker.forFanout();
             for (entries[start..end], start..end) |entry, i| {
                 group.async(io, Fiber.run, .{ child, &slots[i], table_name, entry, topology_epoch, filter_query_json, exclusion_query_json, resolved_doc_filter, resolved_doc_filter_wire_context, include_stored, include_all_fields, fields, consistency });
@@ -10262,14 +10339,14 @@ pub fn probeIncomingEdgesForKeysWithOptions(
     @memset(physical_routes, null);
 
     const index_identity = options.index_identity orelse (try catalogGraphIndexIdentity(alloc, catalog, table_name, index_name)) orelse return error.IndexNotFound;
-    const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+    const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
         alloc,
         catalog,
         table_name,
         "",
         "",
         topology_epoch,
-        worker.routingDeadline(catalog),
+        worker.routingBudget(catalog),
     );
     defer if (group_ids.len > 0) alloc.free(group_ids);
     if (group_ids.len == 0) return error.TableNotFound;
@@ -10503,7 +10580,6 @@ test "distributed graph root probe retires resolved keys between shard waves" {
             try std.testing.expectEqual(state.expect_audience, req.recorded_context_audience != null);
             if (state.expect_audience) {
                 try std.testing.expect(!req.recorded_context_audience_owned);
-                try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(a, req));
                 const encoded = try encodeGraphHydrateRequest(a, req);
                 defer a.free(encoded);
                 var decoded = try parseGraphHydrateRequest(a, encoded);
@@ -10655,27 +10731,16 @@ fn finalizeHydratedHits(
 }
 
 pub fn encodeGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequest) ![]u8 {
-    return encodeGraphHydrateRequestWithWireMode(alloc, req, false);
-}
-
-pub fn encodeLegacyGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequest) ![]u8 {
-    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
-    if (req.metric_reads.len != 0 or req.metric_index_name.len != 0) return error.GraphMetricGlobalMaterializationRequired;
-    if (req.incoming_index_name.len != 0 and (req.incoming_ttl_now_ns != 0 or req.incoming_max_scanned_rows != graph_pattern_mod.default_max_explored_edges)) return error.UnsupportedQueryRequest;
-    return encodeGraphHydrateRequestWithWireMode(alloc, req, true);
-}
-
-fn encodeGraphHydrateRequestWithWireMode(alloc: std.mem.Allocator, req: GraphHydrateRequest, legacy: bool) ![]u8 {
     const metric_reads = try graphMetricReadJsonAlloc(alloc, req.metric_reads);
     defer if (metric_reads.len > 0) alloc.free(metric_reads);
     try req.validateRecordedAudience();
     const encoded = try jsonStringifyAlloc(alloc, GraphHydrateRequestJson{
         ._recorded_context_audience = req.recorded_context_audience,
         .keys = req.keys,
-        .metric_index_name = if (legacy) null else req.metric_index_name,
-        .metric_index_incarnation = if (legacy) null else req.metric_index_identity.incarnation,
-        .metric_index_config_hash = if (legacy) null else req.metric_index_identity.config_hash,
-        .metric_reads = if (legacy) null else metric_reads,
+        .metric_index_name = req.metric_index_name,
+        .metric_index_incarnation = req.metric_index_identity.incarnation,
+        .metric_index_config_hash = req.metric_index_identity.config_hash,
+        .metric_reads = metric_reads,
         .topology_epoch = req.topology_epoch,
         .identity_read_generation = req.identity_read_generation,
         ._filter_query_json = req.filter_query_json,
@@ -10687,8 +10752,8 @@ fn encodeGraphHydrateRequestWithWireMode(alloc: std.mem.Allocator, req: GraphHyd
         .incoming_index_name = req.incoming_index_name,
         .incoming_index_incarnation = req.incoming_index_identity.incarnation,
         .incoming_index_config_hash = req.incoming_index_identity.config_hash,
-        .incoming_ttl_now_ns = if (legacy or req.incoming_index_name.len == 0) null else req.incoming_ttl_now_ns,
-        .incoming_max_scanned_rows = if (legacy or req.incoming_index_name.len == 0) null else req.incoming_max_scanned_rows,
+        .incoming_ttl_now_ns = if (req.incoming_index_name.len == 0) null else req.incoming_ttl_now_ns,
+        .incoming_max_scanned_rows = if (req.incoming_index_name.len == 0) null else req.incoming_max_scanned_rows,
     });
     if (req.resolved_doc_filter == null) return encoded;
     defer alloc.free(encoded);
@@ -10700,7 +10765,7 @@ pub const parseGraphHydrateRequest = @import("antfly_local_sources").api_local_g
 pub const encodeGraphHydrateResponse = @import("antfly_local_sources").api_local_graph.encodeGraphHydrateResponse;
 
 pub fn parseGraphHydrateResponse(alloc: std.mem.Allocator, body: []const u8) !GraphHydrateResponse {
-    var parsed = try std.json.parseFromSlice(GraphHydrateResponseJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphHydrateResponseJson, alloc, body, .{});
     defer parsed.deinit();
     const hits = if (parsed.value.hits.len > 0)
         try cloneSearchHits(alloc, parsed.value.hits)
@@ -10710,13 +10775,13 @@ pub fn parseGraphHydrateResponse(alloc: std.mem.Allocator, body: []const u8) !Gr
         for (hits) |*hit| hit.deinit(alloc);
         if (hits.len > 0) alloc.free(hits);
     }
-    const metric_scores = if (parsed.value.metric_scores != null and parsed.value.metric_scores.?.len > 0)
-        try alloc.dupe(?f64, parsed.value.metric_scores.?)
+    const metric_scores = if (parsed.value.metric_scores.len > 0)
+        try alloc.dupe(?f64, parsed.value.metric_scores)
     else
         @constCast((&[_]?f64{})[0..]);
     errdefer if (metric_scores.len > 0) alloc.free(metric_scores);
-    const metric_status = if (parsed.value.metric_status != null and parsed.value.metric_status.?.len > 0)
-        try cloneGraphMetricStatuses(alloc, parsed.value.metric_status.?)
+    const metric_status = if (parsed.value.metric_status.len > 0)
+        try cloneGraphMetricStatuses(alloc, parsed.value.metric_status)
     else
         @constCast((&[_]db_mod.types.GraphMetricStatus{})[0..]);
     errdefer db_mod.types.freeGraphMetricStatuses(alloc, metric_status);
@@ -10761,18 +10826,7 @@ test "graph hydrate response wire flattens index identity" {
 const identityGenerationFromResolvedFilterEnvelope = @import("antfly_local_sources").api_local_graph.identityGenerationFromResolvedFilterEnvelope;
 
 pub fn encodeGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest) ![]u8 {
-    return encodeGraphEdgesRequestWithWireMode(alloc, req, false);
-}
-
-pub fn encodeLegacyGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest) ![]u8 {
-    if (req.artifact_scope != null) return error.UnsupportedQueryRequest;
-    if (req.keys.len != 0) return error.GraphEdgesBatchUnsupported;
-    if (!req.allow_legacy_wire_fallback or req.max_scanned_rows != graph_pattern_mod.default_max_explored_edges)
-        return error.GraphExploredEdgesBudgetExceeded;
-    return encodeGraphEdgesRequestWithWireMode(alloc, req, true);
-}
-
-fn encodeGraphEdgesRequestWithWireMode(alloc: std.mem.Allocator, req: GraphEdgesRequest, legacy: bool) ![]u8 {
+    try req.index_identity.validateOptional();
     try validateGraphEdgesTensorAccessPath(alloc, req);
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
     const tensor_path = req.tensor_access_path orelse return error.InvalidQueryRequest;
@@ -10781,6 +10835,7 @@ fn encodeGraphEdgesRequestWithWireMode(alloc: std.mem.Allocator, req: GraphEdges
     return try jsonStringifyAlloc(alloc, .{
         ._artifact_scope = req.artifact_scope,
         .index_name = req.index_name,
+        .index_identity = req.index_identity,
         .key = req.key,
         .keys = if (req.keys.len == 0) null else req.keys,
         .resume_cursor = req.resume_cursor,
@@ -10788,17 +10843,23 @@ fn encodeGraphEdgesRequestWithWireMode(alloc: std.mem.Allocator, req: GraphEdges
         .edge_types = req.edge_types,
         .direction = @tagName(req.direction),
         .topology_epoch = req.topology_epoch,
-        .ttl_now_ns = if (legacy) null else req.ttl_now_ns,
+        .ttl_now_ns = req.ttl_now_ns,
         .identity_read_generation = req.identity_read_generation,
         .max_edges = req.max_edges,
         .max_owned_bytes = req.max_owned_bytes,
-        .max_scanned_rows = if (legacy) null else req.max_scanned_rows,
+        .max_scanned_rows = req.max_scanned_rows,
         .tensor_access_path = tensor_path,
         .tensor_program = tensor_program,
     });
 }
 
-pub const parseGraphEdgesRequest = @import("antfly_local_sources").api_local_graph.parseGraphEdgesRequest;
+pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !GraphEdgesRequest {
+    var parsed = try record_reader.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
+    defer parsed.deinit();
+    // A remote worker must use the coordinator's exact clock and allowance.
+    if (parsed.value.ttl_now_ns == null or parsed.value.max_scanned_rows == null) return error.MissingField;
+    return @import("antfly_local_sources").api_local_graph.graphEdgesRequestFromJson(alloc, parsed.value);
+}
 
 const validateGraphEdgesReadLimits = @import("antfly_local_sources").api_local_graph.validateGraphEdgesReadLimits;
 
@@ -10893,23 +10954,23 @@ pub fn parseGraphEdgesResponseWithScratch(alloc: std.mem.Allocator, scratch_allo
                 if (try scanner.next() != .array_begin) return error.InvalidGraphEdgesResponse;
                 while (try scanner.peekNextTokenType() != .array_end) {
                     if (!scratch.reset(.{ .retain_with_limit = 64 * 1024 })) _ = scratch.reset(.free_all);
-                    const wire = try std.json.innerParse(GraphEdgeJson, scratch.allocator(), &scanner, options);
+                    const wire = try record_reader.innerParse(GraphEdgeJson, scratch.allocator(), &scanner, options);
                     try output.ensureUnusedCapacity(alloc, 1);
                     output.appendAssumeCapacity(try cloneGraphEdge(alloc, wire));
                 }
                 _ = try scanner.next();
             },
-            1 => scanned_rows = try std.json.innerParse(?u32, scratch.allocator(), &scanner, options),
-            2 => offsets = if (try std.json.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
-            3 => scans = if (try std.json.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
-            5 => partial_key = try std.json.innerParse(?u32, scratch.allocator(), &scanner, options),
-            6 => continuation = if (try std.json.innerParse(?graph_mod.EdgeScanCursor, scratch.allocator(), &scanner, options)) |cursor| try cursor.clone(alloc) else null,
+            1 => scanned_rows = try record_reader.innerParse(?u32, scratch.allocator(), &scanner, options),
+            2 => offsets = if (try record_reader.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
+            3 => scans = if (try record_reader.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
+            5 => partial_key = try record_reader.innerParse(?u32, scratch.allocator(), &scanner, options),
+            6 => continuation = if (try record_reader.innerParse(?graph_mod.EdgeScanCursor, scratch.allocator(), &scanner, options)) |cursor| try cursor.clone(alloc) else null,
             else => unreachable,
         }
     }
     _ = try scanner.next();
     if (try scanner.next() != .end_of_document or seen & 1 == 0) return error.InvalidGraphEdgesResponse;
-    const counted = scanned_rows orelse @as(u32, graph_pattern_mod.default_max_explored_edges);
+    const counted = scanned_rows orelse return error.InvalidGraphEdgesResponse;
     if ((partial_key == null) != (continuation == null) or (partial_key == null and partial_edges.items.len != 0)) return error.InvalidGraphEdgesResponse;
     if (counted < edges.items.len + partial_edges.items.len or (offsets == null) != (scans == null)) return error.InvalidGraphEdgesResponse;
     if (offsets) |values| if (values.len != 0) {
@@ -13102,19 +13163,63 @@ fn makeGraphExpandRequestWithAlgebraicModeAndTargetConstraints(
     };
 }
 
-fn catalogGraphIndexEnablesAlgebraicSemiring(
+/// Only copy scalar planning facts. Never hold the admin snapshot or borrow
+/// the parsed config during fanout. The owner still verifies the producer.
+const GraphDescriptor = struct {
+    identity: GraphIndexIdentity = .{},
+    available: bool = false,
+    canonical_edges: bool = false,
+    algebraic_semiring: bool = false,
+    projects_endpoints: bool = false,
+};
+
+/// One physical table/index pair per coordinator attempt, including negative
+/// lookups. Named queries and MATCH predicates share metadata only. Their
+/// grants, filters, and admission decisions must still be checked separately.
+const GraphDescriptors = struct {
+    alloc: std.mem.Allocator,
+    budget: table_catalog.RoutingBudget = .{},
+    entries: graph_node_identity.Map(GraphDescriptor) = .{},
+
+    fn get(self: *@This(), scratch: std.mem.Allocator, catalog: table_catalog.CatalogSource, physical: []const u8, index_name: []const u8) !GraphDescriptor {
+        try self.budget.checkpoint();
+        const key = graph_node_identity.Ref{ .table = physical, .key = index_name };
+        if (self.entries.get(key)) |entry| return entry;
+        const entry = try readGraphDescriptor(scratch, catalog, self.budget, physical, index_name);
+        _ = try self.entries.putIfAbsent(self.alloc, key, entry);
+        return entry;
+    }
+
+    fn deinit(self: *@This()) void {
+        self.entries.deinit(self.alloc);
+    }
+};
+
+fn readGraphDescriptor(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
+    budget: table_catalog.RoutingBudget,
     table_name: []const u8,
     index_name: []const u8,
-) !bool {
-    var snapshot = try catalog.adminSnapshot();
+) !GraphDescriptor {
+    var snapshot = try catalog.adminSnapshotWithBudget(budget);
     defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
-    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
+    const table = tables_api.findTableByName(&snapshot, table_name) orelse return .{};
+    // The built-in hierarchy has no explicit catalog entry or incarnation.
+    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return .{ .available = true, .canonical_edges = true };
+    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return .{};
     defer lookup.deinit();
-    if (indexes_api.inferIndexType(index_name, lookup.config) != .graph) return false;
-    return graphConfigEnablesAlgebraicSemiring(lookup.config);
+    if (indexes_api.inferIndexType(index_name, lookup.config) != .graph) return .{};
+    const identity = (try indexes_api.indexRuntimeIdentity(alloc, index_name, lookup.config)) orelse return error.TopologyChanged;
+    return .{
+        .identity = .{ .incarnation = identity.incarnation, .config_hash = identity.config_hash },
+        .available = true,
+        // Published primaries need owner-pinned edge pages even for a
+        // direct index. Legacy neighbor searches cannot bind that cut.
+        .canonical_edges = (try graphConfigNeedsCanonicalEdges(lookup.config)) or table.statement_timeline != null,
+        .algebraic_semiring = graphConfigEnablesAlgebraicSemiring(lookup.config),
+        .projects_endpoints = graphSourceProjectsEndpoints(lookup.config),
+    };
 }
 
 fn graphSourceProjectsEndpoints(config: std.json.Value) bool {
@@ -13127,34 +13232,9 @@ fn graphSourceProjectsEndpoints(config: std.json.Value) bool {
     return false;
 }
 
-fn catalogGraphProjectsEndpoints(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, index_name: []const u8, expected: GraphIndexIdentity) !bool {
-    var snapshot = try catalog.adminSnapshot();
-    defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
-    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
-    defer lookup.deinit();
-    if (expected.valid()) {
-        const identity = (try indexes_api.indexRuntimeIdentity(alloc, index_name, lookup.config)) orelse return error.TopologyChanged;
-        if (identity.incarnation != expected.incarnation or identity.config_hash != expected.config_hash) return error.TopologyChanged;
-    }
-    return graphSourceProjectsEndpoints(lookup.config);
-}
-
-fn catalogGraphIndexNeedsCanonicalEdgeReads(
-    alloc: std.mem.Allocator,
-    catalog: table_catalog.CatalogSource,
-    table_name: []const u8,
-    index_name: []const u8,
-) !bool {
-    // `_hierarchy` edges are read where their source document lives.
-    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return true;
-    var snapshot = try catalog.adminSnapshot();
-    defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
-    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
-    defer lookup.deinit();
-    if (indexes_api.inferIndexType(index_name, lookup.config) != .graph or lookup.config != .object) return false;
-    const config = lookup.config.object;
+fn graphConfigNeedsCanonicalEdges(value: std.json.Value) !bool {
+    if (value != .object) return false;
+    const config = value.object;
     if (config.contains("ttl") or config.contains("ttl_duration") or
         config.contains("source") or config.contains("sources") or config.contains("artifact")) return true;
     if (config.get("edge_types")) |edge_types| {
@@ -13167,56 +13247,169 @@ fn catalogGraphIndexNeedsCanonicalEdgeReads(
     return false;
 }
 
-/// The old graph wire format has no contributor identity or shard-wide TTL
-/// clock. Only one full-range, direct, untimed shard can use it safely.
-pub fn catalogGraphIndexAllowsLegacyWire(
-    alloc: std.mem.Allocator,
-    catalog: table_catalog.CatalogSource,
-    table_name: []const u8,
-    index_name: []const u8,
-) !bool {
-    var snapshot = try catalog.adminSnapshot();
-    defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
-    if (snapshot.split_transitions.len != 0 or snapshot.merge_transitions.len != 0) return false;
-    var full_ranges: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table.table_id) continue;
-        if (range.start_key.len != 0 or range.end_key != null) return false;
-        full_ranges += 1;
-    }
-    if (full_ranges != 1) return false;
-    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
-    defer lookup.deinit();
-    if (indexes_api.inferIndexType(index_name, lookup.config) != .graph or lookup.config != .object) return false;
-    const config = lookup.config.object;
-    if (config.contains("ttl") or config.contains("ttl_duration") or
-        config.contains("source") or config.contains("sources") or config.contains("artifact")) return false;
-    if (config.get("edge_types")) |edge_types| {
-        if (edge_types != .array) return false;
-        for (edge_types.array.items) |edge_type| {
-            if (edge_type != .object or edge_type.object.contains("field")) return false;
+test "graph edge reads distinguish direct and contributor indexes when the producer changes between named queries" {
+    const Probe = struct {
+        const Path = enum { expand, scalar, batch };
+
+        path: Path,
+        captured: GraphIndexIdentity,
+        active: GraphIndexIdentity,
+        completed: usize = 0,
+        accepted: usize = 0,
+        rejected: usize = 0,
+
+        fn reach(ptr: *anyopaque, event: LifecycleEvent) void {
+            if (event.phase != .expand_round_completed) return;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.completed += 1;
+            // Empty one-hop traversals finish in one round. Replace only the
+            // producer, keeping the catalog, document generation and routes fixed.
+            self.active.incarnation = if (self.captured.incarnation == 48) 49 else 48;
         }
+
+        fn admit(ptr: *anyopaque, path: Path, request: anytype) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.path, path);
+            try std.testing.expectEqual(@as(?u64, 9), request.identity_read_generation);
+            try std.testing.expectEqualDeep(self.captured, request.index_identity);
+            if (!self.active.eql(request.index_identity)) {
+                self.rejected += 1;
+                return error.IndexGenerationMismatch;
+            }
+            self.accepted += 1;
+        }
+
+        fn expand(ptr: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: GraphExpandRequest, _: raft_mod.ReadConsistency) !GraphExpandResponse {
+            const wire = try encodeGraphExpandRequest(a, req);
+            defer a.free(wire);
+            var decoded = try parseGraphExpandRequest(a, wire);
+            defer decoded.deinit(a);
+            try std.testing.expectEqual(1, decoded.frontier.len);
+            try admit(ptr, .expand, decoded);
+            const item = decoded.frontier[0];
+            const expansions = try a.alloc(GraphExpansion, 1);
+            errdefer a.free(expansions);
+            const key = try a.dupe(u8, item.key);
+            errdefer a.free(key);
+            expansions[0] = .{ .frontier_id = item.id, .frontier_key = key, .graph_result = try emptyGraphSearchResult(a, decoded.name) };
+            return .{ .expansions = expansions };
+        }
+
+        fn edges(ptr: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: GraphEdgesRequest, _: raft_mod.ReadConsistency) !GraphEdgesResponse {
+            const wire = try encodeGraphEdgesRequest(a, req);
+            defer a.free(wire);
+            var decoded = try parseGraphEdgesRequest(a, wire);
+            defer decoded.deinit(a);
+            try std.testing.expect(decoded.artifact_scope == null);
+            if (decoded.keys.len == 0) {
+                try admit(ptr, .scalar, decoded);
+                return .{ .edges = &.{} };
+            }
+            try std.testing.expectEqual(2, decoded.keys.len);
+            try admit(ptr, .batch, decoded);
+            const offsets = try a.dupe(u32, &.{ 0, 0, 0 });
+            errdefer a.free(offsets);
+            return .{ .edges = &.{}, .key_offsets = offsets, .key_scanned_rows = try a.dupe(u32, &.{ 0, 0 }) };
+        }
+
+        fn hydrate(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphHydrateRequest, _: raft_mod.ReadConsistency) !GraphHydrateResponse {
+            return error.UnexpectedTestCall;
+        }
+    };
+
+    const a = std.testing.allocator;
+    const catalog = ShortestPathTestHarness.FakeCatalog.iface();
+    for ([_]Probe.Path{ .expand, .scalar, .batch }) |path| {
+        const index: []const u8 = if (path == .expand) "graph_idx" else "canonical";
+        const descriptor = try readGraphDescriptor(a, catalog, .{}, "docs", index);
+        try std.testing.expect(descriptor.identity.valid());
+        var probe: Probe = .{ .path = path, .captured = descriptor.identity, .active = descriptor.identity };
+        const worker: Worker = .{
+            .ptr = &probe,
+            .lifecycle_hook = .{ .ptr = &probe, .reach_fn = Probe.reach },
+            .vtable = &.{
+                .execute_graph_expand = Probe.expand,
+                .execute_graph_get_edges = Probe.edges,
+                .execute_graph_get_edges_batch = Probe.edges,
+                .execute_graph_hydrate = Probe.hydrate,
+            },
+        };
+        const params = graph_query_mod.QueryParams{ .max_depth = 1, .max_results = if (path == .batch) 0 else 1 };
+        const request: db_mod.types.SearchRequest = .{
+            .identity_read_generation = 9,
+            .index_alias_fences = &.{.{ .name = index, .incarnation = descriptor.identity.incarnation }},
+            .graph_queries = &.{
+                .{ .name = "first", .query = .{ .query_type = .traverse, .index_name = index, .params = params, .start_nodes = .{ .keys = if (path == .batch) &.{ "a", "b" } else &.{"a"} } } },
+                .{ .name = "second", .query = .{ .query_type = .traverse, .index_name = index, .params = params, .start_nodes = .{ .keys = if (path == .batch) &.{ "c", "d" } else &.{"c"} } } },
+            },
+        };
+        const base: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+        try std.testing.expectError(error.IndexGenerationMismatch, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+        try std.testing.expectEqual(1, probe.completed);
+        try std.testing.expectEqual(1, probe.accepted);
+        try std.testing.expectEqual(1, probe.rejected);
     }
-    return true;
 }
 
-fn catalogTableHasGraphIndex(
-    alloc: std.mem.Allocator,
-    catalog: table_catalog.CatalogSource,
-    table_name: []const u8,
-    index_name: []const u8,
-) !bool {
-    var snapshot = try catalog.adminSnapshot();
-    defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
-    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return true;
-    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
-    defer lookup.deinit();
-    return indexes_api.inferIndexType(index_name, lookup.config) == .graph;
+test "graph edge reads distinguish direct and contributor indexes with one catalog read per table and index" {
+    const Probe = struct {
+        reads: usize = 0,
+        released: usize = 0,
+
+        fn capture(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            return ShortestPathTestHarness.FakeCatalog.adminSnapshot(ptr);
+        }
+        fn release(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.released += 1;
+            ShortestPathTestHarness.FakeCatalog.freeAdminSnapshot(ptr, snapshot);
+        }
+        fn authorize(_: ?*const anyopaque, a: std.mem.Allocator, logical: []const u8) !db_mod.types.GraphTableReadAuthorization {
+            if (!std.mem.eql(u8, logical, "alias")) return .{ .allowed = false };
+            return .{ .allowed = true, .physical_table_name = try a.dupe(u8, "docs") };
+        }
+    };
+    const a = std.testing.allocator;
+    var probe = Probe{};
+    const catalog: table_catalog.CatalogSource = .{ .ptr = &probe, .vtable = &.{ .admin_snapshot = Probe.capture, .free_admin_snapshot = Probe.release } };
+    const worker: Worker = .{ .ptr = &probe, .vtable = &.{ .execute_graph_expand = undefined, .execute_graph_hydrate = undefined } };
+    var descriptors = GraphDescriptors{ .alloc = a };
+    defer descriptors.deinit();
+    var root = GraphNodeAdmissionContext.init(a, catalog, worker, "docs", "canonical", 0, .{}, null, &.{}, .{}, .read_index);
+    defer root.deinit();
+    root.descriptors = &descriptors;
+    root.source.table_authorizer = .{ .ctx = null, .authorize_table = Probe.authorize };
+    const first = (try root.ensureTable("docs")).graph_index;
+    try std.testing.expect(first.available and first.canonical_edges and first.projects_endpoints);
+    try std.testing.expectEqual(@as(u64, 47), first.identity.incarnation);
+    try std.testing.expectEqual(@as(usize, 1), probe.released);
+    try std.testing.expectEqualDeep(first, (try root.ensureTable("alias")).graph_index);
+    try std.testing.expect(!(try root.ensureTable("denied")).allowed);
+    var predicate = root.forPredicate(.{});
+    defer predicate.deinit();
+    try std.testing.expectEqualDeep(first, (try predicate.ensureTable("docs")).graph_index);
+    // Reusing a descriptor must never bypass a new alias fence.
+    predicate.source.index_alias_fences = &.{.{ .name = "canonical", .incarnation = 48 }};
+    try std.testing.expectError(error.CatalogGenerationChanged, predicate.ensureTable("alias"));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+
+    try std.testing.expect((try descriptors.get(a, catalog, "docs", "graph_idx")).available);
+    for (0..2) |_| try std.testing.expect(!(try descriptors.get(a, catalog, "entities", "canonical")).available);
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    try std.testing.expectEqual(probe.reads, probe.released);
+
+    // A direct predicate reader without the per-attempt cache must use
+    // the same cancellation controls as a cached descriptor lookup.
+    var stopped = std.atomic.Value(bool).init(true);
+    root.descriptors = null;
+    root.worker.cancellation = CancellationToken.fromAtomic(&stopped);
+    try std.testing.expectError(error.Canceled, root.graphDescriptor("docs"));
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
 }
 
-test "legacy graph wire admits direct indexes and fences contributor indexes" {
+test "graph edge reads distinguish direct and contributor indexes" {
     const FakeCatalog = struct {
         const indexes_json =
             \\{"direct":{"type":"graph"},"ttl_graph":{"type":"graph","ttl":{"duration":"7d"}},"sourced":{"type":"graph","sources":[{"artifact_name":"edges"}]},"field_graph":{"type":"graph","edge_types":[{"name":"links","field":"links"}]}}
@@ -13231,6 +13424,13 @@ test "legacy graph wire admits direct indexes and fences contributor indexes" {
             .name = "sharded",
             .placement_role = "data",
             .indexes_json = indexes_json,
+        }, .{
+            .table_id = 9,
+            .name = "published",
+            .placement_role = "data",
+            .indexes_json = indexes_json,
+            .requires_statement_timeline = true,
+            .statement_timeline = .{ .lineage = @splat(0x17), .activation_epoch = 5 },
         } };
         const ranges = [_]metadata_table_manager.RangeRecord{
             .{ .group_id = 11, .range_id = 101, .table_id = 7, .start_key = "", .end_key = null },
@@ -13259,13 +13459,18 @@ test "legacy graph wire admits direct indexes and fences contributor indexes" {
     };
     const alloc = std.testing.allocator;
     const catalog = FakeCatalog.iface();
-    try std.testing.expect(try catalogGraphIndexAllowsLegacyWire(alloc, catalog, "docs", "direct"));
-    try std.testing.expect(!try catalogGraphIndexAllowsLegacyWire(alloc, catalog, "sharded", "direct"));
-    for ([_][]const u8{ "ttl_graph", "sourced", "field_graph", "missing" }) |name|
-        try std.testing.expect(!try catalogGraphIndexAllowsLegacyWire(alloc, catalog, "docs", name));
+    for ([_][]const u8{ "docs", "sharded" }) |name| {
+        const direct = try readGraphDescriptor(alloc, catalog, .{}, name, "direct");
+        try std.testing.expect(direct.available);
+        try std.testing.expect(!direct.canonical_edges);
+    }
+    const published = try readGraphDescriptor(alloc, catalog, .{}, "published", "direct");
+    try std.testing.expect(published.available and published.canonical_edges);
+    const missing = try readGraphDescriptor(alloc, catalog, .{}, "published", "missing");
+    try std.testing.expect(!missing.available and !missing.canonical_edges);
+    try std.testing.expect(!(try readGraphDescriptor(alloc, catalog, .{}, "docs", "missing")).available);
     for ([_][]const u8{ "ttl_graph", "sourced", "field_graph" }) |name|
-        try std.testing.expect(try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, "docs", name));
-    try std.testing.expect(!try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, "docs", "direct"));
+        try std.testing.expect((try readGraphDescriptor(alloc, catalog, .{}, "docs", name)).canonical_edges);
 }
 
 test "cross-table graph index availability fails closed for terminal expansion" {
@@ -13303,10 +13508,10 @@ test "cross-table graph index availability fails closed for terminal expansion" 
     };
 
     const alloc = std.testing.allocator;
-    try std.testing.expect(try catalogTableHasGraphIndex(alloc, FakeCatalog.iface(), "with_graph", "graph_idx"));
-    try std.testing.expect(!try catalogTableHasGraphIndex(alloc, FakeCatalog.iface(), "without_index", "graph_idx"));
-    try std.testing.expect(!try catalogTableHasGraphIndex(alloc, FakeCatalog.iface(), "wrong_kind", "graph_idx"));
-    try std.testing.expect(!try catalogTableHasGraphIndex(alloc, FakeCatalog.iface(), "missing_table", "graph_idx"));
+    try std.testing.expect((try readGraphDescriptor(alloc, FakeCatalog.iface(), .{}, "with_graph", "graph_idx")).available);
+    try std.testing.expect(!(try readGraphDescriptor(alloc, FakeCatalog.iface(), .{}, "without_index", "graph_idx")).available);
+    try std.testing.expect(!(try readGraphDescriptor(alloc, FakeCatalog.iface(), .{}, "wrong_kind", "graph_idx")).available);
+    try std.testing.expect(!(try readGraphDescriptor(alloc, FakeCatalog.iface(), .{}, "missing_table", "graph_idx")).available);
 }
 
 fn catalogGraphIndexIdentity(
@@ -13315,19 +13520,8 @@ fn catalogGraphIndexIdentity(
     table_name: []const u8,
     index_name: []const u8,
 ) !?GraphIndexIdentity {
-    var snapshot = try catalog.adminSnapshot();
-    defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
-    // The built-in `_hierarchy` graph has no catalog entry or incarnation.
-    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return .{ .incarnation = 0, .config_hash = 0 };
-    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return null;
-    defer lookup.deinit();
-    if (indexes_api.inferIndexType(index_name, lookup.config) != .graph) return null;
-    const identity = (try indexes_api.indexRuntimeIdentity(alloc, index_name, lookup.config)) orelse return null;
-    return .{
-        .incarnation = identity.incarnation,
-        .config_hash = identity.config_hash,
-    };
+    const descriptor = try readGraphDescriptor(alloc, catalog, .{}, table_name, index_name);
+    return if (descriptor.available) descriptor.identity else null;
 }
 
 fn graphConfigEnablesAlgebraicSemiring(config: std.json.Value) bool {
@@ -13458,25 +13652,13 @@ fn validateDistributedPathMetricExecution(query: graph_query_mod.GraphQuery) !vo
         return error.GraphMetricGlobalMaterializationRequired;
 }
 
-pub fn encodeGraphExpandRequest(alloc: std.mem.Allocator, req: GraphExpandRequest) ![]u8 {
-    return encodeGraphExpandRequestWithWireMode(alloc, req, false);
-}
-
 fn graphExpandWireLimits(req: GraphExpandRequest) ?graph_work_budget.Limits {
     const limits = req.work_limits orelse return null;
     return if (std.meta.eql(limits, graph_work_budget.Limits{})) null else limits;
 }
 
-pub fn encodeLegacyGraphExpandRequest(alloc: std.mem.Allocator, req: GraphExpandRequest) ![]u8 {
-    // An old worker cannot honor non-default execution policy. Never silently
-    // drop it while negotiating the legacy wire format.
-    if (graphExpandWireLimits(req) != null) return error.UnsupportedQueryRequest;
-    if (!req.allow_legacy_wire_fallback or req.max_scanned_rows != graph_pattern_mod.default_max_explored_edges)
-        return error.GraphExploredEdgesBudgetExceeded;
-    return encodeGraphExpandRequestWithWireMode(alloc, req, true);
-}
-
-fn encodeGraphExpandRequestWithWireMode(alloc: std.mem.Allocator, req: GraphExpandRequest, legacy: bool) ![]u8 {
+pub fn encodeGraphExpandRequest(alloc: std.mem.Allocator, req: GraphExpandRequest) ![]u8 {
+    try req.index_identity.validateOptional();
     try validateGraphExpandTensorAccessPath(alloc, req);
     if (req.max_scanned_rows == 0 or req.max_scanned_rows > graph_pattern_mod.default_max_explored_edges)
         return error.InvalidQueryRequest;
@@ -13517,6 +13699,7 @@ fn encodeGraphExpandRequestWithWireMode(alloc: std.mem.Allocator, req: GraphExpa
     const encoded = try jsonStringifyAlloc(alloc, GraphExpandRequestJson{
         .name = req.name,
         .index_name = req.index_name,
+        .index_identity = req.index_identity,
         .frontier = frontier,
         .exclude_nodes = exclude_nodes,
         .exclude_edges = req.exclude_edges,
@@ -13525,9 +13708,9 @@ fn encodeGraphExpandRequestWithWireMode(alloc: std.mem.Allocator, req: GraphExpa
         .include_metric_status = req.include_metric_status,
         .defer_result_limit = req.defer_result_limit,
         .topology_epoch = req.topology_epoch,
-        .ttl_now_ns = if (legacy) null else req.ttl_now_ns,
-        .max_scanned_rows = if (legacy) null else req.max_scanned_rows,
-        .work_limits = if (legacy) null else graphExpandWireLimits(req),
+        .ttl_now_ns = req.ttl_now_ns,
+        .max_scanned_rows = req.max_scanned_rows,
+        .work_limits = graphExpandWireLimits(req),
         .identity_read_generation = req.identity_read_generation,
         .params = .{
             .edge_types = req.params.edge_types,
@@ -14329,6 +14512,139 @@ pub fn testCrossTableHydrateAppliesTargetAuthorizationAndClearsOrdinals(alloc: s
     try testCrossTableHydration(alloc, false, true);
 }
 
+test "artifact graph expansion stops a transient owner fallback on any sibling denial" {
+    const Slot = struct {
+        err: ?anyerror = null,
+
+        fn run(slot: *@This(), failure: anyerror) void {
+            slot.err = failure;
+        }
+    };
+    var slots = [_]Slot{ .{}, .{}, .{} };
+    var group = graphReadWave(&slots);
+    group.async(std.testing.io, Slot.run, .{ &slots[0], error.TopologyChanged });
+    group.async(std.testing.io, Slot.run, .{ &slots[1], error.Cancelled });
+    group.async(std.testing.io, Slot.run, .{ &slots[2], error.RowPolicyDenied });
+    try std.testing.expectError(error.RowPolicyDenied, group.await(std.testing.io));
+    var stopped = graphReadWave(slots[0..2]);
+    try std.testing.expectError(error.Cancelled, stopped.await(std.testing.io));
+    var retry = graphReadWave(slots[0..1]);
+    try retry.await(std.testing.io);
+}
+
+test "artifact graph expansion keeps both controls and the earlier deadline during identity admission" {
+    const Probe = struct {
+        request: std.atomic.Value(bool) = .init(false),
+        owner: std.atomic.Value(bool) = .init(false),
+        stop_owner: bool = false,
+        deny: bool = false,
+        expected_deadline: u64 = 0,
+        checks: usize = 0,
+
+        fn validate(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, strict: bool, budget: table_catalog.RoutingBudget) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(!strict);
+            try std.testing.expectEqual(@as(?u64, self.expected_deadline), budget.deadline_ns);
+            const stop = if (self.stop_owner) &self.owner else &self.request;
+            stop.store(true, .release);
+            try std.testing.expect(budget.cancellation.isCancelled());
+            if (self.deny) return error.RowPolicyDenied;
+        }
+    };
+    const a = std.testing.allocator;
+    var probe: Probe = .{};
+    const catalog = table_catalog.CatalogSource{ .ptr = &probe, .vtable = &.{
+        .validate_identity_snapshot = Probe.validate,
+        .admin_snapshot = ShortestPathTestHarness.FakeCatalog.adminSnapshot,
+        .free_admin_snapshot = ShortestPathTestHarness.FakeCatalog.freeAdminSnapshot,
+    } };
+    var worker: Worker = .{
+        .ptr = &probe,
+        .vtable = &.{ .execute_graph_expand = undefined, .execute_graph_hydrate = undefined },
+        .cancellation = CancellationToken.fromAtomic(&probe.owner),
+        .execution_deadline_ns = 0,
+    };
+    var request: db_mod.types.SearchRequest = .{
+        .identity_read_generation = 9,
+        .cancellation = CancellationToken.fromAtomic(&probe.request),
+        .execution_deadline_ns = std.math.maxInt(u64),
+        .graph_queries = &.{.{ .name = "walk", .query = .{
+            .query_type = .traverse,
+            .index_name = "graph_idx",
+            .params = .{ .max_depth = 1 },
+            .start_nodes = .{ .keys = &.{"a"} },
+        } }},
+    };
+    const base: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    try std.testing.expectError(error.Timeout, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    try std.testing.expectEqual(0, probe.checks);
+
+    worker.execution_deadline_ns = std.math.maxInt(u64) - 1;
+    probe.expected_deadline = worker.execution_deadline_ns.?;
+    try std.testing.expectError(error.Canceled, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    probe.request.store(false, .release);
+    request.execution_deadline_ns = std.math.maxInt(u64) - 2;
+    probe.expected_deadline = request.execution_deadline_ns.?;
+    probe.stop_owner = true;
+    try std.testing.expectError(error.Canceled, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    probe.owner.store(false, .release);
+    probe.deny = true;
+    try std.testing.expectError(error.RowPolicyDenied, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    try std.testing.expectEqual(3, probe.checks);
+}
+
+test "artifact graph expansion rejects cancellation during authorization and revoked targets before retry" {
+    const Probe = struct {
+        stopped: std.atomic.Value(bool) = .init(false),
+        allow_target: bool = true,
+        stop_during_check: bool = false,
+        calls: usize = 0,
+
+        fn target(ctx: ?*const anyopaque, _: std.mem.Allocator, _: []const u8) !db_mod.types.GraphTableReadAuthorization {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            return .{ .allowed = self.allow_target };
+        }
+
+        fn check(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.stop_during_check) self.stopped.store(true, .release);
+        }
+    };
+    const a = std.testing.allocator;
+    var probe = Probe{};
+    var grants = query_authorization.ForeignReads.init(a, .{ .ctx = &probe, .authorize_table = Probe.target });
+    defer grants.deinit();
+    var target = try grants.authorizer().?.authorize(a, "targets");
+    defer target.deinit(a);
+    const worker = Worker{
+        .ptr = &probe,
+        .vtable = &.{ .execute_graph_expand = undefined, .execute_graph_hydrate = undefined },
+        .coordinator_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check),
+        .foreign_grants = .{ .alloc = a, .reads = &grants },
+        .cancellation = CancellationToken.fromAtomic(&probe.stopped),
+    };
+    try std.testing.expectEqual(error.TopologyChanged, worker.failureAfterRead(error.TopologyChanged));
+    try std.testing.expectEqual(1, probe.calls);
+    const child = try worker.forFanout();
+    try std.testing.expect(child.coordinator_release == null and child.foreign_grants == null);
+    probe.allow_target = false;
+    // Target access changed between owner waves, before any retry or
+    // second named query. Only the coordinator may touch the authorizer.
+    try child.revalidate();
+    try std.testing.expectError(error.Forbidden, worker.revalidate());
+    try std.testing.expectError(error.Forbidden, worker.forFanout());
+    try std.testing.expectEqual(error.Forbidden, worker.failureAfterRead(error.TopologyChanged));
+    probe.allow_target = true;
+    probe.stop_during_check = true;
+    try std.testing.expectError(error.Cancelled, worker.forFanout());
+    try std.testing.expectEqual(error.RowPolicyDenied, worker.failureAfterRead(error.RowPolicyDenied));
+    try std.testing.expectEqual(error.Cancelled, worker.failureAfterRead(error.TopologyChanged));
+    try std.testing.expectEqual(3, probe.calls);
+}
+
 test "artifact graph expansion rechecks row grants around serial and parallel hydration before caching" {
     const Probe = struct {
         parallel: bool,
@@ -14702,6 +15018,52 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     try std.testing.expectEqual(@as(usize, 2), projected.len);
     try std.testing.expectEqual(@as(u32, 3), state.same_table_calls);
     try std.testing.expectEqual(@as(u32, 2), state.cross_table_calls);
+
+    if (bind_catalog) {
+        const Gate = struct {
+            fn stop(raw: *anyopaque, event: LifecycleEvent) void {
+                if (event.phase != .target_authorization_started) return;
+                const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+                flag.store(true, .release);
+            }
+
+            fn table(raw: ?*const anyopaque, a: std.mem.Allocator, _: []const u8) !db_mod.types.GraphTableReadAuthorization {
+                const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(@constCast(raw.?)));
+                if (flag.load(.acquire)) return error.UnexpectedTableAuthorization;
+                flag.store(true, .release);
+                return .{ .allowed = true, .physical_table_name = try a.dupe(u8, "table:entity-id") };
+            }
+
+            fn project(_: ?*const anyopaque, _: []const u8, _: []const []const u8) !db_mod.types.RecordedContextAudience {
+                return error.UnexpectedProjectionAuthorization;
+            }
+
+            fn deny(_: *anyopaque) !void {
+                return error.Forbidden;
+            }
+        };
+        var stopped = std.atomic.Value(bool).init(false);
+        admission.worker.cancellation = CancellationToken.fromAtomic(&stopped);
+        var predicate = admission.forPredicate(.{});
+        defer predicate.deinit();
+        predicate.source.table_authorizer = .{ .ctx = &stopped, .authorize_table = Gate.table };
+        predicate.worker.lifecycle_hook = .{ .ptr = &stopped, .reach_fn = Gate.stop };
+        // Cancellation before and during target resolution must leave no
+        // cached table or borrowed physical identity for a later traversal.
+        try std.testing.expectError(error.Cancelled, predicate.ensureTable("entities"));
+        predicate.worker.lifecycle_hook = null;
+        stopped.store(false, .release);
+        try std.testing.expectError(error.Cancelled, predicate.ensureTable("entities"));
+        try std.testing.expect(!predicate.tables.contains("entities"));
+
+        // The original traversal has a warm target. Neither a stopped owner
+        // nor a revoked root can request another publication on its behalf.
+        admission.source.table_authorizer.?.authorize_projection = Gate.project;
+        try std.testing.expectError(error.Cancelled, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+        stopped.store(false, .release);
+        admission.worker.coordinator_release = db_mod.types.SearchRequest.DerivedRelease.init(&stopped, Gate.deny);
+        try std.testing.expectError(error.Forbidden, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    }
 }
 
 fn freeFrontier(alloc: std.mem.Allocator, items: []FrontierState) void {
@@ -15093,7 +15455,7 @@ fn orderDistributedGraphNodesByMetric(
         }
         sortable[i] = .{ .node = node, .original_index = i };
     }
-    std.mem.sort(DistributedGraphMetricSortNode, sortable, DistributedGraphMetricSortContext{
+    stable_sort.sort(DistributedGraphMetricSortNode, sortable, DistributedGraphMetricSortContext{
         .orders = orders,
         .scores = scores,
     }, distributedGraphMetricSortLessThan);
@@ -15238,12 +15600,7 @@ test "distributed graph expansion charges physical rows with no visible nodes" {
     try std.testing.expectEqual(@as(usize, 5), budget.remaining_edges);
     try std.testing.expectError(error.GraphWorkBudgetExceeded, consumeDistributedExpansionWork(&budget, decoded));
 
-    var legacy = try parseGraphExpandResponse(alloc, "{\"expansions\":[]}");
-    defer legacy.deinit(alloc);
-    try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), legacy.scanned_rows);
-    var legacy_budget = graph_pattern_mod.WorkBudget.init(10, graph_pattern_mod.default_max_explored_edges);
-    try consumeDistributedExpansionWork(&legacy_budget, legacy);
-    try std.testing.expectEqual(@as(usize, 0), legacy_budget.remaining_physical_edges);
+    try std.testing.expectError(error.MissingField, parseGraphExpandResponse(alloc, "{\"expansions\":[]}"));
 }
 
 test "artifact graph expansion scopes every named traversal before fanout" {
@@ -15278,7 +15635,6 @@ test "artifact graph expansion scopes every named traversal before fanout" {
             const scope = request.artifact_scope orelse return error.MissingArtifactScope;
             try std.testing.expectEqual(47, scope.incarnation);
             try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
-            try std.testing.expect(!request.allow_legacy_wire_fallback);
             self.paged = true;
             return error.GraphEdgesBatchUnsupported;
         }
@@ -15297,7 +15653,6 @@ test "artifact graph expansion scopes every named traversal before fanout" {
             try std.testing.expectEqual(47, scope.incarnation);
             try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
             try std.testing.expectEqualStrings("t:1", scope.audience.allowed_source_ids[0]);
-            try std.testing.expect(!request.allow_legacy_wire_fallback);
             self.seen[if (std.mem.eql(u8, request.key, "a")) @as(usize, 0) else 1] = true;
             return .{ .edges = &.{} };
         }
@@ -15361,7 +15716,7 @@ test "artifact graph expansion scopes every named traversal before fanout" {
         parent.source.exclusion_query_json = "{\"doc_id\":[\"b\"]}";
         const alias = try parent.ensureTable("alias");
         try std.testing.expect(alias.requires_hydration);
-        try std.testing.expect(alias.projects_endpoints);
+        try std.testing.expect(alias.graph_index.projects_endpoints);
         try std.testing.expectEqual(parent.source.topology_epoch, alias.topology_epoch);
         try std.testing.expectEqualStrings("docs", alias.table_name);
         try std.testing.expectEqual(parent.source.identity_read_generation, alias.identity_read_generation);
@@ -15703,12 +16058,11 @@ test "artifact graph expansion binds audience and incarnation through the worker
         .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, "relations"),
     };
     defer req.deinit(alloc);
-    req.allow_legacy_wire_fallback = true;
     req.artifact_scope = .{ .audience = audience, .incarnation = 47 };
-    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphEdgesRequest(alloc, req));
     var parsed = blk: {
         const wire = try encodeGraphEdgesRequest(alloc, req);
         defer alloc.free(wire);
+        try expectGraphFieldRequired(parseGraphEdgesRequest, wire, "max_scanned_rows");
         break :blk try parseGraphEdgesRequest(alloc, wire);
     };
     defer parsed.deinit(alloc);
@@ -15721,7 +16075,51 @@ test "artifact graph expansion binds audience and incarnation through the worker
     try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, req));
 }
 
-test "legacy graph expansion wire omits new controls and remains budget fenced" {
+fn expectGraphFieldRequired(comptime parse: anytype, wire: []const u8, field: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.orderedRemove(field));
+    const incomplete = try jsonStringifyAlloc(alloc, parsed.value);
+    defer alloc.free(incomplete);
+    try std.testing.expectError(error.MissingField, parse(alloc, incomplete));
+}
+
+fn expectGraphIndexIdentityWire(comptime encode: anytype, comptime parse: anytype, request: anytype) !void {
+    const alloc = std.testing.allocator;
+    var bound = request;
+    bound.index_identity = .{ .incarnation = 41, .config_hash = 99 };
+    const wire = try encode(alloc, bound);
+    defer alloc.free(wire);
+    var decoded = try parse(alloc, wire);
+    defer decoded.deinit(alloc);
+    try std.testing.expect(decoded.index_identity.eql(bound.index_identity));
+    if (@TypeOf(request) == GraphEdgesRequest) try std.testing.expectEqualDeep(request.keys, decoded.keys);
+
+    inline for (.{ "incarnation", "config_hash" }) |field| {
+        var invalid = bound;
+        @field(invalid.index_identity, field) = 0;
+        try std.testing.expectError(error.InvalidQueryRequest, encode(alloc, invalid));
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, wire, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.getPtr("index_identity").?.object.orderedRemove(field));
+        const incomplete = try jsonStringifyAlloc(alloc, parsed.value);
+        defer alloc.free(incomplete);
+        try std.testing.expectError(error.InvalidQueryRequest, parse(alloc, incomplete));
+    }
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.orderedRemove("index_identity"));
+    const unbound = try jsonStringifyAlloc(alloc, parsed.value);
+    defer alloc.free(unbound);
+    var direct = try parse(alloc, unbound);
+    defer direct.deinit(alloc);
+    try std.testing.expect(direct.index_identity.eql(.{}));
+}
+
+test "graph expansion wire requires a pinned clock and physical scan budget" {
     const alloc = std.testing.allocator;
     var frontier = [_]FrontierState{.{ .key = try alloc.dupe(u8, "doc:a") }};
     defer frontier[0].deinit(alloc);
@@ -15730,22 +16128,18 @@ test "legacy graph expansion wire omits new controls and remains budget fenced" 
         .query = .{ .query_type = .neighbors, .index_name = "graph_idx", .start_nodes = .{ .keys = &.{"doc:a"} } },
     }, frontier[0..], &.{0}, &.{}, &.{}, false);
     defer req.deinit(alloc);
-    req.allow_legacy_wire_fallback = true;
     req.ttl_now_ns = 42;
-    const wire = try encodeLegacyGraphExpandRequest(alloc, req);
+    req.max_scanned_rows = 23;
+    const wire = try encodeGraphExpandRequest(alloc, req);
     defer alloc.free(wire);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"ttl_now_ns\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"max_scanned_rows\"") == null);
     var parsed = try parseGraphExpandRequest(alloc, wire);
     defer parsed.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 0), parsed.ttl_now_ns);
-    try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), parsed.max_scanned_rows);
-    try std.testing.expect(parsed.legacy_wire_request);
-    const legacy_response = try encodeGraphExpandResponseForWire(alloc, .{ .expansions = &.{}, .scanned_rows = 3 }, parsed.legacy_wire_request);
-    defer alloc.free(legacy_response);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_response, "\"scanned_rows\"") == null);
-    req.max_scanned_rows -= 1;
-    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, encodeLegacyGraphExpandRequest(alloc, req));
+    try std.testing.expectEqual(req.ttl_now_ns, parsed.ttl_now_ns);
+    try std.testing.expectEqual(req.max_scanned_rows, parsed.max_scanned_rows);
+    try expectGraphFieldRequired(parseGraphExpandRequest, wire, "ttl_now_ns");
+    try expectGraphFieldRequired(parseGraphExpandRequest, wire, "max_scanned_rows");
+    try std.testing.expect(parsed.index_identity.eql(.{}));
+    try expectGraphIndexIdentityWire(encodeGraphExpandRequest, parseGraphExpandRequest, req);
 }
 
 test "distributed graph expand request preserves algebraic semiring planning flag" {
@@ -15830,7 +16224,7 @@ test "distributed graph expand request preserves algebraic semiring planning fla
     try std.testing.expectEqual(@as(usize, 300_000), search.graph_execution_limits.max_intermediate_states);
     try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), search.graph_execution_limits.max_retained_state_bytes);
     try std.testing.expectEqual(@as(usize, 23), search.graph_execution_limits.max_explored_edges);
-    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphExpandRequest(alloc, req));
+    try expectGraphFieldRequired(parseGraphExpandRequest, encoded, "max_scanned_rows");
     try std.testing.expect(parsed.resolved_doc_filter != null);
     try std.testing.expect(parsed.resolved_doc_filter_owned);
     try std.testing.expect(parsed.resolved_doc_filter_wire_context.?.namespace.eql(.{ .table_id = 1, .shard_id = 2, .range_id = 3 }));
@@ -16166,10 +16560,10 @@ test "distributed graph detects semiring-enabled graph index config" {
     };
 
     const catalog = FakeCatalog.iface();
-    try std.testing.expect(try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, "docs", "graph_idx"));
-    try std.testing.expect(!try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, "docs", "plain_graph"));
-    try std.testing.expect(!try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, "docs", "disabled_graph"));
-    try std.testing.expect(!try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, "docs", "missing_graph"));
+    try std.testing.expect((try readGraphDescriptor(alloc, catalog, .{}, "docs", "graph_idx")).algebraic_semiring);
+    try std.testing.expect(!(try readGraphDescriptor(alloc, catalog, .{}, "docs", "plain_graph")).algebraic_semiring);
+    try std.testing.expect(!(try readGraphDescriptor(alloc, catalog, .{}, "docs", "disabled_graph")).algebraic_semiring);
+    try std.testing.expect(!(try readGraphDescriptor(alloc, catalog, .{}, "docs", "missing_graph")).algebraic_semiring);
 }
 
 test "distributed graph expand request rejects semiring flag without typed access path" {
@@ -16179,6 +16573,8 @@ test "distributed graph expand request rejects semiring flag without typed acces
         \\  "name": "walk",
         \\  "index_name": "graph_idx",
         \\  "frontier": [{"id": 0, "key": "doc:a"}],
+        \\  "ttl_now_ns": 42,
+        \\  "max_scanned_rows": 23,
         \\  "params": {"algebraic_semiring": true}
         \\}
     ;
@@ -16254,7 +16650,7 @@ test "distributed graph edges request preserves typed graph edge access path" {
     try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, parsed));
 }
 
-test "legacy graph edges request requires the full physical scan ceiling" {
+test "graph edges wire requires a pinned clock and physical scan budget" {
     const alloc = std.testing.allocator;
     var req = GraphEdgesRequest{
         .index_name = try alloc.dupe(u8, "graph_idx"),
@@ -16262,19 +16658,22 @@ test "legacy graph edges request requires the full physical scan ceiling" {
         .direction = .out,
         .tensor_access_path = try cloneGraphTensorAccessPathAlloc(alloc, algebraic_ir.graphEdgeAccessPath("graph_idx")),
         .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, "graph_idx"),
-        .allow_legacy_wire_fallback = true,
     };
     defer req.deinit(alloc);
-    const wire = try encodeLegacyGraphEdgesRequest(alloc, req);
+    req.ttl_now_ns = 42;
+    req.max_scanned_rows = 23;
+    const wire = try encodeGraphEdgesRequest(alloc, req);
     defer alloc.free(wire);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"ttl_now_ns\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"max_scanned_rows\"") == null);
     var parsed = try parseGraphEdgesRequest(alloc, wire);
     defer parsed.deinit(alloc);
-    try std.testing.expect(parsed.legacy_wire_request);
-    try std.testing.expectEqual(@as(u32, graph_pattern_mod.default_max_explored_edges), parsed.max_scanned_rows);
-    req.max_scanned_rows -= 1;
-    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, encodeLegacyGraphEdgesRequest(alloc, req));
+    try std.testing.expectEqual(req.ttl_now_ns, parsed.ttl_now_ns);
+    try std.testing.expectEqual(req.max_scanned_rows, parsed.max_scanned_rows);
+    try expectGraphFieldRequired(parseGraphEdgesRequest, wire, "ttl_now_ns");
+    try expectGraphFieldRequired(parseGraphEdgesRequest, wire, "max_scanned_rows");
+    try std.testing.expect(parsed.index_identity.eql(.{}));
+    try expectGraphIndexIdentityWire(encodeGraphEdgesRequest, parseGraphEdgesRequest, req);
+    req.keys = try dupConstStrings(alloc, &.{ "doc:a", "doc:b" });
+    try expectGraphIndexIdentityWire(encodeGraphEdgesRequest, parseGraphEdgesRequest, req);
 }
 
 test "distributed graph edge reader routes outgoing and fans out incoming adjacency" {
@@ -16918,14 +17317,8 @@ test "distributed graph edges response round trips owned edges" {
     const encoded = try encodeGraphEdgesResponse(alloc, .{ .edges = edges[0..], .scanned_rows = 3 });
     defer alloc.free(encoded);
     try std.testing.expectError(error.InvalidGraphEdgesResponse, encodeGraphEdgesResponse(alloc, .{ .edges = edges[0..], .scanned_rows = 0 }));
-    var legacy = try parseGraphEdgesResponse(alloc, "{\"edges\":[]}");
-    defer legacy.deinit(alloc);
-    try std.testing.expectEqual(@as(u32, graph_pattern_mod.default_max_explored_edges), legacy.scanned_rows);
-    const legacy_wire = try encodeGraphEdgesResponseForWire(alloc, .{ .edges = edges[0..], .scanned_rows = 3 }, true);
-    defer alloc.free(legacy_wire);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_wire, "\"scanned_rows\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_wire, "\"winner_rank\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_wire, "\"winner_key_hex\"") == null);
+    try std.testing.expectError(error.InvalidGraphEdgesResponse, parseGraphEdgesResponse(alloc, "{\"edges\":[]}"));
+    try std.testing.expectError(error.InvalidGraphEdgesResponse, parseGraphEdgesResponse(alloc, "{\"edges\":[],\"scanned_rows\":null}"));
 
     const FailureCase = struct {
         fn run(allocator: std.mem.Allocator, body: []const u8) !void {
@@ -17624,7 +18017,7 @@ pub fn testPerShardSnapshotsAcrossGraphPhases(alloc: std.mem.Allocator) !void {
     incomplete_result.shard_identity_read_generations = @constCast(tokens[0..1]);
     try std.testing.expectError(
         error.TopologyChanged,
-        validateSourceSnapshotGroupSet(alloc, FakeCatalog.iface(), "docs", incomplete_result, null),
+        validateSourceSnapshotGroupSet(alloc, FakeCatalog.iface(), "docs", incomplete_result, .{}),
     );
 
     var state = TestState{};
@@ -19613,7 +20006,8 @@ test "graph hydrate incoming probe wire carries pinned clock and physical allowa
     defer decoded.deinit(alloc);
     try std.testing.expectEqual(request.incoming_ttl_now_ns, decoded.incoming_ttl_now_ns);
     try std.testing.expectEqual(request.incoming_max_scanned_rows, decoded.incoming_max_scanned_rows);
-    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(alloc, request));
+    try expectGraphFieldRequired(parseGraphHydrateRequest, encoded, "incoming_ttl_now_ns");
+    try expectGraphFieldRequired(parseGraphHydrateRequest, encoded, "incoming_max_scanned_rows");
     const response_bytes = try encodeGraphHydrateResponse(alloc, .{
         .incoming_index_identity = request.incoming_index_identity,
         .incoming_ttl_now_ns = request.incoming_ttl_now_ns,
@@ -19628,17 +20022,8 @@ test "graph hydrate incoming probe wire carries pinned clock and physical allowa
     try std.testing.expectEqual(@as(?u32, 11), response.incoming_scanned_rows);
     try std.testing.expectEqualSlices(bool, &.{false}, response.has_incoming);
     try std.testing.expectEqualSlices(bool, &.{true}, response.has_physical_incoming);
-    var legacy = try parseGraphHydrateResponse(alloc, "{}");
-    defer legacy.deinit(alloc);
-    try std.testing.expect(legacy.incoming_ttl_now_ns == null);
-    try std.testing.expect(legacy.incoming_scanned_rows == null);
+    try std.testing.expectError(error.MissingField, parseGraphHydrateResponse(alloc, "{}"));
 }
-
-pub const encodeGraphHydrateResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphHydrateResponseForWire;
-
-pub const encodeGraphEdgesResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphEdgesResponseForWire;
-
-pub const encodeGraphExpandResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphExpandResponseForWire;
 
 test "artifact graph expansion and graph hydration recheck the recorded audience independently" {
     const alloc = std.testing.allocator;
@@ -19652,7 +20037,6 @@ test "artifact graph expansion and graph hydration recheck the recorded audience
             const store: *dependencies.MemoryStore = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table);
             try std.testing.expect(!request.recorded_context_audience_owned);
-            try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(a, request));
             var decoded = blk: {
                 const wire = try encodeGraphHydrateRequest(a, request);
                 defer a.free(wire);
@@ -19706,34 +20090,32 @@ test "artifact graph expansion and graph hydration recheck the recorded audience
     worker.artifact_source.?.scope.audience.allowed_source_ids = &.{ "t:1", "t:2" };
     var permitted = try worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index);
     defer permitted.deinit(alloc);
-    try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
+    try std.testing.expectError(error.MissingField, parseGraphHydrateRequest(alloc,
         \\{"keys":["target"],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":[]}}
     ));
     try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
-        \\{"keys":["target"],"metric_reads":[],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:2","t:1"]}}
+        \\{"keys":["target"],"metric_index_name":"","metric_index_incarnation":0,"metric_index_config_hash":0,"metric_reads":[],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:2","t:1"]}}
     ));
 }
 
-test "legacy graph hydrate wire omits metric fields in both directions" {
+test "graph hydrate wire requires metric fields in both directions" {
     const alloc = std.testing.allocator;
     var req = GraphHydrateRequest{ .keys = try dupKeys(alloc, &.{"doc:a"}) };
     defer req.deinit(alloc);
-    const encoded = try encodeLegacyGraphHydrateRequest(alloc, req);
+    const encoded = try encodeGraphHydrateRequest(alloc, req);
     defer alloc.free(encoded);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"metric_index_name\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"metric_reads\"") == null);
-    var parsed = try parseGraphHydrateRequest(alloc, encoded);
-    defer parsed.deinit(alloc);
-    try std.testing.expect(parsed.legacy_wire_request);
-    const response = try encodeGraphHydrateResponseForWire(alloc, .{}, parsed.legacy_wire_request);
+    for ([_][]const u8{ "metric_index_name", "metric_index_incarnation", "metric_index_config_hash", "metric_reads" }) |field|
+        try expectGraphFieldRequired(parseGraphHydrateRequest, encoded, field);
+    const response = try encodeGraphHydrateResponse(alloc, .{});
     defer alloc.free(response);
-    try std.testing.expect(std.mem.indexOf(u8, response, "\"metric_scores\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "\"metric_status\"") == null);
-    var legacy_response = try parseGraphHydrateResponse(alloc, response);
-    defer legacy_response.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), legacy_response.metric_scores.len);
+    try expectGraphFieldRequired(parseGraphHydrateResponse, response, "metric_scores");
+    try expectGraphFieldRequired(parseGraphHydrateResponse, response, "metric_status");
     req.metric_reads = try dupGraphMetricReads(alloc, &.{.{ .name = "rank" }});
-    try std.testing.expectError(error.GraphMetricGlobalMaterializationRequired, encodeLegacyGraphHydrateRequest(alloc, req));
+    const with_metrics = try encodeGraphHydrateRequest(alloc, req);
+    defer alloc.free(with_metrics);
+    var parsed = try parseGraphHydrateRequest(alloc, with_metrics);
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqualStrings("rank", parsed.metric_reads[0].name);
 }
 
 test "distributed graph metric post processing applies max results after filter and order shared columns rollback" {
@@ -20585,9 +20967,9 @@ test "distributed graph metric post processing applies max results after filter 
     const Runner = struct {
         fn run(a: std.mem.Allocator, uniform: bool) !void {
             const input = if (uniform)
-                "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":null}]}]}]}"
+                "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":null}]}]}]}"
             else
-                "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null}]}]}]}";
+                "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null}]}]}],\"scanned_rows\":5}";
             const wire = try a.dupe(u8, input);
             var wire_owned = true;
             defer if (wire_owned) a.free(wire);
@@ -20600,7 +20982,9 @@ test "distributed graph metric post processing applies max results after filter 
             try std.testing.expectEqualStrings(if (uniform) "rank" else "degree", graph.nodes[1].metricAt(0).name);
             try std.testing.expectEqual(@as(?f64, null), graph.nodes[1].metricAt(0).score);
             try std.testing.expectEqual(uniform, graph.metric_columns != null);
-            try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), result.scanned_rows);
+            // The charge belongs to the decoded page, independent of column
+            // ownership and the field's position in the wire object.
+            try std.testing.expectEqual(@as(u32, if (uniform) 3 else 5), result.scanned_rows);
         }
     };
     for ([_]bool{ true, false }) |uniform| {
@@ -20685,7 +21069,7 @@ test "distributed graph metric post processing applies max results after filter 
             defer decoded.deinit(a);
             a.free(wire);
             wire_owned = false;
-            expected.value.scanned_rows = decoded.scanned_rows;
+            try std.testing.expectEqual(expected.value.scanned_rows, decoded.scanned_rows);
             for (expected.value.expansions) |expansion| {
                 for (@constCast(expansion.nodes)) |*node| {
                     node.metrics_owned = false;
@@ -20700,13 +21084,13 @@ test "distributed graph metric post processing applies max results after filter 
         }
     };
     const cases = [_][]const u8{
-        "{\"scanned_rows\":null,\"expansions\":[]}",
+        "{\"scanned_rows\":0,\"expansions\":[]}",
         "{\"expansions\":[{\"nodes\":[{\"metrics\":[{\"score\":null,\"name\":\"r\\u0061nk\"}],\"distance\":1,\"depth\":1,\"key\":\"a\\u002fb\",\"path\":[\"s\",\"a/b\"],\"path_tables\":[null,\"t\"],\"provenance\":[\"p\\u002fq\"],\"table\":\"t\"}],\"metric_status\":[{\"name\":\"rank\",\"build_worker_id\":\"w\\u002f1\",\"last_error\":\"detail\"}],\"hits\":[{\"id\":\"a/b\",\"score\":2}],\"total\":1,\"name\":\"g\",\"frontier_key\":\"s\",\"frontier_id\":0}],\"scanned_rows\":3}",
-        "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":3,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":2}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"c\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null},{\"name\":\"rank\",\"score\":4}]}]}]}",
+        "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":3,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":2}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"c\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null},{\"name\":\"rank\",\"score\":4}]}]}]}",
     };
     const inaccurate = [_][]const u8{
-        "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":0,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":4}]}]}]}",
-        "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":1000000,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]}]}]}",
+        "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":0,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":4}]}]}]}",
+        "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":1000000,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]}]}]}",
     };
     for (inaccurate) |body| {
         try Runner.run(std.testing.allocator, body);
@@ -20718,6 +21102,7 @@ test "distributed graph metric post processing applies max results after filter 
     }
     const bad = [_][]const u8{
         "{}",
+        "{\"scanned_rows\":null,\"expansions\":[]}",
         "{\"expansions\":[],\"extra\":0}",
         "{\"expansions\":[],\"expansions\":[]}",
         "{\"expansions\":null}",
@@ -20760,7 +21145,7 @@ test "distributed graph metric post processing applies max results after filter 
 
 // Retained only for the paired decoder measurement fixture.
 fn parseGraphExpandResponseBeforeStreaming(alloc: std.mem.Allocator, body: []const u8) !GraphExpandResponse {
-    var parsed = try std.json.parseFromSlice(GraphExpandResponseJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphExpandResponseJson, alloc, body, .{});
     defer parsed.deinit();
 
     const expansions = try alloc.alloc(GraphExpansion, parsed.value.expansions.len);
@@ -20806,7 +21191,7 @@ fn parseGraphExpandResponseBeforeStreaming(alloc: std.mem.Allocator, body: []con
 
     // Older workers did not report physical scans. Their local expansion is
     // bounded by the default per-shard ceiling, so charge that whole ceiling.
-    return .{ .expansions = expansions, .scanned_rows = parsed.value.scanned_rows orelse @intCast(graph_pattern_mod.default_max_explored_edges) };
+    return .{ .expansions = expansions, .scanned_rows = parsed.value.scanned_rows };
 }
 
 test "distributed graph metric post processing applies max results after filter and order streaming underestimated growth" {

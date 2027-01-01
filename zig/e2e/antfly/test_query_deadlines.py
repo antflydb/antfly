@@ -15,8 +15,12 @@
 
 """Public query deadlines remain valid across request and routing clocks."""
 
-import pytest
+import json
+import os
+import time
 
+import pytest
+import requests
 from test_joins import _seed_join_tables
 
 
@@ -44,10 +48,27 @@ def _check_query_budgets(api, table, query):
     assert expired.json()["code"] == "query_timeout"
 
 
+def _timeout_count(server):
+    response = requests.get(
+        server.health_url + "/metrics", timeout=5, allow_redirects=False
+    )
+    response.raise_for_status()
+    key = 'antfly_http_availability_failures_total{status="504"} '
+    return int(
+        next(
+            line[len(key) :]
+            for line in response.text.splitlines()
+            if line.startswith(key)
+        )
+    )
+
+
 @pytest.mark.parametrize("num_shards", [1, 2])
 def test_query_timeout_budget_survives_routing(stateful_api, num_shards):
     table = f"query_deadline_{num_shards}"
     stateful_api.create_table(table, num_shards=num_shards)
+    if stateful_api.uses_stateful_raft:
+        assert stateful_api.get_table(table).get("statement_ready") is True
     # A write acknowledgement does not guarantee full-text visibility. Wait
     # for the searched index before asserting deadline behavior.
     stateful_api.batch_write(
@@ -62,11 +83,37 @@ def test_query_timeout_budget_survives_routing(stateful_api, num_shards):
         result = stateful_api.query_table(table, {**query, "timeout_ms": timeout_ms})
         hits = result["responses"][0]["hits"]["hits"]
         assert [hit["_id"] for hit in hits] == ["doc:a"]
+    diagnostics = os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1"
+    if diagnostics:
+        server = stateful_api._server
+        before = _timeout_count(server)
+        offset = server.data_log_path.stat().st_size
     response = stateful_api._request(
         "POST", f"/tables/{table}/query", {**query, "timeout_ms": 0}
     )
     assert response.status_code == 504
     assert response.json()["code"] == "query_timeout"
+    if diagnostics:
+        deadline = time.monotonic() + 10
+        while (
+            current := _timeout_count(server)
+        ) == before and time.monotonic() < deadline:
+            time.sleep(0.25)
+        assert current == before + 1
+        with server.data_log_path.open("rb") as log:
+            log.seek(offset)
+            marker = b'{"event":"availability_failure"'
+            events = [
+                json.loads(line[line.index(marker) :]) for line in log if marker in line
+            ]
+        assert len(events) == 1
+        assert events[0]["surface"] in ("direct", "linked")
+        assert events[0] == {
+            "event": "availability_failure",
+            "surface": events[0]["surface"],
+            "status": 504,
+            "cause": "query_timeout",
+        }
 
 
 def test_join_timeout_budget_survives_coordinator_and_workers(stateful_api):

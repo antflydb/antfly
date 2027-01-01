@@ -17,6 +17,7 @@
 //! must never be routed as ordinary document keys. Admission callbacks/clocks
 //! are process-local and are deliberately stripped from durable ownership.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const metadata = @import("../metadata/catalog_route_contract.zig");
 pub const Proof = @import("../storage/range_protection.zig").Proof;
 pub const OwnerRangeProof = struct { fence: metadata.CatalogRouteFence, proofs: []const Proof };
@@ -110,14 +111,14 @@ pub fn merge(alloc: std.mem.Allocator, previous: []const OwnerRangeProof, incomi
             const value = iterator.next().?;
             proof.* = .{ .bucket = value.key_ptr.bucket, .generation = value.value_ptr.*, .index = value.key_ptr.index };
         }
-        std.mem.sort(Proof, proofs, {}, struct {
+        stable_sort.sort(Proof, proofs, {}, struct {
             fn less(_: void, a: Proof, b: Proof) bool {
                 return tracking.proofLess(a, b);
             }
         }.less);
         out.* = .{ .fence = entry.fence, .proofs = proofs };
     }
-    std.mem.sort(OwnerRangeProof, result, {}, struct {
+    stable_sort.sort(OwnerRangeProof, result, {}, struct {
         fn less(_: void, a: OwnerRangeProof, b: OwnerRangeProof) bool {
             return a.fence.route.group_id < b.fence.route.group_id;
         }

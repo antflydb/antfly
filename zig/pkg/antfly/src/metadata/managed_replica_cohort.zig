@@ -15,6 +15,7 @@
 
 //! Immutable initial replica selection for a pending managed range.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const keys = local.common_config.primary_key_policy;
 const signing = local.storage_db_root_signing_identity;
@@ -236,6 +237,15 @@ pub const Replica = struct {
     // Offline activation replay uses this voter pin even after a registration change.
     activation_key_id: [32]u8,
 
+    // The root claim can omit its PQ ID. If present it must name the
+    // same verifier as the mandatory activation pin in both rosters.
+    fn requireActivationPin(identity: enrollment.Identity, pin: [32]u8) !void {
+        if (std.mem.allEqual(u8, &pin, 0)) return error.StoreRootEnrollmentChanged;
+        if (identity.pq_key_id) |expected| {
+            if (!std.meta.eql(expected, pin)) return error.StoreRootEnrollmentChanged;
+        }
+    }
+
     fn pqMessage(self: *const Replica, scope: Scope, key_id: [32]u8) ![168]u8 {
         const message = try messageFor(try scope.digest(), scope.range.metadata_incarnation, self.identity, self.reporter_incarnation);
         return message ++ self.signature ++ key_id;
@@ -243,6 +253,7 @@ pub const Replica = struct {
 
     /// Check the verifier selected by live admission or historical enrollment.
     pub fn verifyPq(self: *const Replica, scope: Scope, public: *const signing.PqPublicKey) !void {
+        try requireActivationPin(self.identity, self.activation_key_id);
         const evidence = proofs.Family.cohort.bind(public, &self.mldsa87);
         const id = self.activation_key_id;
         if (!std.crypto.timing_safe.eql([32]u8, id, evidence.keyId())) return error.StoreRootEnrollmentChanged;
@@ -267,13 +278,14 @@ pub const Replica = struct {
     }
 
     fn verify(self: Replica, scoped: [32]u8, cluster: [32]u8) !void {
-        if (std.mem.allEqual(u8, &self.activation_key_id, 0)) return error.StoreRootEnrollmentChanged;
+        try requireActivationPin(self.identity, self.activation_key_id);
         const message = try messageFor(scoped, cluster, self.identity, self.reporter_incarnation);
         signing.verify(self.identity.public_key, &message, self.signature) catch return error.StoreRootEnrollmentChanged;
     }
 
     fn sign(scope: Scope, identity: enrollment.Identity, reporter: u64, root: signing.State, pq: *const signing.PqIdentity) !Replica {
         if (pq.root_incarnation != identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        try requireActivationPin(identity, pq.key_id);
         if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
             return error.StoreRootEnrollmentChanged;
         const message = try messageFor(try scope.digest(), scope.range.metadata_incarnation, identity, reporter);
@@ -380,7 +392,7 @@ pub fn key(buf: []u8, group: u64, data: u64) ![]const u8 {
 
 pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Cohort) {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
-    const parsed = try std.json.parseFromSlice(Cohort, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Cohort, a, bytes, .{});
     errdefer parsed.deinit();
     try parsed.value.validate(a);
     return parsed;
@@ -423,6 +435,18 @@ test "managed table file initial cohort checks enrolled voter keys and requires 
     try std.testing.expect(alternate.conflicts(&.{hybrid}));
     alternate.verifier = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(39))).public_key.toBytes();
     try std.testing.expect(!alternate.conflicts(&.{hybrid}));
+    var pinned = identity;
+    pinned.pq_key_id = signing.pqKeyId(&alternate.verifier);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, Replica.sign(scope, pinned, 9, root, &pq));
+    pinned.pq_key_id = pq.key_id;
+    var explicit = try Replica.sign(scope, pinned, 9, root, &pq);
+    try explicit.verifyPq(scope, &verifier);
+    // The classical identity and its signature still agree. Cold decode
+    // must also reject an activation pin contradicting that signed identity.
+    explicit.activation_key_id = signing.pqKeyId(&alternate.verifier);
+    const conflicting = try std.json.Stringify.valueAlloc(a, Cohort{ .scope = scope, .replicas = &.{explicit} }, .{});
+    defer a.free(conflicting);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, checked(a, conflicting));
     const repeated_pin: Cohort = .{ .scope = scope, .replicas = &.{ hybrid, other } };
     try std.testing.expectError(error.StoreRootEnrollmentChanged, repeated_pin.validate(a));
     try hybrid.requireCandidate(scope, candidate);

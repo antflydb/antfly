@@ -17,6 +17,7 @@
 //! proves native preconditions at a fenced snapshot, not reserved capacity or
 //! a prepared vote. Catalog/leader authority is established by the caller.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const completion = @import("transaction_completion.zig");
 const publication = @import("history_publication_wire.zig");
 const A = std.mem.Allocator;
@@ -58,14 +59,14 @@ pub const Reply = struct {
 };
 pub fn decodeQuery(a: A, raw: []const u8) !Query {
     if (raw.len == 0 or raw.len > max_bytes) return error.InvalidHistoryAdmission;
-    var parsed = std.json.parseFromSlice(Query, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
+    var parsed = record_reader.parseFromSlice(Query, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
 }
 pub fn decodeReply(a: A, raw: []const u8, query: Query) !Reply {
     if (raw.len == 0 or raw.len > max_bytes) return error.HistoryCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(query);
     return parsed.value;

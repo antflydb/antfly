@@ -2049,8 +2049,12 @@ def test_native_remote_signed_timestamp_index(tmp_path, covering):
         server.stop(test_failed=failed)
 
 
+@pytest.mark.parametrize(
+    "append_pressure", [False, True], ids=["replacement", "concurrent"]
+)
 def test_native_remote_incremental_generations_keep_public_identity_and_file_artifacts(
     tmp_path,
+    append_pressure,
 ):
     """Append, replace, remove, and reintroduce real Parquet through all native consumers."""
     pa = pytest.importorskip("pyarrow")
@@ -2060,7 +2064,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
     objects = root / "buckets" / "antfly" / "objects"
     objects.mkdir(parents=True)
 
-    def put_file(name, amount):
+    def put_file(name, amount, vector="[1,0]"):
         path = tmp_path / name
         pq.write_table(
             pa.Table.from_pylist(
@@ -2068,7 +2072,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                     {
                         "body": f"needle marker{amount}",
                         "amount": amount,
-                        "dense_native": "[1,0]",
+                        "dense_native": vector,
                         "sparse_native": '{"1":2}',
                     }
                 ]
@@ -2079,15 +2083,17 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             data_page_version="2.0",
         )
         payload = path.read_bytes()
-        (objects / name).write_bytes(
+        staged = tmp_path / ("upload-" + name)
+        staged.write_bytes(
             b"AFOBJ001"
             + struct.pack("<QI", len(payload), 0)
             + hashlib.sha256(payload).hexdigest().encode()
             + payload
         )
+        staged.replace(objects / name)
 
-    put_file("part.parquet", 1)
-    server = StandaloneAntflyServer(binary, "127.0.0.1", 0)
+    put_file("part.parquet", 1, "[1,1]")
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, metrics=True)
     failed = True
     try:
 
@@ -2099,6 +2105,20 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                 auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
                 timeout=60,
             )
+            if response.status_code == 503 and server.health_url:
+                # Preserve the failing response. Report the storage reason
+                # before shutdown discards the process-local counters.
+                try:
+                    import time
+
+                    # The health server refreshes its cache every five seconds.
+                    time.sleep(5.1)
+                    metrics = requests.get(server.health_url + "/metrics", timeout=3)
+                    for line in metrics.text.splitlines():
+                        if line.startswith("antfly_lake_query_unavailable_"):
+                            print(line)
+                except requests.RequestException:
+                    pass
             assert response.ok, response.text + "\n" + server.debug_logs()
             value = response.json() if response.content else None
             return (
@@ -2215,7 +2235,63 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             "limit": 20,
         }
 
+        def hybrid_page(limit, token=None):
+            # Score native text and vector lists against one publication.
+            # A one-row page still needs both rows in the reduction.
+            request = dict(
+                dense_request,
+                full_text_search=text_request["full_text_search"],
+                full_text_index="body_text",
+                fields=["body", "amount"],
+                limit=limit,
+                aggregations={"total": {"type": "sum", "field": "amount"}},
+            )
+            if token is not None:
+                request["remote_snapshot"] = token
+            result = call("POST", "/tables/incremental/query", request)
+            assert result["status"] == 200, result
+            hits = result["hits"]["hits"]
+            amounts = []
+            for hit in hits:
+                row = hit["_source"]
+                assert row["body"] == f"needle marker{row['amount']}", result
+                amounts.append(row["amount"])
+            ranking = {
+                hit["_id"]: (hit["_source"]["amount"], hit["_score"]) for hit in hits
+            }
+            assert len(ranking) == len(hits), result
+            return (
+                result["remote_snapshot"],
+                sorted(amounts),
+                result["aggregations"]["total"]["value"],
+                ranking,
+            )
+
+        def hybrid_observation(limit, token=None):
+            return hybrid_page(limit, token)[:3]
+
+        def check_cold_hybrid(*pages):
+            # The input files remain immutable. Reopen a historical cut first
+            # so the live publication cannot populate the replacement cache.
+            server.restart()
+            for page in pages:
+                reopened = hybrid_page(20, page[0])
+                assert reopened[:3] == page[:3]
+                assert reopened[3].keys() == page[3].keys()
+                for key, (amount, score) in page[3].items():
+                    actual_amount, actual_score = reopened[3][key]
+                    assert actual_amount == amount
+                    assert actual_score == pytest.approx(score, abs=1e-6)
+            # Reusing a retained cut must not change the next ordinary read.
+            assert hybrid_observation(20)[1:] == pages[-1][1:3]
+
+        def hybrid(expected):
+            snapshot, amounts, total = hybrid_observation(1)
+            assert snapshot and len(amounts) == 1 and amounts[0] in expected
+            assert total == sum(expected)
+
         def verify(expected):
+            hybrid(expected)
             results = [
                 call("POST", "/tables/incremental/query", request)
                 for request in (text_request, dense_request, sparse_request)
@@ -2432,8 +2508,75 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             for file in root_document.get("file_states", []):
                 retained.update(ref["artifact_id"] for ref in file["docs"])
         assert len(retained) >= 2
-        put_file("part2.parquet", 2)
-        rebuild(1)
+        # Keep the old object available as a second file enters the
+        # manifest. Each statement must return one complete generation,
+        # including the matching publication token, rows and sum.
+        from concurrent.futures import ThreadPoolExecutor
+
+        initial_page = hybrid_page(20)
+        before = initial_page[:3]
+        assert before[1:] == ([1], 1)
+        # The new key sorts before the indexed file. A matching count or
+        # position is not evidence that the old object still exists.
+        put_file("a-part2.parquet", 2, "[0,2]")
+        # No declaration mutation or retry on query errors. The first
+        # read should wake publication while the previous cut is usable.
+        # Tokens carry independent lease expirations. Prove their meaning
+        # by reopening them, without assuming equal token bytes per cut.
+        observed = []
+        deadline = time.monotonic() + 90
+        while True:
+            page = hybrid_observation(20)
+            assert page[0] and page[1:] in (([1], 1), ([1, 2], 3)), page
+            if len(observed) < 8:
+                observed.append(page)
+            if page[1:] == ([1, 2], 3):
+                after = page
+                break
+            assert time.monotonic() < deadline, server.debug_logs()
+            # Probe admission while publication is changing, then ease off
+            # for slow builds. Query failures are never retried.
+            time.sleep(0.001 if len(observed) < 8 else 0.05)
+        assert before[0] != after[0]
+        for page in [before, *observed, after]:
+            assert hybrid_observation(20, page[0]) == page
+        if append_pressure:
+            # A file becomes visible atomically. Every possible publication
+            # therefore contains a prefix, even if replay coalesces writes.
+            from threading import Barrier
+
+            barrier = Barrier(3, timeout=15)
+
+            def reader():
+                barrier.wait()
+                samples = 0
+                while True:
+                    token, rows, total = hybrid_observation(20)
+                    assert token and 2 <= len(rows) <= 18
+                    assert rows == list(range(1, len(rows) + 1)), rows
+                    assert total == sum(rows), (rows, total)
+                    samples += 1
+                    if len(rows) == 18:
+                        return samples
+                    assert time.monotonic() < deadline, server.debug_logs()
+
+            deadline = time.monotonic() + 90
+            with ThreadPoolExecutor(max_workers=2) as readers:
+                tasks = [readers.submit(reader) for _ in range(2)]
+                barrier.wait()
+                for n in range(3, 19):
+                    put_file(f"append-{n:02}.parquet", n)
+                    time.sleep(0.05)
+                samples = [task.result(timeout=95) for task in tasks]
+            assert min(samples) > 1, samples
+            assert hybrid_observation(20, before[0]) == before
+            assert hybrid_observation(20, after[0]) == after
+            current_page = hybrid_page(20)
+            assert current_page[1:3] == (list(range(1, 19)), 171)
+            check_cold_hybrid(initial_page, hybrid_page(20, after[0]), current_page)
+            print("concurrent Lake hybrid reads", samples)
+            failed = False
+            return
         appended = verify([1, 2])
         assert appended[0]["remote_snapshot"] != initial[0]["remote_snapshot"]
         reused = set()
@@ -2455,17 +2598,113 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         assert len(retained & reused) >= 2, (
             "Unchanged text and dense/sparse document-list artifacts were rebuilt"
         )
-        put_file("part2.parquet", 3)
-        rebuild(2)
+        # Replace the immutable index generation while queries are active.
+        # Keep input files available here so a stale external object cannot
+        # be mistaken for a serving failure. Change the corpus separately.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            replacement = executor.submit(rebuild, 20)
+            for _ in range(4):
+                hybrid([1, 2])
+            replacement.result(timeout=100)
+
+        def assert_unavailable():
+            response = requests.post(
+                server.api_url + "/tables/incremental/query",
+                json=dict(
+                    dense_request,
+                    full_text_search=text_request["full_text_search"],
+                    full_text_index="body_text",
+                ),
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=60,
+            )
+            assert response.status_code == 503, response.text
+            assert "hits" not in response.json()
+
+        # Before replacement only the dense winner (2) contributes. After
+        # replacement the dense winner (1) and the new text match (3)
+        # contribute even though the fused page returns just one of them.
+        def replacement_page(token=None, *, allow_gap=False):
+            query = dict(
+                dense_request,
+                embeddings={"dense_native": [0, 2]},
+                full_text_search={"match": "marker3", "field": "body"},
+                full_text_index="body_text",
+                limit=1,
+                fields=["body", "amount"],
+                aggregations={"total": {"type": "sum", "field": "amount"}},
+            )
+            if token is not None:
+                query["remote_snapshot"] = token
+            response = requests.post(
+                server.api_url + "/tables/incremental/query",
+                json=query,
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=60,
+            )
+            payload = response.json()
+            if allow_gap and response.status_code == 503:
+                # The external object can disappear before publication.
+                assert "hits" not in payload and "responses" not in payload, payload
+                return None
+            assert response.status_code == 200, payload
+            result = payload["responses"][0] if "responses" in payload else payload
+            assert result["status"] == 200 and result["remote_snapshot"], result
+            (hit,) = result["hits"]["hits"]
+            amount = hit["_source"]["amount"]
+            assert hit["_source"]["body"] == f"needle marker{amount}", result
+            total = result["aggregations"]["total"]["value"]
+            assert (amount, total) in {(2, 2), (1, 4), (3, 4)}, result
+            return result["remote_snapshot"], hit["_id"], amount, total
+
+        old_page = replacement_page()
+        assert old_page[2:] == (2, 2)
+        # Growth cannot mask a same-size replacement or a missing object.
+        put_file("a-part2.parquet", 3, "[2,0]")
+        put_file("extra.parquet", 4)
+        assert_unavailable()
+        (objects / "extra.parquet").unlink()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            replacement = executor.submit(rebuild, 2)
+            deadline = time.monotonic() + 100
+            observed_new = None
+            while True:
+                # Only the invalidated manifest can lack a readable object.
+                # Once a new cut serves, rebuilding must neither regress to
+                # the invalid cut nor interrupt the replacement reader.
+                page = replacement_page(allow_gap=observed_new is None)
+                if page is not None:
+                    assert page[3] == 4 and page[0] != old_page[0], page
+                    observed_new = page
+                if replacement.done():
+                    replacement.result()
+                    break
+                assert time.monotonic() < deadline, server.debug_logs()
+                time.sleep(0.05)
+        new_page = replacement_page()
+        assert new_page[3] == 4 and new_page[0] != old_page[0], new_page
+        # Once published, a valid retained fusion must survive losing the
+        # coordinator. No stale-object 503 allowance applies to this phase.
+        server.restart()
+        assert replacement_page(new_page[0]) == new_page
+        assert replacement_page()[3] == 4
+        for page in (observed_new, new_page):
+            if page is not None:
+                assert replacement_page(page[0]) == page
         verify([1, 3])
         (objects / "part.parquet").unlink()
+        put_file("extra.parquet", 4)
+        put_file("other.parquet", 5)
+        assert_unavailable()
+        (objects / "extra.parquet").unlink()
+        (objects / "other.parquet").unlink()
         rebuild(3)
         verify([3])
-        put_file("part.parquet", 1)
+        put_file("part.parquet", 1, "[1,1]")
         rebuild(4)
         verify([1, 3])
         # A previously cached selected first file becomes the full corpus.
-        (objects / "part2.parquet").unlink()
+        (objects / "a-part2.parquet").unlink()
         rebuild(5)
         before_restart = verify([1])
         server.restart()
@@ -7215,6 +7454,7 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
 
 
 def _protected_lake_cluster(binary, backend, config, cache_configs):
+    from encryption_qualification import VoterAdapter
     from test_backup_restore import ThreeByThreeBackupCluster, wait_until
 
     class LakeCluster(ThreeByThreeBackupCluster):
@@ -7263,12 +7503,8 @@ def _protected_lake_cluster(binary, backend, config, cache_configs):
 
     return LakeCluster(
         binary,
-        backend=backend,
         data_health=bool(cache_configs),
-        protect_primary=True,
-        protect_raft_transfer=backend == "raft",
-        protect_raft_wal=backend == "raft",
-        protect_quepaxa_replica=backend == "quepaxa",
+        **VoterAdapter(backend).protected_options(),
     )
 
 
@@ -7298,13 +7534,18 @@ def _protected_lake_cluster(binary, backend, config, cache_configs):
             "released-upgrade",
             marks=pytest.mark.skipif(
                 not os.environ.get("ANTFLY_RELEASED_LAKE_BIN"),
-                reason="set ANTFLY_RELEASED_LAKE_BIN to a released plaintext lake CLI",
+                reason="set ANTFLY_RELEASED_LAKE_BIN and ANTFLY_RELEASED_LAKE_SHA256",
             ),
         ),
     ],
 )
-def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
-    _exercise_lake_recovery(tmp_path, mode)
+def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode, request):
+    writer = (
+        request.getfixturevalue("pinned_lake_plaintext_writer")
+        if mode == "released-upgrade"
+        else None
+    )
+    _exercise_lake_recovery(tmp_path, mode, released_writer=writer)
 
 
 @pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
@@ -7375,7 +7616,9 @@ def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode, mode):
             assert log.count("POST SecP384r1MLKEM1024") == len(calls)
 
 
-def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
+def _exercise_lake_recovery(
+    tmp_path, mode, kms=None, *, cache_kms=None, released_writer=None
+):
     from retained_root import check_retained_root
 
     plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
@@ -7472,8 +7715,8 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
         config.write_text(json.dumps({"storage": {"engine": "local", "local": {}}}))
     writer = binary
     if mode == "released-upgrade":
-        writer = resolve_binary_path(os.environ["ANTFLY_RELEASED_LAKE_BIN"])
-        assert not os.path.samefile(writer, binary)
+        assert released_writer is not None
+        writer = released_writer
     server = (
         _protected_lake_cluster(binary, backend, config, cache_configs)
         if clustered
@@ -7526,7 +7769,7 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
                 status = call("GET", "/tables/events/indexes/labels")["status"]
                 state = status.get("readiness_state")
                 if server.binary != binary:
-                    # v0.3.10 exposed readiness as a nested object.
+                    # The v0.3.12 writer exposes readiness as a nested object.
                     state = status.get("readiness", {}).get("state", state)
                 if state == "ready" and (status.get("published_revision") or 0) > after:
                     break
@@ -8096,31 +8339,33 @@ def test_released_workflow_directory_enrollment(
         url = server.api_url + "/tables/" + name
         response = requests.post(url, json={"num_shards": 1}, timeout=30)
         response.raise_for_status()
+        jobs = url + "/repair/jobs"
         job = requests.post(
-            url + "/repair/jobs", json={"target": "index", "advance": False}, timeout=30
+            jobs, json={"target": "index", "advance": False}, timeout=30
         )
         assert job.ok, job.text
-        assert job.json()["job_id"]
+        legacy_id = job.json()["job_id"]
+        assert legacy_id > 0
+        legacy_url = f"{jobs}/{legacy_id}"
         server.pause()
         root = server.replica_root / "api-repair-jobs"
         marker = root / "directory.key"
         assert root.is_dir() and not marker.exists()
 
-        def contains_job():
-            return any(
-                name.encode() in path.read_bytes()
-                for path in root.rglob("*")
-                if path.is_file()
-            )
+        def contains_job(*markers):
+            for path in root.rglob("*"):
+                if path.is_file():
+                    data = path.read_bytes()
+                    if any(value.encode() in data for value in markers):
+                        return True
+            return False
 
         # A compressed LSM record need not contain the literal table name.
         # Confirm durability by asking the released service after a cold restart.
         server.resume()
-        restored = requests.get(
-            url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
-        )
+        restored = requests.get(legacy_url, timeout=30)
         assert restored.ok, restored.text
-        assert restored.json()["job_id"] == job.json()["job_id"]
+        assert restored.json()["job_id"] == legacy_id
         assert name in restored.text
         server.pause()
         old, new = tmp_path / "old.json", tmp_path / "new.json"
@@ -8161,7 +8406,7 @@ def test_released_workflow_directory_enrollment(
         encrypt = ("encrypt-workflow-store", root, session, "repair")
         evidence = storage(*encrypt, old)
         assert inventory["stores"]["api-repair-jobs"] == evidence
-        assert not contains_job()
+        assert not contains_job(name)
         assert storage(*encrypt, old) == evidence
         verify = ("verify-directory-key", marker, session)
         assert storage(*verify, old, "--workflow", "repair") == evidence
@@ -8267,15 +8512,47 @@ def test_released_workflow_directory_enrollment(
         if restart:
             monkeypatch.setenv("ANTFLY_STANDALONE_WORKFLOW_KEYRING", str(new))
             server.binary = binary
+            cursor = "encrypted_" + os.urandom(24).hex()
+            bound = None
             for _ in range(2):
                 server.resume()
+                # v0.3.12 persisted only the table name. An upgraded catalog
+                # must never grant ownership of that job by name alone.
+                for method, suffix in (
+                    ("GET", ""),
+                    ("POST", "/advance"),
+                    ("POST", "/cancel"),
+                ):
+                    denied = requests.request(
+                        method, legacy_url + suffix, allow_redirects=False, timeout=30
+                    )
+                    assert denied.status_code == 404
+                    assert denied.content == b"not found"
+
+                # The encrypted store must retain the standalone allocator.
+                # Issue one bound job and read it back across a cold restart.
+                if bound is None:
+                    queued = requests.post(
+                        jobs,
+                        json={"target": "index", "advance": False, "cursor": cursor},
+                        allow_redirects=False,
+                        timeout=30,
+                    )
+                    assert queued.status_code == 202
+                    bound = queued.json()
+                    assert bound["job_id"] == legacy_id + 1
+                    assert bound["table_name"] == name
+                    assert bound["phase"] == "queued"
+                    assert bound["target"] == "index"
+                    assert bound["cursor"] == cursor
+                    assert "owner_table_id" not in bound
                 response = requests.get(
-                    url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
+                    f"{jobs}/{bound['job_id']}", allow_redirects=False, timeout=30
                 )
-                assert response.ok, response.text
-                assert response.json()["job_id"] == job.json()["job_id"]
-                assert name in response.text
+                assert response.status_code == 200
+                assert response.json() == bound
                 server.pause()
+                assert not contains_job(name, cursor)
                 assert storage(*enroll, new)["stores"] == replacement["stores"]
     finally:
         server.stop()

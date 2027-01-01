@@ -76,11 +76,116 @@ const Kind = enum(u8) {
     split_deltas = 4,
     byte_range = 5,
     batch_admission = 6,
+    statement_predecessor = 7,
+    native_return = 8,
+};
+
+/// Only protected transfer bytes cross the storage boundary. The owner
+/// retains the local primary and transfer providers.
+pub const NativeReturn = struct {
+    term: u64,
+    bytes: []const u8,
+    manifest: []const u8,
+
+    pub fn encode(self: NativeReturn, alloc: std.mem.Allocator) ![]u8 {
+        var writer = try Writer.init(alloc, .native_return);
+        errdefer writer.deinit();
+        try writer.int(u64, self.term);
+        try writer.bytes(self.manifest);
+        try writer.bytes(self.bytes);
+        return writer.finish();
+    }
+
+    pub fn decode(input: []const u8) !NativeReturn {
+        var reader = try Reader.init(input, .native_return);
+        const term = try reader.int(u64);
+        const manifest = try reader.borrowedBytes();
+        const bytes = try reader.borrowedBytes();
+        try reader.finish();
+        if (term == 0 or manifest.len == 0 or bytes.len == 0) return error.InvalidProjectionWire;
+        return .{ .term = term, .manifest = manifest, .bytes = bytes };
+    }
+};
+
+/// The receiver chooses the wire shape from its own transfer policy.
+/// A protected return always carries both independently approved digests.
+pub const ReturnVerification = struct {
+    plan: [32]u8,
+    expected_receipts: ?[32]u8,
+
+    pub const max_len = 64;
+
+    pub fn encodedLen(protected: bool) usize {
+        return if (protected) max_len else 32;
+    }
+
+    pub fn encode(self: ReturnVerification, protected: bool, buffer: *[max_len]u8) ![]const u8 {
+        if (protected != (self.expected_receipts != null)) return error.UnsupportedRaftReturnHost;
+        buffer[0..32].* = self.plan;
+        if (self.expected_receipts) |digest| buffer[32..64].* = digest;
+        return buffer[0..encodedLen(protected)];
+    }
+
+    pub fn decode(bytes: []const u8, protected: bool) !ReturnVerification {
+        if (bytes.len != encodedLen(protected)) return error.InvalidProjectionWire;
+        return .{
+            .plan = bytes[0..32].*,
+            .expected_receipts = if (protected) bytes[32..64].* else null,
+        };
+    }
+};
+
+/// Recovery only. Recheck the active route digest before using this
+/// result. Never use a raw projection alone as evidence of native apply.
+pub const StatementPredecessor = struct {
+    current_route: [32]u8,
+    frozen_term: u64,
+    frozen_index: u64,
+    raw_term: u64,
+    raw_index: u64,
+    plan: [32]u8,
+    bounds: [32]u8,
+    copy: [32]u8,
+
+    pub fn encode(self: @This(), alloc: std.mem.Allocator) ![]u8 {
+        var writer = try Writer.init(alloc, .statement_predecessor);
+        errdefer writer.deinit();
+        try writer.int(u64, self.frozen_term);
+        try writer.int(u64, self.frozen_index);
+        try writer.int(u64, self.raw_term);
+        try writer.int(u64, self.raw_index);
+        inline for (.{ self.current_route, self.plan, self.bounds, self.copy }) |bytes|
+            try writer.bytes_list.appendSlice(alloc, &bytes);
+        return writer.finish();
+    }
+
+    pub fn decode(encoded: []const u8) !@This() {
+        var reader = try Reader.init(encoded, .statement_predecessor);
+        const term = try reader.int(u64);
+        const index = try reader.int(u64);
+        const raw_term = try reader.int(u64);
+        const raw_index = try reader.int(u64);
+        if (term == 0 or index == 0 or raw_term < term or raw_index <= index or reader.encoded.len - reader.position != 128)
+            return error.InvalidProjectionWire;
+        const bytes = reader.encoded[reader.position..];
+        return .{
+            .current_route = bytes[0..32].*,
+            .frozen_term = term,
+            .frozen_index = index,
+            .raw_term = raw_term,
+            .raw_index = raw_index,
+            .plan = bytes[32..64].*,
+            .bounds = bytes[64..96].*,
+            .copy = bytes[96..128].*,
+        };
+    }
 };
 
 pub const ReturnReceiptMatch = union(enum) {
     encoded: u256,
     logical: [32]u8,
+    /// Read the durable identity and outcome together for mutation admission.
+    history,
 };
 
 /// One immutable imported receipt. Keep request conflicts distinct from a
@@ -105,6 +210,10 @@ pub const ReturnLookup = struct {
                 result[48] = 1;
                 result[49..81].* = digest;
             },
+            .history => {
+                result[48] = 2;
+                @memset(result[49..81], 0);
+            },
         }
         return result;
     }
@@ -117,6 +226,7 @@ pub const ReturnLookup = struct {
             .match = switch (bytes[48]) {
                 0 => .{ .encoded = std.mem.readInt(u256, bytes[49..81], .big) },
                 1 => .{ .logical = bytes[49..81].* },
+                2 => if (std.mem.allEqual(u8, bytes[49..81], 0)) .history else return error.InvalidProjectionWire,
                 else => return error.InvalidProjectionWire,
             },
         };
@@ -161,8 +271,10 @@ pub const ReturnStatus = enum(u8) {
 pub const ReturnReceipt = struct {
     index: u64,
     outcome: [4]u8,
+    fingerprint: ?[32]u8 = null,
 
     pub const encoded_len = 13;
+    pub const history_len = encoded_len + 1 + 32;
 
     pub fn encode(self: ReturnReceipt) [encoded_len]u8 {
         var result: [encoded_len]u8 = undefined;
@@ -182,6 +294,29 @@ pub const ReturnReceipt = struct {
         const index = std.mem.readInt(u64, bytes[1..9], .little);
         if (index == 0) return error.InvalidProjectionWire;
         return .{ .index = index, .outcome = bytes[9..13].* };
+    }
+
+    /// Only a history request exchanges the original fingerprint. A raw
+    /// receipt without a fingerprint still occupies its request ID.
+    pub fn encodeHistory(self: ReturnReceipt) [history_len]u8 {
+        var result: [history_len]u8 = undefined;
+        result[0..encoded_len].* = self.encode();
+        result[encoded_len] = @intFromBool(self.fingerprint != null);
+        result[encoded_len + 1 ..].* = self.fingerprint orelse @splat(0);
+        return result;
+    }
+
+    pub fn decodeHistory(bytes: []const u8) !?ReturnReceipt {
+        if (bytes.len <= 1) return decode(bytes);
+        if (bytes.len != history_len) return error.InvalidProjectionWire;
+        var receipt = (try decode(bytes[0..encoded_len])) orelse return error.InvalidProjectionWire;
+        const digest = bytes[encoded_len + 1 ..][0..32].*;
+        receipt.fingerprint = switch (bytes[encoded_len]) {
+            0 => if (std.mem.allEqual(u8, &digest, 0)) null else return error.InvalidProjectionWire,
+            1 => digest,
+            else => return error.InvalidProjectionWire,
+        };
+        return receipt;
     }
 };
 
@@ -629,17 +764,69 @@ const Reader = struct {
         return @intCast(try self.int(u32));
     }
 
-    fn bytesAlloc(self: *Reader, alloc: std.mem.Allocator) ![]u8 {
+    fn borrowedBytes(self: *Reader) ![]const u8 {
         const len = try self.count();
         if (len > self.encoded.len - self.position) return error.InvalidProjectionWire;
-        const result = try alloc.dupe(u8, self.encoded[self.position..][0..len]);
-        self.position += len;
-        return result;
+        defer self.position += len;
+        return self.encoded[self.position..][0..len];
+    }
+
+    fn bytesAlloc(self: *Reader, alloc: std.mem.Allocator) ![]u8 {
+        return alloc.dupe(u8, try self.borrowedBytes());
     }
 };
 
 fn freeBytes(alloc: std.mem.Allocator, value: []u8) void {
     if (value.len > 0) alloc.free(value);
+}
+
+test "projection wire requires exactly the approved return commitments for the configured host" {
+    const t = std.testing;
+    const clear: ReturnVerification = .{ .plan = @splat(3), .expected_receipts = null };
+    const managed: ReturnVerification = .{ .plan = clear.plan, .expected_receipts = @as([32]u8, @splat(5)) };
+    var buffer: [ReturnVerification.max_len]u8 = undefined;
+    try t.expectError(error.UnsupportedRaftReturnHost, clear.encode(true, &buffer));
+    try t.expectError(error.UnsupportedRaftReturnHost, managed.encode(false, &buffer));
+    const short = try clear.encode(false, &buffer);
+    try t.expectEqualDeep(clear, try ReturnVerification.decode(short, false));
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(short, true));
+    const full = try managed.encode(true, &buffer);
+    try t.expectEqualSlices(u8, &clear.plan, full[0..32]);
+    try t.expectEqualSlices(u8, &managed.expected_receipts.?, full[32..64]);
+    try t.expectEqualDeep(managed, try ReturnVerification.decode(full, true));
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(full, false));
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(full[0..63], true));
+    const trailing = buffer ++ [_]u8{0};
+    try t.expectError(error.InvalidProjectionWire, ReturnVerification.decode(&trailing, true));
+}
+
+test "return history carries the original identity and result without changing exact match responses" {
+    const lookup: ReturnLookup = .{ .plan = @splat(42), .request = 17, .match = .history };
+    var encoded = lookup.encode();
+    try std.testing.expectEqualDeep(lookup, try ReturnLookup.decode(&encoded));
+    encoded[49] = 1;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnLookup.decode(&encoded));
+    encoded[48] = 3;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnLookup.decode(&encoded));
+
+    const receipt: ReturnReceipt = .{ .index = 7, .outcome = .{ 4, 3, 2, 1 }, .fingerprint = @as([32]u8, @splat(9)) };
+    const history = receipt.encodeHistory();
+    try std.testing.expectEqualDeep(receipt, (try ReturnReceipt.decodeHistory(&history)).?);
+    var raw = receipt;
+    raw.fingerprint = null;
+    try std.testing.expectEqualDeep(raw, (try ReturnReceipt.decodeHistory(&raw.encodeHistory())).?);
+    try std.testing.expectEqualDeep(raw, (try ReturnReceipt.decode(&receipt.encode())).?);
+    try std.testing.expect((try ReturnReceipt.decodeHistory("")) == null);
+    try std.testing.expectError(error.ConflictingHandoff, ReturnReceipt.decodeHistory(&.{@backingInt(ReturnStatus.conflicting_handoff)}));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&receipt.encode()));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decode(&history));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(history[0 .. history.len - 1]));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&(history ++ [_]u8{0})));
+    var malformed = history;
+    malformed[ReturnReceipt.encoded_len] = 0;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&malformed));
+    malformed[ReturnReceipt.encoded_len] = 2;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&malformed));
 }
 
 test "projection wire round trips bounded pages and deltas" {
@@ -724,6 +911,23 @@ test "projection wire round trips split control and handoff" {
 
 test "projection wire rejects truncation and trailing bytes" {
     const alloc = std.testing.allocator;
+    const prior: StatementPredecessor = .{
+        .current_route = @splat(1),
+        .frozen_term = 3,
+        .frozen_index = 4,
+        .raw_term = 4,
+        .raw_index = 6,
+        .plan = @splat(2),
+        .bounds = @splat(3),
+        .copy = @splat(4),
+    };
+    const cut = try prior.encode(alloc);
+    defer alloc.free(cut);
+    try std.testing.expectEqualDeep(prior, try StatementPredecessor.decode(cut));
+    for (0..cut.len) |size| try std.testing.expectError(error.InvalidProjectionWire, StatementPredecessor.decode(cut[0..size]));
+    const longer = try std.mem.concat(alloc, u8, &.{ cut, "x" });
+    defer alloc.free(longer);
+    try std.testing.expectError(error.InvalidProjectionWire, StatementPredecessor.decode(longer));
     const encoded = try encodeRangeAlloc(alloc, .{ .start = "a", .end = "z" });
     defer alloc.free(encoded);
     try std.testing.expectError(error.InvalidProjectionWire, decodeRangeAlloc(alloc, encoded[0 .. encoded.len - 1]));

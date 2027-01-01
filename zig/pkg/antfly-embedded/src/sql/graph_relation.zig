@@ -15,6 +15,7 @@
 
 //! SQL/PGQ relation types and rows over the shared graph IR and visibility cut.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
@@ -397,7 +398,7 @@ pub const Cursor = struct {
         const owned = arena.allocator();
         // Observer negotiation happens after open returns. Retain its AST and
         // scalar type environment in the cursor, independently of caller arenas.
-        const scalar_query = try std.json.parseFromSliceLeaky(cypher.ast.Query, owned, try std.json.Stringify.valueAlloc(owned, binding.definition.query, .{}), .{});
+        const scalar_query = try record_reader.parseFromSliceLeaky(cypher.ast.Query, owned, try std.json.Stringify.valueAlloc(owned, binding.definition.query, .{}), .{});
         const scalar_graph = try binding.graph.clone(owned);
         const scalar_dependencies = try owned.alloc(catalog.Table, binding.dependencies.len);
         for (binding.dependencies, scalar_dependencies) |table, *copy| {
@@ -489,7 +490,7 @@ pub const Cursor = struct {
                 else => {},
             }
         }
-        var scalar_admission = if (compiled.query.clauses[0].operation.match.predicate) |predicate| try std.json.parseFromSliceLeaky(*const cypher.ast.Expr, owned, try std.json.Stringify.valueAlloc(owned, predicate, .{}), .{}) else null;
+        var scalar_admission = if (compiled.query.clauses[0].operation.match.predicate) |predicate| try record_reader.parseFromSliceLeaky(*const cypher.ast.Expr, owned, try std.json.Stringify.valueAlloc(owned, predicate, .{}), .{}) else null;
         var scalar_admission_valid = request.graph_conditions.len == 0 and request.graph_predicates.len == 0;
         const original = scalar_binding.definition.query.clauses[1].operation.project.value;
         for (request.conditions) |condition| {

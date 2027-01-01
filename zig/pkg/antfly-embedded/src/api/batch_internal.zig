@@ -14,11 +14,12 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const DomainHandoff = @import("../schema/domain_handoff.zig");
 const ExternalDecisionOwner = @import("../storage/transactions.zig").ExternalDecisionOwner;
 
 fn parseExternalDecisionOwner(a: std.mem.Allocator, value: std.json.Value) !ExternalDecisionOwner {
-    var parsed = std.json.parseFromValue(ExternalDecisionOwner, a, value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
+    var parsed = record_reader.parseFromValue(ExternalDecisionOwner, a, value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
     defer parsed.deinit();
     parsed.value.validate() catch return error.InvalidBatchRequest;
     return parsed.value;
@@ -164,6 +165,12 @@ test "distributed txn private control wire carries only an isolated DAG source f
         .authority_namespace = @splat(7),
         .producers = &.{.{ .name = "g", .generation = 1, .table_identity = @splat(8), .edge_types = &.{"R"} }},
     };
+    // The ledger can live on a sibling, never in another table.
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(alloc, release));
+    const Source = @import("../graph/dag_authority.zig").SourceIdentity;
+    const namespace = release.dag_source_fence.?.namespace;
+    release.dag_source_fence.?.bindings.?.authority_namespace = Source.key(namespace, 7);
+    release.dag_source_fence.?.bindings.?.source_group = 8;
     const release_wire = try encodeBatchRequest(alloc, release);
     defer alloc.free(release_wire);
     var release_parsed = try parseInternalBatchRequest(alloc, release_wire);
@@ -291,6 +298,8 @@ pub const BatchFailure = struct {
 };
 
 pub const BatchResult = struct {
+    /// Stateless read-your-writes floor, even while application is pending.
+    revision_token: ?[]const u8 = null,
     status: []const u8 = "committed",
     inserted: u32,
     deleted: u32,
@@ -712,6 +721,7 @@ pub const OwnedBatchRequest = struct {
     dag_domains: ?std.json.Parsed([]const db_types.DagDomainPrepare) = null,
     transaction_completion_admission: ?[]u8 = null,
     transaction_completion_certificate: ?[]u8 = null,
+    transaction_completion_votes: ?std.json.Parsed([]const [16]u8) = null,
     transaction_source_checkpoint: ?std.json.Parsed(@import("../storage/source_checkpoint.zig").Command) = null,
     split_checkpoint_range_start: ?[]u8 = null,
     split_checkpoint_range_end: ?[]u8 = null,
@@ -721,6 +731,7 @@ pub const OwnedBatchRequest = struct {
     merge_range_start: ?[]u8 = null,
     merge_range_end: ?[]u8 = null,
     split_vectors: ?std.json.Parsed([]const db_types.SplitReplicationContext.embeddings.Row) = null,
+    split_dag: ?std.json.Parsed(db_types.SplitReplicationContext.DagBindings) = null,
     merge_artifacts: ?std.json.Parsed([]const db_types.BatchWrite) = null,
     merge_page: ?std.json.Parsed(merge_pages.Command) = null,
     merge_page_effects: ?std.json.Parsed(MergePageEffects) = null,
@@ -747,6 +758,7 @@ pub const OwnedBatchRequest = struct {
         }
         if (self.document_revision_handoff) |*value| value.deinit();
         if (self.transaction_source_checkpoint) |*checkpoint| checkpoint.deinit();
+        if (self.transaction_completion_votes) |*votes| votes.deinit();
         if (self.prepared_enrichments_json) |json| alloc.free(json);
         @import("relational_integrity_wire.zig").free(alloc, self.integrity);
         if (self.integrity_commands) |*commands| commands.deinit();
@@ -819,6 +831,7 @@ pub const OwnedBatchRequest = struct {
         if (self.merge_range_end) |value| alloc.free(value);
         if (self.prepared_domain_rows) |*value| value.deinit();
         if (self.split_vectors) |*value| value.deinit();
+        if (self.split_dag) |*value| value.deinit();
         if (self.merge_artifacts) |*value| value.deinit();
         if (self.merge_page) |*value| value.deinit();
         if (self.merge_source_catalogs) |*value| value.deinit();
@@ -899,7 +912,7 @@ pub fn requiresExactPrepareProtocol(request: db_types.BatchRequest) bool {
 pub fn parseInternalBatchRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
     if (!std.mem.startsWith(u8, body, "[\"" ++ exact_prepare_envelope ++ "\","))
         return parsePrivateBatchRequest(alloc, body, false);
-    const envelope = std.json.parseFromSlice([2][]const u8, alloc, body, .{}) catch |err|
+    const envelope = record_reader.parseFromSlice([2][]const u8, alloc, body, .{}) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
     defer envelope.deinit();
     var parsed = try parsePrivateBatchRequest(alloc, envelope.value[1], false);
@@ -1040,24 +1053,24 @@ pub fn parseInternalBatchValue(alloc: std.mem.Allocator, value: std.json.Value) 
         errdefer out.deinit(alloc);
         const transaction = out.req.transaction orelse return error.InvalidBatchRequest;
         if (transaction != .prepare or transaction.prepare.document_revision_handoff != null) return error.InvalidBatchRequest;
-        out.document_revision_handoff = try std.json.parseFromValue(@import("../storage/document_revision_reservation.zig").Handoff, alloc, body.object.get("handoff") orelse return error.InvalidBatchRequest, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        out.document_revision_handoff = try record_reader.parseFromValue(@import("../storage/document_revision_reservation.zig").Handoff, alloc, body.object.get("handoff") orelse return error.InvalidBatchRequest, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         out.req.transaction.?.prepare.document_revision_handoff = out.document_revision_handoff.?.value;
         try validateDocumentRevisionHandoff(out.req);
         return out;
     }
 
     if (isReplicationSourceAck(value)) {
-        const parsed = try std.json.parseFromValue(ReplicationSourceAck, alloc, value.array.items[1], .{ .allocate = .alloc_always });
+        const parsed = try record_reader.parseFromValue(ReplicationSourceAck, alloc, value.array.items[1], .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         return .{ .replication_source_ack = parsed, .req = try parsed.value.batch() };
     }
     if (isReplicationSourceResolution(value)) {
-        const parsed = try std.json.parseFromValue(ReplicationSourceResolution, alloc, value.array.items[1], .{});
+        const parsed = try record_reader.parseFromValue(ReplicationSourceResolution, alloc, value.array.items[1], .{});
         defer parsed.deinit();
         return .{ .req = try parsed.value.batch() };
     }
     if (isReplicationSourcePrepare(value)) {
-        const owned = try std.json.parseFromValue(ReplicationSourceIntent, alloc, value.array.items[1], .{ .allocate = .alloc_always });
+        const owned = try record_reader.parseFromValue(ReplicationSourceIntent, alloc, value.array.items[1], .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         const body = owned.value;
         if (body.intent.replication_source_permit != null) return error.InvalidBatchRequest;
@@ -1067,7 +1080,7 @@ pub fn parseInternalBatchValue(alloc: std.mem.Allocator, value: std.json.Value) 
         return .{ .replication_source_intent = owned, .req = request };
     }
     if (isPublicationPrepare(value)) {
-        var owned = try std.json.parseFromValue(PublicationIntent, alloc, value.array.items[1], .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromValue(PublicationIntent, alloc, value.array.items[1], .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         const body = owned.value;
         const request = body.intent.asBatch(body.txn_id, body.topology_epoch);
@@ -1077,7 +1090,7 @@ pub fn parseInternalBatchValue(alloc: std.mem.Allocator, value: std.json.Value) 
     if (isPublicationCollection(value)) {
         const publisher = @import("../system_catalog/logical_replication_publisher.zig");
         var out: OwnedBatchRequest = .{};
-        out.logical_publication_gc = try std.json.parseFromValue(publisher.GcPermission, alloc, value.array.items[1], .{ .allocate = .alloc_always });
+        out.logical_publication_gc = try record_reader.parseFromValue(publisher.GcPermission, alloc, value.array.items[1], .{ .allocate = .alloc_always });
         errdefer out.deinit(alloc);
         out.req.logical_publication_gc = out.logical_publication_gc.?.value;
         try publisher.validateCollectionBatch(out.req);
@@ -1086,7 +1099,7 @@ pub fn parseInternalBatchValue(alloc: std.mem.Allocator, value: std.json.Value) 
     if (isPublicationControl(value)) {
         const capture = @import("../system_catalog/logical_replication_capture.zig");
         var out: OwnedBatchRequest = .{};
-        out.logical_publication_control = try std.json.parseFromValue(capture.Control, alloc, value.array.items[1], .{ .allocate = .alloc_always });
+        out.logical_publication_control = try record_reader.parseFromValue(capture.Control, alloc, value.array.items[1], .{ .allocate = .alloc_always });
         errdefer out.deinit(alloc);
         out.req.logical_publication_control = out.logical_publication_control.?.value;
         try capture.validateControlBatch(out.req);
@@ -1153,7 +1166,7 @@ noinline fn parseTriggerPreparation(alloc: std.mem.Allocator, root: std.json.Obj
     // Structural decoding owns all strings independently of the temporary
     // request DOM. Semantic/canonical validation follows the common codec.
     if (bytes.len > @import("../sql/trigger_handoff.zig").max_bytes) return error.InvalidBatchRequest;
-    out.trigger_receipts = try std.json.parseFromSlice([]const @import("../sql/trigger_handoff.zig").Receipt, alloc, bytes, .{ .allocate = .alloc_always });
+    out.trigger_receipts = try record_reader.parseFromSlice([]const @import("../sql/trigger_handoff.zig").Receipt, alloc, bytes, .{ .allocate = .alloc_always });
     const canonical = try @import("../sql/trigger_handoff.zig").encodeReceipts(alloc, out.trigger_receipts.?.value);
     defer alloc.free(canonical);
     if (out.trigger_receipts.?.value.len == 0) return error.InvalidBatchRequest;
@@ -1174,7 +1187,7 @@ noinline fn parseTriggerPreparation(alloc: std.mem.Allocator, root: std.json.Obj
     if (instant == 0) return error.InvalidBatchRequest;
     out.req.trigger_preparation_admitted_at_seconds = std.math.cast(i64, instant) orelse return error.InvalidBatchRequest;
     if (root.get("_graph_preparation")) |proof| {
-        out.graph_preparation = try std.json.parseFromValue(@import("../storage/db/prepared_graph_effects.zig").Admission, alloc, proof, .{ .allocate = .alloc_always });
+        out.graph_preparation = try record_reader.parseFromValue(@import("../storage/db/prepared_graph_effects.zig").Admission, alloc, proof, .{ .allocate = .alloc_always });
         try out.graph_preparation.?.value.validate();
         out.req.graph_preparation = out.graph_preparation.?.value;
     }
@@ -1209,7 +1222,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         // Check the borrowed manifest before typed parsing duplicates it. The
         // general batch string limit is larger than this control's input budget.
         try @import("../storage/db/relational/indexes/raft_contract.zig").Command.validateBorrowed(value);
-        const parsed = std.json.parseFromValue(@import("../storage/db/relational/indexes/raft_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
+        const parsed = record_reader.parseFromValue(@import("../storage/db/relational/indexes/raft_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
             if (err == error.OutOfMemory) return err;
             return error.InvalidBatchRequest;
         };
@@ -1221,7 +1234,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (!allow_internal or root.get("_merge_page") == null) return error.InvalidBatchRequest;
         if (root.get("inserts")) |inserts| if (inserts != .object or inserts.object.count() != 0) return error.InvalidBatchRequest;
         if (root.get("deletes")) |delete_value| if (delete_value != .array or delete_value.array.items.len != 0) return error.InvalidBatchRequest;
-        out.merge_page_effects = try std.json.parseFromValue(MergePageEffects, alloc, value, .{ .allocate = .alloc_always });
+        out.merge_page_effects = try record_reader.parseFromValue(MergePageEffects, alloc, value, .{ .allocate = .alloc_always });
     } else if (root.get("_merge_page") != null) return error.InvalidBatchRequest;
 
     out.writes = writes: {
@@ -1237,7 +1250,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
     out.prepared_domain_rows = null;
     if (root.get("_prepared_domain_rows")) |value| {
         if (!allow_internal or !domain_envelope or out.merge_page_effects != null) return error.InvalidBatchRequest;
-        var wire = std.json.parseFromValue(@import("../schema/domain_handoff.zig").Wire, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
+        var wire = record_reader.parseFromValue(@import("../schema/domain_handoff.zig").Wire, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
         defer wire.deinit();
         out.prepared_domain_rows = @import("../schema/domain_handoff.zig").attach(alloc, out.writes, wire.value) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
     }
@@ -1296,35 +1309,35 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
     } else null;
     out.range_guards = if (root.get("_range_guards")) |value| guards: {
         if (!allow_internal) return error.InvalidBatchRequest;
-        break :guards @as(?std.json.Parsed([]const @import("../storage/range_protection.zig").Proof), try std.json.parseFromValue([]const @import("../storage/range_protection.zig").Proof, alloc, value, .{ .allocate = .alloc_always }));
+        break :guards @as(?std.json.Parsed([]const @import("../storage/range_protection.zig").Proof), try record_reader.parseFromValue([]const @import("../storage/range_protection.zig").Proof, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     if (out.range_guards) |guards| if (guards.value.len > @import("../storage/range_protection.zig").max_proofs) return error.InvalidBatchRequest;
     out.relational_activation = if (root.get("_relational_activation")) |value| activation: {
         if (!allow_internal) return error.InvalidBatchRequest;
-        break :activation @as(?std.json.Parsed(@import("../storage/db/relational/integrity/activation_contract.zig").Command), try std.json.parseFromValue(@import("../storage/db/relational/integrity/activation_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
+        break :activation @as(?std.json.Parsed(@import("../storage/db/relational/integrity/activation_contract.zig").Command), try record_reader.parseFromValue(@import("../storage/db/relational/integrity/activation_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     out.relational_retirement = if (root.get("_relational_retirement")) |value| retirement: {
         if (!allow_internal) return error.InvalidBatchRequest;
-        break :retirement @as(?std.json.Parsed(@import("../storage/db/relational/integrity/retirement_contract.zig").Command), try std.json.parseFromValue(@import("../storage/db/relational/integrity/retirement_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
+        break :retirement @as(?std.json.Parsed(@import("../storage/db/relational/integrity/retirement_contract.zig").Command), try record_reader.parseFromValue(@import("../storage/db/relational/integrity/retirement_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     out.relational_index_maintenance = if (root.get("_relational_index_maintenance")) |value| retirement: {
         if (!allow_internal) return error.InvalidBatchRequest;
-        break :retirement @as(?std.json.Parsed(@import("../storage/db/relational/indexes/maintenance_contract.zig").Command), try std.json.parseFromValue(@import("../storage/db/relational/indexes/maintenance_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
+        break :retirement @as(?std.json.Parsed(@import("../storage/db/relational/indexes/maintenance_contract.zig").Command), try record_reader.parseFromValue(@import("../storage/db/relational/indexes/maintenance_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     out.relational_topology = if (root.get("_relational_topology")) |value| topology: {
         if (!allow_internal) return error.InvalidBatchRequest;
-        break :topology @as(?std.json.Parsed(@import("../storage/db/relational/integrity/topology_contract.zig").Command), try std.json.parseFromValue(@import("../storage/db/relational/integrity/topology_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
+        break :topology @as(?std.json.Parsed(@import("../storage/db/relational/integrity/topology_contract.zig").Command), try record_reader.parseFromValue(@import("../storage/db/relational/integrity/topology_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     out.relational_generation_gc = if (root.get("_relational_generation_gc")) |value| gc: {
         if (!allow_internal) return error.InvalidBatchRequest;
-        var gc_page = try std.json.parseFromValue(@import("../storage/db/relational/integrity/generation_retirement.zig").GcCommand, alloc, value, .{ .allocate = .alloc_always });
+        var gc_page = try record_reader.parseFromValue(@import("../storage/db/relational/integrity/generation_retirement.zig").GcCommand, alloc, value, .{ .allocate = .alloc_always });
         errdefer gc_page.deinit();
         try gc_page.value.validate();
         break :gc gc_page;
     } else null;
     out.row_policy_publication = if (root.get("_row_policy_publication")) |value| publication: {
         if (!allow_internal) return error.InvalidBatchRequest;
-        const parsed_publication = std.json.parseFromValue(@import("../system_catalog/policies.zig").InstallRequest, alloc, value, .{ .allocate = .alloc_always }) catch |err| {
+        const parsed_publication = record_reader.parseFromValue(@import("../system_catalog/policies.zig").InstallRequest, alloc, value, .{ .allocate = .alloc_always }) catch |err| {
             if (err == error.OutOfMemory) return err;
             return error.InvalidBatchRequest;
         };
@@ -1375,7 +1388,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "restore_v3")) return error.InvalidBatchRequest;
-        break :control @as(?std.json.Parsed(@import("../storage/db/restore_staging_contract.zig").Control), try std.json.parseFromValue(@import("../storage/db/restore_staging_contract.zig").Control, alloc, value, .{ .allocate = .alloc_always }));
+        break :control @as(?std.json.Parsed(@import("../storage/db/restore_staging_contract.zig").Control), try record_reader.parseFromValue(@import("../storage/db/restore_staging_contract.zig").Control, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     out.online_source = if (root.get("_online_source")) |value| control: {
         if (!allow_internal) return error.InvalidBatchRequest;
@@ -1383,7 +1396,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "online_source_v4")) return error.InvalidBatchRequest;
-        break :control @as(?std.json.Parsed(@import("../storage/db/online_source_contract.zig").Command), try std.json.parseFromValue(@import("../storage/db/online_source_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
+        break :control @as(?std.json.Parsed(@import("../storage/db/online_source_contract.zig").Command), try record_reader.parseFromValue(@import("../storage/db/online_source_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     out.dag_source_fence = if (root.get("_dag_source_fence")) |value| control: {
         if (!allow_internal) return error.InvalidBatchRequest;
@@ -1391,7 +1404,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "dag_source_fence_v1")) return error.InvalidBatchRequest;
-        break :control @as(?std.json.Parsed(@import("../graph/dag_authority.zig").SourceFenceCommand), try std.json.parseFromValue(@import("../graph/dag_authority.zig").SourceFenceCommand, alloc, value, .{ .allocate = .alloc_always }));
+        break :control @as(?std.json.Parsed(@import("../graph/dag_authority.zig").SourceFenceCommand), try record_reader.parseFromValue(@import("../graph/dag_authority.zig").SourceFenceCommand, alloc, value, .{ .allocate = .alloc_always }));
     } else null;
     out.artifact_catalog = if (root.get("_artifact_catalog")) |value| control: {
         if (!allow_internal) return error.InvalidBatchRequest;
@@ -1399,7 +1412,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string) return error.InvalidBatchRequest;
-        var parsed_catalog = try std.json.parseFromValue(@import("../storage/db/artifact_inventory.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        var parsed_catalog = try record_reader.parseFromValue(@import("../storage/db/artifact_inventory.zig").Command, alloc, value, .{ .allocate = .alloc_always });
         errdefer parsed_catalog.deinit();
         if (std.mem.eql(u8, kind.string, "artifact_catalog_dag_v1") != (parsed_catalog.value.dag_activations != null))
             return error.InvalidBatchRequest;
@@ -1411,7 +1424,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "group_source_v1")) return error.InvalidBatchRequest;
-        const parsed_control = try std.json.parseFromValue(@import("../storage/db/group_source_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        const parsed_control = try record_reader.parseFromValue(@import("../storage/db/group_source_contract.zig").Command, alloc, value, .{ .allocate = .alloc_always });
         errdefer parsed_control.deinit();
         try parsed_control.value.validate();
         break :control @as(?std.json.Parsed(@import("../storage/db/group_source_contract.zig").Command), parsed_control);
@@ -1422,7 +1435,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "context_dependency_v1")) return error.InvalidBatchRequest;
-        const parsed_control = try std.json.parseFromValue(@import("../storage/db/enrichment/context_dependency_command.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        const parsed_control = try record_reader.parseFromValue(@import("../storage/db/enrichment/context_dependency_command.zig").Command, alloc, value, .{ .allocate = .alloc_always });
         errdefer parsed_control.deinit();
         parsed_control.value.validate() catch return error.InvalidBatchRequest;
         break :control @as(?std.json.Parsed(@import("../storage/db/enrichment/context_dependency_command.zig").Command), parsed_control);
@@ -1433,7 +1446,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "sql_lock_v1")) return error.InvalidBatchRequest;
-        const parsed_control = try std.json.parseFromValue(@import("../storage/pessimistic_lock/control.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        const parsed_control = try record_reader.parseFromValue(@import("../storage/pessimistic_lock/control.zig").Command, alloc, value, .{ .allocate = .alloc_always });
         errdefer parsed_control.deinit();
         try parsed_control.value.validate();
         break :control @as(?std.json.Parsed(@import("../storage/pessimistic_lock/control.zig").Command), parsed_control);
@@ -1444,7 +1457,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "resolver_review_v1")) return error.InvalidBatchRequest;
-        const parsed_control = try std.json.parseFromValue(@import("../storage/db/resolver_review.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        const parsed_control = try record_reader.parseFromValue(@import("../storage/db/resolver_review.zig").Command, alloc, value, .{ .allocate = .alloc_always });
         errdefer parsed_control.deinit();
         try parsed_control.value.validate();
         break :control @as(?std.json.Parsed(@import("../storage/db/resolver_review.zig").Command), parsed_control);
@@ -1455,7 +1468,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "artifact_publication_v1")) return error.InvalidBatchRequest;
-        const publication_parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        const publication_parsed = try record_reader.parseFromValue(@import("../storage/db/artifact_publication.zig").Command, alloc, value, .{ .allocate = .alloc_always });
         errdefer publication_parsed.deinit();
         try publication_parsed.value.validate(alloc);
         break :control @as(?std.json.Parsed(@import("../storage/db/artifact_publication.zig").Command), publication_parsed);
@@ -1466,7 +1479,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "artifact_publication_transport_v1")) return error.InvalidBatchRequest;
-        const transport_parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").Request, alloc, value, .{ .allocate = .alloc_always });
+        const transport_parsed = try record_reader.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").Request, alloc, value, .{ .allocate = .alloc_always });
         errdefer transport_parsed.deinit();
         try transport_parsed.value.validate();
         break :control @as(?std.json.Parsed(@import("../storage/db/artifact_publication_transport.zig").Request), transport_parsed);
@@ -1497,7 +1510,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
         const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
         if (kind != .string or !std.mem.eql(u8, kind.string, "merge_proof_adoption_v1")) return error.InvalidBatchRequest;
-        const adoption_parsed = try std.json.parseFromValue(@import("../storage/db/merge_proof_adoption.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        const adoption_parsed = try record_reader.parseFromValue(@import("../storage/db/merge_proof_adoption.zig").Command, alloc, value, .{ .allocate = .alloc_always });
         errdefer adoption_parsed.deinit();
         try adoption_parsed.value.validate();
         break :control @as(?std.json.Parsed(@import("../storage/db/merge_proof_adoption.zig").Command), adoption_parsed);
@@ -1560,7 +1573,7 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
     out.graph_endpoint_cleanup_guards = null;
     if (root.get("_graph_endpoint_cleanup_guards")) |value| {
         if (!allow_internal or value != .array or value.array.items.len > 256) return error.InvalidBatchRequest;
-        out.graph_endpoint_cleanup_guards = try std.json.parseFromValue([]const @import("../storage/graph_cleanup_contract.zig").Guard, alloc, value, .{ .allocate = .alloc_always });
+        out.graph_endpoint_cleanup_guards = try record_reader.parseFromValue([]const @import("../storage/graph_cleanup_contract.zig").Guard, alloc, value, .{ .allocate = .alloc_always });
     }
 
     out.predicates = predicates: {
@@ -1757,11 +1770,15 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (object.get("vectors")) |rows| {
             if (rows != .array or rows.array.items.len == 0 or rows.array.items.len > db_types.SplitReplicationContext.embeddings.max_vectors)
                 return error.InvalidBatchRequest;
-            out.split_vectors = try std.json.parseFromValue([]const db_types.SplitReplicationContext.embeddings.Row, alloc, rows, .{ .allocate = .alloc_always });
+            out.split_vectors = try record_reader.parseFromValue([]const db_types.SplitReplicationContext.embeddings.Row, alloc, rows, .{ .allocate = .alloc_always });
         }
         const operation = std.meta.stringToEnum(db_types.SplitReplicationContext.Operation, operation_value.string) orelse
             return error.InvalidBatchRequest;
         if ((operation == .bootstrap_vectors) != (out.split_vectors != null)) return error.InvalidBatchRequest;
+        if (object.get("dag_bindings")) |roster| {
+            if (operation != .dag_checkpoint or roster != .object) return error.InvalidBatchRequest;
+            out.split_dag = try record_reader.parseFromValue(db_types.SplitReplicationContext.DagBindings, alloc, roster, .{ .allocate = .alloc_always });
+        }
         if (transition_id == 0 or attempt_epoch == 0 or source_group_id == 0 or destination_group_id == 0 or table_id == 0 or shard_id == 0 or range_id == 0) return error.InvalidBatchRequest;
         if (previous_sequence) |previous| {
             if (operation != .delta or sequence == 0 or previous >= sequence)
@@ -1782,6 +1799,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             .previous_sequence = previous_sequence,
             .bootstrap_sequence = bootstrap_sequence,
             .vectors = if (out.split_vectors) |rows| rows.value else &.{},
+            .dag_bindings = if (out.split_dag) |roster| roster.value else null,
         };
     };
 
@@ -1834,7 +1852,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
     out.merge_artifacts = null;
     if (root.get("_merge_artifacts")) |value| {
         if (!allow_internal) return error.InvalidBatchRequest;
-        out.merge_artifacts = try std.json.parseFromValue([]const db_types.BatchWrite, alloc, value, .{ .allocate = .alloc_always });
+        out.merge_artifacts = try record_reader.parseFromValue([]const db_types.BatchWrite, alloc, value, .{ .allocate = .alloc_always });
         // Validate against the complete request below: cleanup afterimages
         // require the planned page's guards as well as its private flags.
     }
@@ -1964,7 +1982,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (page_protocol != (object.get("page_source") != null) or page_protocol != (object.get("page_receiver_namespace") != null))
             return error.InvalidBatchRequest;
         const page_source: ?merge_pages.Source = if (object.get("page_source")) |source_value| blk: {
-            var owned = try std.json.parseFromValue(merge_pages.Source, alloc, source_value, .{});
+            var owned = try record_reader.parseFromValue(merge_pages.Source, alloc, source_value, .{});
             defer owned.deinit();
             try owned.value.validate();
             if (tail_protocol != (owned.value.retention != null)) return error.InvalidBatchRequest;
@@ -1974,10 +1992,10 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         } else null;
         if (object.get("page_source_catalogs")) |catalogs_value| {
             if (page_source == null) return error.InvalidBatchRequest;
-            out.merge_source_catalogs = try std.json.parseFromValue(@import("../storage/db/artifact_inventory.zig").Catalogs, alloc, catalogs_value, .{ .allocate = .alloc_always });
+            out.merge_source_catalogs = try record_reader.parseFromValue(@import("../storage/db/artifact_inventory.zig").Catalogs, alloc, catalogs_value, .{ .allocate = .alloc_always });
         }
         const page_receiver: ?DocIdentityNamespace = if (object.get("page_receiver_namespace")) |receiver_value| blk: {
-            var owned = try std.json.parseFromValue(DocIdentityNamespace, alloc, receiver_value, .{});
+            var owned = try record_reader.parseFromValue(DocIdentityNamespace, alloc, receiver_value, .{});
             defer owned.deinit();
             if (owned.value.table_id == 0 or owned.value.shard_id == 0 or owned.value.range_id == 0) return error.InvalidBatchRequest;
             break :blk owned.value;
@@ -2047,6 +2065,18 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (phase_value != .string or txn_value != .string or txn_value.string.len != 32) return error.InvalidBatchRequest;
         var txn_id: db_types.TxnId = undefined;
         _ = std.fmt.hexToBytes(&txn_id, txn_value.string) catch return error.InvalidBatchRequest;
+        // A routing hint only. The receiving leader verifies the durable
+        // coordinator decision before resolving a participant without BEGIN.
+        if (std.mem.eql(u8, phase_value.string, "resolve_statement_abort_v1")) {
+            if (object.count() != 5 or out.req.restore_staging_scope != null) return error.InvalidBatchRequest;
+            const status = object.get("status") orelse return error.InvalidBatchRequest;
+            const group = try parseInternalU64(object.get("statement_abort_group") orelse return error.InvalidBatchRequest);
+            const version = try parseInternalU64(object.get("commit_version") orelse return error.InvalidBatchRequest);
+            if (status != .string or !std.mem.eql(u8, status.string, "aborted") or group == 0 or version == 0)
+                return error.InvalidBatchRequest;
+            break :transaction .{ .resolve = .{ .txn_id = txn_id, .status = .aborted, .statement_abort_group = group, .commit_version = version } };
+        }
+        if (object.get("statement_abort_group") != null) return error.InvalidBatchRequest;
         const external_history_begin = std.mem.eql(u8, phase_value.string, "external_begin_completion_v1");
         const dag_history_source = std.mem.eql(u8, phase_value.string, "external_prepare_dag_source_completion_v1");
         const dag_history_authority = std.mem.eql(u8, phase_value.string, "external_prepare_dag_authority_completion_v1");
@@ -2067,7 +2097,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (dag_seal != object.contains("dag_source_seal_version")) return error.InvalidBatchRequest;
         const dag_publication_upload = if (object.get("dag_publication_upload")) |upload_value| upload: {
             if (!dag_seal) return error.InvalidBatchRequest;
-            const parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").DagSeal, alloc, upload_value, .{});
+            const parsed = try record_reader.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").DagSeal, alloc, upload_value, .{});
             defer parsed.deinit();
             break :upload parsed.value;
         } else null;
@@ -2125,7 +2155,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (scoped_phase != object.contains("source_scope")) return error.InvalidBatchRequest;
         var source_scope: ?@import("../storage/source_scope.zig").Reference = null;
         if (scoped_phase) {
-            var parsed_scope = std.json.parseFromValue(@import("../storage/source_scope.zig").Reference, alloc, object.get("source_scope").?, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
+            var parsed_scope = record_reader.parseFromValue(@import("../storage/source_scope.zig").Reference, alloc, object.get("source_scope").?, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
             defer parsed_scope.deinit();
             try parsed_scope.value.validate();
             source_scope = parsed_scope.value;
@@ -2157,7 +2187,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             if (marker != .bool or !marker.bool) return error.InvalidBatchRequest;
         }
         if (checkpoint_prepare) {
-            out.transaction_source_checkpoint = std.json.parseFromValue(@import("../storage/source_checkpoint.zig").Command, alloc, object.get("source_checkpoint").?, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
+            out.transaction_source_checkpoint = record_reader.parseFromValue(@import("../storage/source_checkpoint.zig").Command, alloc, object.get("source_checkpoint").?, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
             const checkpoint = out.transaction_source_checkpoint.?.value;
             try checkpoint.validate();
             if (receipts_prepare != (checkpoint.receipt_window != 0)) return error.InvalidBatchRequest;
@@ -2168,16 +2198,34 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (completion_begin != object.contains("completion_admission")) return error.InvalidBatchRequest;
         const completion_prepare = external_history_prepare or legacy_completion_prepare or ordinary_completion_prepare or source_prepare or std.mem.eql(u8, phase_value.string, "prepare_completion_v1");
         const completion_resolve = external_history_resolve or source_resolve or std.mem.eql(u8, phase_value.string, "resolve_completion_v1");
+        const statement_time: ?[16]u8 = if (object.get("statement_time")) |item| decoded: {
+            if ((!external_resolve and !completion_resolve) or item != .string or item.string.len != 32 or out.req.restore_staging_scope != null)
+                return error.InvalidBatchRequest;
+            var time: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&time, item.string) catch return error.InvalidBatchRequest;
+            if (std.mem.allEqual(u8, &time, 0) or std.mem.allEqual(u8, &time, 255) or
+                !std.mem.eql(u8, item.string, &std.fmt.bytesToHex(time, .lower))) return error.InvalidBatchRequest;
+            break :decoded time;
+        } else null;
+        if (object.get("completion_votes")) |items| {
+            if (statement_time == null or !completion_resolve or external_resolve or items != .array or
+                items.array.items.len == 0 or items.array.items.len > @import("../storage/transaction_completion.zig").max_participants)
+                return error.InvalidBatchRequest;
+            out.transaction_completion_votes = std.json.parseFromValue([]const [16]u8, alloc, items, .{}) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
+            try validateCompletionVotes(statement_time.?, out.transaction_completion_votes.?.value);
+        }
+        const completion_ack = std.mem.eql(u8, phase_value.string, "acknowledge_completion_v1");
         const completion_publish = std.mem.eql(u8, phase_value.string, "publish_completion_v1");
         const external_completion_release = std.mem.eql(u8, phase_value.string, "release_external_completion_v1");
         const ordinary_completion_release = std.mem.eql(u8, phase_value.string, "release_ordinary_completion_v1");
         const completion_release = external_completion_release or ordinary_completion_release;
         if (completion_publish != object.contains("completion_certificate") or
             completion_release != object.contains("completion_release")) return error.InvalidBatchRequest;
-        if (!completion_begin and !completion_prepare and !completion_resolve and !completion_publish and !completion_release and object.contains("completion_owner")) return error.InvalidBatchRequest;
+        if (!completion_begin and !completion_prepare and !completion_resolve and !completion_publish and !completion_release and !completion_ack and object.contains("completion_owner")) return error.InvalidBatchRequest;
         var completion_owner: ?@import("../storage/transaction_completion.zig").RoutedOwner = null;
         if (object.get("completion_owner")) |item| {
-            var parsed_owner = std.json.parseFromValue(@import("../storage/transaction_completion.zig").RoutedOwner, alloc, item, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
+            var parsed_owner = record_reader.parseFromValue(@import("../storage/transaction_completion.zig").RoutedOwner, alloc, item, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
             defer parsed_owner.deinit();
             completion_owner = parsed_owner.value;
         }
@@ -2190,14 +2238,14 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         }
         if (ordinary_completion_release) {
             const binding = completion_owner orelse return error.InvalidBatchRequest;
-            var parsed = try std.json.parseFromValue(@import("../storage/transaction_completion.zig").OrdinaryRelease, alloc, object.get("completion_release").?, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+            var parsed = try record_reader.parseFromValue(@import("../storage/transaction_completion.zig").OrdinaryRelease, alloc, object.get("completion_release").?, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
             defer parsed.deinit();
             try parsed.value.validate(binding);
             break :transaction .{ .publish_completion = .{ .txn_id = txn_id, .completion_owner = binding, .ordinary_release = parsed.value } };
         }
         if (external_completion_release) {
             const binding = completion_owner orelse return error.InvalidBatchRequest;
-            var parsed = try std.json.parseFromValue(db_types.CompletionRelease, alloc, object.get("completion_release").?, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+            var parsed = try record_reader.parseFromValue(db_types.CompletionRelease, alloc, object.get("completion_release").?, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
             defer parsed.deinit();
             try parsed.value.validate(binding);
             break :transaction .{ .publish_completion = .{ .txn_id = txn_id, .completion_owner = binding, .release = parsed.value } };
@@ -2216,7 +2264,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             out.transaction_participants = try parseBatchParticipants(alloc, participants_value.array.items);
             const begin_timestamp = try parseInternalU64(object.get("begin_timestamp") orelse return error.InvalidBatchRequest);
             const revision_scope = if (object.get("document_revision_scope")) |scope_value| scope: {
-                const parsed_scope = try std.json.parseFromValue(@import("../storage/document_revision_reservation.zig").Scope, alloc, scope_value, .{ .ignore_unknown_fields = false });
+                const parsed_scope = try record_reader.parseFromValue(@import("../storage/document_revision_reservation.zig").Scope, alloc, scope_value, .{ .ignore_unknown_fields = false });
                 defer parsed_scope.deinit();
                 try parsed_scope.value.validate();
                 if (!std.mem.eql(u8, &parsed_scope.value.transaction_id, &txn_id) or parsed_scope.value.begin_timestamp != begin_timestamp or
@@ -2242,7 +2290,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                 .external_decision_owner = external_owner,
                 .sql_locks = if (object.get("sql_locks")) |lock_value| ref: {
                     if (!external_begin) return error.InvalidBatchRequest;
-                    const parsed_ref = try std.json.parseFromValue(@import("../storage/pessimistic_lock/transaction.zig").Ref, alloc, lock_value, .{});
+                    const parsed_ref = try record_reader.parseFromValue(@import("../storage/pessimistic_lock/transaction.zig").Ref, alloc, lock_value, .{});
                     defer parsed_ref.deinit();
                     try parsed_ref.value.validate(txn_id, external_owner.?);
                     break :ref parsed_ref.value;
@@ -2268,7 +2316,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (dag_prepare) {
             const domains = object.get("domains") orelse return error.InvalidBatchRequest;
             if (domains != .array or domains.array.items.len == 0 or domains.array.items.len > 64) return error.InvalidBatchRequest;
-            out.dag_domains = std.json.parseFromValue([]const db_types.DagDomainPrepare, alloc, domains, .{ .allocate = .alloc_always }) catch |err| {
+            out.dag_domains = record_reader.parseFromValue([]const db_types.DagDomainPrepare, alloc, domains, .{ .allocate = .alloc_always }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 return error.InvalidBatchRequest;
             };
@@ -2315,7 +2363,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                 (status != .aborted or completion_owner != null or out.req.restore_staging_scope != null))
                 return error.InvalidBatchRequest;
             const abort_upload = if (dag_abort_upload_phase) upload: {
-                const parsed = try std.json.parseFromValue(
+                const parsed = try record_reader.parseFromValue(
                     @import("../storage/db/artifact_publication_transport.zig").DagCustody,
                     alloc,
                     object.get("dag_abort_upload").?,
@@ -2329,12 +2377,15 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                 const evidence = object.get("dag_source_acceptances").?;
                 if (status != .committed or evidence != .array or evidence.array.items.len == 0 or evidence.array.items.len > 64 or
                     out.req.restore_staging_scope != null) return error.InvalidBatchRequest;
-                out.dag_source_acceptances = std.json.parseFromValue([]const db_types.DagSourceAcceptance, alloc, evidence, .{ .allocate = .alloc_always }) catch |err| {
+                out.dag_source_acceptances = record_reader.parseFromValue([]const db_types.DagSourceAcceptance, alloc, evidence, .{ .allocate = .alloc_always }) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     return error.InvalidBatchRequest;
                 };
             }
+            if (statement_time != null and status != .committed) return error.InvalidBatchRequest;
             break :transaction .{ .resolve = .{
+                .statement_time = statement_time,
+                .completion_votes = if (out.transaction_completion_votes) |votes| votes.value else &.{},
                 .dag_publication_cycle = dag_publication_cycle,
                 .dag_abort_upload = abort_upload,
                 .dag_authority_terminal_journal = dag_authority_terminal,
@@ -2348,19 +2399,21 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                 .commit_version = try parseInternalU64(object.get("commit_version") orelse return error.InvalidBatchRequest),
             } };
         }
-        if (std.mem.eql(u8, phase_value.string, "acknowledge_many") or external_ack_many) {
+        if (std.mem.eql(u8, phase_value.string, "acknowledge_many") or external_ack_many or completion_ack) {
+            if (completion_ack) try (completion_owner orelse return error.InvalidBatchRequest).validate();
             const values = object.get("participants") orelse return error.InvalidBatchRequest;
             if (values != .array or values.array.items.len == 0 or values.array.items.len > 64) return error.InvalidBatchRequest;
             out.transaction_participants = try parseBatchParticipants(alloc, values.array.items);
             const release = if (dag_receipt_release) bound: {
                 if (out.req.restore_staging_scope != null or out.req.restore_staging_plan_id != null) return error.InvalidBatchRequest;
-                const parsed = try std.json.parseFromValue(db_types.DagReceiptReleaseControl, alloc, object.get("dag_receipt_release").?, .{});
+                const parsed = try record_reader.parseFromValue(db_types.DagReceiptReleaseControl, alloc, object.get("dag_receipt_release").?, .{});
                 defer parsed.deinit();
                 try parsed.value.validate(txn_id);
                 break :bound parsed.value;
             } else null;
             break :transaction .{ .acknowledge_many = .{
                 .dag_receipt_release = release,
+                .completion_owner = completion_owner,
                 .external_decision_owner = external_owner,
                 .txn_id = txn_id,
                 .participants = out.transaction_participants,
@@ -2494,6 +2547,7 @@ noinline fn finishBatchRequest(alloc: std.mem.Allocator, root: std.json.ObjectMa
     if (out.req.split_replication) |replication| {
         if (replication.operation == .bootstrap_vectors)
             try db_types.SplitReplicationContext.embeddings.validate(alloc, out.req.writes, replication.vectors);
+        try replication.validateDagCheckpoint(out.req.split_checkpoint);
     }
     if (atomic_owner) try out.req.requireAtomicIntentShape();
     try validateRowPolicyPublicationRequest(out.req);
@@ -2568,30 +2622,7 @@ fn validateGraphBatchCommand(req: db_types.BatchRequest) !void {
     };
 }
 
-pub fn validateRowPolicyPublicationRequest(req: db_types.BatchRequest) !void {
-    const publication = req.row_policy_publication orelse {
-        if (req.row_policy_install_bundle.len != 0) return error.InvalidBatchRequest;
-        return;
-    };
-    if (publication.table_id == 0 or publication.expected_generation == 0 or
-        publication.expected_catalog_epoch == 0 or publication.owner_group_id == 0 or
-        req.row_policy_install_bundle.len == 0 or
-        req.row_policy_install_bundle.len > @import("../system_catalog/policies.zig").max_install_snapshot_bytes)
-        return error.InvalidBatchRequest;
-    // Isolated control commands must round-trip before entering Raft. Compare
-    // every other field with its semantic default, including future fields;
-    // accepting an encoder-only field could otherwise poison committed apply.
-    const defaults: db_types.BatchRequest = .{};
-    inline for (comptime std.meta.fieldNames(db_types.BatchRequest)) |name| {
-        if (comptime std.mem.eql(u8, name, "row_policy_publication") or std.mem.eql(u8, name, "row_policy_install_bundle")) continue;
-        const value = @field(req, name);
-        const info = @typeInfo(@TypeOf(value));
-        if (comptime info == .pointer and info.pointer.size == .slice) {
-            if (comptime @field(defaults, name).len != 0) @compileError("review nonempty row-policy control default: " ++ name);
-            if (value.len != 0) return error.InvalidBatchRequest;
-        } else if (!@import("../storage/control_field_defaults.zig").isolatedFieldMatchesDefault(name, value, @field(defaults, name))) return error.InvalidBatchRequest;
-    }
-}
+pub const validateRowPolicyPublicationRequest = db_types.validateRowPolicyPublicationRequest;
 
 pub fn requiresDocumentVersionsEnvelope(req: db_types.BatchRequest) bool {
     if (req.document_version_scheme == .revision_v1) return true;
@@ -2605,6 +2636,26 @@ pub fn requiresDocumentVersionsEnvelope(req: db_types.BatchRequest) bool {
         else => {},
     };
     return false;
+}
+
+pub fn identifiedFingerprint(alloc: std.mem.Allocator, table: []const u8, rows: db_types.BatchRequest) !db_types.mutation_admission.Digest {
+    if (rows.sync_level != .write or !rows.hasOnlyIdentifiedDocumentEffects())
+        return error.IdentifiedBatchUnsupported;
+    const bytes = try encodeIdentifiedRows(alloc, table, rows);
+    defer alloc.free(bytes);
+    return db_types.mutation_admission.fingerprintOf(bytes);
+}
+
+/// Canonical client bytes precede all backend preparation. Keep the outer
+/// field order and decimal tokens stable across storage and consensus modes.
+pub fn encodeIdentifiedRows(alloc: std.mem.Allocator, table: []const u8, incoming: db_types.BatchRequest) ![]u8 {
+    var request = incoming;
+    request.seed_report = null;
+    if (request.timeline_merge_timestamps.len != 0 or request.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
+    if (request.commit_requires == .direct_enrichments) request.prepared_enrichments_json = null;
+    const encoded = try encodeBatchRequest(alloc, request);
+    defer alloc.free(encoded);
+    return std.fmt.allocPrint(alloc, "{{\"table\":{f},\"batch\":{s}}}", .{ std.json.fmt(table, .{}), encoded });
 }
 
 pub fn encodeBatchRequest(alloc: std.mem.Allocator, req: db_types.BatchRequest) ![]u8 {
@@ -2636,6 +2687,8 @@ pub fn encodeOwnerBatchRequest(alloc: std.mem.Allocator, req: db_types.BatchRequ
 }
 
 fn encodeProducerBatchRequest(alloc: std.mem.Allocator, req: db_types.BatchRequest, local_owner: bool) ![]u8 {
+    // Only a frozen successor may transfer the donor's row clocks and proofs.
+    if (req.timeline_merge_timestamps.len != 0 or req.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
     // Scoped source authority is intrinsic to validated transaction resolution;
     // a generic row envelope cannot manufacture that authority.
     if (req.source_producer == .scoped_source or (req.source_producer != .unlabelled and req.transaction != null)) return error.InvalidBatchRequest;
@@ -3249,6 +3302,10 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
             replication.sequence,
         });
         if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0)) return error.InvalidBatchRequest;
+        try replication.validateDagCheckpoint(req.split_checkpoint);
+        if (replication.dag_bindings) |bindings| {
+            try writer.print(",\"dag_bindings\":{f}", .{std.json.fmt(bindings, .{ .emit_strings_as_arrays = true })});
+        }
         if (replication.vectors.len != 0) {
             try db_types.SplitReplicationContext.embeddings.validate(alloc, req.writes, replication.vectors);
             try writer.print(",\"vectors\":{f}", .{std.json.fmt(replication.vectors, .{})});
@@ -3464,48 +3521,67 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                 }
             },
             .resolve => |resolve| {
-                const dag_resolve = resolve.dag_source_acceptances.len != 0;
-                if (resolve.dag_authority_terminal_journal and (resolve.dag_abort_upload != null or resolve.dag_publication_cycle or
-                    dag_resolve or resolve.status == .pending or resolve.external_decision_owner == null or resolve.completion_owner != null or
-                    resolve.replication_source_permit != null or req.restore_staging_scope != null))
-                    return error.InvalidBatchRequest;
-                if (resolve.dag_abort_upload) |upload| {
-                    if (resolve.dag_publication_cycle or dag_resolve or resolve.status != .aborted or
-                        resolve.external_decision_owner == null or resolve.completion_owner != null or
+                if (resolve.statement_time) |time| {
+                    if (resolve.status != .committed or (resolve.external_decision_owner == null and resolve.completion_owner == null) or
                         resolve.replication_source_permit != null or req.restore_staging_scope != null or
-                        !std.mem.eql(u8, &resolve.txn_id, &upload.transactionId()))
+                        std.mem.allEqual(u8, &time, 0) or std.mem.allEqual(u8, &time, 255)) return error.InvalidBatchRequest;
+                }
+                if (resolve.completion_votes.len != 0) {
+                    if (resolve.completion_owner == null or resolve.external_decision_owner != null) return error.InvalidBatchRequest;
+                    try validateCompletionVotes(resolve.statement_time orelse return error.InvalidBatchRequest, resolve.completion_votes);
+                }
+                if (resolve.statement_abort_group != 0) {
+                    if (resolve.dag_abort_upload != null or resolve.dag_authority_terminal_journal or resolve.replication_source_permit != null or resolve.status != .aborted or resolve.commit_version == 0 or req.restore_staging_scope != null or resolve.external_decision_owner != null or resolve.completion_owner != null or resolve.source_scope != null or resolve.source_purpose != null or resolve.dag_publication_cycle or resolve.dag_source_acceptances.len != 0)
                         return error.InvalidBatchRequest;
+                    try writer.print("\"phase\":\"resolve_statement_abort_v1\",\"txn_id\":\"{s}\",\"status\":\"aborted\",\"commit_version\":\"{d}\",\"statement_abort_group\":\"{d}\"", .{
+                        &std.fmt.bytesToHex(resolve.txn_id, .lower), resolve.commit_version, resolve.statement_abort_group,
+                    });
+                } else {
+                    const dag_resolve = resolve.dag_source_acceptances.len != 0;
+                    if (resolve.dag_authority_terminal_journal and (resolve.dag_abort_upload != null or resolve.dag_publication_cycle or
+                        dag_resolve or resolve.status == .pending or resolve.external_decision_owner == null or resolve.completion_owner != null or
+                        resolve.replication_source_permit != null or req.restore_staging_scope != null))
+                        return error.InvalidBatchRequest;
+                    if (resolve.dag_abort_upload) |upload| {
+                        if (resolve.dag_publication_cycle or dag_resolve or resolve.status != .aborted or
+                            resolve.external_decision_owner == null or resolve.completion_owner != null or
+                            resolve.replication_source_permit != null or req.restore_staging_scope != null or
+                            !std.mem.eql(u8, &resolve.txn_id, &upload.transactionId()))
+                            return error.InvalidBatchRequest;
+                    }
+                    if (resolve.dag_publication_cycle and (dag_resolve or resolve.status != .aborted or
+                        resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
+                        return error.InvalidBatchRequest;
+                    if (dag_resolve and (resolve.dag_source_acceptances.len > 64 or resolve.status != .committed or
+                        resolve.external_decision_owner == null or req.restore_staging_scope != null))
+                        return error.InvalidBatchRequest;
+                    if (resolve.external_decision_owner != null and (resolve.source_purpose != null or resolve.source_scope != null)) return error.InvalidBatchRequest;
+                    try validateSourceCompletionPurpose(resolve.source_purpose, resolve.completion_owner);
+                    if (resolve.external_decision_owner) |external| {
+                        if (resolve.completion_owner) |owner| try validateExternalCompletionOwner(external, owner);
+                    }
+                    if (resolve.source_scope) |scope| {
+                        try scope.validate();
+                        if (resolve.source_purpose == null) return error.InvalidBatchRequest;
+                    }
+                    const txn_hex = std.fmt.bytesToHex(resolve.txn_id, .lower);
+                    if (resolve.completion_owner) |owner| {
+                        try owner.validate();
+                        try validateCompletionControlRequest(req);
+                        if (resolve.status == .pending or resolve.commit_version == 0) return error.InvalidBatchRequest;
+                    }
+                    try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
+                        if (resolve.dag_authority_terminal_journal) "external_resolve_dag_authority_journal_v1" else if (resolve.dag_abort_upload != null) "external_resolve_dag_abort_upload_v1" else if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) (if (resolve.completion_owner != null) "external_resolve_dag_completion_v1" else "external_resolve_dag_v1") else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
+                    });
+                    if (resolve.statement_time) |time| try writer.print(",\"statement_time\":\"{s}\"", .{&std.fmt.bytesToHex(time, .lower)});
+                    if (resolve.completion_votes.len != 0) try writer.print(",\"completion_votes\":{f}", .{std.json.fmt(resolve.completion_votes, .{ .emit_strings_as_arrays = true })});
+                    if (resolve.dag_abort_upload) |upload| try writer.print(",\"dag_abort_upload\":{f}", .{std.json.fmt(upload, .{})});
+                    if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
+                    if (resolve.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
+                    if (resolve.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});
+                    if (resolve.source_scope) |scope| try writer.print(",\"source_scope\":{f}", .{std.json.fmt(scope, .{})});
+                    if (resolve.source_purpose) |purpose| try writer.print(",\"source_purpose\":{f}", .{std.json.fmt(purpose, .{})});
                 }
-                if (resolve.dag_publication_cycle and (dag_resolve or resolve.status != .aborted or
-                    resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
-                    return error.InvalidBatchRequest;
-                if (dag_resolve and (resolve.dag_source_acceptances.len > 64 or resolve.status != .committed or
-                    resolve.external_decision_owner == null or req.restore_staging_scope != null))
-                    return error.InvalidBatchRequest;
-                if (resolve.external_decision_owner != null and (resolve.source_purpose != null or resolve.source_scope != null)) return error.InvalidBatchRequest;
-                try validateSourceCompletionPurpose(resolve.source_purpose, resolve.completion_owner);
-                if (resolve.external_decision_owner) |external| {
-                    if (resolve.completion_owner) |owner| try validateExternalCompletionOwner(external, owner);
-                }
-                if (resolve.source_scope) |scope| {
-                    try scope.validate();
-                    if (resolve.source_purpose == null) return error.InvalidBatchRequest;
-                }
-                const txn_hex = std.fmt.bytesToHex(resolve.txn_id, .lower);
-                if (resolve.completion_owner) |owner| {
-                    try owner.validate();
-                    try validateCompletionControlRequest(req);
-                    if (resolve.status == .pending or resolve.commit_version == 0) return error.InvalidBatchRequest;
-                }
-                try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
-                    if (resolve.dag_authority_terminal_journal) "external_resolve_dag_authority_journal_v1" else if (resolve.dag_abort_upload != null) "external_resolve_dag_abort_upload_v1" else if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) (if (resolve.completion_owner != null) "external_resolve_dag_completion_v1" else "external_resolve_dag_v1") else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
-                });
-                if (resolve.dag_abort_upload) |upload| try writer.print(",\"dag_abort_upload\":{f}", .{std.json.fmt(upload, .{})});
-                if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
-                if (resolve.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
-                if (resolve.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});
-                if (resolve.source_scope) |scope| try writer.print(",\"source_scope\":{f}", .{std.json.fmt(scope, .{})});
-                if (resolve.source_purpose) |purpose| try writer.print(",\"source_purpose\":{f}", .{std.json.fmt(purpose, .{})});
             },
             .publish_completion => |publication| {
                 try validateCompletionControlRequest(req);
@@ -3530,6 +3606,11 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
             },
             .acknowledge_many => |ack| {
                 if (ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidBatchRequest;
+                if (ack.completion_owner) |owner| {
+                    if (ack.external_decision_owner != null or ack.dag_receipt_release != null or ack.replication_source_ack != null) return error.InvalidBatchRequest;
+                    try validateCompletionControlRequest(req);
+                    try owner.validate();
+                }
                 const txn_hex = std.fmt.bytesToHex(ack.txn_id, .lower);
                 if (ack.dag_receipt_release) |release| {
                     if (ack.external_decision_owner == null or req.restore_staging_scope != null or req.restore_staging_plan_id != null)
@@ -3537,10 +3618,11 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     try release.validate(ack.txn_id);
                 }
                 try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"participants\":{f}", .{
-                    if (ack.dag_receipt_release != null) "external_release_dag_receipts_v1" else if (ack.external_decision_owner != null) "external_acknowledge_many_v1" else "acknowledge_many",
+                    if (ack.completion_owner != null) "acknowledge_completion_v1" else if (ack.dag_receipt_release != null) "external_release_dag_receipts_v1" else if (ack.external_decision_owner != null) "external_acknowledge_many_v1" else "acknowledge_many",
                     &txn_hex,
                     std.json.fmt(ack.participants, .{}),
                 });
+                if (ack.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});
                 if (ack.dag_receipt_release) |release| try writer.print(",\"dag_receipt_release\":{f}", .{std.json.fmt(release, .{})});
                 if (ack.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
             },
@@ -4237,6 +4319,74 @@ fn consumerTests() type {
                 \\{"inserts":{"doc:a":{"raw_payload":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
             ;
             try std.testing.expectError(error.ValueTooLong, parseBatchRequestWithOptions(std.testing.allocator, body, .{ .allocate = .alloc_always, .max_value_len = 64 }, false, false));
+        }
+
+        test "internal batch topology control binds the split DAG roster to a complete private bootstrap" {
+            const a = std.testing.allocator;
+            const identity = db_types.SplitReplicationContext;
+            const ns = @import("../storage/db/online_source_contract.zig").namespaceBytes(.{ .table_id = 7, .shard_id = 41, .range_id = 10 });
+            var request: db_types.BatchRequest = .{
+                .split_checkpoint = .{
+                    .kind = .destination_complete,
+                    .transition_id = 40,
+                    .attempt_epoch = 1,
+                    .source_group_id = 41,
+                    .destination_group_id = 42,
+                    .range_start = "m",
+                    .delta_sequence = 7,
+                },
+                .split_replication = .{
+                    .transition_id = 40,
+                    .attempt_epoch = 1,
+                    .source_group_id = 41,
+                    .destination_group_id = 42,
+                    .identity_namespace = .{ .table_id = 7, .shard_id = 41, .range_id = 10 },
+                    .operation = .dag_checkpoint,
+                    .bootstrap_sequence = 7,
+                    .sequence = 7,
+                    .dag_bindings = .{
+                        .authority_namespace = ns,
+                        .source_group = 42,
+                        .producers = &.{.{
+                            .name = "graph",
+                            .generation = 11,
+                            .table_identity = @splat(0xfa),
+                            .edge_types = &.{"link"},
+                            .config_json = "{}",
+                            .fields = &.{.{ .edge_type = "link", .field_name = "parents" }},
+                        }},
+                    },
+                },
+            };
+            const encoded = try encodeBatchRequest(a, request);
+            defer a.free(encoded);
+            try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, encoded));
+            var decoded = try parseInternalBatchRequest(a, encoded);
+            defer decoded.deinit(a);
+            try std.testing.expectEqualDeep(request.split_replication.?, decoded.req.split_replication.?);
+            const original: identity = request.split_replication.?;
+            var producers = [_]@TypeOf(original.dag_bindings.?.producers[0]){original.dag_bindings.?.producers[0]};
+            request.split_replication.?.dag_bindings.?.producers = &producers;
+            producers[0].edge_types = &.{ "link", "link" };
+            try std.testing.expectError(error.InvalidDagAuthority, encodeBatchRequest(a, request));
+            producers[0].edge_types = &.{"link"};
+            const config = try a.alloc(u8, identity.max_dag_bytes / 2);
+            defer a.free(config);
+            @memset(config, 'a');
+            producers[0].config_json = config;
+            try std.testing.expectError(error.GraphConstraintCapacity, encodeBatchRequest(a, request));
+            request.split_replication = original;
+            request.split_replication.?.dag_bindings.?.source_group = 43;
+            try std.testing.expectError(error.IdentityNamespaceMismatch, encodeBatchRequest(a, request));
+            request.split_replication = original;
+            request.split_checkpoint.?.kind = .destination_begin;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+            request.split_checkpoint.?.kind = .destination_complete;
+            request.split_replication.?.bootstrap_sequence = null;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+            request.split_replication = original;
+            request.split_replication.?.operation = .checkpoint;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
         }
 
         test "internal batch parser owns and round trips split checkpoint" {
@@ -5511,15 +5661,57 @@ test "completion begin wire carries matching v2 routed owner and rejects missing
 
 /// Completion commands require the reserved all-applying-member floor even
 /// before the feature is advertised; never treat them as legacy row batches.
+fn validateCompletionVotes(selected: [16]u8, votes: []const [16]u8) !void {
+    if (votes.len == 0 or votes.len > @import("../storage/transaction_completion.zig").max_participants) return error.InvalidBatchRequest;
+    var maximum: [16]u8 = @splat(0);
+    for (votes) |vote| {
+        if (std.mem.allEqual(u8, &vote, 0) or std.mem.allEqual(u8, &vote, 255)) return error.InvalidBatchRequest;
+        if (std.mem.order(u8, &vote, &maximum) == .gt) maximum = vote;
+    }
+    if (!std.meta.eql(maximum, selected)) return error.InvalidBatchRequest;
+}
+
 pub fn requiresCompletionProtocol(request: db_types.BatchRequest) bool {
     const mutation = request.transaction orelse return false;
-    return switch (mutation) {
-        .begin => |begin| begin.completion_admission != null or begin.completion_owner != null,
-        .prepare => |prepare| prepare.completion_owner != null,
-        .resolve => |resolve| resolve.completion_owner != null,
-        .publish_completion => true,
-        else => false,
-    };
+    return mutation.completionOwner() != null or (mutation == .begin and mutation.begin.completion_admission != null);
+}
+
+test "completion begin wire preserves ordered commit votes and acknowledgment identity" {
+    const a = std.testing.allocator;
+    const owner: @import("../storage/transaction_completion.zig").RoutedOwner = .{ .metadata_group_id = 1, .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .namespace = @splat(1), .table_binding = @splat(2), .root_generation = 0, .group_id = 7, .topology_epoch = 3 };
+    var request: db_types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .resolve = .{
+        .txn_id = @splat(8),
+        .status = .committed,
+        .commit_version = 91,
+        .completion_owner = owner,
+        .statement_time = @splat(9),
+        .completion_votes = &.{ @splat(5), @splat(9) },
+    } } };
+    const ack: db_types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{
+        .completion_owner = owner,
+        .txn_id = @splat(8),
+        .participants = &.{"follower"},
+    } } };
+    try std.testing.expectError(error.InvalidTxnRequest, ack.validateLocalParticipantAcknowledgement());
+    const refreshed = try ack.transaction.?.completionRoutingOwner(owner.topology_epoch + 1);
+    try std.testing.expectEqual(owner.topology_epoch + 1, refreshed.topology_epoch);
+    try std.testing.expectEqualDeep(owner, ack.transaction.?.completionOwner().?);
+    try std.testing.expectEqualDeep(owner, try request.transaction.?.completionRoutingOwner(owner.topology_epoch + 1));
+    for ([_]db_types.BatchRequest{ request, ack }) |input| {
+        const raw = try encodeBatchRequest(a, input);
+        defer a.free(raw);
+        var parsed = try parseInternalBatchRequest(a, raw);
+        defer parsed.deinit(a);
+        try std.testing.expectEqualDeep(input.transaction, parsed.req.transaction);
+        try std.testing.expect(requiresCompletionProtocol(parsed.req));
+        try std.testing.expectEqualDeep(owner, parsed.req.transaction.?.retainedOwner().?);
+        try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, raw));
+    }
+    request.transaction.?.resolve.statement_time = @splat(5);
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+    request.transaction.?.resolve.statement_time = @splat(9);
+    request.transaction.?.resolve.completion_owner = null;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
 }
 
 test "completion begin wire prepare owner survives guarded replay and refuses legacy downgrade" {
@@ -6030,4 +6222,51 @@ test "completion begin wire nonhistory producer phases cannot downgrade or acqui
             try std.testing.expectError(error.InvalidBatchRequest, parseInternalBatchRequest(a, promoted));
         }
     }
+}
+
+test "external statement commit binds the full registry time without changing the logical version" {
+    const a = std.testing.allocator;
+    const authority: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+    const time: [16]u8 = @splat(0xab);
+    var request: db_types.BatchRequest = .{ .transaction = .{ .resolve = .{
+        .txn_id = @splat(8),
+        .status = .committed,
+        .commit_version = 91,
+        .external_decision_owner = authority,
+        .statement_time = time,
+    } } };
+    const raw = try encodeBatchRequest(a, request);
+    defer a.free(raw);
+    var parsed = try parseInternalBatchRequest(a, raw);
+    defer parsed.deinit(a);
+    try std.testing.expectEqualDeep(request.transaction.?.resolve, parsed.req.transaction.?.resolve);
+    try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, raw));
+    const resolution = &request.transaction.?.resolve;
+    resolution.status = .aborted;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+    resolution.status = .committed;
+    resolution.statement_time = @splat(0);
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+    resolution.statement_time = time;
+    resolution.external_decision_owner = null;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+}
+
+test "routed statement abort preserves coordinator only for typed recovery" {
+    const a = std.testing.allocator;
+    var request: db_types.BatchRequest = .{ .transaction = .{ .resolve = .{ .txn_id = @splat(5), .status = .aborted, .commit_version = 21, .statement_abort_group = 42 } } };
+    const raw = try encodeBatchRequest(a, request);
+    defer a.free(raw);
+    var decoded = try parseInternalBatchRequest(a, raw);
+    defer decoded.deinit(a);
+    try std.testing.expectEqualDeep(request.transaction, decoded.req.transaction);
+    var json = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer json.deinit();
+    const transaction = json.value.object.getPtr("_transaction").?;
+    try transaction.object.put(json.arena.allocator(), "phase", .{ .string = "resolve" });
+    const invalid = try std.json.Stringify.valueAlloc(a, json.value, .{});
+    defer a.free(invalid);
+    try std.testing.expectError(error.InvalidBatchRequest, parseInternalBatchRequest(a, invalid));
+    request.transaction.?.resolve.status = .committed;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
 }

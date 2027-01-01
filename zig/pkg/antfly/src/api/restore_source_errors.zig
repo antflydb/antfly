@@ -76,7 +76,7 @@ pub const OwnerFailure = struct {
 pub fn decodeOwnerFailure(alloc: @import("std").mem.Allocator, body: []const u8) anyerror {
     const std = @import("std");
     if (body.len > 256) return error.BackupIntegrityFailure;
-    var parsed = std.json.parseFromSlice(OwnerFailure, alloc, body, .{}) catch |err| return switch (err) {
+    var parsed = @import("antfly-json").records.parseFromSlice(OwnerFailure, alloc, body, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.BackupIntegrityFailure,
     };

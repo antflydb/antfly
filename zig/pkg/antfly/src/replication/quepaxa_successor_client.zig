@@ -15,6 +15,7 @@
 
 //! Administrative transport shared by the planner and predecessor voters.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const auth = @import("../api/internal_service_auth.zig");
 const control = @import("quepaxa_successor_control.zig");
 const authority = @import("../system_catalog/setting_authority.zig");
@@ -67,7 +68,7 @@ pub const Client = struct {
             std.mem.eql(u8, response.body, "ApplicationDecoderUnavailable"))
             return error.ApplicationDecoderUnavailable;
         if (response.status != 200) return error.SuccessorControlUnavailable;
-        return std.json.parseFromSliceLeaky(T, a, response.body, .{});
+        return record_reader.parseFromSliceLeaky(T, a, response.body, .{});
     }
 
     pub fn attempt(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !?T {

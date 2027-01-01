@@ -27,7 +27,57 @@ pub fn isDeferredRead(err: anyerror) bool {
     };
 }
 
-test "graph endpoint cleanup defers bounded read pressure without hiding corruption or mutation uncertainty" {
+// The runtime and its linked consumer both import this module.
+const implementation_tests = if (@hasDecl(@import("antfly_source_root"), "consumer_tests_only") and
+    @import("antfly_source_root").consumer_tests_only) struct {} else struct {
+    test "graph endpoint cleanup defers bounded read pressure without hiding corruption or mutation uncertainty" {
+        try checkDeferredReads();
+    }
+    test "leann replication skips both pending shards and resumes after timeline activation" {
+        const alloc = std.testing.allocator;
+        const realm: [32]u8 = @splat('a');
+        var tables = [_]topology.TableRecord{
+            .{ .table_id = 7, .name = "events", .requires_statement_timeline = true },
+            .{ .table_id = 8, .name = "legacy", .indexes_json = "{\"v\":{\"type\":\"embeddings\",\"algorithm\":\"leann\"}}" },
+        };
+        var ranges = [_]topology.RangeRecord{
+            .{ .table_id = 7, .group_id = 11, .start_key = "", .end_key = "m" },
+            .{ .table_id = 7, .group_id = 12, .start_key = "m" },
+            .{ .table_id = 8, .group_id = 13, .start_key = "" },
+        };
+        var round: Sweep.Round = .{};
+        defer round.deinit();
+        var sweep: Sweep = .{};
+        defer sweep.deinit();
+        for ([_]bool{ false, true }) |active| {
+            if (active) tables[0].statement_timeline = try topology.TableRecord.StatementTimeline.derive(realm, 7, 1);
+            sweep.generation = try catalog.RoutingGeneration.create(alloc, .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = realm,
+                .catalog_revision = if (active) 2 else 1,
+                .tables = &tables,
+                .ranges = &ranges,
+            }, .{});
+            var jobs: usize = 0;
+            while (try sweep.next(&round, alloc, catalog.emptyCatalogSource(), null)) |visit| {
+                try std.testing.expectEqual(0, visit.table.?.indexes_json.len);
+                const eligible = visit.leannTable() != null;
+                try std.testing.expectEqual(active or visit.range.table_id == 8, eligible);
+                if (eligible) jobs += 1;
+            }
+            try std.testing.expectEqual(@as(usize, if (active) 3 else 1), jobs);
+            try std.testing.expect(sweep.generation == null);
+        }
+    }
+    test "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" {
+        try checkRoutingSweep();
+    }
+};
+comptime {
+    if (@import("builtin").is_test) _ = implementation_tests;
+}
+
+fn checkDeferredReads() !void {
     for ([_]anyerror{ error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.Timeout, error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout, error.ResourceBudgetExceeded }) |err| try std.testing.expect(isDeferredRead(err));
     for ([_]anyerror{ error.InvalidCatalogRecord, error.OutOfMemory, error.MetadataMutationOutcomeUnknown, error.InvalidReplicatedBatch }) |err| try std.testing.expect(!isDeferredRead(err));
 }
@@ -64,6 +114,16 @@ pub const Sweep = struct {
     pub const Visit = struct {
         range: topology.RangeRecord,
         table: ?topology.TableRecord,
+
+        // The compact projection omits indexes, but preserves the CREATE
+        // activation gate. A planner cannot read an unactivated owner.
+        // The next generation revisits it without changing other sweeps.
+        pub fn leannTable(visit: *const Visit) ?*const topology.TableRecord {
+            if (visit.table) |*record| {
+                if (!record.awaitingStatementTimeline()) return record;
+            }
+            return null;
+        }
     };
 
     pub fn deinit(self: *Sweep) void {
@@ -77,6 +137,33 @@ pub const Sweep = struct {
         var snapshot = try routing.eventualSnapshot(deadline);
         defer snapshot.deinit();
         return catalog.RoutingGeneration.create(alloc, snapshot.value, source.budget(deadline));
+    }
+
+    pub fn containsTable(self: *const Sweep, table_id: u64) bool {
+        const generation = self.generation orelse return false;
+        return generation.indexed.table_id_indexes.get(table_id) != null;
+    }
+
+    /// Inspect the retained generation without consuming a visit or
+    /// refreshing a potentially different generation at a slice boundary.
+    pub fn nextBelongsTo(self: *const Sweep, table_id: u64) bool {
+        const generation = self.generation orelse return false;
+        const ranges = generation.indexed.snapshot.value.ranges;
+        return self.cursor < ranges.len and ranges[self.cursor].table_id == table_id;
+    }
+
+    pub fn exhausted(self: *const Sweep) bool {
+        const generation = self.generation orelse return false;
+        return self.cursor == generation.indexed.snapshot.value.ranges.len;
+    }
+
+    /// Release the generation at a dispatch boundary after the caller has
+    /// finished using its last borrowed visit. A full slice ending exactly
+    /// at the last range should not require a separate empty dispatch.
+    pub fn finishIfExhausted(self: *Sweep) bool {
+        if (!self.exhausted()) return false;
+        self.deinit();
+        return true;
     }
 
     /// Returned strings are borrowed until the next call that ends the sweep.
@@ -97,17 +184,14 @@ pub const Sweep = struct {
         }
         const indexed = &self.generation.?.indexed;
         const snapshot = indexed.snapshot.value;
-        if (self.cursor == snapshot.ranges.len) {
-            self.deinit();
-            return null;
-        }
+        if (self.finishIfExhausted()) return null;
         const range = snapshot.ranges[self.cursor];
         self.cursor += 1;
         return .{ .range = range, .table = if (indexed.table_id_indexes.get(range.table_id)) |index| snapshot.tables[index] else null };
     }
 };
 
-test "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" {
+fn checkRoutingSweep() !void {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -156,7 +240,11 @@ test "graph endpoint cleanup routing retains one capture for ten thousand groups
     defer alloc.free(seen);
     @memset(seen, false);
     var count: usize = 0;
+    try std.testing.expect(!sweep.nextBelongsTo(7));
     while (try sweep.next(&round, alloc, source, null)) |visit| {
+        try std.testing.expect(sweep.containsTable(7));
+        try std.testing.expectEqual(count + 1 < ranges.len, sweep.nextBelongsTo(7));
+        try std.testing.expect(!sweep.nextBelongsTo(8));
         try std.testing.expectEqualStrings("facts", visit.table.?.name);
         const index = visit.range.group_id - 1;
         try std.testing.expect(!seen[index]);
@@ -179,11 +267,21 @@ test "graph endpoint cleanup routing retains one capture for ten thousand groups
     const next = (try sweep.next(&round, alloc, source, null)).?;
     try std.testing.expectEqual(@as(u64, 20_000), next.range.group_id);
     try std.testing.expectEqualStrings("new", next.table.?.name);
+    try std.testing.expect(!sweep.containsTable(7));
+    try std.testing.expect(sweep.containsTable(9));
     try std.testing.expectEqual(@as(usize, 2), provider.captures);
-    // Shutdown while a sweep is retained must release its final reference.
+    // The single replacement range fills a dispatch exactly.
+    try std.testing.expect(!sweep.nextBelongsTo(next.range.table_id));
+    try std.testing.expect(sweep.finishIfExhausted());
+    try std.testing.expect(!sweep.finishIfExhausted());
+    try std.testing.expect(!sweep.containsTable(9));
+    // The new round still owns the shared generation. A sibling remains
+    // on the old generation while this sweep and its round shut down.
+    try std.testing.expectEqual(@as(usize, 2), replacement.refs.load(.acquire));
     sweep.deinit();
     round.deinit();
     try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), initial.refs.load(.acquire));
     provider.fail_capture = error.CatalogRoutingSnapshotTimeout;
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, sweep.next(&round, alloc, source, null));
     try std.testing.expect(sweep.roundDeadline(&round, sweep.retry_at_ns - 1) == null);

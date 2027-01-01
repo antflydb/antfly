@@ -16,6 +16,7 @@
 //! SQL maintenance coordinates bounded native work across the exact owner
 //! cohort. Completion is observation of finished work, never mere admission.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const contract = local.api_sql_maintenance_contract;
 const catalog = local.sql_catalog;
@@ -62,7 +63,7 @@ fn tableForIndex(root: *execution.Adapter, a: A, name: ast.Name) !catalog.Table 
     if (targets.len == 0) return error.SqlIndexNotFound;
     const request: domain.ResolveMany = .{ .relations = targets, .include_query_definitions = true, .expected_revision = root.revision };
     const bytes = try root.server.source.systemCatalog(a, root.context, .{ .resolve_many = request });
-    const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try cut.validateRelations(request);
     try root.context.checkCatalogIncarnation(cut.relation_epoch);
     for (cut.relations, targets) |found, target| if (found) |owner| {
@@ -147,7 +148,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
                 } orelse return error.UnsupportedSqlExecution;
                 defer qa.free(reply);
                 if (reply.len > contract.max_bytes) return error.InvalidSqlBackendResponse;
-                var response = try std.json.parseFromSlice(contract.Response, allocators.scratch, reply, .{});
+                var response = try record_reader.parseFromSlice(contract.Response, allocators.scratch, reply, .{});
                 defer response.deinit();
                 if (response.value.table_id != table.id or response.value.schema_version != table.schema_version) return error.PreparedGenerationChanged;
                 done[i] = response.value.done;
@@ -216,7 +217,7 @@ fn cluster(root: *execution.Adapter, a: A, scratch: A, table: catalog.Table, cut
                 else => return err,
             } orelse return error.UnsupportedSqlExecution;
             if (reply.len > contract.max_bytes) return error.InvalidSqlBackendResponse;
-            const response = try std.json.parseFromSliceLeaky(contract.Response, qa, reply, .{});
+            const response = try record_reader.parseFromSliceLeaky(contract.Response, qa, reply, .{});
             if (response.table_id != table.id or response.schema_version != table.schema_version) return error.PreparedGenerationChanged;
             if (!response.done or !response.available or response.row_heap_format != 1) return error.UnsupportedSqlExecution;
             break;
@@ -246,7 +247,7 @@ fn cluster(root: *execution.Adapter, a: A, scratch: A, table: catalog.Table, cut
                 else => return err,
             } orelse return error.UnsupportedSqlExecution;
             if (reply.len > contract.max_bytes) return error.InvalidSqlBackendResponse;
-            const response = try std.json.parseFromSliceLeaky(contract.Response, qa, reply, .{});
+            const response = try record_reader.parseFromSliceLeaky(contract.Response, qa, reply, .{});
             if (response.table_id != table.id or response.schema_version != table.schema_version) return error.PreparedGenerationChanged;
             done[i] = response.done;
             pending = pending or !done[i];
@@ -282,7 +283,7 @@ fn statistics(root: *execution.Adapter, a: A, table: catalog.Table) !?contract.A
         const qa = scratch.allocator();
         const raw = (try maintenanceGroup(root, qa, table, cut, range.group_id, body, control.cancellation(), request)) orelse return null;
         if (raw.len > contract.max_bytes) return error.InvalidSqlBackendResponse;
-        const response = try std.json.parseFromSliceLeaky(contract.Response, qa, raw, .{ .allocate = .alloc_always });
+        const response = try record_reader.parseFromSliceLeaky(contract.Response, qa, raw, .{ .allocate = .alloc_always });
         if (!response.done or !response.available) return null;
         const sample = response.statistics orelse return error.InvalidSqlBackendResponse;
         try sample.validate();
@@ -344,7 +345,7 @@ pub fn attachStatistics(root: *execution.Adapter, backing: A, table: catalog.Tab
     // Cursor acquisition must never start owner/catalog work. A retained
     // snapshot can itself delay the owner operation needed by a cache miss.
     const cached = (try cache.get(io, a, table.id, table.schema_version)) orelse return null;
-    const aggregate = try std.json.parseFromSliceLeaky(?contract.Aggregate, a, cached, .{});
+    const aggregate = try record_reader.parseFromSliceLeaky(?contract.Aggregate, a, cached, .{});
     const sample = aggregate orelse return null;
     const columns = try a.alloc(catalog.ColumnStatistics, sample.fields.len);
     var width: u64 = 0;

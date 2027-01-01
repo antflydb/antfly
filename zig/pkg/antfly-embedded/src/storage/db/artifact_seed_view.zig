@@ -23,6 +23,8 @@
 //! vectors and unit-scoped extraction children) are omitted rather than
 //! rendered in a shape writes would reject.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const docstore_mod = @import("../docstore.zig");
@@ -72,7 +74,7 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
             const low = std.math.cast(u8, jsonInteger(value) orelse 0) orelse return error.InvalidArtifactSeed;
             var extra: ?mask.Extra = null;
             if (item.object.get("extra_speakers")) |words| {
-                if (words == .array) extra = try std.json.parseFromValueLeaky(mask.Extra, a, words, .{});
+                if (words == .array) extra = try record_reader.parseFromValueLeaky(mask.Extra, a, words, .{});
             }
             var bits = mask.bits(low, extra);
             if (bits != 0) {
@@ -226,7 +228,7 @@ pub fn hasCurrentUnitSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key
     const record = txn.get(key) catch |err| if (err == error.NotFound) return false else return err;
     const payload = seed_records.unitPayload(record, cfg) orelse return false;
     const Unit = struct { unit_id: []const u8, text_sha256: []const u8 };
-    const data = try std.json.parseFromSliceLeaky(struct { units: []const Unit }, a, payload, .{ .ignore_unknown_fields = true });
+    const data = try record_reader.parseFromSliceLeaky(struct { units: []const Unit }, a, payload, .{ .ignore_unknown_fields = true });
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     for (data.units) |unit| {
@@ -234,7 +236,7 @@ pub fn hasCurrentUnitSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key
         const temp = scratch.allocator();
         const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(temp, doc_key, cfg.source_artifact_name, unit.unit_id);
         const bytes = txn.get(unit_key) catch |err| if (err == error.NotFound) continue else return err;
-        const current = try std.json.parseFromSliceLeaky(struct { text: []const u8 }, temp, bytes, .{ .ignore_unknown_fields = true });
+        const current = try record_reader.parseFromSliceLeaky(struct { text: []const u8 }, temp, bytes, .{ .ignore_unknown_fields = true });
         if (unit.text_sha256.len != 64) continue;
         var expected: [32]u8 = undefined;
         _ = std.fmt.hexToBytes(&expected, unit.text_sha256) catch continue;
@@ -516,7 +518,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, raw_doc: []const u8, txn: 
         var it = vectors.iterator();
         while (it.next()) |entry| {
             const items = entry.value_ptr.items;
-            std.mem.sort(ChunkVector, items, {}, struct {
+            stable_sort.sort(ChunkVector, items, {}, struct {
                 fn less(_: void, x: ChunkVector, y: ChunkVector) bool {
                     const xu = x.unit_id orelse "";
                     const yu = y.unit_id orelse "";

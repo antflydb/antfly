@@ -517,6 +517,15 @@ pub const Mutation = struct {
     key: []const u8,
     /// null deletes; an empty slice is a present, empty value.
     value: ?[]const u8,
+
+    /// Stable order keeps writes and deletes for the same key in input order.
+    pub inline fn sortByKey(items: []Mutation) void {
+        std.mem.sort(Mutation, items, {}, lessByKey);
+    }
+
+    fn lessByKey(_: void, a: Mutation, b: Mutation) bool {
+        return std.mem.lessThan(u8, a.key, b.key);
+    }
 };
 
 pub const Entry = struct {
@@ -3998,11 +4007,7 @@ test "serverless graph window navigation batches bound publication write amplifi
         var begin: usize = 0;
         while (begin < changes.len) : (begin += 64) {
             const window = changes[begin..][0..64];
-            std.mem.sort(Mutation, window, {}, struct {
-                fn less(_: void, left: Mutation, right: Mutation) bool {
-                    return std.mem.lessThan(u8, left.key, right.key);
-                }
-            }.less);
+            Mutation.sortByKey(window);
             var pos: usize = 0;
             while (pos < window.len) : (pos += batch_size) root = try apply(a, memory.store(), root, window[pos..][0..batch_size]);
         }
@@ -5702,4 +5707,20 @@ test "serverless shared navigation combines lazy keys value dictionaries and phy
         try std.testing.expect(row.origin == null);
     }
     try std.testing.expectEqual(@as(usize, 40), count);
+}
+
+test "ordered mutations preserve equal-key write and delete order" {
+    var edits = [_]Mutation{
+        .{ .key = "ab", .value = "" },
+        .{ .key = "a", .value = "first" },
+        .{ .key = "", .value = null },
+        .{ .key = "a", .value = null },
+        .{ .key = "a", .value = "last" },
+    };
+    Mutation.sortByKey(&edits);
+    try std.testing.expectEqualStrings("", edits[0].key);
+    try std.testing.expectEqualStrings("first", edits[1].value.?);
+    try std.testing.expect(edits[2].value == null);
+    try std.testing.expectEqualStrings("last", edits[3].value.?);
+    try std.testing.expectEqualStrings("ab", edits[4].key);
 }

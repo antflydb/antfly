@@ -17,6 +17,7 @@
 //! joins or cancels it before releasing source/publication state. Saturation
 //! leaves required work on the caller and never creates a private thread pool.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scheduler = @import("antfly_local_sources").sql_parallel_scheduler;
 const Window = @import("lake_index_text_directory.zig").RoutingCursor.Window;
 const Id = [32]u8;
@@ -102,7 +103,7 @@ fn copyBoundary(self: *Self, boundary: []const std.json.Value) !void {
     if (boundary.len == 0) return;
     const a = self.order_region.?.allocator();
     const bytes = try std.json.Stringify.valueAlloc(a, boundary, .{});
-    self.order_boundary = try std.json.parseFromSliceLeaky([]const std.json.Value, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
+    self.order_boundary = try record_reader.parseFromSliceLeaky([]const std.json.Value, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
 }
 pub fn deinit(self: *Self) void {
     if (self.task) |task| {

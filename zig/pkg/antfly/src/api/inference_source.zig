@@ -18,6 +18,7 @@
 //! Chat `source` parts also accept a pinned source-record resource, fetched here
 //! under remote-content policy so its private URL never reaches a model vendor.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const images = @import("antfly_image");
 const scraping = @import("antfly_scraping");
 const Attachment = @import("httpx").attachment_envelope.Attachment;
@@ -162,7 +163,7 @@ fn collect(a: A, value: V, selected: *std.ArrayList(Selected)) !void {
                 if (!std.mem.eql(u8, key, "type") and !std.mem.eql(u8, key, "source") and !std.mem.eql(u8, key, "detail")) return error.InvalidInferenceSource;
             }
             try validateDepth(source, 0);
-            const reference = std.json.parseFromValueLeaky(Reference, a, source, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceSource;
+            const reference = record_reader.parseFromValueLeaky(Reference, a, source, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceSource;
             try reference.validate();
             if (selected.items.len == 128) return error.InferenceRequestTooLarge;
             try selected.append(a, .{ .part = part, .reference = reference });
@@ -196,7 +197,7 @@ fn collectChatSources(a: A, request: V) !ChatSources {
                 continue;
             }
             try validateDepth(source, 0);
-            const resource = std.json.parseFromValueLeaky(Resource, a, source, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceSource;
+            const resource = record_reader.parseFromValueLeaky(Resource, a, source, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceSource;
             try resource.validate();
             try found.resources.append(a, .{ .part = part, .resource = resource });
         }

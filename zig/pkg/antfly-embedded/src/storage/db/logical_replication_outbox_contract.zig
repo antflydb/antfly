@@ -19,6 +19,7 @@
 //! before constructing these records. This checksum codec alone grants no row,
 //! transaction, publication, snapshot or filesystem authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const publisher = @import("../../system_catalog/logical_replication_publisher.zig");
 const capture = @import("../../system_catalog/logical_replication_capture.zig");
 const owner_mod = @import("../transaction_decision_owner.zig");
@@ -323,7 +324,7 @@ fn decodePage(a: A, bytes: []const u8, wire_budget: usize, comptime own_payloads
     const change_count = std.mem.readInt(u32, body[8..12], .little);
     const schema_count = std.mem.readInt(u32, body[12..16], .little);
     if (meta_len > body.len - 16 or change_count > publisher.max_feed_page or schema_count > 2 * change_count) return error.InvalidLogicalOutbox;
-    const meta = try std.json.parseFromSliceLeaky(PageMetadata, a, body[16..][0..meta_len], .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    const meta = try record_reader.parseFromSliceLeaky(PageMetadata, a, body[16..][0..meta_len], .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     try meta.header.validate();
     const changes = try a.alloc(Change, change_count);
     const schemas = try a.alloc(Schema, schema_count);

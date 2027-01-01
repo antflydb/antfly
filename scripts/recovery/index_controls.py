@@ -67,6 +67,7 @@ for marker in PROTECTION_MARKERS:
 SECONDARY_INDEX_VERSION = 6
 REPAIR = "index_repair.checkpoint"
 ROOT_POINTER = ".antfly-active-index-root"
+REBUILD = "rebuild.state"
 GENERATION = ".antfly-index-generation"
 LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
 SECONDARY_SUFFIXES = (".seg", ".log", ".tbl")
@@ -84,18 +85,44 @@ def repair_candidate(name):
     return name == REPAIR or name.startswith(REPAIR + ".tmp-")
 
 
+def _staged_name(name):
+    return ".tmp-" in name or name.endswith(".tmp")
+
+
 def secondary_candidate(name):
     return (
         name in LEANN_FILES
         or name in WAL_CONTROLS
         or name in (ROOT_POINTER, GENERATION)
         or repair_candidate(name)
+        or name.startswith(REBUILD)
         or name in ("manifest.bin", "wal.protection")
         or name.startswith("manifest-")
         or name.endswith(SECONDARY_SUFFIXES)
-        or ".tmp-" in name
-        or name.endswith(".tmp")
+        or _staged_name(name)
     )
+
+
+def require_settled_index_publication(path, primaries):
+    """Reject writer-owned staging without opening any encrypted payloads."""
+    if not _staged_name(path.name):
+        return
+    primary = next((p for p in path.parents if p in primaries), None)
+    if primary is None:
+        return
+    if path.parent == primary and repair_candidate(path.name):
+        raise ValueError("unfinished or invalid index repair checkpoint")
+    if path.parent.name in INDEX_DIRECTORIES:
+        # Source vectors can live outside indexes/, including in repair shadows.
+        native_member(path)
+    relative = path.relative_to(primary).parts
+    if "indexes" in relative:
+        parts = relative[relative.index("indexes") + 1 :]
+        if len(parts) == 1 and path.is_dir():
+            return  # A user index name can itself end in .tmp or contain .tmp-.
+    elif relative[0] != "change_journal":
+        return
+    raise ValueError(f"unfinished secondary index publication: {path}")
 
 
 def secondary_envelopes(path):
@@ -346,6 +373,27 @@ class IndexPayloads:
         return number
 
 
+def rebuild_identity(relative):
+    """Only direct children of an index bind the native owner generation."""
+    parts = relative
+    if len(parts) == 4 and parts[0].startswith(".repair-shadow-"):
+        parts = parts[1:]
+    if len(parts) != 3 or parts[0] != "indexes":
+        raise ValueError("invalid index rebuild cursor location")
+    filename = parts[2]
+    generation = 0
+    if filename != REBUILD:
+        match = re.fullmatch(r"rebuild\.state\.g-([0-9a-f]{16})", filename)
+        if match is None or not (generation := int(match[1], 16)):
+            raise ValueError("invalid index rebuild cursor generation")
+    return dict(
+        format="directory_index_artifact",
+        kind="index_rebuild_cursor",
+        index_name=parts[1],
+        artifact_id=generation,
+    )
+
+
 def secondary_members(generations, primaries, independent=()):
     """Identify mounted secondary files, including retained repair generations."""
     manifests = {}
@@ -402,6 +450,7 @@ def secondary_members(generations, primaries, independent=()):
         return _lsm_identity(store, parts, generations)
 
     for path in generations:
+        require_settled_index_publication(path, primaries)
         if unlogged_roots:
             if path.parent in unlogged_roots and path.name == "wal.protection":
                 continue
@@ -489,8 +538,11 @@ def secondary_members(generations, primaries, independent=()):
             raise ValueError(f"unrecognized secondary index file: {path}")
         if (len(parts) == 1 or path.name in WAL_CONTROLS) and path.is_dir():
             continue  # A text catalog directory is also called index.
-        if ".tmp-" in path.name or path.name.endswith(".tmp"):
-            raise ValueError("unfinished secondary index publication")
+        if path.name.startswith(REBUILD) and len(parts) > 1:
+            if path.is_dir():
+                raise ValueError("invalid index rebuild cursor file")
+            yield primary, path, rebuild_identity(relative)
+            continue
         if path.name == GENERATION:
             if (
                 len(relative) != 4
@@ -746,6 +798,18 @@ class PublishedRoots:
             "requires_key",
             "uses_retiring_archive_cipher",
         )
+        if kind == "index_rebuild_cursor" or path.name.startswith(REBUILD):
+            if (
+                any(
+                    item.get(k) != value for k, value in rebuild_identity(parts).items()
+                )
+                or type(item.get("artifact_id")) is not int
+                or {"shard", "lsm_scope"}.intersection(item)
+                or result.get("index_cipher") != "aes256-gcm"
+                or not verified
+            ):
+                raise ValueError("invalid index rebuild cursor receipt")
+            return
         if kind == "index_repair" or (len(parts) == 1 and repair_candidate(path.name)):
             if (
                 parts != (REPAIR,)
@@ -889,6 +953,7 @@ def index_restart_controls(base, copies):
                 "active_index_root",
                 "index_generation",
                 "index_repair",
+                "index_rebuild_cursor",
             ):
                 continue
         elif fmt == "directory_manifest_artifact":
@@ -996,6 +1061,11 @@ def frozen_index_controls(base, key, controls, observed):
                 check(index / "CURRENT")
             check(index / ROOT_POINTER)
             check(index / GENERATION)
+            for cursor in index.iterdir():
+                if not cursor.name.startswith(REBUILD):
+                    continue
+                rebuild_identity(cursor.relative_to(root).parts)
+                check(cursor)
             for name in INDEX_DIRECTORIES:
                 vector(index / name)
             store(index)
@@ -1222,6 +1292,11 @@ def secondary_commitment(root, base, copies, results):
         if item.get("kind", "").startswith("hbc_posting"):
             require_posting_owner(Path(*relative), item)
         sealed = Path(parent["path"]).parent.name == "primary-lsm"
+        if item.get("kind") == "index_rebuild_cursor" or path.name.startswith(REBUILD):
+            if any(
+                item.get(k) != value for k, value in rebuild_identity(relative).items()
+            ):
+                raise ValueError("misplaced index rebuild cursor")
         if item.get("kind") == "leann_graph" or (
             path.name in LEANN_FILES
             and "indexes" in relative

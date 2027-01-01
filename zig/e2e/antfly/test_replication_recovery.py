@@ -18,6 +18,7 @@
 import hashlib
 import json
 import os
+import secrets
 import socket
 import subprocess
 import time
@@ -28,6 +29,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 from helpers import execute_distributed_sql, wait_until
+from recovery_files import embedded_markers
 from replication_matrix import CATALOG_CAPABILITY_FIELDS, supports_hosted_catalog
 from replication_recovery_workload import (
     DELETED_KEYS,
@@ -83,7 +85,6 @@ def test_public_metadata_catalog_dispatch(
 ):
     """Drive DDL through metadata's public listener and read it on a data server."""
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     # Every voter must expose the same application contract, even when
     # only one of them currently owns background maintenance.
     contracts = []
@@ -229,7 +230,6 @@ def test_public_metadata_catalog_dispatch(
 def test_catalog_reopens_after_admin_listener_conflict(three_by_three_backup_cluster):
     """A failed public bind must leave the same peer, roots and journal usable."""
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         before = backups._create_cluster_table_when_admitted(
             cluster, session, "before_bind_failure", {"num_shards": 1}
@@ -263,21 +263,32 @@ def test_catalog_reopens_after_admin_listener_conflict(three_by_three_backup_clu
         # Neither a surviving warm voter nor the two other disks alone can
         # satisfy the next write. The failed owner must reopen for a quorum.
         cluster.restart_cold_majority(metadata=True, voters=(owner, (owner + 1) % 3))
-        after = backups._create_cluster_table_when_admitted(
+        # Exercise the cold quorum with a catalog write that does not start
+        # a new document timeline. Raft requires live decoder votes from
+        # every member for that additional step, even after a prior CREATE.
+        offline = (owner + 2) % 3
+        quorum = backups._create_cluster_table_when_admitted(
             cluster,
             session,
-            "after_bind_failure",
-            {"num_shards": 1},
-            offline_metadata=(owner + 2) % 3,
+            "quorum_after_bind_failure",
+            {"num_shards": 1, "schema": backups._indexed_body_schema()},
+            offline_metadata=offline,
         )
-        required = {int(before["table_id"]), int(after["table_id"])}
+        required = {int(before["table_id"]), int(quorum["table_id"])}
         assert len(required) == 2
 
-        def has_both_tables():
+        def has_tables():
             snapshot = cluster.metadata_snapshot(owner, request_timeout_s=5)
             return required <= {int(row["table_id"]) for row in snapshot["ranges"]}
 
-        assert wait_until(has_both_tables, timeout_s=45), cluster.debug_logs()
+        assert wait_until(has_tables, timeout_s=45), cluster.debug_logs()
+        cluster.restart_crashed_node(metadata=True, index=offline)
+        after = backups._create_cluster_table_when_admitted(
+            cluster, session, "after_bind_failure", {"num_shards": 1}
+        )
+        required.add(int(after["table_id"]))
+        assert len(required) == 3
+        assert wait_until(has_tables, timeout_s=45), cluster.debug_logs()
 
 
 @pytest.fixture
@@ -501,7 +512,6 @@ def test_windowed_batch_replays_through_nonvoter_after_cold_quorums(
 ):
     cluster = three_by_three_backup_cluster
     table = "windowed_batch_recovery"
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
@@ -595,7 +605,6 @@ def test_windowed_batch_replays_through_nonvoter_after_cold_quorums(
 def test_large_batch_repairs_a_lagging_cold_voter(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     table = "large_batch_recovery"
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1}
@@ -807,7 +816,6 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
     cluster = three_by_three_backup_cluster
     table = "replication_recovery"
     survivors = (1, 2)
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
@@ -874,6 +882,17 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             session, cluster.data_api_urls[0], table, table_id, confirm_commit
         )
 
+        # Ordinary ranked reads can serve a completed local prefix. Exercise
+        # the distributed admission barrier using a real minimum floor and
+        # prove this same query works on the survivor before removing quorum.
+        survivor = cluster.data_api_urls[2]
+        expected = {"updated": ["doc:first"]}
+        floor = assert_recovery_index(session, survivor, table, expected=expected)
+        assert floor
+        assert_recovery_index(
+            session, survivor, table, expected=expected, minimum_revision_token=floor
+        )
+
         # Keep the metadata quorum running while removing the data quorum.
         # A reachable data voter must reject strong reads on the retained rows.
         for process in cluster.data_procs[:2]:
@@ -881,7 +900,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         for process in cluster.data_procs[:2]:
             process.wait(timeout=10)
         assert_strong_document_reads_unavailable(
-            session, cluster.data_api_urls[2], table, "doc:first"
+            session, survivor, table, "doc:first", minimum_revision_token=floor
         )
 
         sql_unavailable = read_recovery_sql(session, cluster.data_api_urls[2], table)
@@ -923,23 +942,41 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         )
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
     three_by_three_backup_cluster, record_property
 ):
     _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=0)
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_rolling_restarts_replay_index_backlog(
     three_by_three_backup_cluster, record_property
 ):
     _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=8)
 
 
-def _rolling_restarts(cluster, record_property, *, backlog):
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",
+    reason="requires a disposable encrypted owner volume",
+)
+@backups._protected_replication_backends(owner_volume=True, transfer_key_id="transfer")
+def test_rolling_restarts_protect_index_backlog(
+    three_by_three_backup_cluster, record_property
+):
+    _rolling_restarts(
+        three_by_three_backup_cluster, record_property, backlog=8, protected=True
+    )
+
+
+def _rolling_restarts(cluster, record_property, *, backlog, protected=False):
     table = "rolling_recovery"
     rows = dict(INITIAL_ROWS)
+    if protected:
+        canary = secrets.token_hex(24)
+        rows["doc:retained"] = {"title": f"checkpoint {canary}"}
+        markers = tuple(embedded_markers(canary.encode()))
+        original_stores = {}
     deleted = DELETED_KEYS
     catalog_receipts = {}
 
@@ -948,10 +985,11 @@ def _rolling_restarts(cluster, record_property, *, backlog):
             cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
         )
         table_id = int(definition["table_id"])
-        assert wait_until(
+        topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
-        ), cluster.debug_logs()
+        )
+        assert topology and topology[0] == table_id, cluster.debug_logs()
         receipt = backups._batch_cluster_docs_when_writable(
             cluster, session, table, inserts=rows
         )
@@ -1083,6 +1121,15 @@ def _rolling_restarts(cluster, record_property, *, backlog):
                     deleted_keys=deleted,
                 )
 
+                if protected and not metadata:
+                    # The target has never opened this voter's disk. Read
+                    # the source inventory while its process is still down.
+                    node = cluster.data_node_ids[index]
+                    stores = backups._assert_table_protection(
+                        cluster, topology[1], markers, selected_nodes=(node,)
+                    )
+                    assert stores and not original_stores.keys() & stores.keys()
+                    original_stores.update(stores)
                 cluster.restart_crashed_node(metadata=metadata, index=index)
                 assert wait_until(
                     lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -1108,8 +1155,35 @@ def _rolling_restarts(cluster, record_property, *, backlog):
         data_survivors = tuple(
             voter for voter in range(len(cluster.data_procs)) if voter != writer
         )
+
+        def verify_reopened_stores():
+            inventory = []
+            observed = backups._assert_table_protection(
+                cluster,
+                topology[1],
+                (*markers, *embedded_markers(b"checkpoint superseded")),
+                inventory=inventory,
+            )
+            assert observed == original_stores
+            primaries = [entry for entry in inventory if entry[0].name == "table-db"]
+            assert len(primaries) == len(cluster.data_node_ids)
+            for primary, owner, ring, _ in primaries:
+                backups.verify_text_segments(
+                    cluster.cli_binary, primary, owner, ring, name=RECOVERY_INDEX
+                )
+            record_property("rolling_protected_stores", len(observed))
+            record_property("rolling_protected_text_indexes", len(primaries))
+
+        if protected:
+            backups._wait_for_index_publication(
+                cluster, topology[1], f"indexes/{RECOVERY_INDEX}/segments/*.seg"
+            )
         cluster.restart_cold_majority(metadata=True, voters=metadata_survivors)
-        cluster.restart_cold_majority(metadata=False, voters=data_survivors)
+        cluster.restart_cold_majority(
+            metadata=False,
+            voters=data_survivors,
+            inspect_stopped=verify_reopened_stores if protected else None,
+        )
         if configured:
             assert digest(target) == target_hash, (
                 "rolling target changed during restart"

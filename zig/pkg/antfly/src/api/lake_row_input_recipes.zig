@@ -16,6 +16,7 @@
 //! Index input recipes are shared by construction and relocation proof. Raw
 //! row hashes never certify an uncaptured external enrichment dependency.
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const A = std.mem.Allocator;
 pub const Recipe = struct {
@@ -145,7 +146,7 @@ pub fn plan(a: A, out: A, table: local.common_topology_records.TableRecord, sour
     defer arena.deinit();
     const ca = arena.allocator();
     const input_schema = table.schema_json;
-    const configs = try std.json.parseFromSliceLeaky(std.json.Value, ca, table.indexes_json, .{});
+    const configs = try ant_json.parseFromSliceLeaky(std.json.Value, ca, table.indexes_json, .{});
     if (configs == .object and configs.object.contains(ordering_name)) return error.InvalidLogicalRowIdentity;
     var result: std.ArrayList(Recipe) = .empty;
     for (desired.artifacts) |artifact| {
@@ -158,7 +159,7 @@ pub fn plan(a: A, out: A, table: local.common_topology_records.TableRecord, sour
         var all = false;
         var reusable = if (config) |value| configurationReusable(value) else true;
         if (artifact.kind == .text_segment) {
-            const text_config = try std.json.parseFromSliceLeaky(std.json.Value, ca, artifact.build_spec.?.text.config_json, .{});
+            const text_config = try ant_json.parseFromSliceLeaky(std.json.Value, ca, artifact.build_spec.?.text.config_json, .{});
             const field = text_config.object.get("field");
             all = field == null or field.? != .string or try @import("lake_index_native_text.zig").storesSource(text_config);
         }
@@ -249,11 +250,7 @@ fn normalize(schema: local.storage_schema.TableSchema, name: []const u8) ?[]cons
 }
 fn make(a: A, schema: []const u8, name: []const u8, configuration: []const u8, input: []const []const u8, reusable: bool) !Recipe {
     const sorted = try a.dupe([]const u8, input);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.order(u8, l, r) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(sorted);
     var columns: std.ArrayList([]const u8) = .empty;
     defer a.free(sorted);
     for (sorted, 0..) |path, i| {
@@ -264,7 +261,7 @@ fn make(a: A, schema: []const u8, name: []const u8, configuration: []const u8, i
     var normalization = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
     defer normalization.deinit();
     const temporary = normalization.allocator();
-    var logical = try std.json.parseFromSliceLeaky(std.json.Value, temporary, schema, .{});
+    var logical = try ant_json.parseFromSliceLeaky(std.json.Value, temporary, schema, .{});
     if (logical != .object) return error.InvalidLogicalRowIdentity;
     // Ordering is bound by layout/navigation, not by payload interpretation.
     // Consumer generations retain their own immutable coordinate spaces. Keep

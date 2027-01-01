@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const types = @import("../types.zig");
 const asset_producer = @import("asset_producer.zig");
 const document_extraction = @import("document_extraction.zig");
@@ -442,7 +443,7 @@ pub fn validateMediaOutputSource(alloc: Allocator, producer_json: []const u8, ch
     var chunker = try @import("../../../chunking/types.zig").parseConfigFromSlice(alloc, chunker_json);
     defer chunker.deinit(alloc);
     if (!chunker.isModelAware() or chunker.outputs_json.len == 0) return error.InvalidEnrichmentConfig;
-    var outputs = try std.json.parseFromSlice(@import("inference_chunker").outputs.Config, alloc, chunker.outputs_json, .{});
+    var outputs = try record_reader.parseFromSlice(@import("inference_chunker").outputs.Config, alloc, chunker.outputs_json, .{});
     defer outputs.deinit();
     var producer = try asset_producer.parseProducerConfig(alloc, producer_json);
     defer producer.deinit(alloc);

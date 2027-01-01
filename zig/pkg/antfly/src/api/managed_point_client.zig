@@ -15,6 +15,7 @@
 
 //! Coordinator transport for the exact voters selected by the metadata cut.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ops = @import("managed_point_operations.zig");
 const birth = @import("../metadata/managed_table_birth.zig");
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
@@ -35,31 +36,7 @@ pub const OwnedRow = struct {
     }
 };
 
-/// Only a starting ordinal in the current metadata cut. A collision or
-/// leadership change costs an extra probe. Never retain grants or URLs.
-pub const VoterHints = struct {
-    const Slot = std.atomic.Value(u64);
-    slots: [64]Slot = @splat(.init(0)),
-
-    fn tag(route: birth.PointRoute) u64 {
-        const cluster = std.hash.Wyhash.hash(route.range.group_id, &route.range.metadata_incarnation);
-        return std.hash.Wyhash.hash(cluster, &route.cohort_digest) << 8;
-    }
-
-    fn slot(self: *VoterHints, route: birth.PointRoute) *Slot {
-        return &self.slots[@intCast(route.range.group_id % self.slots.len)];
-    }
-
-    fn first(self: *VoterHints, route: birth.PointRoute) usize {
-        const value = self.slot(route).load(.monotonic);
-        const ordinal = value & 0xff;
-        return if (value == (tag(route) | ordinal) and ordinal < route.data_urls.len) @intCast(ordinal) else 0;
-    }
-
-    fn remember(self: *VoterHints, route: birth.PointRoute, index: usize) void {
-        if (index <= 0xff) self.slot(route).store(tag(route) | index, .monotonic);
-    }
-};
+pub const VoterHints = @import("managed_voter_hints.zig").VoterHints;
 
 pub const Client = struct {
     voters: ?*VoterHints = null,
@@ -146,7 +123,7 @@ pub const Client = struct {
             return responseFailure(response.status);
         }
         if (!std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) return error.ManagedWriteOutcomeUnknown;
-        const decoded = std.json.parseFromSlice(ops.WriteReceipt, a, response.body, .{}) catch return error.ManagedWriteOutcomeUnknown;
+        const decoded = record_reader.parseFromSlice(ops.WriteReceipt, a, response.body, .{}) catch return error.ManagedWriteOutcomeUnknown;
         defer decoded.deinit();
         if (decoded.value.term == 0 or decoded.value.index == 0) return error.ManagedWriteOutcomeUnknown;
         if (request.operation != null) {
@@ -221,7 +198,7 @@ pub const Client = struct {
             const budget = if (is_write)
                 try ops.WriteBudget.init(remaining, try caller.remainingTimeoutMs())
             else
-                ops.ReadBudget.init(remaining, !attempted and request.operation != null) catch break;
+                ops.ReadBudget.init(remaining, request.operation != null) catch break;
             attempted = true;
             var delivery: http.RequestDeliveryTracker = .{};
             var ms_buffer: [10]u8 = undefined;
@@ -261,11 +238,17 @@ pub const Client = struct {
                     else => continue,
                 }
             };
-            const not_proposed = if (response.singleHeader(outcome.raft_mutation_outcome_header) catch null) |value|
-                std.mem.eql(u8, value, outcome.raft_mutation_outcome_not_proposed)
+            // A proposal can also lose its position before commitment.
+            // Require the exact authenticated voter response. A timeout,
+            // a changed leader or an unqualified conflict is ambiguous.
+            const no_effect = if (response.singleHeader(outcome.raft_mutation_outcome_header) catch null) |value|
+                std.mem.eql(u8, value, outcome.raft_mutation_outcome_not_proposed) or
+                    (is_write and request.operation == null and response.status == 503 and
+                        std.mem.eql(u8, value, outcome.raft_mutation_outcome_not_applied) and
+                        std.mem.eql(u8, response.body, @errorName(error.ManagedWriteSuperseded)))
             else
                 false;
-            if ((response.status == 503 or response.status == 504) and (!is_write or not_proposed)) {
+            if ((response.status == 503 or response.status == 504) and (!is_write or no_effect)) {
                 std.crypto.secureZero(u8, response.body);
                 response.deinit(a);
                 continue;
@@ -299,10 +282,10 @@ fn responseFailure(status: u16) anyerror {
     };
 }
 
-test "managed coordinator retries only definitely unsubmitted writes" {
+test "managed coordinator retries only writes proven to have no effect" {
     const a = std.testing.allocator;
     const Fixture = struct {
-        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, conflicting_outcomes, lost_reply, no_outcome, proxy_offline, invalid_commit, denied, stale, duplicate, upgrade, read, read_handoff, read_unavailable, read_forbidden, read_receipt };
+        const Scenario = enum { not_sent, rejected_by_follower, superseded, mismatched_supersession, preproposal_timeout, ambiguous_timeout, conflicting_outcomes, lost_reply, no_outcome, proxy_offline, invalid_commit, denied, stale, duplicate, upgrade, read, read_handoff, read_unavailable, read_forbidden, read_receipt };
         mode: Scenario,
         calls: usize = 0,
         timeout_ms: u32 = 0,
@@ -319,11 +302,10 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
                 const budget = try ops.readIngressBudget(request.header(ops.read_remaining_ms_header));
                 try std.testing.expect(budget < self.timeout_ms);
-                if (self.calls == 1) {
-                    try std.testing.expect(budget > ops.read_timeout_ms and self.timeout_ms <= ops.max_receipt_read_ms);
-                    return .{ .status = 504 };
-                }
-                try std.testing.expect(budget <= ops.read_timeout_ms);
+                // A follower rejects the stale hint immediately. The next
+                // owner still needs a catalog check and a read barrier.
+                try std.testing.expect(budget > ops.read_timeout_ms and self.timeout_ms <= ops.max_receipt_read_ms);
+                if (self.calls == 1) return .{ .status = 503 };
                 const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
                 const result: Observation = .{ .observation = .unknown, .applied_index = 77 };
                 const body = try alloc.alloc(u8, Observation.wire_len);
@@ -370,6 +352,8 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                     .no_outcome => return .{ .status = 503 },
                     .proxy_offline => if (!std.mem.startsWith(u8, request.uri, "https://leader.invalid/")) return .{ .status = 503 },
                     .preproposal_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_not_proposed, "DeadlineExceeded"),
+                    .superseded => return reply(alloc, 503, outcome.raft_mutation_outcome_not_applied, "ManagedWriteSuperseded"),
+                    .mismatched_supersession => return reply(alloc, 503, outcome.raft_mutation_outcome_not_applied, "ManagedWriteOutcomeUnknown"),
                     .ambiguous_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_unknown, "ManagedWriteOutcomeUnknown"),
                     .conflicting_outcomes => return @import("http_route_helpers.zig").textResponseWithHeaders(alloc, 503, "", &.{
                         .{ .name = outcome.raft_mutation_outcome_header, .value = outcome.raft_mutation_outcome_not_proposed },
@@ -440,7 +424,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     route.replicas = &identities;
     route.data_urls = &.{ "http://user@rejected.invalid", "https://follower.invalid", "https://leader.invalid/" };
     const put: ops.WriteRequest = .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .row = .{ .json = @constCast("{}") } };
-    for ([_]Fixture.Scenario{ .not_sent, .rejected_by_follower, .preproposal_timeout }) |mode| {
+    for ([_]Fixture.Scenario{ .not_sent, .rejected_by_follower, .superseded, .preproposal_timeout }) |mode| {
         api.managed_voters = .{};
         fixture = .{ .mode = mode };
         const written = try client.write(a, route, put, .{});
@@ -448,7 +432,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
         try std.testing.expectEqual(@as(usize, 2), fixture.calls);
     }
     // A fresh client on the same server goes straight to the last successful
-    // voter. On transfer, retry only after an explicit non-proposal.
+    // voter. On transfer, retry only after a proven refusal.
     try std.testing.expectEqual(@as(usize, 2), api.managed_voters.first(route));
     _ = try (try api.managedPointClient()).write(a, route, put, .{});
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
@@ -469,7 +453,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     fixture = .{ .mode = .proxy_offline };
     _ = try client.write(a, fresh, put, .{});
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout, .conflicting_outcomes }) |mode| {
+    for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout, .mismatched_supersession, .conflicting_outcomes }) |mode| {
         api.managed_voters = .{};
         fixture = .{ .mode = mode };
         try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, put, .{}));
@@ -479,6 +463,9 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     var one_voter = route;
     one_voter.replicas = route.replicas[0..1];
     one_voter.data_urls = &.{"https://follower.invalid"};
+    try std.testing.expectError(error.ReadUnavailable, client.write(a, one_voter, put, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .mode = .superseded };
     try std.testing.expectError(error.ReadUnavailable, client.write(a, one_voter, put, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     fixture = .{ .mode = .preproposal_timeout };
@@ -498,6 +485,13 @@ test "managed coordinator retries only definitely unsubmitted writes" {
 
     var conditional = put;
     conditional.condition = .{ .preserve_private = 814 };
+    // A proof for one proposal cannot rule out an earlier execution of
+    // the same operation. Force the caller to reconcile its ticket.
+    var identified = conditional;
+    identified.operation = .{ .observed_index = 77, .principal = @splat(1), .id = @splat(2), .intent_digest = @splat(3) };
+    fixture = .{ .mode = .superseded };
+    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, identified, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     fixture = .{ .mode = .lost_reply };
     try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, conditional, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);

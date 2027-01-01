@@ -73,24 +73,26 @@ fn keyEnvelope(provider: record.KeyProvider, id: *const [64]u8) Envelope {
     return .{ .provider = provider, .identity = fileIdentity(id) };
 }
 
-pub fn wrap(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, cipher: *const Cipher) ![]u8 {
+pub fn wrap(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, cipher: *const Cipher) !record.SealedEnvelope {
     const id = try binding(config, index, term);
     var ring: keyring.Keyring = .{ .alloc = a, .io = io, .path = config.keyring_path, .wrapping_key_id = config.wrapping_key_id };
     var plain: [48]u8 = undefined;
     defer std.crypto.secureZero(u8, &plain);
     plain[0..16].* = cipher.file_id;
     plain[16..48].* = cipher.key;
-    return keyEnvelope(ring.provider(), &id).wrap(a, io, &plain);
+    return keyEnvelope(ring.provider(), &id).wrapTracked(a, io, &plain);
 }
 
-pub fn unlock(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, wrapped: []const u8) !Cipher {
+/// The opened key and the authenticated receipt belong to the same
+/// envelope. Only the receipt borrows the header, until the file takes it.
+pub fn unlock(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, wrapped: []const u8) !struct { cipher: Cipher, dependency: record.KeyDependency } {
     if (wrapped.len > max_wrapped) return error.InvalidSnapshotPayloadHeader;
     const id = try binding(config, index, term);
     var ring: keyring.Keyring = .{ .alloc = a, .io = io, .path = config.keyring_path };
     var plain: [48]u8 = undefined;
     defer std.crypto.secureZero(u8, &plain);
-    _ = try keyEnvelope(ring.provider(), &id).unlock(wrapped, &plain);
-    return .{ .file_id = plain[0..16].*, .key = plain[16..48].* };
+    const dependency = try keyEnvelope(ring.provider(), &id).unlock(wrapped, &plain);
+    return .{ .cipher = .{ .file_id = plain[0..16].*, .key = plain[16..48].* }, .dependency = dependency };
 }
 
 /// A source may flush between arbitrary writes. Only finish emits a short

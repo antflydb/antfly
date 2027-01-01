@@ -17,6 +17,7 @@
 //! rows only; selection publishes a head and inventory with the normal
 //! producer receipt, source guards, provenance and replay transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const publication = @import("artifact_publication.zig");
 const generations = @import("artifact_chunk_generation.zig");
 const extraction = @import("artifact_extraction_generation.zig");
@@ -165,7 +166,7 @@ fn requireExtractionEntry(a: Allocator, raw: []const u8, document: []const u8, p
         unit_count: u32,
         merge_plan: struct { from_generation: u64, to_generation: u64, status: []const u8 },
     };
-    const parsed = std.json.parseFromSlice(Header, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Header, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidBatchRequest,
     };
@@ -631,7 +632,7 @@ fn queuedPriorText(a: Allocator, txn: anytype, document: []const u8, producer: [
     const summary = try keys.documentUnitNavigationSummaryKeyAlloc(a, document, producer);
     defer a.free(summary);
     const raw = txn.get(summary) catch |err| if (err == error.NotFound) return false else return err;
-    const parsed = std.json.parseFromSlice(struct { text_head: []const u8 = "" }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(struct { text_head: []const u8 = "" }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -697,7 +698,7 @@ const PhysicalUnits = struct {
         if (count == 0) return .{ .keys_in_order = &.{} };
         const state = try keys.assetStateKeyAlloc(a, document, producer);
         const raw = txn.get(state) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
-        const parsed = std.json.parseFromSliceLeaky(struct { unit_keys: []const []const u8 }, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSliceLeaky(struct { unit_keys: []const []const u8 }, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidDocumentExtractionState,
         };
@@ -755,7 +756,7 @@ fn bindOmission(a: Allocator, txn: anytype, command: publication.Command, catalo
     var unit_count: u32 = 0;
     var physical: ?PhysicalUnits = null;
     if (old_root) |raw| {
-        const header = try std.json.parseFromSlice(PriorManifest, a, raw, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSlice(PriorManifest, a, raw, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         unit_count = header.value.unit_count;
         const selected = if (prior) |*view| view.plan.core.spec.output.count > 0 and try view.matchesRoot(a, raw) else false;
@@ -804,7 +805,7 @@ pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, c
             if (std.mem.eql(u8, effect.key, fence.key)) break effect.value orelse return error.InvalidBatchRequest;
         } else return error.InvalidBatchRequest;
         try plan.requireStagedRoot(a, txn, proposed_root);
-        const header = std.json.parseFromSlice(struct {
+        const header = record_reader.parseFromSlice(struct {
             source_fingerprint: []const u8,
             local_chunk_digest: ?[]const u8 = null,
             merge_plan: struct { status: []const u8 },
@@ -861,7 +862,7 @@ pub fn bindSelection(a: Allocator, txn: anytype, command: publication.Command, c
             }
         } else {
             const prior = prior_root orelse return error.EnrichmentSourceChanged;
-            const prior_header = try std.json.parseFromSlice(PriorManifest, a, prior, .{ .ignore_unknown_fields = true });
+            const prior_header = try record_reader.parseFromSlice(PriorManifest, a, prior, .{ .ignore_unknown_fields = true });
             defer prior_header.deinit();
             const prior_generation = if (adopting) directory.generation else directory.generation - 1;
             if (prior_header.value.generation != prior_generation) return error.EnrichmentSourceChanged;

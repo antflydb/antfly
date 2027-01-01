@@ -17,6 +17,8 @@
 //! are attached to immutable resources, so native DROP/cascade, checkpoints,
 //! portable catalog export and restore use the same identity/dependency cut.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 pub const labels = domain.security_labels;
@@ -34,7 +36,7 @@ pub fn decoderVersion(kernel: bool) u16 {
 pub fn applyAuthorityUpdate(a: A, txn: *local.storage_docstore.DocStore.Txn, group: u64, incarnation: [16]u8, bytes: []const u8) !void {
     const Update = storage.SelinuxAuthorityUpdate;
     if (bytes.len > Update.max_bytes) return error.InvalidMetadataTransitionEncoding;
-    const parsed = try std.json.parseFromSlice(Update, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Update, a, bytes, .{});
     defer parsed.deinit();
     if (!std.meta.eql(parsed.value.incarnation, incarnation)) return;
     try storage.applySelinuxAuthority(a, txn, group, parsed.value);
@@ -175,7 +177,7 @@ fn resolve(a: A, txn: *local.storage_docstore.DocStore.Txn, group: u64, intent: 
                     defer candidate_scratch.deinit();
                     const scratch = candidate_scratch.allocator();
                     const candidate_resource = (try storage.getById(scratch, txn, group, .routine, candidate.id)) orelse return error.InvalidCatalogRecord;
-                    const candidate_kind = try std.json.parseFromSliceLeaky(struct { kind: local.sql_catalog.routines.records.Kind }, scratch, candidate_resource.value.source_json, .{ .ignore_unknown_fields = true });
+                    const candidate_kind = try record_reader.parseFromSliceLeaky(struct { kind: local.sql_catalog.routines.records.Kind }, scratch, candidate_resource.value.source_json, .{ .ignore_unknown_fields = true });
                     if (candidate_kind.kind != .procedure) continue;
                     if (selected != null) return error.SqlAmbiguousFunction;
                     selected = candidate.signature;
@@ -232,7 +234,7 @@ fn replaceLabel(a: A, resource: domain.Resource, provider: []const u8, policy: [
     var entries: std.ArrayList(labels.Entry) = .empty;
     for (resource.sql_security_labels) |entry| if (!std.mem.eql(u8, entry.provider, provider)) try entries.append(a, entry);
     if (proposed) |label| try entries.append(a, .{ .provider = provider, .policy_digest = policy, .label = label });
-    std.mem.sort(labels.Entry, entries.items, {}, struct {
+    stable_sort.sort(labels.Entry, entries.items, {}, struct {
         fn less(_: void, left: labels.Entry, right: labels.Entry) bool {
             return std.mem.lessThan(u8, left.provider, right.provider);
         }

@@ -796,11 +796,18 @@ pub fn prepare(a: Allocator, cb: *const ops.ComputeBackend, state: State, reques
         // The controller supplies a group only at a synchronization boundary.
         // Stage reductions on private replacements before validation/clipping.
         if (state.collective) |group| {
+            // On a plan the collective reads the wrapped backend's tensors,
+            // once the pending work producing them has run.
+            if (@import("../plan/compute.zig").PlanCompute.fromBackend(&pending.backend)) |plan| {
+                for (pending.replacements) |replacement| _ = try plan.borrow(replacement.grad_accum.?);
+            }
             try group.begin();
             {
                 errdefer group.end() catch {};
+                const plan = @import("../plan/compute.zig").PlanCompute.fromBackend(&pending.backend);
                 for (pending.replacements) |replacement| {
-                    const tensor: *const @import("../ops/cuda/cuda_compute.zig").CudaTensor = @ptrCast(@alignCast(replacement.grad_accum.?));
+                    const raw = if (plan) |p| try p.borrow(replacement.grad_accum.?) else replacement.grad_accum.?;
+                    const tensor: *const @import("../ops/cuda/cuda_compute.zig").CudaTensor = @ptrCast(@alignCast(raw));
                     try group.reduce(tensor.buffer.ptr, try elements(state.slots[replacement.slot], limits), .average);
                 }
             }

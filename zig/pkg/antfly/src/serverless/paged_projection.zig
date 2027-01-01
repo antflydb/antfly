@@ -15,6 +15,7 @@
 
 //! Shared authenticated roots and ordered-key helpers for paged projections.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const manifest = @import("manifest/mod.zig");
 const tree = @import("graph_segment/page_tree.zig");
 const PageStore = @import("graph_segment/page_store.zig").PageStore;
@@ -92,7 +93,7 @@ pub fn load(a: A, pages: *PageStore, ref: manifest.ArtifactRef) !std.json.Parsed
     if (ref.metadata_version != metadata_version or (ref.kind != .vector_segment and ref.kind != .sparse_segment) or ref.byte_len > 1024 * 1024) return error.InvalidPagedProjectionRoot;
     const bytes = try pages.artifacts.getVerifiedAllocWithCancellationUsingAllocator(a, ref.artifact_id, ref.byte_len, ref.checksum, pages.cancellation);
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(Root, a, bytes, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(Root, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     const root = parsed.value;
     if ((root.format != 1 and root.format != 2 and root.format != 3) or root.kind != ref.kind or !std.mem.eql(u8, &root.domain, &pages.domain) or (ref.name.len != 0 and !std.mem.eql(u8, root.index_name, ref.name))) return error.InvalidPagedProjectionRoot;
@@ -142,11 +143,7 @@ pub fn applyMap(a: A, scratch: A, store: tree.Store, prior: ?tree.Ref, map: std.
     var it = map.iterator();
     var i: usize = 0;
     while (it.next()) |entry| : (i += 1) mutations[i] = .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
-    std.mem.sort(tree.Mutation, mutations, {}, struct {
-        fn less(_: void, l: tree.Mutation, rhs: tree.Mutation) bool {
-            return std.mem.lessThan(u8, l.key, rhs.key);
-        }
-    }.less);
+    tree.Mutation.sortByKey(mutations);
     if (store.pack_many != null) return tree.applyPacked(a, store, prior, mutations);
     return tree.apply(a, store, prior, mutations);
 }

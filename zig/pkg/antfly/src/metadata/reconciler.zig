@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const RestoreReadiness = @import("restore_readiness.zig");
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const initial_placement = @import("initial_placement.zig");
@@ -123,7 +124,7 @@ pub const QuePaxaGuard = struct {
     const Roster = [initial_placement.max_hosted_voters]raft_reconciler.PlacementIntent;
 
     fn members(evidence: *const StoreEvidenceIndex, group: u64, storage: *Roster) ?[]const raft_reconciler.PlacementIntent {
-        const topology = evidence.placement_topology_by_group.get(group) orelse return null;
+        const topology = evidence.placement_topology_by_group.getPtr(group) orelse return null;
         if (!initial_placement.supportsHostedVoterCount(topology.member_count)) return null;
         const intents = storage[0..topology.member_count];
         for (topology.quepaxa_nodes[0..intents.len], intents) |node, *intent|
@@ -516,14 +517,25 @@ pub const Reconciler = struct {
         defer manager.freeSplitTransitions(self.alloc, desired_splits);
         const desired_merges = try manager.listDesiredMergeTransitions(self.alloc);
         defer manager.freeMergeTransitions(self.alloc, desired_merges);
-        for (desired_splits) |*record| {
+        // Keep deferred intents in the epoch and reallocation checks. Only
+        // the ready prefix may provision a destination or enter the batch.
+        // An existing split must still be able to finish or roll back.
+        var ready_count: usize = 0;
+        for (desired_splits, 0..) |*record, i| {
             if (findSplitRecord(current.split_transitions, record.transition_id) == null) {
+                const id = record.table_contract.table_id;
+                if (current_tables.get(id) orelse manager.tables.get(id)) |table| {
+                    if (table.awaitingStatementTimeline()) continue;
+                }
                 @import("relational_topology_admission.zig").prepare(self.alloc, &record.table_contract, current.stores) catch |err| switch (err) {
                     error.RelationalTopologyProtocolUpgradeRequired, error.RelationalTopologyMigrationUnsupported => record.table_contract.integrity_protocol = .none,
                     else => return err,
                 };
             }
+            if (i != ready_count) std.mem.swap(transition_state.SplitTransitionRecord, record, &desired_splits[ready_count]);
+            ready_count += 1;
         }
+        const ready_splits = desired_splits[0..ready_count];
         for (desired_merges) |*record| {
             if (findMergeRecord(current.merge_transitions, record.transition_id) == null) {
                 @import("relational_topology_admission.zig").prepare(self.alloc, &record.table_contract, current.stores) catch |err| switch (err) {
@@ -532,7 +544,7 @@ pub const Reconciler = struct {
                 };
             }
         }
-        const split_provisioning_ranges = try allocSplitProvisioningRanges(self.alloc, desired_ranges, desired_splits);
+        const split_provisioning_ranges = try allocSplitProvisioningRanges(self.alloc, desired_ranges, ready_splits);
         defer self.alloc.free(split_provisioning_ranges);
 
         // A forced rebalance and a range transition both change Raft
@@ -553,7 +565,7 @@ pub const Reconciler = struct {
         const protected_placement_groups = try allocUnconvergedPlacementGroups(
             self.alloc,
             current,
-            desired_splits,
+            ready_splits,
             desired_merges,
             &evidence,
         );
@@ -656,6 +668,7 @@ pub const Reconciler = struct {
         try restores.indexProgress(current.restore_progresses);
         for (desired_placements) |desired| {
             {
+                if (active_transition_contracts.pinsPlacement(desired.record.group_id, current_ranges.get(desired.record.group_id))) continue;
                 if (!native_restore_capabilities.placementTargetCapable(desired)) continue;
                 if (membership_index.deferDesiredPlacement(desired.record.group_id, desired.record.local_node_id)) continue;
                 const contracting = membership_index.contracting(desired.record.group_id);
@@ -670,8 +683,11 @@ pub const Reconciler = struct {
                 var transition_intent = desired;
                 transition_intent.peer_node_ids = latched_peers orelse transition_peers orelse desired.peer_node_ids;
 
-                const effective = effectivePlacementIntent(&restores, &evidence, transition_intent);
+                var effective = effectivePlacementIntent(&restores, &evidence, transition_intent);
                 const existing = membership_index.currentIntent(effective.record.group_id, effective.record.local_node_id);
+                if (existing) |prior| {
+                    reconcileCompletedRestorePlacement(&effective, prior, current_ranges.get(effective.record.group_id));
+                }
                 if (existing == null or !placementIntentsEqual(existing.?, effective)) {
                     try placement_upserts.ensureUnusedCapacity(self.alloc, 1);
                     try placement_upsert_preconditions.ensureUnusedCapacity(self.alloc, 1);
@@ -748,7 +764,7 @@ pub const Reconciler = struct {
                 );
             }
         }
-        for (desired_splits) |desired| {
+        for (ready_splits) |desired| {
             const existing = findSplitRecord(current.split_transitions, desired.transition_id);
             if (existing == null) {
                 if (desired.table_contract.integrity_protocol == .none and
@@ -816,6 +832,10 @@ pub const Reconciler = struct {
                     current_table,
                     desired.table_contract,
                 )) continue;
+                if (current_table.awaitingStatementTimeline()) continue;
+                if (current_table.statement_timeline != null and
+                    (active_transition_contracts.get(current_table.table_id) != null or
+                        desired.online != null or desired.phase != .prepare or desired.rollback_reason != null)) continue;
                 if (!mergeTransitionDocIdentityCompatibleIndexed(current, &evidence, desired, .disallow_active)) continue;
                 try merge_upserts.ensureUnusedCapacity(self.alloc, 1);
                 merge_upserts.appendAssumeCapacity(
@@ -824,6 +844,10 @@ pub const Reconciler = struct {
                 continue;
             }
 
+            // The signed successor owns every phase after nomination.
+            if (current_tables.get(existing.?.table_contract.table_id)) |table| {
+                if (usesStatementMerge(table)) continue;
+            }
             // As with splits, only rollback intent is mutable after admission.
             var effective_record = try cloneMergeRecord(self.alloc, existing.?);
             var effective_record_owned = true;
@@ -871,6 +895,7 @@ pub const Reconciler = struct {
                     if (!native_restore_capabilities.rangeTargetsCapable(desired_range)) continue;
                 }
                 const current_range = current_ranges.get(group_id);
+                if (active_transition_contracts.pinsPlacement(group_id, current_range)) continue;
                 const transition_group =
                     active_transition_contracts.tableIdForGroup(
                         intent.record.group_id,
@@ -978,6 +1003,15 @@ pub const Reconciler = struct {
         }
         for (current.merge_transitions) |record| {
             if (findMergeRecord(desired_merges, record.transition_id) != null) continue;
+            if (current_tables.get(record.table_contract.table_id)) |table| {
+                if (usesStatementMerge(table)) {
+                    // The signed decision has already performed all topology
+                    // changes. Reclamation removes only the terminal row.
+                    if (record.phase == .rolled_back or (record.phase == .finalized and current_ranges.get(record.donor_group_id) == null))
+                        try merge_removals.append(self.alloc, record.transition_id);
+                    continue;
+                }
+            }
             const observation = findMergeObservation(current.merge_observations, record.transition_id) orelse defaultMergeObservation(record);
             if (!mergeTransitionCanRollback(record)) {
                 try merge_removals.append(self.alloc, record.transition_id);
@@ -1129,7 +1163,7 @@ pub const Reconciler = struct {
 
         const sorted_ranges = try self.alloc.dupe(table_manager.RangeRecord, current.ranges);
         defer self.alloc.free(sorted_ranges);
-        std.mem.sort(table_manager.RangeRecord, sorted_ranges, {}, struct {
+        stable_sort.sort(table_manager.RangeRecord, sorted_ranges, {}, struct {
             fn lessThan(_: void, a: table_manager.RangeRecord, b: table_manager.RangeRecord) bool {
                 if (a.table_id != b.table_id) return a.table_id < b.table_id;
                 return std.mem.order(u8, a.start_key, b.start_key) == .lt;
@@ -1158,6 +1192,10 @@ pub const Reconciler = struct {
 
         table_loop: for (current.tables) |table| {
             if (table.sql_persistence != null) continue;
+            if (table.awaitingStatementTimeline()) {
+                if (require_conclusive_scan) planning_conclusive = false;
+                continue;
+            }
             if (remaining_cluster_budget == 0) break;
             var guard = current.topology_guard;
 
@@ -1373,7 +1411,7 @@ pub const Reconciler = struct {
                     &planning_index,
                     range.group_id,
                     owned_split_key,
-                    if (retain_completed_splits) range.split_attempt_epoch else 0,
+                    range.split_attempt_epoch,
                 );
                 if (destination_group_id == 0) {
                     if (require_conclusive_scan) planning_conclusive = false;
@@ -1432,8 +1470,7 @@ pub const Reconciler = struct {
         now_realtime_ms: u64,
     ) bool {
         if (self.config.min_shard_merge_age_millis == 0) return true;
-        if (status.created_at_millis == 0) return true;
-        if (now_realtime_ms < status.created_at_millis) return false;
+        if (status.created_at_millis == 0 or now_realtime_ms < status.created_at_millis) return false;
         return now_realtime_ms - status.created_at_millis >= self.config.min_shard_merge_age_millis;
     }
 
@@ -1480,12 +1517,12 @@ pub const Reconciler = struct {
             }
         }
         for (current.merge_transitions) |record| {
-            if (self.config.automatic_transition_backend == .quepaxa) {
-                if (record.phase != .finalized and record.phase != .rolled_back) continue;
+            if (transitionPhaseTerminal(record.phase)) {
                 try self.shard_cooldowns.put(self.alloc, record.donor_group_id, cooldown_end_ms);
                 try self.shard_cooldowns.put(self.alloc, record.receiver_group_id, cooldown_end_ms);
                 continue;
             }
+            if (self.config.automatic_transition_backend == .quepaxa) continue;
             const observation = findMergeObservation(current.merge_observations, record.transition_id) orelse continue;
             switch (observation.receiver.phase) {
                 .finalized, .rolled_back => {
@@ -1560,6 +1597,58 @@ pub fn placementIntentsEqual(a: raft_reconciler.PlacementIntent, b: raft_reconci
         a.relocation_applied_sequence == b.relocation_applied_sequence and
         std.mem.eql(u64, a.peer_node_ids, b.peer_node_ids) and
         std.mem.eql(u64, a.learner_node_ids, b.learner_node_ids);
+}
+
+test "metadata reconciler keeps serving placement stable as disk usage changes and persists logical progress" {
+    const t = std.testing;
+    const desired: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 31, .replica_id = 2, .local_node_id = 4 },
+        .store_id = 4,
+        .peer_node_ids = &.{ 6, 4, 5 },
+        .serving_state = .serving,
+    };
+    var serving = desired;
+    serving.record.metadata_version = 2;
+    serving.relocation_doc_count_watermark = 1;
+    serving.relocation_disk_bytes_watermark = 18790;
+    serving.relocation_target_sequence = 5;
+    const state = CurrentMetadataState{
+        .placement_intents = &.{serving},
+        .merged_group_statuses = &.{.{ .group_id = 31, .doc_count = 1, .disk_bytes = 94208, .empty = false }},
+    };
+    var evidence = try StoreEvidenceIndex.init(t.allocator, state);
+    defer evidence.deinit();
+    var restores = try RestoreReadiness.init(t.allocator, &.{}, &.{});
+    defer restores.deinit();
+    // Same logical rows, more physical storage during a split.
+    try t.expect(placementIntentsEqual(serving, effectivePlacementIntent(&restores, &evidence, desired)));
+    const latest = try evidence.watermarkPtr(31);
+    latest.doc_count = 43;
+    latest.raft_target_index = 62;
+    const updated = effectivePlacementIntent(&restores, &evidence, desired);
+    try t.expectEqual(43, updated.relocation_doc_count_watermark);
+    try t.expectEqual(18790, updated.relocation_disk_bytes_watermark);
+    try t.expectEqual(5, updated.relocation_target_sequence);
+    var changed = desired;
+    changed.peer_node_ids = &.{ 6, 4, 7 };
+    try t.expect(!placementIntentsEqual(serving, effectivePlacementIntent(&restores, &evidence, changed)));
+    changed.record.local_node_id = 7;
+    changed.record.replica_id = 4;
+    changed.store_id = 7;
+    const newcomer = effectivePlacementIntent(&restores, &evidence, changed);
+    try t.expectEqual(.bootstrapping, newcomer.serving_state);
+    try t.expectEqual(43, newcomer.relocation_doc_count_watermark);
+    try t.expectEqual(94208, newcomer.relocation_disk_bytes_watermark);
+    try t.expectEqual(62, newcomer.relocation_target_sequence);
+
+    // Rebuild after losing every source report. The target must still
+    // install all previously observed documents before it can serve.
+    const cold = CurrentMetadataState{ .placement_intents = &.{updated} };
+    var rebuilt = try StoreEvidenceIndex.init(t.allocator, cold);
+    defer rebuilt.deinit();
+    const replacement = effectivePlacementIntent(&restores, &rebuilt, changed);
+    try t.expectEqual(43, replacement.relocation_doc_count_watermark);
+    try t.expectEqual(.bootstrapping, replacement.serving_state);
 }
 
 test "metadata reconciler diffs unordered shared catalogs with sparse membership and range changes" {
@@ -1740,6 +1829,106 @@ const NativeRestoreCapabilityIndex = struct {
     }
 };
 
+/// Placement planning inherits the mode, but the restore owner normally
+/// supplies its payload. Completion can retire the range intent before the
+/// final voter gets a persisted placement. Preserve real fetches and retire
+/// only an unchanged serving slot backed by a completed range restore.
+fn reconcileCompletedRestorePlacement(
+    desired: *raft_reconciler.PlacementIntent,
+    prior: raft_reconciler.PlacementIntent,
+    current: ?table_manager.RangeRecord,
+) void {
+    const previous = prior.record;
+    const record = &desired.record;
+    if (record.bootstrap_mode != .fetch_snapshot or previous.bootstrap_mode != .fetch_snapshot or
+        record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
+        record.native_return_plan != null or record.initial_fk_root_generation != 0 or
+        record.group_id != previous.group_id or record.local_node_id != previous.local_node_id or
+        record.replica_id != previous.replica_id or desired.store_id != prior.store_id) return;
+
+    // Keep the original source when a fetch cannot be retired. The planner
+    // borrows this data until clonePlacementIntent owns the proposed record.
+    record.snapshot_bootstrap = previous.snapshot_bootstrap;
+    record.backup_restore_bootstrap = previous.backup_restore_bootstrap;
+    if (previous.snapshot_bootstrap != null or previous.native_return_plan != null or previous.initial_fk_root_generation != 0 or
+        prior.serving_state != .serving or desired.serving_state != .serving or
+        prior.learner_node_ids.len != 0 or desired.learner_node_ids.len != 0 or
+        prior.relocation_generation != 0 or desired.relocation_generation != 0 or
+        desired.relocation_source_node_id != 0 or desired.relocation_source_store_id != 0 or desired.relocation_applied_sequence != 0 or
+        prior.relocation_source_node_id != 0 or prior.relocation_source_store_id != 0 or prior.relocation_applied_sequence != 0 or
+        !std.mem.eql(u64, prior.peer_node_ids, desired.peer_node_ids)) return;
+
+    const range = current orelse return;
+    if (range.group_id != record.group_id or range.restore_backup_id.len != 0 or range.restore_artifact_backup_id.len != 0 or
+        range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or range.restore_connection.len != 0 or
+        range.restore_artifact_size_bytes != 0 or range.restore_artifact_sha256.len != 0 or
+        range.restore_native_manifest_size_bytes != 0 or range.restore_native_manifest_sha256.len != 0 or
+        std.mem.eql(u8, &range.completed_restore_fingerprint, &table_manager.empty_restore_completion_fingerprint)) return;
+    if (previous.backup_restore_bootstrap) |backup| {
+        if (!table_manager.rangeRestoreCompletionMatches(range, backup.backup_id, backup.artifact_backup_id, backup.location)) return;
+        if (backup.destination_table_id != 0 and (backup.destination_table_id != range.table_id or
+            backup.destination_shard_id != table_manager.rangeDocIdentityShardId(range) or
+            backup.destination_range_id != table_manager.rangeDocIdentityRangeId(range))) return;
+    }
+    record.bootstrap_mode = .persisted;
+    record.backup_restore_bootstrap = null;
+}
+
+test "metadata reconciler retires only completed serving restore fetches" {
+    const t = std.testing;
+    const slot: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 4901, .replica_id = 1, .local_node_id = 5, .bootstrap_mode = .fetch_snapshot },
+        .peer_node_ids = &.{ 4, 5, 6 },
+        .store_id = 5,
+        .serving_state = .serving,
+    };
+    var range = table_manager.RangeRecord{ .table_id = 490, .group_id = 4901, .start_key = "", .end_key = null };
+    var desired = slot;
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    range.completed_restore_fingerprint = table_manager.restoreCompletionFingerprint("backup", "artifact", "repo");
+
+    // A prior planning round may have dropped the payload alone.
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.persisted, desired.record.bootstrap_mode);
+    var prior = slot;
+    prior.record.backup_restore_bootstrap = .{
+        .backup_id = "backup",
+        .artifact_backup_id = "other",
+        .location = "repo",
+        .snapshot_path = "range",
+        .connection = "local",
+        .artifact_size_bytes = 1,
+        .artifact_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    try t.expectEqualStrings("other", desired.record.backup_restore_bootstrap.?.artifact_backup_id);
+    prior.record.backup_restore_bootstrap.?.artifact_backup_id = "artifact";
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.persisted, desired.record.bootstrap_mode);
+    try t.expect(desired.record.backup_restore_bootstrap == null);
+
+    prior = slot;
+    prior.record.snapshot_bootstrap = .{ .from_node_id = 4, .snapshot_id = "learner" };
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    try t.expect(desired.record.snapshot_bootstrap != null);
+    prior = slot;
+    prior.serving_state = .replaying;
+    prior.learner_node_ids = &.{5};
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    range.restore_backup_id = "new";
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+}
+
 fn normalizeRestoreBootstrapIntent(
     restores: *const RestoreReadiness,
     intent: raft_reconciler.PlacementIntent,
@@ -1786,8 +1975,6 @@ fn effectivePlacementIntent(
     }
 
     const watermark = evidence.relocationWatermark(effective.record.group_id);
-    applyRelocationWatermark(&effective, watermark);
-
     if (existing) |current_intent| {
         effective.record.metadata_version = current_intent.record.metadata_version;
         effective.relocation_generation = current_intent.relocation_generation;
@@ -1803,10 +1990,14 @@ fn effectivePlacementIntent(
         applyRelocationWatermark(&effective, watermark);
 
         effective.serving_state = switch (current_intent.serving_state) {
-            // Serving is monotonic for one placement generation. Once the
-            // target has passed data and expanded-membership cutover, final
-            // voter contraction must not temporarily withdraw read service.
-            .serving => .serving,
+            // A serving replica already passed cutover. Disk size can
+            // change on every compaction or split copy. Never bump the
+            // signed placement version for capacity telemetry alone.
+            // Persist the logical floor even if reports disappear later.
+            .serving => blk: {
+                effective.relocation_disk_bytes_watermark = current_intent.relocation_disk_bytes_watermark;
+                break :blk .serving;
+            },
             .draining => .serving,
             // Promotion is monotonic as well. A cutover-ready replica may
             // already be a committed voter by the time a transiently missing
@@ -1820,6 +2011,7 @@ fn effectivePlacementIntent(
         return effective;
     }
 
+    applyRelocationWatermark(&effective, watermark);
     effective.serving_state = relocationTargetServingState(evidence, effective);
     if (effective.serving_state == .serving) return effective;
     if (effective.relocation_generation == 0) effective.relocation_generation = watermark.generation_hint;
@@ -1833,6 +2025,7 @@ fn effectivePlacementIntent(
 }
 
 const RelocationWatermark = struct {
+    has_base_status: bool = false,
     doc_count: u64 = 0,
     disk_bytes: u64 = 0,
     raft_target_index: u64 = 0,
@@ -1937,6 +2130,9 @@ pub const StoreEvidenceIndex = struct {
     };
 
     const PlacementTopology = struct {
+        // All intents contribute to the count. Retain the first source at
+        // the best serving rank, even when membership is ambiguous.
+        relocation_source: *const raft_reconciler.PlacementIntent,
         member_count: usize = 0,
         quepaxa: bool = false,
         quepaxa_nodes: [initial_placement.max_hosted_voters]u64 = @splat(0),
@@ -1953,9 +2149,7 @@ pub const StoreEvidenceIndex = struct {
     reports_by_store_group: std.AutoHashMapUnmanaged(u128, StoreGroupEvidence) = .empty,
     merged_status_by_group: std.AutoHashMapUnmanaged(u64, *const MergedGroupStatus) = .empty,
     placement_by_member: std.AutoHashMapUnmanaged(u128, ?*const raft_reconciler.PlacementIntent) = .empty,
-    placement_count_by_group: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     placement_topology_by_group: std.AutoHashMapUnmanaged(u64, PlacementTopology) = .empty,
-    relocation_source_by_group: std.AutoHashMapUnmanaged(u64, *const raft_reconciler.PlacementIntent) = .empty,
     relocation_watermark_by_group: std.AutoHashMapUnmanaged(u64, RelocationWatermark) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, current: CurrentMetadataState) !StoreEvidenceIndex {
@@ -1998,16 +2192,16 @@ pub const StoreEvidenceIndex = struct {
         for (current.placement_intents) |*intent| {
             const member = try self.placement_by_member.getOrPut(alloc, placementNodeKey(intent.record.group_id, intent.record.local_node_id));
             member.value_ptr.* = if (member.found_existing) null else intent;
-            const count = try self.placement_count_by_group.getOrPut(alloc, intent.record.group_id);
-            if (!count.found_existing) count.value_ptr.* = 0;
-            count.value_ptr.* += 1;
-
             const topology_entry = try self.placement_topology_by_group.getOrPut(
                 alloc,
                 intent.record.group_id,
             );
-            if (!topology_entry.found_existing) topology_entry.value_ptr.* = .{};
             const topology = topology_entry.value_ptr;
+            if (!topology_entry.found_existing) {
+                topology.* = .{ .relocation_source = intent };
+            } else if (relocationSourceRank(intent.serving_state) > relocationSourceRank(topology.relocation_source.serving_state)) {
+                topology.relocation_source = intent;
+            }
             if (intent.record.bootstrap_mode == .quepaxa_genesis) topology.quepaxa = true;
             if (topology.member_count < topology.quepaxa_nodes.len and
                 intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving and
@@ -2039,10 +2233,6 @@ pub const StoreEvidenceIndex = struct {
                 topology.ambiguous = true;
             }
 
-            const source = try self.relocation_source_by_group.getOrPut(alloc, intent.record.group_id);
-            if (!source.found_existing or relocationSourceRank(intent.serving_state) > relocationSourceRank(source.value_ptr.*.serving_state)) {
-                source.value_ptr.* = intent;
-            }
             const watermark = try self.relocation_watermark_by_group.getOrPut(alloc, intent.record.group_id);
             if (!watermark.found_existing) watermark.value_ptr.* = .{};
             mergePlacementWatermark(watermark.value_ptr, intent.*);
@@ -2058,9 +2248,7 @@ pub const StoreEvidenceIndex = struct {
         self.reports_by_store_group.deinit(self.alloc);
         self.merged_status_by_group.deinit(self.alloc);
         self.placement_by_member.deinit(self.alloc);
-        self.placement_count_by_group.deinit(self.alloc);
         self.placement_topology_by_group.deinit(self.alloc);
-        self.relocation_source_by_group.deinit(self.alloc);
         self.relocation_watermark_by_group.deinit(self.alloc);
         self.* = undefined;
     }
@@ -2113,7 +2301,8 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn placementCount(self: *const StoreEvidenceIndex, group_id: u64) usize {
-        return self.placement_count_by_group.get(group_id) orelse 0;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return 0;
+        return topology.member_count;
     }
 
     fn hasFullHealthyPlacement(
@@ -2121,7 +2310,7 @@ pub const StoreEvidenceIndex = struct {
         group_id: u64,
         status: MergedGroupStatus,
     ) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         if (!topology.initialized or topology.ambiguous or topology.member_count == 0) return false;
         if (topology.voter_count != topology.member_count or
             topology.voter_count > std.math.maxInt(u16))
@@ -2143,7 +2332,7 @@ pub const StoreEvidenceIndex = struct {
     }
 
     pub fn isQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         return topology.quepaxa;
     }
 
@@ -2166,7 +2355,7 @@ pub const StoreEvidenceIndex = struct {
         config: Reconciler.Config,
         now_ms: u64,
     ) bool {
-        const topology = self.placement_topology_by_group.get(status.group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(status.group_id) orelse return false;
         if (topology.quepaxa or !topology.initialized or topology.ambiguous or topology.member_count == 0 or
             topology.voter_count != topology.member_count or !status.leader_known or status.leader_store_id == 0)
             return false;
@@ -2200,7 +2389,7 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn freshQuePaxaVoters(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64, quorum_only: bool) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         if (!topology.quepaxa or topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
             topology.voter_count != topology.member_count) return false;
         const nodes = topology.quepaxa_nodes[0..topology.member_count];
@@ -2255,8 +2444,8 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn relocationSource(self: *const StoreEvidenceIndex, group_id: u64) ?raft_reconciler.PlacementIntent {
-        const intent = self.relocation_source_by_group.get(group_id) orelse return null;
-        return intent.*;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return null;
+        return topology.relocation_source.*;
     }
 
     fn relocationWatermark(self: *const StoreEvidenceIndex, group_id: u64) RelocationWatermark {
@@ -2269,15 +2458,10 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn buildRelocationWatermarks(self: *StoreEvidenceIndex, current: CurrentMetadataState) !void {
-        var base_groups = std.AutoHashMapUnmanaged(u64, void).empty;
-        defer base_groups.deinit(self.alloc);
-        var healthy_runtime = std.AutoHashMapUnmanaged(u64, RelocationWatermark).empty;
-        defer healthy_runtime.deinit(self.alloc);
-
         if (current.merged_group_statuses.len > 0) {
             for (current.merged_group_statuses) |status| {
-                try base_groups.put(self.alloc, status.group_id, {});
                 const watermark = try self.watermarkPtr(status.group_id);
+                watermark.has_base_status = true;
                 mergeObservedWatermark(watermark, status.doc_count, status.disk_bytes, status.updated_at_millis, true);
             }
         } else {
@@ -2295,8 +2479,8 @@ pub const StoreEvidenceIndex = struct {
             var latest_it = latest_by_group.iterator();
             while (latest_it.next()) |entry| {
                 const status = entry.value_ptr.*;
-                try base_groups.put(self.alloc, status.group_id, {});
                 const watermark = try self.watermarkPtr(status.group_id);
+                watermark.has_base_status = true;
                 mergeObservedWatermark(watermark, status.doc_count, status.disk_bytes, status.updated_at_millis, true);
             }
         }
@@ -2304,22 +2488,18 @@ pub const StoreEvidenceIndex = struct {
         for (current.stores) |*store| {
             if (!healthyStore(store.*)) continue;
             for (store.runtime_statuses) |status| {
-                const entry = try healthy_runtime.getOrPut(self.alloc, status.group_id);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
+                // Only a merged or latest group status admits runtime evidence.
+                // The maxima commute, so fold directly into that group's entry.
+                const watermark = self.relocation_watermark_by_group.getPtr(status.group_id) orelse continue;
+                if (!watermark.has_base_status) continue;
                 mergeObservedWatermark(
-                    entry.value_ptr,
+                    watermark,
                     status.doc_count,
                     status.disk_bytes,
                     @divTrunc(status.updated_at_ns, std.time.ns_per_ms),
                     true,
                 );
             }
-        }
-        var base_it = base_groups.iterator();
-        while (base_it.next()) |entry| {
-            const runtime = healthy_runtime.get(entry.key_ptr.*) orelse continue;
-            const watermark = try self.watermarkPtr(entry.key_ptr.*);
-            mergeRelocationWatermark(watermark, runtime);
         }
 
         // Exact placement-owned reports can advance relocation. Reports from a
@@ -2389,14 +2569,6 @@ fn mergeObservedWatermark(
     if (doc_count > watermark.doc_count) watermark.doc_count = doc_count;
     if (relocationStatusHasVisibleDocuments(doc_count) and disk_bytes > watermark.disk_bytes) watermark.disk_bytes = disk_bytes;
     if (include_generation_hint and updated_at_millis >= watermark.generation_hint) watermark.generation_hint = updated_at_millis +| 1;
-}
-
-fn mergeRelocationWatermark(target: *RelocationWatermark, source: RelocationWatermark) void {
-    target.has_visible_data = target.has_visible_data or source.has_visible_data;
-    if (source.doc_count > target.doc_count) target.doc_count = source.doc_count;
-    if (source.disk_bytes > target.disk_bytes) target.disk_bytes = source.disk_bytes;
-    if (source.raft_target_index > target.raft_target_index) target.raft_target_index = source.raft_target_index;
-    if (source.generation_hint > target.generation_hint) target.generation_hint = source.generation_hint;
 }
 
 const MembershipTransitionIndex = struct {
@@ -2722,7 +2894,7 @@ fn allocUnconvergedPlacementGroups(
             try groups.append(alloc, entry.key_ptr.*);
         }
     }
-    std.mem.sort(u64, groups.items, {}, comptime std.sort.asc(u64));
+    stable_sort.sort(u64, groups.items, {}, comptime std.sort.asc(u64));
     return try groups.toOwnedSlice(alloc);
 }
 
@@ -2883,6 +3055,24 @@ test "metadata reconciler rejects duplicate exact store identities" {
     try std.testing.expect(evidence.storeForIntent(intent) == null);
 }
 
+test "metadata reconciler counts all members and keeps the first highest ranked relocation source" {
+    var placements: [4]raft_reconciler.PlacementIntent = undefined;
+    for (&placements, 0..) |*intent, i| {
+        intent.* = .{
+            .record = .{ .group_id = 42, .replica_id = i + 1, .local_node_id = i + 10 },
+            .store_id = 100 + i,
+            .peer_node_ids = &.{ 10, 11, 12, 13 },
+            .serving_state = if (i == 0) .replaying else if (i == 3) .draining else .serving,
+        };
+    }
+    var index = try StoreEvidenceIndex.init(std.testing.allocator, .{ .placement_intents = &placements });
+    defer index.deinit();
+    try std.testing.expectEqual(4, index.placementCount(42));
+    try std.testing.expectEqual(101, index.relocationSource(42).?.store_id);
+    try std.testing.expectEqual(0, index.placementCount(43));
+    try std.testing.expect(index.relocationSource(43) == null);
+}
+
 test "metadata reconciler rejects duplicate placement member evidence" {
     const intent: raft_reconciler.PlacementIntent = .{
         .record = .{ .group_id = 15013, .replica_id = 1, .local_node_id = 101 },
@@ -2912,6 +3102,7 @@ test "metadata reconciler rejects duplicate placement member evidence" {
         .stores = &stores,
     });
     defer evidence.deinit();
+    try std.testing.expectEqual(2, evidence.placementCount(15013));
     try std.testing.expect(evidence.placementForMember(15013, 101) == null);
     try std.testing.expect(!relocationTargetCutoverReady(&evidence, intent));
 }
@@ -2963,7 +3154,7 @@ fn allocExpandedTransitionPeerNodeIds(
             try peers.append(alloc, current_intent.record.local_node_id);
         }
     }
-    std.mem.sort(u64, peers.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, peers.items, {}, std.sort.asc(u64));
     return try peers.toOwnedSlice(alloc);
 }
 
@@ -3184,6 +3375,32 @@ fn mergedGroupStatus(current: CurrentMetadataState, group_id: u64) ?MergedGroupS
         group_id,
     ) orelse return null;
     return mergeRuntimeGroupFacts(fallback, current.stores, current.placement_intents, current.ranges, group_id);
+}
+
+test "metadata reconciler admits runtime maxima only for groups with base status" {
+    var reports = [_]table_manager.RuntimeGroupStatusReport{
+        .{ .group_id = 7, .doc_count = 9, .disk_bytes = 20, .updated_at_ns = 100 * std.time.ns_per_ms },
+        .{ .group_id = 7, .doc_count = 4, .disk_bytes = 80, .updated_at_ns = 50 * std.time.ns_per_ms },
+        .{ .group_id = 8, .doc_count = 99, .disk_bytes = 100, .updated_at_ns = 500 * std.time.ns_per_ms },
+    };
+    const stores = [_]table_manager.StoreRecord{.{
+        .store_id = 1,
+        .node_id = 1,
+        .live = true,
+        .health_class = "healthy",
+        .runtime_statuses = &reports,
+    }};
+    var evidence = try StoreEvidenceIndex.init(std.testing.allocator, .{
+        .stores = &stores,
+        .merged_group_statuses = &.{.{ .group_id = 7, .doc_count = 1 }},
+        .placement_intents = &.{.{ .record = .{ .group_id = 8, .replica_id = 1, .local_node_id = 2 }, .store_id = 2, .peer_node_ids = &.{2} }},
+    });
+    defer evidence.deinit();
+    const observed = evidence.relocationWatermark(7);
+    try std.testing.expectEqual(9, observed.doc_count);
+    try std.testing.expectEqual(80, observed.disk_bytes);
+    try std.testing.expectEqual(101, observed.generation_hint);
+    try std.testing.expectEqual(0, evidence.relocationWatermark(8).doc_count);
 }
 
 test "metadata reconciler trusts captured merged group status" {
@@ -3558,6 +3775,7 @@ fn mergeHealthyGroupStatusFallback(
     group_id: u64,
 ) ?MergedGroupStatus {
     var latest: ?table_manager.GroupStatusReport = null;
+    var creation: table_manager.GroupCreationEvidence = .{};
     var leader_evidence: table_manager.GroupLeaderEvidence = .{};
     var voter_set_evidence: table_manager.VoterSetEvidence = .{};
     var healthy_voter_reports: u16 = 0;
@@ -3592,6 +3810,7 @@ fn mergeHealthyGroupStatusFallback(
                 healthy_voter_reports +|= 1;
                 counted_voter_for_store = true;
             }
+            creation.observe(status);
             leader_evidence.observe(store.store_id, status);
             voter_set_evidence.observe(status);
             transition_pending = transition_pending or status.transition_pending;
@@ -3614,7 +3833,7 @@ fn mergeHealthyGroupStatusFallback(
         .disk_bytes = base.disk_bytes,
         .disk_bytes_known = base.disk_bytes_known,
         .empty = base.empty,
-        .created_at_millis = base.created_at_millis,
+        .created_at_millis = creation.first_seen_millis,
         .updated_at_millis = base.updated_at_millis,
         .leader_known = false,
         .leader_store_id = 0,
@@ -3855,8 +4074,8 @@ fn deriveAutomaticSplitDestinationId(
     split_key: []const u8,
     prior_split_epoch: u64,
 ) u64 {
-    // A rolled-back QuePaxa destination stays reserved. Rotate the bounded
-    // candidate set only when the source has durably advanced its epoch.
+    // A retired merge donor or rolled-back mounted group stays reserved.
+    // Rotate only when admission durably advances the source epoch.
     const seed = if (prior_split_epoch == 0) @as(u64, 0x5a1d_2026_d35a) else std.hash.Wyhash.hash(
         0x5a1d_2026_d35a,
         &std.mem.toBytes(std.mem.nativeToLittle(u64, prior_split_epoch)),
@@ -3944,6 +4163,7 @@ const ActiveTransitionContractIndex = struct {
         schema_json: []const u8,
         read_schema_json: []const u8,
         indexes_json: []const u8,
+        placements_pinned: bool = false,
 
         fn fromContract(
             contract: transition_state.TransitionTableContract,
@@ -4015,14 +4235,14 @@ const ActiveTransitionContractIndex = struct {
         for (current.split_transitions) |record| {
             if (transitionPhaseTerminal(record.phase)) continue;
             try record.table_contract.validateForSplit();
-            try self.addContract(record.table_contract);
+            try self.addContract(record.table_contract, record.phase == .cutover_pending);
         }
         for (current.merge_transitions) |record| {
             if (transitionPhaseTerminal(record.phase)) continue;
             try record.table_contract.validateForMerge(
                 record.allow_doc_identity_reassignment,
             );
-            try self.addContract(record.table_contract);
+            try self.addContract(record.table_contract, record.phase == .cutover_pending or record.phase == .rolling_back);
         }
         var contract_it = self.by_table.iterator();
         while (contract_it.next()) |entry| {
@@ -4032,6 +4252,7 @@ const ActiveTransitionContractIndex = struct {
             ) orelse return error.TransitionTableContractViolated;
             if (!entry.value_ptr.matches(current_table))
                 return error.TransitionTableContractViolated;
+            if (!usesStatementMerge(current_table)) entry.value_ptr.placements_pinned = false;
         }
 
         const group_capacity = try std.math.mul(
@@ -4067,6 +4288,7 @@ const ActiveTransitionContractIndex = struct {
     fn addContract(
         self: *ActiveTransitionContractIndex,
         contract: transition_state.TransitionTableContract,
+        pin_placements: bool,
     ) !void {
         try contract.validate();
         const configuration = TableConfiguration.fromContract(contract);
@@ -4074,9 +4296,8 @@ const ActiveTransitionContractIndex = struct {
         if (entry.found_existing) {
             if (!entry.value_ptr.eql(configuration))
                 return error.ConflictingTableTransitionContract;
-            return;
-        }
-        entry.value_ptr.* = configuration;
+        } else entry.value_ptr.* = configuration;
+        if (pin_placements) entry.value_ptr.placements_pinned = true;
     }
 
     fn addGroup(
@@ -4171,6 +4392,12 @@ const ActiveTransitionContractIndex = struct {
         return self.by_table.get(table_id);
     }
 
+    fn pinsPlacement(self: *const ActiveTransitionContractIndex, group_id: u64, range: ?table_manager.RangeRecord) bool {
+        // Split destinations have a transition contract before a public range.
+        const table_id = if (range) |r| r.table_id else self.tableIdForGroup(group_id) orelse return false;
+        return (self.get(table_id) orelse return false).placements_pinned;
+    }
+
     fn tableIdForGroup(
         self: *const ActiveTransitionContractIndex,
         group_id: u64,
@@ -4188,6 +4415,19 @@ const ActiveTransitionContractIndex = struct {
 
 fn transitionPhaseTerminal(phase: transition_state.TransitionPhase) bool {
     return phase == .finalized or phase == .rolled_back;
+}
+
+pub fn usesStatementMerge(table: table_manager.TableRecord) bool {
+    return table.requires_statement_timeline or table.statement_timeline != null;
+}
+
+// Both ordinary drivers can see a plain prepare record. Resolve ownership
+// from the physical table before any observation, admission or cleanup.
+pub fn allowOrdinaryMerge(alloc: std.mem.Allocator, store: anytype, group: u64, record: transition_state.MergeTransitionRecord) !bool {
+    const contract = record.table_contract;
+    const table = try store.getTable(alloc, group, contract.table_id) orelse return false;
+    defer table_manager.freeTable(alloc, table);
+    return !usesStatementMerge(table) and std.mem.eql(u8, table.name, contract.table_name);
 }
 
 fn tableMatchesTransitionContract(
@@ -4767,6 +5007,54 @@ test "metadata reconciler provisions split destination without publishing overla
     try std.testing.expect(findPlacementIntent(plan.placement_upserts, 103, 1) != null);
     try std.testing.expectEqual(@as(usize, 1), plan.split_admissions.len);
     try std.testing.expectEqual(@as(usize, 0), plan.split_upserts.len);
+}
+
+test "metadata reconciler keeps primary placement while a requested split awaits statement activation" {
+    const a = std.testing.allocator;
+    var manager = table_manager.TableManager.init(a);
+    defer manager.deinit();
+    const table: table_manager.TableRecord = .{ .table_id = 10, .name = "docs", .desired_replica_count = 1, .requires_statement_timeline = true };
+    const source: table_manager.RangeRecord = .{ .group_id = 101, .range_id = 101, .table_id = 10, .start_key = "" };
+    try manager.upsertTable(table);
+    try manager.upsertRange(source);
+    try manager.requestSplit(.{ .transition_id = 7003, .table_id = 10, .source_group_id = 101, .destination_group_id = 103, .split_key = "doc:m" });
+    const candidates = [_]@import("state.zig").CandidatePlacementInfo{.{
+        .node_id = 1,
+        .role = "data",
+        .failure_domain = "",
+        .priority = 0,
+        .status_tag = .preferred,
+        .retain_current = true,
+    }};
+    var reconciler = Reconciler.init(a);
+    defer reconciler.deinit();
+    var plan = try reconciler.computePlan(&manager, &.{1}, &candidates, .{
+        .tables = &.{table},
+        .ranges = &.{source},
+        .reallocation_request = .{ .request_id = 1, .requested_at_ms = 1 },
+    });
+    defer plan.deinit(a);
+    try std.testing.expect(findPlacementIntent(plan.placement_upserts, 101, 1) != null);
+    try std.testing.expect(findPlacementIntent(plan.placement_upserts, 103, 1) == null);
+    try std.testing.expectEqual(0, plan.range_upserts.len);
+    try std.testing.expectEqual(0, plan.split_admissions.len);
+    try std.testing.expect(!plan.range_reallocation_complete and plan.clear_reallocation_request == null);
+
+    // The manager retains the requested attempt until the catalog is ready.
+    const requested = try manager.listDesiredSplitTransitions(a);
+    defer manager.freeSplitTransitions(a, requested);
+    try std.testing.expectEqual(1, requested.len);
+    const admitted = try manager.listRanges(a);
+    defer manager.freeRanges(a, admitted);
+    var recovery = try reconciler.computePlan(&manager, &.{1}, &candidates, .{
+        .tables = &.{table},
+        .ranges = admitted,
+        .split_transitions = requested,
+    });
+    defer recovery.deinit(a);
+    try std.testing.expect(findPlacementIntent(recovery.placement_upserts, 103, 1) != null);
+    try std.testing.expectEqual(0, recovery.split_admissions.len);
+    try std.testing.expectEqual(1, recovery.split_steps.len);
 }
 
 test "metadata reconciler never publishes a split epoch without atomic admission" {
@@ -7439,6 +7727,25 @@ test "metadata reconciler plans an automatic split from fresh group status" {
         .max_shards_per_table = 8,
         .median_key_lookup = lookup.iface(),
     });
+    {
+        var pending = tables[0];
+        pending.requires_statement_timeline = true;
+        var waiting = table_manager.TableManager.init(std.testing.allocator);
+        defer waiting.deinit();
+        try waiting.upsertTable(pending);
+        try waiting.upsertRange(ranges[0]);
+        var blocked = try reconciler.computePlan(&waiting, &.{}, &.{}, .{
+            .tables = &.{pending},
+            .ranges = ranges,
+            .placement_intents = &placements,
+            .stores = &stores,
+            .reallocation_request = .{ .request_id = 1, .requested_at_ms = 1 },
+        });
+        defer blocked.deinit(std.testing.allocator);
+        try std.testing.expectEqual(0, blocked.split_admissions.len);
+        try std.testing.expectEqual(0, waiting.split_intents.count());
+        try std.testing.expect(!blocked.range_reallocation_complete);
+    }
     var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
         .tables = tables,
         .ranges = ranges,
@@ -7451,6 +7758,29 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try std.testing.expectEqual(@as(u64, 4001), plan.split_admissions[0].record.source_group_id);
     try std.testing.expect(plan.split_admissions[0].record.destination_group_id != 0);
     try std.testing.expectEqualStrings("t/YmV0YQ/eA", plan.split_admissions[0].record.split_key.?);
+    {
+        // A merge can leave the same source and median with no active row
+        // for its old right child. Raft must allocate a fresh child.
+        const previous = plan.split_admissions[0].record;
+        var merged = ranges[0];
+        merged.split_attempt_epoch = previous.attempt_epoch;
+        var after = table_manager.TableManager.init(std.testing.allocator);
+        defer after.deinit();
+        try after.upsertTable(tables[0]);
+        try after.upsertRange(merged);
+        var repeated = try reconciler.computePlan(&after, &.{}, &.{}, .{
+            .tables = tables,
+            .ranges = &.{merged},
+            .placement_intents = &placements,
+            .stores = &stores,
+        });
+        defer repeated.deinit(std.testing.allocator);
+        try std.testing.expectEqual(1, repeated.split_admissions.len);
+        const next = repeated.split_admissions[0].record;
+        try std.testing.expectEqualStrings(previous.split_key.?, next.split_key.?);
+        try std.testing.expectEqual(previous.attempt_epoch + 1, next.attempt_epoch);
+        try std.testing.expect(next.destination_group_id != previous.destination_group_id);
+    }
     reconciler.config.tenant_isolation = .{ .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 2, .catalog_epoch = 10 }} };
     // A pending automatic intent is durable and must keep its original key.
     // Compare a new plan with identical inputs and no prior intent.
@@ -7678,6 +8008,7 @@ test "metadata reconciler requires fresh matching QuePaxa voters and explicit te
                 .doc_count = 2,
                 .disk_bytes = 30,
                 .disk_bytes_known = true,
+                .created_at_millis = 1,
                 .updated_at_millis = now,
                 .local_voter = true,
                 .voter_count = nodes.len,
@@ -7798,6 +8129,7 @@ test "metadata reconciler reserves shard limits across concurrent tenant splits 
             .doc_count = 2,
             .disk_bytes = 30,
             .disk_bytes_known = true,
+            .created_at_millis = 1,
             .updated_at_millis = now,
             .local_leader = true,
             .local_voter = true,
@@ -8595,6 +8927,7 @@ test "metadata reconciler plans an automatic merge from adjacent small fresh gro
                     .disk_bytes = 20,
                     .disk_bytes_known = true,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -8608,6 +8941,7 @@ test "metadata reconciler plans an automatic merge from adjacent small fresh gro
                     .disk_bytes = 15,
                     .disk_bytes_known = true,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -8739,6 +9073,7 @@ test "metadata reconciler does not automatically merge incompatible doc identity
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -8747,6 +9082,7 @@ test "metadata reconciler does not automatically merge incompatible doc identity
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -8841,6 +9177,7 @@ test "metadata reconciler does not automatically merge stale doc identity range 
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -8849,6 +9186,7 @@ test "metadata reconciler does not automatically merge stale doc identity range 
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9014,6 +9352,73 @@ test "metadata reconciler allows explicit merge with doc identity reassignment o
     defer exhausted_plan.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 0), exhausted_plan.merge_upserts.len);
+}
+
+test "metadata reconciler nominates a statement merge once and leaves every phase to its owner" {
+    const a = std.testing.allocator;
+    const table: table_manager.TableRecord = .{
+        .table_id = 414,
+        .name = "docs",
+        .requires_statement_timeline = true,
+        .statement_timeline = .{ .activation_epoch = 3, .lineage = @splat(1) },
+    };
+    const ranges = [_]table_manager.RangeRecord{
+        .{ .group_id = 4141, .range_id = 4141, .table_id = 414, .start_key = "", .end_key = "m" },
+        .{ .group_id = 4142, .range_id = 4142, .table_id = 414, .start_key = "m" },
+    };
+    var manager = table_manager.TableManager.init(a);
+    defer manager.deinit();
+    try manager.replaceTopology(&.{table}, &ranges);
+    try manager.requestMerge(.{
+        .transition_id = 41401,
+        .table_id = 414,
+        .donor_group_id = 4142,
+        .receiver_group_id = 4141,
+        .allow_doc_identity_reassignment = true,
+    });
+    var reconciler = Reconciler.init(a);
+    defer reconciler.deinit();
+    var state: CurrentMetadataState = .{
+        .tables = &.{table},
+        .ranges = &ranges,
+        .merged_group_statuses = &.{ .{ .group_id = 4141 }, .{ .group_id = 4142 } },
+    };
+    var admission = try reconciler.computePlan(&manager, &.{}, &.{}, state);
+    defer admission.deinit(a);
+    try std.testing.expectEqual(1, admission.merge_upserts.len);
+    try std.testing.expectEqual(.prepare, admission.merge_upserts[0].phase);
+    try std.testing.expect(admission.merge_upserts[0].online == null);
+    state.merge_transitions = admission.merge_upserts;
+    // Lost status would normally latch an ordinary rollback. Exercise
+    // both a desired record and a handoff with no local merge intent.
+    state.merged_group_statuses = state.merged_group_statuses[0..1];
+    for ([_]bool{ true, false }) |desired| {
+        if (!desired) try std.testing.expect(manager.removeMergeIntent(41401));
+        for ([_]transition_state.TransitionPhase{ .prepare, .cutover_pending, .rolling_back, .rolled_back, .finalized }) |phase| {
+            admission.merge_upserts[0].phase = phase;
+            var contracts = try ActiveTransitionContractIndex.init(a, state);
+            defer contracts.deinit();
+            try std.testing.expectEqual(phase == .cutover_pending or phase == .rolling_back, contracts.pinsPlacement(4141, ranges[0]));
+            try std.testing.expectEqual(phase == .cutover_pending or phase == .rolling_back, contracts.pinsPlacement(4142, null));
+            try std.testing.expect(!contracts.pinsPlacement(4143, null));
+            var replay = try reconciler.computePlan(&manager, &.{}, &.{}, state);
+            defer replay.deinit(a);
+            try std.testing.expectEqual(0, replay.merge_upserts.len);
+            try std.testing.expectEqual(0, replay.merge_steps.len);
+            try std.testing.expectEqual(@as(usize, @intFromBool(!desired and phase == .rolled_back)), replay.merge_removals.len);
+        }
+    }
+
+    try std.testing.expect(manager.removeRange(4142));
+    const merged: table_manager.RangeRecord = .{ .group_id = 4141, .range_id = 4141, .table_id = 414, .start_key = "" };
+    try manager.upsertRange(merged);
+    state.ranges = &.{merged};
+    var retired = try reconciler.computePlan(&manager, &.{}, &.{}, state);
+    defer retired.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{41401}, retired.merge_removals);
+    try std.testing.expectEqual(0, retired.merge_steps.len);
+    try std.testing.expectEqual(0, retired.range_removals.len);
+    try std.testing.expectEqual(0, retired.range_upserts.len);
 }
 
 test "metadata reconciler blocks merge replay when one side lacks doc identity status" {
@@ -9218,6 +9623,7 @@ test "metadata reconciler does not merge when a replica is missing healthy group
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9226,6 +9632,7 @@ test "metadata reconciler does not merge when a replica is missing healthy group
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9294,6 +9701,7 @@ test "metadata reconciler does not merge when authoritative voter reports are in
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9304,6 +9712,7 @@ test "metadata reconciler does not merge when authoritative voter reports are in
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9367,6 +9776,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9384,6 +9794,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
             .group_statuses = @constCast((&[_]table_manager.GroupStatusReport{
                 .{
                     .group_id = 41331,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_voter = true,
                     .voter_count = 2,
@@ -9393,6 +9804,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9410,6 +9822,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
             .group_statuses = @constCast((&[_]table_manager.GroupStatusReport{
                 .{
                     .group_id = 41332,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_voter = true,
                     .voter_count = 2,
@@ -9441,6 +9854,18 @@ test "metadata reconciler does not merge under-replicated groups when placement 
     defer plan.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 0), plan.merge_upserts.len);
+}
+
+test "metadata reconciler requires evidence of the minimum automatic merge age" {
+    var planner = Reconciler.initWithConfig(std.testing.allocator, .{ .min_shard_merge_age_millis = 20 });
+    defer planner.deinit();
+    const unknown = MergedGroupStatus{ .group_id = 4 };
+    try std.testing.expect(!planner.groupOldEnoughForMerge(unknown, 100));
+    try std.testing.expect(!planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 110 }, 100));
+    try std.testing.expect(!planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 81 }, 100));
+    try std.testing.expect(planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 80 }, 100));
+    planner.config.min_shard_merge_age_millis = 0;
+    try std.testing.expect(planner.groupOldEnoughForMerge(unknown, 100));
 }
 
 test "metadata reconciler does not merge shards that are younger than the merge age threshold" {
@@ -9728,6 +10153,7 @@ test "metadata reconciler does not merge below min shards per table" {
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9736,6 +10162,7 @@ test "metadata reconciler does not merge below min shards per table" {
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },

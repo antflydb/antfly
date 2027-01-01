@@ -2893,6 +2893,55 @@ pub const CudaCompute = struct {
         return output.intoTensor();
     }
 
+    /// `residual + linear(attention(q, k, v))` for a vision encoder block
+    /// whose rotary pass left F16 keys and values (`splitRotaryQkvF16Kv`) and
+    /// whose biased projections take the vendor bias epilogue
+    /// (`bf16BiasEpilogue`): the long F16 key/value tiles write their rows as
+    /// BF16 (`launchAttentionTilesLongF16KvBf16Out`), the output projection
+    /// reads them directly (`matmulBf16WeightBiasF32Out`), and the residual
+    /// is added by the ordinary elementwise add. The separate nodes wrote the
+    /// attention rows in F32 and staged them to BF16 in another pass. The
+    /// tower's output is not bit for bit the separate nodes' (the GB10's
+    /// vendor GEMM does not give the same bits for the two routes' inputs);
+    /// the Qwen3-VL image scores stay as close to the BF16 oracle or closer
+    /// (1 image max |d| 0.0022 -> 0.0016, 8 images 0.0325 both). Declines
+    /// (the nodes run as recorded) for F32 keys, pages under the long
+    /// schedule's key count, other widths, or without the bias epilogue.
+    pub fn visionAttentionOutputResidual(cb: *const ops.ComputeBackend, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq: usize, heads: usize, dim: usize, weight_ct: CT, bias_ct: CT, residual_ct: CT, rows: usize, hidden: usize) !?CT {
+        if (!owns(cb)) return null;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.resident_training_cache or
+            self.lazy_host_store != null or self.cublaslt == null or !bf16BiasEpilogue(self, rows, hidden, hidden)) return null;
+        const q = tensorFromCt(q_ct);
+        const k = tensorFromCt(k_ct);
+        const v = tensorFromCt(v_ct);
+        const weight = tensorFromCt(weight_ct);
+        const bias = tensorFromCt(bias_ct);
+        const residual = tensorFromCt(residual_ct);
+        if (q.dtype != .f32 or q.quant_type != null or k.dtype != .f16 or v.dtype != .f16 or k.quant_type != null or v.quant_type != null) return null;
+        if (!isBf16Weight(weight) or weight.quant_type != null or bias.dtype != .f32 or residual.dtype != .f32 or residual.quant_type != null) return null;
+        for ([_]*const CudaTensor{ q, k, v, weight, bias, residual }) |t| if (t.strict_resident_training) return null;
+        if (dim == 0 or heads * dim != hidden or batch * seq != rows or seq < @import("../../tile/attention_unmasked.zig").tile_long_min_keys) return null;
+        const count = try checkedMul(rows, hidden);
+        if (q.elem_count != count or k.elem_count != count or v.elem_count != count or residual.elem_count != count or
+            weight.elem_count != try checkedMul(hidden, hidden) or bias.elem_count != hidden) return null;
+        if (self.kernels.attention_tiles_long_f16kv_bf16out_d64_token_major == null) return null;
+        var staged = try allocOperationScratch(self, try checkedMul(count, 2));
+        defer releaseDeviceBuffer(self, &staged);
+        var output = try OwnedF32Output.alloc2(self, rows, hidden, count);
+        defer output.deinit();
+        if (!try self.kernels.launchAttentionTilesLongF16KvBf16Out(&self.ctx, staged, q.buffer, k.buffer, v.buffer, batch, seq, heads, dim, 1.0 / @sqrt(@as(f32, @floatFromInt(dim))))) return null;
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        self.stats.launch_qwen3vl_vision_attention += 1;
+        self.stats.attention_tiles_f16_launches += 1;
+        self.stats.launch_attention += 1;
+        try self.cublaslt.?.matmulBf16WeightBiasF32Out(&self.ctx, output.buffer, staged, weight.buffer, bias.buffer, cublasLtWorkspace(self), rows, hidden, hidden);
+        self.lighton.vision_bias_epilogue_calls += 1;
+        const projected = output.intoTensor();
+        defer freeTensor(self, projected);
+        return try binaryElementwise(self, residual_ct, projected, .add);
+    }
+
     pub fn allocLightOnF32Tensor(self: *CudaCompute, rows: usize, width: usize, destination: ?buffer_mod.DeviceBuffer) !CT {
         const count = try checkedMul(rows, width);
         const bytes = try checkedMul(count, @sizeOf(f32));
@@ -13144,6 +13193,35 @@ fn normWarpRowsBf16Eligible(width: usize) bool {
     return width <= 1024 and width % 4 == 0;
 }
 
+/// A BF16-projection sublayer's input norm, written as the BF16 rows its
+/// GEMMs read and nothing else: bit for bit the F32 RMS norm
+/// (`launchRmsNormF32`) followed by `launchF32ToBf16`. Rows of up to 1,024
+/// values take the warp-row form (`normWarpRowsBf16`); wider rows the
+/// one-block-per-row tree (`antfly_rms_tree_bf16`: the 256-thread
+/// `antfly_row_rms_tree_inverse`, scale then weight, rounded to nearest
+/// even once), which is `antfly_rms_norm_f32`'s arithmetic at every width
+/// but its 2,560-wide register schedule. The F32 rows (four bytes a value
+/// written and read back) are never made.
+/// Rows 2,560 wide keep the F32 norm's register schedule: `f32_rows` holds
+/// its rows before the conversion (`preNormF32Scratch`).
+fn preNormRowsBf16(self: *CudaCompute, out: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, width: usize, eps: f32, warp_rows: bool, f32_rows: buffer_mod.DeviceBuffer) !void {
+    if (warp_rows) return self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, out, input, weight, rows, width, eps);
+    const values = try checkedMul(rows, width);
+    if (f32_rows.ptr != 0) {
+        try self.kernels.launchRmsNormF32(&self.ctx, f32_rows, input, weight, rows, width, eps);
+        return self.kernels.launchF32ToBf16(&self.ctx, out, f32_rows, values);
+    }
+    if (rows > std.math.maxInt(u32) or width > std.math.maxInt(u32)) return error.InvalidShape;
+    if (out.len < try checkedMul(values, 2) or input.len < try checkedMul(values, 4) or weight.len < try checkedMul(width, 4)) return error.InvalidShape;
+    try self.lighton.activation.runRms(&self.ctx, .{ out.ptr, input.ptr, weight.ptr }, @intCast(rows), @intCast(width), eps, 0);
+}
+
+/// The F32 rows `preNormRowsBf16` needs for `width` (none but at 2,560).
+fn preNormF32Scratch(self: *CudaCompute, rows: usize, width: usize, warp_rows: bool) !buffer_mod.DeviceBuffer {
+    if (warp_rows or width != 2560) return .{};
+    return allocDeviceBuffer(self, try checkedMul(try checkedMul(rows, width), @sizeOf(f32)));
+}
+
 const gated_ffn_max_chunks = 64;
 
 /// Rows per chunk for a several-thousand-row BF16-projection sublayer: a
@@ -13155,6 +13233,13 @@ const gated_ffn_max_chunks = 64;
 /// a layer run one schedule. Fewer than 4,096 rows, or weights that do not
 /// fit, run as one chunk: at 1,549 rows (the 0.6B reranker's 8 x 128 set)
 /// the chunks' launches cost more than the traffic they save.
+/// Whether `weight_bytes` of a layer's weights and a quarter-L2 row chunk fit
+/// in three quarters of L2 (`l2RowChunk`'s condition for chunking).
+pub fn l2HoldsWeights(self: *const CudaCompute, weight_bytes: usize) bool {
+    const l2 = self.ctx.info.l2_cache_bytes;
+    return l2 != 0 and weight_bytes + l2 / 4 <= l2 / 4 * 3;
+}
+
 pub fn l2RowChunk(self: *const CudaCompute, rows: usize, bytes_per_row: usize, weight_bytes: usize) usize {
     const l2 = self.ctx.info.l2_cache_bytes;
     if (rows < 4096 or l2 == 0 or bytes_per_row == 0) return rows;
@@ -13192,7 +13277,7 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     // The pre-norm writes its F32 rows beside the BF16 ones the GEMMs read
     // (the kernel's contract); both are this call's temporaries.
     const narrow_norm = pre_norm != null and normWarpRowsBf16Eligible(hidden);
-    var normed = if (pre_norm != null and !narrow_norm) try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32))) else buffer_mod.DeviceBuffer{};
+    var normed = if (pre_norm != null) try preNormF32Scratch(self, rows, hidden, narrow_norm) else buffer_mod.DeviceBuffer{};
     defer releaseDeviceBuffer(self, &normed);
     const ffn_chunk_rows = l2RowChunk(self, rows, intermediate * 2 * @sizeOf(f32), try checkedMul(try checkedMul(hidden, intermediate), 4));
     const ffn_padded_rows = if (pre_norm != null) (std.math.divCeil(usize, rows, ffn_chunk_rows) catch unreachable) * ffn_chunk_rows else rows;
@@ -13211,9 +13296,20 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     if (chunk_count > gated_ffn_max_chunks) return null;
     const padded_rows = ffn_padded_rows;
     const chunk_wide = try checkedMul(chunk_rows, intermediate);
-    var gate_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
+    // Gate and up weights too large to stay in L2 beside a row chunk
+    // (Qwen3-VL's 2,048 x 6,144 pair) write their GEMM outputs as BF16, the
+    // checkpoint's activation precision, and the product reads them
+    // (`runSeparateBf16Inputs`): the F32 rows (8 bytes a row x intermediate
+    // value written and read back, with no chunk to keep them in L2) cost
+    // 122 ms of an 8-image request and 42 ms at 8 x 1k on the GB10, and the
+    // scores moved toward the BF16 oracle (8 x 1k max |d| 0.0278 -> 0.0276,
+    // one image 0.0022 -> 0.0016 with the tower change). Pairs that fit keep
+    // F32 outputs in L2.
+    const bf16_pair = !l2HoldsWeights(self, try checkedMul(try checkedMul(hidden, intermediate), 4));
+    const value_bytes: usize = if (bf16_pair) 2 else @sizeOf(f32);
+    var gate_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, value_bytes));
     defer releaseDeviceBuffer(self, &gate_values);
-    var up_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
+    var up_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, value_bytes));
     defer releaseDeviceBuffer(self, &up_values);
     var product = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
     defer releaseDeviceBuffer(self, &product);
@@ -13233,6 +13329,19 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         const start = chunk * chunk_rows;
         const n = @min(chunk_rows, padded_rows - start);
         const source = buffer_mod.DeviceBuffer{ .ptr = activation.buffer.ptr + start * hidden * 2, .len = n * hidden * 2 };
+        if (bf16_pair) {
+            const pair_request: cublaslt_mod.CublasLt.DenseRequest = .{ .precision = .bf16, .output_precision = .bf16, .rows = n, .in_dim = hidden, .out_dim = intermediate };
+            gate_plans[chunk] = .{ .vendor = blas.preflightDense(&self.ctx, pair_request, .{ .dst = gate_values, .input = source, .weight = gate.buffer, .workspace = workspace }) catch |err| switch (err) {
+                error.CublasLtUnsupported => return null,
+                else => return err,
+            } };
+            up_plans[chunk] = .{ .vendor = blas.preflightDense(&self.ctx, pair_request, .{ .dst = up_values, .input = source, .weight = up.buffer, .workspace = workspace }) catch |err| {
+                gate_plans[chunk].deinit();
+                return if (err == error.CublasLtUnsupported) null else err;
+            } };
+            prepared += 1;
+            continue;
+        }
         gate_plans[chunk] = try prepareBf16Projection(self, gate_values, source, gate.buffer, workspace, n, hidden, intermediate, false) orelse return null;
         up_plans[chunk] = prepareBf16Projection(self, up_values, source, up.buffer, workspace, n, hidden, intermediate, false) catch |err| {
             gate_plans[chunk].deinit();
@@ -13253,12 +13362,7 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     if (pre_norm) |norm| {
         // The ordinary F32 norm narrowed once, so the GEMMs read exactly what
         // staging the separate norm's output would give them.
-        if (narrow_norm) {
-            try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
-        } else {
-            try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
-            try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
-        }
+        try preNormRowsBf16(self, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps, narrow_norm, normed);
         self.stats.launch_norm += 1;
         self.stats.launch_norm_rms += 1;
         self.stats.bf16_cublaslt_activation_staging_calls += 1;
@@ -13268,6 +13372,10 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         const n = @min(chunk_rows, rows - start);
         try g.submit(self);
         try u.submit(self);
+        if (bf16_pair) {
+            try self.lighton.activation.runSeparateBf16Inputs(&self.ctx, .{ product.ptr + start * intermediate * 2, gate_values.ptr, up_values.ptr }, @intCast(n * intermediate));
+            continue;
+        }
         try self.lighton.activation.runSeparate(&self.ctx, .{ product.ptr + start * intermediate * 2, gate_values.ptr, up_values.ptr }, @intCast(n * intermediate));
     }
     if (down_plan) |*plan| try plan.submit(self) else try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, product, down.buffer, input.buffer, workspace, rows, intermediate, hidden);
@@ -13382,10 +13490,11 @@ fn bf16ProjectionCausalAttention(ctx: *anyopaque, request: *const ops.PreNormCau
     };
     if (!packed_rows and !tiles_mod.eligible(&tiles_request_probe)) return null;
 
-    // Rows of up to 1,024 values narrow the warp-row norm in its own pass;
-    // wider rows write the F32 norm and convert it.
+    // Rows of up to 1,024 values narrow the warp-row norm in its own pass,
+    // wider rows the block-tree norm's (`preNormRowsBf16`).
     const narrow_norm = normWarpRowsBf16Eligible(hidden);
-    var normed = if (narrow_norm) buffer_mod.DeviceBuffer{} else try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32)));
+    if (!narrow_norm) try self.lighton.activation.init(&self.ctx);
+    var normed = try preNormF32Scratch(self, rows, hidden, narrow_norm);
     defer releaseDeviceBuffer(self, &normed);
     // Row chunks keep a chunk's F32 keys and values (and its queries, which
     // the head pass rewrites in place) in L2 between the GEMMs and the head
@@ -13444,12 +13553,7 @@ fn bf16ProjectionCausalAttention(ctx: *anyopaque, request: *const ops.PreNormCau
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
     defer if (operation_profile) |*scope| scope.end();
-    if (narrow_norm) {
-        try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
-    } else {
-        try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
-        try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
-    }
+    try preNormRowsBf16(self, normed_bf16, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps, narrow_norm, normed);
     for (0..chunk_count) |chunk| {
         const start = chunk * chunk_rows;
         const n = @min(chunk_rows, rows - start);
@@ -22987,6 +23091,48 @@ fn groupedAttentionKeysF16Op(ctx: *anyopaque, rows: CT) anyerror!?CT {
     var output = try OwnedF32Output.fromOwnedShapeBytes(self, try dupeShape(self.allocator, input.shape), input.elem_count, try checkedMul(input.elem_count, @sizeOf(u16)));
     defer output.deinit();
     try self.kernels.launchF32ToF16(&self.ctx, output.buffer, input.buffer, input.elem_count);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .f16;
+    return result;
+}
+
+/// `ComputeBackend.groupedAttentionRetainF16`: the kept tail of an F16
+/// prefix copied as bytes, then the kept new F32 rows converted as
+/// `groupedAttentionKeysF16` converts them, into one new F16 tensor.
+fn groupedAttentionRetainF16Op(ctx: *anyopaque, request: *const ops.GroupedAttentionRetainF16Request) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!@import("unmasked_gqa_flash.zig").supported(self.ctx.info.compute_major, self.ctx.info.driver_version, 1, 1, 256)) return null;
+    const r = request;
+    const rows = tensorFromCt(r.rows);
+    try ensureF32(rows);
+    if (rows.elem_count % r.width != 0 or rows.elem_count / r.width < r.real) return error.InvalidShape;
+    const total = r.prefix_rows + r.real;
+    const drop = total - r.keep;
+    const row_bytes = try checkedMul(r.width, @sizeOf(u16));
+    const count = try checkedMul(r.keep, r.width);
+    const shape = try self.allocator.alloc(i64, 2);
+    shape[0] = @intCast(r.keep);
+    shape[1] = @intCast(r.width);
+    var output = try OwnedF32Output.fromOwnedShapeBytes(self, shape, count, try checkedMul(count, @sizeOf(u16)));
+    defer output.deinit();
+    var written: usize = 0;
+    if (r.prefix) |prefix_ct| {
+        const prefix = tensorFromCt(prefix_ct);
+        if (prefix.dtype != .f16 or prefix.quant_type != null or prefix.elem_count != try checkedMul(r.prefix_rows, r.width)) return error.InvalidShape;
+        if (drop < r.prefix_rows) {
+            const kept = r.prefix_rows - drop;
+            try self.kernels.launchCopyBytes(&self.ctx, output.buffer, try prefix.buffer.borrowRange(drop * row_bytes, kept * row_bytes), kept * row_bytes);
+            written = kept;
+        }
+    }
+    const first = drop -| r.prefix_rows;
+    const fresh = r.real - first;
+    if (fresh != 0) try self.kernels.launchF32ToF16(
+        &self.ctx,
+        try output.buffer.borrowRange(written * row_bytes, fresh * row_bytes),
+        try rows.buffer.borrowRange(first * r.width * @sizeOf(f32), fresh * r.width * @sizeOf(f32)),
+        fresh * r.width,
+    );
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .f16;
     return result;
@@ -37167,6 +37313,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .moeRoutedExperts = &moeRoutedExpertsOp,
     .groupedAttention = &groupedAttentionOp,
     .groupedAttentionKeysF16 = &groupedAttentionKeysF16Op,
+    .groupedAttentionRetainF16 = &groupedAttentionRetainF16Op,
     .logitSoftcap = &logitSoftcapOp,
     .residualDepthMix = &residualDepthMixOp,
     .residualSum3 = &residualSum3Op,
@@ -43023,6 +43170,129 @@ test "CUDA grouped attention reads an F16 prefix segment in place with output bi
         }
         defer for (results) |r| a.free(r);
         try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[0])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[1])));
+    }
+}
+
+test "CUDA width-512 grouped flash gives the same bits with 64 rows a CTA as with 32" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    defer compute.kernels.grouped_flash.wide_rows_override = null;
+    // A canvas over a prefix (unmasked), a causal chunk with a visible span
+    // after an F16 prefix, and rows that end inside a CTA.
+    const Case = struct { rows: usize, prefix: usize, causal: bool };
+    for ([_]Case{
+        .{ .rows = 256, .prefix = 3001, .causal = false },
+        .{ .rows = 1100, .prefix = 517, .causal = true },
+        .{ .rows = 37, .prefix = 100, .causal = false },
+    }) |case| {
+        const heads: usize = 16;
+        const kv_heads: usize = 2;
+        const dim: usize = 512;
+        const width = kv_heads * dim;
+        var prng = std.Random.DefaultPrng.init(case.prefix * 13 + case.rows);
+        const random = prng.random();
+        const q = try a.alloc(f32, case.rows * heads * dim);
+        defer a.free(q);
+        const kv = try a.alloc(f32, 2 * (case.prefix + case.rows) * width);
+        defer a.free(kv);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (kv) |*x| x.* = random.floatNorm(f32);
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(case.rows), @intCast(heads * dim) }));
+        defer cb.free(query);
+        var tensors: [4]CT = undefined;
+        const lens = [_]usize{ case.prefix, case.rows, case.prefix, case.rows };
+        var at: usize = 0;
+        for (&tensors, lens) |*t, n| {
+            t.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(kv[at * width ..][0 .. n * width], &.{ @intCast(n), @intCast(width) }));
+            at += n;
+        }
+        defer for (tensors) |t| cb.free(t);
+        const key_f16 = (try cb.groupedAttentionKeysF16(tensors[0])) orelse return error.SkipZigTest;
+        defer cb.free(key_f16);
+        const value_f16 = (try cb.groupedAttentionKeysF16(tensors[2])) orelse return error.SkipZigTest;
+        defer cb.free(value_f16);
+        const spans = [_][2]u32{.{ @intCast(case.prefix + 10), @intCast(case.prefix + 90) }};
+        var results: [2][]f32 = undefined;
+        for (0..2) |arm| {
+            compute.kernels.grouped_flash.wide_rows_override = arm == 1;
+            const before = compute.kernels.grouped_flash.wide_rows_calls;
+            const keys = [_]CT{ key_f16, tensors[1] };
+            const values = [_]CT{ value_f16, tensors[3] };
+            const out = (try cb.groupedAttention(&.{
+                .query = query,
+                .keys = &keys,
+                .values = &values,
+                .rows = case.rows,
+                .heads = heads,
+                .kv_heads = kv_heads,
+                .dim = dim,
+                .score_scale = 1.0 / @sqrt(@as(f32, dim)),
+                .causal = case.causal,
+                .spans = if (case.causal) &spans else &.{},
+            })) orelse return error.SkipZigTest;
+            defer cb.free(out);
+            try std.testing.expectEqual(before + @intFromBool(arm == 1), compute.kernels.grouped_flash.wide_rows_calls);
+            results[arm] = try cb.toFloat32(out, a);
+        }
+        defer for (results) |r| a.free(r);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[0])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[1])));
+    }
+}
+
+test "CUDA retained F16 key rows equal the F16 rows of the F32 cache they replace" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    const width: usize = 2 * 512;
+    // A first chunk (padded from 300 to 512 rows), then a block of 256 rows,
+    // kept whole (a global layer) and cut to the last 1,023 (a window).
+    const first_real: usize = 300;
+    const first_padded: usize = 512;
+    const block: usize = 256;
+    var prng = std.Random.DefaultPrng.init(0x7265_7461);
+    const host = try a.alloc(f32, (first_padded + block) * width);
+    defer a.free(host);
+    for (host) |*x| x.* = prng.random().floatNorm(f32) * 3;
+    const chunk = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host[0 .. first_padded * width], &.{ @intCast(first_padded), @intCast(width) }));
+    defer cb.free(chunk);
+    const next = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host[first_padded * width ..], &.{ @intCast(block), @intCast(width) }));
+    defer cb.free(next);
+    for ([_]usize{ first_real + block, 256 + 17 }) |keep| {
+        const first_keep = @min(first_real, keep);
+        const prefix = (try cb.groupedAttentionRetainF16(&.{ .rows = chunk, .real = first_real, .width = width, .keep = first_keep })) orelse return error.SkipZigTest;
+        defer cb.free(prefix);
+        const kept = (try cb.groupedAttentionRetainF16(&.{ .prefix = prefix, .prefix_rows = first_keep, .rows = next, .real = block, .width = width, .keep = keep })) orelse return error.SkipZigTest;
+        defer cb.free(kept);
+        // The F32 rows the F32 cache would hold, then their F16 rows.
+        const total = first_real + block;
+        const joined = try a.alloc(f32, total * width);
+        defer a.free(joined);
+        @memcpy(joined[0 .. first_real * width], host[0 .. first_real * width]);
+        @memcpy(joined[first_real * width ..], host[first_padded * width ..]);
+        const tail = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(joined[(total - keep) * width ..], &.{ @intCast(keep), @intCast(width) }));
+        defer cb.free(tail);
+        const want = (try cb.groupedAttentionKeysF16(tail)).?;
+        defer cb.free(want);
+        const got_bytes = try a.alloc(u8, keep * width * 2);
+        defer a.free(got_bytes);
+        const want_bytes = try a.alloc(u8, keep * width * 2);
+        defer a.free(want_bytes);
+        try compute.ctx.makeCurrent();
+        try compute.ctx.synchronize();
+        try tensorFromCt(kept).buffer.copyToHost(&compute.ctx, got_bytes);
+        try tensorFromCt(want).buffer.copyToHost(&compute.ctx, want_bytes);
+        try std.testing.expectEqualSlices(u8, want_bytes, got_bytes);
     }
 }
 

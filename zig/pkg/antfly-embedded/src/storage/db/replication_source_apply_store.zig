@@ -18,6 +18,8 @@
 //! The caller holds the DB apply fence and commits this view atomically with
 //! intent installation or terminal row application. No provider executes here.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const contract = @import("../../api/replication_source_apply.zig");
 const Position = @import("receipt_position.zig").Position;
 const Namespace = @import("doc_identity_namespace.zig").Namespace;
@@ -240,7 +242,7 @@ fn targetAddress(a: A, permit: contract.Permit) ![32]u8 {
 pub fn frozenDigest(a: A, intents: []const FrozenIntent) ![32]u8 {
     const sorted = try a.dupe(FrozenIntent, intents);
     defer a.free(sorted);
-    std.mem.sort(FrozenIntent, sorted, {}, struct {
+    stable_sort.sort(FrozenIntent, sorted, {}, struct {
         fn less(_: void, left: FrozenIntent, right: FrozenIntent) bool {
             return std.mem.order(u8, left.key, right.key) == .lt;
         }
@@ -961,7 +963,7 @@ fn read(comptime T: type, a: A, txn: anytype, key: []const u8) !?T {
         else => return err,
     };
     if (bytes.len == 0 or bytes.len > maximum_record_bytes) return error.InvalidReplicationPayloadAdmission;
-    const value = try std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    const value = try record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     const encoded = try encode(a, value);
     defer a.free(encoded);
     if (!std.mem.eql(u8, bytes, encoded)) return error.InvalidReplicationPayloadAdmission;

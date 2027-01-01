@@ -100,6 +100,7 @@ pub const context_row_evidence_reader = replication_effects.context_row_evidence
 pub const context_inherited_rows_reader = replication_effects.context_inherited_rows_intent_version;
 pub const context_statement_audience_reader = replication_effects.context_statement_audience_intent_version;
 pub const statement_audience_page_reader = replication_effects.statement_audience_page_reader;
+pub const replicated_parent_loss_reader = replication_effects.replicated_parent_loss_reader;
 pub const ordered_restore_artifact_page_reader = replication_effects.ordered_restore_artifact_page_version;
 
 pub const restore_query_lineage_reader = replication_effects.ordered_restore_query_lineage_version;

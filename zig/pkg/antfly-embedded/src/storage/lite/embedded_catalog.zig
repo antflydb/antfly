@@ -15,6 +15,7 @@
 
 //! Durable embedded table directory, shared by API ownership and inspection.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const key = "\x00antfly/embedded/tables/v1";
 const A = std.mem.Allocator;
 const protected_prefix = "AFTCAT2\x00";
@@ -24,6 +25,10 @@ const protected_prefix = "AFTCAT2\x00";
 pub const FileRotation = struct { version: [16]u8, wrapping_key_id: []const u8 };
 
 pub const FileRewrap = struct {
+    /// A controller stage remains private until a separate turn presents
+    /// the same operation, successor version and verified envelope.
+    operation_id: ?[16]u8 = null,
+    verified_envelope_sha256: ?[32]u8 = null,
     source_version: ?[16]u8,
     file_id: [16]u8,
     successor: FileRotation,
@@ -52,8 +57,13 @@ pub const RetiredGeneration = struct {
     keys: @import("protected_documents.zig").GenerationKeyDependencies,
     cancelled_rekey: ?struct { operation_id: [16]u8, source_file_id: [16]u8 } = null,
     cancelled_rewrap: bool = false,
+    rewrap_operation_id: ?[16]u8 = null,
 
     pub fn jsonStringify(self: RetiredGeneration, writer: anytype) !void {
+        if (self.rewrap_operation_id) |operation_id| {
+            if (self.cancelled_rewrap) return writer.write(.{ .version = self.version, .keys = self.keys, .cancelled_rewrap = true, .rewrap_operation_id = operation_id });
+            return writer.write(.{ .version = self.version, .keys = self.keys, .rewrap_operation_id = operation_id });
+        }
         if (self.cancelled_rekey) |cancelled| return writer.write(.{ .version = self.version, .keys = self.keys, .cancelled_rekey = cancelled });
         if (self.cancelled_rewrap) return writer.write(.{ .version = self.version, .keys = self.keys, .cancelled_rewrap = true });
         return writer.write(.{ .version = self.version, .keys = self.keys });
@@ -158,7 +168,7 @@ pub const Protection = struct {
     pub fn clone(self: Protection, a: A) !std.json.Parsed(Protection) {
         const encoded = try std.json.Stringify.valueAlloc(a, self, .{});
         defer a.free(encoded);
-        return std.json.parseFromSlice(Protection, a, encoded, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(Protection, a, encoded, .{ .allocate = .alloc_always });
     }
 };
 
@@ -174,6 +184,9 @@ pub const Record = struct {
 };
 pub const Migration = struct {
     stage: [16]u8,
+    /// Bounded imports name the controller intent separately from the
+    /// random physical stage. Both are authenticated by migrationTag.
+    operation_id: ?[16]u8 = null,
     source_sha256: [32]u8,
     /// Null while the encrypted candidate still needs a source comparison.
     file_sha256: ?[32]u8,
@@ -212,7 +225,7 @@ pub const Reservation = struct {
     pub fn clone(self: Reservation, a: A) !std.json.Parsed(Reservation) {
         const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
         defer a.free(bytes);
-        return std.json.parseFromSlice(Reservation, a, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(Reservation, a, bytes, .{ .allocate = .alloc_always });
     }
 
     pub fn matches(self: Reservation, desired: Protection) bool {
@@ -265,7 +278,7 @@ fn hasProtection(c: Catalog) bool {
 /// for protected records so those readers fail before admitting a namespace.
 pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Catalog) {
     const managed = isProtectedCatalog(bytes);
-    const parsed = try std.json.parseFromSlice(Catalog, a, if (managed) bytes[protected_prefix.len..] else bytes, .{ .ignore_unknown_fields = !managed, .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(Catalog, a, if (managed) bytes[protected_prefix.len..] else bytes, .{ .ignore_unknown_fields = !managed, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     try validate(a, parsed.value);
     if (managed != hasProtection(parsed.value)) return error.InvalidEmbeddedTableCatalog;
@@ -315,6 +328,12 @@ pub fn validate(a: A, catalog: Catalog) !void {
             if (protection.file_rewrap) |job| {
                 if (protection.field_rekey) |other| if (other.rows_copied == null) return error.InvalidEmbeddedTableCatalog;
                 const current = protection.activeFileVersion();
+                if (job.operation_id) |operation_id| {
+                    if (std.mem.allEqual(u8, &operation_id, 0) or (job.published and job.verified_envelope_sha256 == null))
+                        return error.InvalidEmbeddedTableCatalog;
+                }
+                if (job.verified_envelope_sha256 != null and (!job.source_fenced or job.operation_id == null))
+                    return error.InvalidEmbeddedTableCatalog;
                 if (!std.meta.eql(protection.enrolled_file_id, @as(?[16]u8, job.file_id)) or
                     std.mem.allEqual(u8, &job.file_id, 0) or std.mem.allEqual(u8, &job.successor.version, 0) or
                     std.meta.eql(job.source_version, @as(?[16]u8, job.successor.version)) or
@@ -342,19 +361,27 @@ fn validateRetiredGenerations(a: A, protection: Protection, history: RetiredGene
         try versions.put(a, job.successor.file_id, {});
     if (protection.file_rewrap) |job| if (!job.published)
         try versions.put(a, job.successor.version, {});
-    var cancellations: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
-    defer cancellations.deinit(a);
+    var operations: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer operations.deinit(a);
+    if (protection.file_rewrap) |job| if (!job.published) {
+        if (job.operation_id) |op| try operations.put(a, op, {});
+    };
     for (history.files) |retired| {
         if (retired.version) |version| if (std.mem.allEqual(u8, &version, 0)) return error.InvalidEmbeddedTableCatalog;
         if (std.mem.allEqual(u8, &retired.keys.file_id, 0)) return error.InvalidEmbeddedTableCatalog;
         if ((try versions.getOrPut(a, retired.version orelse @splat(0))).found_existing) return error.InvalidEmbeddedTableCatalog;
         if (retired.cancelled_rewrap and (retired.version == null or retired.keys.file_envelope_sha256 != null or retired.cancelled_rekey != null))
             return error.InvalidEmbeddedTableCatalog;
+        if (retired.rewrap_operation_id) |op| {
+            if (std.mem.allEqual(u8, &op, 0) or retired.cancelled_rekey != null or
+                (try operations.getOrPut(a, op)).found_existing)
+                return error.InvalidEmbeddedTableCatalog;
+        }
         if (retired.cancelled_rekey) |cancelled| {
             if (!std.meta.eql(retired.version, @as(?[16]u8, retired.keys.file_id)) or
                 std.mem.allEqual(u8, &cancelled.operation_id, 0) or std.mem.allEqual(u8, &cancelled.source_file_id, 0) or
                 std.mem.eql(u8, &cancelled.source_file_id, &retired.keys.file_id) or
-                (try cancellations.getOrPut(a, cancelled.operation_id)).found_existing) return error.InvalidEmbeddedTableCatalog;
+                (try operations.getOrPut(a, cancelled.operation_id)).found_existing) return error.InvalidEmbeddedTableCatalog;
         }
         inline for (.{ retired.keys.file_wrapping_key_id, retired.keys.field_wrapping_key_id }) |key_id|
             @import("../../common/secret_contract.zig").validateName(key_id) catch return error.InvalidEmbeddedTableCatalog;

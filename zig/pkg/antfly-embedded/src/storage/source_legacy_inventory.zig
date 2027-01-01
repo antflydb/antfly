@@ -16,6 +16,7 @@
 //! Bounded private legacy work discovery. A page is one physical read cut;
 //! pagination and an empty result never prove global drainage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scope = @import("source_scope.zig");
 const policy = @import("source_producer_policy.zig");
 const Owner = @import("transaction_completion.zig").RoutedOwner;
@@ -106,7 +107,7 @@ pub fn decodeQuery(a: A, bytes: []const u8) !Query {
     defer raw.deinit();
     if (raw.value != .object) return error.InvalidSourceAdmission;
     try requireOwner(raw.value.object.get("owner") orelse return error.InvalidSourceAdmission);
-    var parsed = std.json.parseFromValue(Query, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromValue(Query, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -129,7 +130,7 @@ pub fn decodeObservation(a: A, bytes: []const u8, query: Query) !Observation {
     if (page != .object) return error.SourceAdmissionCorrupt;
     const closure = page.object.get("closure") orelse return error.SourceAdmissionCorrupt;
     if (closure != .object or !closure.object.contains("version")) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromValue(Observation, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromValue(Observation, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(query);
     var result = parsed.value;

@@ -29,12 +29,15 @@ pub const service: u32 = 256;
 /// inference may synchronously submit nested work. Isolation avoids pool
 /// dependency deadlocks, but each pool needs its own small ceiling so lazy
 /// activation cannot ratchet the process to several multiples of `service`.
-/// The defaults, including dedicated service workers, sum to 252, leaving four
+/// The defaults, including dedicated service workers, sum to 254, leaving two
 /// threads of headroom under the explicit aggregate ceiling. These are a
 /// value-semantic default profile, not individual maxima: callers may
 /// redistribute capacity while keeping fixed lanes nonzero and the total
 /// bounded; dedicated workers may be disabled with a zero capacity.
 pub const backend_runtime_aggregate: u32 = service;
+/// Dedicated participant resolution must progress even when maintenance
+/// owns all ordinary durable workers. Account for the lazy pool at startup.
+pub const backend_runtime_transaction_recovery: u32 = 2;
 pub const backend_runtime_durable_background: u32 = 48;
 pub const backend_runtime_api: u32 = 16;
 pub const backend_runtime_request_forward: u32 = 32;
@@ -78,7 +81,7 @@ pub const BackendRuntimeLaneLimits = struct {
     worker_capacity: u32 = backend_runtime_workers,
 
     pub fn total(self: @This()) u64 {
-        return @as(u64, self.durable_background) +
+        return @as(u64, self.durable_background) + backend_runtime_transaction_recovery +
             @as(u64, self.api) +
             @as(u64, self.request_forward) +
             @as(u64, self.raft_inbound) +
@@ -164,8 +167,8 @@ test "threaded io production limits are finite" {
     const expected_runtime_total = @as(u64, backend_runtime_durable_background) +
         backend_runtime_api + backend_runtime_request_forward + backend_runtime_raft_inbound +
         backend_runtime_raft_outbound + backend_runtime_inference +
-        backend_runtime_control + pdf_render + backend_runtime_workers;
-    try std.testing.expectEqual(@as(u64, 252), expected_runtime_total);
+        backend_runtime_control + pdf_render + backend_runtime_workers + backend_runtime_transaction_recovery;
+    try std.testing.expectEqual(@as(u64, 254), expected_runtime_total);
     try std.testing.expectEqual(expected_runtime_total, runtime_limits.total());
     try std.testing.expect(runtime_limits.total() <= backend_runtime_aggregate);
     try std.testing.expect(backend_runtime_control < backend_runtime_api);

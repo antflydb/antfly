@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const platform_sync = @import("antfly_platform").sync;
 const platform_time = @import("antfly_platform").time;
 const Allocator = std.mem.Allocator;
@@ -255,17 +256,41 @@ pub const QueryCache = struct {
     persistence_mu: std.atomic.Mutex = .unlocked,
     persistence: ?*block_persistence.Worker = null,
 
+    /// Cached blocks have authenticated digests but contain fetched bytes
+    /// verbatim. A borrowed native mount always needs its node's policy.
+    /// Standalone URI deployments opt in by configuring a cache directory.
+    pub const Owner = union(enum) {
+        node: ?*const @import("antfly_local_sources").common_config.Config,
+        standalone,
+    };
+
+    pub fn open(alloc: Allocator, root_dir: []const u8, owner: Owner, cfg: QueryCacheConfig) !?QueryCache {
+        const allowed = switch (owner) {
+            .node => |node| if (node) |config| config.allowsPlaintextQueryCache() else false,
+            .standalone => true,
+        };
+        // Reconciliation can evict or rewrite existing entries, so even an
+        // existing root needs admission before taking the coordination lock.
+        if (!allowed) {
+            std.log.warn("skipping plaintext serverless query cache under storage protection policy", .{});
+            return null;
+        }
+        return try initWithConfig(alloc, root_dir, cfg);
+    }
+
     pub fn init(alloc: Allocator, root_dir: []const u8) !QueryCache {
+        if (!@import("builtin").is_test) @compileError("pass the query cache owner to open");
         return try initWithConfig(alloc, root_dir, .{});
     }
 
-    pub fn initWithConfig(alloc: Allocator, root_dir: []const u8, cfg: QueryCacheConfig) !QueryCache {
+    fn initWithConfig(alloc: Allocator, root_dir: []const u8, cfg: QueryCacheConfig) !QueryCache {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         try fs_paths.createDirPathPortable(io_impl.io(), root_dir);
         const coordination_path = try std.fs.path.join(alloc, &.{ root_dir, cache_coordination_file_name });
         defer alloc.free(coordination_path);
         var coordination_file = try fs_paths.createFilePortable(io_impl.io(), coordination_path, .{
+            .permissions = .fromMode(0o600),
             .read = true,
             .truncate = false,
         });
@@ -1146,7 +1171,7 @@ fn acquireCacheWriteOwnerLease(alloc: Allocator, root_dir: []const u8, instance_
     try fs_paths.createDirPathPortable(io, owner_dir);
     const path = try cacheWriteOwnerLeasePathAlloc(alloc, root_dir, instance_id);
     errdefer alloc.free(path);
-    var file = try fs_paths.createFilePortable(io, path, .{ .truncate = true, .exclusive = true });
+    var file = try fs_paths.createFilePortable(io, path, .{ .truncate = true, .exclusive = true, .permissions = .fromMode(0o600) });
     errdefer deleteFilePath(io, path) catch {};
     errdefer file.close(io);
     try file.lock(io, .exclusive);
@@ -1361,7 +1386,7 @@ fn reserveTempFile(
     defer io_impl.deinit();
     const io = io_impl.io();
     errdefer deleteFilePath(io, tmp_path) catch {};
-    var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true, .exclusive = true });
+    var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true, .exclusive = true, .permissions = .fromMode(0o600) });
     file.close(io);
     return tmp_path;
 }
@@ -1583,6 +1608,7 @@ fn tryAcquireCachePublicationLease(alloc: Allocator, io: std.Io, path: []const u
     const lease_path = try std.fmt.allocPrint(alloc, "{s}{s}", .{ path, cache_publication_lease_suffix });
     errdefer alloc.free(lease_path);
     var file = try fs_paths.createFilePortable(io, lease_path, .{
+        .permissions = .fromMode(0o600),
         .read = true,
         .truncate = false,
     });
@@ -1731,7 +1757,7 @@ fn ensureCapacityForWrite(
     var evicted_any = false;
     const payload_files = try collectEvictablePayloadFilesAlloc(self.alloc, self.root_dir, cancellation);
     defer freeEvictableFiles(self.alloc, payload_files);
-    std.mem.sort(EvictableFile, payload_files, {}, lessEvictableFile);
+    stable_sort.sort(EvictableFile, payload_files, {}, lessEvictableFile);
 
     for (payload_files) |file| {
         try cancellation.check();
@@ -1748,7 +1774,7 @@ fn ensureCapacityForWrite(
     if (needsEviction(self.cfg, self.usage, incoming_bytes, lane)) {
         const root_files = try collectEvictableRootFilesAlloc(self.alloc, self.root_dir, cancellation);
         defer freeEvictableFiles(self.alloc, root_files);
-        std.mem.sort(EvictableFile, root_files, {}, lessEvictableFile);
+        stable_sort.sort(EvictableFile, root_files, {}, lessEvictableFile);
         for (root_files) |file| {
             try cancellation.check();
             if (!needsEviction(self.cfg, self.usage, incoming_bytes, lane)) break;
@@ -1779,7 +1805,7 @@ fn enforceStartupCapacity(self: *QueryCache) !void {
 fn evictPinnedFilesToBudget(self: *QueryCache) !void {
     const files = try collectEvictablePinnedFilesAlloc(self.alloc, self.root_dir, .none);
     defer freeEvictableFiles(self.alloc, files);
-    std.mem.sort(EvictableFile, files, {}, lessEvictableFile);
+    stable_sort.sort(EvictableFile, files, {}, lessEvictableFile);
     var io_impl = threadedIo();
     defer io_impl.deinit();
     var evicted_any = false;
@@ -2528,6 +2554,42 @@ fn payloadEvictionPriority(payload_block_class: PayloadBlockClass) u8 {
         .approximate => 1,
         .exact => 3,
     };
+}
+
+test "serverless managed runtime query cache requires native owner policy before creating or reconciling files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const root = try std.fs.path.join(a, &.{ base, "cache" });
+    defer a.free(root);
+    try std.testing.expect(try QueryCache.open(a, root, .{ .node = null }, .{}) == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "cache", .{}));
+
+    var node = try @import("antfly_local_sources").common_config.Config.parseFromSlice(a, "{}");
+    defer node.deinit();
+    {
+        var cache = (try QueryCache.open(a, root, .{ .node = &node }, .{})) orelse return error.MissingQueryCache;
+        defer cache.deinit();
+    }
+    const path = "cache/" ++ cache_coordination_file_name;
+    const before = try tmp.dir.readFileAlloc(io, path, a, .limited(cache_coordination_state_len + 1));
+    defer a.free(before);
+    try std.testing.expectEqual(cache_coordination_state_len, before.len);
+    if (@import("builtin").os.tag != .windows) {
+        const stat = try tmp.dir.statFile(io, path, .{});
+        try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+    }
+    var protected = try @import("antfly_local_sources").common_config.Config.parseFromSlice(a,
+        \\{"lake_cache":{"keyring_path":"/keys/cache"}}
+    );
+    defer protected.deinit();
+    try std.testing.expect(try QueryCache.open(a, root, .{ .node = &protected }, .{}) == null);
+    const after = try tmp.dir.readFileAlloc(io, path, a, .limited(cache_coordination_state_len + 1));
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
 }
 
 test "serverless query cache reuses cached artifact contents" {

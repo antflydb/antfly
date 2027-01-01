@@ -15,6 +15,7 @@
 
 //! Catalog-derived identity of fused media embeddings, shared by replay and apply.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const chunking = @import("../../chunking/types.zig");
 
@@ -75,7 +76,7 @@ pub fn outputTarget(a: Allocator, chunker_json: []const u8, dimensions: u32, mod
         var chunks = try chunking.parseConfigFromSlice(a, chunker_json);
         defer chunks.deinit(a);
         if (chunks.outputs_json.len != 0) {
-            var consumers = try std.json.parseFromSlice(O.Config, a, chunks.outputs_json, .{});
+            var consumers = try record_reader.parseFromSlice(O.Config, a, chunks.outputs_json, .{});
             defer consumers.deinit();
             if (chunks.embedding) |legacy| consumers.value = try consumers.value.includingEmbedding(consumers.arena.allocator(), .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |dims| @intCast(dims) else null });
             const configured = for (consumers.value.targets) |candidate| {
@@ -83,7 +84,7 @@ pub fn outputTarget(a: Allocator, chunker_json: []const u8, dimensions: u32, mod
             } else return error.IncompatibleChunkEmbeddingTarget;
             // Own target strings until receipt validation and hashing finish.
             const encoded_target = try std.json.Stringify.valueAlloc(a, configured, .{});
-            target = try std.json.parseFromSliceLeaky(O.Target, a, encoded_target, .{});
+            target = try record_reader.parseFromSliceLeaky(O.Target, a, encoded_target, .{});
             target.required = required;
             if (!std.mem.eql(u8, target.task_type, task) or (target.dimensions != null and target.dimensions.? != dimensions)) return error.IncompatibleChunkEmbeddingTarget;
         }

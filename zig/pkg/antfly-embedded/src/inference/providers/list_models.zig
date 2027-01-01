@@ -20,6 +20,7 @@
 // /connections endpoint to report connected models per provider instance.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const bedrock = @import("antfly_inference_bedrock");
 const vertex = @import("antfly_inference_vertex");
@@ -183,7 +184,7 @@ fn listCloudflare(alloc: std.mem.Allocator, http: *httpx.Client, ep: Endpoint, t
             task: ?struct { name: []const u8 } = null,
         },
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (!parsed.value.success) return error.CloudflareModelDiscoveryFailed;
     var builder = ResultBuilder.init(alloc);
@@ -468,7 +469,7 @@ pub fn parseOpenAiModels(alloc: std.mem.Allocator, body: []const u8) !ListResult
             id: []const u8,
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var builder = ResultBuilder.init(alloc);
@@ -493,7 +494,7 @@ pub fn parseOllamaTags(alloc: std.mem.Allocator, body: []const u8) !ListResult {
             name: []const u8,
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var builder = ResultBuilder.init(alloc);
@@ -514,7 +515,7 @@ pub fn parseGeminiModels(alloc: std.mem.Allocator, body: []const u8) !ListResult
             supportedGenerationMethods: []const []const u8 = &.{},
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var builder = ResultBuilder.init(alloc);
@@ -541,7 +542,7 @@ pub fn parseVertexPublisherModels(alloc: std.mem.Allocator, body: []const u8) !L
             name: []const u8,
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var builder = ResultBuilder.init(alloc);
@@ -568,7 +569,7 @@ pub fn parseAnthropicModels(alloc: std.mem.Allocator, body: []const u8) !ListRes
             display_name: ?[]const u8 = null,
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var builder = ResultBuilder.init(alloc);
@@ -587,7 +588,7 @@ pub fn parseCohereModels(alloc: std.mem.Allocator, body: []const u8) !ListResult
             endpoints: []const []const u8 = &.{},
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var builder = ResultBuilder.init(alloc);
@@ -619,7 +620,7 @@ pub fn parseBedrockFoundationModels(alloc: std.mem.Allocator, body: []const u8) 
             outputModalities: []const []const u8 = &.{},
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var builder = ResultBuilder.init(alloc);

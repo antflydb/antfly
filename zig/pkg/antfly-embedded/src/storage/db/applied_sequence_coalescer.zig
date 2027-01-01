@@ -20,7 +20,10 @@ const applied_sequence_flush_interval_ns = flush_interval_ns;
 
 /// Volatile watermark batching; durable checkpoints and serialization stay with DB.
 pub const Coalescer = struct {
-    pending: std.StringHashMapUnmanaged(u64) = .empty,
+    // At most one flush can be in flight. An intervening note, including
+    // a same-sequence lifecycle handoff, must survive its acknowledgement.
+    const Pending = struct { sequence: u64, captured: bool = false };
+    pending: std.StringHashMapUnmanaged(Pending) = .empty,
     last_flush_ns: u64 = 0,
 
     // Serialized by the flush owner. Ordinary worker notes never modify
@@ -60,12 +63,34 @@ pub const Coalescer = struct {
     pub fn note(self: *@This(), alloc: Allocator, index_name: []const u8, sequence: u64) !void {
         const gop = try self.pending.getOrPut(alloc, index_name);
         if (gop.found_existing) {
-            gop.value_ptr.* = @max(gop.value_ptr.*, sequence);
+            gop.value_ptr.* = .{ .sequence = @max(gop.value_ptr.sequence, sequence) };
             return;
         }
         errdefer _ = self.pending.remove(index_name);
         gop.key_ptr.* = try alloc.dupe(u8, index_name);
-        gop.value_ptr.* = sequence;
+        gop.value_ptr.* = .{ .sequence = sequence };
+    }
+
+    // Called under the sequence mutex, serialized by the flush owner.
+    // The caller owns the copied names. A failed allocation or a busy
+    // writer leaves the entire map intact without needing a rollback.
+    pub fn capture(self: *@This(), alloc: Allocator, updates: anytype) !void {
+        try updates.ensureTotalCapacity(alloc, self.pending.count());
+        var it = self.pending.iterator();
+        while (it.next()) |entry| {
+            updates.appendAssumeCapacity(.{
+                .index_name = try alloc.dupe(u8, entry.key_ptr.*),
+                .sequence = entry.value_ptr.sequence,
+            });
+            entry.value_ptr.captured = true;
+        }
+    }
+
+    pub fn consumeCaptured(self: *@This(), alloc: Allocator, updates: anytype) void {
+        for (updates) |update| {
+            const value = self.pending.get(update.index_name) orelse continue;
+            if (value.captured) self.removePending(alloc, update.index_name);
+        }
     }
 
     pub fn shouldFlush(self: *const @This(), now_ns: u64) bool {
@@ -88,7 +113,7 @@ pub const Coalescer = struct {
         const removed = self.pending.fetchRemove(index_name) orelse return null;
         return .{
             .owned_name = @constCast(removed.key),
-            .sequence = removed.value,
+            .sequence = removed.value.sequence,
         };
     }
 };
@@ -105,8 +130,8 @@ test "applied sequence coalescer keeps max sequence per index" {
     try coalescer.note(alloc, "dv_v1", 12);
 
     try std.testing.expectEqual(@as(u32, 2), coalescer.pending.count());
-    try std.testing.expectEqual(@as(u64, 12), coalescer.pending.get("dv_v1").?);
-    try std.testing.expectEqual(@as(u64, 4), coalescer.pending.get("ft_v1").?);
+    try std.testing.expectEqual(@as(u64, 12), coalescer.pending.get("dv_v1").?.sequence);
+    try std.testing.expectEqual(@as(u64, 4), coalescer.pending.get("ft_v1").?.sequence);
     try std.testing.expect(coalescer.shouldFlush(applied_sequence_flush_interval_ns));
 
     coalescer.clearPending(alloc);
@@ -127,7 +152,7 @@ test "applied sequence coalescer takePending removes only requested index" {
     try std.testing.expectEqualStrings("dv_v1", removed.owned_name);
     try std.testing.expectEqual(@as(u64, 10), removed.sequence);
     try std.testing.expectEqual(@as(u32, 1), coalescer.pending.count());
-    try std.testing.expectEqual(@as(u64, 4), coalescer.pending.get("ft_v1").?);
+    try std.testing.expectEqual(@as(u64, 4), coalescer.pending.get("ft_v1").?.sequence);
     try std.testing.expect(coalescer.pending.get("dv_v1") == null);
 }
 
@@ -138,7 +163,7 @@ test "applied sequence coalescer allocation failure leaves no borrowed key" {
             defer coalescer.deinit(alloc);
             try coalescer.note(alloc, "index", 10);
             try coalescer.note(alloc, "index", 9);
-            try std.testing.expectEqual(@as(u64, 10), coalescer.pending.get("index").?);
+            try std.testing.expectEqual(@as(u64, 10), coalescer.pending.get("index").?.sequence);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, F.run, .{});

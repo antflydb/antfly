@@ -16,6 +16,7 @@
 //! Database-owned casts. Identity is the ordered pair of canonical SQL types,
 //! never a name in search_path or a function's current spelling.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const routines = @import("routines.zig");
 pub const Type = routines.Type;
 pub const Context = enum {
@@ -86,7 +87,7 @@ pub const Record = struct {
     }
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Record) {
         if (bytes.len > 16 * 1024) return error.InvalidSqlCastRecord;
-        var parsed = std.json.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSqlCastRecord,
         };

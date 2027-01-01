@@ -456,6 +456,21 @@ With `raw=True`, the result is the JSON response as bytes. Treat either
 result as plaintext. A native library without decrypted SQL support
 raises `UnsupportedError` if you request it.
 
+The trusted authority can set [`sql_limits`](../../../zig/CAPI.md#database-sql)
+for named relational queries. The default is 128 result rows with disk
+spill disabled. Only the host can supply an encrypted spill directory
+and byte quota. Scans in one query share their page and record limits.
+
+The first cell returned by `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)`
+contains a JSON plan. Compare `records_examined` with `decrypted_cells`
+under `managed_work` to check how much data a public filter skips.
+The statement runs with the caller's signed grant and the same limits.
+
+For [document point reads](../../../zig/CAPI.md#database-sql), set
+`document_limits.memory_bytes` to bound allocation and
+`document_limits.decryption_bytes` to bound the selected plaintext and the
+largest decoded envelope. A zero decryption budget permits public output.
+
 ### Inspecting retained encryption keys
 
 After a rotation, use the version from the table's file inventory to inspect a
@@ -466,7 +481,7 @@ table = db.protected_table("reports")
 inventory = table.file_inventory(operator_secret=secret)
 for generation in inventory["file_generations"]:
     if generation["role"] == "retired" and generation["presence"] == "file":
-        report = table.retired_key_dependencies(generation["version"], operator_secret=secret)
+        report = table.retired_key_dependencies(generation["version"], operator_secret=secret, timeout_ms=60_000)
         descriptors = report["key_dependencies"]
 ```
 
@@ -476,6 +491,51 @@ for the active generation. Keep both historical wrapping keys available for
 verification. A missing or unverifiable predecessor cannot establish that a
 key is safe to retire.
 
+`rewrap_key`, `verify_retired_file`, `retired_key_dependencies` and
+`reclaim_retired_file` accept a keyword-only `timeout_ms` from 1 to
+4,294,967,295. The budget applies to one native call. A library without
+deadline support raises `UnsupportedError` when a timeout is requested.
+Omit the keyword to use the existing unbounded API. After a timeout,
+inspect the file inventory and retry with the same key ID or generation
+and envelope digest. A timeout alone does not establish whether a change
+was published.
+
+### Staging a file wrapping key change
+
+For a single call use `table.rewrap_key("file", "next", operator_secret=secret)`.
+To control publication, persist a fresh nonzero operation ID such as
+`secrets.token_hex(16)` before the first attempt. Keep it and the target
+key ID fixed on retries. Staging fences writes to the source until publication
+or cancellation. The staged options apply only to file keys.
+
+```python
+def policy_hex(value):
+    return (value.encode("utf-8") if isinstance(value, str) else bytes(value)).hex()
+
+
+options = dict(operator_secret=secret, operation_id=operation_id, timeout_ms=60_000, max_file_bytes=1 << 30)
+table.rewrap_key("file", "next", stage_only=True, **options)
+stage = table.policy()["file_rewrap"]
+if policy_hex(stage["operation_id"]) != operation_id or stage["successor"]["wrapping_key_id"] != "next":
+    raise RuntimeError("unexpected file rewrap")
+claim = {
+    "version": policy_hex(stage["successor"]["version"]),
+    "file_envelope_sha256": policy_hex(stage["verified_envelope_sha256"]),
+}
+# Save the claim with the operation before verification and publication.
+table.rewrap_key("file", "next", stage_only=True, verified_successor=claim, **options)
+table.rewrap_key("file", "next", verified_successor=claim, **options)
+```
+
+With the saved claim, verification and publication require the exact file.
+Retry publication with that claim after a lost reply. Staging and verification
+return `True`. A completed publication or cancellation retry returns `False`.
+To cancel before publication, pass the same key ID, `operator_secret`,
+`operation_id` and `cancel=True`. Omit the claim, `stage_only` and
+`max_file_bytes`. The optional file limit is a positive 64-bit unsigned
+byte count for copying and verifying the successor. Older native libraries
+raise `UnsupportedError` for staged calls, even without a timeout.
+
 ### Recovering a plaintext migration
 
 `db.pending_plaintext_migrations(operator_secret=secret)` and the
@@ -484,8 +544,33 @@ candidate's `file_id` and its private staging directory's `stage_id`.
 To abandon an unverified copy, pass its `file_id` to `db.cancel_plaintext_copy`
 or use `--cancel --copy-file-id` with the single-store or fleet runner.
 The runner records `stage_id` to confirm cleanup after an interruption.
-A verified copy can be published with the original schema and source digest
-even when the source is offline.
+For a bounded conversion call `db.migrate_plaintext_table` with
+`stage_only=True`, a fresh 32-character lowercase hexadecimal `operation_id`,
+`max_rows` between 1 and 256 and the last acknowledged `after_rows`
+(initially zero). Repeat the same window if the response is lost.
+Optional `timeout_ms` and `max_batch_bytes` limit one call. Each pending
+key and encoded record must fit the requested batch, up to 2 MiB.
+
+Once the final page reports `verified=True`, save the matching entry from
+`pending_plaintext_migrations`. Check the table, operation, approved source
+digest and file identity before accepting the entry. A verified reservation
+can be checked and published after unmounting the plaintext source.
+
+```python
+receipt = db.finish_plaintext_migration(
+    "reports", schema, reservation=approved_entry,
+    operator_secret=secret, publish=False, timeout_ms=60_000,
+)
+assert receipt["file_id"] == approved_entry["file_id"]
+
+db.finish_plaintext_migration(
+    "reports", schema, reservation=approved_entry,
+    operator_secret=secret, publish=True, timeout_ms=60_000,
+)
+```
+
+These calls cannot create another copy. If the publication response is
+lost, reconcile the active file and pending inventory before retrying.
 
 Migration supports released plaintext stores. Partial encrypted state from
 intermediate PR builds is unsupported. In particular, cancellation checkpoints

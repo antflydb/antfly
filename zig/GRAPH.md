@@ -1024,9 +1024,8 @@ probes pin one clock and use one bounded account across shards. Incoming probe
 shards dispatch sequentially with the remaining allowance; an exhausted worker
 fails admission rather than returning a partial negative mask. Workers without
 clock and scan-count support cannot certify a probe result. The coordinator
-rejects missing or mismatched clock echoes and over-ceiling statistics, and
-timed incoming requests cannot retry the legacy hydration format. Ordinary
-hydration and metric wire compatibility retain their existing behavior.
+rejects missing or mismatched clock echoes, missing scan counts, and counts
+above the remaining allowance.
 Workers also return `has_physical_incoming`, tracking any reverse adjacency
 row independently of TTL visibility. Only that physical mask can populate the
 time-independent incoming route directory after every shard probe succeeds:
@@ -1104,8 +1103,8 @@ shard request. TTL-enabled expansion dispatches shards sequentially so the
 same request ceiling governs every physical scan. Non-TTL concurrent requests
 each receive the remaining ceiling at dispatch; their combined reports are
 charged before the result is returned, so a concurrent overrun fails the
-query. A response without a scan count is charged at the full legacy
-per-shard ceiling, so an older worker cannot silently bypass the budget.
+query. A missing `scanned_rows` invalidates an expansion or edge response.
+Workers report zero explicitly when they scan no rows.
 Serverless segment visibility remains to be
 implemented as a separate lake graph feature: lake sidecars are built from
 row-source JSON and receive neither this index TTL policy nor the authoritative
@@ -1519,28 +1518,18 @@ Distributed shortest and K shortest path execution also rejects metric
 projection, filtering, and ordering until a globally materialized metric
 snapshot can score path endpoints. The coordinator checks this before path
 search so those clauses cannot be silently ignored by the path executor.
-For non-TTL graph expansion, a worker that rejects the extended request can
-receive the previous JSON shape. Because its response lacks a physical scan
-count, the coordinator charges the full per-shard scan ceiling. The fallback
-is allowed only when that ceiling fits the remaining request budget; TTL
-expansion always requires the new wire contract.
-New workers omit the scan count when replying to a legacy request, preserving
-compatibility with older coordinators. The conservative charge can exhaust
-the request budget after one legacy shard; a retry never assumes fewer rows
-were scanned than the old worker could have read.
-The graph hydrate RPC follows the same two-way wire compatibility rule: a
-legacy request omits metric fields, and a new worker omits metric fields in
-its reply to an old coordinator. Metric reads require the new worker contract.
-The graph expansion and edge RPCs use legacy request and response shapes only
-for direct-only indexes on a single full-range shard, without TTL, artifact
-sources, or document-derived edge fields. For an edge request, the entire legacy physical scan ceiling must
-fit the remaining budget, and its old response is charged at that full
-ceiling. A new worker rejects an old coordinator's expansion or edge request
-for an index needing contributor ordering. Canonical reads never substitute
-an unranked legacy contribution. Legacy hydration of an incoming graph index
-uses the same admission rule.
-These writes have no producer asset state to retain. Replicated merge artifact
-apply binds portable direct artifacts to the receiver generation and writes
+
+Remote graph expansion and edge requests carry the coordinator's pinned
+`ttl_now_ns` and `max_scanned_rows`, even for a direct-only index on one
+shard with TTL disabled. Hydration requests carry the metric index identity
+and `metric_reads`. Responses include `metric_scores` and `metric_status`
+even when the arrays are empty. If a worker rejects the request, the
+coordinator propagates the failure without retrying a reduced wire format.
+This contract applies to internal RPCs. Public graph queries and stored
+edge identities keep their existing formats.
+
+Direct edge writes have no producer asset state to retain. Replicated merge
+artifact apply binds portable direct artifacts to the receiver generation and writes
 their due entries in the same batch. The embedded merge import binds donor
 artifacts to the receiver generation and rebuilds deadline entries under a
 durable recovery marker. Direct writes on an index that also has configured

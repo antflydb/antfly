@@ -16,6 +16,7 @@
 //! Bounded startup warming. Authenticated immutable navigation and search blocks
 //! enter process-accounted caches; reader capabilities remain query-owned.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -208,7 +209,7 @@ const PageWarm = struct {
         var arena = std.heap.ArenaAllocator.init(self.scratch);
         defer arena.deinit();
         const a = arena.allocator();
-        const descriptor = try std.json.parseFromSliceLeaky(struct { route: @import("lake_index_native_text.zig").SegmentRouting }, a, value, .{ .ignore_unknown_fields = true });
+        const descriptor = try record_reader.parseFromSliceLeaky(struct { route: @import("lake_index_native_text.zig").SegmentRouting }, a, value, .{ .ignore_unknown_fields = true });
         _ = try @import("lake_index_seekable_text.zig").warmBounded(a, .{ .store = self.store, .cache = self.cached, .context = self.cached.context, .cancellation = self.token }, descriptor.route.ref, 1024 * 1024);
     }
 

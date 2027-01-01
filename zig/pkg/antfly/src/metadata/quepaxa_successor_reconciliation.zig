@@ -15,6 +15,7 @@
 
 //! Resume a committed successor reservation using the normal data endpoints.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const control = @import("../replication/quepaxa_successor_control.zig");
 const successor = @import("quepaxa_successor_plan.zig");
 const jobs = @import("job_state.zig");
@@ -132,7 +133,7 @@ pub const Reconciler = struct {
         const a = arena.allocator();
         var cut = try group.readWorkCut(work);
         const bytes = try group.store.pendingQuePaxaSuccessorJson(a, cut.group, self.pending.after());
-        const page = try std.json.parseFromSliceLeaky(successor.PlanPage, a, bytes, .{});
+        const page = try record_reader.parseFromSliceLeaky(successor.PlanPage, a, bytes, .{});
         try self.pending.advance(page.after);
         if (page.plan != null) self.saw_pending = true;
         const pending_clear = page.after == null and !self.saw_pending;
@@ -148,7 +149,7 @@ pub const Reconciler = struct {
                 if (group.tenant_profile) |profile| try query.attach(a, profile);
             }
             const candidates = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, query);
-            const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
+            const repairs = try record_reader.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
             const candidate = if (repairs.plan) |candidate| selected: {
                 try group.reserveRepairAt(cut, candidate);
                 try self.repairs.advance(repairs.after);
@@ -166,7 +167,7 @@ pub const Reconciler = struct {
                 query.after = self.balance.after();
                 query.rebalance = true;
                 const moves = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, query);
-                const relocation = try std.json.parseFromSliceLeaky(successor.PlanPage, a, moves, .{});
+                const relocation = try record_reader.parseFromSliceLeaky(successor.PlanPage, a, moves, .{});
                 const next = relocation.plan orelse {
                     try self.balance.advance(relocation.after);
                     if (relocation.after == null) {
@@ -294,7 +295,7 @@ pub const Reconciler = struct {
         const now = time.monotonicNs();
         if (self.last_probe_ns) |last| if (now -| last < std.time.ns_per_s) return false;
         const bytes = try group.store.quepaxaStoreProbePageJson(a, metadata_group, self.probes.after());
-        const page = try std.json.parseFromSliceLeaky(successor.ProbePage, a, bytes, .{});
+        const page = try record_reader.parseFromSliceLeaky(successor.ProbePage, a, bytes, .{});
         for (page.targets) |target| {
             const failed = (try client.failedProbe(a, target.api_url)) and (try client.failedProbe(a, target.peer_url));
             self.failures.observe(target.observed, failed, time.monotonicNs());

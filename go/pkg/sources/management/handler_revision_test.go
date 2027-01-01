@@ -24,6 +24,27 @@ import (
 	"testing"
 )
 
+func TestHandlerRankedRetryHeader(t *testing.T) {
+	for _, tc := range []struct {
+		httpStatus int
+		status     string
+		seconds    int
+		want       string
+	}{
+		{429, "throttled", 86400, "86400"},
+		{503, "unavailable", 7, "7"},
+		{503, "unavailable", 86401, ""},
+		{429, "needs_consent", 1, ""},
+		{403, "throttled", 1, ""},
+		{503, "timeout", 1, ""},
+	} {
+		out := RankedResponse{Outcomes: []RankedOutcome{{Status: tc.status, RetryAfter: tc.seconds}}}
+		if got := rankedRetryHeader(out, Failure(tc.httpStatus, "failed")); got != tc.want {
+			t.Errorf("HTTP %d, %s, %ds: got %q, want %q", tc.httpStatus, tc.status, tc.seconds, got, tc.want)
+		}
+	}
+}
+
 type revisionHandlerBackend struct {
 	Backend
 	source   Source

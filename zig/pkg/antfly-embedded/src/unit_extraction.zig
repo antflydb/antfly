@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const V = std.json.Value;
 const invalid = error.InvalidExtractionConfig;
@@ -25,7 +26,7 @@ pub const Gate = struct {
     min_probability: f64,
     pub fn accepts(self: Gate, a: A, raw: []const u8) !bool {
         const Response = struct { answers: []const struct { probabilities: []const struct { value: []const u8, probability: f64 } } };
-        const result = try std.json.parseFromSliceLeaky(Response, a, raw, .{ .ignore_unknown_fields = true });
+        const result = try record_reader.parseFromSliceLeaky(Response, a, raw, .{ .ignore_unknown_fields = true });
         if (result.answers.len != 1) return error.InvalidDecisionResponse;
         for (result.answers[0].probabilities) |item| if (std.mem.eql(u8, item.value, self.value)) return item.probability >= self.min_probability;
         return error.InvalidDecisionResponse;
@@ -80,7 +81,7 @@ pub const Output = struct {
 
     pub fn append(self: *Output, a: A, raw: []const u8, start: usize, len: usize) !void {
         const Result = struct { entities: []V = &.{}, relations: []V = &.{}, offset_unit: []const u8 = "utf8_bytes" };
-        const result = try std.json.parseFromSliceLeaky(Result, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const result = try record_reader.parseFromSliceLeaky(Result, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if (!std.mem.eql(u8, result.offset_unit, "utf8_bytes")) return invalid;
         const base = self.entities.items.len;
         for (result.entities) |*entity| {

@@ -17,6 +17,7 @@
 //! protocol. BEGIN persists the frozen lock reference in its own atomic batch;
 //! cleanup cannot erase that owner before its native grants are retired.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scopes = @import("authority.zig");
 const participant = @import("participant.zig");
 const transactions = @import("../transactions.zig");
@@ -59,7 +60,7 @@ pub fn read(a: A, txn: anytype, id: transactions.TxnId) !?Record {
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(body, &checksum, .{});
     if (!std.mem.eql(u8, &checksum, bytes[body.len..])) return error.InvalidLockRecord;
-    const record = try std.json.parseFromSliceLeaky(Record, a, body, .{});
+    const record = try record_reader.parseFromSliceLeaky(Record, a, body, .{});
     try record.ref.admission.validate();
     try record.ref.decision.validate();
     if (!std.mem.eql(u8, &record.ref.admission.transaction, &id) or record.ref.admission.purpose != .resolution) return error.InvalidLockRecord;

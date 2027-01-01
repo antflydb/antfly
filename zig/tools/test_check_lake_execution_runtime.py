@@ -16,6 +16,7 @@
 
 """Reject skipped, partial and duplicate performance evidence."""
 
+import io
 import json
 import os
 import signal
@@ -25,6 +26,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+
+import check_lake_execution_runtime as probe
 from check_lake_execution_runtime import (
     FAMILIES,
     PHASES,
@@ -36,6 +40,61 @@ from check_lake_execution_runtime import (
 
 
 class ProbeProcessBudgets(unittest.TestCase):
+    def test_memory_overrides_in_probe_receipt_match_the_build_attempt(self):
+        overrides = "antfly-runtime-api_kernel=11GiB,antfly-storage-engine=11GiB"
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / "probe.json"
+            argv = [
+                "--report",
+                str(report),
+                "--no-local-inference",
+                "--optimize",
+                "fast",
+            ]
+            with (
+                patch.object(
+                    sys, "argv", ["probe", *argv, "--memory-overrides", overrides]
+                ),
+                patch.object(probe.platform, "platform", return_value="fixture"),
+                patch.object(probe, "authored_inputs", return_value={}),
+                patch.object(subprocess, "check_output", return_value="fixture"),
+                patch.object(
+                    probe, "run_logged", side_effect=RuntimeError("offline")
+                ) as run,
+                patch("builtins.print"),
+            ):
+                self.assertEqual(probe.main(), 1)
+            receipt = json.loads(report.read_text())
+            self.assertEqual(receipt["error"], "offline")
+            command = receipt["build_command"]
+            self.assertEqual(command, run.call_args.args[0])
+            flag = f"-Dmemory-overrides={overrides}"
+            self.assertGreater(command.index(flag), command.index("--"))
+            command.remove(flag)
+            self.assertEqual(command, build_command(parse_args(argv)))
+
+    def test_memory_overrides_accept_only_one_list_of_unique_reservations(self):
+        for values in (
+            [],
+            [""],
+            ["owner=1GiB,"],
+            ["owner=1GiB,owner=2GiB"],
+            ["inference=1GiB,antfly-inference-core=2GiB"],
+            ["owner=1GiB", "--memory-overrides", "other=2GiB"],
+            ["owner=0B"],
+            ["owner=large"],
+            ["../private=1GiB"],
+            ["owner=1GiB,-Dstrip=1"],
+            ["owner=1GiB -j8"],
+            ["owner=1GiB\n"],
+        ):
+            with self.subTest(values=values), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    parse_args(
+                        ["--report", "probe.json", "--memory-overrides", *values]
+                    )
+                self.assertEqual(error.exception.code, 2)
+
     def test_disabling_local_inference_preserves_the_stripped_probe_build(self):
         for optimize in ("debug", "fast", "safe"):
             with self.subTest(optimize=optimize):

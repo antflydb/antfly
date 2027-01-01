@@ -15,5 +15,6 @@
 
 test {
     _ = @import("storage/sim_runtime.zig");
+    _ = @import("common/maintenance_scheduler.zig");
     _ = @import("storage/background_runtime.zig");
 }

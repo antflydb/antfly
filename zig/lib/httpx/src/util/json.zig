@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const arrayListWriter = @import("array_list_writer.zig").arrayListWriter;
 
 fn stringifyJsonAlloc(allocator: Allocator, value: anytype, options: json.Stringify.Options) ![]u8 {
-    return json.Stringify.valueAlloc(allocator, value, options);
+    return json.internal.valueAlloc(allocator, value, options);
 }
 
 /// JSON utility functions.
@@ -56,6 +56,28 @@ pub const Json = struct {
         }
     }
 };
+
+test "Json shared writer preserves generic and OpenAPI null semantics" {
+    const a = std.testing.allocator;
+    const Row = struct { name: []const u8, active: bool = true, note: ?u32 = null };
+    const Payload = struct { id: u32, rows: []const Row, next: ?Row = null };
+    const payload: Payload = .{ .id = 3, .rows = &.{.{ .name = "a\nb" }} };
+    const generic = try Json.stringify(a, payload);
+    defer a.free(generic);
+    try std.testing.expectEqualStrings(
+        \\{"id":3,"rows":[{"name":"a\nb","active":true,"note":null}],"next":null}
+    , generic);
+    const request = try Json.stringifyOpenApi(a, payload);
+    defer a.free(request);
+    try std.testing.expectEqualStrings(
+        \\{"id":3,"rows":[{"name":"a\nb","active":true}]}
+    , request);
+    const pretty = try Json.stringifyPretty(a, payload);
+    defer a.free(pretty);
+    const expected = try std.json.Stringify.valueAlloc(a, payload, .{ .whitespace = .indent_2 });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, pretty);
+}
 
 test "Json.stringifyRequest omits absent optional fields" {
     const Payload = struct {

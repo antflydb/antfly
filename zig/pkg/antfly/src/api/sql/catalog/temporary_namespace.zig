@@ -16,6 +16,7 @@
 //! Session namespace publication uses the ordinary immutable catalog journal.
 //! No user-selected namespace or external token grants TEMP ownership.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const lifetimes = @import("relation_lifetimes.zig");
@@ -33,7 +34,7 @@ fn exists(server: *http.ApiHttpServer, context: local.api_operation.RequestConte
         else => return err,
     };
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(domain.State, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(domain.State, a, bytes, .{});
     defer parsed.deinit();
     var found = false;
     for (parsed.value.resources) |resource| if (resource.kind == .namespace and std.mem.eql(u8, resource.name, name)) {

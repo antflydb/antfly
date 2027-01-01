@@ -16,6 +16,7 @@
 //! Generated public type layouts and their schema-owned executable bindings.
 //! Catalog ownership never enters value representation or its fingerprint.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const wire = @import("antfly_schema_openapi");
 const types = @import("../system_catalog/named_types.zig");
 const values = @import("sql_enum_value.zig");
@@ -48,7 +49,7 @@ pub fn identityWireLeaky(comptime T: type, a: A, identity: types.Identity) !T {
     return .{ .id = identity.id, .namespace_id = identity.namespace_id, .generation = identity.generation, .origin_id = try hexAlloc(a, &identity.origin_id), .oid = identity.oid, .array_oid = identity.array_oid };
 }
 fn expressionWireLeaky(a: A, bytes: []const u8) !wire.RelationalScalarExpression {
-    return std.json.parseFromSliceLeaky(wire.RelationalScalarExpression, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlNamedType;
+    return record_reader.parseFromSliceLeaky(wire.RelationalScalarExpression, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlNamedType;
 }
 pub fn toWireLeaky(a: A, record: types.Record) !wire.SQLNamedTypeLayout {
     try record.validate(a);
@@ -136,14 +137,14 @@ pub fn guardsAlloc(a: A, schema_json: []const u8) ![]Guard {
         }
     };
     const Envelope = struct { named_types: ?Layouts = null };
-    var parsed = std.json.parseFromSlice(Envelope, a, if (schema_json.len == 0) "{}" else schema_json, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
+    var parsed = record_reader.parseFromSlice(Envelope, a, if (schema_json.len == 0) "{}" else schema_json, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
     defer parsed.deinit();
     const layouts = if (parsed.value.named_types) |list| list.values else &.{};
     const guards = try a.alloc(Guard, layouts.len);
     errdefer a.free(guards);
     var previous: u64 = 0;
     for (layouts, guards) |layout, *guard| {
-        var header = std.json.parseFromSlice(struct { identity: wire.SQLNamedTypeIdentity }, a, layout.bytes, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
+        var header = record_reader.parseFromSlice(struct { identity: wire.SQLNamedTypeIdentity }, a, layout.bytes, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
         defer header.deinit();
         const identity = header.value.identity;
         if (identity.id <= previous or identity.namespace_id == 0 or identity.generation == 0) return error.InvalidSchemaUpdateRequest;
@@ -349,7 +350,7 @@ pub const Registry = struct {
     }
     pub fn parseValue(a: A, input: std.json.Value) !Registry {
         if (input != .array or input.array.items.len > max_types) return error.InvalidSchemaUpdateRequest;
-        var parsed = std.json.parseFromValue([]const wire.SQLNamedTypeLayout, a, input, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
+        var parsed = record_reader.parseFromValue([]const wire.SQLNamedTypeLayout, a, input, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
         defer parsed.deinit();
         return init(a, parsed.value);
     }

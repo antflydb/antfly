@@ -16,6 +16,7 @@
 //! Owner-driven bounded reclamation of the SQL notification journal.
 //! The catalog work index survives sender disconnect and process replacement.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Server = @import("../../http_server.zig").ApiHttpServer;
 const locks = @import("../../../system_catalog/lock_authority.zig");
 const journal = @import("../../../system_catalog/sql_notifications.zig");
@@ -68,7 +69,7 @@ pub fn advanceCatalog(alloc: A, io: std.Io, source: anytype, context: operation.
     const a = arena.allocator();
     const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
     const bytes = try source.systemCatalog(a, context, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = standalone, .actor = actor, .database = 0, .notification_work = .{ .after = cursor.after } } });
-    const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, bytes, .{});
+    const cut = try record_reader.parseFromSliceLeaky(locks.Snapshot, a, bytes, .{});
     if (cut.group != group or cut.standalone != standalone) return error.CatalogGenerationChanged;
     if (!cut.notification_capable) return false;
     const work = cut.notification_work orelse return error.InvalidSqlBackendResponse;
@@ -78,7 +79,7 @@ pub fn advanceCatalog(alloc: A, io: std.Io, source: anytype, context: operation.
     try io.randomSecure(&nonce);
     const request: locks.Request = .{ .admission = .{ .head = cut.head, .nonce = nonce }, .incarnation = cut.incarnation, .standalone = cut.standalone, .actor = actor, .database = scope.database, .backend = .{ .incarnation = cut.incarnation, .id = @splat(1), .fence = 1 }, .operation = .{ .notification_gc = .{ .scope = scope, .steps = 4 } } };
     const encoded = try source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
-    const outcome = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, encoded, .{});
+    const outcome = try record_reader.parseFromSliceLeaky(locks.outcomes.Outcome, a, encoded, .{});
     _ = try outcome.result();
     return cursor.accept(work);
 }

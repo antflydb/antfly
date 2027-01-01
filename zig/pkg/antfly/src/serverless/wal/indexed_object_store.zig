@@ -19,6 +19,7 @@
 //! read never changes underneath its cursor. No LIST or full-log rewrite is
 //! required for append, idempotency lookup, latest LSN, or a bounded tail read.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objectstore = @import("objectstore");
 const tree = @import("../graph_segment/page_tree.zig");
 const codec = @import("record_codec.zig");
@@ -532,11 +533,7 @@ pub const IndexedObjectStore = struct {
         if (index.first_lsn > reads.after_lsn + 1) return error.CommitRequirementUnavailable;
         const storage = try a.dupe([]const u8, reads.documents);
         defer a.free(storage);
-        std.mem.sort([]const u8, storage, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(storage);
         var count: usize = 0;
         for (storage) |key| {
             if (count != 0 and std.mem.eql(u8, storage[count - 1], key)) continue;
@@ -682,11 +679,7 @@ pub const IndexedObjectStore = struct {
         if (n > operations.len) return error.InvalidWalBatch;
         @memcpy(operations[0..view.operation_count], view.operations[0..view.operation_count]);
         @memcpy(operations[view.operation_count..n], receipts);
-        std.mem.sort(tree.Mutation, operations[0..n], {}, struct {
-            fn less(_: void, left: tree.Mutation, right: tree.Mutation) bool {
-                return std.mem.lessThan(u8, left.key, right.key);
-            }
-        }.less);
+        tree.Mutation.sortByKey(operations[0..n]);
         out.operations = try tree.apply(self.alloc, pages, current.operations, operations[0..n]);
         out.deferred_tail = null;
         out.read_parent = if (appended.len == 0) null else self.parent(current);
@@ -751,11 +744,7 @@ pub const IndexedObjectStore = struct {
         var iterator = documents.iterator();
         var i: usize = 0;
         while (iterator.next()) |item| : (i += 1) mutations[i] = .{ .key = item.key_ptr.*, .value = item.value_ptr.* };
-        std.mem.sort(tree.Mutation, mutations, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.lessThan(u8, l.key, r.key);
-            }
-        }.less);
+        tree.Mutation.sortByKey(mutations);
         index.root = try tree.apply(self.alloc, pages, index.root, mutations);
         return index;
     }
@@ -799,11 +788,7 @@ pub const IndexedObjectStore = struct {
         var it = identities.keyIterator();
         var n: usize = 0;
         while (it.next()) |key| : (n += 1) keys[n] = key.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys);
         const entries = try tree.lookupMany(a, pages, index.root, keys);
         var changes = std.ArrayList(tree.Mutation).empty;
         for (keys, entries) |key, entry| if (entry) |value| {
@@ -1533,7 +1518,7 @@ pub const IndexedObjectStore = struct {
                 },
             };
             defer result.deinit(a);
-            const parsed = try std.json.parseFromSlice(Head, a, result.body, .{});
+            const parsed = try record_reader.parseFromSlice(Head, a, result.body, .{});
             defer parsed.deinit();
             const head = parsed.value;
             if (head.format < 2 or head.format > 8 or head.latest_lsn == std.math.maxInt(u64)) return error.InvalidWal;

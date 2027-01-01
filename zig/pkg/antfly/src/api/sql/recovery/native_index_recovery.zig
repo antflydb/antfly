@@ -16,6 +16,7 @@
 //! Exact native index outcomes on the shared catalog journal. Tokens carry
 //! no index configuration and never grant permission to observe another table.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const indexes = @import("../../../system_catalog/native_indexes.zig");
@@ -46,7 +47,7 @@ pub fn newReceipt(a: A, scratch: A, request: indexes.OutcomeRequest, revision: u
     return withToken(a, request, token);
 }
 pub fn decodeOutcome(a: A, bytes: []const u8, request: indexes.OutcomeRequest, revision: u64) ?indexes.Outcome {
-    const outcome = (std.json.parseFromSliceLeaky(?indexes.Outcome, a, bytes, .{}) catch return null) orelse return null;
+    const outcome = (record_reader.parseFromSliceLeaky(?indexes.Outcome, a, bytes, .{}) catch return null) orelse return null;
     if (outcome == .pending) return null;
     if (outcome == .success) {
         const result = outcome.success;
@@ -71,10 +72,10 @@ pub fn recoverIfIndex(server: *http.ApiHttpServer, identity: ?http.Authenticated
     const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSqlRecoveryToken;
     const bytes = try scratch.alloc(u8, size);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const header = std.json.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
+    const header = record_reader.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.kind != .index) return null;
     if (header.version != 10) return error.InvalidSqlRecoveryToken;
-    const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
+    const token = record_reader.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
     try token.request.validate();
     try auth.authorizeTarget(server, identity, scratch, token.request.target);
     const owned = try a.dupe(u8, encoded);

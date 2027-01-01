@@ -15,6 +15,7 @@
 
 //! Catalog and native storage share a single definition for managed values.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const roles = @import("../../usermgr/row_policy_authority.zig");
 const contract = @import("../../common/secret_contract.zig");
@@ -132,14 +133,24 @@ pub const Policy = struct {
     }
 };
 
-pub fn validField(name: []const u8) bool {
-    if (name.len == 0 or name.len > roles.maximum_name_bytes or !std.ascii.isAlphabetic(name[0])) return false;
-    for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-    return true;
-}
-
-pub const max_path_depth = 16;
+const managed_document = @import("antfly_public_limits").managed_document;
+pub const validField = managed_document.validField;
+pub const validPath = managed_document.validPath;
+pub const max_path_depth = managed_document.max_path_depth;
 pub const max_protected_fields = 16;
+
+pub const DocumentPath = enum { public, private, overlaps_private };
+
+/// Both filter operands and mutation targets use the same field lineage.
+/// A parent would reveal a protected child. A child would inspect a
+/// protected value before the owner has authorized decryption.
+pub fn classifyPath(fields: []const []const u8, path: []const u8) DocumentPath {
+    for (fields) |field| {
+        if (std.mem.eql(u8, path, field)) return .private;
+        if (ancestorPath(path, field) or ancestorPath(field, path)) return .overlaps_private;
+    }
+    return .public;
+}
 
 pub fn ancestorPath(parent: []const u8, child: []const u8) bool {
     return child.len > parent.len and child[parent.len] == '.' and std.mem.startsWith(u8, child, parent);
@@ -186,18 +197,6 @@ fn validateIndexReadRoles(grants: []const IndexReadRole, relational: bool) !void
     }
 }
 
-pub fn validPath(path: []const u8, nested: bool) bool {
-    if (!nested) return validField(path);
-    if (path.len > roles.maximum_name_bytes) return false;
-    var parts = std.mem.splitScalar(u8, path, '.');
-    var depth: usize = 0;
-    while (parts.next()) |part| {
-        depth += 1;
-        if (depth > max_path_depth or !validField(part)) return false;
-    }
-    return true;
-}
-
 pub const Grants = struct {
     field: []const u8 = "",
     read_role: []const u8,
@@ -240,7 +239,7 @@ pub const Input = struct {
     pub fn declaration(self: *Input, a: A) !Declaration {
         const raw = self.value.object.fetchOrderedRemove("managed_encryption") orelse return error.InvalidProtectedFieldPolicy;
         if (!self.relational and self.value.object.count() != 1) return error.InvalidProtectedFieldPolicy;
-        const grants = try std.json.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
+        const grants = try record_reader.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
         try validateFields(grants.field, grants.fields, self.relational);
         try validateDecryptRoles(grants.read_role, grants.decrypt_role, grants.decrypt_roles, grants.fields.len);
         try validateIndexReadRoles(grants.index_read_roles, self.relational);

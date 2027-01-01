@@ -16,6 +16,7 @@
 //! Shared resolver curation operations. Transports never reconstruct redirects
 //! themselves: one versioned catalog update owns state, fences and replay.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const index_metadata = @import("../../api/index_metadata.zig");
 const resolver = @import("antfly_resolver");
 const catalog = @import("catalog/resolver_catalog.zig");
@@ -127,7 +128,7 @@ pub const Ownership = struct {
 
 pub fn namespacesFromValue(a: std.mem.Allocator, root: std.json.Value) !Namespaces {
     const value = if (root == .object) root.object.get(namespaces_key) orelse return .{} else return .{};
-    const result = try std.json.parseFromSliceLeaky(Namespaces, a, try std.json.Stringify.valueAlloc(a, value, .{}), .{});
+    const result = try record_reader.parseFromSliceLeaky(Namespaces, a, try std.json.Stringify.valueAlloc(a, value, .{}), .{});
     if (result.version != 1 or result.namespaces.len > 4096) return error.InvalidResolverCurationVersion;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (result.namespaces) |item| {
@@ -221,7 +222,7 @@ pub const NamespaceBuilder = struct {
     }
     fn rememberValue(comptime T: type, a: std.mem.Allocator, scratch: std.mem.Allocator, map: *std.StringArrayHashMapUnmanaged(T), key: []const u8, value: T) !void {
         if (map.contains(key)) return;
-        const owned = try std.json.parseFromSliceLeaky(T, a, try std.json.Stringify.valueAlloc(scratch, value, .{}), .{ .allocate = .alloc_always });
+        const owned = try record_reader.parseFromSliceLeaky(T, a, try std.json.Stringify.valueAlloc(scratch, value, .{}), .{ .allocate = .alloc_always });
         try map.put(a, try a.dupe(u8, key), owned);
     }
     pub fn add(self: *NamespaceBuilder, a: std.mem.Allocator, scratch: std.mem.Allocator, cfg: catalog.ResolverConfig) !void {
@@ -339,7 +340,7 @@ pub fn planMetadataBatch(a: std.mem.Allocator, indexes_json: []const u8, request
 pub fn metadataFromValue(a: std.mem.Allocator, value: std.json.Value) !Metadata {
     if (value != .object) return .{};
     const raw = value.object.get(metadata_key) orelse return .{};
-    var metadata = try std.json.parseFromSliceLeaky(Metadata, a, try std.json.Stringify.valueAlloc(a, raw, .{}), .{ .allocate = .alloc_always });
+    var metadata = try record_reader.parseFromSliceLeaky(Metadata, a, try std.json.Stringify.valueAlloc(a, raw, .{}), .{ .allocate = .alloc_always });
     if (metadata.version != 1 or metadata.identities.len > 4096 or metadata.projections.len > 4096) return error.InvalidResolverCurationVersion;
     const Payload = struct { namespace: Namespace, projection: *catalog.SharedProjection };
     var shared: std.StringHashMapUnmanaged(Payload) = .empty;
@@ -453,7 +454,7 @@ pub fn mutate(db: anytype, a: std.mem.Allocator, name: []const u8, request_json:
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const request = try std.json.parseFromSliceLeaky(resolver.curation.Request, scratch, request_json, .{});
+    const request = try record_reader.parseFromSliceLeaky(resolver.curation.Request, scratch, request_json, .{});
     if (try db.core.index_manager.resolverDescriptor(scratch, name, false)) |cfg| {
         if (std.mem.startsWith(u8, cfg.name, "__antfly_replacement/")) return error.ResolverNotFound;
         if (request.expected_revision) |expected| if (expected != cfg.curation_revision) return error.ResolverCurationConflict;
@@ -642,7 +643,7 @@ pub fn namespaceConfig(a: std.mem.Allocator, cfg: catalog.ResolverConfig, reques
         next.namespace_curation_table_id = 0;
         next.namespace_curation_missing = false;
     }
-    var suppression = if (cfg.suppress_json.len > 0) try std.json.parseFromSliceLeaky(resolver.curation.Suppression, a, cfg.suppress_json, .{}) else resolver.curation.Suppression{};
+    var suppression = if (cfg.suppress_json.len > 0) try record_reader.parseFromSliceLeaky(resolver.curation.Suppression, a, cfg.suppress_json, .{}) else resolver.curation.Suppression{};
     if (request.reset_merges and !request.reset_curation and (state.distinct.len > 0 or state.removed_aliases.len > 0 or state.suppress.keys.len > 0 or suppression.keys.len > 0)) return error.InvalidResolverCurationRequest;
     if (request.reset_merges) {
         next.aliases = request.aliases orelse &.{};
@@ -826,7 +827,7 @@ pub fn decodeToken(comptime T: type, a: std.mem.Allocator, encoded: []const u8) 
     const decoder = std.base64.url_safe_no_pad.Decoder;
     const raw = try a.alloc(u8, try decoder.calcSizeForSlice(encoded));
     try decoder.decode(raw, encoded);
-    return std.json.parseFromSliceLeaky(T, a, raw, .{});
+    return record_reader.parseFromSliceLeaky(T, a, raw, .{});
 }
 
 /// Bounded keyset pagination. Each call visits at most 256 storage keys and
@@ -835,7 +836,7 @@ pub fn reviewOperation(db: anytype, alloc: std.mem.Allocator, body: []const u8) 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const input = try std.json.parseFromSliceLeaky(ReviewRequest, a, body, .{});
+    const input = try record_reader.parseFromSliceLeaky(ReviewRequest, a, body, .{});
     if (input.wait) |wait| if (wait.timeout_ms == 0 or wait.timeout_ms > 300000) return error.InvalidResolverCurationRequest;
     if (input.limit == 0 or input.limit > 256) return error.InvalidResolverCurationRequest;
     // Progress is table metadata, with no row/artifact contents. It must remain

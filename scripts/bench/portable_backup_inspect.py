@@ -17,37 +17,46 @@
 """Compare two CLI builds inspecting the same retained portable archive."""
 
 import argparse
-import hashlib
 import json
 import statistics
 import tempfile
 from pathlib import Path
 
-from lite_backup_encryption import measure
-
-
-def archive_sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+from lite_backup_encryption import archive_sha256, generation_guard, measure
 
 
 def compare(args, directory):
+    baseline = args.baseline.resolve(strict=True)
+    candidate = args.binary.resolve(strict=True)
+    archive = args.archive.resolve(strict=True)
+    keyring = args.keyring.resolve(strict=True)
+    check_inputs = generation_guard(
+        (baseline, candidate, archive, keyring), "inspection binary or fixture"
+    )
+
+    def fingerprints():
+        return {
+            "baseline_binary_sha256": archive_sha256(baseline),
+            "binary_sha256": archive_sha256(candidate),
+        }
+
+    pins = fingerprints()
+    check_inputs()
+    if pins["baseline_binary_sha256"] == pins["binary_sha256"]:
+        raise ValueError("expected two distinct CLI builds")
+    archive_bytes = archive.stat().st_size
+    ciphertext_digest = archive_sha256(archive)
+    check_inputs()
+
     # Use an ordinary file to prove the current reader needs no scratch directory.
     sentinel = directory / "reserved"
     sentinel.write_bytes(b"reserved")
     scratch = directory / "baseline"
     scratch.mkdir()
     commands = {
-        "baseline": (
-            args.baseline.resolve(),
-            sentinel if args.baseline_no_scratch else scratch,
-        ),
-        "direct": (args.binary.resolve(), sentinel),
+        "baseline": (baseline, sentinel if args.baseline_no_scratch else scratch),
+        "direct": (candidate, sentinel),
     }
-    ciphertext_digest = archive_sha256(args.archive)
     samples = {mode: [] for mode in commands}
     reference = None
     for trial in range(args.repeats + 1):
@@ -55,6 +64,7 @@ def compare(args, directory):
         for mode in order:
             binary, staging = commands[mode]
             with tempfile.TemporaryFile(dir=directory) as report:
+                check_inputs()
                 cost = measure(
                     [
                         binary,
@@ -62,14 +72,15 @@ def compare(args, directory):
                         "backup",
                         "inspect",
                         "--input",
-                        args.archive,
+                        archive,
                         "--keyring",
-                        args.keyring,
+                        keyring,
                         "--staging-dir",
                         staging,
                     ],
                     stdout=report,
                 )
+                check_inputs()
                 report.seek(0)
                 result = json.load(report)
             completeness = result["completeness"]
@@ -85,10 +96,14 @@ def compare(args, directory):
                 )
             if trial:
                 samples[mode].append(cost)
-    if archive_sha256(args.archive) != ciphertext_digest:
+    if archive_sha256(archive) != ciphertext_digest:
         raise ValueError("inspection changed the retained archive")
+    if fingerprints() != pins:
+        raise ValueError("inspection binary changed during comparison")
+    check_inputs()
     return {
-        "archive_bytes": args.archive.stat().st_size,
+        **pins,
+        "archive_bytes": archive_bytes,
         "archive_sha256": ciphertext_digest,
         "inventory": reference["inventory"],
         "samples": samples,

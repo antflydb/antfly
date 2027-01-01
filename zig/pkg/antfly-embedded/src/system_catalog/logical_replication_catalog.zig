@@ -18,6 +18,7 @@
 //! checkpoint. Initialization/cleanup completion is owned by the native Source
 //! journal; a local desired-state change never pretends those effects finished.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const options = @import("logical_replication.zig");
 const owner_mod = @import("owners.zig");
 const domain = @import("domain.zig");
@@ -385,14 +386,14 @@ fn digest(a: A, comptime purpose: []const u8, value: anytype) !Digest {
 /// typed definition is its private payload, never public query-definition data.
 pub fn decodePublication(a: A, resource: domain.Resource) !Publication {
     if (resource.kind != .publication or resource.source_json.len > max_record_bytes) return error.InvalidLogicalReplicationRecord;
-    const record = try std.json.parseFromSliceLeaky(Publication, a, resource.source_json, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(Publication, a, resource.source_json, .{ .allocate = .alloc_always });
     try record.validate(a);
     try requireResource(resource, record.id, record.database_id, record.name);
     return record;
 }
 pub fn decodeSubscription(a: A, resource: domain.Resource) !Subscription {
     if (resource.kind != .subscription or resource.source_json.len > max_record_bytes) return error.InvalidLogicalReplicationRecord;
-    const record = try std.json.parseFromSliceLeaky(Subscription, a, resource.source_json, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(Subscription, a, resource.source_json, .{ .allocate = .alloc_always });
     try record.validate(a);
     try requireResource(resource, record.id, record.database_id, record.name);
     return record;

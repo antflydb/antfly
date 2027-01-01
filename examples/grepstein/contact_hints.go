@@ -23,15 +23,15 @@ import (
 
 // The queue can explain a legacy contact sheet without changing a single
 // byte of either transcript, the comparison hash or the decision to review.
-// Only inspect a bounded, machine-marked hybrid with a grid of attachments.
+// Only inspect a bounded machine reading with a grid of attachments.
 const embeddedRows = "\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n"
 
-var numberedPhoto = regexp.MustCompile(`(?i)\b[a-z0-9_-]*[0-9]\.(?:jpe?g|png|tiff?|gif|bmp|heic|webp|cr[23]|nef|arw|dng|psd)\b`)
+var numberedPhoto = regexp.MustCompile(`(?i)\b[a-z0-9_-]*[0-9]\.(?:jpe?g|png|tiff?|gif|bmp|heic|webp|cr[23]|dcr|nef|arw|dng|psd)\b`)
 var sheetAttachment = regexp.MustCompile(legacyAttachment)
 var sheetMarkup = regexp.MustCompile(`!\[[^]\n]*\]\([^()\n]*\)|<[^<>]*>`)
 
 func (ref *literalBaseline) contactHint(n int, candidate string) string {
-	if ref == nil || n < 1 || n > len(ref.pages) || !ref.hybrids[n] {
+	if ref == nil || n < 1 || n > len(ref.pages) || (!ref.hybrids[n] && !ref.sheets[n]) {
 		return ""
 	}
 	text := ref.pages[n-1]
@@ -39,7 +39,7 @@ func (ref *literalBaseline) contactHint(n int, candidate string) string {
 		return ""
 	}
 	grid, extra, ok := strings.Cut(text, embeddedRows)
-	if !ok || strings.Contains(extra, embeddedRows) || !strings.Contains(grid, "<table>") ||
+	if ok != ref.hybrids[n] || strings.Contains(extra, embeddedRows) || !strings.Contains(grid, "<table>") ||
 		!strings.Contains(grid, "</table>") || len(sheetAttachment.FindAllStringIndex(grid, 4)) < 4 {
 		return ""
 	}
@@ -64,6 +64,9 @@ func (ref *literalBaseline) contactHint(n int, candidate string) string {
 	if !slices.Equal(names, labels(candidate)) {
 		return "check_grid_labels"
 	}
+	if !ok {
+		return "check_grid_positions"
+	}
 	appended := labels(extra)
 	slices.Sort(names)
 	slices.Sort(appended)
@@ -71,4 +74,41 @@ func (ref *literalBaseline) contactHint(n int, candidate string) string {
 		return "repeated_layer_labels"
 	}
 	return "check_layer_labels"
+}
+
+var attachmentCell = regexp.MustCompile(`<td>` + legacyAttachment + `</td>`)
+var syntheticName = regexp.MustCompile(`(?i)\bimage[_-]?[0-9]+\.(?:png|jpe?g)\b`)
+
+// Expose bounded advice, never raw transcript text, in the worklist.
+// No hint is consulted when accepting a transcript or journal decision.
+func proofHint(old, text, trigger string) string {
+	if trigger == "unverified_text_layer" {
+		return "compare_rendered_text"
+	}
+	if len(old) > maxSheetBytes || len(text) > maxSheetBytes {
+		return ""
+	}
+	grid, _, hybrid := strings.Cut(old, embeddedRows)
+	switch {
+	case strings.HasPrefix(old, frameStart):
+		return "compare_table_cells"
+	case strings.Contains(grid, "![Image Description:"):
+		return "check_figure_provenance"
+	case syntheticName.MatchString(text):
+		return "inspect_image_reference"
+	case strings.Count(grid, "□") > 0 && (strings.Count(grid, "□") != strings.Count(text, "□") || strings.Count(grid, "+") != strings.Count(text, "+")):
+		return "compare_rating_marks"
+	case strings.Contains(grid, "■") || strings.Contains(strings.ToLower(grid), "[redacted]"):
+		return "check_visible_boundaries"
+	case strings.Contains(grid, "<table>") && strings.Contains(grid, "![image]"):
+		if hybrid {
+			return "check_extra_layer"
+		}
+		return "compare_label_positions"
+	case strings.Contains(grid, "<td>"):
+		return "compare_table_cells"
+	case literalStamp.MatchString(strings.TrimSpace(text)) || literalStamp.MatchString(strings.TrimSpace(old)):
+		return "check_sparse_marks"
+	}
+	return ""
 }

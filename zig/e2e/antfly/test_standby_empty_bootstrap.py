@@ -234,15 +234,33 @@ def test_catalog_remote_apply_outage_recovers_without_primary_restart(
     _bootstrap_seed(cluster)
     primary_pid = cluster.primary.proc.pid
     cluster.standby.stop()
-    response = cluster.primary._request(
-        "POST",
-        f"{cluster.primary.url}{DB_API_ROOT}/tables/pending_table",
-        json={"num_shards": 1},
-        timeout=30,
-    )
-    assert response.status_code >= 400, response.text
-    assert "outcome is unknown" in response.text, response.text
-    assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == "unknown-v1"
+
+    def create_pending():
+        return cluster.primary._request(
+            "POST",
+            f"{cluster.primary.url}{DB_API_ROOT}/tables/pending_table",
+            json={"num_shards": 1},
+            timeout=30,
+        )
+
+    def local_table_id():
+        response = cluster.primary._request(
+            "GET",
+            f"{cluster.primary.url}{DB_API_ROOT}/tables/pending_table",
+            timeout=10,
+        )
+        response.raise_for_status()
+        return int(response.json()["table_id"])
+
+    def assert_unknown(response):
+        assert response.status_code == 409, response.text
+        assert "outcome is unknown" in response.text, response.text
+        assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == "unknown-v1"
+        assert "X-Antfly-Metadata-Mutation-Not-Admitted" not in response.headers
+
+    assert_unknown(create_pending())
+    table_id = local_table_id()
+    assert table_id > 0
     # A different proposal blocked by the previous durable outbox has not
     # committed. Preserve the stronger safe-retry contract for that request.
     rejected = cluster.primary._request(
@@ -260,29 +278,16 @@ def test_catalog_remote_apply_outage_recovers_without_primary_restart(
         if restart:
             cluster.primary.restart()
             primary_pid = cluster.primary.proc.pid
-        retry = cluster.primary._request(
-            "POST",
-            f"{cluster.primary.url}{DB_API_ROOT}/tables/pending_table",
-            json={"num_shards": 1},
-            timeout=30,
-        )
-        assert retry.status_code == 409, retry.text
-        assert retry.headers.get("X-Antfly-Raft-Mutation-Outcome") == "unknown-v1", (
-            retry.text
-        )
-        assert "outcome is unknown" in retry.text, retry.text
+        assert_unknown(create_pending())
+        assert local_table_id() == table_id
     # Creation is durable but unacknowledged. Replication catches up without
     # restarting the primary when its required standby becomes available.
     cluster.standby.start()
     _wait_for_standby_applied(
         cluster, _primary_lsn(cluster), require_live_replication=True
     )
-    retry = cluster.primary._request(
-        "POST",
-        f"{cluster.primary.url}{DB_API_ROOT}/tables/pending_table",
-        json={"num_shards": 1},
-        timeout=30,
-    )
+    retry = create_pending()
+    assert local_table_id() == table_id
     assert retry.status_code == 409, retry.text
     assert retry.text == "table already exists"
     assert retry.headers.get("X-Antfly-Raft-Mutation-Outcome") is None
@@ -294,6 +299,7 @@ def test_catalog_remote_apply_outage_recovers_without_primary_restart(
     cluster.primary.create_table("not_admitted")
     assert cluster.primary.proc.pid == primary_pid
     cluster.primary.restart()
+    assert local_table_id() == table_id
     assert (
         cluster.primary.lookup_key("pending_table", "recovered")["title"]
         == "replayed catalog"

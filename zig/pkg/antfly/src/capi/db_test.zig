@@ -378,7 +378,6 @@ const storageHotStandbySeedActivateJson = server_api.storageHotStandbySeedActiva
 const storageHotStandbySeedValidateJson = server_api.storageHotStandbySeedValidateJson;
 const storageHotStandbySeedPruneJson = server_api.storageHotStandbySeedPruneJson;
 const StorageOwnerDocumentChildRangeDispatch = server_api.StorageOwnerDocumentChildRangeDispatch;
-const StorageOwnerCommittedBatchEffects = server_api.StorageOwnerCommittedBatchEffects;
 const storageOwnerCallbackStatusToError = server_api.storageOwnerCallbackStatusToError;
 const storageOwnerTableName = server_api.storageOwnerTableName;
 const storageOwnerBatchJson = server_api.storageOwnerBatchJson;

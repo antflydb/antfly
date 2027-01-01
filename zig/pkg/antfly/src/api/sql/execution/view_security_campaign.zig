@@ -16,6 +16,7 @@
 //! Qualification against the mounted catalog and remote owner, not mock RLS
 //! evaluators. Uses existing policy publication and pgwire engine contracts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const fixture = @import("../testing/owner_test_fixture.zig");
 const client = @import("../testing/owner_test_client.zig");
@@ -46,7 +47,7 @@ fn read(ctx: *fixture.Context, sql: []const u8, expected: []const i64) !void {
         std.debug.print("view security read status={d} sql={s} body={s}\n", .{ response.status, sql, response.body });
         return error.SqlViewSecurityReadFailed;
     }
-    var parsed = try std.json.parseFromSlice(@import("antfly_metadata_openapi").types.SQLResponse, ctx.alloc, response.body, .{});
+    var parsed = try record_reader.parseFromSlice(@import("antfly_metadata_openapi").types.SQLResponse, ctx.alloc, response.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(expected.len, parsed.value.rows.len);
     for (parsed.value.rows, expected) |row, n| try std.testing.expectEqual(n, try fixture.sqlInteger(row[0]));
@@ -59,7 +60,7 @@ fn active(ctx: *fixture.Context, table_id: u64) !void {
         try ctx.checkDrivers();
         const bytes = try source.systemCatalog(ctx.alloc, .{ .deadline_ns = deadline, .row_policy_install_authority = true }, .{ .policy_publication_status = table_id });
         defer ctx.alloc.free(bytes);
-        var parsed = try std.json.parseFromSlice(?local.system_catalog_policies.PublicationStamp, ctx.alloc, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(?local.system_catalog_policies.PublicationStamp, ctx.alloc, bytes, .{});
         defer parsed.deinit();
         if (parsed.value) |publication| if (publication.phase == .active) return;
         try ctx.io.sleep(.fromMilliseconds(20), .awake);

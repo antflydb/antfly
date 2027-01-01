@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 /// Immutable selector trie. Preparation allocates spans, never path maps per
 /// source object. Numeric and fanout selectors are merged once at compilation.
 pub const Selector = struct {
-    fields: std.StringHashMapUnmanaged(*Selector) = .empty,
+    fields: @import("../../../common/string_pointer_map.zig").StringPointerMap(Selector) = .empty,
     indices: std.AutoHashMapUnmanaged(usize, *Selector) = .empty,
     array_items: std.AutoHashMapUnmanaged(usize, *Selector) = .empty,
     fanout: ?*Selector = null,
@@ -74,25 +74,25 @@ const Compiler = struct {
             var it = pair.left.fields.iterator();
             while (it.next()) |entry| {
                 try self.step();
-                try pair.result.fields.put(self.a, entry.key_ptr.*, entry.value_ptr.*);
+                try pair.result.fields.put(self.a, entry.key, entry.value);
             }
             it = pair.right.fields.iterator();
             while (it.next()) |entry| {
                 try self.step();
-                const found = try pair.result.fields.getOrPut(self.a, entry.key_ptr.*);
-                const r = entry.value_ptr.*;
+                const found = try pair.result.fields.getOrPut(self.a, entry.key);
+                const r = entry.value;
                 if (!found.found_existing) {
-                    found.value_ptr.* = r;
+                    found.set(r);
                     continue;
                 }
-                const l = found.value_ptr.*;
+                const l = found.value();
                 if (l == r or r.fields.count() == 0) continue;
                 if (l.fields.count() == 0) {
-                    found.value_ptr.* = r;
+                    found.set(r);
                     continue;
                 }
                 const child = try self.node();
-                found.value_ptr.* = child;
+                found.set(child);
                 try pending.append(self.work, .{ .left = l, .right = r, .result = child });
             }
         }
@@ -110,20 +110,20 @@ const Compiler = struct {
                     if (value.prepared) continue;
                     try tasks.append(self.work, .{ .derive = value });
                     var it = value.fields.iterator();
-                    while (it.next()) |entry| try tasks.append(self.work, .{ .prepare = entry.value_ptr.* });
+                    while (it.next()) |entry| try tasks.append(self.work, .{ .prepare = entry.value });
                 },
                 .derive => |value| {
                     var it = value.fields.iterator();
                     while (it.next()) |entry| {
                         try self.step();
-                        const child = entry.value_ptr.*;
-                        if (index(entry.key_ptr.*)) |i| {
+                        const child = entry.value;
+                        if (index(entry.key)) |i| {
                             const found = try value.indices.getOrPut(self.a, i);
                             found.value_ptr.* = if (found.found_existing) try self.merge(found.value_ptr.*, child) else child;
                         } else {
                             if (value.fanout == null) value.fanout = try self.node();
                             // Fanout is used only for object array items.
-                            try value.fanout.?.fields.put(self.a, entry.key_ptr.*, child);
+                            try value.fanout.?.fields.put(self.a, entry.key, child);
                         }
                     }
                     var indices = value.indices.iterator();
@@ -158,9 +158,9 @@ pub fn compile(a: Allocator, paths: []const Path) !*Selector {
             const entry = try current.fields.getOrPut(a, part);
             if (!entry.found_existing) {
                 entry.key_ptr.* = try a.dupe(u8, part);
-                entry.value_ptr.* = try compiler.node();
+                entry.set(try compiler.node());
             }
-            current = entry.value_ptr.*;
+            current = entry.value();
         }
     }
     try compiler.prepare(root);

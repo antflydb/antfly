@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const document_extraction = @import("document_extraction.zig");
 
 const Allocator = std.mem.Allocator;
@@ -339,7 +340,7 @@ pub fn storedPayloadLegacyFingerprintAlloc(alloc: Allocator, stored: []const u8)
         .ocr_used = try requiredBool(provenance, "ocr_used"),
         .ocr_attempted = try requiredBool(object, "ocr_attempted"),
         .ocr_render_dpi = try optionalInteger(u16, object, "ocr_render_dpi"),
-        .ocr_render_policy = if (object.get("ocr_render_policy")) |value| if (value == .null) null else std.json.parseFromValueLeaky(document_extraction.RenderPolicy, scratch, value, .{}) catch return error.InvalidDocumentExtractionState else null,
+        .ocr_render_policy = if (object.get("ocr_render_policy")) |value| if (value == .null) null else record_reader.parseFromValueLeaky(document_extraction.RenderPolicy, scratch, value, .{}) catch return error.InvalidDocumentExtractionState else null,
         .ocr_effective_render_dpi = try optionalInteger(u16, object, "ocr_effective_render_dpi"),
         .ocr_rendered_width = try optionalInteger(u32, object, "ocr_rendered_width"),
         .ocr_rendered_height = try optionalInteger(u32, object, "ocr_rendered_height"),

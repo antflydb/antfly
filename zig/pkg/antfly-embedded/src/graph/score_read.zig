@@ -17,6 +17,7 @@
 //! metric/generation prefix, never just equivalent configuration. Callers
 //! resolve freshness policies before allocating results or entering this layer.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const keys = @import("../storage/internal_keys.zig");
 pub const max_keys_per_read = 4096;
 pub const max_key_bytes_per_read = 1024 * 1024;
@@ -655,7 +656,7 @@ fn populateColumnsUsingScope(
             return order == .lt or (order == .eq and a < b);
         }
     };
-    std.mem.sort(usize, physical[0..physical_count], Order{ .prefixes = prefixes }, Order.less);
+    stable_sort.sort(usize, physical[0..physical_count], Order{ .prefixes = prefixes }, Order.less);
     // Retain the sorted logical columns for the final independently-owned
     // result fanout; deduplicate physical columns in a separate compact list.
     const owners = try alloc.alloc(usize, physical_count);
@@ -681,7 +682,7 @@ fn populateColumnsUsingScope(
         ascending = false;
         break;
     };
-    if (!ascending) std.mem.sort(usize, rows, RowOrder{ .nodes = nodes }, RowOrder.less);
+    if (!ascending) stable_sort.sort(usize, rows, RowOrder{ .nodes = nodes }, RowOrder.less);
     var unique_count: usize = 1;
     for (rows[1..], rows[0 .. rows.len - 1]) |row, prior| {
         if (!std.mem.eql(u8, nodes[row], nodes[prior])) unique_count += 1;

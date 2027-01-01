@@ -239,7 +239,8 @@ pub const ClientConfig = struct {
     /// ceiling but still bounded by max_response_size. A longer error body does
     /// not hide the status: buffered requests drop the body, set
     /// `Response.body_omitted` and apply the retry policy as usual. Writer
-    /// requests return ResponseTooLarge.
+    /// requests return ResponseTooLarge. A zero limit lets buffered requests
+    /// return after the headers even when the first body byte never arrives.
     max_error_response_size: ?usize = null,
     max_response_headers: usize = 256,
     /// Optional separate allocation domain for HTTP/1 body collection,
@@ -255,6 +256,10 @@ pub const ClientConfig = struct {
     tls_ca_file: ?[]const u8 = null,
     /// Fixed when the connection pools are created. Initialize a new client to change policy.
     tls_key_exchange: @FieldType(TlsConfig, "key_exchange_policy") = .hybrid_on_tls,
+    /// Raise the handshake minimum for HTTPS in mixed deployments. Only
+    /// tls_key_exchange decides whether an explicit HTTP URL is permitted.
+    /// Both settings are immutable for the lifetime of a connection pool.
+    https_profile: enum { inherit, mlkem1024_mldsa87 } = .inherit,
     tls_handshake_observer: @FieldType(TlsConfig, "handshake_observer") = null,
     /// Enable HTTP/2 via "prior knowledge" mode (RFC 7540 §3.4).
     /// The client sends the h2 preface directly without ALPN negotiation.
@@ -295,6 +300,13 @@ pub const ClientConfig = struct {
     /// Total time for the PING writer lock, frame write and ACK (ms).
     /// Similar to Go's http2.Transport.PingTimeout. Only used when read_idle_timeout > 0.
     h2_ping_timeout_ms: u64 = 15_000,
+
+    fn handshakePolicy(self: *const ClientConfig) @FieldType(TlsConfig, "key_exchange_policy") {
+        return switch (self.https_profile) {
+            .inherit => self.tls_key_exchange,
+            .mlkem1024_mldsa87 => .require_mlkem1024_mldsa87,
+        };
+    }
 };
 
 /// Per-request options.
@@ -1301,6 +1313,8 @@ pub const Client = struct {
     cookie_mutex: Io.Mutex = Io.Mutex.init,
     pool: ConnectionPool,
     tls_pool: TlsPool,
+    initial_key_exchange: @FieldType(ClientConfig, "tls_key_exchange"),
+    initial_https_profile: @FieldType(ClientConfig, "https_profile"),
     /// Cached HTTP/2 connections keyed by "host:port".
     h2_conns: std.StringHashMapUnmanaged(*H2PoolEntry) = .{},
     /// Protects h2_conns from concurrent fiber access during connection
@@ -1346,10 +1360,12 @@ pub const Client = struct {
             .config = config,
             .connection_slots = .{ .io = io, .limit = config.pool_max_connections },
             .pool = ConnectionPool.initWithConfig(allocator, io, pool_cfg, .{ .address_filter = config.address_filter }),
+            .initial_key_exchange = config.tls_key_exchange,
+            .initial_https_profile = config.https_profile,
             .tls_pool = TlsPool.initWithConfig(allocator, io, pool_cfg, .{
                 .verify_ssl = config.verify_ssl,
                 .ca_file = config.tls_ca_file,
-                .key_exchange_policy = config.tls_key_exchange,
+                .key_exchange_policy = config.handshakePolicy(),
                 .handshake_observer = config.tls_handshake_observer,
                 .address_filter = config.address_filter,
             }),
@@ -2336,8 +2352,10 @@ pub const Client = struct {
     }
 
     fn checkKeyExchangePolicy(self: *const Self, is_tls: bool) !void {
-        const policy = self.tls_pool.context.key_exchange_policy;
-        if (self.config.tls_key_exchange != policy or (policy.requiresTls() and !is_tls))
+        if (self.config.tls_key_exchange != self.initial_key_exchange or
+            self.config.https_profile != self.initial_https_profile or
+            self.config.handshakePolicy() != self.tls_pool.context.key_exchange_policy or
+            (self.initial_key_exchange.requiresTls() and !is_tls))
             return error.TlsKeyExchangePolicyMismatch;
     }
 
@@ -2699,7 +2717,7 @@ pub const Client = struct {
     fn executeOnNewTls(self: *Self, socket: *Socket, host: []const u8, req: *Request, deadline_ms: ?i64) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
-        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.key_exchange_policy = self.tls_pool.context.key_exchange_policy;
         tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
@@ -2720,7 +2738,7 @@ pub const Client = struct {
     ) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
-        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.key_exchange_policy = self.tls_pool.context.key_exchange_policy;
         tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
@@ -2864,7 +2882,7 @@ pub const Client = struct {
         if (is_tls) {
             var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
             tls_cfg.ca_file = self.config.tls_ca_file;
-            tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+            tls_cfg.key_exchange_policy = self.tls_pool.context.key_exchange_policy;
             tls_cfg.handshake_observer = self.config.tls_handshake_observer;
             tls_cfg.alpn_protocols = &.{}; // Explicit HTTP/2 prior knowledge.
             entry.session = TlsSession.init(tls_cfg, self.io);
@@ -3211,9 +3229,9 @@ pub const Client = struct {
                 defer h2.write_mutex.unlock(self.io);
                 if (entry.is_tls) {
                     const w: H2TlsWriter = .{ .session = &entry.session };
-                    try writeRequestBodyH2(h2, w, stream_id, req, null);
+                    try writeBufferedRequestBodyH2(h2, w, stream, req, null);
                 } else {
-                    try writeRequestBodyH2(h2, &entry.socket, stream_id, req, null);
+                    try writeBufferedRequestBodyH2(h2, &entry.socket, stream, req, null);
                 }
             }
 
@@ -3226,17 +3244,17 @@ pub const Client = struct {
             try interrupt.publish(&entry.socket, self.io);
             defer {
                 interrupt.clear(&entry.socket, self.io);
-                if (interrupt.isCancellationRequested()) entry.broken.store(true, .release);
+                if (h2.transport_closed or interrupt.isCancellationRequested()) entry.broken.store(true, .release);
             }
             try self.sendH2RequestHead(entry, req, stream_id, deadline_ms);
             const pump: InlineH2Pump = .{ .entry = entry, .read_ms = self.config.timeouts.read_ms, .write_ms = self.config.timeouts.write_ms };
             try entry.socket.setRecvTimeout(pump.read_ms);
             if (entry.is_tls) {
                 const writer: H2TlsWriter = .{ .session = &entry.session };
-                if (has_body) try writeRequestBodyH2(h2, writer, stream_id, req, pump);
+                if (has_body) try writeBufferedRequestBodyH2(h2, writer, stream, req, pump);
                 h2.awaitStreamComplete(try entry.session.getReader(), writer, stream_id) catch |err| if (!omitsErrorBody(stream, err)) return err;
             } else {
-                if (has_body) try writeRequestBodyH2(h2, &entry.socket, stream_id, req, pump);
+                if (has_body) try writeBufferedRequestBodyH2(h2, &entry.socket, stream, req, pump);
                 h2.awaitStreamComplete(&entry.socket, &entry.socket, stream_id) catch |err| if (!omitsErrorBody(stream, err)) return err;
             }
         }
@@ -3263,7 +3281,9 @@ pub const Client = struct {
             const s = h2.stream_manager.getStream(stream_id) orelse return error.InvalidResponse;
             if (s.stream_error) |err| {
                 if (!omitsErrorBody(s, err)) return err;
-                body_omitted = true;
+                // END_STREAM on final headers can also stop a blocked
+                // request upload, without discarding any response bytes.
+                body_omitted = !s.end_stream_received;
             }
 
             // Headers were decoded in deliverToMailbox (receive loop) to
@@ -3300,9 +3320,24 @@ pub const Client = struct {
         return res;
     }
 
+    // A peer can reject a POST before granting any upload credit. A stopped
+    // upload in that case already has a complete error response in the
+    // mailbox. Preserve its headers and do not dispatch a second request.
+    fn writeBufferedRequestBodyH2(h2: *H2Connection, writer: anytype, stream: *Stream, req: *const Request, pump: anytype) !void {
+        writeRequestBodyH2(h2, writer, stream.id, req, pump) catch |err| {
+            if (!omitsErrorBody(stream, err)) return err;
+        };
+    }
+
     /// Whether `err` only means that the body of an error response was too long.
     fn omitsErrorBody(stream: *const Stream, err: anyerror) bool {
-        return err == error.StreamDataOverflow and stream.error_limit_selected;
+        // If cancelling this body broke the wire, the inline owner also
+        // retires the transport. The completed response is still usable.
+        if (!stream.error_limit_selected) return false;
+        if (err == error.StreamDataOverflow) return true;
+        if (err != error.ConnectionClosed or !stream.completed) return false;
+        const terminal = stream.stream_error orelse return false;
+        return terminal == error.StreamDataOverflow;
     }
 
     /// Incremental reader for an HTTP/2 response body.
@@ -3982,6 +4017,11 @@ pub const Client = struct {
         const has_body = !no_body_status and req_method != .HEAD and
             (parser.chunked or (parser.content_length orelse 1) > 0);
         if (!has_body) return res;
+        if (error_limited and max_response_size == 0) {
+            // Unread bytes prevent reusing this HTTP/1 connection.
+            res.body_omitted = true;
+            return res;
+        }
 
         self.readStreamingBody(&res, parser, source, leftover, max_response_size) catch |err| {
             if (err != error.ResponseTooLarge or !error_limited) return err;
@@ -6314,6 +6354,27 @@ test "TLS client refuses policy edits on a running connection pool" {
     try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("https://localhost", .{}));
 }
 
+test "TLS mixed peer profile strengthens HTTPS without changing scheme admission" {
+    var mixed = Client.initWithConfig(std.testing.allocator, std.testing.io, .{ .https_profile = .mlkem1024_mldsa87 });
+    defer mixed.deinit();
+    try mixed.checkKeyExchangePolicy(false);
+    try mixed.checkKeyExchangePolicy(true);
+    try std.testing.expectEqual(.require_mlkem1024_mldsa87, mixed.tls_pool.context.key_exchange_policy);
+    try std.testing.expectError(error.UnsafeRedirect, mixed.resolveRedirectUrl(try Uri.parse("https://localhost/"), "http://localhost/"));
+    mixed.config.https_profile = .inherit;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, mixed.checkKeyExchangePolicy(true));
+
+    var strict = Client.initWithConfig(std.testing.allocator, std.testing.io, .{
+        .tls_key_exchange = .require_hybrid,
+        .https_profile = .mlkem1024_mldsa87,
+    });
+    defer strict.deinit();
+    try strict.checkKeyExchangePolicy(true);
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.checkKeyExchangePolicy(false));
+    strict.config.tls_key_exchange = .hybrid_on_tls;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.checkKeyExchangePolicy(false));
+}
+
 test "TLS PQ policy enforces the selected group against OpenSSL" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -6436,9 +6497,13 @@ test "TLS requires ML-DSA-87 authentication and ML-KEM-1024 against OpenSSL" {
         trust: []const u8 = "pq-ca.pem",
         failure: ?anyerror = null,
         verify_ssl: bool = true,
+        mixed: bool = false,
     };
     for ([_]Case{
         .{},
+        .{ .mixed = true },
+        .{ .mixed = true, .group = "X25519MLKEM768", .failure = error.TlsAlert },
+        .{ .mixed = true, .leaf = "classical.pem", .key = "classical.key", .trust = "classical.pem", .failure = error.TlsAlert },
         .{ .group = "X25519MLKEM768", .failure = error.TlsAlert },
         .{ .leaf = "classical.pem", .key = "classical.key", .trust = "classical.pem", .failure = error.TlsAlert },
         .{ .leaf = "classical-issued.pem", .trust = "classical.pem", .failure = error.TlsAuthenticationPolicyMismatch },
@@ -6460,7 +6525,9 @@ test "TLS requires ML-DSA-87 authentication and ML-KEM-1024 against OpenSSL" {
         });
         defer child.kill(io);
         var client = Client.initWithConfig(alloc, io, .{
-            .tls_key_exchange = .require_mlkem1024_mldsa87,
+            .tls_key_exchange = if (case.mixed) .hybrid_on_tls else .require_mlkem1024_mldsa87,
+            .https_profile = if (case.mixed) .mlkem1024_mldsa87 else .inherit,
+            .keep_alive = !case.mixed,
             .tls_ca_file = ca_path,
             .verify_ssl = case.verify_ssl,
             .retry_policy = .{ .max_retries = 0 },
@@ -8714,6 +8781,44 @@ test "H2 ping timeout interrupts but leaves the socket descriptor with its owner
     try std.testing.expectEqual(@as(usize, 1), Probe.shutdowns);
 }
 
+test "buffered H2 error headers end a blocked upload without replay" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+    defer listener.deinit();
+    var socket = try Socket.connect(listener.getLocalAddress(), io);
+    defer socket.close();
+    var peer = try listener.accept();
+    defer peer.socket.close();
+    var entry: H2PoolEntry = .{ .socket = socket, .is_tls = false, .io = io, .session = undefined, .h2 = H2Connection.initClient(a, io) };
+    defer entry.h2.deinit();
+    var server = H2Connection.initServer(a, io);
+    defer server.deinit();
+    var client = Client.initWithConfig(a, io, .{ .force_http2 = true, .max_error_response_size = 0, .retry_policy = .{ .max_retries = 0 }, .timeouts = .{ .read_ms = 500 } });
+    defer client.deinit();
+    try client.h2_conns.put(a, "http:fixture:80", &entry);
+    defer _ = client.h2_conns.remove("http:fixture:80");
+    try entry.h2.applyPeerSettings(&.{ 0, 4, 0, 0, 0, 0 });
+    for ([_]u31{ 1, 3, 5 }) |id| {
+        if (id == 3) try server.sendHeaders(&peer.socket, id, &.{.{ .name = ":status", .value = "103" }}, false);
+        try server.sendHeaders(&peer.socket, id, &.{
+            .{ .name = ":status", .value = "429" },
+            .{ .name = "retry-after", .value = "7" },
+        }, id == 5);
+        var post = try Request.init(a, .POST, "http://fixture/search");
+        defer post.deinit();
+        try post.setBorrowedBody("query");
+        var interrupt: RequestInterrupt = .{};
+        var response = try client.executeRequestOnce(&post, null, null, &interrupt);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 429), response.status.code);
+        try std.testing.expectEqualStrings("7", response.headers.get("retry-after").?);
+        try std.testing.expect(response.body == null);
+        try std.testing.expectEqual(id != 5, response.body_omitted);
+        try std.testing.expect(!entry.broken.load(.acquire));
+    }
+}
+
 test "oversized H2 error bodies keep their status and the shared connection" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -8732,10 +8837,13 @@ test "oversized H2 error bodies keep their status and the shared connection" {
     try client.h2_conns.put(a, "http:fixture:80", &entry);
     defer _ = client.h2_conns.remove("http:fixture:80");
     const body = @as([129]u8, @splat('e'));
-    // A long 404 page, then a long success body, then an ordinary response.
-    for ([_]u8{ 0x8d, 0x88, 0x88 }, [_]usize{ 129, 129, 2 }, [_]u31{ 1, 3, 5 }) |status, length, id| {
+    // Also leave stream 7 open without sending DATA. Only that response
+    // should be abandoned. Late DATA must not affect the next request.
+    for ([_]u8{ 0x8d, 0x88, 0x88, 0x8d, 0x88 }, [_]usize{ 129, 129, 2, 0, 2 }, [_]u31{ 1, 3, 5, 7, 9 }) |status, length, id| {
+        if (id == 7) client.config.max_error_response_size = 0;
+        if (id == 9) try server.writeFrame(&peer.socket, .data, H2Connection.FLAG_END_STREAM, 7, "late");
         try server.writeFrame(&peer.socket, .headers, H2Connection.FLAG_END_HEADERS, id, &.{status});
-        try server.writeFrame(&peer.socket, .data, H2Connection.FLAG_END_STREAM, id, body[0..length]);
+        if (id != 7) try server.writeFrame(&peer.socket, .data, H2Connection.FLAG_END_STREAM, id, body[0..length]);
         var interrupt: RequestInterrupt = .{};
         var get = try Request.init(a, .GET, "http://fixture/");
         defer get.deinit();
@@ -8746,9 +8854,10 @@ test "oversized H2 error bodies keep their status and the shared connection" {
         } else {
             var response = try result;
             defer response.deinit();
-            try std.testing.expectEqual(@as(u16, if (id == 1) 404 else 200), response.status.code);
-            try std.testing.expectEqual(id == 1, response.body_omitted);
-            try std.testing.expectEqual(@as(usize, if (id == 1) 0 else 2), if (response.body) |bytes| bytes.len else 0);
+            const omitted = id == 1 or id == 7;
+            try std.testing.expectEqual(@as(u16, if (omitted) 404 else 200), response.status.code);
+            try std.testing.expectEqual(omitted, response.body_omitted);
+            try std.testing.expectEqual(@as(usize, if (omitted) 0 else 2), if (response.body) |bytes| bytes.len else 0);
         }
         try std.testing.expect(!entry.broken.load(.acquire));
     }

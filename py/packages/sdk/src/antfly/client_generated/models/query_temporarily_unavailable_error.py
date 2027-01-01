@@ -16,6 +16,9 @@ class QueryTemporarilyUnavailableError:
 
     Attributes:
         code (QueryTemporarilyUnavailableErrorCode): Stable machine-readable retry classification.
+            `generator_outbound_overloaded`
+            means that local outbound workers were busy before the agent submitted
+            any model request. Retry after the delay in `Retry-After`.
         message (str): Human-readable error summary.
         retryable (bool): Always true; retry after the response's Retry-After delay.
     """

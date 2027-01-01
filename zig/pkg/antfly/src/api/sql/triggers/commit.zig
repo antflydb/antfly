@@ -16,6 +16,8 @@
 //! Statement-owned trigger preparation shared by SQL, document mutations and
 //! FK action expansion. This owner performs metadata reads before native apply.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const preparation = catalog.trigger_preparation;
@@ -368,7 +370,7 @@ pub const Broker = struct {
                     if (!stage.selected or stage.row.skipped or stage.row.after_executed) continue;
                     stage.after_started = true;
                     try self.validateAfterRow(stage);
-                    std.mem.sort(NamedReferentialAction, stage.actions.items, {}, struct {
+                    stable_sort.sort(NamedReferentialAction, stage.actions.items, {}, struct {
                         fn less(_: void, left: NamedReferentialAction, right: NamedReferentialAction) bool {
                             return std.mem.order(u8, left.name, right.name) == .lt;
                         }
@@ -438,7 +440,7 @@ pub const Broker = struct {
             if (waves.items.len == 0) try waves.append(a, .empty);
             const program = execution_owner.captured;
             for (waves.items, 0..) |*rows, wave| {
-                std.mem.sort(handoff.Row, rows.items, {}, struct {
+                stable_sort.sort(handoff.Row, rows.items, {}, struct {
                     fn less(_: void, x: handoff.Row, y: handoff.Row) bool {
                         return std.mem.order(u8, x.key, y.key) == .lt;
                     }
@@ -448,7 +450,7 @@ pub const Broker = struct {
                 try result.append(a, receipt);
             }
         }
-        std.mem.sort(handoff.Receipt, result.items, {}, struct {
+        stable_sort.sort(handoff.Receipt, result.items, {}, struct {
             fn less(_: void, x: handoff.Receipt, y: handoff.Receipt) bool {
                 return x.program.table.id < y.program.table.id or (x.program.table.id == y.program.table.id and x.processed.header.sequence < y.processed.header.sequence);
             }
@@ -497,7 +499,7 @@ pub const Broker = struct {
         for (names, ids) |name, *id| id.* = for (registry.columns) |column| {
             if (std.mem.eql(u8, name, column.name)) break column.id;
         } else return error.UndefinedColumn;
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
         for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] == id) return error.DuplicateSqlColumn;
         return ids;
     }
@@ -519,7 +521,7 @@ pub const Broker = struct {
         defer self.root.server.alloc.free(bytes);
         if (bytes.len > 16 * 1024 * 1024 -| self.snapshot_bytes) return error.SqlWorkingMemoryLimitExceeded;
         self.snapshot_bytes += bytes.len;
-        const snapshot = try std.json.parseFromSliceLeaky(contract.Snapshot, self.a, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(contract.Snapshot, self.a, bytes, .{ .allocate = .alloc_always });
         const source = snapshot.source;
         if (source.value != .table) return error.CatalogGenerationChanged;
         const resolved = source.value.table;
@@ -583,14 +585,14 @@ pub const Broker = struct {
             if (err != error.MetadataMutationOutcomeUnknown and !std.mem.eql(u8, execution.diagnostic(err).code, "40003")) return err;
             const known = try self.root.server.source.systemCatalog(self.a, context, .{ .sql_graph_preparation_outcome = observation });
             if (known.len > graph.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-            const result = try std.json.parseFromSliceLeaky(?graph.outcomes.Outcome, self.a, known, .{ .allocate = .alloc_always });
+            const result = try record_reader.parseFromSliceLeaky(?graph.outcomes.Outcome, self.a, known, .{ .allocate = .alloc_always });
             const outcome = result orelse return error.SqlReadRetryRequired;
             _ = try outcome.result();
             entry.snapshot.graph_intent_protocol = 7;
             return self.enableGraphProof(entry, try source.admitted(entry.snapshot.metadata_group_id));
         };
         if (raw.len > graph.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-        const outcome = try std.json.parseFromSliceLeaky(graph.outcomes.Outcome, self.a, raw, .{ .allocate = .alloc_always });
+        const outcome = try record_reader.parseFromSliceLeaky(graph.outcomes.Outcome, self.a, raw, .{ .allocate = .alloc_always });
         _ = try outcome.result();
         entry.snapshot.graph_intent_protocol = 7;
         return self.enableGraphProof(entry, try source.admitted(entry.snapshot.metadata_group_id));
@@ -674,6 +676,19 @@ pub const Broker = struct {
         mutation.trigger_suppressed = prepared.skipped;
         return prepared.skipped;
     }
+    fn retainStageRow(a: A, row: *preparation.Row) !void {
+        // The SQL producer can recycle the candidate page before validation
+        // re-adopts this stage. OLD/NEW, update IDs and the digest are owned,
+        // but the key, null marker list and its names can all alias that page.
+        row.key = try a.dupe(u8, row.key);
+        row.json_null_fields = try local.storage_db_selected_root.db.types.cloneJsonNullFields(a, row.json_null_fields);
+        row.value = null;
+    }
+    fn registerStage(self: *Broker, stage: *Stage) !void {
+        try retainStageRow(self.a, &stage.row);
+        try self.stage_tokens.put(self.a, stage, stage);
+        try self.stages.append(self.a, stage);
+    }
     pub fn observeSql(self: *Broker, table: catalog.Table, mutation: catalog.Mutation, updated: []const []const u8) !void {
         if (mutation.predicate_only or mutation.trigger_suppressed) return;
         if (table.has_triggers) return self.selectSql(table, mutation);
@@ -683,9 +698,8 @@ pub const Broker = struct {
         const event: @FieldType(preparation.Input, "event") = if (mutation.row == null) .delete else if (mutation.unique_absence) .insert else .update;
         try self.begin(record, event, updated);
         const stage = try self.a.create(Stage);
-        stage.* = .{ .entry = entry, .row = .{ .key = try self.a.dupe(u8, mutation.key), .event = event, .old = if (mutation.previous) |row| try entry.owner.sourceTypedRow(row.*) else null, .new = if (mutation.row) |row| try entry.owner.stagedRow(mutation.key, row, mutation.json_null_fields) else null, .value = null, .json_null_fields = mutation.json_null_fields, .update_columns = try self.updateIds(entry, updated) }, .output_digest = try mutationDigest(self.a, mutation), .preimage_version = mutation.expected_version, .preimage_digest = mutation.expected_content_digest };
-        try self.stage_tokens.put(self.a, stage, stage);
-        try self.stages.append(self.a, stage);
+        stage.* = .{ .entry = entry, .row = .{ .key = mutation.key, .event = event, .old = if (mutation.previous) |row| try entry.owner.sourceTypedRow(row.*) else null, .new = if (mutation.row) |row| try entry.owner.stagedRow(mutation.key, row, mutation.json_null_fields) else null, .value = null, .json_null_fields = mutation.json_null_fields, .update_columns = try self.updateIds(entry, updated) }, .output_digest = try mutationDigest(self.a, mutation), .preimage_version = mutation.expected_version, .preimage_digest = mutation.expected_content_digest };
+        try self.registerStage(stage);
         try self.selectStage(stage);
     }
     pub fn selectSql(self: *Broker, table: catalog.Table, mutation: catalog.Mutation) !void {
@@ -755,7 +769,6 @@ pub const Broker = struct {
         };
         const stage = try self.a.create(Stage);
         stage.* = .{ .entry = entry, .row = try entry.owner.before(.{ .key = input.key, .event = input.event, .old = old, .after = input.after, .json_null_fields = input.json_null_fields, .update_columns = ids, .candidate_prepared = input.candidate_prepared, .domain_admission = input.domain_admission }) };
-        stage.row.key = try self.a.dupe(u8, input.key);
         stage.preimage_version = if (old) |value| value.version else 0;
         stage.preimage_digest = if (old) |value| value.expected_content_digest else null;
         stage.physical_bound = input.before_typed == null;
@@ -765,11 +778,7 @@ pub const Broker = struct {
             const canonical = try std.json.Stringify.valueAlloc(scratch.allocator(), value.*, .{});
             stage.output_digest = try catalog.trigger_handoff.rowDigest(input.key, canonical, stage.row.json_null_fields);
         }
-        // The candidate DOM can belong to a resettable SQL producer page.
-        // Typed OLD/NEW and the exact output digest are already owned above.
-        stage.row.value = null;
-        try self.stage_tokens.put(self.a, stage, stage);
-        try self.stages.append(self.a, stage);
+        try self.registerStage(stage);
         return .{ .skipped = stage.row.skipped, .json_null_fields = stage.row.json_null_fields, .stage = stage };
     }
     fn after(raw: *anyopaque, token: *anyopaque) !void {
@@ -785,6 +794,23 @@ pub const Broker = struct {
         return error.InvalidSqlTriggerManifest;
     }
 };
+
+test "SQL trigger adoption retains JSON null markers after producer page reuse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var key = "row-2".*;
+    var name = "value".*;
+    var markers = [_][]const u8{ &name, "extra" };
+    var row: preparation.Row = .{ .key = &key, .event = .insert, .old = null, .new = null, .value = .null, .json_null_fields = &markers, .update_columns = &.{} };
+    try Broker.retainStageRow(arena.allocator(), &row);
+    @memset(&key, 'x');
+    @memset(&name, 'y');
+    markers[1] = "reused";
+    try std.testing.expect(row.value == null);
+    try std.testing.expectEqualStrings("row-2", row.key);
+    try std.testing.expectEqualStrings("value", row.json_null_fields[0]);
+    try std.testing.expectEqualStrings("extra", row.json_null_fields[1]);
+}
 
 test "SQL trigger demanded division retains its native client error and PostgreSQL diagnostic" {
     const native = Broker.normalizeNativeError(error.SqlDivisionByZero);

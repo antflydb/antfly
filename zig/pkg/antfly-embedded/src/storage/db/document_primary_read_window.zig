@@ -63,7 +63,7 @@ pub const Implementation = struct {
         };
         var entries: [64]Entry = undefined;
         for (physical, 0..) |key, i| entries[i] = .{ .key = key, .row = i };
-        std.mem.sort(Entry, entries[0..physical.len], {}, Entry.less);
+        Source.stable_sort.sort(Entry, entries[0..physical.len], {}, Entry.less);
         var keys: [64][]const u8 = undefined;
         var values: [64]?[]const u8 = undefined;
         var count: usize = 0;

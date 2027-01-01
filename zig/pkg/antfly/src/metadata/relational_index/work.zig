@@ -17,6 +17,7 @@
 //! nor its cursor is an execution capability. Receiving owners independently
 //! obtain current metadata permission before applying any effect.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const publication = @import("publication.zig");
 const local = @import("antfly_local_sources");
 const progress = local.storage_db_relational_index_publication_progress;
@@ -66,7 +67,7 @@ pub const Targets = struct {
         var items: std.ArrayList(delivery.Target) = .empty;
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= max_routes) return error.LengthMismatch;
-            try items.append(alloc, try std.json.innerParse(delivery.Target, alloc, source, options));
+            try items.append(alloc, try record_reader.innerParse(delivery.Target, alloc, source, options));
         }
         _ = try source.next();
         return .{ .items = try items.toOwnedSlice(alloc) };

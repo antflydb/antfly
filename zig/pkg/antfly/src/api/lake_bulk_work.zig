@@ -17,6 +17,8 @@
 //! the sampler survive process loss; routing scratch is reconstructed from exact
 //! vectors and authenticated identities. Local scratch is always disposable.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const files = @import("lake_index_native_files.zig");
 const directory = @import("lake_index_native_directory.zig");
@@ -59,7 +61,7 @@ pub fn load(a: A, store: stores.ArtifactStore, ref: Ref, token: Token) !Root {
     if (ref.kind != .doc_values or ref.metadata_version != 1 or ref.byte_len > 1024 * 1024) return error.InvalidNativeLakeFiles;
     const bytes = try artifacts.readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, token, null);
     defer a.free(bytes);
-    const root = try std.json.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
+    const root = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
     if (root.version != 1 or root.dims == 0 or root.dims > 65536 or root.input_allowance == 0 or root.partition.sample_count > root.partition.count) return error.InvalidNativeLakeFiles;
     try root.binding.validate();
     try root.generation.validate();
@@ -150,7 +152,7 @@ pub fn rebuildPartition(a: A, store: stores.ArtifactStore, root: Root, spool: *l
         defer positions.deinit(a);
         for (provider.source.inventory.files, 0..) |file, ordinal| try positions.put(a, file.file_id, ordinal);
         for (entries) |file| if (!positions.contains(file.id)) return error.InvalidNativeLakeFileState;
-        std.mem.sort(state.File, entries, &positions, struct {
+        stable_sort.sort(state.File, entries, &positions, struct {
             fn less(order: *const std.StringHashMapUnmanaged(usize), left: state.File, right: state.File) bool {
                 return order.get(left.id).? < order.get(right.id).?;
             }

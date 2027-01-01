@@ -13,6 +13,11 @@ links below point to the files as merged in [PR #2102](https://github.com/antfly
 
 ## QuePaxa qualification evidence
 
+Raft and QuePaxa are separate deployment choices. Neither supports
+switching an existing cluster or restore to the other backend.
+The isolated `experimental-native-return-http-test` step preserves
+development fixtures outside the `quepaxa-http-test` release checks.
+
 These macOS arm64 runs provide a baseline for follow-up work. Raft remains
 the default. See the [production qualification notes](../../lib/quepaxa/README.md#production-qualification)
 for workload details and remaining release checks.
@@ -22,6 +27,7 @@ for workload details and remaining release checks.
 | [Public API and recovery](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json) | Both engines passed the same 137 workflows on December 24. | Stripped Debug builds |
 | [Rolling restarts](#rolling-restarts-of-the-distributed-servers) | Each build passed 34 cases, including four rolling upgrades. | Development builds within the first release series |
 | [Disk exhaustion](#a-full-disk-on-a-data-voter) | Both engines recovered acknowledged data after the table store filled. QuePaxa also recovered from data WAL and catalog exhaustion. | Capacity-limited APFS images |
+| [Matched release comparison](#matched-release-trials-on-january-1) | All 28 trials on both engines passed cold verification, including the shared counter and concurrent catalog changes during failover. | Two rounds per workload on a shared host |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
 In a [matched comparison](hosted_failover_comparison.py), both engines run
@@ -87,6 +93,116 @@ ANTFLY_E2E_ROLLING_TARGET_BIN="$PWD/zig-out/bin/release-1506/antfly" \
 ANTFLY_E2E_QUEPAXA=1 e2e/antfly/.venv/bin/python -m pytest \
   -o junit_family=xunit1 --junitxml=.zig-cache/rolling1516.xml \
   e2e/antfly/test_replication_recovery.py -k rolling_restarts
+```
+
+### Matched release trials on January 1
+
+All [28 trials](results/hosted-matched-2027-01-01-release-macos-arm64.jsonl) passed
+cold recovery on the shared macOS arm64 host. With 16 clients updating one
+counter, QuePaxa completed 1,070 and 862 mixed operations/s. Raft completed
+173 and 187. QuePaxa used more peak memory in all seven workloads and had
+higher read p99s on separate counters, concurrent DDL and metadata loss
+with one DDL client. Host utilization ranged from 59.3% to 96.6%. With
+two samples per configuration and unrelated load, the rates describe
+this run only.
+
+Both roles ran the same stripped ReleaseFast binary from
+[`28185093af`](https://github.com/antflydb/antfly/tree/28185093af8e5de43b72e1e20fe0eda17f5c3f7f)
+with local inference disabled and append sync tracing off. The binary's
+SHA-256 was `471e5516c8b9086a318522b7eff6aa7802737a984d55307c8e235bf35af7897f`.
+Each trial started three metadata and three data voters on one engine.
+The [driver](hosted_failover_comparison.py) used the default full-text
+index, `write` acknowledgements, `read_index` reads and a write admission
+limit of 32. Raft ran first in round one and QuePaxa in round two. Every
+trial had a 65-second cooldown before setup.
+
+Each client ran 75 update/read pairs. Row lifecycle added an insert, read,
+delete and absence check per pair. One catalog client created 16 sequences
+or four concurrent clients created 64. In the data voter crash case,
+clients instead inserted distinct documents during failover and read
+them back. That row reports acknowledged inserts/s and insert p99.
+Other rows report all data operations/s and update p99. The read p99
+covers strong reads. Creates/s measures only catalog work.
+
+R1 and R2 are individual rates. Remaining performance columns show the
+median of two trial statistics, including the per-trial p99s. CPU is
+sampled voter CPU time in seconds. Peak is the simultaneous voter RSS.
+Disk counts allocated blocks retained after shutdown in MiB. Busy
+includes the rest of the host.
+
+| Workload | Engine | Data/s R1 | Data/s R2 | Write p99 ms | Read p99 ms | Creates/s | Create p99 ms | CPU s | Peak MiB | Disk MiB | Busy % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Separate counters | Raft | 219.6 | 186.4 | 816.2 | 49.0 | 73.5 | 37.3 | 46.9 | 1416.0 | 40.3 | 93.8 |
+| Separate counters | QuePaxa | 659.5 | 1015.1 | 67.8 | 141.6 | 160.4 | 15.0 | 11.2 | 1862.1 | 18.2 | 81.1 |
+| Row lifecycle | Raft | 183.1 | 160.3 | 3232.1 | 80.8 | 63.9 | 40.9 | 126.9 | 1626.9 | 62.4 | 73.6 |
+| Row lifecycle | QuePaxa | 975.9 | 649.0 | 64.5 | 45.7 | 100.3 | 23.0 | 33.0 | 1988.5 | 40.5 | 89.4 |
+| Shared counter | Raft | 172.6 | 186.7 | 1410.2 | 46.4 | 89.9 | 21.4 | 49.4 | 1442.7 | 45.2 | 71.5 |
+| Shared counter | QuePaxa | 1070.4 | 861.8 | 57.7 | 33.8 | 150.1 | 17.0 | 11.0 | 1956.1 | 17.7 | 80.1 |
+| Concurrent DDL | Raft | 270.2 | 266.6 | 666.0 | 41.4 | 204.1 | 58.5 | 43.5 | 1433.4 | 40.6 | 84.3 |
+| Concurrent DDL | QuePaxa | 914.7 | 739.9 | 199.8 | 47.8 | 204.3 | 72.4 | 11.8 | 1888.1 | 18.8 | 86.1 |
+| Metadata voter stopped | Raft | 186.1 | 180.9 | 4162.7 | 32.0 | 3.7 | 4198.7 | 39.8 | 1277.7 | 40.7 | 74.1 |
+| Metadata voter stopped | QuePaxa | 753.6 | 810.0 | 79.8 | 52.1 | 109.8 | 17.5 | 11.5 | 1605.0 | 18.1 | 83.0 |
+| DDL, metadata voter stopped | Raft | 186.7 | 173.9 | 2948.2 | 48.5 | 14.8 | 4070.7 | 40.5 | 1274.3 | 40.0 | 78.2 |
+| DDL, metadata voter stopped | QuePaxa | 739.9 | 626.7 | 222.7 | 43.7 | 163.0 | 86.9 | 12.3 | 1734.3 | 18.8 | 83.7 |
+| Data voter stopped | Raft | 134.2 | 109.2 | 221.2 | 4174.2 | — | — | 26.3 | 1313.4 | 28.3 | 67.8 |
+| Data voter stopped | QuePaxa | 292.4 | 395.1 | 140.2 | 41.8 | — | — | 11.2 | 1666.9 | 14.3 | 80.5 |
+
+| Workload | Engine | Insert p99 ms | Read after insert p99 ms | Delete p99 ms | Read after delete p99 ms | Longest write gap ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Row lifecycle | Raft | 238.1 | 83.1 | 231.3 | 75.4 | 1493.6 |
+| Row lifecycle | QuePaxa | 63.7 | 41.9 | 56.8 | 41.8 | 90.8 |
+
+Gaps measure the longest interval between acknowledgements. New write
+and new DDL measure elapsed time from voter loss to the first success
+dispatched after the fault. A completion already in flight can shorten
+the gap without proving fresh work was admitted. Unconfirmed DDL counts
+both rounds.
+
+| Workload | Engine | Write gap ms | New write ms | DDL gap ms | New DDL ms | Unconfirmed DDL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Metadata voter stopped | Raft | 4053.4 | 4106.8 | 4210.4 | 4207.0 | 0 |
+| Metadata voter stopped | QuePaxa | 99.7 | 58.9 | 21.4 | 19.9 | 0 |
+| DDL, metadata voter stopped | Raft | 4023.4 | 4125.9 | 4028.1 | 4043.5 | 0 |
+| DDL, metadata voter stopped | QuePaxa | 76.4 | 283.9 | 38.8 | 57.3 | 0 |
+| Data voter stopped | Raft | 4285.3 | 4285.2 | — | — | — |
+| Data voter stopped | QuePaxa | 142.3 | 22.8 | — | — | — |
+
+Cold majorities verified 28,800 increments and 768 catalog receipts
+across both engines. In the four data voter crashes, cold verification
+found all 4,776 acknowledged documents. Of 24 inserts with unknown
+outcomes at the fault, one was present after restart. A missing reply
+cannot authorize an unguarded replay. During the second Raft crash,
+12 strong read attempts retried after storage became unavailable.
+
+| Fault | Engine | In flight | Rejected in flight | Unknown in flight | Unconfirmed after dispatch on survivor | Confirmed and recovered | Unconfirmed found cold | Unconfirmed absent cold |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Data voter stopped | Raft | 18 | 0 | 18 | 0 | 2382 | 1 | 17 |
+| Data voter stopped | QuePaxa | 10 | 0 | 6 | 0 | 2394 | 0 | 6 |
+
+The [archive verifier](archive_hosted_comparison.py) replays the live
+checks and regenerates the aggregate statistics. It checks both trial
+orders, executable identity, workload arguments, voter counts, storage
+measurements and cold results. To inspect the recorded evidence from
+the `zig` directory, run this command with Python 3.11 or newer.
+
+```sh
+python3 bench/consensus/archive_hosted_comparison.py \
+  bench/consensus/results/hosted-matched-2027-01-01-release-macos-arm64.jsonl
+```
+
+For a fresh comparison, use an unused output directory and a single
+combined server executable for both roles. The export compares each raw
+trial log with the report and verifies the executable digest before
+writing the portable archive.
+
+```sh
+uv run --offline --no-project --with psutil --with pytest python -u \
+  bench/consensus/hosted_failover_comparison.py zig-out/bin/antfly \
+  bench/consensus/results/matched-run --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+python3 bench/consensus/archive_hosted_comparison.py \
+  bench/consensus/results/matched-run.jsonl \
+  --from-comparison bench/consensus/results/matched-run \
+  --binary zig-out/bin/antfly --commit "$(git rev-parse HEAD)"
 ```
 
 ### Matched release trials on December 26
@@ -585,10 +701,14 @@ A survivor must publish the replacement vector before the old voter
 resumes. Each remaining gateway must acknowledge eight writes during
 the suspension. A proven rejection permits resubmission. An uncertain
 response leaves that key pending and the next insert uses a fresh key.
-After resume, the test verifies the replacement vector and absence of the
-stale vector on every voter, reads back the acknowledged rows, and checks
-each uncertain key with strong reads. An absent row can still commit
-later. The probe deletes the vector index through the public API, retrying
+After resume, the test queries the original voter first, then the two
+survivors. It checks the replacement vector and queries for the stale
+vector both before and after the row checks. A single stale hit fails the
+trial even if the index subsequently repairs itself. A missing hit list or
+a rejected query cannot establish absence. The test reads back each
+acknowledged row and checks each uncertain key with strong reads.
+An absent row can still commit later. The probe deletes the vector index
+through the public API, retrying
 only proven rejections, and verifies removal in a linearizable catalog
 snapshot. Use `--root` with an empty directory to retain logs and replica
 files.
@@ -598,6 +718,13 @@ handoffs. All 64 acknowledged writes survived. The two Raft runs also
 recorded four and two uncertain writes respectively. None was visible
 during the post-resume checks. Both QuePaxa runs completed without an
 uncertain write. The workload ran on a shared host to verify correctness.
+
+On January 1 UTC, both stripped Debug runs passed the stricter
+first-hit checks. All 32 acknowledged writes survived. QuePaxa moved
+the worker from 101 to 102 in 9.09 seconds and Raft moved it from 100
+to 102 in 5.69 seconds. Neither of Raft's two uncertain writes was
+visible during the checks. QuePaxa had no uncertain writes. These
+single runs exercise the assertions and cannot establish relative speed.
 
 ### Production SQL reads
 
@@ -1306,8 +1433,9 @@ Run from `zig/` on an otherwise idle host. Supply a new output directory.
 The runner selects the same combined executable for both roles and checks
 its SHA-256 before and after every trial. Two rounds reverse engine order
 to reduce bias from running one engine first. Each engine starts with a
-fresh cluster for independent writes, contended writes, concurrent catalog
-changes, metadata voter loss with one or four catalog clients, and data voter loss.
+fresh cluster for independent writes, row lifecycle, contended writes, concurrent
+catalog changes, metadata voter loss with one or four catalog clients, and data
+voter loss.
 
 ```sh
 zig build antfly -Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false
@@ -1324,8 +1452,16 @@ after the fault. For metadata loss, update acknowledgement and catalog
 commit times are reported separately. Allocated storage appears only when
 both voter roles report block counts in every trial for that engine and profile.
 
-By default each trial uses 16 clients and 25 indexed writes and strong reads
-per client. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
+The default uses 16 clients and 25 iterations each. The `row_lifecycle`
+profile runs an update, insert and delete in each iteration. A strong read
+follows every mutation. Each client owns a counter and reuses a second key
+after deleting it. The runner reports separate p99s for all six operations,
+total data operations per second and the longest gap across all write
+acknowledgments. It verifies the counters, deleted keys and full-text index
+again after cold recovery. Use `--profile row_lifecycle --pairs-per-client 25`
+for 1,200 writes and 1,200 reads per trial.
+
+Other mixed profiles issue one write and one read per iteration. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
 only the shared-key workload with 2,400 increments and 2,400 strong reads
 per trial. The driver alternates engine order and verifies the requested
 counts after restart. The sampler reports host CPU utilization over the
@@ -2443,6 +2579,60 @@ surviving data voter and checks the complete response for every original
 receipt. Each endpoint must also report an unknown outcome for an
 unsubmitted nonce for an existing sequence.
 
+For a temporary loss of **all** catalog authority, add
+`--mixed-metadata-pause-ms 1000` to the crash command. The fixture suspends
+both surviving metadata processes, kills the writer, holds the survivors
+for the requested interval and resumes them even if injection fails.
+The `metadata_survivor_pause` event reports the writer, survivors and
+measured hold time. Strong reads keep the same eight-second deadline
+across local admission, HTTP attempts and server-directed backoff.
+A timed-out GET reports its start time, remaining attempt budget and
+earlier refusals. Keep these diagnostic runs separate from the matched
+single-voter failure measurements.
+
+A 5,350 ms pause on the stripped Debug server at `132c2b3815` exposed a
+read availability limit. The trial used 16 clients, 75 write/read pairs
+per client and 64 creates across four catalog clients. In a Raft diagnostic
+repeat, both followers still reported the stopped leader after the GET
+deadline. They resumed 5.37 s after the fault. A status probe observed the
+new leader at 8.79 s and an authoritative catalog read succeeded at 8.80 s.
+The [metadata configuration](../../pkg/antfly/src/metadata/runtime.zig)
+uses 30 election ticks before jitter at a default 100 ms cadence.
+[Paused processes miss ticks](../../pkg/antfly/src/raft/runtime_loop.zig).
+The timed-out reads failed the trial. QuePaxa completed the same pause
+and cold majorities verified all 1,200 increments and 64 catalog receipts.
+
+With a one-second pause, Raft recovered all 1,200 increments and 64
+receipts. QuePaxa reported unknown outcomes for eight increments in one
+batch. Its wait for local application of slot 298 expired much later in
+the workload. Both readers then observed all eight attempted counts.
+The fixture kept those responses unconfirmed and failed the trial.
+Neither a later document value nor a timeout establishes which command
+produced the value.
+
+After the [peer](../../pkg/antfly/src/quepaxa/peer.zig) and
+[row application](../../pkg/antfly/src/data/quepaxa_table.zig) fixes, the
+stripped Debug server at `f956dea493` passed four QuePaxa runs with
+1,000, 3,000, 5,350 and 1,000 ms pauses. The cold majorities verified all
+4,800 increments and 256 catalog receipts. No write required an admission
+retry. A passing run cannot establish the cause of a previous timeout.
+
+On January 1 UTC, the stripped macOS arm64 ReleaseFast server at
+`28185093af` passed [three temporary outage tests](results/hosted-metadata-survivor-pause-2027-01-01-release-macos-arm64.jsonl).
+Both engines completed a one-second pause. QuePaxa also completed a
+5,350 ms pause. In each test, cold majorities recovered 1,200 increments
+and 64 catalog receipts, with no unconfirmed catalog creates or admission
+retries. These diagnostics ran alongside other tests on the same host.
+The longer pause has no matching Raft trial on this binary.
+
+The [trial verifier](hosted_failover_comparison.py) excludes survivor pauses
+from the matched comparison. For a diagnostic run, pass the requested
+`metadata_pause_ms` to `verify`. The event must identify the stopped writer
+and both other voters, and the measured pause must cover the requested
+duration. On a failed trial, `raft_apply` in the voter report retains the
+queue state, time budget and applied index when available. None of these
+observations establish the result of an individual write.
+
 Three interleaved pairs on December 12, 2026 used identical stripped arm64
 macOS Debug binaries on a shared workstation. All six trials verified 400
 updates, 400 strong reads, and 16 catalog creates before checking both cold
@@ -2561,12 +2751,23 @@ register value and recover a separate marker row from the first batch.
 The second write can still take effect during recovery if a voter
 retained it before losing quorum.
 
-The history checker treats both requests as pending writes. A read that
-observes a pending write requires it to be included in the order.
-An unobserved pending write can be omitted. A closed client connection
-places no upper bound on when its write could have taken effect. The
-upstream status codes are recorded for diagnosis and are independent of
-the checker's ordering decision.
+A dropped reply leaves the write pending unless the proxy captured
+an explicit rejection that rules out an effect. A timeout or status
+code alone cannot establish rejection. The checker excludes rejected
+writes from the order and fails if a read observes one. It must include
+a pending write observed by a read. It may omit an unobserved pending
+write. A closed connection places no upper bound on when a pending
+write could have taken effect.
+
+The [January 1 release histories](results/hosted-public-register-lost-replies-2027-01-01-release-macos-arm64.jsonl)
+used the same stripped arm64 server at `f956dea493` for both engines.
+One and two writers per phase produced four legal histories of 90
+operations each. Each run checked 25 acknowledged writes, 63 strong
+reads and two dropped replies. All 12 partitioned read probes failed
+closed. Both cold majorities recovered the first dropped write and its
+marker in both runs. The isolated write remained pending on Raft and
+was explicitly rejected before commitment on QuePaxa. No read observed
+it in any run.
 
 The matched macOS 27.0.1 runs each checked 25 acknowledged writes, 63
 strong reads, and two writes with lost replies. Both cold majorities
@@ -2595,6 +2796,17 @@ the same response class in both runs and recovered value 26. A client
 cannot safely replay the write or conclude it committed from that status.
 These runs used the same stripped Debug binary with local inference off
 (`e53d990205ae5305ad2736d70a1a972c0f80d11e78755872ed812cc45b64dd72`).
+
+A second stripped Debug build
+(`df5e2b55bbf229e21d90c4b6f30077b9f664a49c70d5f37d7b43a06c714be22d`)
+passed all four histories again. The checker ordered 100 acknowledged
+writes and 252 strong reads, including 183 that overlapped writes.
+The QuePaxa single-writer run recovered value 27 after a dropped HTTP 409.
+The two Raft runs recovered 26 after the same status. The QuePaxa
+two-writer run recovered 26 after a dropped HTTP 503. Marker 26 survived
+all four restarts. Retry decisions must use the admission and outcome
+information in the response when it is available. Clients that lose the
+reply must reconcile any operation that may have been submitted.
 
 #### Indexed inserts during a data writer crash
 
@@ -2644,6 +2856,62 @@ on every row. The first new acknowledgement ranged from 3.068 to 4.359 s for
 Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a data voter
+
+On January 1 UTC, a stripped macOS arm64 ReleaseFast build of `28185093af`
+with local inference disabled passed [12 capacity checks](results/hosted-disk-full-2027-01-01-release-macos-arm64.jsonl)
+on isolated 256 MiB APFS volumes. Both engines continued writing through
+a healthy majority with a full projection on one voter. In three QuePaxa
+runs per fault, the first successful write after freeing space took
+431–991 ms for a full WAL and 533–2,577 ms for a full voter. All eight
+data cases recovered a count of three after cold restart. Retrying the
+identified writes preserved that count and a fresh increment raised it
+to four. All four QuePaxa catalog cases recovered three acknowledged
+receipts and accepted a new mutation.
+
+On January 1 UTC, a stripped Linux ARM64 Debug build of `ccf131cf70` with
+local inference disabled passed [12 capacity checks](results/hosted-disk-full-2027-01-01-debug-linux-arm64.jsonl)
+on isolated 256 MiB tmpfs volumes. QuePaxa ran the WAL and whole-voter
+faults three times each. The time from restoring space to a successful
+write ranged from 1.55 to 2.51 seconds for WAL faults and 1.98 to 2.60
+seconds for whole-voter faults. Both engines committed through a healthy majority
+when only one data projection was full. After a cold restart, all eight
+data cases returned three, stayed at three after identified retries and
+reached four with a new increment. The four QuePaxa catalog layouts each
+recovered three acknowledged receipts and accepted a new command.
+
+The [December 31 APFS run](results/hosted-disk-full-2026-12-31-debug-macos-arm64.jsonl)
+passed 21 checks on one stripped Debug binary on macOS arm64 with local
+inference disabled. QuePaxa ran five repetitions each with a full WAL,
+a full voter and a full projection. Raft ran the projection case twice.
+The four remaining checks covered the QuePaxa catalog with its original
+log, compacted log, isolated projection and isolated WAL.
+
+All 17 data cases reached the expected outcome on the first pressure
+write. Every WAL fault was confirmed in the target voter's log. Each
+projection-only write committed and a healthy replica served the result.
+After restart both survivors returned the original result on the first
+replay of each identified increment. The count stayed at three until a
+fresh increment advanced it to four. All four catalog majorities recovered
+three receipts and accepted a fresh mutation.
+
+The WAL fixture requires a new failed append for the selected group and
+voter. An unknown write outcome alone cannot establish that the append
+was attempted. If the fault has yet to fire, the fixture can present the
+same request and idempotency key again within the original 35 seconds.
+The evidence records each status in `fault_write_statuses`. Projection
+writes and cold receipt checks still use one attempt.
+
+At `9976d5058a`, stripped Debug servers with local inference disabled passed
+[13 checks on macOS arm64 with APFS](results/hosted-disk-full-2026-12-30-debug-macos-arm64.jsonl)
+and [12 on Linux arm64 with tmpfs](results/hosted-disk-full-2026-12-30-debug-linux-arm64.jsonl).
+Each platform ran the QuePaxa data WAL and full-voter cases three times
+each. Both engines served a committed read through a healthy replica while
+the table store was full. Each data majority recovered a count of three,
+replayed the identified increments without changing the count, then advanced
+it to four. All four QuePaxa catalog layouts on each platform recovered
+three acknowledged receipts and accepted a new mutation. These runs
+exercise filesystem exhaustion and restart. A physical power cut remains
+a separate test.
 
 The [December 28 stripped Debug runs](results/hosted-disk-full-2026-12-28-debug-macos-arm64.jsonl)
 filled the table store twice per engine on macOS arm64. Each voter served
@@ -2719,18 +2987,28 @@ update in the same process. It then cold-restarts that majority, verifies
 that both identified writes replay exactly once, and checks a fresh update
 through point reads, scans, and queries.
 
+The fixture identifies a failed consensus append from the affected
+voter's WAL capacity observer. This includes failures before the file
+writer runs. It checks that recovery starts only after space returns.
+The voter must also sync a temporary file in the WAL directory before
+giving up its current owner. An increase in reported free blocks alone
+can occur while sync still fails.
+
 In the table-store case, the healthy writer acknowledges the increment
 while the other voter's table WAL fails to append it. The affected voter
-must refuse a direct strong read. Its public gateway must return the new
+must refuse a direct strong read. QuePaxa shares a 250 ms delay between
+attempts to replay a full projection, so a large blocked entry leaves
+time for quorum probes. Raft keeps heartbeat responses for the persisted
+term flowing while its apply queue is full. The public gateway must return the new
 count and the exact payload through a healthy replica. After the writer
 stops and space returns, the original process must apply the committed
 entry and accept a new increment. The surviving pair must recover the
 count after a cold restart and serve the next increment through point
 reads, scans and queries.
 
-Ordinary Raft tables in this fixture reject `Idempotency-Key`. The driver
-sends each Raft increment once. QuePaxa also replays identified writes
-before and after restart and checks that the count stays unchanged.
+Both engines replay the original increment using its `Idempotency-Key`
+through a healthy pair, through the repaired voter and through both voters
+after a cold restart. Each replay must leave the document count unchanged.
 Both data and catalog scenarios inspect the affected voter's log for
 errors that background workers could not carry across the runtime boundary.
 
@@ -2777,15 +3055,27 @@ python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadat
   --root ".zig-cache/catalog-lost-reply-$engine"
 ```
 
-The fixture sends a signed, prepared table creation and drops the
-response after the server commits it. It kills the writer and leaves
-one voter reachable. In the matched runs, that voter returned HTTP 503
-for the strong catalog snapshot and the exact receipt read. It reported
-`not-proposed-v1` for the next prepared creation. A cold majority returned
-the exact original receipt on replay and committed the second creation.
-After a second cold restart, both survivors returned both original receipts
-and agreed on the table IDs and descriptions. The Raft follower serves the
-signed receipt read using ReadIndex and the same catalog identity checks as
+The fixture withholds a committed table creation reply, kills the writer
+and leaves one voter reachable. That voter must refuse the strong catalog
+snapshot and the exact receipt read. The driver records the outcome of a
+second prepared creation. On the first cold majority it looks up the lost
+reply and replays the original command. Both results must match the exact
+receipt obtained before the crash.
+
+The second table reserves a new statement timeline. Raft requires a live
+decoder vote from every protected member for a new reservation. With the
+writer offline the fixture requires HTTP 426,
+`TableTopologyProtocolUpgradeRequired`, `not-proposed-v1` and an empty
+receipt on both survivors before restoring the writer. It submits the
+same prepared command with all decoders online, then stops the original
+writer again. QuePaxa can use the committed decoder enrollment on its
+cold majority. If the isolated operation had already committed, its receipt
+must match the result of the identified replay.
+
+On each backend the two survivors create, rename and drop a query source.
+After a second cold restart, both survivors must return all five receipts
+and agree on both table IDs and descriptions. The Raft follower serves
+the receipt read using ReadIndex and the same catalog identity checks as
 the leader.
 [Catalog results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
 
@@ -3369,6 +3659,32 @@ all 516 documents and their local full-text matches. The macOS arm64
 stripped Debug binary had SHA-256
 `078e3164a14ca3656774b31223095779953945cd3a51bbc14ecfd09fdfb773cc`.
 
+On December 31 the same interrupted relay with 257 MiB of fields at
+`0192e81abe` used a 16 GiB APFS volume. Voter 104 resumed the checkpoint
+at slot 505 from byte 83,885,295 of 308,393,158. Voter 101
+returned the expected count after 363.52 seconds of quorum recovery.
+The original increment still left the count at two. A fresh increment
+advanced it to three. Voter 104 reopened cold and later compacted past
+four. With voter 100 offline, voter 103 recovered from 104 alone.
+Voter 101 returned four after 300.82 seconds. Each cold receiver
+served all 1,028 documents and the expected full-text matches locally.
+Both old identities left the count at four. A new increment reached five
+on 101, 103 and 104. This recovery check used the macOS arm64 stripped
+Debug binary with SHA-256
+`5752c9e22b60b27a3c99f4021202ef4aeb062c36786c10f364952bb269f11f41`.
+
+On January 1 the 257 MiB interrupted relay passed on a 14 GiB APFS
+volume at `a74d2fe6ef`. One seed write returned HTTP 503 and succeeded
+under its original identity. Voter 104 resumed at byte 83,885,295 of
+308,357,047 for slot 281. Voter 101 served counts two and four after
+45.72 and 42.75 seconds respectively. After 100 went offline, 104
+supplied the checkpoint to 103. Both receivers served 1,028 documents
+and the expected full-text matches after cold restart. Replaying the
+original increments left four and a fresh increment reached five on
+all three remaining voters. The stripped macOS arm64 ReleaseFast
+executable had SHA-256
+`957aac800c930d96ba1a91ae3d439c2d4d43abdd7dd5d8865f403d7b8d18e05f`.
+
 Use `--snapshot-receiver-binary PATH` to change only the receiving
 voter's executable while it is offline. The voter starts on the original
 build and reopens its existing root on the candidate for both live repair
@@ -3502,6 +3818,14 @@ than the equivalent QRA3 archive for this workload.
 Stripped ReleaseFast data and metadata servers from `f22a34c6e4` passed this
 gate. Both cold voters returned the original result and rejected the changed
 command. The selected local archive was 17,154 bytes.
+On January 1 the [matched trial server](#matched-release-trials-on-january-1)
+at `28185093af` also passed the windowed receipt check. Both cold voters
+replayed the original result and rejected a changed payload. The selected
+QRA4 archive held 13,822 bytes. During a separate 8 MiB transfer a full
+receiver deferred index admission. After space returned, the receiver
+replayed the original increment, applied a fresh one, and recovered all
+32 documents and full-text matches after restart.
+
 As a control, both cold voters built at `739c32ab75` returned the original
 outcome and passed the archive-cut check. The gate rejected their QRA3
 archive as expected. The servers used stripped ReleaseFast binaries.
@@ -3751,6 +4075,31 @@ again rejected 1,048,577 expired IDs and recovered all 1,048,575 live
 positions and digests. The measurement covers the consensus allocations
 tracked by the benchmark. It does not bound the size of a voter’s history.
 
+On January 1, the same stripped ReleaseFast benchmark on macOS arm64
+measured the [in-memory payload layout](../../lib/quepaxa/src/replica_log.zig)
+against `cb5f174bb1`. The identity tag now shares space with the WAL offset
+and local fingerprint reference. Each distinct payload takes 16 fewer bytes.
+All five runs recovered the same request counts with zero WAL reads during
+lookup. The table gives retained voter heap in bytes, excluding the WAL.
+
+| Workload | Previous layout | Compact layout | Reduction |
+| --- | ---: | ---: | ---: |
+| 65,535 archived receipts with fingerprints | 9,886,624 | 8,838,048 | 10.6% |
+| 65,535 archived exact-only receipts | 7,362,336 | 6,313,760 | 14.2% |
+| 65,535 archived slot-bound commands | 6,182,664 | 5,134,088 | 17.0% |
+| 65,536 live windowed IDs | 7,362,336 | 6,313,760 | 14.2% |
+| 2,097,152 decisions across two windows | 216,709,984 | 183,155,552 | 15.5% |
+
+The compacted runs each keep one additional decision at the snapshot boundary.
+The slot-bound workload indexed no caller IDs. After restart the benchmark
+checked every archived command at its original slot and rejected changed
+nonces and bytes. The exact-only workload indexed all 65,536 IDs. Across the
+layout change the two workloads retained 2,883,896 and 3,408,176 WAL frame
+bytes respectively. Use a caller key whenever a retry must find the original
+result without knowing the slot. The two-window run saved 32 MiB per voter
+and expired the same 1,048,577 IDs. Retained history still grows with
+committed decisions.
+
 Two exploratory loopback pairs used the previous data build (`6daa176939`)
 and the slot-index build (`5295d720ae`) with the same metadata executable.
 Both builds used stripped Debug artifacts. The public mixed workload used
@@ -3797,6 +4146,29 @@ return the counter at exactly two before and after retry. At each cold
 quorum, including after the repair donor goes offline, both gateways replay
 every live counter’s initial insert and subsequent increments. Each replay
 must return the original JSON response and leave the counter unchanged.
+
+The January 1 ReleaseFast run at `28185093af` passed 66 replacements on
+a shared macOS arm64 host. The four clients acknowledged 256 inserts and
+1,132 increments across the last 64 cutovers. Each cold majority checked
+all earlier activations and replayed every identified write. Voter 100
+missed all 64, caught up through voter 169, and recovered its next write
+with voter 168 after losing 169. The longest gap between acknowledgments
+was 6.013 seconds. This single-shard test checks recovery under load.
+The [matched trials](#matched-release-trials-on-january-1) used the same
+stripped server with local inference disabled.
+
+On December 29, a four-client run with `--replacement-count 66` passed
+on a shared macOS arm64 host. Across the 64 live cutovers, the clients
+acknowledged 256 inserts and 952 increments. Both members of each cold
+majority replayed the identified writes with the original responses and
+verified every counter. Voter 100 missed all 64 live cutovers, recovered
+with voter 169, then recovered its next write with voter 168 after 169 went
+offline. The longest gap between acknowledgments during a live cutover
+was 3.884 seconds. This was a recovery test with request tracing enabled.
+
+The stripped Debug executable included the routing fixes in `8e042a6fca`
+and used `-Dlocal-inference=false -Dtest-ttl-handoff=true`. Its SHA-256 was
+`7b5bd1ed38836ff88a376ec615d83a9300265ee0c81af52ec1f56862932fe4f7`.
 
 On December 24, the [extended runs](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-placement-churn-2026-12-24-macos-arm64.jsonl)
 passed with 16 and 32 replacements on a shared macOS arm64 machine using
@@ -4054,23 +4426,23 @@ fixture and cannot authorize removal of any deployment key.
 
 ### Cold handoff between engines
 
-Choose the migration path **before sealing the source**. The physical
-handoff below reproduces a clear snapshot and stages a clear Raft WAL.
-It requires storage policies that permit those operations. For protected
-tables, use the [encrypted portable backup workflow](../../ENCRYPTION.md#recovering-an-encrypted-quepaxa-table-into-raft)
-with a recovery key and a fresh encrypted destination. Verify the restored
-data and indexes before routing writes. Portable restore creates new
-consensus groups and leaves historical journal retention with the source.
+This section describes an experimental consensus benchmark. Switching
+between Raft and QuePaxa is unsupported. Keep operational recovery
+and migration on the original backend. An existing benchmark bundle
+can still retain a key. Include it in the [retirement inventory](../../ENCRYPTION.md#inventory-of-retained-experimental-transfer-artifacts).
+The experiments below are excluded from deployment qualification.
 
-To exercise production metadata cutover and the destination data processes
-from `zig/`, build the enrollment CLI and both server binaries, then run the
-process test.
+From `zig/`, run each profile with the same packaged CLI for metadata,
+data and offline verification. The protected profile uses the locked
+Python environment in `e2e/antfly` for the inventory tools.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=metadata -Dstrip=true -j1
-zig build runtime-artifact -Druntime-artifact-role=data -Dstrip=true -j1
-zig build antfly -Dstrip=true -j1
-zig build quepaxa-native-return-live-test -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build quepaxa-protected-native-return-live-test \
+  -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build quepaxa-repaired-native-return-live-test \
+  -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build quepaxa-native-return-live-test \
+  -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
 ```
 
 The test provisions a source placement through the metadata API, exports
@@ -4080,20 +4452,56 @@ the data CLI and submits the authenticated cutover to metadata. The test
 checks the imported request receipts and commits a fresh write after cold
 restarts of the metadata and destination majorities.
 
+The protected profile brings all destinations online to admit directory
+snapshot transfer for the current leader, term and voter set. It then
+holds back one follower at a time and writes past the retained log.
+The follower has to install the encrypted image with its original sealed
+witness. Each local WAL wraps both parts with its own key. The stopped
+voters authenticate each checkpoint and compare the imported receipt
+digest with the approval. The final recovery checks the rows directly on
+every voter, including after a second cold boot. Donor keys must still
+block retirement while the original copies exist.
+
+The repaired profile first replaces one QuePaxa voter. It requires the
+signed activation and cutover records for that replacement, then uses the
+ordered successor roster for the return. Keep the original voter disks,
+including the removed voter. The return does not authorize reuse of a
+retired disk as a destination.
+
 Operators submit source commands to
 `POST /internal/v1/groups/{group_id}/tables/{table_name}/native-return-source`
 with an internal service credential and a body-bound administrative grant.
 
+- For protected sources, send `prepare_protected_compaction` with
+  `group`, `table`, `incarnation`, `epoch` and the ordered source `voters`.
+  Use the catalog incarnation and current membership. Every source voter
+  must support the protected checkpoint decoder. The command returns the
+  applied index. Retry it with the same configuration after a lost reply.
+  A missing decoder returns HTTP 426. Drafts cannot activate the decoder.
 - `draft` takes the destination identity and voter roster, an entry limit, and
   a snapshot byte limit. It returns the plan, its hex digest, original replay
   receipts, and base64 snapshot and manifest. This endpoint bounds each
   draft to 4,096 entries and 32 MiB of snapshot and manifest bytes. Save
   the draft image, manifest, and replay receipts durably before sealing.
+- Before sealing a protected image, submit the signed
+  `native_raft_return_cutover` catalog command with `"action":"reserve"`,
+  the draft's `plan`, its `scope` and `"ready":[]`. Include the metadata
+  group and incarnation, table ID, target group and the 32 digest bytes
+  in the scope. The catalog checks the current source and requires an
+  eligible, separately enrolled physical root for every destination.
+  Wait for the reservation to apply. It prevents a competing successor
+  from being chosen while source writes can still advance the cut.
+  A draft alone leaves voter repair available.
 - `seal` takes the plan and its approved digest as 32 bytes. Submit it to the
-  image voter. The voter reproduces the approved image, durably records its
-  verification, and checks the prefix again before proposing the terminal
-  decision. A stale plan returns
-  a conflict and a retry of the same durable seal returns the original cut.
+  image voter. For a protected return the producer verifies its original
+  authenticated capture pin against the stored prefix and current applied
+  state. It must use the same ciphertext across retries and restarts.
+  A clear source reproduces the approved image. The voter records its
+  verification and checks the prefix before proposing the terminal decision.
+  On `PrefixChanged`, capture and approve the new draft and repeat the
+  reservation with the same migration identity and ordered voters. Keep
+  the new image, manifest, receipts and digest together. Repeating a
+  successful seal returns the original cut.
   The terminal entry fences the old group and its background replay preserves
   the application at the pre-seal index for reproducible attestation.
 - `attest` takes the approval and the draft's replay receipts. Collect a
@@ -4105,8 +4513,8 @@ with an internal service credential and a body-bound administrative grant.
 From `zig/`, build and run the three-source, three-destination raw shard test with the command below. To exercise the previous Raft reader, also supply its saved `raft-bench-replica` binary.
 
 ```sh
-zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe
-zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -- --previous-raft /path/to/raft-bench-replica
+zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -Dstrip=true -Dlocal-inference=false -j1
+zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -Dstrip=true -Dlocal-inference=false -j1 -- --previous-raft /path/to/raft-bench-replica
 ```
 
 The controller verifies a pre-seal abort by restarting Raft and committing another row. On the forward path it kills a source after its seal is durable and before its receipt is returned. It interrupts two destination installs, checks that each original voter refuses to restart, writes through QuePaxa, and cold-starts a majority that excludes the acknowledging writer. It compares all rows on every destination and checks retry receipts across the restart.
@@ -4132,7 +4540,15 @@ destination root without a QuePaxa enrollment for that shard. The bundle directo
 
 - `return.json` with `target_group`, `seals` and `receipts` from the sealed export.
 - `snapshot.bin` with the exported snapshot bytes.
-- `snapshot-manifest.bin` with the exported application manifest when present.
+- `snapshot-manifest.bin` with the exported application manifest. A protected
+  return requires this authenticated witness.
+
+Keep the approval file separate from the bundle. The protected drill
+verifies each source envelope, checks the local retirement block on
+retained donors and reconciles the transfer bundle against its fleet
+plan. After cutover it forces a new Raft checkpoint, checks the approved
+plan and imported receipt commitment and reopens a cold majority. These
+locally generated inventory pins have no authority in a deployment.
 
 The staging command uses the configured `antfly.quepaxa.peer_key` to check the
 source attestations. It also checks the local target voter, the approved digest
@@ -4168,7 +4584,7 @@ to the leader when inter-node service credentials are configured. The
 receiver revalidates the route and handles the request identity locally.
 The return guard rejects forwarded Raft protocol proposals and keeps the
 authorized voter set fixed. The linked-owner test
-(`zig build quepaxa-mounted-table-test`) stages three native Raft voters in
+(`zig build quepaxa-mounted-table-test -Dstrip=true -Dlocal-inference=false -j1`) stages three native Raft voters in
 separate roots. It tests a cold majority election, replay on the new leader,
 and recovery of the former leader over the peer transport. Deployment
 orchestration for staging and switching all voters remains open.
@@ -4180,8 +4596,8 @@ cold quorum recovery, and reruns offline staging after the returned shard
 has accepted writes.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=data
-ANTFLY_TEST_NATIVE_RETURN_DATA_BINARY="$PWD/zig-out/bin/antfly-data" zig build quepaxa-mounted-table-test
+zig build runtime-artifact -Druntime-artifact-role=data -Dstrip=true -Dlocal-inference=false -j1
+ANTFLY_TEST_NATIVE_RETURN_DATA_BINARY="$PWD/zig-out/bin/antfly-data" zig build quepaxa-mounted-table-test -Dstrip=true -Dlocal-inference=false -j1
 ```
 
 ## Public research-job lifecycle

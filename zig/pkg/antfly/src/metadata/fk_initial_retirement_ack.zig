@@ -18,6 +18,7 @@
 //! authority: the current registered physical root must sign the exact
 //! unlinked receipt, and the canceled work must still match both indexes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const auth = @import("fk_initial_retirement_auth.zig");
 const contract = @import("fk_initial_retirement_contract.zig");
 const retirement = @import("fk_initial_retirement.zig");
@@ -233,7 +234,7 @@ fn testHybridRetirement(
     const protocol = @import("topology_protocol.zig");
     try std.testing.expectEqual(protocol.store_root_enrollment_version, try Ack.decoderVersion(a, legacy_bytes));
     try std.testing.expectEqual(protocol.initial_fk_retirement_pq_version, try Ack.decoderVersion(a, "{\"signed\":{\"mldsa87\":null}}"));
-    const retained = try std.json.parseFromSlice(Ack, a, legacy_bytes, .{});
+    const retained = try record_reader.parseFromSlice(Ack, a, legacy_bytes, .{});
     defer retained.deinit();
     const reencoded = try std.json.Stringify.valueAlloc(a, retained.value, .{});
     defer a.free(reencoded);
@@ -277,7 +278,7 @@ fn testHybridRetirement(
     const envelope = try std.json.Stringify.valueAlloc(a, Ack{ .signed = widest }, .{});
     defer a.free(envelope);
     try std.testing.expect(envelope.len <= 8192);
-    const parsed = try std.json.parseFromSlice(Ack, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Ack, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate(1);
     const recovered = parsed.value.signed;

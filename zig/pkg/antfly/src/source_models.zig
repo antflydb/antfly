@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const S = []const u8;
 fn eq(a: S, b: S) bool {
@@ -53,11 +54,11 @@ fn service(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map
     if (name.len == 0 or name.len > 128 or name[0] == '.') return error.InvalidProfile;
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidProfile;
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/profiles/{s}.json", .{ root, name }), a, .limited(65536));
-    const p = try std.json.parseFromSliceLeaky(struct { sources_url: S, sources_credential_command: []const S }, a, raw, .{ .ignore_unknown_fields = true });
+    const p = try record_reader.parseFromSliceLeaky(struct { sources_url: S, sources_credential_command: []const S }, a, raw, .{ .ignore_unknown_fields = true });
     if (p.sources_credential_command.len == 0 or p.sources_credential_command.len > 64) return error.InvalidCredentialCommand;
     const r = try std.process.run(a, io, .{ .argv = p.sources_credential_command, .stdout_limit = .limited(65536), .stderr_limit = .limited(4096), .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60000), .clock = .awake } } });
     if (!r.term.success()) return error.AuthenticationRequired;
-    const auth = try std.json.parseFromSliceLeaky(struct { token: S, url: ?S = null }, a, r.stdout, .{ .ignore_unknown_fields = true });
+    const auth = try record_reader.parseFromSliceLeaky(struct { token: S, url: ?S = null }, a, r.stdout, .{ .ignore_unknown_fields = true });
     const url = std.mem.trimEnd(u8, p.sources_url, "/");
     if (auth.url) |u| if (!eq(url, std.mem.trimEnd(u8, u, "/"))) return error.CredentialEndpointChanged;
     return .{ .url = url, .token = auth.token };

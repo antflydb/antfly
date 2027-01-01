@@ -99,6 +99,9 @@ pub const Coordinator = struct {
         file: std.Io.File,
         identity: inode_lock.FileIdentity,
         sequence: u64,
+        // All aliases agree on the slot's published sequence. A rolling
+        // generation may no longer need that old a floor before its peers.
+        requested_floor: u64 = 0,
         captured_at_ns: i96 = 0,
         /// Full graph scans (snapshots, allocator verification) also
         /// retain allocator/recovery metadata pages, regardless of
@@ -237,6 +240,48 @@ pub const Coordinator = struct {
         if (self.known == null) self.known = .{ .identity = identity, .tip = tip };
         return fence;
     }
+
+    /// Advance a rolling generation without releasing its cross-process
+    /// protection or requiring a new slot. Immutable alias fences stay put.
+    pub fn advanceGeneration(self: *Coordinator, fence: *Fence, sequence: u64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        std.debug.assert(!fence.metadata);
+        if (sequence <= @max(fence.sequence, fence.requested_floor)) return;
+        const slot = fence.slot orelse {
+            fence.sequence = sequence;
+            return;
+        };
+        fence.requested_floor = sequence;
+        const held = self.refreshSlot(fence.region.?, slot, fence.sequence, false);
+        std.debug.assert(held);
+    }
+
+    // Under mutex, publish the lowest floor still needed by any alias.
+    // Keep sequence equal to the live slot for registerEpoch's equality
+    // test. A metadata alias always retains the sequence it registered.
+    fn refreshSlot(self: *Coordinator, region: *shared_lock_region.Region, slot: u32, prior: u64, dropped_metadata: bool) bool {
+        var floor: ?u64 = null;
+        var metadata = false;
+        for (self.readers.items) |other| {
+            if (other.region != region or other.slot != slot) continue;
+            std.debug.assert(other.sequence == prior);
+            const requested = @max(prior, other.requested_floor);
+            floor = @min(floor orelse requested, requested);
+            metadata = metadata or other.metadata;
+        }
+        const next = floor orelse return false;
+        if (dropped_metadata and !metadata) region.unpinMetadataReader(slot);
+        if (next > prior) {
+            std.debug.assert(!metadata);
+            region.pinReader(slot, @max(next, 1));
+            for (self.readers.items) |other| {
+                if (other.region == region and other.slot == slot) other.sequence = next;
+            }
+        }
+        return true;
+    }
+
     pub fn unregister(self: *Coordinator, fence: *Fence) void {
         self.mutex.lockUncancelable(self.io);
         for (self.readers.items, 0..) |item, i| if (item == fence) {
@@ -251,18 +296,8 @@ pub const Coordinator = struct {
             // `registerEpoch` can never observe this fence as a sharable
             // owner of `slot` after it decides whether the slot is still
             // in use.
-            var shared_by_others = false;
-            var metadata_still_needed = false;
-            if (region) |r| if (slot) |s| for (self.readers.items) |other| {
-                if (other.region == r and other.slot == s) {
-                    shared_by_others = true;
-                    if (other.metadata) metadata_still_needed = true;
-                }
-            };
+            const shared_by_others = if (slot) |s| self.refreshSlot(region.?, s, fence.sequence, metadata) else false;
             self.allocator.destroy(fence);
-            if (shared_by_others and metadata and !metadata_still_needed) {
-                region.?.unpinMetadataReader(slot.?);
-            }
             self.mutex.unlock(self.io);
             // An unshared slot cannot be reused until this release clears
             // its owner, so its wake syscall stays outside the mutex.
@@ -476,6 +511,40 @@ test "lite reader registration claims a region slot per reader and the frontier 
     first.close();
     try std.testing.expectEqual(@as(?u64, 30), fixture.region.minimumPinnedSequence());
     second.close();
+    try std.testing.expectEqual(@as(?u64, null), fixture.region.minimumPinnedSequence());
+}
+
+test "lite reclamation advances a rolling floor only as its slot aliases permit" {
+    var fixture = try RegistrationFixture.init();
+    defer fixture.deinit();
+    var first = try fixture.reader(10, false);
+    defer first.close();
+    var second = try fixture.reader(10, false);
+    defer second.close();
+    var snapshot = try fixture.reader(10, true);
+    defer snapshot.close();
+    const slot = first.fence.?.slot.?;
+    try std.testing.expectEqual(slot, second.fence.?.slot.?);
+    try std.testing.expectEqual(slot, snapshot.fence.?.slot.?);
+    fixture.coordinator.advanceGeneration(first.fence.?, 30);
+    fixture.coordinator.advanceGeneration(second.fence.?, 20);
+    try std.testing.expectEqual(@as(?u64, 10), fixture.region.minimumPinnedSequence());
+    try std.testing.expectEqual(@as(?u64, 10), fixture.region.minimumMetadataPinnedSequence());
+    snapshot.close();
+    try std.testing.expectEqual(@as(?u64, 20), fixture.region.minimumPinnedSequence());
+    try std.testing.expectEqual(@as(?u64, null), fixture.region.minimumMetadataPinnedSequence());
+
+    // A registration at the new floor must still share the same claim,
+    // and dropping its last peer must publish the pending floor of 30.
+    var alias = try fixture.reader(20, false);
+    defer alias.close();
+    try std.testing.expectEqual(slot, alias.fence.?.slot.?);
+    second.close();
+    try std.testing.expectEqual(@as(?u64, 20), fixture.region.minimumPinnedSequence());
+    alias.close();
+    try std.testing.expectEqual(@as(?u64, 30), fixture.region.minimumPinnedSequence());
+    try std.testing.expectEqual(slot, first.fence.?.slot.?);
+    first.close();
     try std.testing.expectEqual(@as(?u64, null), fixture.region.minimumPinnedSequence());
 }
 

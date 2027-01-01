@@ -15,6 +15,7 @@
 
 //! Fixed-memory naming-capability projection for final proposal admission.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub fn requiresOccupancy(bytes: []const u8, max_bytes: usize) bool {
     if (bytes.len > max_bytes) return true;
@@ -29,7 +30,7 @@ pub fn requiresOccupancy(bytes: []const u8, max_bytes: usize) bool {
     };
     var buffer: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-    const shape = std.json.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return true;
+    const shape = record_reader.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return true;
     // Malformed, exhausted and future frames cannot use legacy admission.
     return shape.version != 1 or shape.constraint_name_admission != null or shape.constraint_name_guard != null or
         (if (shape.plan) |plan| plan.constraint_name_admission != null or plan.constraint_name_guard != null else false);
@@ -46,7 +47,7 @@ pub fn requiresCatalogChecks(bytes: []const u8, max_bytes: usize) bool {
     };
     var buffer: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-    const shape = std.json.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return true;
+    const shape = record_reader.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return true;
     return shape.catalog_coverage != .legacy or (if (shape.plan) |plan| plan.catalog_coverage != .legacy else false);
 }
 

@@ -16,6 +16,7 @@
 //! Owned online-index preparation from a table-scoped metadata cut and actual
 //! read-index owner observations. Preparation does not reserve or publish.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const publication = @import("../../metadata/relational_index/publication.zig");
 const manager = @import("../../metadata/table_manager.zig");
@@ -119,7 +120,7 @@ pub const OwnerReads = struct {
         var response = (try self.lookup(s, cut, plan, 0, context, opts)) orelse return error.IntegrityCatalogUnavailable;
         defer response.deinit(s);
         if (response.json.len == 0 or response.json.len > catalog_wire_limit) return error.InvalidIntegrityCatalog;
-        const envelope = try std.json.parseFromSliceLeaky(struct { catalog: []const u8, schema_version: u32, table_id: []const u8 }, s, response.json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const envelope = try record_reader.parseFromSliceLeaky(struct { catalog: []const u8, schema_version: u32, table_id: []const u8 }, s, response.json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if ((std.fmt.parseInt(u64, envelope.table_id, 10) catch return error.InvalidIntegrityCatalog) != cut.before.table_id or
             envelope.schema_version != schema_version) return error.CatalogGenerationChanged;
         const size = std.base64.standard.Decoder.calcSizeForSlice(envelope.catalog) catch return error.InvalidIntegrityCatalog;
@@ -159,7 +160,7 @@ pub fn prepare(source: anytype, reader: OwnerReads, alloc: std.mem.Allocator, io
     const bytes = try source.systemCatalog(alloc, context, .{ .relational_index_prepare = request });
     defer alloc.free(bytes);
     if (bytes.len == 0 or bytes.len > publication.PrepareCut.max_wire_bytes) return error.InvalidCatalogRecord;
-    var cut = try std.json.parseFromSlice(publication.PrepareCut, alloc, bytes, .{ .allocate = .alloc_always });
+    var cut = try record_reader.parseFromSlice(publication.PrepareCut, alloc, bytes, .{ .allocate = .alloc_always });
     defer cut.deinit();
     return build(reader, alloc, io, context, cut.value, request, schema_json);
 }
@@ -208,7 +209,7 @@ fn build(reader: OwnerReads, alloc: std.mem.Allocator, io: std.Io, context: oper
         var observed = (try reader.lookup(s, source_cut, plan, ordinal, context, opts)) orelse return error.TableNotFound;
         defer observed.deinit(s);
         if (observed.json.len == 0 or observed.json.len > 2048) return error.InvalidIntegrityCatalog;
-        const identity = try std.json.parseFromSliceLeaky(struct {
+        const identity = try record_reader.parseFromSliceLeaky(struct {
             namespace: local.storage_db_doc_identity.Namespace,
             catalog_digest: publication.Digest,
             next_epoch: u64,

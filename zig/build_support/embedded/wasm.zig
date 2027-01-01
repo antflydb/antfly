@@ -48,6 +48,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     const httpx_mod = b.createModule(.{ .root_source_file = b.path("lib/httpx/src/httpx.zig"), .target = wasm_target, .optimize = optimize });
     httpx_mod.addImport("antfly-json", json_mod);
     const api = codegen.createCommittedModules(b, .{
+        .create_decision_api = @import("../../lib/decisions/build.zig").createOpenApi,
         .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
         .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
         .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
@@ -266,6 +267,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
         .target = wasm_target,
         .optimize = optimize,
     });
+    wasm_resolver_mod.addImport("antfly_grapheme", grapheme_mod);
     wasm_resolver_mod.addImport("antfly_matcher", wasm_matcher_mod);
     wasm_resolver_mod.addImport("antfly_hash", wasm_hash_mod);
     wasm_resolver_mod.addImport("antfly_platform", wasm_platform_mod);
@@ -295,6 +297,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
         .target = wasm_target,
         .optimize = optimize,
     });
+    inference_remote_capabilities_mod.addImport("antfly-json", json_mod);
     inference_remote_capabilities_mod.addImport("antfly_platform", wasm_platform_mod);
     inference_remote_capabilities_mod.addImport("httpx", httpx_mod);
     inference_remote_capabilities_mod.addImport("antfly_inference_work", inference_work_mod);

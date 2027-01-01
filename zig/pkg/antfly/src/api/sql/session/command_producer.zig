@@ -18,6 +18,7 @@
 //! one execution permit through a local native CAS before any SQL is evaluated.
 //! This is an outbox, not a transaction decision or an SQL replay log.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const authority = @import("../../../system_catalog/lock_authority.zig");
 const connections = @import("connection_record.zig");
 const transactions = @import("../../transactions.zig");
@@ -415,7 +416,7 @@ pub fn readTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
 
 fn parseRecord(a: A, raw: []const u8, id: [32]u8) !std.json.Parsed(Record) {
     if (raw.len > max_bytes) return error.InvalidSqlConnection;
-    var parsed = try std.json.parseFromSlice(Record, a, raw, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Record, a, raw, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate(a);
     if (!std.mem.eql(u8, &parsed.value.registration.connection, &id)) return error.InvalidSqlConnection;
@@ -674,13 +675,8 @@ const Change = union(enum) {
 };
 fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change, context: RequestContext) !void {
     if (!store.supportsSharedMutations()) return error.SqlConnectionUnavailable;
-    const mutex = store.mutationMutex();
-    while (!mutex.tryLock()) {
-        try context.ensureActive();
-        @import("antfly_platform").time.yieldBriefly();
-    }
+    const mutex = try @import("connections.zig").lockMutation(store, context);
     defer mutex.unlock();
-    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     switch (store.backend) {
         .docstore => |backend| {
@@ -858,13 +854,28 @@ fn checkPublication(store: *transactions.DurableSessionStore, expected: Record, 
     }
     context.ensureActive() catch return .unknown;
     const a = store.alloc;
-    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return .unknown) orelse return .unknown;
+    const id = expected.registration.connection;
+    // A failover may interrupt both a FINISH reply and its first probe.
+    // Reopen the coherent record and work-index read once. Missing or
+    // conflicting evidence must never authorize a second submission.
+    var observed = (loadModeControlled(store, a, id, true, context) catch |err| retry: {
+        if (expected.phase != .finishing or !retryHandoffRead(err)) return .unknown;
+        break :retry loadModeControlled(store, a, id, true, context) catch return .unknown;
+    }) orelse return .unknown;
     defer observed.deinit();
     const wanted = digest(a, expected) catch return .unknown;
     const actual = digest(a, observed.value) catch return .unknown;
     if (std.mem.eql(u8, &wanted, &actual)) return .confirmed;
     if (prior_digest) |prior| if (std.mem.eql(u8, &prior, &actual)) return .unchanged;
     return .unknown;
+}
+
+/// Only for an interrupted journal observation. Submitted control writes
+/// preserve their typed unknown outcome until the exact receipt is found.
+pub fn retryHandoffRead(err: anyerror) bool {
+    if (err != error.QuorumUnavailable and !@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return false;
+    @import("antfly_platform").time.yieldBriefly();
+    return true;
 }
 
 fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {
@@ -890,9 +901,21 @@ fn renewalOf(a: A, prior: Record, current: Record, observed_expiry: ?u64) !bool 
     var normalized = current;
     if (current.pending != null and current.pending.?.operation == .renew) {
         const renewal = current.pending.?.operation.renew;
-        if (renewal.expected_expiry != prior.registration.lease.expires_at_ms or
-            current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
-        if (observed_expiry) |expiry| if (renewal.expires_at_ms != expiry) return false;
+        const previous_expiry = prior.registration.lease.expires_at_ms;
+        const acknowledged_expiry = current.registration.lease.expires_at_ms;
+        if (renewal.expected_expiry != acknowledged_expiry or renewal.expires_at_ms <= acknowledged_expiry) return false;
+        if (acknowledged_expiry != previous_expiry) {
+            // A slow admission read can span the stage and acknowledgement
+            // of one renewal, then the staging of another. The pending
+            // request must start at exactly the last acknowledged expiry.
+            if (advances < 3 or acknowledged_expiry < previous_expiry) return false;
+            normalized.registration.lease.expires_at_ms = previous_expiry;
+        }
+        if (observed_expiry) |expiry| {
+            // During FINISH the native cut must prove either the exact
+            // acknowledged renewal or the one still in the outbox.
+            if (expiry != renewal.expires_at_ms and expiry != acknowledged_expiry) return false;
+        }
     } else {
         if (advances < 2 or
             current.registration.lease.expires_at_ms <= prior.registration.lease.expires_at_ms) return false;
@@ -910,6 +933,17 @@ fn replace(store: *transactions.DurableSessionStore, principal: []const u8, prio
     return replaceControlled(store, principal, prior, next_value, .{});
 }
 
+// A lost FINISH can leave the next command facing an EXECUTING owner.
+// Keep part of the existing cleanup budget for a fresh journal cut and,
+// only for the exact unchanged predecessor, a guarded redelivery.
+fn finishCompareContext(context: RequestContext) RequestContext {
+    var attempt = context.platformDeadline() catch return context;
+    const deadline = attempt.deadline_ns orelse return context;
+    const remaining = deadline -| @import("antfly_platform").time.monotonicNs();
+    attempt.deadline_ns = deadline - @min(remaining / 3, 2 * std.time.ns_per_s);
+    return attempt;
+}
+
 fn replaceControlled(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next_value: Record, context: RequestContext) !void {
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
@@ -917,8 +951,10 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
     const edit: Change = .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } };
     const id = prior.registration.connection;
     const node = prior.registration.lease.node;
-    changeControlled(store, id, principal, node, edit, context) catch |err| {
-        if (err != error.SessionWriteOutcomeUnknown) return err;
+    const finishing = prior.phase == .executing and next.phase == .finishing;
+    const attempt = if (finishing) finishCompareContext(context) else context;
+    changeControlled(store, id, principal, node, edit, attempt) catch |err| {
+        if (err != error.SessionWriteOutcomeUnknown and !(finishing and err == error.DeadlineExceeded)) return err;
         // These transitions only acknowledge control already visible in
         // the native scope. READY still requires a separate, single-use
         // TAKE. Never grant a permit by observing EXECUTING.
@@ -928,14 +964,14 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
             if (observedPublication(store, next, context)) return;
             return err;
         }
-        if (prior.phase != .executing or next.phase != .finishing) return err;
+        if (!finishing) return err;
         switch (checkPublication(store, next, edit.replace.prior_digest, context)) {
             .confirmed => return,
             .unknown => return err,
             .unchanged => {
                 // FINISH only. If the first proposal is still in flight, the
                 // same revision and digest let only one copy replace EXECUTING.
-                changeControlled(store, id, principal, node, edit, context) catch {
+                changeControlled(store, id, principal, node, edit, finishCompareContext(context)) catch {
                     if (!observedPublication(store, next, context)) return err;
                 };
             },
@@ -1190,7 +1226,7 @@ pub const Port = struct {
         const bytes = try self.call(self.ptr, a, .{ .sql_lock_read = .{ .incarnation = value.registration.lease.backend.incarnation, .standalone = value.registration.standalone, .actor = value.actor, .database = value.registration.lease.database, .backend = value.registration.lease.backend, .effect = value.control_effect } });
         defer a.free(bytes);
         if (bytes.len > max_bytes) return error.InvalidSqlBackendResponse;
-        var parsed = try std.json.parseFromSlice(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         if (!std.mem.eql(u8, &parsed.value.incarnation, &value.registration.lease.backend.incarnation) or parsed.value.standalone != value.registration.standalone or parsed.value.group != value.registration.group) return error.CatalogGenerationChanged;
         if (parsed.value.scope) |scope| {
@@ -1220,7 +1256,7 @@ pub const Port = struct {
                     // Upkeep may have renewed while the next request helped
                     // FINISH. Discard this cut only for a proven renewal of
                     // this exact command. The controller reloads before acting.
-                    var current = (try load(mode.progress, a, value.registration.connection)) orelse return error.InvalidSqlBackendResponse;
+                    var current = (try loadControlled(mode.progress, a, value.registration.connection, self.journalContext())) orelse return error.InvalidSqlBackendResponse;
                     defer current.deinit();
                     if (try renewalOf(a, value, current.value, scope.registration.lease.expires_at_ms)) return error.SqlConnectionChanged;
                 }
@@ -1233,7 +1269,7 @@ pub const Port = struct {
         const bytes = try self.call(self.ptr, a, input);
         defer a.free(bytes);
         if (bytes.len > authority.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-        var parsed = try std.json.parseFromSlice(?authority.outcomes.Outcome, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(?authority.outcomes.Outcome, a, bytes, .{});
         defer parsed.deinit();
         if (parsed.value) |outcome| switch (outcome) {
             .success => |result| try result.validate(),

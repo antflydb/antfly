@@ -18,6 +18,7 @@
 //! owns bounded delta-coded occurrence blocks; patterns run once per distinct
 //! term, and unrelated occurrence payloads never enter query memory.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const A = std.mem.Allocator;
 const analysis = @import("../search/analysis.zig");
 const snappy = @import("../encoding/snappy.zig");
@@ -173,7 +174,7 @@ fn writeSliceInput(a: A, sink: *Sink, input: anytype) !Encoded {
     }
     by_term.deinit(a);
     by_term = .empty;
-    std.mem.sort(Group, groups.items, {}, struct {
+    stable_sort.sort(Group, groups.items, {}, struct {
         fn less(_: void, l: Group, r: Group) bool {
             return std.mem.lessThan(u8, l.term, r.term);
         }
@@ -431,7 +432,7 @@ fn selectedPages(a: A, pages: anytype, selection: Selection) !?[]bool {
         intervals[count] = .{ .first = first, .end = @min(pages.len, last +| 1) };
         count += 1;
     }
-    std.mem.sort(Interval, intervals[0..count], {}, struct {
+    stable_sort.sort(Interval, intervals[0..count], {}, struct {
         fn less(_: void, l: Interval, r: Interval) bool {
             return l.first < r.first;
         }

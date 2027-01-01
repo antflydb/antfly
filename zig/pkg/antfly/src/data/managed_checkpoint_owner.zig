@@ -17,6 +17,7 @@
 //! public commitments, encrypted frames and evidence of publication. All
 //! credentials, locations, file plans and Raft positions are local facts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const change = @import("../metadata/managed_checkpoint_change.zig");
 const assignment = @import("../metadata/managed_checkpoint_assignment.zig");
 const successor = @import("../metadata/managed_checkpoint_successor.zig");
@@ -97,7 +98,7 @@ pub const Request = union(enum) {
 
     pub fn parse(a: A, bytes: []const u8) !std.json.Parsed(Request) {
         if (bytes.len > Routes.checkpoint_owner_max_bytes) return error.RequestTooLarge;
-        const parsed = std.json.parseFromSlice(Request, a, bytes, .{
+        const parsed = record_reader.parseFromSlice(Request, a, bytes, .{
             .duplicate_field_behavior = .@"error",
             .ignore_unknown_fields = false,
         }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArgument;

@@ -81,3 +81,67 @@ test "untyped JSON preserves absent null and scalar documents through both parse
     try std.testing.expectError(error.MissingField, std.json.parseFromSlice(types.DocumentEnvelope, a, "{}", .{}));
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(types.DocumentEnvelope, a, "{\"requiredDocument\":null,\"objectOnly\":null}", .{}));
 }
+
+test "shared object writer preserves order, escaping and strict optional omission" {
+    const a = std.testing.allocator;
+    var obj: types.SharedFields = .{ .tool_use_id = "a\nb", .values = &.{ "a", "b" } };
+    for ([_]bool{ true, false }) |emit_nulls| {
+        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = emit_nulls };
+        obj.@"error" = null;
+        obj.task_count = null;
+        const minimal = try std.json.Stringify.valueAlloc(a, obj, options);
+        defer a.free(minimal);
+        try std.testing.expectEqualStrings(
+            \\{"toolUseId":"a\nb","values":["a","b"]}
+        , minimal);
+        obj.@"error" = "a\"b";
+        obj.task_count = 0;
+        const full = try std.json.Stringify.valueAlloc(a, obj, options);
+        defer a.free(full);
+        try std.testing.expectEqualStrings(
+            \\{"toolUseId":"a\nb","error":"a\"b","task-count":0,"values":["a","b"]}
+        , full);
+    }
+}
+
+test "generated scanner handles escaped keys and validates discarded duplicates" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"content-block-index":7,"error":"none","toolUse\u0049d":"first","toolUseId":"second","other":{"values":[1,true]}}
+    ;
+    var input = std.Io.Reader.fixed(raw);
+    var source = std.json.Reader.init(a, &input);
+    defer source.deinit();
+    const first = try std.json.parseFromTokenSource(types.RequiredFields, a, &source, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    try std.testing.expectEqualStrings("first", first.value.tool_use_id);
+    const last = try std.json.parseFromSlice(types.RequiredFields, a, raw, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqualStrings("second", last.value.tool_use_id);
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(types.RequiredFields, a, raw, .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(types.RequiredFields, a,
+        \\{"toolUseId":"first","toolUseId":false}
+    , .{ .duplicate_field_behavior = .use_first }));
+}
+
+test "shared value arrays validate plain and custom records and unwind partial allocations" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const tree = try std.json.parseFromSlice(std.json.Value, a,
+                \\{"dataPoints":[{"x":1,"y":2},{"x":3,"y":4}],"annotations":[{"toolUseId":"id","values":["a","b"]}]}
+            , .{});
+            defer tree.deinit();
+            const batch = try std.json.parseFromValue(types.PointBatch, a, tree.value, .{});
+            defer batch.deinit();
+            try std.testing.expectEqual(4, batch.value.data_points[1].y);
+            try std.testing.expectEqualStrings("b", batch.value.annotations.?[0].values[1]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    const a = std.testing.allocator;
+    const invalid = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"dataPoints":[{"x":1,"y":2},{"x":3}]}
+    , .{});
+    defer invalid.deinit();
+    try std.testing.expectError(error.MissingField, std.json.parseFromValue(types.PointBatch, a, invalid.value, .{}));
+}

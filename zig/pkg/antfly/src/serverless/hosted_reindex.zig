@@ -16,6 +16,7 @@
 //! Resumable hosted index rebuilds. Immutable checkpoints are published through
 //! a pointer CAS guarded atomically by the live native HEAD lease record.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objects = @import("objectstore");
 const manifests = @import("manifest/mod.zig");
 const artifacts = @import("artifacts/store.zig");
@@ -71,7 +72,7 @@ pub const Registry = struct {
         const etag = try a.dupe(u8, value.metadata.etag orelse return error.ConditionalReadUnsupported);
         if (value.body.len == 0) return .{ .etag = etag };
         if (value.body.len > 4096) return error.InvalidReindexCheckpoint;
-        const pointer = (try std.json.parseFromSlice(Pointer, a, value.body, .{ .allocate = .alloc_always })).value;
+        const pointer = (try record_reader.parseFromSlice(Pointer, a, value.body, .{ .allocate = .alloc_always })).value;
         if (pointer.format != 1 or pointer.artifact.byte_len > 1024 * 1024) return error.InvalidReindexCheckpoint;
         if (pointer.expires <= now) return .{ .etag = etag };
         const state = try self.readState(a, pointer.artifact);
@@ -81,7 +82,7 @@ pub const Registry = struct {
         if (ref.byte_len > 1024 * 1024) return error.InvalidReindexCheckpoint;
         const body = try self.store.getVerifiedAllocWithCancellationUsingAllocator(a, ref.artifact_id, ref.byte_len, ref.checksum, .none);
         defer a.free(body);
-        const state = (try std.json.parseFromSlice(State, a, body, .{ .allocate = .alloc_always })).value;
+        const state = (try record_reader.parseFromSlice(State, a, body, .{ .allocate = .alloc_always })).value;
         if (state.format != 1 or state.id.len != 32 or !std.mem.eql(u8, self.namespace, state.staged.namespace)) return error.InvalidReindexCheckpoint;
         return state;
     }

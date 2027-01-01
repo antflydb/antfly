@@ -15,6 +15,7 @@
 
 //! Complete physical lake publication execution. Owned by serverless in compiled products.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const probe = @import("lake_execution_probe_hooks.zig");
 const local = @import("antfly_local_sources");
 const catalog = local.metadata_lake_index_catalog;
@@ -53,7 +54,7 @@ pub const BuildProgress = struct {
         // of builder/file arenas and of declarations it replaces.
         const bytes = try std.json.Stringify.valueAlloc(self.a, declaration, .{});
         defer self.a.free(bytes);
-        var owned = try std.json.parseFromSlice(local.serverless_segment_sidecar_manifest.DeclaredArtifact, self.a, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice(local.serverless_segment_sidecar_manifest.DeclaredArtifact, self.a, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         const slot = for (self.declarations.items, 0..) |old, index| {
             if (std.mem.eql(u8, old.value.name, owned.value.name)) break index;
@@ -87,7 +88,7 @@ pub const BuildProgress = struct {
     fn rememberWork(self: *BuildProgress, work: catalog.ConstructionWork) !void {
         const bytes = try std.json.Stringify.valueAlloc(self.a, work, .{});
         defer self.a.free(bytes);
-        var owned = try std.json.parseFromSlice(catalog.ConstructionWork, self.a, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice(catalog.ConstructionWork, self.a, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         for (self.work.items) |*entry| if (std.mem.eql(u8, entry.value.name, work.name)) {
             entry.deinit();
@@ -358,7 +359,7 @@ fn buildAttemptWithCloudMemory(a: A, artifact_store: *stores.ArtifactStore, tabl
     const previous_contributions = if (current.value.published) |previous| if (!mapped_predecessor and reusable_directory and std.meta.eql(previous.namespace, current.value.namespace) and std.mem.eql(u8, &previous.signature.credentials, &signature.credentials) and std.mem.eql(u8, &previous.signature.store, &signature.store)) previous.file_contributions else &.{} else &.{};
     const contributions_api = @import("lake_index_contributions.zig");
     var contribution_index: contributions_api.Index = undefined;
-    const previous_root = if (current.value.published) |previous| if (!mapped_predecessor and reusable_directory and std.meta.eql(previous.namespace, current.value.namespace) and std.mem.eql(u8, &previous.signature.credentials, &signature.credentials) and std.mem.eql(u8, &previous.signature.store, &signature.store)) if (previous.contribution_index) |bytes| try std.json.parseFromSliceLeaky(@import("../serverless/graph_segment/page_tree.zig").Ref, na, bytes, .{}) else null else null else null;
+    const previous_root = if (current.value.published) |previous| if (!mapped_predecessor and reusable_directory and std.meta.eql(previous.namespace, current.value.namespace) and std.mem.eql(u8, &previous.signature.credentials, &signature.credentials) and std.mem.eql(u8, &previous.signature.store, &signature.store)) if (previous.contribution_index) |bytes| try record_reader.parseFromSliceLeaky(@import("../serverless/graph_segment/page_tree.zig").Ref, na, bytes, .{}) else null else null else null;
     try contribution_index.init(a, scoped, previous_root, cancellation);
     const previous_ownership = if (current.value.published) |previous| previous.contribution_ownership_version else 0;
     contribution_index.counted = true;
@@ -480,7 +481,7 @@ fn buildAttemptWithCloudMemory(a: A, artifact_store: *stores.ArtifactStore, tabl
             published_candidates = current.value.published.?.declarations;
             contribution_index.deinit();
             const previous = current.value.published.?;
-            const root = if (previous.contribution_index) |bytes| try std.json.parseFromSliceLeaky(@import("../serverless/graph_segment/page_tree.zig").Ref, na, bytes, .{}) else null;
+            const root = if (previous.contribution_index) |bytes| try record_reader.parseFromSliceLeaky(@import("../serverless/graph_segment/page_tree.zig").Ref, na, bytes, .{}) else null;
             try contribution_index.init(a, scoped, root, cancellation);
             contribution_index.counted = true;
             if (root != null and previous.contribution_ownership_version != 1) return error.InvalidLakeIndexCatalog;

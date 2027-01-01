@@ -15,6 +15,7 @@
 
 //! Destination snapshots are durable independently of static source catalogs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const catalog = @import("catalog/resolver_catalog.zig");
 const policy = @import("resolver_namespace.zig");
 const A = std.mem.Allocator;
@@ -28,7 +29,7 @@ pub fn key(a: A, table: []const u8, template: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ prefix, &std.fmt.bytesToHex(digest, .lower) });
 }
 pub fn parse(a: A, path: []const u8, raw: []const u8) !Record {
-    const record = try std.json.parseFromSliceLeaky(Record, a, raw, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(Record, a, raw, .{ .allocate = .alloc_always });
     if (record.version != 1 or record.table.len == 0 or record.table_id == 0 or record.namespace.key_template.len == 0 or record.bindings.len > 16384 or !std.mem.eql(u8, path, try key(a, record.table, record.namespace.key_template))) return error.InvalidMetadataBatch;
     var names: std.StringHashMapUnmanaged(void) = .empty;
     for (record.bindings) |binding| if (binding.name.len == 0 or binding.merge_state_version > 2 or (try names.getOrPut(a, binding.name)).found_existing) return error.InvalidMetadataBatch;

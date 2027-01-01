@@ -16,6 +16,8 @@
 //! Native lake adapter: retained accepted cuts and deterministic disjoint scans.
 //! Authorization is re-established by the host before opening any credential.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const lake = local.serverless_external_source_mod.lake_catalog;
@@ -542,7 +544,7 @@ const PagedReader = struct {
     /// Sort one split's candidate keys so every relevant immutable page is
     /// fetched once, independently of physical row order or key skew.
     fn suppressBatch(self: *PagedReader, lookups: []Lookup, suppressed: []bool) !void {
-        std.mem.sort(Lookup, lookups, {}, struct {
+        stable_sort.sort(Lookup, lookups, {}, struct {
             fn less(_: void, l: Lookup, r: Lookup) bool {
                 return std.mem.order(u8, &l.key, &r.key) == .lt;
             }
@@ -609,7 +611,7 @@ const PagedReader = struct {
             _ = self.change_arena.reset(.free_all);
             const alloc = self.change_arena.allocator();
             const bytes = try retained.readPage(alloc, self.artifacts, self.identity, self.descriptor, pages[index].token, requestToken(&self.context));
-            self.changes = try std.json.parseFromSliceLeaky([]const ingestion.Batch.Change, alloc, bytes, .{ .allocate = .alloc_always });
+            self.changes = try record_reader.parseFromSliceLeaky([]const ingestion.Batch.Change, alloc, bytes, .{ .allocate = .alloc_always });
             if (self.changes.len != pages[index].count) return error.InvalidSqlExchange;
             self.change_page = index;
         }

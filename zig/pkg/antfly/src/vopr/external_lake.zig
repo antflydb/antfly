@@ -350,7 +350,7 @@ pub const Scenario = struct {
         }
 
         fn openPersistent(self: *@This()) !lake.PersistentObjectRangeCache {
-            return try lake.PersistentObjectRangeCache.initWithPolicy(self.sim.io(), "/external-lake-cache", .{
+            return try lake.PersistentObjectRangeCache.initWithPolicy(self.sim.io(), "/external-lake-cache", .plaintext, .{
                 .max_total_bytes = 1024 * 1024,
                 .max_entries = 64,
                 .max_write_queue_bytes = 1024 * 1024,

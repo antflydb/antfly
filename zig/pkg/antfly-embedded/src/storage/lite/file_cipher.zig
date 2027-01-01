@@ -56,6 +56,7 @@ pub const FileCipher = struct {
     file_id: [16]u8,
     key: record.DataKey,
     suite: Suite = .aes256_gcm,
+    wrapping: record.KeyProvider.Wrapping = .direct,
     pub const salt_len = 24;
     const tag_len = Aes.tag_length;
     pub const overhead = salt_len + tag_len;
@@ -80,9 +81,14 @@ pub const FileCipher = struct {
         return .{ .scope = suite.keyScope(), .key = id, .revision = 1 };
     }
 
-    pub fn wrap(self: *const FileCipher, allocator: std.mem.Allocator, io: std.Io, provider: record.KeyProvider) ![]u8 {
+    pub fn wrapTracked(self: *const FileCipher, allocator: std.mem.Allocator, io: std.Io, provider: record.KeyProvider) !record.SealedEnvelope {
         const id = std.fmt.bytesToHex(self.file_id, .lower);
-        return (Envelope{ .provider = provider, .identity = identity(self.suite, &id) }).wrap(allocator, io, &self.key);
+        return (Envelope{ .provider = provider, .identity = identity(self.suite, &id) }).wrapTracked(allocator, io, &self.key);
+    }
+
+    pub fn wrap(self: *const FileCipher, allocator: std.mem.Allocator, io: std.Io, provider: record.KeyProvider) ![]u8 {
+        if (!@import("builtin").is_test) @compileError("retain the issued Lite generation with wrapTracked");
+        return (try self.wrapTracked(allocator, io, provider)).encoded;
     }
 
     pub fn envelopeSuite(file_id: [16]u8, envelope: []const u8) !Suite {
@@ -94,6 +100,7 @@ pub const FileCipher = struct {
     }
 
     pub fn unlock(_: std.mem.Allocator, provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8) !FileCipher {
+        if (!@import("builtin").is_test) @compileError("open a Lite file with unlockWithDependency and retain the receipt");
         var dependency: record.KeyDependency = undefined;
         return unlockWithDependency(provider, file_id, envelope, &dependency);
     }
@@ -102,7 +109,7 @@ pub const FileCipher = struct {
     pub fn unlockWithDependency(provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8, dependency: *record.KeyDependency) !FileCipher {
         const suite = try envelopeSuite(file_id, envelope);
         const id = std.fmt.bytesToHex(file_id, .lower);
-        var file: FileCipher = .{ .file_id = file_id, .key = undefined, .suite = suite };
+        var file: FileCipher = .{ .file_id = file_id, .key = undefined, .suite = suite, .wrapping = provider.wrapping };
         dependency.* = try (Envelope{ .provider = provider, .identity = identity(suite, &id) }).unlock(envelope, &file.key);
         return file;
     }

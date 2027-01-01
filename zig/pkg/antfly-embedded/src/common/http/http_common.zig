@@ -29,7 +29,13 @@ pub const metadata_mutation_not_admitted_value = "true";
 /// does not prove whether a request was delivered or permit a write replay.
 pub fn canonicalTransportError(err: anyerror) anyerror {
     return switch (err) {
-        error.SocketUnconnected => error.ConnectionResetByPeer,
+        error.SocketUnconnected,
+        error.ConnectionReset,
+        error.ConnectionAborted,
+        error.BrokenPipe,
+        error.ConnectionClosed,
+        error.NotConnected,
+        => error.ConnectionResetByPeer,
         error.UnexpectedEof => error.UpstreamResponseTruncated,
         else => err,
     };
@@ -61,10 +67,15 @@ pub const RequestCancellation = struct {
         self.cancelled.store(true, .release);
     }
 
+    /// The owning caller also checks tokens with only a fallible checkpoint.
     pub fn isCancelled(self: *const RequestCancellation) bool {
+        return self.localCancellationRequested() or self.borrowed_token.isCancelled();
+    }
+
+    fn localCancellationRequested(self: *const RequestCancellation) bool {
         return self.cancelled.load(.acquire) or
             (self.borrowed != null and self.borrowed.?.load(.acquire)) or
-            self.isBorrowedCallbackCancelled() or self.borrowed_token.isCancelled();
+            self.isBorrowedCallbackCancelled();
     }
 
     fn isBorrowedCallbackCancelled(self: *const RequestCancellation) bool {
@@ -85,15 +96,16 @@ pub const RequestCancellation = struct {
             .is_cancelled_fn = struct {
                 fn call(raw: *const anyopaque) bool {
                     const cancellation: *const RequestCancellation = @ptrCast(@alignCast(raw));
-                    return cancellation.isCancelled();
+                    // Network tasks and watchdogs may poll this callback.
+                    // Never fall back to the owning task's checkpoint here.
+                    return cancellation.localCancellationRequested() or
+                        (cancellation.borrowed_token.is_cancelled_fn != null and cancellation.borrowed_token.isCancelled());
                 }
             }.call,
             .check_fn = struct {
                 fn call(raw: *const anyopaque) !void {
                     const cancellation: *const RequestCancellation = @ptrCast(@alignCast(raw));
-                    if (cancellation.cancelled.load(.acquire) or
-                        (cancellation.borrowed != null and cancellation.borrowed.?.load(.acquire)) or
-                        cancellation.isBorrowedCallbackCancelled()) return error.Canceled;
+                    if (cancellation.localCancellationRequested()) return error.Canceled;
                     try cancellation.borrowed_token.check();
                 }
             }.call,
@@ -394,30 +406,36 @@ test "disconnected executor errors preserve uncertain mutation delivery without 
         fn flush(_: *anyopaque) anyerror!void {}
     };
     const writer: StreamWriter = .{ .ptr = &disconnected, .vtable = &.{ .start = Sink.start, .write_all = Sink.write, .flush = Sink.flush } };
-    tracker.markNotSent();
-    try std.testing.expectError(error.ConnectionResetByPeer, executor.execute(std.testing.allocator, request));
-    try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
-    try std.testing.expectEqual(@as(usize, 1), disconnected.calls);
-    tracker.markNotSent();
-    try std.testing.expectError(error.ConnectionResetByPeer, executor.executeStream(std.testing.allocator, request, writer));
-    try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
-    try std.testing.expectEqual(@as(usize, 2), disconnected.calls);
     const streaming: StreamingRequestExecutor = .{ .ptr = &disconnected, .vtable = &.{ .execute = Disconnected.stream } };
-    tracker.markNotSent();
-    try std.testing.expectError(error.ConnectionResetByPeer, streaming.execute(std.testing.allocator, request, writer));
-    try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
-    try std.testing.expectEqual(@as(usize, 3), disconnected.calls);
-    disconnected.failure = error.UnexpectedEof;
-    tracker.markNotSent();
-    try std.testing.expectError(error.UpstreamResponseTruncated, executor.execute(std.testing.allocator, request));
-    try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
-    try std.testing.expectEqual(@as(usize, 4), disconnected.calls);
-    tracker.markNotSent();
-    try std.testing.expectError(error.UpstreamResponseTruncated, executor.executeStream(std.testing.allocator, request, writer));
-    try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
-    try std.testing.expectEqual(@as(usize, 5), disconnected.calls);
-    try std.testing.expectEqual(error.OutOfMemory, canonicalTransportError(error.OutOfMemory));
-    try std.testing.expectEqual(error.UpstreamResponseTruncated, canonicalTransportError(error.UnexpectedEof));
+    const abi = @import("antfly_runtime_abi").error_abi;
+    for ([_]anyerror{
+        error.SocketUnconnected,
+        error.ConnectionReset,
+        error.ConnectionResetByPeer,
+        error.ConnectionAborted,
+        error.BrokenPipe,
+        error.ConnectionClosed,
+        error.NotConnected,
+        error.UnexpectedEof,
+    }) |failure| {
+        disconnected = .{ .failure = failure };
+        const expected: anyerror = if (failure == error.UnexpectedEof) error.UpstreamResponseTruncated else error.ConnectionResetByPeer;
+        try std.testing.expectEqual(expected, abi.errorFromStatus(abi.statusFromError(canonicalTransportError(failure))));
+        tracker.markNotSent();
+        try std.testing.expectError(expected, executor.execute(std.testing.allocator, request));
+        try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
+        try std.testing.expectEqual(@as(usize, 1), disconnected.calls);
+        tracker.markNotSent();
+        try std.testing.expectError(expected, executor.executeStream(std.testing.allocator, request, writer));
+        try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
+        try std.testing.expectEqual(@as(usize, 2), disconnected.calls);
+        tracker.markNotSent();
+        try std.testing.expectError(expected, streaming.execute(std.testing.allocator, request, writer));
+        try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
+        try std.testing.expectEqual(@as(usize, 3), disconnected.calls);
+    }
+    for ([_]anyerror{ error.OutOfMemory, error.ConnectionRefused, error.Canceled, error.DeadlineExceeded, error.ReadFailed, error.WriteFailed }) |failure|
+        try std.testing.expectEqual(failure, canonicalTransportError(failure));
 }
 
 test "http common types compile" {

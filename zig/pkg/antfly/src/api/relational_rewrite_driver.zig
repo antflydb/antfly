@@ -17,6 +17,7 @@
 //! Source receipts, target progress and final cuts are durable independently
 //! of this scheduling cursor. Every step performs bounded owner work.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const stages = @import("../metadata/restore_staging.zig");
 const owners = @import("restore_owner_contract.zig");
 const jobs = @import("restore_jobs.zig");
@@ -36,7 +37,7 @@ fn readSource(host: anytype, comptime T: type, alloc: std.mem.Allocator, table: 
             std.log.info("rewrite source RPC operation={s} group={d} elapsed_ms={d}", .{ @tagName(request.operation), request.scope.fence.owner_group_id, elapsed / std.time.ns_per_ms });
     }
     const encoded = try host.executeRewriteSource(alloc, table, request, context);
-    return std.json.parseFromSliceLeaky(T, alloc, encoded, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(T, alloc, encoded, .{ .allocate = .alloc_always });
 }
 
 /// The caller owns an arena for this slice; descriptor/string lifetimes never
@@ -462,7 +463,7 @@ fn testOwnerWaves(concurrent: bool) !void {
     }
     const initial = try std.json.Stringify.valueAlloc(fixture.alloc, stages.Job{ .plan = .{ .id = try stages.idForAttempt(1, 1), .cohort_digest = @splat(3), .targets = &targets }, .plan_digest = @splat(4) }, .{});
     defer fixture.alloc.free(initial);
-    var job = try std.json.parseFromSlice(stages.Job, fixture.alloc, initial, .{ .allocate = .alloc_always });
+    var job = try record_reader.parseFromSlice(stages.Job, fixture.alloc, initial, .{ .allocate = .alloc_always });
     defer job.deinit();
     var worker = std.mem.zeroes(jobs.JobState);
     worker.job_id = 1;

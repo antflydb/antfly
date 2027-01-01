@@ -19,6 +19,7 @@
 //! format, checkpoint publication, ownership retirement, and physical page reuse.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const write_stage_profile = @import("../write_stage_profile.zig");
 const builtin = @import("builtin");
 const Crc32 = @import("antfly_hash").Crc32;
@@ -5702,7 +5703,36 @@ pub const SnapshotKeyOptions = struct {
 pub const GenerationKey = struct {
     cipher: redo_log.FileCipher,
     envelope: []u8,
-    page_size: u32 = default_page_size,
+    page_size: u32,
+    // Owned through publication, or moved once into a materialized file.
+    registration: ?FileKeyDependency.Registration,
+
+    pub fn wrap(allocator: Allocator, io: std.Io, key: *const FileKey, provider: FileKeyProvider, page_size: u32) !GenerationKey {
+        const issued = try key.wrapTracked(allocator, io, provider);
+        errdefer allocator.free(issued.encoded);
+        const registration = try issued.dependency.register(allocator);
+        var result: GenerationKey = .{ .cipher = key.*, .envelope = issued.encoded, .registration = registration, .page_size = page_size };
+        result.cipher.wrapping = provider.wrapping;
+        return result;
+    }
+
+    fn copyAuthenticated(allocator: Allocator, key: *const FileKey, encoded: []const u8, dependency: FileKeyDependency, page_size: u32) !GenerationKey {
+        const envelope = try allocator.dupe(u8, encoded);
+        errdefer allocator.free(envelope);
+        const registration = try dependency.register(allocator);
+        return .{ .cipher = key.*, .envelope = envelope, .registration = registration, .page_size = page_size };
+    }
+
+    fn keyDependency(self: *const GenerationKey) !FileKeyDependency {
+        return (self.registration orelse return error.InvalidNativeKeyEnvelope).value;
+    }
+
+    fn takeRegistration(self: *GenerationKey) !FileKeyDependency.Registration {
+        const registration = self.registration orelse return error.InvalidNativeKeyEnvelope;
+        if (!registration.value.eql(try FileKeyDependency.fromAuthenticated(self.envelope, self.cipher.wrapping))) return error.SourceFileChanged;
+        self.registration = null;
+        return registration;
+    }
 
     fn writeHeader(self: *const GenerationKey, io: std.Io, file: std.Io.File, header: Header) !void {
         var encoded: [header_size]u8 = undefined;
@@ -5711,6 +5741,7 @@ pub const GenerationKey = struct {
     }
 
     pub fn deinit(self: *GenerationKey, allocator: Allocator) void {
+        if (self.registration) |*held| held.deinit();
         self.cipher.deinit();
         allocator.free(self.envelope);
         self.* = undefined;
@@ -7420,6 +7451,9 @@ pub const NativeFile = struct {
     page_payload_overflow: std.atomic.Value(bool) = .init(false),
     // Owned by this handle. Its address stays stable when NativeFile moves.
     page_cipher: ?*redo_log.FileCipher = null,
+    // A mounted generation owns the authenticated provider reference.
+    // Borrowed page writers never take ownership of another file's receipt.
+    key_registration: ?FileKeyDependency.Registration = null,
 
     allocator: Allocator,
     /// The default constructors own this Threaded runtime. Borrowed-I/O
@@ -8011,11 +8045,33 @@ pub const NativeFile = struct {
         return raw[ProtectedHeader.envelope_at..end];
     }
 
+    pub fn keyDependency(self: *const NativeFile) !?FileKeyDependency {
+        if (self.key_registration) |held| return held.value;
+        if (self.page_cipher != null) return error.InvalidNativeKeyEnvelope;
+        return null;
+    }
+
     pub fn captureGenerationKey(self: *NativeFile, allocator: Allocator) !?GenerationKey {
         const key = self.page_cipher orelse return null;
         var raw: [header_size]u8 = undefined;
-        const envelope = try allocator.dupe(u8, try self.readMountedEnvelope(key, &raw));
-        return .{ .cipher = key.*, .envelope = envelope, .page_size = self.header.page_size };
+        const encoded = try self.readMountedEnvelope(key, &raw);
+        const receipt = (try self.keyDependency()) orelse return error.InvalidNativeKeyEnvelope;
+        if (!receipt.eql(try FileKeyDependency.fromAuthenticated(encoded, key.wrapping))) return error.SourceFileChanged;
+        return try GenerationKey.copyAuthenticated(allocator, key, encoded, receipt, self.header.page_size);
+    }
+
+    // Private page writers borrow the cipher and never close a generation.
+    // Compare their final authenticated header with the receipt held by the
+    // publishing owner, including the inner provider ID for scoped rewraps.
+    fn verifySnapshotDependency(self: *NativeFile, expected: ?FileKeyDependency) !void {
+        const key = self.page_cipher orelse {
+            if (expected != null) return error.InvalidNativeKeyEnvelope;
+            return;
+        };
+        const receipt = expected orelse return error.InvalidNativeKeyEnvelope;
+        var raw: [header_size]u8 = undefined;
+        const encoded = try self.readMountedEnvelope(key, &raw);
+        if (!receipt.eql(try FileKeyDependency.fromAuthenticated(encoded, key.wrapping))) return error.SourceFileChanged;
     }
 
     fn writeDiskHeaderTo(self: *NativeFile, destination: std.Io.File, next: Header) !void {
@@ -8032,7 +8088,7 @@ pub const NativeFile = struct {
     pub fn requireSameFileKey(self: *const NativeFile, other: *const NativeFile) !void {
         if (self.page_cipher) |source| {
             const target = other.page_cipher orelse return error.LiteFileKeyMismatch;
-            if (!std.mem.eql(u8, &source.file_id, &target.file_id) or
+            if (source.wrapping != target.wrapping or !std.mem.eql(u8, &source.file_id, &target.file_id) or
                 !std.crypto.timing_safe.eql(@TypeOf(source.key), source.key, target.key)) return error.LiteFileKeyMismatch;
         } else if (other.page_cipher != null) return error.LiteFileKeyMismatch;
     }
@@ -8135,13 +8191,17 @@ pub const NativeFile = struct {
         try readHeaderExactAt(file, io, &header_bytes);
         const cipher = if (mounted_key != null or opts.file_key_provider != null) try allocator.create(redo_log.FileCipher) else null;
         errdefer if (cipher) |key| allocator.destroy(key);
+        var registration: ?FileKeyDependency.Registration = null;
+        errdefer if (registration) |*held| held.deinit();
         var header = if (mounted_key) |key| inherited: {
             const authenticated = try ProtectedHeader.decodeWithKey(&header_bytes, key);
+            registration = try ProtectedHeader.registerAuthenticated(allocator, &header_bytes, key);
             cipher.?.* = key.*;
             break :inherited authenticated;
         } else if (opts.file_key_provider) |provider| protected: {
             var opened = try ProtectedHeader.unlock(allocator, provider, &header_bytes);
             defer opened.cipher.deinit();
+            registration = try opened.dependency.register(allocator);
             cipher.?.* = opened.cipher;
             break :protected opened.header;
         } else try decodeHeader(&header_bytes);
@@ -8167,6 +8227,7 @@ pub const NativeFile = struct {
         var result = NativeFile{
             .allocator = allocator,
             .page_cipher = cipher,
+            .key_registration = registration,
             .io_impl = owned_io_impl,
             .borrowed_io = borrowed_io,
             .path = owned_path,
@@ -10374,6 +10435,14 @@ pub const NativeFile = struct {
         return requested or (self.header.protected_redo and (self.externally_locked or self.pipelined_seal));
     }
 
+    /// Maintenance may request a deferred commit, but a full WAL can force
+    /// a physical publication. Only an actual deferral leaves the prior
+    /// durable header parked for sync(). Keep no-sync handles barrier-free.
+    fn commitPhysicalMaintenance(self: *NativeFile, requested: bool) !bool {
+        try self.commitTransactionWithDurability(requested, null);
+        return requested or (!self.no_sync and self.durable_header == null);
+    }
+
     fn checkpointRedoLogWithDurabilityImpl(self: *NativeFile, durable: bool) anyerror!void {
         // installCommitForFold can already have written the mixed commit's
         // external pages. Keep their IDs private until all roots are staged.
@@ -10404,17 +10473,10 @@ pub const NativeFile = struct {
         };
         const redo: *RedoCommitState = &self.redo.?;
         const io = self.runtimeIo();
-        const has_logical_work = for (0..3) |root_idx| {
-            if (redo.shared.count(io, @intCast(root_idx)) != 0) break true;
-        } else false;
-        // Page-shaped writes (external value chains) never accumulate
-        // without an accompanying logical mutation that points at them in
-        // the same commit (`appendLogicalMutation`'s own doc comment) --
-        // so `has_logical_work == false` implies there is no pending page
-        // work either. Nothing to fold, but an oversized log reservation
-        // (the storage budget dropped below it) can still be reclaimed:
-        // everything logged is already in the tree.
-        if (!has_logical_work) {
+        // Pins can keep an entire folded keyspace alive. In that case the
+        // real tree already has every logical write. Segment rotation and
+        // reservation shrink still have their own durability requirements.
+        if (!redoOverlayHasUnfoldedWork(redo, io)) {
             if (durable and self.header.segmented_redo and redo.writer.tail != 0) {
                 try self.rotateFoldedRedoSegment();
                 return;
@@ -10672,7 +10734,7 @@ pub const NativeFile = struct {
                     .external_value_root_page = h.external_value_root_page,
                     .external_value_len = h.external_value_len,
                 });
-                std.mem.sort(DocumentMutation, docs.items, {}, struct {
+                stable_sort.sort(DocumentMutation, docs.items, {}, struct {
                     fn less(_: void, a: DocumentMutation, b: DocumentMutation) bool {
                         return std.mem.order(u8, a.key, b.key) == .lt;
                     }
@@ -10692,7 +10754,7 @@ pub const NativeFile = struct {
                     .external_value_root_page = h.external_value_root_page,
                     .external_value_len = h.external_value_len,
                 });
-                std.mem.sort(CatalogMutation, batch.items, {}, struct {
+                stable_sort.sort(CatalogMutation, batch.items, {}, struct {
                     fn less(_: void, a: CatalogMutation, b: CatalogMutation) bool {
                         return std.mem.order(u8, a.key, b.key) == .lt;
                     }
@@ -10836,9 +10898,9 @@ pub const NativeFile = struct {
         self.rotate_redo_on_checkpoint = durable and self.header.segmented_redo and
             !(builtin.is_test and self.test_skip_redo_log_zero);
         defer self.rotate_redo_on_checkpoint = false;
-        try self.commitTransactionWithDurability(durable, null);
+        const published = try self.commitPhysicalMaintenance(durable);
 
-        // Everything above is durable now (if `durable`); only space reclamation is
+        // Everything above is durable now (if `published`); only space reclamation is
         // left. `redo.writer` was never touched by the commit just above
         // (every diversion point was disabled), so its `tail` still names
         // exactly the log bytes every diverted commit before this call
@@ -10919,13 +10981,15 @@ pub const NativeFile = struct {
         // are, still valid, until a later, genuinely durable fold (byte
         // pressure, the explicit API, or this same idle path once pressure
         // makes it durable) retries this and actually reclaims them.
-        if (!durable) {
+        if (!published) {
             redo.writer = redo_log.Writer.initAt(self.file, io, self.header.redoOffset(), self.header.redo_log_capacity, old_tail, new_checkpoint_sequence);
             redo.fold_start_offset = old_tail;
             return;
         }
+        // Both layouts just published a physical slot. Advance the writer
+        // and mapped proof before any fallible segment rotation or erasure.
+        redo.durable_sequence = @max(redo.durable_sequence, new_checkpoint_sequence);
         if (self.header.segmented_redo) {
-            redo.durable_sequence = @max(redo.durable_sequence, new_checkpoint_sequence);
             const selected = self.header.redoOffset();
             const rotated = selected != previous_offset;
             const tail = if (rotated) 0 else old_tail;
@@ -11121,7 +11185,7 @@ pub const NativeFile = struct {
         var next_header = self.header;
         next_header.redo_log_capacity = target_capacity;
         try self.writeDiskHeaderTo(self.file, next_header);
-        if (!self.skip_barriers) try self.file.sync(io);
+        if (!self.syncsSkipped()) try self.file.sync(io);
         self.header.redo_log_capacity = target_capacity;
         self.last_synced_header = self.header;
 
@@ -11718,10 +11782,17 @@ pub const NativeFile = struct {
         if (opts.generation_key) |captured| {
             try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, captured.envelope);
         } else if (opts.file_key_provider) |provider| {
-            const envelope = try cipher.?.wrap(allocator, io, provider);
-            defer allocator.free(envelope);
-            try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, envelope);
+            cipher.?.wrapping = provider.wrapping;
+            const issued = try cipher.?.wrapTracked(allocator, io, provider);
+            defer allocator.free(issued.encoded);
+            try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, issued.encoded);
         } else encodeHeader(&encoded, initialized_header);
+        // Reserve the receipt before creating or replacing the destination.
+        var registration = if (cipher) |key| try ProtectedHeader.registerAuthenticated(allocator, &encoded, key) else null;
+        errdefer if (registration) |*held| held.deinit();
+        if (opts.generation_key) |captured| {
+            if (!(try captured.keyDependency()).eql(registration.?.value)) return error.SourceFileChanged;
+        }
 
         const replace_existing = exists;
         const replacement_path = if (replace_existing)
@@ -11819,6 +11890,7 @@ pub const NativeFile = struct {
 
         var result = NativeFile{
             .page_cipher = cipher,
+            .key_registration = registration,
             .allocator = allocator,
             .io_impl = owned_io_impl,
             .borrowed_io = borrowed_io,
@@ -12044,6 +12116,7 @@ pub const NativeFile = struct {
             self.inode_lock_ref.store(null, .release);
         }
         if (self.shared_reader) |shared| shared.release(io) else self.file.close(io);
+        if (self.key_registration) |*held| held.deinit();
         if (self.page_cipher) |cipher| {
             cipher.deinit();
             self.allocator.destroy(cipher);
@@ -12288,11 +12361,7 @@ pub const NativeFile = struct {
 
     /// Whether the shared overlay still holds content the tree lacks.
     fn redoOverlayHasUnfoldedWork(redo: *RedoCommitState, io: std.Io) bool {
-        if (!redo.shared.pagesEmpty(io)) return true;
-        for (0..3) |root_idx| {
-            if (redo.shared.count(io, @intCast(root_idx)) != 0) return true;
-        }
-        return false;
+        return redo.shared.foldWork(io, redo.checkpoint_sequence).pending();
     }
 
     /// Whether anything durable has happened since the fold at
@@ -12419,7 +12488,7 @@ pub const NativeFile = struct {
             self.test_fail_redo_log_erase = null;
             return err;
         };
-        if (!self.skip_barriers) try self.file.sync(io);
+        if (!self.syncsSkipped()) try self.file.sync(io);
     }
 
     /// A cut anywhere since this process last looked may have removed
@@ -14014,7 +14083,10 @@ pub const NativeFile = struct {
         if (self.reader_coordinator) |coordinator| {
             self.reader_fence = try coordinator.registerEpoch(self.file, try self.regionForInode(), self.dataIdentity() orelse return error.InvalidTransactionState, sequence, owner.headerFingerprint(), false);
         }
-        errdefer if (self.reader_fence) |fence| self.reader_coordinator.?.unregister(fence);
+        errdefer if (self.reader_fence) |fence| {
+            self.reader_coordinator.?.unregister(fence);
+            self.reader_fence = null;
+        };
         // Only a fence that actually got a live region slot (`Fence
         // .hasEpoch()`, private to reader_coordinator.zig -- inlined here
         // as the `slot` check) is covered by that separate mechanism
@@ -14050,6 +14122,10 @@ pub const NativeFile = struct {
         const fence = try coordinator.registerEpoch(self.file, try self.regionForInode(), self.dataIdentity() orelse return error.InvalidTransactionState, sequence, owner.headerFingerprint(), false);
         if (self.reader_fence) |stale| coordinator.unregister(stale);
         self.reader_fence = fence;
+    }
+
+    pub fn advanceReaderFence(self: *NativeFile, sequence: u64) void {
+        if (self.reader_fence) |fence| self.reader_coordinator.?.advanceGeneration(fence, sequence);
     }
 
     pub fn releaseReaderFence(self: *NativeFile) void {
@@ -15247,7 +15323,7 @@ pub const NativeFile = struct {
     /// check.
     fn redoCheckpointWouldRetire(self: *NativeFile) bool {
         const redo = self.redo orelse return false;
-        return redo.shared.pendingRetirementVersions(self.runtimeIo()) != 0;
+        return redo.shared.foldWork(self.runtimeIo(), redo.checkpoint_sequence).retirement;
     }
 
     fn advanceAllocatorCheckpoint(self: *NativeFile, pages: *PageAllocator, budget: usize) !void {
@@ -15400,10 +15476,7 @@ pub const NativeFile = struct {
             // `reclaimPagesImpl` pass can independently inflate
             // `commit_sequence` past unfolded content and reproduce this
             // same loss on its own.
-            const has_unfolded_logical_work = for (0..3) |root_idx| {
-                if (redo.shared.count(io, @intCast(root_idx)) != 0) break true;
-            } else false;
-            if (!redo.shared.pagesEmpty(io) or has_unfolded_logical_work) {
+            if (redoOverlayHasUnfoldedWork(redo, io)) {
                 // Folding is worth its own real, physical (and, outside
                 // `no_sync`, syncing) commit only when capacity pressure
                 // is the reason this function is running at all -- the
@@ -15472,10 +15545,7 @@ pub const NativeFile = struct {
                 // still staged and unfolded: this body's own commit
                 // below would otherwise consume a `commit_sequence` past
                 // content the real tree does not have yet.
-                const still_unfolded = !redo.shared.pagesEmpty(io) or for (0..3) |root_idx| {
-                    if (redo.shared.count(io, @intCast(root_idx)) != 0) break true;
-                } else false;
-                if (still_unfolded) return 0;
+                if (redoOverlayHasUnfoldedWork(redo, io)) return 0;
             }
         }
         const previous_cancel = self.allocator_cancel_token;
@@ -15542,16 +15612,16 @@ pub const NativeFile = struct {
         // own, as a fold's does. Left at the old boundary, the next logged
         // record (two past it on a reset log) reads as a continuity gap on
         // the next cold open. `beginTransaction` can catch up a peer's
-        // records after that check, so confirm it again here. A non-durable
-        // reclaim defers its slot write, so it keeps the boundary a reopen
-        // would read; replay tolerates the gap it leaves (`unlogged_through`).
-        if (self.redo) |*redo| if (durable) {
+        // records after that check, so confirm it again here for both paths.
+        // Deferred reclamation records its fold only at the physical barrier
+        // in `sync`. Until then the old slot is still the recoverable one.
+        if (self.redo) |*redo| {
             if (redoOverlayHasUnfoldedWork(redo, self.runtimeIo())) {
                 self.abortTransaction();
                 return 0;
             }
-            next.redo_folded_through = next.commit_sequence;
-        };
+            if (durable) next.redo_folded_through = next.commit_sequence;
+        }
         next.free_map_root_page = try pages.allocate();
         try self.persistAllocator(&pages, &next);
         // Never the group-commit path: this reclaim commit holds whatever
@@ -15564,7 +15634,7 @@ pub const NativeFile = struct {
         if (cancel) |token| try token.check();
         // No cancellation checks after checkpoint publication begins: preserve
         // the usual uncertain-outcome fencing across the durability boundary.
-        try self.commitTransactionWithDurability(durable, null);
+        const published = try self.commitPhysicalMaintenance(durable);
         // §9 (redo + reclamation): `redo.checkpointing = true` above sent
         // this commit through the same real, physical-slot-write branch
         // of `publishCheckpoint` that `checkpointRedoLog`'s own build
@@ -15581,7 +15651,7 @@ pub const NativeFile = struct {
         // commit that is otherwise perfectly fine.
         if (self.redo) |*redo| {
             const new_sequence = self.activeCheckpoint().commit_sequence;
-            if (durable) {
+            if (published) {
                 redo.checkpoint_sequence = new_sequence;
                 redo.fold_start_offset = redo.writer.tail;
             } else if (redo.unsynced_from == null and !self.no_sync) {
@@ -15596,6 +15666,7 @@ pub const NativeFile = struct {
             // it follows the commit regardless.
             redo.durable_sequence = new_sequence;
             redo.writer.last_sequence = new_sequence;
+            if (published and !self.no_sync) self.publishRedoLogState();
         }
         return count;
     }
@@ -17493,7 +17564,7 @@ pub const NativeFile = struct {
             }
             page_id = entry.previous_page;
         }
-        std.mem.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
+        stable_sort.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
         return try refs.toOwnedSlice(allocator);
     }
 
@@ -17529,7 +17600,7 @@ pub const NativeFile = struct {
             }
             page_id = entry.previous_page;
         }
-        std.mem.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
+        stable_sort.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
         return try refs.toOwnedSlice(allocator);
     }
 
@@ -17877,11 +17948,7 @@ pub const NativeFile = struct {
         const keys = try allocator.alloc([]const u8, heads.count());
         var it = heads.keyIterator();
         for (keys) |*key| key.* = it.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys);
         return keys;
     }
 
@@ -18198,7 +18265,7 @@ pub const NativeFile = struct {
             if (bulk_build_initial_index) {
                 // Sorted input has already streamed through the builder. Unsorted
                 // input keeps the ordinal-aware sort and latest-write-wins fallback.
-                std.mem.sort(PendingDocumentIndexEntry, initial_index_entries.items, {}, PendingDocumentIndexEntry.lessThan);
+                stable_sort.sort(PendingDocumentIndexEntry, initial_index_entries.items, {}, PendingDocumentIndexEntry.lessThan);
                 var index: usize = 0;
                 while (index < initial_index_entries.items.len) {
                     var end = index + 1;
@@ -19259,7 +19326,7 @@ pub const NativeFile = struct {
         } else return null;
         const positions = try temporary.alloc(usize, references.len);
         for (positions, 0..) |*position, i| position.* = i;
-        std.mem.sort(usize, positions, references, struct {
+        stable_sort.sort(usize, positions, references, struct {
             fn less(refs: []const u64, lhs: usize, rhs: usize) bool {
                 return if (refs[lhs] == refs[rhs]) lhs < rhs else recordReferenceLessThan(refs[lhs], refs[rhs]);
             }
@@ -19503,7 +19570,7 @@ pub const NativeFile = struct {
             live += 1;
         }
         docs.items.len = live;
-        std.mem.sort(OwnedDocument, docs.items, {}, struct {
+        stable_sort.sort(OwnedDocument, docs.items, {}, struct {
             fn lessThan(_: void, a: OwnedDocument, b: OwnedDocument) bool {
                 return std.mem.lessThan(u8, a.key, b.key);
             }
@@ -19944,7 +20011,8 @@ pub const NativeFile = struct {
         defer pages.deinit();
         var builder = ExtentAppender{ .file = &writer, .pages = &pages, .tail = undefined, .batch = .{ .file = &writer } };
         defer builder.deinit();
-        const chain_root = next_page.*;
+        const chain_root = if (tree) 0 else try pages.allocate();
+        var chain_page = chain_root;
         var buffer: [65536]u8 = undefined;
         const chunk_size = writer.maxValuePagePayloadBytes();
         var buffered: usize = 0;
@@ -19961,11 +20029,14 @@ pub const NativeFile = struct {
                     if (tree) {
                         try builder.pushValue(buffer[value_page_header_size..][0..buffered]);
                     } else {
-                        const page = try pages.allocate();
-                        const next = if (written + buffered < len) page + 1 else 0;
-                        try pages.noteValue(page, len - written);
+                        // As in writeValuePagesAllocated, reserve the successor
+                        // before retaining its incoming edge. During indexed
+                        // vacuum catch-up, reserveTail requires a zero count.
+                        const next = if (written + buffered < len) try pages.allocate() else 0;
+                        try pages.noteValue(chain_page, len - written);
                         if (next != 0) try pages.retainValue(next);
-                        try builder.batch.appendValue(page, next, buffer[value_page_header_size..][0..buffered]);
+                        try builder.batch.appendValue(chain_page, next, buffer[value_page_header_size..][0..buffered]);
+                        chain_page = next;
                     }
                     written += buffered;
                     buffered = 0;
@@ -20307,11 +20378,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var iter = map.keyIterator();
             for (keys) |*key| key.* = iter.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var reader = RecordPageReader{};
             defer reader.deinit(self.allocator);
             var position: usize = 0;
@@ -20715,9 +20782,16 @@ pub const NativeFile = struct {
             key.deinit();
             self.allocator.destroy(key);
         };
+        var registration = if (rotated_key) |next|
+            try next.takeRegistration()
+        else if (try self.keyDependency()) |dependency|
+            try dependency.register(self.allocator)
+        else
+            null;
+        errdefer if (registration) |*held| held.deinit();
         const inode_entry = try inode_lock.openForFile(io, tmp_path, compact_file);
         compact_file_open = false;
-        const prepared: NativeFile = .{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = tmp_path, .file = compact_file, .page_cipher = cipher, .header = compact_header, .no_sync = self.no_sync, .skip_barriers = self.skip_barriers, .page_cache_policy = .metadata_only, .page_cache = .{ .resource_manager = self.page_cache.resource_manager }, .max_file_bytes = self.vacuum_workspace_limit, .inode_lock_ref = .init(inode_entry) };
+        const prepared: NativeFile = .{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = tmp_path, .file = compact_file, .page_cipher = cipher, .key_registration = registration, .header = compact_header, .no_sync = self.no_sync, .skip_barriers = self.skip_barriers, .page_cache_policy = .metadata_only, .page_cache = .{ .resource_manager = self.page_cache.resource_manager }, .max_file_bytes = self.vacuum_workspace_limit, .inode_lock_ref = .init(inode_entry) };
         // `prepared.redo` stays `null` here, deliberately, even when
         // `reserve_redo_log` reserved the page-id span and header fields
         // for one above: `prepared` is still under construction --
@@ -20766,6 +20840,7 @@ pub const NativeFile = struct {
             if (cancel) |token| try token.check();
             const len: usize = @intCast(@min(buffer.len, end - offset));
             try readExactAt(self.file, io, buffer[0..len], offset);
+            if (cancel) |token| try token.check();
             try output.writePositionalAll(io, buffer[0..len], offset);
             offset += len;
         }
@@ -20870,7 +20945,11 @@ pub const NativeFile = struct {
 
         if (!replace and !dest_exists and pathExists(io, dest_path)) return error.PathAlreadyExists;
 
-        if (replace) try self.authenticateSnapshotDestination(io, dest_path, keys.existing_file_provider);
+        if (cancel) |token| try token.check();
+        if (replace) {
+            try self.authenticateSnapshotDestination(io, dest_path, keys.existing_file_provider);
+            if (cancel) |token| try token.check();
+        }
 
         if (self.redo_frontier_uncertain or self.checkpoint_publication_uncertain) return error.OutcomeUnknown;
         if (!self.read_only and self.durable_header != null) try self.sync();
@@ -20887,7 +20966,9 @@ pub const NativeFile = struct {
                 .rekey, .encrypt => try redo_log.FileCipher.createWithSuite(io, suite),
             };
             defer cipher.deinit();
-            rotated = .{ .cipher = cipher, .envelope = try cipher.wrap(self.allocator, io, rotation.provider) };
+            if (cancel) |token| try token.check();
+            rotated = try GenerationKey.wrap(self.allocator, io, &cipher, rotation.provider, self.header.page_size);
+            if (cancel) |token| try token.check();
             if (rotation.mode != .rewrap) {
                 const sequence = if (self.redo) |*redo| redo.syncedSequence() else checkpoint.commit_sequence;
                 return self.copyMaterializedSnapshot(dest_path, replace, sequence, source_size, limit, cancel, &rotated.?);
@@ -20976,6 +21057,7 @@ pub const NativeFile = struct {
                         break :verified redo_log.copyEncryptedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, published.frontier, folded, slot_sequence, cipher, &output, cancellation) catch |err| return output.err orelse err;
                     } else redo_log.copyVerifiedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, folded, sequence, slot_sequence, &output, cancellation) catch |err| return output.err orelse err;
                     if (scan.last_sequence != sequence or scan.generation == null) break :raw_copy false;
+                    if (cancel) |token| try token.check();
                     output.interface.flush() catch |err| return output.err orelse err;
                     exported_frontier = .{ .generation = scan.generation.?, .segment = self.activeRedoSegment(), .sequence = sequence, .end_offset = scan.valid_bytes };
                 }
@@ -20983,7 +21065,10 @@ pub const NativeFile = struct {
             } else if (clone == null) {
                 try self.copySnapshotRange(out_file, buffer, copy_start, snapshot_size, cancel);
             }
-            var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .page_cipher = self.page_cipher, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
+            if (cancel) |token| try token.check();
+            const target_cipher = if (rotated_key) |next| &next.cipher else self.page_cipher;
+            const dependency = if (rotated_key) |next| try next.keyDependency() else try self.keyDependency();
+            var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .page_cipher = target_cipher, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
             defer destination.page_cache.deinit(self.allocator);
             // See `copyExternalValue`'s matching comment: `destination` never
             // closes, so its manifest tracking state (populated by the
@@ -21038,6 +21123,7 @@ pub const NativeFile = struct {
             if (exported_frontier) |cut| try destination.sealSnapshotRedo(cut);
             if (clone == null) try out_file.setLength(io, snapshot_size);
             if (cancel) |token| try token.check();
+            try destination.verifySnapshotDependency(dependency);
             try out_file.sync(io);
             break :raw_copy true;
         };
@@ -21087,8 +21173,11 @@ pub const NativeFile = struct {
             return err;
         };
         defer image.deinit();
+        if (cancel) |token| try token.check();
         try image.prepared.bindPrivateEpochNamespace(dest_path);
+        try image.prepared.verifySnapshotDependency(try image.prepared.keyDependency());
         try image.prepared.file.sync(io);
+        if (cancel) |token| try token.check();
         try publishSnapshotFile(io, image.prepared.path, dest_path, replace);
         try fs_paths.syncDirPortable(io, std.fs.path.dirname(dest_path) orelse ".");
         return .{
@@ -22494,11 +22583,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var it = namespace_directory.keyIterator();
             for (keys) |*key| key.* = it.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var counter = DocumentIndexBulkBuilder{ .owner = self, .file = undefined, .next_page_id = &compact_pages, .count_only = true };
             defer counter.deinit();
             var packed_used: usize = 0;
@@ -23177,7 +23262,7 @@ pub const NativeFile = struct {
             try batch.ensureTotalCapacity(self.allocator, map.count());
             var it = map.valueIterator();
             while (it.next()) |mutation| batch.appendAssumeCapacity(mutation.*);
-            std.mem.sort(CatalogMutation, batch.items, {}, struct {
+            stable_sort.sort(CatalogMutation, batch.items, {}, struct {
                 fn less(_: void, a: CatalogMutation, b: CatalogMutation) bool {
                     return std.mem.order(u8, a.key, b.key) == .lt;
                 }
@@ -23536,11 +23621,22 @@ pub const NativeFile = struct {
             validCheckpointSlot(on_disk) and
             verifyManifest(self.page_cipher, self.file, io, on_disk, self.header.page_size))
         {
+            // A successor can reuse a sequence after an unacknowledged
+            // slot write. Only our exact checkpoint proves our outcome.
+            if (!std.meta.eql(proposed, on_disk)) return error.OutcomeReconciliationRequired;
             // The write landed. Adopt it exactly as the successful tail of
             // `publishCheckpoint` would have.
             if (self.header.protected_redo) {
                 try self.syncRedoData();
                 if (self.redo) |*redo| redo.unsynced_from = null;
+            }
+            // A pending header can have in-memory roots in the inactive
+            // slot. Adopt its actual disk contents as publishCheckpoint does.
+            const inactive = 1 - slot_index;
+            if (validCheckpointSlot(slots[inactive])) {
+                self.header.checkpoints[inactive] = slots[inactive];
+            } else if (self.durable_header) |base| {
+                self.header.checkpoints[inactive] = base.checkpoints[inactive];
             }
             self.header.checkpoints[slot_index] = on_disk;
             self.header.active_checkpoint = slot_index;
@@ -23565,7 +23661,12 @@ pub const NativeFile = struct {
                 }
             }
             try self.publishPhysicalRedoVisibility(on_disk, true);
+            // On failure publishCheckpoint restores the pre-barrier base.
+            // Once the proposed slot and its visibility are both confirmed,
+            // a later barrier must never swap that stale base back in.
+            self.durable_header = null;
             self.last_synced_header = self.header;
+            self.publishCommittedSequenceToInode();
         }
         // Else: the previous checkpoint is still active in `self.header`
         // (the failed attempt never overwrote it in memory) and still
@@ -24145,44 +24246,6 @@ pub const NativeFile = struct {
         if (changed and self.rotate_redo_on_checkpoint) {
             try self.prepareRedoSegmentRotation(&next, previous);
         }
-        // perf/lwa-fold-boundary: the general case of the same stamp the
-        // certify-on-commit branch above already applies for itself --
-        // most commits never go through that branch at all, so this is
-        // where they get it instead. Harmless to reapply when that
-        // branch already ran (same value, `next.commit_sequence` is
-        // unchanged by this line too in that case).
-        //
-        // perf/lwa-read-audit: `!deferred_publication` added -- missing
-        // here (unlike the certify-on-commit branch above, which already
-        // requires it). `redo.checkpointing` means "this commit certifies
-        // no unfolded logical work remains" (`reclaimPagesImpl`'s own
-        // ledger-only commit, gated on exactly that), which makes the
-        // stamp semantically correct even then -- but a *deferred*
-        // publish (`durable=false`'s ride-along path, a few lines below)
-        // never reaches `publishCheckpoint`'s real slot-write tail at
-        // all: it only appends a redo-log record (`CompactCheckpoint`,
-        // which carries no `redo_folded_through` of its own by design)
-        // and stages `next` into `self.header` directly. Stamping here
-        // regardless left `self.header`'s in-memory active checkpoint
-        // slot permanently ahead of what the physical slot page (last
-        // written by the previous real fold) actually holds, with
-        // nothing short of the *next* real fold ever reconciling the
-        // two -- confirmed live: `captureFullReadSnapshot`'s fresh,
-        // by-path reopen recovered a `redo_folded_through` two behind
-        // the live `self.header`'s, with every other field of the same
-        // active slot byte-identical. Same shape as 6c82ab8a0e
-        // (`stageAllocatorCertificate` stamping a value never reaching
-        // the publish it was sealed against) -- a stamp applied somewhere
-        // that does not control (or, here, does not even reach) the
-        // actual serialized bytes. Skipping the stamp on the deferred
-        // path is always safe (`redo_folded_through` simply carries
-        // forward unchanged, same as any ordinary diverted commit),
-        // and keeps `self.header` from ever running ahead of the
-        // physical slot for this field: the next commit that actually
-        // reaches this same site with `deferred_publication == false`
-        // (or a real fold) applies it for real, serialized together
-        // with everything else in that commit's own slot write.
-        if (changed and !deferred_publication and (self.redo == null or self.redo.?.checkpointing)) next.redo_folded_through = next.commit_sequence;
         if (deferred_publication) {
             defer self.notifyPublication();
             // Keep the last durable checkpoint slots intact until an explicit
@@ -24366,6 +24429,10 @@ pub const NativeFile = struct {
             } else return;
         }
         if (changed) {
+            // Stamp only a real slot, including a deferred request that
+            // could not append even its minimum tracking record. A compact
+            // WAL checkpoint carries no fold boundary and returned above.
+            if (self.redo == null or self.redo.?.checkpointing) next.redo_folded_through = next.commit_sequence;
             recoveryDebugLog("durable commit commit_sequence={d} durable_header_was_set={}", .{ next.commit_sequence, self.durable_header != null });
             const manifest_prepared = if (self.manifest_commits_enabled) try self.tryBuildCommitManifest(&next) else false;
             // A redo-log file's own durability barrier runs inside
@@ -24977,9 +25044,7 @@ pub const NativeFile = struct {
                 // extra fold when `logical_pending` was already the only
                 // thing outstanding.
                 const log_full_io = self.runtimeIo();
-                const has_unfolded_logical_work = redo.logical_pending.items.len != 0 or for (0..3) |root_idx| {
-                    if (redo.shared.count(log_full_io, @intCast(root_idx)) != 0) break true;
-                } else false;
+                const has_unfolded_logical_work = redo.logical_pending.items.len != 0 or redoOverlayHasUnfoldedWork(redo, log_full_io);
                 if (has_unfolded_logical_work) {
                     // This commit diverted logical mutations, already
                     // staged in `redo.shared` (the same
@@ -25502,6 +25567,11 @@ pub const NativeFile = struct {
     pub fn sync(self: *NativeFile) !void {
         if (self.redo_frontier_uncertain) return error.OutcomeUnknown;
         if (self.transaction_header != null) return;
+        // A physical barrier may have synced the slot but failed to publish
+        // its reader watermark. In that case the WAL already looks sealed.
+        // Resolve the recorded slot before a sync or writer handoff can
+        // report success, even when there is no pending group to seal.
+        if (self.checkpoint_publication_uncertain) try self.reconcilePublicationUncertainty();
         // An index flush or closing handle may still hold its own pending
         // roots after a peer appended and sealed a newer group. Complete the
         // shared seal. Republishing this handle's older writer cursor here
@@ -25511,7 +25581,7 @@ pub const NativeFile = struct {
             self.settleSealed();
             return;
         }
-        if (!self.checkpoint_publication_uncertain and self.durable_header == null)
+        if (self.durable_header == null)
             if (self.last_synced_header) |synced| if (std.meta.eql(synced, self.header)) return;
         // Never the group-commit path: a caller reaching here (Store's
         // `syncIndexContents`/`sync`, a bare durability barrier) holds its
@@ -25533,8 +25603,21 @@ pub const NativeFile = struct {
                     const was_checkpointing = redo.checkpointing;
                     redo.checkpointing = true;
                     defer redo.checkpointing = was_checkpointing;
-                    checkpoint.redo_folded_through = @max(checkpoint.redo_folded_through, redo.checkpoint_sequence);
+                    // A deferred reclaim updates physical allocator pages.
+                    // Its roots cover the pending sequence only
+                    // if no peer work remains to fold. Publish the proof in
+                    // the slot before advancing either reader watermark.
+                    const reclaimed = redo.checkpoint_sequence < checkpoint.commit_sequence and
+                        !redoOverlayHasUnfoldedWork(redo, self.runtimeIo());
+                    checkpoint.redo_folded_through = if (reclaimed)
+                        checkpoint.commit_sequence
+                    else
+                        @max(checkpoint.redo_folded_through, redo.checkpoint_sequence);
                     try self.publishCheckpoint(checkpoint, false, null);
+                    if (reclaimed) {
+                        redo.checkpoint_sequence = checkpoint.commit_sequence;
+                        redo.fold_start_offset = redo.writer.tail;
+                    }
                     redo.durable_sequence = @max(redo.durable_sequence, checkpoint.commit_sequence);
                     if (redo.checkpoint_sequence == checkpoint.commit_sequence) self.publishRedoLogState();
                     return;
@@ -25662,6 +25745,7 @@ pub const NativeFile = struct {
         prepared.releaseRegionBinding();
 
         std.mem.swap(std.Io.File, &self.file, &prepared.file);
+        std.mem.swap(?FileKeyDependency.Registration, &self.key_registration, &prepared.key_registration);
         // `self.file` now holds the fd `prepared` had open on its own
         // (staging) path, which the rename above just moved into
         // `self.path`'s place -- the inode is unchanged by a rename, so
@@ -27165,8 +27249,7 @@ pub fn replacementGenerationKey(allocator: Allocator, io: std.Io, path: []const 
     var opened = try ProtectedHeader.unlock(allocator, provider orelse return error.LiteFileKeyRequired, &raw);
     defer opened.cipher.deinit();
     const end = try ProtectedHeader.payloadStart(&raw);
-    const envelope = try allocator.dupe(u8, raw[ProtectedHeader.envelope_at..end]);
-    return .{ .cipher = opened.cipher, .envelope = envelope, .page_size = opened.header.page_size };
+    return try GenerationKey.copyAuthenticated(allocator, &opened.cipher, raw[ProtectedHeader.envelope_at..end], opened.dependency, opened.header.page_size);
 }
 
 pub fn checkFile(allocator: Allocator, path: []const u8) !CheckReport {
@@ -27310,6 +27393,12 @@ const ProtectedHeader = struct {
         @memcpy(clear[0..geometry_len], plain[0..geometry_len]);
         clear[header_checksum_offset..].* = plain[geometry_len..][0..4].*;
         return decodeHeader(&clear);
+    }
+
+    fn registerAuthenticated(a: Allocator, raw: *const [header_size]u8, key: *const FileKey) !FileKeyDependency.Registration {
+        const envelope = raw[envelope_at..try payloadStart(raw)];
+        if (try FileKey.envelopeSuite(key.file_id, envelope) != key.suite) return error.InvalidNativeKeyEnvelope;
+        return (try FileKeyDependency.fromAuthenticated(envelope, key.wrapping)).register(a);
     }
 
     fn unlock(_: Allocator, provider: FileKeyProvider, raw: *const [header_size]u8) !Opened {
@@ -27574,7 +27663,7 @@ fn encodeManifestPayloadAlloc(allocator: Allocator, entries: []const ManifestEnt
             appended.appendAssumeCapacity(entry);
         }
     }
-    std.mem.sort(ManifestEntry, appended.items, {}, manifestEntryLessThan);
+    stable_sort.sort(ManifestEntry, appended.items, {}, manifestEntryLessThan);
 
     // Greedily merge adjacent (or gap-bridged) appended ids into the fewest
     // runs: this both minimizes payload size and is the only pass needed,
@@ -33356,6 +33445,46 @@ test "lite deferred durability preserves the durable roots until a shared barrie
     try std.testing.expect((try reopened.check()).valid);
 }
 
+test "lite indexed vacuum catchup reserves document chain pages before retaining them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(alloc, tmp, "catchup-document-chain.aflite");
+    defer alloc.free(path);
+    var file = try NativeFile.createWithIo(alloc, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+    defer file.close();
+    var image = try file.prepareVacuum(null);
+    defer image.deinit();
+    var capture = ChangeCapture{};
+    defer capture.deinit(alloc);
+    file.change_capture = &capture;
+    defer file.change_capture = null;
+
+    // Stay below the extent-tree threshold and force physical chain copies
+    // into the prepared image while its allocator ledger is active.
+    const chunk = image.prepared.maxValuePagePayloadBytes();
+    const value = try alloc.alloc(u8, 3 * chunk + 1);
+    defer alloc.free(value);
+    for (value, 0..) |*byte, i| byte.* = @truncate(i);
+    const cases = [_]struct { key: []const u8, len: usize }{
+        .{ .key = "single", .len = chunk },
+        .{ .key = "exact", .len = 2 * chunk },
+        .{ .key = "partial", .len = value.len },
+    };
+    for (cases) |item| try file.putDocument(item.key, value[0..item.len]);
+    try file.applyCapturedChanges(&image.prepared, &capture, &image.report, null);
+    // check() compares the ledger counts with the incoming edges in the
+    // on-disk graph, including the record's ownership of the chain root.
+    try std.testing.expect((try image.prepared.check()).valid);
+    try file.publishVacuum(&image);
+    for (cases) |item| {
+        const got = (try file.getDocumentAlloc(alloc, item.key)).?;
+        defer alloc.free(got);
+        try std.testing.expectEqualSlices(u8, value[0..item.len], got);
+    }
+    try std.testing.expect((try file.check()).valid);
+}
+
 test "lite compaction catches final mutations across all roots and streams large values" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -37161,6 +37290,29 @@ test "lite value cursor initialization errors release borrowed pages" {
     try std.testing.expectEqual(@as(usize, 0), file.page_cache.total_bytes);
 }
 
+test "lite raw value leases gate statement retention until the last retired pin closes" {
+    const a = std.testing.allocator;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.lite_native_page_cache)] = .{ .soft_limit_bytes = 8, .hard_limit_bytes = 8 };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(a);
+    var cache = PageCache{};
+    defer cache.deinit(a);
+    cache.attachResourceManager(&manager);
+    cache.put(a, 1, "original");
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+    {
+        // Promoting the resident page adds the lease header. Eviction cannot
+        // reclaim the bytes until the caller drops its reference.
+        const view = cache.acquireRaw(a, 1, 8).?;
+        defer cache.releaseRaw(a, view);
+        cache.clear(a);
+        try std.testing.expectEqual(view.size(), manager.sliceStats(.lite_native_page_cache).used_bytes);
+        try std.testing.expect(manager.statementRetentionPressureIsHard());
+    }
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+}
+
 test "lite raw value leases retire under shared hard pressure" {
     const a = std.testing.allocator;
     var budgets = resource_manager_mod.Options.defaultBudgets();
@@ -40248,6 +40400,70 @@ test "lite redo log checkpointer resets the log under a same-process reader whos
     }
 }
 
+test "lite reclamation distinguishes pinned redo history from pending writes through handoff" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "pinned-fold.aflite");
+    defer a.free(path);
+
+    {
+        var writer = try NativeFile.createWithRedoLog(a, io, path, .{}, 256 * 1024);
+        defer writer.close();
+        try writer.beginTransaction();
+        try writer.putDocument("doc", "v1");
+        try writer.commitTransaction();
+        const overlay = writer.redo.?.shared;
+        {
+            var first = try ReadView.open(&writer, io);
+            defer first.release(io);
+            for ([_][]const u8{ "v2", "v3" }) |value| {
+                try writer.beginTransaction();
+                try writer.putDocument("doc", value);
+                try writer.commitTransaction();
+            }
+            try std.testing.expect(writer.redoCheckpointWouldRetire());
+            const old_floor = writer.redo.?.checkpoint_sequence;
+            try writer.checkpointRedoLog();
+            const folded = writer.redo.?.checkpoint_sequence;
+            try std.testing.expect(folded > old_floor);
+            try std.testing.expect(overlay.pendingRetirementVersions(io) > 0);
+            try std.testing.expect(!writer.redoCheckpointWouldRetire());
+            try std.testing.expect(!overlay.foldWork(io, folded).pending());
+            // A handle with a stale physical root cannot skip the same work.
+            try std.testing.expect(overlay.foldWork(io, old_floor).pending());
+            for (0..8) |_| {
+                var recent = try ReadView.open(&writer, io);
+                defer recent.release(io);
+                try writer.checkpointRedoLog();
+                try std.testing.expectEqual(folded, writer.redo.?.checkpoint_sequence);
+                const current = (try recent.getDocumentAlloc(a, "doc")).?;
+                defer a.free(current);
+                try std.testing.expectEqualStrings("v3", current);
+            }
+            try writer.beginTransaction();
+            try writer.putDocument("doc", "v4");
+            try writer.commitTransaction();
+            try std.testing.expect(writer.redoCheckpointWouldRetire());
+            try std.testing.expect(overlay.foldWork(io, folded).pending());
+            try writer.checkpointRedoLog();
+            try std.testing.expect(writer.redo.?.checkpoint_sequence > folded);
+            const earlier = (try first.getDocumentAlloc(a, "doc")).?;
+            defer a.free(earlier);
+            try std.testing.expectEqualStrings("v1", earlier);
+        }
+        try std.testing.expectEqual(@as(u64, 0), overlay.pendingRetirementVersions(io));
+        try std.testing.expectEqual(@as(u64, 0), writer.redoOverlayEntryCount());
+    }
+    var reopened = try NativeFile.openWithIo(a, io, path, .{});
+    defer reopened.close();
+    const newest = (try reopened.getDocumentAlloc(a, "doc")).?;
+    defer a.free(newest);
+    try std.testing.expectEqualStrings("v4", newest);
+    try std.testing.expect((try reopened.check()).valid);
+}
+
 test "lite redo log publishRedoLogState never runs when the durable append itself fails -- a torn/failed commit is never visible cross-process" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -40597,6 +40813,64 @@ fn createSingleExtentRedoForTest(allocator: Allocator, io: std.Io, path: []const
     errdefer file.close();
     try file.enableRedoLog(capacity, false);
     return file;
+}
+
+test "lite redo log checkpoint advances the durable frontier on a single extent" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |force_slot| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testPath(a, tmp, "single-extent-fold.aflite");
+        defer a.free(path);
+        var file = try createSingleExtentRedoForTest(a, std.testing.io, path, .{}, 64 * 1024);
+        defer file.close();
+        try file.beginTransaction();
+        try file.putDocument("alpha", "value");
+        try file.commitTransaction();
+
+        const before = file.durableSequence();
+        if (force_slot) file.redo.?.writer.capacity = file.redo.?.writer.tail + 1;
+        try file.checkpointRedoLogWithDurability(!force_slot);
+
+        // An older layout erases the folded log in place. A reader must
+        // already see the physical slot's sequence when that log is gone.
+        const checkpoint = file.activeCheckpoint();
+        try std.testing.expect(checkpoint.commit_sequence > before);
+        try std.testing.expectEqual(checkpoint.commit_sequence, checkpoint.redo_folded_through);
+        try std.testing.expectEqual(checkpoint.commit_sequence, file.durableSequence());
+        const region = (try file.regionForInode()).?;
+        const published = region.readLogStateChecked().?;
+        try std.testing.expectEqual(checkpoint.commit_sequence, published.checkpoint_sequence);
+        try std.testing.expectEqual(checkpoint.commit_sequence, published.durable_sequence);
+    }
+}
+
+test "lite redo log checkpoint erases an unprotected no_sync extent without a file barrier" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "no-sync-fold.aflite");
+    defer a.free(path);
+    const Counting = struct {
+        var syncs: std.atomic.Value(u64) = .init(0);
+        fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            _ = syncs.fetchAdd(1, .monotonic);
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileSync = Counting.fileSync;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var file = try NativeFile.createWithRedoLog(a, io, path, .{ .no_sync = true }, 64 * 1024);
+    defer file.close();
+    try file.beginTransaction();
+    try file.putDocument("alpha", "value");
+    try file.commitTransaction();
+    try std.testing.expect(!file.header.segmented_redo and file.redo.?.writer.tail != 0);
+    Counting.syncs.store(0, .monotonic);
+    try file.checkpointRedoLog();
+    try std.testing.expectEqual(0, file.redo.?.writer.tail);
+    try std.testing.expectEqual(0, Counting.syncs.load(.monotonic));
 }
 
 test "lite redo log cross-process: a forked child catches up across a deferred fold's skipped sequence" {
@@ -42698,13 +42972,14 @@ test "lite redo log checkpoint does not re-fold an already-folded head a pin kee
     // external value chain's own root page to a real document record.
     try file.checkpointRedoLog();
 
-    // Nothing new has been written since fold #1 -- but the pin above
-    // means `reclaim` could not drop "doc"'s now-redundant overlay
-    // entry, so `redo.shared.count()` is still nonzero and this second
-    // fold still runs. Without the `snapshotHeadsAlloc` sequence guard,
-    // it would see the same stale head again and build a second real
-    // record referencing the same chain.
+    // An older pin retains the external value. Neither the physical slot
+    // nor the fold boundary may advance just to service that retention.
+    const folded = file.redo.?.checkpoint_sequence;
+    const published = file.activeCheckpoint().commit_sequence;
+    try std.testing.expect(file.redoOverlayEntryCount() != 0);
     try file.checkpointRedoLog();
+    try std.testing.expectEqual(folded, file.redo.?.checkpoint_sequence);
+    try std.testing.expectEqual(published, file.activeCheckpoint().commit_sequence);
 
     const report = try file.check();
     try std.testing.expect(report.valid);
@@ -43279,14 +43554,13 @@ test "lite redo log mixed solo-and-bulk commit reads back when the log has room"
     try expectMixedBatchCommitSurvivesCheckAndReopen("redo-bulk-alloc-roomy.aflite", 4 * 1024 * 1024);
 }
 
-/// Reports which check found the redo log corrupt: the error alone does
-/// not say, and a corrupt log is never routine.
 /// Reports which allocator check failed (diagnostics for multi-process runs).
 fn nativeAllocatorInvalid(src: std.builtin.SourceLocation) error{InvalidNativeAllocator} {
     std.log.warn("native allocator invalid: {s}:{d} in {s}", .{ src.file, src.line, src.fn_name });
     return error.InvalidNativeAllocator;
 }
 
+/// Reports which check found the redo log corrupt.
 fn redoLogCorrupt(src: std.builtin.SourceLocation) error{NativeRedoLogCorrupt} {
     std.log.warn("redo log corrupt: {s}:{d} in {s}", .{ src.file, src.line, src.fn_name });
     return error.NativeRedoLogCorrupt;
@@ -46159,6 +46433,130 @@ test "lite encrypted redo fold preserves the durable allocator recovery frontier
     try expectRedoDocument(&reopened, "row", "new redo value");
 }
 
+test "lite redo deferred reclamation publishes the synced slot to regionless readers before the next write" {
+    try expectReclaimedVisibility(false, .deferred);
+}
+
+test "lite redo deferred reclamation publishes the synced slot to mapped readers before the next write" {
+    try expectReclaimedVisibility(true, .deferred);
+}
+
+test "lite redo deferred reclamation reconciles a failed regionless hint before serving the synced slot" {
+    try expectReclaimedVisibility(false, .fail_hint);
+}
+
+test "lite redo deferred reclamation retains unsynced roots when the slot write never landed" {
+    try expectReclaimedVisibility(false, .miss_slot);
+}
+
+test "lite redo deferred reclamation and direct reclamation publish the same mapped proof" {
+    try expectReclaimedVisibility(true, .direct);
+}
+
+fn expectReclaimedVisibility(mapped: bool, mode: enum { direct, deferred, fail_hint, miss_slot }) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "redo-reclaim-visibility.aflite");
+    defer a.free(path);
+    var writer = try NativeFile.createWithRedoLog(a, io, path, .{ .indexed_reclamation = true }, 256 * 1024);
+    defer writer.close();
+    writer.test_region_unusable = !mapped;
+    var round: usize = 0;
+    while (round < 8) : (round += 1) {
+        var value_buf: [32]u8 = undefined;
+        const value = try std.fmt.bufPrint(&value_buf, "value-{d}", .{round});
+        try writer.beginTransaction();
+        try writer.putDocument("alpha", value);
+        try writer.commitTransaction();
+    }
+    try writer.checkpointRedoLog();
+    const before = writer.activeCheckpoint().commit_sequence;
+    var warm = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+    defer warm.close();
+    warm.test_region_unusable = !mapped;
+    try std.testing.expectEqual(before, warm.committedSequence());
+    _ = try writer.reclaimPagesForMaintenanceWithCancel(4096, null, mode == .direct);
+    const reclaimed = writer.activeCheckpoint().commit_sequence;
+    try std.testing.expect(reclaimed > before);
+    const slots = NativeFile.redoFrontierSlots(writer.page_cipher, writer.header);
+    try std.testing.expectEqual(reclaimed, writer.committedSequence());
+    if (mode != .direct) {
+        try std.testing.expect(writer.durableSequence() < reclaimed);
+        if (mapped) {
+            try std.testing.expect((try writer.regionForInode()).?.readLogStateChecked().?.durable_sequence < reclaimed);
+        } else {
+            try std.testing.expect((try slots.readSyncedWithoutRegion(writer.file, io)).?.sequence < reclaimed);
+        }
+        if (mode == .miss_slot) {
+            writer.test_fail_checkpoint_publication = error.InputOutput;
+            try std.testing.expectError(error.OutcomeUnknown, writer.sync());
+            try writer.reconcilePublicationUncertainty();
+            try std.testing.expect(writer.durable_header != null);
+            try std.testing.expect(writer.durableSequence() < reclaimed);
+        }
+        if (mode == .fail_hint) {
+            writer.test_fail_redo_visibility = error.InputOutput;
+            try std.testing.expectError(error.OutcomeUnknown, writer.sync());
+            const proposed = writer.uncertain_checkpoint.?;
+            writer.uncertain_checkpoint.?.redo_folded_through = before;
+            try std.testing.expectError(error.OutcomeReconciliationRequired, writer.reconcilePublicationUncertainty());
+            try std.testing.expect(writer.durable_header != null);
+            writer.uncertain_checkpoint = proposed;
+
+            // The slot write landed but the visibility barrier failed. A
+            // second failure during handoff must keep the lease. The next
+            // sync retries the same publication without appending a group.
+            const tail = writer.redo.?.writer.tail;
+            writer.test_fail_redo_visibility = error.InputOutput;
+            try std.testing.expectError(error.InputOutput, writer.releaseWriterOwnership());
+            try std.testing.expect(writer.writer_lock_file != null);
+            try std.testing.expect(writer.checkpoint_publication_uncertain);
+            try std.testing.expect(writer.durable_header != null);
+            try std.testing.expectEqualDeep(proposed, writer.uncertain_checkpoint.?);
+            try writer.sync();
+            try std.testing.expect(!writer.checkpoint_publication_uncertain);
+            try std.testing.expectEqual(tail, writer.redo.?.writer.tail);
+        } else try writer.sync();
+    }
+    // Keep the lease held. Reopening the writer or issuing another write
+    // would mask a stale shared watermark or a stale regionless hint.
+    try std.testing.expect(writer.durable_header == null);
+    try std.testing.expectEqual(reclaimed, writer.durableSequence());
+    try std.testing.expectEqual(reclaimed, writer.activeCheckpoint().redo_folded_through);
+    const disk = loadCheckpointSlots(writer.page_cipher, writer.file, io, writer.header.page_size, try writer.file.length(io));
+    try std.testing.expectEqualDeep(disk, writer.header.checkpoints);
+    if (writer.inode_lock_ref.load(.acquire)) |entry| try std.testing.expectEqual(reclaimed, inode_lock.committedSequence(entry));
+    {
+        var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .pin_read_checkpoint = true });
+        defer reader.close();
+        try std.testing.expectEqual(reclaimed, reader.committedSequence());
+        try expectRedoDocument(&reader, "alpha", "value-7");
+    }
+    try warm.refreshCrossProcessRedoOverlay();
+    try std.testing.expectEqual(reclaimed, warm.committedSequence());
+    try expectRedoDocument(&warm, "alpha", "value-7");
+    if (mapped) {
+        const state = (try writer.regionForInode()).?.readLogStateChecked().?;
+        try std.testing.expectEqual(reclaimed, state.checkpoint_sequence);
+        try std.testing.expectEqual(reclaimed, state.durable_sequence);
+    } else {
+        const proof = (try slots.readSyncedWithoutRegion(writer.file, io)).?;
+        try std.testing.expectEqual(redo_log.Frontier{ .generation = 0, .sequence = reclaimed, .end_offset = 0 }, proof);
+    }
+    try writer.beginTransaction();
+    try writer.putDocument("beta", "two");
+    try writer.commitTransaction();
+    try std.testing.expect(writer.durableSequence() > reclaimed);
+    try expectRedoDocument(&writer, "alpha", "value-7");
+    try expectRedoDocument(&writer, "beta", "two");
+    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .pin_read_checkpoint = true });
+    defer reopened.close();
+    try expectRedoDocument(&reopened, "alpha", "value-7");
+    try expectRedoDocument(&reopened, "beta", "two");
+}
+
 // Ordinary maintenance reclaims without a durability barrier of its own; its
 // commit becomes durable only at the next barrier, so the durable watermark
 // must not claim it yet.
@@ -47320,6 +47718,14 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
             defer source_key.deinit(a);
             var pinned = try source.openGenerationReader(a, io, .{ .read_only = true, .pin_read_checkpoint = true }, null);
             defer pinned.close();
+            const mounted = (try source.keyDependency()).?;
+            const retained = (try pinned.keyDependency()).?;
+            try std.testing.expectEqualStrings("old", mounted.key_id);
+            try std.testing.expect(retained.eql(mounted));
+            try std.testing.expect(retained.key_id.ptr != mounted.key_id.ptr);
+            const captured = try source_key.keyDependency();
+            try std.testing.expect(captured.eql(mounted));
+            try std.testing.expect(captured.key_id.ptr != mounted.key_id.ptr);
             if (redo) try source.checkpointRedoLog();
             try source.beginTransaction();
             try source.putDocument("after pin", "only in the source");
@@ -47338,6 +47744,10 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
                 var opened = try NativeFile.openWithIo(a, io, output, .{ .file_key_provider = new.provider() });
                 defer opened.close();
                 try std.testing.expectEqual(target_suite orelse source_suite, opened.page_cipher.?.suite);
+                const replacement = (try opened.keyDependency()).?;
+                try std.testing.expectEqualStrings("new", replacement.key_id);
+                try std.testing.expectEqualStrings("old", (try pinned.keyDependency()).?.key_id);
+                try std.testing.expectEqual(mode == .rewrap, retained.identity.eql(replacement.identity));
                 try std.testing.expectEqual(pinned.committedSequence(), opened.committedSequence());
                 try std.testing.expectEqual(@as(?[]u8, null), try opened.getDocumentAlloc(a, "after pin"));
                 const preserved = mode == .rewrap;
@@ -47351,6 +47761,21 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
                     try std.testing.expectEqualSlices(u8, value, bytes);
                 }
                 if (!redo and preserved) {
+                    // Rewrap preserves the data key, so header authentication
+                    // alone cannot distinguish these two wrapping authorities.
+                    // A mismatched receipt must prevent raw publication.
+                    var next = (try replacementGenerationKey(a, io, output, new.provider())).?;
+                    defer next.deinit(a);
+                    try std.testing.expect((try next.keyDependency()).eql(replacement));
+                    try std.testing.expect((try next.keyDependency()).key_id.ptr != replacement.key_id.ptr);
+                    const rejected = try testPath(a, tmp, "wrong-key.aflite");
+                    defer a.free(rejected);
+                    {
+                        std.mem.swap(?FileKeyDependency.Registration, &pinned.key_registration, &next.registration);
+                        defer std.mem.swap(?FileKeyDependency.Registration, &pinned.key_registration, &next.registration);
+                        try std.testing.expectError(error.SourceFileChanged, pinned.copyStableSnapshotToPath(rejected, false));
+                        try std.testing.expect(!pathExists(io, rejected));
+                    }
                     const offset = pinned.activeCheckpoint().catalog_root_page * @as(u64, source.header.page_size);
                     var original_page: [default_page_size]u8 = undefined;
                     var rotated_page: [default_page_size]u8 = undefined;

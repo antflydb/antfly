@@ -83,8 +83,8 @@ fn ReceiptEvidence(comptime Receipt: type, comptime family: @import("../metadata
         }
 
         fn verifyCountersignature(self: Receipt, a: A, public: ?*const signing.PqPublicKey) !void {
-            if (try family.admitSlice(public, @field(self, field))) |evidence|
-                try evidence.verify(&try self.proof.commitment(try self.logicalDigest(a)));
+            const evidence = try family.admitSlice(public, @field(self, field));
+            try evidence.verify(&try self.proof.commitment(try self.logicalDigest(a)));
         }
     };
 }
@@ -751,7 +751,7 @@ test "SQL logical replication capture receipts bind exact owner images and contr
     try std.testing.expect(std.mem.indexOf(u8, command_bytes, "logical_collection_mldsa87") == null);
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(52))).public_key.toBytes();
     var pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
-    try collected.verifyCountersignature(a, null);
+    try std.testing.expectError(error.Forbidden, collected.verifyCountersignature(a, null));
     try std.testing.expectError(error.Forbidden, collected.requireLiveEncoding());
     try std.testing.expectError(error.Forbidden, collected.verifyCountersignature(a, &public));
     var hybrid = collected;
@@ -877,7 +877,7 @@ test "SQL logical replication capture receipts bind exact owner images and contr
     inline for (.{ capacity, outbox_receipt, terminal, absent, observation, receipt }) |classical| {
         const original = try std.json.Stringify.valueAlloc(scratch, classical, .{});
         try std.testing.expect(std.mem.indexOf(u8, original, "logical_capture_mldsa87") == null);
-        try classical.verifyCountersignature(a, null);
+        try std.testing.expectError(error.Forbidden, classical.verifyCountersignature(a, null));
         try std.testing.expectError(error.Forbidden, classical.requireLiveEncoding());
         try std.testing.expectError(error.Forbidden, classical.verifyCountersignature(a, &public));
         var signed = classical;
