@@ -7877,45 +7877,7 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
         const count: usize = @max(@as(usize, 1), @as(usize, @intCast(packed_view.expert_count)));
         return @max(@as(usize, 1), storage.raw_bytes.len / count) + prepared_bytes + group_cache_bytes;
     }
-    // Mapped blocks repacked in column pairs are released once copied
-    // (`preparePairInterleaved`): the repacked bytes stand for them.
-    if (storage.raw_mmap_backed and storage.preparedBytes(.pair_interleaved) != null) return prepared_bytes + group_cache_bytes;
     return storage.raw_bytes.len + prepared_bytes + group_cache_bytes;
-}
-
-/// ARM layer matrices (GGUF `blk.*` tensors) in Q4_0 are repacked at load
-/// into column pairs whose quant bytes are in SMMLA operand order
-/// (`Q4_0Pairs`); the repacked copy replaces the mapped GGUF blocks, whose
-/// pages are released. Embedding tables (gathered rows, including a tied
-/// head's) keep their GGUF blocks: a gather would fault the released pages
-/// back in. Needs i8mm, an even column count and a whole-block row.
-fn pairRepackServes(storage: *const QuantizedStorage) bool {
-    if (comptime !native_aarch64_i8mm) return false;
-    if (storage.packed_expert != null or storage.shape.len != 2 or storage.shape[0] <= 0 or storage.shape[1] <= 0) return false;
-    const name = storage.source_name orelse return false;
-    if (!std.mem.startsWith(u8, name, "blk.")) return false;
-    const out_dim: usize = @intCast(storage.shape[0]);
-    const in_dim: usize = @intCast(storage.shape[1]);
-    if (out_dim % 2 != 0) return false;
-    if (storage.tensor_type.eql(.{ .known = .Q4_0 })) {
-        return in_dim % 32 == 0 and in_dim <= q4_0_raw_row_max_in_dim and storage.raw_bytes.len == out_dim * (in_dim / 32) * Q4_0RawLegacyBlocks.block_bytes;
-    }
-    return false;
-}
-
-fn preparePairInterleaved(storage: *QuantizedStorage) !void {
-    if (storage.preparedBytes(.pair_interleaved) != null) return;
-    const out_dim: usize = @intCast(storage.shape[0]);
-    const in_dim: usize = @intCast(storage.shape[1]);
-    const bytes = try storage.allocator.alloc(u8, storage.raw_bytes.len);
-    errdefer storage.allocator.free(bytes);
-    const row_blocks = in_dim / 32;
-    var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(storage.raw_mmap_source_bytes, storage.raw_bytes);
-    Q4_0Pairs.repack(bytes, storage.raw_bytes, out_dim, row_blocks);
-    scan.deinit();
-    storage.setPreparedBytes(.pair_interleaved, bytes, 2, @intCast(row_blocks));
-    // The projections read only the repacked bytes.
-    if (storage.raw_mmap_backed) @import("../util/c_file.zig").MmapRegion.adviseBytesDontNeed(storage.raw_bytes);
 }
 
 /// ARM Q4_K, Q5_K and Q6_K build no prepared copies: their projections read the
@@ -7944,8 +7906,6 @@ fn preparedKBlockAdditionalBytes(storage: *const QuantizedStorage) usize {
         .known => |value| value,
         else => return 0,
     };
-    // A pair repack of mapped blocks replaces them byte for byte.
-    if (pairRepackServes(storage)) return if (storage.raw_mmap_backed or storage.preparedBytes(.pair_interleaved) != null) 0 else storage.raw_bytes.len;
     if (kReadsGgufBlocks(storage)) return 0;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return 0;
@@ -13704,10 +13664,6 @@ fn linearNoBiasQuantizedWithWorkspace(
                 // Q4_0 reads its GGUF blocks (18 bytes per 32 values) at
                 // every row count (`Q4_0Raw`) and holds no prepared copy.
                 if (known == .Q4_0) {
-                    if (try Q4_0Pairs.routeStorages(storage.allocator, io, input, &.{storage}, &.{null}, &.{output}, rows, in_dim, out_dim)) {
-                        noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
-                        return true;
-                    }
                     if (storage.raw_bytes.len == out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes) {
                         try Q4_0Raw.route(storage.allocator, io, input, &.{storage.raw_bytes}, &.{null}, &.{output}, rows, in_dim, out_dim);
                         noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
@@ -14128,10 +14084,6 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                 }
             }
             if (known == .Q4_0 and q8_0ActivationQuantEnabled()) {
-                if (try Q4_0Pairs.routeStorages(allocator, io, input, &.{ storage_a, storage_b }, &.{ null, null }, &.{ output_a, output_b }, rows, in_dim, out_dim)) {
-                    noteNativeQuantOuterDispatch(.legacy_activation_pair, .successful_return);
-                    return true;
-                }
                 const raw_bytes = out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes;
                 if (storage_a.raw_bytes.len == raw_bytes and storage_b.raw_bytes.len == raw_bytes) {
                     try Q4_0Raw.route(allocator, io, input, &.{ storage_a.raw_bytes, storage_b.raw_bytes }, &.{ null, null }, &.{ output_a, output_b }, rows, in_dim, out_dim);
@@ -14628,10 +14580,6 @@ fn linearQuantizedTripleWithCleanup(
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
             if (shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks)) {
-                if (known == .Q4_0 and try Q4_0Pairs.routeStorages(storage_a.allocator, io, input, &.{ storage_a, storage_b, storage_c }, &.{ bias_a, bias_b, bias_c }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim)) {
-                    noteNativeQuantOuterDispatch(.legacy_activation_triple, .successful_return);
-                    return true;
-                }
                 const raw_bytes = out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes;
                 if (known == .Q4_0 and storage_a.raw_bytes.len == raw_bytes and storage_b.raw_bytes.len == raw_bytes and storage_c.raw_bytes.len == raw_bytes) {
                     try Q4_0Raw.route(storage_a.allocator, io, input, &.{ storage_a.raw_bytes, storage_b.raw_bytes, storage_c.raw_bytes }, &.{ bias_a, bias_b, bias_c }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim);
@@ -15069,11 +15017,9 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
         if (q8KPanel16PreparedEnabled()) try prepareQ8_KPanel16PackedStorage(storage);
         return;
     }
-    // ARM Q4_0 layer matrices are repacked into column pairs, which replace
-    // the mapped GGUF blocks (`pairRepackServes`).
-    // Other Q4_0 matrices and ARM K-quants build no prepared copy: they read
-    // the GGUF blocks (`Q4_0Raw`, `kReadsGgufBlocks`).
-    if (pairRepackServes(storage)) return preparePairInterleaved(storage);
+    // Q4_0 builds no prepared copy: it reads the GGUF blocks (`Q4_0Raw`);
+    // nor does
+    // ARM Q4_K, Q5_K and Q6_K (`kReadsGgufBlocks`).
     if (kReadsGgufBlocks(storage)) return;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return;
@@ -15142,8 +15088,7 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
 }
 
 fn nativePreparedStorageComplete(storage: *const QuantizedStorage, known: gguf_tensor_types.KnownTensorType) bool {
-    if (pairRepackServes(storage)) return storage.preparedBytes(.pair_interleaved) != null;
-    if (kReadsGgufBlocks(storage) or known == .Q4_0) return true;
+    if (kReadsGgufBlocks(storage)) return true;
     if (known == .Q8_K) {
         if (storage.preparedBytes(.panel4) == null) return preparedKBlockAdditionalBytes(storage) == 0;
         if (q8KPanel8DirectEnabled() and storage.shape.len == 2 and storage.shape[0] > 0 and storage.shape[1] > 0 and @rem(storage.shape[1], 256) == 0) {
@@ -15338,7 +15283,7 @@ fn ensurePreparedKBlock(
         .known => |value| value,
         else => return,
     };
-    if (known != .Q1_0 and known != .Q4_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return;
+    if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return;
     if (nativePreparedStorageComplete(storage, known)) return;
     while (!self.data.quantized_prepare_lock.tryLock()) {
         platform.time.yieldBriefly();
@@ -29320,482 +29265,6 @@ const Q4_0Raw = struct {
         noteNativeQuantPhase(.legacy_compute, compute_start);
     }
 };
-
-/// Q4_0 layer matrices repacked into column pairs at load
-/// (`pair_interleaved`). Pair `p` (columns 2p and 2p+1) at block `b` is 36
-/// bytes at `(p * row_blocks + b) * 36`: both columns' f16 scales, then their
-/// quant bytes interleaved in eight-byte chunks ([c qs 0..8 | c+1 qs 0..8 |
-/// c qs 8..16 | c+1 qs 8..16]). One 16-byte load holds two SMMLA weight
-/// operands, one in its low nibbles and one in its high nibbles, so neither
-/// form widens or interleaves weights per call. Row pairs read activations
-/// quantized straight into the SMMLA row-pair order. Every element takes
-/// `Q4_0Raw`'s expression (exact integer block dots, then
-/// `acc = fma(input_scale * weight_scale, dot, acc)` in block order, plus the
-/// bias), so the outputs are bit-identical to it at every row count.
-const Q4_0Pairs = struct {
-    const pair_bytes = 2 * Q4_0RawLegacyBlocks.block_bytes;
-    /// Column pairs one row-pair pass holds operands for (four columns).
-    const panel_pairs = 2;
-    /// Column pairs one one-row pass computes at once.
-    const row_pairs_at_once = 4;
-    const row_tile = Q4_0Raw.row_tile;
-    const group_pairs = 8;
-
-    /// Repacks every column pair, split over the kernel pool: preparation
-    /// runs in the first request after a load.
-    fn repack(dst: []u8, raw: []const u8, out_dim: usize, row_blocks: usize) void {
-        const bb = Q4_0RawLegacyBlocks.block_bytes;
-        std.debug.assert(out_dim % 2 == 0 and raw.len == out_dim * row_blocks * bb and dst.len == raw.len);
-        const pairs = out_dim / 2;
-        const Range = struct {
-            dst: []u8,
-            raw: []const u8,
-            row_blocks: usize,
-            first: usize,
-            end: usize,
-            fn run(ctx: *anyopaque) void {
-                const r: *const @This() = @ptrCast(@alignCast(ctx));
-                repackPairs(r.dst, r.raw, r.row_blocks, r.first, r.end);
-            }
-        };
-        const workers = if (raw.len >= 1 << 20) @min(pairs, linalg.pool.cachedCpuCount(), linalg.pool.max_workers) else 1;
-        if (workers <= 1) return repackPairs(dst, raw, row_blocks, 0, pairs);
-        var ranges: [linalg.pool.max_workers]Range = undefined;
-        var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
-        for (0..workers) |i| {
-            ranges[i] = .{ .dst = dst, .raw = raw, .row_blocks = row_blocks, .first = i * pairs / workers, .end = (i + 1) * pairs / workers };
-            jobs[i] = .{ .fn_ptr = Range.run, .ctx = &ranges[i] };
-        }
-        linalg.pool.dispatchKernelJobs(null, jobs[0..workers]) catch unreachable;
-    }
-
-    fn repackPairs(dst: []u8, raw: []const u8, row_blocks: usize, first: usize, end: usize) void {
-        const bb = Q4_0RawLegacyBlocks.block_bytes;
-        for (first..end) |p| for (0..row_blocks) |b| {
-            const c0 = raw[(2 * p * row_blocks + b) * bb ..][0..bb];
-            const c1 = raw[((2 * p + 1) * row_blocks + b) * bb ..][0..bb];
-            const d = dst[(p * row_blocks + b) * pair_bytes ..][0..pair_bytes];
-            @memcpy(d[0..2], c0[0..2]);
-            @memcpy(d[2..4], c1[0..2]);
-            @memcpy(d[4..12], c0[2..10]);
-            @memcpy(d[12..20], c1[2..10]);
-            @memcpy(d[20..28], c0[10..18]);
-            @memcpy(d[28..36], c1[10..18]);
-        };
-    }
-
-    /// The four SMMLA weight operands [c k8j..8j+8 | c+1 k8j..8j+8], j = 0..3.
-    inline fn operands(pb: *const [pair_bytes]u8) [4]U8x16 {
-        const v0: U8x16 = pb[4..20].*;
-        const v1: U8x16 = pb[20..36].*;
-        const low: U8x16 = @splat(0x0f);
-        const eight: U8x16 = @splat(8);
-        const four: @Vector(16, u3) = @splat(4);
-        return .{ (v0 & low) -% eight, (v1 & low) -% eight, (v0 >> four) -% eight, (v1 >> four) -% eight };
-    }
-
-    inline fn pairBlock(rep: []const u8, row_blocks: usize, p: usize, b: usize) *const [pair_bytes]u8 {
-        return rep[(p * row_blocks + b) * pair_bytes ..][0..pair_bytes];
-    }
-
-    /// [x 8j..8j+8 | x 8j..8j+8]: one row against a pair operand puts column
-    /// c in dot lanes 0-1 and column c+1 in lanes 2-3.
-    inline fn dupChunk(x: *const [32]u8, comptime j: usize) U8x16 {
-        const v: U8x16 = x[(j / 2) * 16 ..][0..16].*;
-        const base: i32 = (j % 2) * 8;
-        comptime var mask: [16]i32 = undefined;
-        inline for (0..16) |i| mask[i] = base + @as(i32, @intCast(i % 8));
-        return @shuffle(u8, v, undefined, mask);
-    }
-
-    /// One row (`x.q_values` row-major), column pairs `first..end`.
-    fn oneRow(x: Q4_0Raw.Rows, rep: []const u8, bias: ?[]const f32, output: []f32, row: usize, first: usize, end: usize) void {
-        const qx = x.q_values[row * x.in_dim ..][0..x.in_dim];
-        const sx = x.scales[row * x.row_blocks ..][0..x.row_blocks];
-        var p = first;
-        while (p + row_pairs_at_once <= end) : (p += row_pairs_at_once) pairsAt(row_pairs_at_once, qx, sx, x.row_blocks, rep, bias, output, p);
-        while (p < end) : (p += 1) pairsAt(1, qx, sx, x.row_blocks, rep, bias, output, p);
-    }
-
-    /// `n` column pairs (even `n`, or one) of one row. Two pairs' dots fold
-    /// into one vector [p c, p c+1, p+1 c, p+1 c+1] and take the float steps
-    /// together: each lane is `Q4_0Raw`'s `fma(sx * d, dot, acc)`.
-    inline fn pairsAt(comptime n: usize, qx: []const u8, sx: []const f32, row_blocks: usize, rep: []const u8, bias: ?[]const f32, output: []f32, p0: usize) void {
-        const lanes = (n + 1) / 2;
-        var acc: [lanes]F32x4 = @splat(@splat(0));
-        for (0..row_blocks) |b| {
-            const xb = qx[b * 32 ..][0..32];
-            const xd = [4]U8x16{ dupChunk(xb, 0), dupChunk(xb, 1), dupChunk(xb, 2), dupChunk(xb, 3) };
-            var dot: [2 * lanes]I32x4 = @splat(@splat(0));
-            var half: [2 * lanes]@Vector(2, u16) = @splat(@splat(0));
-            inline for (0..n) |i| {
-                const pb = pairBlock(rep, row_blocks, p0 + i, b);
-                const w = operands(pb);
-                inline for (0..4) |j| dot[i] = kRawDot16(dot[i], xd[j], w[j]);
-                half[i] = .{ std.mem.readInt(u16, pb[0..2], .little), std.mem.readInt(u16, pb[2..4], .little) };
-            }
-            const sxb: F32x4 = @splat(sx[b]);
-            inline for (0..lanes) |l| {
-                const a = dot[2 * l];
-                const c = dot[2 * l + 1];
-                const folded = @shuffle(i32, a, c, [4]i32{ 0, 2, -1, -3 }) + @shuffle(i32, a, c, [4]i32{ 1, 3, -2, -4 });
-                const bits: @Vector(4, u16) = @shuffle(u16, half[2 * l], half[2 * l + 1], [4]i32{ 0, 1, -1, -2 });
-                const d: F32x4 = @floatCast(@as(@Vector(4, f16), @bitCast(bits)));
-                acc[l] = @mulAdd(F32x4, sxb * d, @as(F32x4, @floatFromInt(folded)), acc[l]);
-            }
-        }
-        inline for (0..n) |i| inline for (0..2) |c| {
-            const o = 2 * (p0 + i) + c;
-            const v = acc[i / 2][(i % 2) * 2 + c];
-            output[o] = if (bias) |values| v + values[o] else v;
-        };
-    }
-
-    /// Activation rows quantized into SMMLA row-pair order: row pair `q` at
-    /// block `b` holds four operands [r0 k8j..8j+8 | r1 k8j..8j+8] (64 bytes)
-    /// and the scales [s0, s0, s1, s1]; an unpaired last row pairs with
-    /// itself.
-    const RowPairs = struct {
-        values: []u8,
-        scales: []F32x4,
-        row_blocks: usize,
-
-        fn pairCount(rows: usize) usize {
-            return (rows + 1) / 2;
-        }
-
-        fn writeRow(self: RowPairs, q_row: []const u8, s_row: []const f32, row: usize, lane: usize) void {
-            const q = row / 2;
-            for (0..self.row_blocks) |b| {
-                const base = (q * self.row_blocks + b) * 64;
-                inline for (0..4) |j| @memcpy(self.values[base + j * 16 + lane * 8 ..][0..8], q_row[b * 32 + j * 8 ..][0..8]);
-                const pair_scales: *[4]f32 = @ptrCast(&self.scales[q * self.row_blocks + b]);
-                pair_scales[2 * lane] = s_row[b];
-                pair_scales[2 * lane + 1] = s_row[b];
-            }
-        }
-
-        /// Rows `first..end`, each quantized alone (`quantizeLegacyActivationInto`).
-        fn quantize(self: RowPairs, input: []const f32, rows: usize, in_dim: usize, first: usize, end: usize) void {
-            var q_row: [q4_0_raw_row_max_in_dim]u8 = undefined;
-            var s_row: [q4_0_raw_row_max_in_dim / 32]f32 = undefined;
-            var m_row: [q4_0_raw_row_max_in_dim / 32]i32 = undefined;
-            for (first..end) |r| {
-                quantizeLegacyActivationInto(input[r * in_dim ..][0..in_dim], q_row[0..in_dim], s_row[0..self.row_blocks], m_row[0..self.row_blocks], 1, in_dim, self.row_blocks);
-                self.writeRow(q_row[0..in_dim], s_row[0..self.row_blocks], r, r % 2);
-                if (r + 1 == rows and r % 2 == 0) self.writeRow(q_row[0..in_dim], s_row[0..self.row_blocks], r, 1);
-            }
-        }
-    };
-
-    const QuantTask = struct {
-        x: RowPairs,
-        input: []const f32,
-        rows: usize,
-        in_dim: usize,
-        first: usize,
-        end: usize,
-        err: ?anyerror = null,
-        fn job(ctx: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.x.quantize(self.input, self.rows, self.in_dim, self.first, self.end);
-        }
-    };
-
-    /// Row pairs split over the pool; a few rows already fill it.
-    fn quantizeRowPairs(io: ?std.Io, x: RowPairs, input: []const f32, rows: usize, in_dim: usize) !void {
-        const pairs = RowPairs.pairCount(rows);
-        const workers: usize = if (quantParallelEnabled() and pairs >= 2 and rows * in_dim >= 8192) @min(pairs, @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers)) else 1;
-        if (workers <= 1) return x.quantize(input, rows, in_dim, 0, rows);
-        var contexts: [max_q4_k_parallel_workers]QuantTask = undefined;
-        var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
-        for (contexts[0..workers], jobs[0..workers], 0..) |*ctx, *job, i| {
-            // Whole row pairs per worker: a pair's two rows write one operand.
-            ctx.* = .{ .x = x, .input = input, .rows = rows, .in_dim = in_dim, .first = @min(rows, 2 * (i * pairs / workers)), .end = @min(rows, 2 * ((i + 1) * pairs / workers)) };
-            job.* = .{ .fn_ptr = QuantTask.job, .ctx = ctx };
-        }
-        try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
-    }
-
-    /// Row pairs `first_pair..end_pair` against `n` column pairs from `p0`.
-    fn panelRows(comptime n: usize, x: RowPairs, rep: []const u8, bias: ?[]const f32, output: []f32, rows: usize, out_dim: usize, first_pair: usize, end_pair: usize, p0: usize) void {
-        const row_blocks = x.row_blocks;
-        var ops_: [q4_0_raw_matmul_max_row_blocks][n][4]U8x16 = undefined;
-        var ws: [q4_0_raw_matmul_max_row_blocks][n]F32x4 = undefined;
-        for (0..row_blocks) |b| inline for (0..n) |i| {
-            const pb = pairBlock(rep, row_blocks, p0 + i, b);
-            ops_[b][i] = operands(pb);
-            const d0 = decodeFp16Le(pb[0], pb[1]);
-            const d1 = decodeFp16Le(pb[2], pb[3]);
-            ws[b][i] = .{ d0, d1, d0, d1 };
-        };
-        // Two row pairs at a time share each operand load.
-        var q = first_pair;
-        while (q + 2 <= end_pair) : (q += 2) rowPairsAt(n, 2, x, &ops_, &ws, bias, output, rows, out_dim, q, p0);
-        if (q < end_pair) rowPairsAt(n, 1, x, &ops_, &ws, bias, output, rows, out_dim, q, p0);
-    }
-
-    inline fn rowPairsAt(comptime n: usize, comptime m: usize, x: RowPairs, ops_: *const [q4_0_raw_matmul_max_row_blocks][n][4]U8x16, ws: *const [q4_0_raw_matmul_max_row_blocks][n]F32x4, bias: ?[]const f32, output: []f32, rows: usize, out_dim: usize, q0: usize, p0: usize) void {
-        const row_blocks = x.row_blocks;
-        var acc: [m][n]F32x4 = @splat(@splat(@splat(0)));
-        for (0..row_blocks) |b| {
-            inline for (0..m) |k| {
-                const q = q0 + k;
-                const a: *const [64]u8 = x.values[(q * row_blocks + b) * 64 ..][0..64];
-                const av = [4]U8x16{ a[0..16].*, a[16..32].*, a[32..48].*, a[48..64].* };
-                const rs = x.scales[q * row_blocks + b];
-                inline for (0..n) |i| {
-                    var dot: I32x4 = @splat(0);
-                    inline for (0..4) |j| dot = aarch64Smmla(dot, av[j], ops_[b][i][j]);
-                    acc[k][i] = @mulAdd(F32x4, rs * ws[b][i], @as(F32x4, @floatFromInt(dot)), acc[k][i]);
-                }
-            }
-        }
-        inline for (0..m) |k| {
-            const r0 = 2 * (q0 + k);
-            const paired = r0 + 1 < rows;
-            inline for (0..n) |i| {
-                const o = 2 * (p0 + i);
-                var v = acc[k][i];
-                if (bias) |values| v += F32x4{ values[o], values[o + 1], values[o], values[o + 1] };
-                output[r0 * out_dim + o] = v[0];
-                output[r0 * out_dim + o + 1] = v[1];
-                if (paired) {
-                    output[(r0 + 1) * out_dim + o] = v[2];
-                    output[(r0 + 1) * out_dim + o + 1] = v[3];
-                }
-            }
-        }
-    }
-
-    const Shared = struct {
-        one: Q4_0Raw.Rows,
-        pairs_x: RowPairs,
-        rep: []const u8,
-        bias: ?[]const f32,
-        output: []f32,
-        rows: usize,
-        out_dim: usize,
-        col_units: usize,
-        tasks: usize,
-        step: usize,
-        next: std.atomic.Value(usize) = .init(0),
-
-        fn run(s: *const Shared, index: usize) void {
-            const tile_index = index / s.col_units;
-            const unit = index % s.col_units;
-            const first = unit * group_pairs;
-            const end = @min(s.out_dim / 2, first + group_pairs);
-            if (s.rows == 1) return oneRow(s.one, s.rep, s.bias, s.output, 0, first, end);
-            const first_pair = tile_index * (row_tile / 2);
-            const end_pair = @min(RowPairs.pairCount(s.rows), first_pair + row_tile / 2);
-            var p = first;
-            while (p + panel_pairs <= end) : (p += panel_pairs) panelRows(panel_pairs, s.pairs_x, s.rep, s.bias, s.output, s.rows, s.out_dim, first_pair, end_pair, p);
-            if (p < end) panelRows(1, s.pairs_x, s.rep, s.bias, s.output, s.rows, s.out_dim, first_pair, end_pair, p);
-        }
-    };
-
-    const Worker = struct {
-        shared: *Shared,
-        err: ?anyerror = null,
-        fn job(ctx: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const s = self.shared;
-            while (true) {
-                const i = s.next.fetchAdd(s.step, .monotonic);
-                if (i >= s.tasks) break;
-                for (i..@min(s.tasks, i + s.step)) |index| s.run(index);
-            }
-        }
-    };
-
-    fn dispatch(io: ?std.Io, one: Q4_0Raw.Rows, pairs_x: RowPairs, rep: []const u8, bias: ?[]const f32, output: []f32, rows: usize, out_dim: usize, row_blocks: usize) !void {
-        const col_units = (out_dim / 2 + group_pairs - 1) / group_pairs;
-        const row_tiles = if (rows == 1) 1 else (rows + row_tile - 1) / row_tile;
-        const tasks = row_tiles * col_units;
-        const work = rows * out_dim * row_blocks;
-        const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
-        const workers: usize = if (quantParallelEnabled() and work >= 2 * 8192 and tasks >= 2) @min(max_workers, tasks) else 1;
-        var shared = Shared{ .one = one, .pairs_x = pairs_x, .rep = rep, .bias = bias, .output = output, .rows = rows, .out_dim = out_dim, .col_units = col_units, .tasks = tasks, .step = @max(1, tasks / (workers * 8)) };
-        if (workers <= 1) {
-            for (0..tasks) |index| shared.run(index);
-            return;
-        }
-        var contexts: [max_q4_k_parallel_workers]Worker = undefined;
-        var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
-        for (contexts[0..workers], jobs[0..workers]) |*ctx, *job| {
-            ctx.* = .{ .shared = &shared };
-            job.* = .{ .fn_ptr = Worker.job, .ctx = ctx };
-        }
-        try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
-    }
-
-    /// Shapes the program takes: the row-pair form holds a panel's operands
-    /// for every block of a row.
-    fn servesShape(rows: usize, in_dim: usize, out_dim: usize) bool {
-        return native_aarch64_i8mm and in_dim % 32 == 0 and out_dim % 2 == 0 and rows > 0 and in_dim <= q4_0_raw_row_max_in_dim and
-            in_dim / 32 <= q4_0_raw_matmul_max_row_blocks;
-    }
-
-    /// Projections of one shape whose matrices are all repacked; false
-    /// leaves them to `Q4_0Raw`.
-    fn routeStorages(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, storages: []const *const QuantizedStorage, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
-        if (!servesShape(rows, in_dim, out_dim)) return false;
-        var reps: [3][]const u8 = undefined;
-        for (storages, 0..) |storage, i| {
-            reps[i] = storage.preparedBytes(.pair_interleaved) orelse return false;
-            if (reps[i].len != out_dim * (in_dim / 32) * Q4_0RawLegacyBlocks.block_bytes) return false;
-        }
-        try route(allocator, io, input, reps[0..storages.len], biases, outputs, rows, in_dim, out_dim);
-        return true;
-    }
-
-    /// Projections of repacked Q4_0 matrices sharing one quantized activation.
-    fn route(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, reps: []const []const u8, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize) !void {
-        if (in_dim % 32 != 0 or rows == 0 or out_dim % 2 != 0 or in_dim > q4_0_raw_row_max_in_dim) return error.InvalidQuantizedLinearShape;
-        const row_blocks = in_dim / 32;
-        for (reps, outputs) |rep, output| if (rep.len != out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes or output.len < rows * out_dim) return error.InvalidQuantizedDataSize;
-        if (input.len < rows * in_dim) return error.InvalidQuantizedDataSize;
-        if (rows == 1) {
-            var q_row: [q4_0_raw_row_max_in_dim]u8 align(16) = undefined;
-            var s_row: [q4_0_raw_row_max_in_dim / 32]f32 = undefined;
-            var m_row: [q4_0_raw_row_max_in_dim / 32]i32 = undefined;
-            const quant_start = nativeQuantPhaseStart();
-            quantizeLegacyActivationInto(input[0..in_dim], q_row[0..in_dim], s_row[0..row_blocks], m_row[0..row_blocks], 1, in_dim, row_blocks);
-            noteNativeQuantPhase(.legacy_activation_quant, quant_start);
-            const compute_start = nativeQuantPhaseStart();
-            const one = Q4_0Raw.Rows{ .q_values = q_row[0..in_dim], .scales = s_row[0..row_blocks], .in_dim = in_dim, .row_blocks = row_blocks };
-            for (reps, biases, outputs) |rep, bias, output| try dispatch(io, one, undefined, rep, bias, output, 1, out_dim, row_blocks);
-            noteNativeQuantPhase(.legacy_compute, compute_start);
-            return;
-        }
-        const pair_count = RowPairs.pairCount(rows);
-        const value_bytes = pair_count * row_blocks * 64;
-        const scale_count = pair_count * row_blocks;
-        var v_stack: [q4_0_raw_row_max_in_dim]u8 align(16) = undefined;
-        var s_stack: [q4_0_raw_row_max_in_dim / 64]F32x4 = undefined;
-        const on_stack = value_bytes <= v_stack.len and scale_count <= s_stack.len;
-        var owned: ?struct { v: []u8, s: []F32x4 } = null;
-        defer if (owned) |o| {
-            allocator.free(o.v);
-            allocator.free(o.s);
-        };
-        if (!on_stack) {
-            const v = try allocator.alloc(u8, value_bytes);
-            errdefer allocator.free(v);
-            owned = .{ .v = v, .s = try allocator.alloc(F32x4, scale_count) };
-        }
-        const x = RowPairs{ .values = if (owned) |o| o.v else v_stack[0..value_bytes], .scales = if (owned) |o| o.s else s_stack[0..scale_count], .row_blocks = row_blocks };
-        const quant_start = nativeQuantPhaseStart();
-        try quantizeRowPairs(io, x, input[0 .. rows * in_dim], rows, in_dim);
-        noteNativeQuantPhase(.legacy_activation_quant, quant_start);
-        const compute_start = nativeQuantPhaseStart();
-        for (reps, biases, outputs) |rep, bias, output| try dispatch(io, undefined, x, rep, bias, output, rows, out_dim, row_blocks);
-        noteNativeQuantPhase(.legacy_compute, compute_start);
-    }
-};
-
-test "pair-interleaved layer matrices give the GGUF-block programs' bits at every row count" {
-    if (!native_aarch64_i8mm) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x7e9a);
-    const random = prng.random();
-    inline for (.{gguf_tensor_types.KnownTensorType.Q4_0}) |known| {
-        const tt: gguf_tensor_types.TensorType = .{ .known = known };
-        // 1,048 columns: whole panels; 1,050: a two-pair tail; 2: one pair.
-        for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1050 }, .{ 512, 2 } }) |shape| {
-            const k, const n = shape;
-            const weights = try a.alloc(f32, k * n);
-            defer a.free(weights);
-            for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 16.0;
-            const raw = switch (known) {
-                .Q4_0 => try quant_codec.quantizeQ4_0FromF32(a, weights),
-                .Q4_K => try quant_codec.quantizeQ4_KFromF32(a, weights),
-                .Q5_K => try quant_codec.quantizeQ5_KFromF32(a, weights),
-                else => try quant_codec.quantizeQ6_KFromF32(a, weights),
-            };
-            defer a.free(raw);
-            // A named layer matrix: preparation repacks it and releases nothing
-            // (heap bytes); an unnamed one keeps its GGUF blocks.
-            var storage = QuantizedStorage{ .allocator = a, .raw_bytes = try a.dupe(u8, raw), .raw_owned = true, .tensor_type = tt, .shape = try a.dupe(i64, &.{ @intCast(n), @intCast(k) }), .source_name = try a.dupe(u8, "blk.0.ffn_up.weight") };
-            defer storage.deinit();
-            try std.testing.expect(pairRepackServes(&storage));
-            try std.testing.expect(!nativePreparedStorageComplete(&storage, known));
-            try prepareNativeQuantizedStorage(&storage);
-            try std.testing.expect(nativePreparedStorageComplete(&storage, known));
-            const rep = storage.preparedBytes(.pair_interleaved) orelse return error.TestExpectedRepack;
-            try std.testing.expectEqual(raw.len, rep.len);
-            var unnamed = QuantizedStorage{ .allocator = a, .raw_bytes = raw, .raw_owned = false, .tensor_type = tt, .shape = storage.shape };
-            try std.testing.expect(!pairRepackServes(&unnamed));
-            for ([_]usize{ 1, 2, 3, 7, 15, 24, 66 }) |m| {
-                const input = try a.alloc(f32, m * k);
-                defer a.free(input);
-                for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 89 == 7) @as(f32, 12) else 1);
-                const expected = try a.alloc(f32, m * n);
-                defer a.free(expected);
-                const actual = try a.alloc(f32, m * n);
-                defer a.free(actual);
-                switch (known) {
-                    .Q4_0 => try Q4_0Raw.route(a, null, input, &.{raw}, &.{null}, &.{expected}, m, k, n),
-                    .Q4_K => try linearNoBiasKRawQ8KActivation(Q4KRawFormat, a, null, input, &.{raw}, &.{expected}, m, k, n, null),
-                    .Q5_K => try linearNoBiasKRawQ8KActivation(Q5KRawFormat, a, null, input, &.{raw}, &.{expected}, m, k, n, null),
-                    else => try linearNoBiasKRawQ8KActivation(Q6KRawFormat, a, null, input, &.{raw}, &.{expected}, m, k, n, null),
-                }
-                // The storage route reads the repacked bytes, serial and on the pool.
-                for ([_]?std.Io{ null, std.testing.io }) |io| {
-                    @memset(actual, std.math.nan(f32));
-                    try std.testing.expect(try linearNoBiasQuantized(io, &storage, input, actual, m, k, n));
-                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(expected)), @as([]const u32, @ptrCast(actual)));
-                }
-            }
-        }
-    }
-}
-
-test "Q4_0 pair-interleaved matrices give the GGUF-block program's bits at every row count" {
-    if (!native_aarch64_i8mm) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    inline for (.{ 1536, 6144 }) |in_dim| {
-        const row_blocks = in_dim / 32;
-        // 2 columns: one pair; 6: a one-pair panel tail; 300 and 1032 several groups.
-        for ([_]usize{ 2, 6, 300, 1032 }) |out_dim| {
-            const raw = try a.alloc(u8, out_dim * row_blocks * 18);
-            defer a.free(raw);
-            var prng = std.Random.DefaultPrng.init(out_dim + in_dim);
-            const random = prng.random();
-            for (0..out_dim * row_blocks) |b| {
-                const block = raw[b * 18 ..][0..18];
-                const d: f16 = @floatCast(0.001 + random.float(f32) * 0.05);
-                std.mem.writeInt(u16, block[0..2], @bitCast(d), .little);
-                random.bytes(block[2..18]);
-            }
-            const rep = try a.alloc(u8, raw.len);
-            defer a.free(rep);
-            Q4_0Pairs.repack(rep, raw, out_dim, row_blocks);
-            const bias = try a.alloc(f32, out_dim);
-            defer a.free(bias);
-            for (bias, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)));
-            for ([_]usize{ 1, 2, 3, 15, 64, 65, 130 }) |rows| {
-                const input = try a.alloc(f32, rows * in_dim);
-                defer a.free(input);
-                for (input, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.37) * (if (i % 97 == 3) @as(f32, 9) else 2);
-                const want = try a.alloc(f32, rows * out_dim);
-                defer a.free(want);
-                const got = try a.alloc(f32, rows * out_dim);
-                defer a.free(got);
-                for ([_]?[]const f32{ null, bias }) |b| {
-                    try Q4_0Raw.route(a, null, input, &.{raw}, &.{b}, &.{want}, rows, in_dim, out_dim);
-                    @memset(got, std.math.nan(f32));
-                    try Q4_0Pairs.route(a, null, input, &.{rep}, &.{b}, &.{got}, rows, in_dim, out_dim);
-                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(want)), @as([]const u32, @ptrCast(got)));
-                    @memset(got, std.math.nan(f32));
-                    try Q4_0Pairs.route(a, std.testing.io, input, &.{rep}, &.{b}, &.{got}, rows, in_dim, out_dim);
-                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(want)), @as([]const u32, @ptrCast(got)));
-                }
-            }
-        }
-    }
-}
 
 /// The int8 dot of one activation block with one Q4_0 block's centered
 /// nibbles (element `i` is `qs[i] & 15`, element `i + 16` is `qs[i] >> 4`,
