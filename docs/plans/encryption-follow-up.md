@@ -413,15 +413,85 @@ embedding returned HTTP 422 before scoring on the next walk.
 All 382 statement tests passed in 42 steps (log `e4d38bce12ed`),
 including both vector types with exclusion, deletion after capture
 and revocation before delivery. The wide cardinality regression also
-passed. Live graph qualification is open.
+passed. The live runs below use the repaired statement path.
 
 The second 16-case transfer run on `722529ef08c2` passed the workloads
 but failed report validation. A two-case rerun identified the document
 row count. Each restored shard keeps ten control rows and one untouched
 v0.3.12 document. With one new write, the three-shard destination must
 serve 34 rows on **each** voter. The relational destination has 31.
-All 40 focused verifier checks passed. Acceptance still requires a
-complete matching report.
+All 40 focused verifier checks passed. The next complete run below
+includes both the original rows and the control table.
+
+### January 1 UTC retention across promotion and rewrap
+
+On CLI `3d4f57dccaca`, all four v0.3.12 Raft verifier upgrades passed
+in 276.78 seconds (report `a621fad56f79`). The [authenticated standby
+case](../../zig/e2e/antfly/test_standby.py) passed in 55.32 seconds
+(report `57cedffcc787`) with both document and relational pages held
+by a still-authorized sibling of the withdrawn credential.
+
+| Request with an authorized credential | Before promotion | After promotion | After auth rewrap and cold restart |
+| --- | --- | --- | --- |
+| Resume the original page | 200 with the original image | 503 on the former primary, 409 on the promoted writer | 409 on the promoted writer |
+| Capture and resume the current image | 200 on both requests | 200 on both requests | 200 on both requests |
+
+The promoted writer also resumed its own warm page across the restart.
+The revoked credential received 401 before and after the successful
+resume. Only the stopped promoted writer changed its auth wrapping key.
+The former primary still depends on its original key. The report verifier
+requires distinct responses for both readers in both storage modes.
+The 326 report tests and 571 offline migration and promotion tests passed.
+
+The [voter drill](../../zig/e2e/antfly/voter_qualification.py) now opens
+the survivor's transaction before rewrapping a stopped peer and checks
+the same transaction after rejoin. The survivor owns its own physical
+snapshot. The native donor tests separately check key retention.
+A Raft run reached replacement while the placement request was still
+pending. The [reconciler](../../zig/pkg/antfly/src/metadata/reconciler.zig)
+can clear that request after the old node reports safe shutdown.
+The drill now requires a single poll in which every metadata peer sees
+the exact successor placements, no request and a safe shutdown receipt.
+It retains the original 120-second deadline. All 130 focused checks passed.
+
+The first run with that deadline on `016167cd0a44` stopped at both
+Raft drains. All three metadata peers still held the same request
+after moving all three ranges and reporting the old voter safe.
+The [forced scan](../../zig/pkg/antfly/src/metadata/reconciler.zig)
+defers the request while an adjacent pair is below the five-minute
+merge age. The second case ran for less than five minutes including
+its source and backup. The voter fixtures now use the expected number
+of restored or post-split ranges as the minimum. The restore keeps
+the configured split checks and merge age. The deadline and all-peer
+check remain unchanged. Standalone merge cases keep their own limits.
+The 125 focused reader, polling and observation checks passed.
+
+### January 1 UTC release transfers and retained graph reads
+
+The complete v0.3.12 Raft [transfer report](../../scripts/recovery/local_transport.py)
+passed validation with CLI `3d4f57dccaca` in 1,761.82 seconds
+(report `7a4628b59aa5`). All eight direct and eight rolling cases passed.
+Each of the four rolling orders verified 18 plaintext primaries and 34
+recovered rows per voter for documents, and nine primaries and 31 rows
+per voter for relational data.
+
+The following runs used the stripped Debug CLI `016167cd0a44` or
+library `eb0d6c2d2e24` from `38aa51c0e6`. The [graph cases](../../zig/e2e/antfly/test_context_sources_auth.py)
+observed HTTP 403 after revocation for text walks, named dense and
+sparse seeds and snippets. These were selected cases within each
+backend's broader suite. The wheel digest identifies a locally built
+Darwin arm64 wheel.
+
+| Check | Passed | Seconds | Report or wheel SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| QuePaxa graph and ranked grants | 4 | 506.23 | `7961caaa0fa5` |
+| Raft graph, artifact vector and ranked grants | 5 | 431.28 | `71b116dc1d9b` |
+| Installed embedded wheel | 115 | 120.98 | `b86e917de628` |
+
+The merge of [#2346](https://github.com/antflydb/antfly/pull/2346)
+postdates these binaries. The additional tests at `26651a2b89` check
+how a provider disconnect is reported when a grant is withdrawn or
+the caller cancels during dispatch.
 
 ### Earlier checkpoint
 
