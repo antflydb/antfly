@@ -20450,6 +20450,12 @@ fn bertPublicTaskCase115a(comptime use_metal: bool) !void {
         .backend_data = if (use_metal) .{ .metal = .{ .allocator = a, .prefix = "", .lazy_weights = .empty } } else .{ .native = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty } },
     };
     defer if (comptime use_metal) @import("../backends/compute_factory.zig").closeMetalWeights(a, &arch.backend_data.metal) else arch.backend_data.native.deinitOwned();
+    // The planned dispatch keeps its plans on the session, as `archClose`
+    // would free them (before the backend).
+    defer if (arch.plan_cache) |cache| {
+        cache.deinit();
+        a.destroy(cache);
+    };
     if (comptime use_metal) {
         var weights = NativeData{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
         defer weights.deinitOwned();
