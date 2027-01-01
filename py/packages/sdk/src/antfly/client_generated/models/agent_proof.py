@@ -17,7 +17,8 @@ class AgentProof:
     """Experimental. Outcome of the `reason` tool for this run. A proof records the
     query the model ran in support of its answer and the rows the engine bound for
     it. It does not verify that the stored facts are correct, nor that the answer
-    follows from the rows. The shape may change while experimental.
+    follows from the rows; `answer_in_bindings` reports only whether the answer
+    restates a returned value. The shape may change while experimental.
 
         Attributes:
             status (AgentProofStatus): - proven: a query the model ran in support of its answer bound at least one row;
@@ -33,6 +34,14 @@ class AgentProof:
                 truncated.
             truncated (bool | Unset): True when `bindings` omits rows to stay within the result limit.
             attempts (int | Unset): Number of queries the model submitted, including exploration and rejected ones.
+            answer_in_bindings (bool | Unset): Present on the final result when `status` is `proven` and an answer was
+                generated.
+                True when the answer text contains at least one value from `bindings`, compared
+                case-insensitively on whole words and numbers. False when none of the returned
+                values appears in the answer: the model then derived its answer after the query
+                or took it from another source, and the rows do not state it. True is weak
+                evidence, since a short value can occur in an answer by chance; false is the
+                useful signal. Absent when `bindings` is truncated and no retained value matched.
     """
 
     status: AgentProofStatus
@@ -42,6 +51,7 @@ class AgentProof:
     bindings: list[list[Any]] | Unset = UNSET
     truncated: bool | Unset = UNSET
     attempts: int | Unset = UNSET
+    answer_in_bindings: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,6 +77,8 @@ class AgentProof:
 
         attempts = self.attempts
 
+        answer_in_bindings = self.answer_in_bindings
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -85,6 +97,8 @@ class AgentProof:
             field_dict["truncated"] = truncated
         if attempts is not UNSET:
             field_dict["attempts"] = attempts
+        if answer_in_bindings is not UNSET:
+            field_dict["answer_in_bindings"] = answer_in_bindings
 
         return field_dict
 
@@ -112,6 +126,8 @@ class AgentProof:
 
         attempts = d.pop("attempts", UNSET)
 
+        answer_in_bindings = d.pop("answer_in_bindings", UNSET)
+
         agent_proof = cls(
             status=status,
             graph=graph,
@@ -120,6 +136,7 @@ class AgentProof:
             bindings=bindings,
             truncated=truncated,
             attempts=attempts,
+            answer_in_bindings=answer_in_bindings,
         )
 
         agent_proof.additional_properties = d

@@ -41,6 +41,7 @@ WRITE = "CREATE (n:Node {id: 'intruder'})"
 UNKNOWN_LABEL = "MATCH (p:Missing) RETURN p.name LIMIT 5"
 PEOPLE = "MATCH (p:Node) RETURN p.name LIMIT 10"
 LEADER = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'payments' RETURN p.name LIMIT 5"
+COMPUTED = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'payments' RETURN p.name, size(p.name) AS letters LIMIT 5"
 NO_MATCH = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'absent' RETURN p.name LIMIT 5"
 
 
@@ -312,6 +313,7 @@ def test_reason_repairs_rejected_queries_and_reports_a_proof(reason_runtime, str
     assert proof["columns"] == ["p.name"]
     assert proof["bindings"] == [[{"type": "string", "value": "Dana Li"}]]
     assert proof["attempts"] == 4
+    assert proof["answer_in_bindings"] is True
     outcomes = [
         (s["status"], s.get("details", {}).get("outcome"))
         for s in result["steps"]
@@ -337,6 +339,38 @@ def test_reason_exploration_alone_is_evidence_but_not_a_proof(reason_runtime):
     assert result["proof"]["status"] == "not_proven"
     assert result["proof"]["attempts"] == 2
     assert "query" not in result["proof"]
+    assert "answer_in_bindings" not in result["proof"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "restated"),
+    [("The name has 7 letters.", True), ("The name has 8 letters.", False)],
+)
+def test_reason_reports_whether_the_answer_restates_a_computed_value(
+    reason_runtime, answer, restated
+):
+    url, payload, state, _sql = reason_runtime
+    # The engine does the derivation, so the proof row states the result and
+    # an answer that disagrees with every returned value is flagged.
+    state["script"] = [COMPUTED]
+    state["answer"] = answer
+    response = requests.post(url + "/agents/retrieval", json=payload, timeout=60)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["generation"] == answer
+    proof = result["proof"]
+    assert proof["status"] == "proven"
+    assert proof["columns"] == ["p.name", "letters"]
+    assert proof["bindings"] == [
+        [{"type": "string", "value": "Dana Li"}, {"type": "integer", "value": 7}]
+    ]
+    assert proof["answer_in_bindings"] is restated
+    prompt = "\n".join(
+        m["content"]
+        for m in state["generations"][0]["messages"]
+        if m["role"] == "system"
+    )
+    assert "do the derivation in the answer query" in prompt
 
 
 def test_reason_without_bound_rows_is_not_proven_and_not_an_answer(reason_runtime):

@@ -37,7 +37,8 @@ class RetrievalAgentResult:
         proof (AgentProof | Unset): Experimental. Outcome of the `reason` tool for this run. A proof records the
             query the model ran in support of its answer and the rows the engine bound for
             it. It does not verify that the stored facts are correct, nor that the answer
-            follows from the rows. The shape may change while experimental.
+            follows from the rows; `answer_in_bindings` reports only whether the answer
+            restates a returned value. The shape may change while experimental.
         context_management (list[AgentContextEvent] | Unset): Per-model-call preparation diagnostics, also emitted as
             context_management SSE events.
         id (str | Unset): Unique response ID for logging and tracing Example: ragr_cr3ig20h5tbs73e3ahrg.

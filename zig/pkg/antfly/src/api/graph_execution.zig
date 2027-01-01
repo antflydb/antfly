@@ -1504,3 +1504,12 @@ test "graph readiness failures remain retryable after topology refresh is exhaus
     try std.testing.expectEqual(@as(u16, 503), httpStatus(error.TopologyChanged));
     try std.testing.expectEqual(@as(u16, 503), httpStatus(error.DocIdentityNamespaceMismatch));
 }
+
+test "every function the reason prompt offers exists in the Cypher catalogue" {
+    for (@import("agent_reason.zig").functions) |name| {
+        if (cypher.functions.lookup(name) == null) {
+            std.debug.print("reason prompt names unknown function {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}

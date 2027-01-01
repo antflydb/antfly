@@ -68,7 +68,11 @@ class EvalReasonTest(unittest.TestCase):
                 row,
                 {
                     "generation": "Dana Li",
-                    "proof": {"status": "proven", "query": "MATCH ..."},
+                    "proof": {
+                        "status": "proven",
+                        "query": "MATCH ...",
+                        "answer_in_bindings": True,
+                    },
                     "usage": {"llm_calls": 3},
                     "tool_calls_made": 2,
                 },
@@ -93,6 +97,9 @@ class EvalReasonTest(unittest.TestCase):
         self.assertEqual(summary["f1_when_bound"], 1.0)
         self.assertEqual(summary["f1_when_not_bound"], 0.0)
         self.assertEqual(summary["incomplete_proofs"], 1)
+        self.assertEqual(summary["proven_answer_not_in_rows"], 0)
+        self.assertEqual(summary["f1_when_answer_in_rows"], 1.0)
+        self.assertIsNone(summary["f1_when_answer_not_in_rows"])
         self.assertEqual(summary["mean_llm_calls"], 3)
         # An arm without the tool has no bound questions and no proof metrics.
         plain = eval_reason.summarize(

@@ -1978,7 +1978,7 @@ fn executeLowered(
         .status = if (model_budget_exhausted) .incomplete else .completed,
         .usage = model_usage,
         .context_management = if (context_events.items.len > 0) context_events.items else null,
-        .proof = if (reason_tracker) |tracker| tracker.proof() else null,
+        .proof = if (reason_tracker) |tracker| try tracker.finalProof(arena, generated_content) else null,
         .hits = try hit_list.toOwnedSlice(arena),
         .steps = steps,
         .strategy_used = detectAggregateStrategy(strategies.items),
@@ -14042,6 +14042,8 @@ test "retrieval agent reason tool repairs a rejected query and reports a proof" 
         try std.testing.expectEqualStrings("p.name", proof.columns.?[0]);
         try std.testing.expectEqual(@as(usize, 1), proof.bindings.?.len);
         try std.testing.expectEqual(@as(i64, 3), proof.attempts.?);
+        // The answer names the person the supporting query returned.
+        try std.testing.expectEqual(true, proof.answer_in_bindings.?);
     }
 
     // A model that only explores gets its rows and may answer from them, but
@@ -14059,6 +14061,7 @@ test "retrieval agent reason tool repairs a rejected query and reports a proof" 
         try std.testing.expectEqualStrings("not_proven", parsed.value.proof.?.status);
         try std.testing.expect(parsed.value.proof.?.query == null);
         try std.testing.expectEqual(@as(i64, 3), parsed.value.proof.?.attempts.?);
+        try std.testing.expect(parsed.value.proof.?.answer_in_bindings == null);
     }
 
     // No bound rows is "not proven"; a budget stop is "incomplete". Neither

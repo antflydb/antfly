@@ -163,6 +163,7 @@ def score(row: dict, result: dict | None, seconds: float, error: str | None) -> 
         "wrong": not abstained(answer) and value == 0.0,
         "proof_status": proof.get("status"),
         "proof_query": proof.get("query"),
+        "answer_in_bindings": proof.get("answer_in_bindings"),
         "agent_status": result.get("status"),
         "llm_calls": (result.get("usage") or {}).get("llm_calls"),
         "tool_calls": result.get("tool_calls_made"),
@@ -192,6 +193,17 @@ def summarize(records: list[dict]) -> dict:
         "f1_when_bound": _mean([r["f1"] for r in bound]),
         "f1_when_not_bound": _mean(
             [r["f1"] for r in records if r["proof_status"] != "proven"]
+        ),
+        # Proven runs whose answer restates no returned value: the model
+        # derived the answer after the query instead of in it.
+        "proven_answer_not_in_rows": sum(
+            r.get("answer_in_bindings") is False for r in bound
+        ),
+        "f1_when_answer_in_rows": _mean(
+            [r["f1"] for r in bound if r.get("answer_in_bindings") is True]
+        ),
+        "f1_when_answer_not_in_rows": _mean(
+            [r["f1"] for r in bound if r.get("answer_in_bindings") is False]
         ),
         "incomplete_proofs": sum(r["proof_status"] == "incomplete" for r in records),
         "mean_seconds": _mean([r["seconds"] for r in records]),

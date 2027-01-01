@@ -14274,7 +14274,8 @@ export interface components {
          * @description Experimental. Outcome of the `reason` tool for this run. A proof records the
          *     query the model ran in support of its answer and the rows the engine bound for
          *     it. It does not verify that the stored facts are correct, nor that the answer
-         *     follows from the rows. The shape may change while experimental.
+         *     follows from the rows; `answer_in_bindings` reports only whether the answer
+         *     restates a returned value. The shape may change while experimental.
          */
         AgentProof: {
             /**
@@ -14296,6 +14297,16 @@ export interface components {
             truncated?: boolean;
             /** @description Number of queries the model submitted, including exploration and rejected ones. */
             attempts?: number;
+            /**
+             * @description Present on the final result when `status` is `proven` and an answer was generated.
+             *     True when the answer text contains at least one value from `bindings`, compared
+             *     case-insensitively on whole words and numbers. False when none of the returned
+             *     values appears in the answer: the model then derived its answer after the query
+             *     or took it from another source, and the rows do not state it. True is weak
+             *     evidence, since a short value can occur in an answer by chance; false is the
+             *     useful signal. Absent when `bindings` is truncated and no retained value matched.
+             */
+            answer_in_bindings?: boolean;
         };
         /** @description Result from the retrieval agent */
         RetrievalAgentResult: {

@@ -208,7 +208,7 @@ pub const AgentDecision = struct {
     }
 };
 
-/// Experimental. Outcome of the `reason` tool for this run. A proof records the query the model ran in support of its answer and the rows the engine bound for it. It does not verify that the stored facts are correct, nor that the answer follows from the rows. The shape may change while experimental.
+/// Experimental. Outcome of the `reason` tool for this run. A proof records the query the model ran in support of its answer and the rows the engine bound for it. It does not verify that the stored facts are correct, nor that the answer follows from the rows; `answer_in_bindings` reports only whether the answer restates a returned value. The shape may change while experimental.
 pub const AgentProof = struct {
     /// - proven: a query the model ran in support of its answer bound at least one row; `query`, `columns` and `bindings` describe it. Exploration queries never count. - not_proven: no supporting query bound a row. The answer, if any, came from exploration rows or ordinary retrieval. - incomplete: no supporting query bound a row and a query stopped at an execution budget, so an empty result says nothing about absence.
     status: []const u8,
@@ -224,6 +224,8 @@ pub const AgentProof = struct {
     truncated: ?bool = null,
     /// Number of queries the model submitted, including exploration and rejected ones.
     attempts: ?i64 = null,
+    /// Present on the final result when `status` is `proven` and an answer was generated. True when the answer text contains at least one value from `bindings`, compared case-insensitively on whole words and numbers. False when none of the returned values appears in the answer: the model then derived its answer after the query or took it from another source, and the rows do not state it. True is weak evidence, since a short value can occur in an answer by chance; false is the useful signal. Absent when `bindings` is truncated and no retained value matched.
+    answer_in_bindings: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -234,6 +236,7 @@ pub const AgentProof = struct {
         .{ "bindings", "bindings", true },
         .{ "truncated", "truncated", true },
         .{ "attempts", "attempts", true },
+        .{ "answer_in_bindings", "answer_in_bindings", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
