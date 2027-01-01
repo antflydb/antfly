@@ -11322,7 +11322,10 @@ pub fn antfly_db_add_index_json(handle_ptr: ?*anyopaque, config_json: capi.Slice
                 error.Busy => break :blk true,
                 else => return capi.mapError(err),
             };
-            break :blk false;
+            // The public wait includes activation. A committed but gated
+            // generation must release admission between observations too.
+            const admitted = database.indexGenerationAdmitted(name, generation) catch |err| return capi.mapError(err);
+            break :blk !admitted;
         };
         if (!pending) return .ok;
         const now = monotonicNowNs();
@@ -13336,6 +13339,38 @@ test "capi resolver invalid inline declarations reject before replay activity or
         defer a.free(identities);
         try std.testing.expectEqual(@as(usize, 0), identities.len);
     }
+}
+
+test "capi resolver replacement public wait requires serving admission after catalog commit" {
+    var directory = try TestDirectory.init("replacement-public-wait-activation");
+    defer directory.cleanup();
+    const handle = try openDirectoryHandleAlloc(directory.path(), .{ .storage_kind = .directory, .profile = .hosted });
+    const id = try publishHandle(handle);
+    defer antfly_db_close(id);
+    const old =
+        \\{"name":"old","type":"graph","edge_types":[{"name":"R","field":"links"}]}
+    ;
+    const replacement =
+        \\{"name":"new","type":"graph","replaces":"old","edge_types":[{"name":"R","field":"new_links"}],"wait":{"timeout_ms":0}}
+    ;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_index_json(id, .fromSlice(old)));
+    try std.testing.expectEqual(capi.ErrorCode.busy, antfly_db_add_index_json(id, .fromSlice(replacement)));
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_run_until_idle(id));
+
+    // Recreate the interval between the catalog swap and finalization on
+    // a manual owner, with no worker or sleep needed to hold that interval.
+    const database = handle.database();
+    const generation = database.indexGeneration("new") orelse return error.TestUnexpectedResult;
+    try database.core.index_manager.markUnscopedRepairUnavailable("new");
+    try database.waitGraphReplacement("new", generation, 0);
+    try std.testing.expectEqual(capi.ErrorCode.busy, antfly_db_add_index_json(id, .fromSlice(replacement)));
+    try std.testing.expect(database.core.index_manager.repairUnavailable("new"));
+
+    database.core.index_manager.clearUnscopedRepairUnavailable("new");
+    try std.testing.expectError(error.Cancelled, database.indexGenerationAdmitted("old", generation));
+    try std.testing.expectError(error.Cancelled, database.indexGenerationAdmitted("new", generation +% 1));
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_index_json(id, .fromSlice(replacement)));
+    try std.testing.expectEqual(generation, database.indexGeneration("new").?);
 }
 
 test "capi resolver replacement public waits retain admission generation across quanta" {

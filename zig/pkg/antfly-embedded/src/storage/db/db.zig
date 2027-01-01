@@ -48765,6 +48765,18 @@ pub const DB = struct {
         return cfg.coverage_generation;
     }
 
+    /// The catalog can commit before activation clears the serving gate.
+    /// Observe the gate and its generation together so a newly reused name
+    /// cannot satisfy a wait for the previous incarnation.
+    pub fn indexGenerationAdmitted(self: *DB, name: []const u8, generation: u64) error{Cancelled}!bool {
+        const manager = self.core.index_manager;
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        const cfg = manager.get(name) orelse return error.Cancelled;
+        if (cfg.coverage_generation != generation) return error.Cancelled;
+        return !manager.repairUnavailableAssumeCatalog(name);
+    }
+
     fn graphReplacementGenerationCommitted(self: *DB, name: []const u8, generation: u64) !bool {
         const actual = self.indexGeneration(name) orelse return false;
         if (actual != generation) return error.Cancelled;
