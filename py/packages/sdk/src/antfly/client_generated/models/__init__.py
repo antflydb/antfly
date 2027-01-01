@@ -1051,6 +1051,12 @@ from .graph_result_row import GraphResultRow
 from .graph_result_stats import GraphResultStats
 from .graph_row_count_aggregate import GraphRowCountAggregate
 from .graph_row_count_target import GraphRowCountTarget
+from .graph_rule_predicate import GraphRulePredicate
+from .graph_rule_predicate_origin import GraphRulePredicateOrigin
+from .graph_rule_predicate_recursion import GraphRulePredicateRecursion
+from .graph_rule_preview import GraphRulePreview
+from .graph_rule_preview_evaluation import GraphRulePreviewEvaluation
+from .graph_rule_preview_request import GraphRulePreviewRequest
 from .graph_shortest_path import GraphShortestPath
 from .graph_shortest_path_query import GraphShortestPathQuery
 from .graph_traversal import GraphTraversal
@@ -4017,6 +4023,12 @@ __all__ = (
     "GraphResultStats",
     "GraphRowCountAggregate",
     "GraphRowCountTarget",
+    "GraphRulePredicate",
+    "GraphRulePredicateOrigin",
+    "GraphRulePredicateRecursion",
+    "GraphRulePreview",
+    "GraphRulePreviewEvaluation",
+    "GraphRulePreviewRequest",
     "GraphShortestPath",
     "GraphShortestPathQuery",
     "GraphTraversal",

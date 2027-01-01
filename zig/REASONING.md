@@ -664,6 +664,50 @@ The NLI `verifier` producer is still not built, so a `proven` result means the
 engine derived the rows from stored facts, not that those facts are faithful
 to their sources. Keep the tool to evaluation and opt-in use until it lands.
 
+### Rule language
+
+The first part of phase 4 is in the tree, ahead of phases 2 and 3, as an
+experimental preview. Rules are not stored and queries cannot use them yet.
+
+What shipped:
+
+- **Library.** `lib/datalog` parses rules and property directives, checks
+  them against the predicates a graph stores, and lowers one predicate to a
+  Cypher statement. It has no dependency on the server.
+- **Admission.** A program is rejected, with a source span, for a syntax
+  error, an unknown predicate, inconsistent arity, a rule that defines a
+  stored predicate, an unsafe variable, or negation through recursion. Each
+  predicate gets a stratum and a recursion class: `none`, `linear` or
+  `general`.
+- **Lowering.** Non-recursive rules, `transitive`, `symmetric`, `inverse`
+  and `sub_predicate` become one read-only statement: a `MATCH` per atom,
+  `NOT EXISTS` for negation, and `UNION` across alternative derivations.
+  Recursion written as rules is refused, and so is `transitive` over a
+  predicate that rules or `inverse` define. Those need the fixpoint
+  evaluator.
+- **Preview.** `POST /graphs/{graphName}/rules/preview` takes rule text and a
+  predicate name. It returns the admitted predicates, the statement the
+  predicate lowers to, and the facts that statement binds under the caller's
+  permissions. A predicate that cannot be lowered returns
+  `fixpoint_required` with the reason and is not run.
+
+Where it differs from the design in this document:
+
+| Design | Now |
+| --- | --- |
+| `PUT /graphs/{graphName}/rules` stores a versioned rule set; `?dry_run=true` previews it | Only the preview exists, as its own route. Nothing is stored |
+| Queries and the `reason` tool see derived predicates as relationship types | Not built. A derived predicate can only be previewed |
+| Predicate properties are declared on the predicate catalog | Declared as directives in the rule text |
+| A binary predicate maps to a relationship by the catalog | Its name must equal a relationship type; a unary predicate must equal a label. Other names are written in quotes |
+| A preview reports counts and sample facts | It returns the full bounded query result |
+| Transitive closure over derived predicates | Refused until phase 6 |
+
+Code:
+
+- `lib/datalog/src`: `parser.zig`, `analysis.zig` and `lower.zig`.
+- `pkg/antfly/src/api/graph_execution.zig`: `previewRules`.
+- `e2e/antfly/test_graph_rules.py`: the preview against a real graph.
+
 ## Evaluation Gate
 
 Phase 1 ships with an evaluation, and phases 4 to 6 proceed only if it

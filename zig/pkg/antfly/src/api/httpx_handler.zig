@@ -13487,6 +13487,44 @@ pub const AntflyApiHandler = struct {
         @import("protected_future.zig").wait(runtime_io, &future);
         return job.reply.release(ctx, admission, std.heap.page_allocator);
     }
+    const GraphRulePreviewJob = struct {
+        server: *http_server_mod.ApiHttpServer,
+        identity: *?AuthenticatedIdentity,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        name: []const u8,
+        body: []const u8,
+        completion_io: std.Io,
+        done: std.Io.Event = .unset,
+        reply: GraphReply = .{},
+        fn run(self: *@This()) void {
+            defer self.done.set(self.completion_io);
+            const reply = &self.reply;
+            reply.result = @import("graph_execution.zig").previewRules(std.heap.page_allocator, self.server, self.identity, self.context, self.name, self.body, &reply.diagnostic, &reply.write_outcome) catch |err| {
+                reply.failure = err;
+                return;
+            };
+        }
+    };
+    /// Experimental: checks a rule program and runs one predicate of it. The
+    /// route needs graph admin, like the rule catalog it previews.
+    pub fn previewGraphRules(self: *AntflyApiHandler, ctx: *httpx.Context, graph_name: []const u8) !httpx.Response {
+        _ = graph_name;
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admission = ApiHttpServer.ManagedReadFence.agent(identity);
+        const route = (try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path))) orelse return jsonErrorResponse(ctx, 400, "invalid graph target");
+        defer route.deinit(ctx.allocator);
+        const name = route.name orelse return jsonErrorResponse(ctx, 400, "invalid graph target");
+        const body = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing rule preview body");
+        if (body.len > 128 << 10) return jsonErrorResponse(ctx, 413, "rule preview request exceeds 128 KiB");
+        const runtime_io = http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg) orelse return jsonErrorResponse(ctx, 503, "graph execution capacity unavailable");
+        var job: GraphRulePreviewJob = .{ .server = self.api_server, .identity = &identity, .context = tableMutationContext(ctx, &identity), .name = name, .body = body, .completion_io = ctx.io };
+        var future = runtime_io.concurrent(GraphRulePreviewJob.run, .{&job}) catch return jsonErrorResponse(ctx, 503, "graph execution capacity unavailable");
+        job.done.waitUncancelable(ctx.io);
+        @import("protected_future.zig").wait(runtime_io, &future);
+        return job.reply.release(ctx, admission, std.heap.page_allocator);
+    }
     pub fn getQuerySource(self: *AntflyApiHandler, ctx: *httpx.Context, source_name: []const u8) !httpx.Response {
         _ = source_name;
         return self.catalogResource(ctx, null);

@@ -3066,6 +3066,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/db/v1/graphs/{graphName}/rules/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                graphName: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview rules over a named graph
+         * @description Checks a rule program against the graph and runs one of its predicates without storing anything. Rules are Datalog with stratified negation. A binary predicate names a relationship type and a unary one names a label; a constant names the node whose key property equals it. A name that is not a lowercase word is written in single quotes, as in `'LEADS'(P, T)`.
+         *
+         *     The program is rejected with `400` and a source span when it has a syntax error, uses an unknown predicate, is unsafe, or is not stratifiable. An admitted predicate that can be rewritten into one graph statement is executed under the caller's graph, table and row permissions and its facts are returned. A predicate that needs recursion beyond a `transitive` property is reported as `fixpoint_required` and is not executed.
+         *
+         *     Experimental. Requires graph admin permission, as rule authoring will.
+         */
+        post: operations["previewGraphRules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/db/v1/tablespaces": {
         parameters: {
             query?: never;
@@ -15995,6 +16021,48 @@ export interface components {
             intermediate_states?: number;
             path_depth?: number;
             recursion_depth?: number;
+        };
+        GraphRulePreviewRequest: {
+            /** @description Rule program text: property directives such as `:- transitive(reports_to).` and rules such as `owner(S, P) :- part_of(S, T), leads(P, T), not departed(P).` */
+            rules: string;
+            /** @description The predicate to preview. It must be stored in the graph or defined by `rules`. */
+            predicate: string;
+            /**
+             * @description Node property that identifies a node. Constants and comparisons in rules use it, and it is the value returned for each argument.
+             * @default id
+             */
+            key_property?: string;
+            limits?: components["schemas"]["GraphQueryLimits"];
+        };
+        GraphRulePredicate: {
+            name: string;
+            arity: number;
+            /** @enum {string} */
+            origin: "stored" | "derived";
+            /** @description Evaluation layer. A predicate is evaluated after every predicate in a lower stratum; stored predicates are 0. */
+            stratum: number;
+            /**
+             * @description `general` is mutual or nonlinear recursion, which cannot run as a query.
+             * @enum {string}
+             */
+            recursion: "none" | "linear" | "general";
+            /** @description True when the predicate, or one it depends on, is defined with `not`. Its facts then hold for the stored fact set, not for the world. */
+            uses_negation: boolean;
+        };
+        GraphRulePreview: {
+            predicate: string;
+            /** @enum {string} */
+            evaluation: "query_time" | "fixpoint_required";
+            /** @description Why the predicate cannot run as a query. Present when `evaluation` is `fixpoint_required`. */
+            reason?: string;
+            /** @description The statement the predicate was rewritten to. Present when `evaluation` is `query_time`. */
+            cypher?: string;
+            /** @description Number of alternative derivations joined in `cypher`. */
+            branches?: number;
+            /** @description Every predicate the program reads or defines, stored ones first, then derived ones in evaluation order. */
+            predicates: components["schemas"]["GraphRulePredicate"][];
+            /** @description The predicate's facts, one row per fact with one column per argument. Present when `evaluation` is `query_time`. */
+            result?: components["schemas"]["GraphQueryResult"];
         };
         GraphQueryRequest: {
             query: string;
@@ -41403,6 +41471,69 @@ export interface operations {
             };
             /** @description Graph write exceeds transaction capacity */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Query capacity or resource budget exhausted */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Required owner unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    previewGraphRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                graphName: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GraphRulePreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description The admitted program, and the previewed predicate's facts when it can run as a query */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GraphRulePreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Graph or underlying table access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            /** @description Catalog or policy generation changed */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

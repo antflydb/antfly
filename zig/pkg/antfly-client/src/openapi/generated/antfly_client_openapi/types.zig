@@ -21899,6 +21899,86 @@ pub const GraphRowCountTarget = enum {
     }
 };
 
+pub const GraphRulePredicate = struct {
+    name: []const u8,
+    arity: i64,
+    origin: []const u8,
+    /// Evaluation layer. A predicate is evaluated after every predicate in a lower stratum; stored predicates are 0.
+    stratum: i64,
+    /// `general` is mutual or nonlinear recursion, which cannot run as a query.
+    recursion: []const u8,
+    /// True when the predicate, or one it depends on, is defined with `not`. Its facts then hold for the stored fact set, not for the world.
+    uses_negation: bool,
+};
+
+pub const GraphRulePreview = struct {
+    predicate: []const u8,
+    evaluation: []const u8,
+    /// Why the predicate cannot run as a query. Present when `evaluation` is `fixpoint_required`.
+    reason: ?[]const u8 = null,
+    /// The statement the predicate was rewritten to. Present when `evaluation` is `query_time`.
+    cypher: ?[]const u8 = null,
+    /// Number of alternative derivations joined in `cypher`.
+    branches: ?i64 = null,
+    /// Every predicate the program reads or defines, stored ones first, then derived ones in evaluation order.
+    predicates: []const GraphRulePredicate,
+    /// The predicate's facts, one row per fact with one column per argument. Present when `evaluation` is `query_time`.
+    result: ?GraphQueryResult = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "predicate", "predicate", false },
+        .{ "evaluation", "evaluation", false },
+        .{ "reason", "reason", true },
+        .{ "cypher", "cypher", true },
+        .{ "branches", "branches", true },
+        .{ "predicates", "predicates", false },
+        .{ "result", "result", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
+pub const GraphRulePreviewRequest = struct {
+    /// Rule program text: property directives such as `:- transitive(reports_to).` and rules such as `owner(S, P) :- part_of(S, T), leads(P, T), not departed(P).`
+    rules: []const u8,
+    /// The predicate to preview. It must be stored in the graph or defined by `rules`.
+    predicate: []const u8,
+    /// Node property that identifies a node. Constants and comparisons in rules use it, and it is the value returned for each argument.
+    key_property: ?[]const u8 = null,
+    limits: ?GraphQueryLimits = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "rules", "rules", false },
+        .{ "predicate", "predicate", false },
+        .{ "key_property", "key_property", true },
+        .{ "limits", "limits", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
 /// Find the best path from `from` to `to` in the requested stored-edge direction.
 pub const GraphShortestPath = struct {
     edge_filter: ?GraphRelationshipFilter = null,

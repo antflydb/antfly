@@ -146,6 +146,117 @@ pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer,
     return describeGraphAlloc(a, scratch, graph, schemas);
 }
 
+/// Checks a rule program against a named graph and, when the chosen
+/// predicate can be rewritten into one statement, runs it. Nothing is stored.
+/// A rejected program returns `error.InvalidRule` with the span and message
+/// in `diagnostic`; the span indexes the request's `rules` text.
+pub fn previewRules(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, diagnostic: *cypher.compiler.Diagnostic, write_outcome: *WriteOutcome) !Delivery {
+    try context.ensureActive();
+    if (!validGraphName(name)) return error.CatalogNotFound;
+    if (identity.*) |principal| {
+        if (!server_mod.permissionsAllow(principal.permissions, .graph, name, .read)) return error.Forbidden;
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const Request = struct { rules: []const u8, predicate: []const u8, key_property: []const u8 = "id", limits: ?std.json.Value = null };
+    const request = std.json.parseFromSliceLeaky(Request, scratch, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            diagnostic.* = .{ .message = "A rule preview needs `rules` and `predicate`, with optional `key_property` and `limits`." };
+            return error.InvalidRulePreviewRequest;
+        },
+    };
+
+    const selection = try GraphSelection.read(scratch, server, context, name);
+    const graph = try domain.graphForExecution(scratch, selection.record);
+    var base: std.ArrayList(cypher.rules.BasePredicate) = .empty;
+    for (graph.labels) |label| try base.append(scratch, .{ .name = label.name, .arity = 1 });
+    for (graph.relationships) |relationship| try base.append(scratch, .{ .name = relationship.name, .arity = 2 });
+
+    var rule_diagnostic: cypher.rules.Diagnostic = .{};
+    const preview = previewPlan(scratch, request.rules, request.predicate, request.key_property, base.items, &rule_diagnostic) catch |err| switch (err) {
+        error.InvalidRule => {
+            diagnostic.* = .{ .span = .{ .start = rule_diagnostic.span.start, .end = rule_diagnostic.span.end }, .message = rule_diagnostic.message };
+            return err;
+        },
+        else => return err,
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, preview.header);
+    if (preview.cypher) |statement| {
+        const query = try std.json.Stringify.valueAlloc(scratch, .{ .query = statement, .limits = request.limits }, .{ .emit_null_optional_fields = false });
+        const delivery = try executeBound(scratch, server, identity, context, name, query, diagnostic, write_outcome, null);
+        try out.appendSlice(a, ",\"result\":");
+        try out.appendSlice(a, delivery.body);
+    }
+    try out.append(a, '}');
+    return .{ .body = try out.toOwnedSlice(a) };
+}
+
+const RulePreview = struct {
+    /// The response object without its closing brace and without `result`.
+    header: []const u8,
+    /// Null when the predicate cannot run as one statement.
+    cypher: ?[]const u8,
+};
+
+fn previewPlan(scratch: std.mem.Allocator, rules: []const u8, predicate: []const u8, key_property: []const u8, base: []const cypher.rules.BasePredicate, diagnostic: *cypher.rules.Diagnostic) !RulePreview {
+    const program = try cypher.rules.parse(scratch, rules, .{}, diagnostic);
+    const analysis = try cypher.rules.analyze(scratch, program, base, diagnostic);
+    if (analysis.find(predicate) == null) {
+        diagnostic.* = .{ .message = "the predicate to preview is not defined by these rules or stored in the graph" };
+        return error.InvalidRule;
+    }
+    const Described = struct { name: []const u8, arity: usize, origin: cypher.rules.analysis.Origin, stratum: u32, recursion: cypher.rules.analysis.Recursion, uses_negation: bool };
+    const described = try scratch.alloc(Described, analysis.predicates.len);
+    for (analysis.predicates, described) |entry, *out| out.* = .{ .name = entry.name, .arity = entry.arity, .origin = entry.origin, .stratum = entry.stratum, .recursion = entry.recursion, .uses_negation = entry.uses_negation };
+
+    var reason: ?[]const u8 = null;
+    const plan: ?cypher.rules.Plan = cypher.rules.lower(scratch, program, analysis, predicate, .{ .key_property = key_property }, diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.NotLowerable => not_lowered: {
+            reason = diagnostic.message;
+            break :not_lowered null;
+        },
+    };
+    const encoded = try std.json.Stringify.valueAlloc(scratch, .{
+        .predicate = predicate,
+        .evaluation = if (plan != null) "query_time" else "fixpoint_required",
+        .reason = reason,
+        .cypher = if (plan) |lowered| lowered.cypher else null,
+        .branches = if (plan) |lowered| lowered.branches else null,
+        .predicates = described,
+    }, .{ .emit_null_optional_fields = false });
+    return .{ .header = encoded[0 .. encoded.len - 1], .cypher = if (plan) |lowered| lowered.cypher else null };
+}
+
+test "rule preview describes the program and the statement it lowers to" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const base = [_]cypher.rules.BasePredicate{ .{ .name = "LEADS" }, .{ .name = "PART_OF" }, .{ .name = "Departed", .arity = 1 } };
+    var diagnostic: cypher.rules.Diagnostic = .{};
+
+    const lowered = try previewPlan(arena.allocator(), "owner(S, P) :- 'PART_OF'(S, T), 'LEADS'(P, T), not 'Departed'(P).", "owner", "id", &base, &diagnostic);
+    try std.testing.expect(std.mem.indexOf(u8, lowered.cypher.?, "NOT EXISTS { MATCH (v1:Departed)") != null);
+    try std.testing.expect(std.mem.startsWith(u8, lowered.header, "{\"predicate\":\"owner\",\"evaluation\":\"query_time\",\"cypher\":\"MATCH "));
+    try std.testing.expect(std.mem.indexOf(u8, lowered.header, "{\"name\":\"owner\",\"arity\":2,\"origin\":\"derived\",\"stratum\":1,\"recursion\":\"none\",\"uses_negation\":true}") != null);
+    // The statement the preview would run is one the graph language accepts.
+    var cypher_diagnostic: cypher.compiler.Diagnostic = .{};
+    var compiled = try cypher.compiler.compile(std.testing.allocator, lowered.cypher.?, .{}, &cypher_diagnostic);
+    compiled.deinit();
+
+    const recursive = try previewPlan(arena.allocator(), "chain(X, Y) :- 'LEADS'(X, Y).\nchain(X, Z) :- 'LEADS'(X, Y), chain(Y, Z).", "chain", "id", &base, &diagnostic);
+    try std.testing.expect(recursive.cypher == null);
+    try std.testing.expect(std.mem.indexOf(u8, recursive.header, "\"evaluation\":\"fixpoint_required\",\"reason\":\"recursive rules need") != null);
+
+    try std.testing.expectError(error.InvalidRule, previewPlan(arena.allocator(), "owner(S, P) :- heads(P, S).", "owner", "id", &base, &diagnostic));
+    try std.testing.expectEqualStrings("unknown predicate", diagnostic.message);
+    try std.testing.expectError(error.InvalidRule, previewPlan(arena.allocator(), "owner(S, P) :- 'LEADS'(P, S).", "absent", "id", &base, &diagnostic));
+}
+
 /// Properties listed per label. A wide table is cut off instead of crowding
 /// the prompt; the model can still read any property by name.
 const max_described_properties = 64;

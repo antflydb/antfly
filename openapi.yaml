@@ -9270,6 +9270,66 @@ paths:
         - BasicAuth: []
         - ApiKeyAuth: []
         - BearerAuth: []
+  /db/v1/graphs/{graphName}/rules/preview:
+    parameters:
+      - name: graphName
+        in: path
+        required: true
+        schema:
+          type: string
+          maxLength: 128
+    post:
+      summary: Preview rules over a named graph
+      description: >-
+        Checks a rule program against the graph and runs one of its predicates without storing anything.
+        Rules are Datalog with stratified negation. A binary predicate names a relationship type and a
+        unary one names a label; a constant names the node whose key property equals it. A name that is
+        not a lowercase word is written in single quotes, as in `'LEADS'(P, T)`.
+
+
+        The program is rejected with `400` and a source span when it has a syntax error, uses an unknown
+        predicate, is unsafe, or is not stratifiable. An admitted predicate that can be rewritten into
+        one graph statement is executed under the caller's graph, table and row permissions and its facts
+        are returned. A predicate that needs recursion beyond a `transitive` property is reported as `fixpoint_required`
+        and is not executed.
+
+
+        Experimental. Requires graph admin permission, as rule authoring will.
+      tags:
+        - query_operations
+      operationId: previewGraphRules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GraphRulePreviewRequest'
+      responses:
+        '200':
+          description: The admitted program, and the previewed predicate's facts when it can run as a
+            query
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphRulePreview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Authentication required
+        '403':
+          description: Graph or underlying table access denied
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Catalog or policy generation changed
+        '429':
+          description: Query capacity or resource budget exhausted
+        '503':
+          description: Required owner unavailable
+      security:
+        - BasicAuth: []
+        - ApiKeyAuth: []
+        - BearerAuth: []
   /db/v1/tablespaces:
     get:
       summary: List tablespaces
@@ -40423,6 +40483,101 @@ components:
         recursion_depth:
           type: integer
           minimum: 0
+    GraphRulePreviewRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - rules
+        - predicate
+      properties:
+        rules:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          description: 'Rule program text: property directives such as `:- transitive(reports_to).` and
+            rules such as `owner(S, P) :- part_of(S, T), leads(P, T), not departed(P).`'
+        predicate:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: The predicate to preview. It must be stored in the graph or defined by `rules`.
+        key_property:
+          type: string
+          maxLength: 128
+          default: id
+          description: Node property that identifies a node. Constants and comparisons in rules use it,
+            and it is the value returned for each argument.
+        limits:
+          $ref: '#/components/schemas/GraphQueryLimits'
+    GraphRulePredicate:
+      type: object
+      required:
+        - name
+        - arity
+        - origin
+        - stratum
+        - recursion
+        - uses_negation
+      properties:
+        name:
+          type: string
+        arity:
+          type: integer
+          minimum: 1
+        origin:
+          type: string
+          enum:
+            - stored
+            - derived
+        stratum:
+          type: integer
+          minimum: 0
+          description: Evaluation layer. A predicate is evaluated after every predicate in a lower stratum;
+            stored predicates are 0.
+        recursion:
+          type: string
+          enum:
+            - none
+            - linear
+            - general
+          description: '`general` is mutual or nonlinear recursion, which cannot run as a query.'
+        uses_negation:
+          type: boolean
+          description: True when the predicate, or one it depends on, is defined with `not`. Its facts
+            then hold for the stored fact set, not for the world.
+    GraphRulePreview:
+      type: object
+      required:
+        - predicate
+        - evaluation
+        - predicates
+      properties:
+        predicate:
+          type: string
+        evaluation:
+          type: string
+          enum:
+            - query_time
+            - fixpoint_required
+        reason:
+          type: string
+          description: Why the predicate cannot run as a query. Present when `evaluation` is `fixpoint_required`.
+        cypher:
+          type: string
+          description: The statement the predicate was rewritten to. Present when `evaluation` is `query_time`.
+        branches:
+          type: integer
+          description: Number of alternative derivations joined in `cypher`.
+        predicates:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphRulePredicate'
+          description: Every predicate the program reads or defines, stored ones first, then derived ones
+            in evaluation order.
+        result:
+          $ref: '#/components/schemas/GraphQueryResult'
+          description: The predicate's facts, one row per fact with one column per argument. Present when
+            `evaluation` is `query_time`.
     GraphQueryRequest:
       type: object
       additionalProperties: false

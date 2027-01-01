@@ -36,6 +36,7 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "updateGraph", .class = .none },
     .{ .operation_id = "dropGraph", .class = .none },
     .{ .operation_id = "executeGraphQuery", .class = .none },
+    .{ .operation_id = "previewGraphRules", .class = .none },
     .{ .operation_id = "getTransactionStatus", .class = .none },
     // Privacy previews invoke providers and findings scan bounded storage pages.
     // Durable policy/scan updates share write admission with curation changes.

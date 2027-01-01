@@ -3675,6 +3675,21 @@ pub const Client = struct {
         return ApiResponse(types.GraphQueryResult).fromResponse(self.allocator, &resp);
     }
 
+    /// Preview rules over a named graph
+    /// POST /db/v1/graphs/{graphName}/rules/preview
+    pub fn previewGraphRules(self: *@This(), graph_name: []const u8, body: types.GraphRulePreviewRequest) !ApiResponse(types.GraphRulePreview) {
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/graphs/" },
+            .{ .parameter = graph_name },
+            .{ .literal = "/rules/preview" },
+        }, &.{});
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.GraphRulePreview).fromResponse(self.allocator, &resp);
+    }
+
     /// Perform a global query
     /// POST /db/v1/query
     pub fn globalQuery(self: *@This(), body: types.GlobalStatefulQueryRequest) !ApiResponse(types.QueryResponses) {
