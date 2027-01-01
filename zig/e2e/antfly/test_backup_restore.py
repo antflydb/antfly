@@ -11910,19 +11910,28 @@ def test_handoff_audits_all_recovered_index_writers(tmp_path, scenario, outcome,
             )
         return 1 if scenario == "drain" else 0
 
-    def scan(cluster, shards, voters):
+    def scan(cluster, shards, voters, *, recovery_notes):
         assert cluster is target and shards == groups and voters == nodes
         for writer in writers:
             writer.wait.assert_called_once()
         for node in voters:
             assert native_vector_files(primaries[node])
         if scenario == "pending":
-            return {primaries[follower] / "vector-blocks/wal-1.afvw"}
+            wal = primaries[follower] / "vector-blocks/wal-1.afvw"
+            recovery_notes[wal] = dict(
+                voter=follower,
+                group=11,
+                generation=1,
+                active_extent=dict(generation=1, committed_bytes=7),
+                size=12,
+                checkpoint_at_eof=False,
+            )
+            return {wal}
         return set()
 
     writers[-1].wait.side_effect = finish_follower
     indexes = SimpleNamespace(audit=Mock(side_effect=scan))
-    with outcome:
+    with outcome as failure:
         if len(nodes) == 3:
             audit_recovered_indexes(
                 target, groups, indexes, [b"private marker"], envelopes
@@ -11940,6 +11949,15 @@ def test_handoff_audits_all_recovered_index_writers(tmp_path, scenario, outcome,
                 dict(zip(nodes, writers, strict=True)),
                 envelopes if scenario == "swapped" else None,
             )
+    if scenario == "pending":
+        (report,) = failure.value.args[0][2]
+        assert report["voter"] == follower and report["group"] == 11
+        assert (
+            report["file"] == "vector" and report["active"] == report["generation"] == 1
+        )
+        assert report["committed_bytes"] == 7 and report["size"] == 12
+        assert report["checkpoint_at_eof"] is False
+        assert str(tmp_path) not in str(failure.value)
     audited = scenario in {"recovered", "temporary", "pending"}
     assert indexes.audit.call_count == int(audited)
     for writer in writers:
@@ -28703,15 +28721,17 @@ class _IndexedHandoff:
                     root, group, identity, cluster.backend
                 )[0]
                 verify_graph_files(cluster.cli_binary, primary, owner, ring)
-                pending.update(
-                    _verify_vector_files(
-                        cluster.cli_binary,
-                        primary,
-                        owner,
-                        ring,
-                        recovery_notes=recovery_notes,
-                    )
+                uncommitted = _verify_vector_files(
+                    cluster.cli_binary,
+                    primary,
+                    owner,
+                    ring,
+                    recovery_notes=recovery_notes,
                 )
+                if recovery_notes is not None:
+                    for wal in uncommitted:
+                        recovery_notes[wal].update(voter=node, group=group)
+                pending.update(uncommitted)
         return pending
 
     def check(self, cluster, groups, edge, *, receiver=None):

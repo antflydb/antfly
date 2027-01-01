@@ -363,6 +363,30 @@ def audit_recovered_indexes(target, groups, indexes, markers, envelopes):
     drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes)
 
 
+def _pending_wal_report(pending, notes):
+    """Describe the missing publication without paths, document keys or index names."""
+    rows = []
+    for wal in sorted(pending)[:6]:
+        note = notes.get(wal, {})
+        active = note.get("active_extent") or {}
+        rows.append(
+            dict(
+                voter=note.get("voter"),
+                group=note.get("group"),
+                file={".afpw": "posting", ".afvw": "vector"}.get(wal.suffix, "other"),
+                generation=note.get("generation"),
+                size=note.get("size"),
+                active=active.get("generation"),
+                committed_bytes=active.get("committed_bytes"),
+                sealed=len(note.get("sealed_extents", ())),
+                checkpoint_at_eof=note.get("checkpoint_at_eof"),
+                authority=wal.with_name("AUTHORITY").is_file(),
+                repair=any(p.name.startswith(".repair-shadow-") for p in wal.parents),
+            )
+        )
+    return rows
+
+
 def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=None):
     """Verify exactly the closed writers for a source, replacement or recovered set."""
     # A replacement is addressed by its incoming node ID and is outside
@@ -381,8 +405,13 @@ def drain_and_audit_indexes(target, groups, indexes, markers, owners, envelopes=
         assert file_sha256(path) == digest, path
     for node in nodes:
         backup.assert_voter_no_cleartext(target._data_volume(node), node, markers)
-    pending = indexes.audit(target, groups, nodes)
-    assert not pending, ("uncommitted vector WALs after drain", len(pending))
+    notes = {}
+    pending = indexes.audit(target, groups, nodes, recovery_notes=notes)
+    assert not pending, (
+        "uncommitted vector WALs after drain",
+        len(pending),
+        _pending_wal_report(pending, notes),
+    )
 
 
 @dataclass(frozen=True)
@@ -1596,15 +1625,7 @@ class Migration:
                 "uncommitted vector WALs",
                 node,
                 len(pending),
-                [
-                    (
-                        wal.name,
-                        wal.with_name("AUTHORITY").is_file(),
-                        any(p.name.startswith(".repair-shadow-") for p in wal.parents),
-                        notes[wal],
-                    )
-                    for wal in sorted(pending)[:6]
-                ],
+                _pending_wal_report(pending, notes),
             )
             progress.append(backup._vector_writer_progress(pending))
 
